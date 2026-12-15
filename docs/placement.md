@@ -2,7 +2,7 @@
 
 NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
 
-Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs).
+Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views and placement) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
 
 ## 1. Views: who exists
 
@@ -12,9 +12,9 @@ Deterministic placement only works if everyone feeds it the same member list. A 
 let view = View::new(7, [3, 4, 8, 6, 9]);   // epoch 7, five members
 ```
 
-Every message that depends on placement will carry the sender's epoch. A worker that receives a newer epoch knows it is behind and catches up; one that receives an older epoch tells the sender. Two workers never silently disagree.
+Every message that depends on placement will carry the sender's view, so two workers never silently disagree. The epoch alone cannot do this: membership keeps it per worker (section 3), so two workers with the same member list may have different epochs. Membership therefore also gives each view a **digest**, a hash of its member set that is the same on every worker with the same members. Which of the two a message will carry, and how a worker that is behind catches up, is decided when placement is wired to membership (planned).
 
-Views are produced by gossip membership (section 3), not by this crate. Members are workers: each worker process takes part in membership under its own peer ID, so member ids have the type `WorkerId`.
+Views are produced by gossip membership (section 3), not by the placement crate. Members are workers: each worker process takes part in membership under its own peer ID, so member ids have the type `WorkerId`.
 
 The prototype had no explicit view. Each worker kept its own list of peers, so "every worker computes the same answer" held only while those lists happened to match. Making the view explicit is the main correction this rewrite makes to the original idea.
 
@@ -63,28 +63,87 @@ If the first member for a key does not answer, a caller tries the next one in th
 
 There is no master, no master group and no designated coordinator. Two mechanisms replace them: gossip membership, and the coordination ladder. The full rule is in [zero-center.md](zero-center.md).
 
-### Gossip membership (planned)
+### Gossip membership
 
-Membership is planned as SWIM-style gossip:
+Membership is SWIM-style gossip (Das, Gupta and Motivala, 2002), with refinements from Lifeguard (Dadgar, Phillips and Currey, 2018) and HashiCorp's memberlist. The protocol is built and tested as a state machine in [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs); it is not yet connected to links (planned, below).
 
-- each worker probes a few random peers, and asks others to probe indirectly when a peer is silent;
-- suspicion and confirmation of failures are piggybacked on gossip messages, and a live worker refutes a suspicion with a higher incarnation number;
-- a worker joins through any reachable peer that accepts its admission credential;
-- views are versioned, and the version travels with placement-dependent messages.
+Every worker runs one state machine. Members are identified by their `WorkerId` and carry a link address and a small metadata map. No member has a special role.
+
+- **Probing.** Once per protocol period (1 s by default) each member pings one other member, taken from a shuffled round-robin list. If no ack arrives within 500 ms, it asks `k = 3` other members to ping the target for it. If no ack, direct or forwarded, arrives by the end of the period, the prober suspects the target.
+- **Suspicion and refutation.** Every member has an incarnation number that only it raises. A suspected member that is alive refutes the suspicion with a higher incarnation; pings sent to a suspect carry the suspicion, so it learns of it quickly. A suspicion times out after `4 × max(1, log10 n)` periods once three other members have confirmed it by their own failed probes, and up to six times later while nobody does. When the timeout passes, a fully confirmed suspect is declared **dead**; any other suspect only after two probes of the member's own, sent out of turn, fail as well.
+- **Dissemination.** Every change is a rumor piggybacked on pings and acks, at most 16 per message. Each member sends a rumor at most `4 × ceil(log10(n + 1))` times. Failure news (suspicions, deaths, departures, refutations) goes first, so a burst of joins cannot delay it.
+- **Repair.** Pings and acks carry the sender's view digest. A member whose probe exchanges show a different digest for 5 s in a row exchanges full member lists with that peer. Each member also exchanges lists with one random member every 30 s, multiplied by `ceil(log2(n / 32))` above 32 members.
+- **Join and leave.** A newcomer joins through any member it can reach, trying the addresses it was given in turn. That member adds it, starts the rumor and sends back its full list. A member that leaves tells three members directly and the news spreads as a rumor; it is recorded as **left**, not dead.
+- **Views.** `view()` returns a `View` of every member that is alive or suspected (a suspicion is not a verdict, and dropping suspects would move placement on every lost packet). Its epoch is local: it increases by one whenever this worker's member set changes. `digest()` compares views across workers.
+
+A probe that fails directly and indirectly, and the refutation that follows:
+
+```mermaid
+sequenceDiagram
+    participant A as Member A
+    participant B as Member B
+    participant H as Helpers (k = 3)
+    participant O as Other members
+    A->>B: ping
+    Note over A: no ack within the probe timeout
+    A->>H: ping-req B
+    H->>B: ping
+    Note over A: no ack by the end of the period
+    A->>O: gossip: B suspect (incarnation 4), accused by A
+    O->>B: ping, carrying the suspicion
+    B->>O: ack, carrying: B alive (incarnation 5)
+    B->>O: gossip: B alive (incarnation 5)
+    Note over O: the higher incarnation ends the suspicion
+```
+
+A newcomer joins through any member:
 
 ```mermaid
 sequenceDiagram
     participant N as New worker
     participant P as Any member
     participant O as Other members
-    N->>P: join, with admission credential
-    P-->>N: current view
-    P->>O: gossip: N joined (piggybacked)
-    O->>O: gossip spreads the new view
+    N->>P: join, with its own record
+    P-->>N: full member list
+    P->>O: gossip: N alive (piggybacked)
+    N->>O: pings, which carry N's own record
+    Note over N,O: digests differ until gossip or a list exchange catches up
     Note over N,O: every worker recomputes placement locally
 ```
 
-Gossip converges in a few rounds, not instantly, so two workers may briefly hold different views. Rendezvous placement tolerates that: a key is affected only if a disputed member is among its top-ranked members. For every other key both workers compute the same answer. Work that must not be done twice, or must not be lost in that window, uses replicated state (below), not placement alone.
+**Sans-IO.** The state machine opens no sockets, starts no tasks and reads no clock. The runtime will drive it with `tick(now)` and `receive(now, from, message)`; both return the messages to send and the events (`Joined`, `Suspected`, `Recovered`, `Updated`, `Died`, `Left`, `Refuted`). `next_deadline()` says when to call `tick` next. Random choices come from a seed, so a run is fully determined by its inputs. Messages are serde types encoded as CBOR. **The wire format is provisional**: a protocol specification, with versioning and size limits, will replace it.
+
+**Simulator results.** The crate includes a deterministic simulated network (seeded latency of 1 to 10 ms, optional loss) that runs whole clusters in one thread, in virtual time. Its tests, each over several seeds, with 50 members:
+
+| Test | Result |
+|---|---|
+| 50 members join, one every 100 ms, each through a random member already in | views identical 5 to 12 s after the last join |
+| a member crashes | dropped by every member in 10 to 14 s; the stated bound, `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` periods, is 16.8 s |
+| 10% of messages lost, 300 periods | no member declared dead; about 0.01 wrong suspicions per member per period, all refuted |
+| a member is cut off until suspected, then reconnected | it refutes, every member sees it recover, nobody declares it dead |
+| a member leaves | every member records it as left within 4 s; no death verdict |
+| message load with 10, 50 and 150 members | 2.0 to 2.1 messages sent per member per period at every size |
+
+`noxerve-sim` runs the same scenarios with 1000 members in CI (`--members`, by default `--nodes` up to 1000; every member holds the full list, so larger simulations need memory in proportion to the square). With seed 1:
+
+| Metric | 1000 members |
+|---|---|
+| views converge after 1000 joins, one every 20 ms | 27.5 s after the last join |
+| a crash is detected by every member | 17.6 s (bound 26 s) |
+| members wrongly declared dead at 10% loss, 60 periods | 0 |
+| wrong suspicions at 10% loss, all refuted | 0.013 per member per period |
+| messages per member per period, steady / at 10% loss | 2.05 / 3.8 |
+| bytes per member per period, right after the joins | about 4.5 KB |
+
+The simulation takes about 10 to 20 s of wall-clock time at 1000 members. A run with 2000 members, measured locally, detected a crash in 19.1 s, with no false deaths at 10% loss.
+
+**Planned.**
+
+- Wiring to links: the runtime drives the state machine and sends its messages over the links of [`noxerve-net`](../crates/noxerve-net), and placement takes its views.
+- Admission: a worker joins only with an admission credential, checked by the member it joins through (see [security.md](security.md)). Today any worker that can reach a member is let in.
+- A written wire protocol replacing the provisional CBOR encoding.
+- Reports from callers that a worker did not answer (see "Failure handling" above) feeding membership as suspicions.
+- Lifeguard's local health awareness, so that a worker whose own links are slow suspects others less readily.
 
 ### The coordination ladder
 
