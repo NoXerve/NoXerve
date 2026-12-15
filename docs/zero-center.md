@@ -82,7 +82,7 @@ Gossip means two workers may briefly hold different views. Rendezvous placement 
 
 ## What "center" does not mean
 
-The node's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one node, not a center of the network. The same holds for NoxHost (planned), a per-host service that starts and stops worker processes on its node: no other node depends on state it holds, and workers that are already running keep running if it fails. Zero center is about the deployment. No node in it is needed by the others.
+The node's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one node, not a center of the network. The same holds for NoxSystem (planned), a per-host service that starts and stops worker processes on its node: no other node depends on state it holds, and workers that are already running keep running if it fails. Zero center is about the deployment. No node in it is needed by the others.
 
 ## Status
 

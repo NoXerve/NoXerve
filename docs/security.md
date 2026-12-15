@@ -32,4 +32,4 @@ The prototype's `SecuredNode` used its own construction: RSA-2048 to send random
 
 - Placement is predictable from the deployment seed. An attacker who controls a node can predict where keys and replicas will land. Defending against that needs verifiable randomness and Byzantine-tolerant agreement, which NoXerve does not attempt.
 - An attacker who controls a node can read the traffic of every worker on it. Isolation between workers on the same node relies on separate processes and the sandbox, not on encryption.
-- NoxHost (planned) holds `[capabilities].process` and can start any worker process on its node. It is as trusted as the node's operator.
+- NoxSystem (planned) holds `[capabilities].process` and can start any worker process on its node. It is as trusted as the node's operator.

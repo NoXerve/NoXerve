@@ -1,0 +1,74 @@
+# Availability and updates without downtime
+
+Status: planned. Nothing in this document is built yet; it is the design that NoxSystem and the SDK implement.
+
+## The goal
+
+**No planned downtime, ever.** Installing, updating, restarting and scaling a service never stops it from serving, and neither does updating NoxSystem, the service manager itself. Unplanned failures are survived automatically up to the limits below.
+
+No distributed system can promise availability in every situation. A network partition leaves the minority side unable to reach a majority, and losing more workers than a service was sized for loses service. NoXerve's promise is precise:
+
+- **Planned operations** (updates, restarts, scaling, NoxSystem's own updates) never interrupt a service that follows the rules below.
+- **Unplanned failures:** a service with `n` workers keeps serving with up to `f` of them lost, where its state kinds decide `f`. Coordination-free state (maps, counters, sets) needs one live worker. Quorum state (registers, locks, queues) needs a majority, so `f = ⌊(n − 1) / 2⌋`.
+- **Recovery is automatic:** crashed workers restart, the work of dead nodes moves by placement, and no operator action is needed.
+
+## Majority cutover
+
+A service moves from version A to version B in waves, and at every moment either A or B, never both, holds a majority.
+
+```mermaid
+sequenceDiagram
+    participant S as NoxSystem workers
+    participant A as A workers (old)
+    participant B as B workers (new)
+    S->>A: drain and stop a minority of A, chosen by placement
+    S->>B: start B in their place
+    B->>B: sync state, warm up, report healthy (not serving yet)
+    Note over A: the A majority keeps serving every call
+    S->>B: grow B to a majority (surge workers if capacity is short)
+    S->>S: fenced quorum write: the serving epoch moves from A to B
+    Note over B: new calls go to B
+    A->>A: finish in-flight calls; hand off or close sessions
+    S->>B: replace the remaining A workers with B
+```
+
+1. **Replace a minority.** Fewer than half of A's workers are drained and replaced by B workers. Which ones is computed with placement, so every NoxSystem worker agrees without a coordinator. B workers start, sync the declared state and warm up, but take no calls yet. A's majority serves everything.
+2. **Health gate.** B workers report healthy through the `health` export. Until enough of them do, the update waits.
+3. **Grow B to a majority.** If capacity would drop below what the service needs, surge workers are started first.
+4. **Flip.** A fenced quorum write moves the service's **serving epoch** from A to B. Routing sends new calls to B. Because only one version can hold a majority, A and B can never both be the authority over replicated state.
+5. **Drain A.** A finishes in-flight calls. Sessions are handed off to B where the service supports it; otherwise they close and the SDK reconnects the activity to a B worker.
+6. **Finish.** The remaining A workers are replaced with B.
+7. **Roll back by itself.** If B's health drops at any step, every NoxSystem worker sees it in the replicated state and returns to the previous generation. Nobody has to decide.
+
+## NoxSystem updates itself
+
+NoxSystem is never in the data path: workers call each other directly. While NoxSystem is restarting on a node, the workers there keep serving; only control actions on that node (start, stop, apply) wait.
+
+- **On one node:** NoxSystem B starts next to A and takes over supervision of the running worker processes. They are not children that exit with A, so nothing restarts. Then A exits. The operating system's service manager always starts the current generation's NoxSystem from a fixed path, and the previous generation stays on disk for rollback.
+- **Across nodes:** the same majority cutover, node by node in placement order. The deployment state lives in NoxSystem's own quorum, so B takes over the deployment only once B holds a majority. If B misbehaves, A's majority still holds the previous generation.
+
+## The rules every service follows
+
+Distributed behaviour comes from the framework, as long as services keep a few simple rules. The framework enforces as many as it can.
+
+| Rule | Why | Enforced by |
+|---|---|---|
+| **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | Any worker can be replaced at any time. | The sandbox: there is nowhere else to write. |
+| **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state; change in two steps (expand, then contract). | During cutover, A and B run side by side. | `pack` compares the WIT and state declarations with the previous version. |
+| **Idempotent by default.** Calls that are not idempotent are declared so. | Calls are retried on another worker when one dies. | The SDK retries only idempotent calls. |
+| **Export `health` and `drain`.** | Cutover needs to know when B is ready and when A is done. | Required exports, checked by `pack`. |
+| **Deadlines on every call.** | A stuck worker must not hold others. | SDK default. |
+| **No singletons.** Never assume this is the only worker; use declared locks and registers. | Workers come and go in parallel. | Review, and `noxerve test --chaos`. |
+| **Start and stop fast,** within the limits the manifest declares. | Waves wait for them. | NoxSystem stops a worker that overruns. |
+| **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | `noxerve test --chaos`. |
+
+`noxerve test --chaos` runs a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before deployment.
+
+## What this needs from the platform
+
+- the version (generation) of each worker in membership;
+- a per-service serving epoch, written by fenced quorum;
+- `health` and `drain` in the lifecycle exports;
+- session handoff, or automatic reconnect in the SDK;
+- `noxerve:platform/process` for NoxSystem;
+- surge capacity: `[workers] surge` in the manifest.

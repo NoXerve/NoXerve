@@ -2,13 +2,14 @@
 
 | Document | What it covers |
 |---|---|
-| [architecture.md](architecture.md) | Nodes (hosts) and workers, one process per worker, the WIT boundary, per-host services, kernel mode, NoxHost, spawning workers, how a call travels |
+| [architecture.md](architecture.md) | Nodes (hosts) and workers, one process per worker, the WIT boundary, per-host services, kernel mode, NoxSystem, spawning workers, how a call travels |
 | [concepts.md](concepts.md) | Every term: node, worker, peer ID, user, service, interface, activity, session, peer call, state, NoxDataType, view |
 | [zero-center.md](zero-center.md) | No special node; the coordination ladder; what physics allows; static stability and fencing |
 | [placement.md](placement.md) | Computed placement, gossip membership, node profiles, needs, weights and sites |
 | [replication.md](replication.md) | State kinds (map, register, later counter, set, lock, queue), stamps and quorums |
 | [platform.md](platform.md) | What the runtime needs from a node, link drivers, how NoXerve ships |
 | [datatype.md](datatype.md) | Callable values across nodes and languages |
+| [updates.md](updates.md) | Availability goal, updates without downtime (majority cutover), NoxSystem updating itself, the rules services follow |
 | [packages.md](packages.md) | The `.nox` format, `manifest.toml`, planned declarative install |
 | [security.md](security.md) | Link security, sandboxing, capabilities, threat model |
 | [prior-art.md](prior-art.md) | What NoXerve shares with existing systems, and what is new |

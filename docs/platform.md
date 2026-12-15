@@ -63,7 +63,7 @@ IP addresses belong to the links that use IP, not to the core. Today only `[link
 The core does not assume:
 
 - **filesystem paths.** Services see fixed spaces (`/data`, `/cache`, `/assets`), and the runtime decides where they live, or whether they exist. See [packages.md](packages.md).
-- **threads or processes.** Inside a worker process, work is tasks on an executor. On a hosted system each worker is one OS process, but the core does not create threads or processes itself; starting worker processes is the job of NoXerve's per-host service, NoxHost (planned, see [architecture.md](architecture.md#noxhost-planned)).
+- **threads or processes.** Inside a worker process, work is tasks on an executor. On a hosted system each worker is one OS process, but the core does not create threads or processes itself; starting worker processes is the job of NoXerve's per-host service, NoxSystem (planned, see [architecture.md](architecture.md#noxsystem-planned)).
 - **DNS.** Services are found by id through the runtime; peers are found by link address or through gossip.
 - **a synchronized wall clock.** Ordering uses logical clocks and stamps; timeouts use a local monotonic clock.
 - **64-bit pointers.**
@@ -79,7 +79,7 @@ The core does not assume:
 - a unikernel build;
 - bare-metal and embedded builds.
 
-The node's own kernel handling interrupts, devices and scheduling is fine. So is the OS service manager (systemd, launchd) starting NoxHost's process at boot. Both are local to one node, not a center of the network.
+The node's own kernel handling interrupts, devices and scheduling is fine. So is the OS service manager (systemd, launchd) starting NoxSystem's process at boot. Both are local to one node, not a center of the network.
 
 ## Small devices
 

@@ -8,8 +8,7 @@ Old names (Node.js prototype) and new names (Rust rewrite).
 | NoXerveServiceSet | **the service set**, running in **kernel mode** (planned) | The official services with privileged interfaces, like processes in Linux kernel mode |
 | (none) | shared runtime process → **one process per worker** | Early drafts of the rewrite ran one runtime process per node that ran many workers. That model was dropped: each worker is its own process on its own copy of the NoXerve runtime (the `noxerve-runtime` crate). |
 | (none) | **node** | A host: one machine in the deployment. Its `[node]` settings are its profile for placement. Not the 2020 transport "Node" (below). |
-| NoxServiceSystem (NSSystem) | the kernel-mode service set (planned); placement in every runtime | The report's "operating system running on the network", with kernel space and user space. Its worker manager becomes placement computed by every runtime plus NoxHost; its service manager becomes the install service. |
-| NoxServiceSystem launcher, hosts manager | NoxHost, a per-host service (planned) | Starting and stopping worker processes on a node |
+| NoxServiceSystem (NSSystem) | **NoxSystem**, a kernel-mode per-host service (planned) | The report's "operating system running on the network", with kernel space and user space. Its worker manager and service manager (installing, updating, starting, stopping, scaling), plus the old launcher, become NoxSystem: one worker on every node, like systemd across the deployment. |
 | Worker | Worker | One instance of a service, running as its own process |
 | Service / Activity | Service / Activity | A service and a client of it |
 | `Service.define(name, fn)` / `Activity.call(name, …)` | functions of the service's own WIT interface, called through typed proxies | Service functions, declared instead of registered |

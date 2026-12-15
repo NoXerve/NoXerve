@@ -16,11 +16,11 @@
 
 Each worker process has its own peer key and its own links, so every worker is a peer, including workers on the same node. Workers never share a process, and a crash takes down one worker only. The runtime is the `noxerve-runtime` crate.
 
-One worker on each node is planned to be **NoxHost**, a kernel-mode per-host service (below) that starts and stops the other worker processes there.
+One worker on each node is planned to be **NoxSystem**, a kernel-mode per-host service (below) that starts and stops the other worker processes there.
 
-<p align="center"><img width="980" src="../imgs/nodes-and-noxhost.svg" alt="Two nodes. On each, a NoxHost worker in kernel mode starts and stops the other worker processes. Every worker is its own process on its own NoXerve runtime."/></p>
+<p align="center"><img width="980" src="../imgs/nodes-and-noxsystem.svg" alt="Two nodes. On each, a NoxSystem worker in kernel mode starts and stops the other worker processes. Every worker is its own process on its own NoXerve runtime."/></p>
 
-Each stack is one worker process (the stack above), NoxHost's included. On each node, NoxHost starts and stops the other worker processes. Workers talk peer-to-peer over whichever link they share: shared memory (or a Unix socket) between two worker processes on the same node, QUIC with mutual TLS between nodes. Shared memory is pairwise between two worker processes; there is no hub or daemon on a node. There is no third layer. No worker runs a scheduler, a registry or a broker, and no node, worker or group of them coordinates the others. The workers together are the "service system", which the prototype called NoxServiceSystem and described as an operating system that runs on the network. See [zero-center.md](zero-center.md) for the rule and [platform.md](platform.md) for what the runtime needs from a node.
+Each stack is one worker process (the stack above), NoxSystem's included. On each node, NoxSystem starts and stops the other worker processes. Workers talk peer-to-peer over whichever link they share: shared memory (or a Unix socket) between two worker processes on the same node, QUIC with mutual TLS between nodes. Shared memory is pairwise between two worker processes; there is no hub or daemon on a node. There is no third layer. No worker runs a scheduler, a registry or a broker, and no node, worker or group of them coordinates the others. The workers together are the "service system", which the prototype called NoxServiceSystem and described as an operating system that runs on the network. See [zero-center.md](zero-center.md) for the rule and [platform.md](platform.md) for what the runtime needs from a node.
 
 ### Why one process per worker
 
@@ -50,12 +50,12 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 
 NoXerve is a service system that runs on the network, and like an operating system it has two modes. As in Linux, where some processes run in kernel mode, some services run in **kernel mode**:
 
-- **Kernel-mode services** form the official service set (the prototype's NoXerveServiceSet): NoxHost, install and deployment, NoxShell, the identity service, and the base services others build on. The deployment grants them privileged platform interfaces, such as `noxerve:platform/process` to start worker processes, or the interfaces that change the deployment itself.
+- **Kernel-mode services** form the official service set (the prototype's NoXerveServiceSet): NoxSystem, install and deployment, NoxShell, the identity service, and the base services others build on. The deployment grants them privileged platform interfaces, such as `noxerve:platform/process` to start worker processes, or the interfaces that change the deployment itself.
 - **User-mode services** are everything else. They see only the platform interfaces every service gets and the interfaces of other services they declare.
 
 Kernel mode is a service mode, not a user: the root user (planned, see [concepts.md](concepts.md)) is who may grant it, just as in Linux, where processes run by root still run in user mode.
 
-<p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node running three worker processes: two in user mode, with the runtime's kernel features off, and NoxHost in kernel mode, with them on."/></p>
+<p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node running three worker processes: two in user mode, with the runtime's kernel features off, and NoxSystem in kernel mode, with them on."/></p>
 
 Some mechanisms are **reserved for kernel mode**, so that these services can do their job more efficiently. User-mode services never get them:
 
@@ -66,20 +66,34 @@ Some mechanisms are **reserved for kernel mode**, so that these services can do 
 
 **How a worker runs in kernel mode.** There is no separate kernel process and no separate kernel runtime. Every worker process runs one worker on its own NoXerve runtime with wasmtime. The kernel features are built into every runtime but are switched off, just as a CPU's privileged instructions exist on every core but only work in kernel mode. When the deployment grants a service kernel mode, the runtimes of that service's worker processes switch the features on for it. Each worker is still its own process, so a crash still takes down one worker only.
 
-Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other (NoxHost is per-host), so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
+Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other (NoxSystem is per-host), so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
 
-### NoxHost (planned)
+### NoxSystem (planned)
 
-**NoxHost** is one such per-host service, an ordinary WebAssembly package that runs in kernel mode. One NoxHost worker runs on each node. There it:
+**NoxSystem** manages services the way systemd manages a Linux machine, but across the whole deployment and with no center. It is a kernel-mode, per-host service: one NoxSystem worker runs on every node. It is the successor of the prototype's NoxServiceSystem (its worker manager and service manager), and it lives in its own repository, [NoXerve/NoxSystem](https://github.com/NoXerve/NoxSystem).
 
-- starts and stops the other worker processes as placement assigns them;
-- keeps the node's content-addressed package store;
-- reports the node's profile and health;
-- answers local discovery: which worker on this node serves what.
+| systemd | NoxSystem |
+|---|---|
+| systemd on each machine | the NoxSystem worker on each node |
+| unit file | the service's `manifest.toml`: workers, needs, limits, restart policy |
+| enabled units | `deployment.toml`: which packages and versions should run |
+| `systemctl start / stop / restart / status` | `noxerve start / stop / restart / status` (CLI or NoxShell) |
+| `After=` / `Requires=` | derived from the interfaces a service imports |
+| socket activation | a worker starts on its first call, so idle services can scale to zero |
+| journald | per-worker logs, queryable across the deployment |
+| timers | scheduled jobs; placement picks the worker that runs each one |
+| NixOS generations | every applied deployment is a numbered generation; rollback is atomic |
 
-It starts and stops worker processes through the platform interface `noxerve:platform/process` (spawn, stop and watch worker processes), which the runtime grants only to a service with `[capabilities].process`.
+How it works without a center:
 
-Only NoxHost's own process is started by the operating system's service manager (systemd, launchd) at boot. Everything after that is declared, and NoxHost is upgraded and rolled back like any other package. It is local to its node, not a network role: other nodes do not depend on state it holds, and its failure stops no worker that is already running.
+1. **Boot.** The operating system's service manager (systemd, launchd) starts only NoxSystem's own process. It reads the last applied generation from local disk and starts what its node should run at once, even before it reaches any other node (static stability).
+2. **Desired state.** The deployment (packages, versions, generation) is replicated state held by all NoxSystem workers and fenced by epochs. No copy is the master.
+3. **Who runs what.** Each NoxSystem worker computes its own node's share with the placement function every worker uses, then starts, stops and restarts local worker processes to match, through the platform interface `noxerve:platform/process` (granted only with `[capabilities].process`). No scheduler assigns work.
+4. **Apply.** Root runs `noxerve apply`. Any NoxSystem worker checks the request (permissions, package hashes, signatures) and writes the new generation. Every node learns it by gossip, fetches packages by hash from any peer that has them, and reconciles.
+5. **Updates without downtime.** Services and NoxSystem itself are updated by majority cutover; see [updates.md](updates.md).
+6. **Failures.** Crashed worker processes restart with backoff, as the manifest's restart policy says. When a node dies, placement moves its share to the remaining nodes.
+
+NoxSystem is never in the data path: workers call each other directly. While NoxSystem is down or restarting on a node, every worker there keeps serving; only control actions on that node wait.
 
 ### Worker-native services (planned)
 
@@ -91,7 +105,7 @@ A service is a set of cooperating workers, as in the 2020 design, and it can gro
 | `stop` | stops workers this service spawned |
 | `list` | lists the service's workers |
 
-Spawned workers run the same component and receive `args` in `lifecycle.start`. Spawning respects `[workers] max`. On each node, the actual process is started by NoxHost.
+Spawned workers run the same component and receive `args` in `lifecycle.start`. Spawning respects `[workers] max`. On each node, the actual process is started by NoxSystem.
 
 None of this is built yet: the manifest does not accept `placement` today, and neither `noxerve:platform/process` nor `workers` is in the WIT.
 
@@ -212,5 +226,5 @@ A call is a notification, not a store of record. If losing the call would lose d
 | One library implementation per language (planned) | One runtime implementation; services in any language |
 | Every socket, scope and activity opens its own tunnel and handshake | One connection per pair of workers that talk, many streams |
 | WebSocket only; TCP, UDP and Unix transports were empty stubs | Link drivers: shared memory and Unix sockets between workers on one node, QUIC with mutual TLS between nodes |
-| NoxServiceSystem is one more service | Service management is part of every runtime; NoxHost, a per-host service, starts worker processes on each node (planned) |
+| NoxServiceSystem is one more service | Service management is part of every runtime; NoxSystem, a per-host service, starts worker processes on each node (planned) |
 | A rotating master group agrees on membership (designed, never built) | Gossip membership; no master |

@@ -34,7 +34,7 @@ let owners = place(&salt, &view, b"task", b"13100", 4);   // e.g. [4, 3, 8, 6]
 
 Placement is used at two levels:
 
-1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). Each chosen node starts a worker process for the service (through NoxHost, planned).
+1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). Each chosen node starts a worker process for the service (through NoxSystem, planned).
 2. **Which workers of a service handle a key**: `place` over the service's workers. Services reach this through `node.place` in [the WIT](../wit/noxerve.wit).
 
 This is the default placement mode, `distributed`. A per-host service (planned, `[workers] placement = "per-host"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-core-local-edges).

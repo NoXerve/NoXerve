@@ -36,7 +36,7 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Placement wired to node profiles and service needs
 - [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the node of a per-host service (this node, a named node, or by key)
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`
-- [ ] NoxHost: one kernel-mode worker per node that starts and stops the other worker processes as placement assigns them, keeps the node's package store, reports the node's profile and health, answers local discovery
+- [ ] NoxSystem: one kernel-mode worker per node that starts and stops the other worker processes as placement assigns them, keeps the node's package store, reports the node's profile and health, answers local discovery
 - [ ] Routing calls, sessions and callables between nodes (proxying; no third-party handoff yet)
 - [ ] Worker-native services: the `workers` interface (`spawn(where, count, args)`, `stop`, `list`), respecting `[workers] max`
 - [ ] State kind `map` (CRDT, last writer wins per key)
@@ -50,6 +50,16 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Self-hostable sources: any URL, a folder, or other nodes
 - [ ] Every node converges on the deployment, with no control plane
 - [ ] Package signatures (ed25519)
+
+## M4: no planned downtime ([updates.md](updates.md))
+
+- [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
+- [ ] `health` and `drain` lifecycle exports; `pack` requires them
+- [ ] Majority cutover in NoxSystem, with health gates, surge workers and automatic rollback
+- [ ] NoxSystem updates itself: supervision handoff on each node, majority cutover across nodes
+- [ ] Session handoff, or automatic reconnect in the SDK
+- [ ] `pack` checks compatibility with the previous version (WIT and state declarations)
+- [ ] `noxerve test --chaos` on the deterministic network simulator
 
 ## Later
 
