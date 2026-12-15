@@ -73,7 +73,7 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the core where needed
 - [ ] UI services
 - [ ] SDK helpers in more languages: Rust first, then Go, Python and JavaScript
-- [ ] Base services: NoxFile, NoxLogging, NoxDatabase
+- [ ] Base services: distributed files, logging, a database (each in its own repository)
 - [ ] Home-lab deployment: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
 - [ ] WASI 0.3 streams for yielding data
