@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-runtime"
-description = "The NoXerve runtime: one per machine, hosts WASM service workers"
+description = "A NoXerve node: one process that hosts one WASM service worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,6 +19,10 @@ noxerve-datatype.workspace = true
 noxerve-pkg.workspace = true
 noxerve-placement.workspace = true
 noxerve-replication.workspace = true
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "async", "cache", "parallel-compilation"] }
+wasmtime-wasi = "51"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
 
 [dev-dependencies]
+tempfile = "3"
 wit-parser = "0.264.0"

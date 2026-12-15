@@ -1,0 +1,22 @@
+[service]
+id = "org.noxerve.example.hello"
+name = "Hello"
+version = "0.1.0"
+description = "Echoes text, opens greeting sessions and hands out a callable greeter."
+world = "example:hello/service@0.1.0"
+
+# The API, declared. Activities import these interfaces and get typed proxies.
+[interfaces]
+exports = ["example:hello/greet@0.1.0"]
+imports = []
+
+# Replicated state, opened in code by name. The kind sets the consistency.
+[state.visitors]
+kind = "map"
+
+[workers]
+min = 1
+replicas = 3
+
+[limits]
+memory-mb = 32

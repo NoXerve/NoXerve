@@ -17,6 +17,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+pub mod host;
+
 pub use noxerve_datatype as datatype;
 pub use noxerve_pkg as pkg;
 pub use noxerve_placement as placement;

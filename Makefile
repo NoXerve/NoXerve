@@ -4,7 +4,7 @@ WASM_TARGET := wasm32-wasip2
 HELLO       := examples/hello
 DIST        := dist
 
-.PHONY: quick test check example clean-dist ci ci-watch
+.PHONY: quick test check example testdata clean-dist ci ci-watch
 
 # Heavy checks (clippy, tests, the wasm example) run on GitHub Actions; see
 # .github/workflows/ci.yml. Locally, `make quick` is usually enough.
@@ -39,6 +39,12 @@ example:
 	cp $(HELLO)/target/$(WASM_TARGET)/release/noxerve_example_hello.wasm $(HELLO)/service.wasm
 	cargo run -q -p noxerve-cli -- pack $(HELLO) -o $(DIST)
 	cargo run -q -p noxerve-cli -- inspect $(DIST)/org.noxerve.example.hello-0.1.0.nox
+
+# Refresh the component the runtime's tests run (checked in, so tests need
+# no WebAssembly toolchain).
+testdata: example
+	cp $(HELLO)/service.wasm crates/noxerve-runtime/testdata/hello.wasm
+	cp $(HELLO)/manifest.toml crates/noxerve-runtime/testdata/hello.toml
 
 clean-dist:
 	rm -rf $(DIST) $(HELLO)/service.wasm
