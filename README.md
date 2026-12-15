@@ -6,8 +6,6 @@
 <p align="center"><b>A self-organizing service system for clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
-<p align="center">NoXerve project is powered by Tapiocafox.</p>
-
 ---
 
 > **Status: rewrite in progress.** This is the Rust rewrite. The placement, replication, NoxDataType and package crates work and are tested; the node, the process that runs a WebAssembly worker, is a skeleton. The original Node.js prototype (2019–2021) is preserved under the [`legacy-nodejs`](https://github.com/NoXerve/NoXerve/tree/legacy-nodejs) tag. See [docs/roadmap.md](docs/roadmap.md).
