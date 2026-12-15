@@ -12,3 +12,20 @@ workspace = true
 
 [dependencies]
 noxerve-placement.workspace = true
+async-trait = "0.1"
+blake3 = "1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+pem = "3"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+x509-parser = "0.18"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
