@@ -17,8 +17,9 @@ Priorities follow the prior-art survey: build the part that is new (the capabili
 - [ ] Host services in wasmtime (component model, `service-worker` world)
 - [ ] Install, start, stop packages from `.nox`
 - [ ] Enforce manifest capabilities and memory limits
-- [ ] Local worker sockets, scopes and activity sessions (in memory)
-- [ ] Callable tables within one runtime; `invoke-callable` and `drop-callable`
+- [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` and `[state]` in the manifest, checked by `pack`
+- [ ] Route typed calls, sessions and peer calls between local workers (in memory)
+- [ ] Callable tables within one runtime; `callables.invoke` and `callables.drop`
 - [ ] Build the hello example to `wasm32-wasip2` in CI
 
 ## Milestone 2: many machines

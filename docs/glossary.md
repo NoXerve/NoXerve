@@ -8,14 +8,16 @@ Old names (Node.js prototype) and new names (Rust rewrite).
 | NoxServiceSystem (NSSystem) | the runtimes, together | Installing, starting and scaling services |
 | Worker | Worker | One instance of a service on one machine |
 | Service / Activity | Service / Activity | A service and a client of it |
-| `Service.define` / `Activity.call` | `service.handle-call` / `session.call` | Service functions |
-| WorkerSocket | `worker-socket` | One-to-one channel between workers |
-| WorkerScope | `scope` | One-to-many broadcast |
-| WorkerGroup | `group` | Workers sharing replicated objects |
-| Variable, Locker, SyncQueue, AsyncQueue | `variable` (locker and queues planned) | Replicated objects |
+| `Service.define(name, fn)` / `Activity.call(name, …)` | functions of the service's own WIT interface, called through typed proxies | Service functions, declared instead of registered |
+| ServiceSocket (`ServiceOfActivity`) and ActivitySocket (`ActivityOfService`) | **Session**: a WIT `resource`, the service's end and the activity's handle | A connection with state of its own |
+| Activity purpose and parameters | the session's constructor and its arguments | Why and as whom an activity connects |
+| WorkerSocket | `peer.call` | Calls between workers of one service |
+| WorkerScope | `peer.broadcast` | One-to-many calls |
+| WorkerGroup | the service's workers, sharing its declared state | Workers sharing replicated objects |
+| Variable, Locker, SyncQueue, AsyncQueue | **State**: `[state.<name>]` with a `kind` (`map`, `register`; counters, sets, locks and queues planned) | Replicated objects |
 | NSDT (NoXerve Supported Data Type) | NoxDataType | Values that can contain callables |
 | Callable structure | `callable` | A function passed as a value |
-| `handleYielding` / `startYielding` | planned (WASI streams) | Streaming data |
+| `handleYielding` / `startYielding` | `stream<T>` in WIT (WASI 0.3); callable sinks until then | Streaming data |
 | Global Deterministic Random (GDR) | `place` (rendezvous hashing) | Deterministic placement |
 | Static global random seed (4096 bytes) | Deployment seed → `ClusterSalt` | Shared input to placement |
 | Worker peers list | `View` (epoch + members) | Who exists |

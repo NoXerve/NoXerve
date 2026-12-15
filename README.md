@@ -83,8 +83,14 @@ id = "org.example.hello"
 name = "Hello"
 version = "0.1.0"
 
-[capabilities]          # everything not listed is denied
-services = ["org.noxerve.log"]
+world = "example:hello/service@0.1.0"
+
+[interfaces]            # the API, declared; pack checks it against the component
+exports = ["example:hello/greet@0.1.0"]
+imports = []            # other services' interfaces it may call
+
+[state.visitors]        # replicated state, opened in code by name
+kind = "map"
 
 [workers]
 min = 2
@@ -96,7 +102,7 @@ replicas = 3
 Start with [docs/README.md](docs/README.md). Highlights:
 
 - [Architecture](docs/architecture.md): runtime, services, workers, and how a call travels
-- [Concepts](docs/concepts.md): worker, service, activity, socket, scope, group, variable, NoxDataType
+- [Concepts](docs/concepts.md): service, worker, interface, activity, session, peer call, state, NoxDataType
 - [Placement and membership](docs/placement.md): how workers agree on who does what without a coordinator
 - [Replication](docs/replication.md): quorum records with epochs
 - [NoxDataType](docs/datatype.md): passing functions between machines and languages

@@ -9,13 +9,22 @@
 //! assets/...       optional files, read-only to the service
 //! ```
 //!
+//! The manifest is the service's declaration: the interfaces it exports and
+//! imports, the replicated state it keeps, what else it may do and how it
+//! scales. [`pack`] checks the component against it (see [`component`]).
+//!
 //! Archives are reproducible: entries are sorted and timestamps, owners and
 //! permissions are normalized, so the same inputs give the same bytes and the
 //! same [`Inspection::digest`].
 
 #![forbid(unsafe_code)]
 
+pub mod component;
+
+pub use component::Interfaces as ComponentInterfaces;
+
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -32,7 +41,13 @@ pub const DEFAULT_WORLD: &str = "noxerve:agent/service-worker@0.1.0";
 pub struct Manifest {
     /// Identity of the service.
     pub service: Service,
-    /// What the service is allowed to do. Everything is denied by default.
+    /// The interfaces the service exports and imports.
+    #[serde(default)]
+    pub interfaces: Interfaces,
+    /// Replicated state objects, by name (`[state.<name>]`).
+    #[serde(default)]
+    pub state: BTreeMap<String, State>,
+    /// What else the service may do. Everything is denied by default.
     #[serde(default)]
     pub capabilities: Capabilities,
     /// How many workers to run.
@@ -56,7 +71,8 @@ pub struct Service {
     /// One-line description.
     #[serde(default)]
     pub description: String,
-    /// The WIT world the component implements.
+    /// The WIT world the component implements: usually the service's own
+    /// world, which includes `noxerve:agent/service-worker`.
     #[serde(default = "default_world")]
     pub world: String,
     /// Path of the component inside the package.
@@ -71,14 +87,59 @@ fn default_component() -> String {
     "service.wasm".into()
 }
 
+/// `[interfaces]`: the service's API, declared. Names are fully qualified
+/// WIT interfaces such as `example:chat/chat@1.0.0`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Interfaces {
+    /// Interfaces this service provides. Activities import them.
+    #[serde(default)]
+    pub exports: Vec<String>,
+    /// Other services' interfaces this service uses. This is also the
+    /// permission list: a service can call nothing it does not import.
+    /// The platform (`noxerve:agent/*`) is always available.
+    #[serde(default)]
+    pub imports: Vec<String>,
+}
+
+/// `[state.<name>]`: a replicated object, opened in code by its name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct State {
+    /// The kind, which sets the consistency.
+    pub kind: StateKind,
+    /// The placement key of entries, such as `room-id`: related state and
+    /// work with the same key land on the same workers.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// The kind of a state object, from the weakest coordination that is
+/// correct for it (see docs/replication.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StateKind {
+    /// A counter that merges without coordination (CRDT).
+    Counter,
+    /// A set that merges without coordination (CRDT).
+    Set,
+    /// A map whose entries merge without coordination (CRDT,
+    /// last-writer-wins per entry).
+    Map,
+    /// Linearizable read/write values through a leaderless quorum.
+    Register,
+    /// Mutual exclusion; needs a reachable majority.
+    Lock,
+    /// A FIFO queue; needs a reachable majority.
+    Queue,
+}
+
 /// `[capabilities]`. Least privilege: declared up front, granted
-/// by the runtime, denied when absent.
+/// by the node, denied when absent. Calling other services is declared in
+/// `[interfaces].imports` instead.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Capabilities {
-    /// Other services this one may open activity sessions to.
-    #[serde(default)]
-    pub services: Vec<String>,
     /// Outbound network destinations outside NoXerve (`host:port`).
     #[serde(default)]
     pub network: Vec<String>,
@@ -89,6 +150,10 @@ pub struct Capabilities {
     /// service). Requires operator approval at install time.
     #[serde(default)]
     pub process: bool,
+    /// Privileged: manage the node (install, start and stop services,
+    /// describe and call any service). Needed by NoxShell.
+    #[serde(default)]
+    pub admin: bool,
 }
 
 /// `[workers]`.
@@ -157,6 +222,12 @@ pub enum Error {
     /// A path would escape the package root.
     #[error("unsafe path in package: {0}")]
     UnsafePath(String),
+    /// The component could not be read as a WebAssembly component.
+    #[error("component: {0}")]
+    Component(String),
+    /// The component and the manifest disagree.
+    #[error("the component does not match manifest.toml:\n  - {}", .0.join("\n  - "))]
+    Undeclared(Vec<String>),
 }
 
 impl Manifest {
@@ -187,6 +258,34 @@ impl Manifest {
         {
             return Err(Error::Manifest("workers.max is below workers.min".into()));
         }
+        for name in self
+            .interfaces
+            .exports
+            .iter()
+            .chain(&self.interfaces.imports)
+        {
+            if !is_interface_name(name) {
+                return Err(Error::Manifest(format!(
+                    "`{name}` is not a WIT interface name like `example:chat/chat@1.0.0`"
+                )));
+            }
+            if name.starts_with(component::PLATFORM) {
+                return Err(Error::Manifest(format!(
+                    "`{name}` is part of the platform; do not list it in [interfaces]"
+                )));
+            }
+        }
+        for name in self.state.keys() {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                return Err(Error::Manifest(format!(
+                    "state name `{name}` must be lowercase kebab-case"
+                )));
+            }
+        }
         if self.workers.replicas == 0 {
             return Err(Error::Manifest(
                 "workers.replicas must be at least 1".into(),
@@ -199,6 +298,23 @@ impl Manifest {
     pub fn file_name(&self) -> String {
         format!("{}-{}{}", self.service.id, self.service.version, EXTENSION)
     }
+}
+
+/// `namespace:package/interface`, optionally `@version`.
+fn is_interface_name(name: &str) -> bool {
+    let (base, _version) = name.split_once('@').unwrap_or((name, ""));
+    let Some((package, interface)) = base.split_once('/') else {
+        return false;
+    };
+    let Some((namespace, package)) = package.split_once(':') else {
+        return false;
+    };
+    [namespace, package, interface].iter().all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    })
 }
 
 fn safe_relative(path: &str) -> Result<(), Error> {
@@ -221,17 +337,22 @@ pub struct Inspection {
     pub files: Vec<String>,
     /// BLAKE3 digest of the compressed archive, hex.
     pub digest: String,
+    /// The component's imported and exported interfaces.
+    pub interfaces: ComponentInterfaces,
 }
 
 /// Packs `source_dir` (which must contain `manifest.toml` and the component)
-/// into `out_dir`, returning the path of the new package.
+/// into `out_dir`, returning the path of the new package. Refuses a
+/// component whose interfaces differ from the manifest's declaration.
 pub fn pack(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Error> {
     let manifest_text = std::fs::read_to_string(source_dir.join(MANIFEST))
         .map_err(|e| Error::Manifest(format!("reading {MANIFEST}: {e}")))?;
     let manifest = Manifest::parse(&manifest_text)?;
-    if !source_dir.join(&manifest.service.component).is_file() {
+    let component_path = source_dir.join(&manifest.service.component);
+    if !component_path.is_file() {
         return Err(Error::MissingComponent(manifest.service.component.clone()));
     }
+    ComponentInterfaces::of_component(&std::fs::read(&component_path)?)?.check(&manifest)?;
 
     let mut files = vec![MANIFEST.to_string(), manifest.service.component.clone()];
     let assets = source_dir.join("assets");
@@ -279,29 +400,35 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
     let digest = blake3::hash(&bytes).to_hex().to_string();
     let mut archive = tar::Archive::new(zstd::Decoder::new(bytes.as_slice())?);
     let mut files = Vec::new();
-    let mut manifest_text = None;
+    let mut contents = BTreeMap::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_string_lossy().into_owned();
         safe_relative(&path)?;
-        if path == MANIFEST {
-            let mut text = String::new();
-            entry.read_to_string(&mut text)?;
-            manifest_text = Some(text);
+        if path == MANIFEST || path.ends_with(".wasm") {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            contents.insert(path.clone(), data);
         }
         files.push(path);
     }
+    let manifest_text = contents
+        .get(MANIFEST)
+        .map(|b| String::from_utf8_lossy(b).into_owned());
     files.sort();
     let manifest = Manifest::parse(
         &manifest_text.ok_or_else(|| Error::Manifest(format!("{MANIFEST} missing")))?,
     )?;
-    if !files.contains(&manifest.service.component) {
-        return Err(Error::MissingComponent(manifest.service.component));
-    }
+    let component = contents
+        .get(&manifest.service.component)
+        .ok_or_else(|| Error::MissingComponent(manifest.service.component.clone()))?;
+    let interfaces = ComponentInterfaces::of_component(component)?;
+    interfaces.check(&manifest)?;
     Ok(Inspection {
         manifest,
         files,
         digest,
+        interfaces,
     })
 }
 
@@ -331,19 +458,88 @@ mod tests {
 id = "org.noxerve.hello"
 name = "Hello"
 version = "0.1.0"
+world = "test:hello/service@0.1.0"
 
-[capabilities]
-services = ["org.noxerve.log"]
+[interfaces]
+exports = ["test:hello/greet@0.1.0"]
+
+[state.greetings]
+kind = "counter"
+
+[state.rooms]
+kind = "map"
+key = "room-id"
 
 [workers]
 min = 2
 replicas = 3
 "#;
 
-    fn source() -> tempfile::TempDir {
+    const TEST_WIT: &str = r#"
+package test:hello@0.1.0;
+
+interface greet {
+    echo: func(text: string) -> string;
+    resource session {
+        constructor(name: string) -> result<session, string>;
+        greet: func() -> string;
+    }
+}
+
+interface other {
+    ping: func();
+}
+
+world service {
+    include noxerve:agent/service-worker@0.1.0;
+    export greet;
+}
+
+world service-using-other {
+    include service;
+    import other;
+}
+
+world bare {
+    export greet;
+}
+"#;
+
+    /// Builds a component for one of the worlds in `TEST_WIT`, against the
+    /// real platform WIT.
+    fn component(world: &str) -> Vec<u8> {
+        let mut resolve = wit_parser::Resolve::default();
+        resolve
+            .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
+            .unwrap();
+        let pkg = resolve.push_str("test.wit", TEST_WIT).unwrap();
+        let world = resolve.select_world(&[pkg], Some(world)).unwrap();
+        let mut module = wit_component::dummy_module(
+            &resolve,
+            world,
+            wit_parser::ManglingAndAbi::Standard32,
+            wit_component::IndexType::I32,
+        );
+        wit_component::embed_component_metadata(
+            &mut module,
+            &resolve,
+            world,
+            wit_component::StringEncoding::UTF8,
+            false,
+        )
+        .unwrap();
+        wit_component::ComponentEncoder::default()
+            .module(&module)
+            .unwrap()
+            .validate(true)
+            .encode()
+            .unwrap()
+    }
+
+    fn source(manifest: &str, world: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(MANIFEST), MANIFEST_TEXT).unwrap();
-        std::fs::write(dir.path().join("service.wasm"), b"\0asm fake component").unwrap();
+        std::fs::write(dir.path().join(MANIFEST), manifest).unwrap();
+        std::fs::write(dir.path().join("service.wasm"), component(world)).unwrap();
         std::fs::create_dir_all(dir.path().join("assets/img")).unwrap();
         std::fs::write(dir.path().join("assets/img/logo.txt"), b"logo").unwrap();
         dir
@@ -352,36 +548,83 @@ replicas = 3
     #[test]
     fn defaults_apply() {
         let m = Manifest::parse(MANIFEST_TEXT).unwrap();
-        assert_eq!(m.service.world, DEFAULT_WORLD);
         assert_eq!(m.service.component, "service.wasm");
         assert_eq!(m.limits.memory_mb, 64);
-        assert!(!m.capabilities.process);
+        assert!(!m.capabilities.process && !m.capabilities.admin);
+        assert_eq!(m.state["greetings"].kind, StateKind::Counter);
+        assert_eq!(m.state["rooms"].key.as_deref(), Some("room-id"));
         assert_eq!(m.file_name(), "org.noxerve.hello-0.1.0.nox");
     }
 
     #[test]
     fn rejects_bad_manifests() {
-        assert!(Manifest::parse("[service]\nid=\"a b\"\nname=\"x\"\nversion=\"1\"").is_err());
+        let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n";
+        for bad in [
+            "[service]\nid=\"a b\"\nname=\"x\"\nversion=\"1\"".to_string(),
+            format!("{base}component=\"../x.wasm\""),
+            format!("{base}bogus=1"),
+            format!("{base}[interfaces]\nexports=[\"not-an-interface\"]"),
+            format!("{base}[interfaces]\nimports=[\"noxerve:agent/log@0.1.0\"]"),
+            format!("{base}[state.Rooms]\nkind=\"map\""),
+            format!("{base}[state.rooms]\nkind=\"spreadsheet\""),
+        ] {
+            assert!(Manifest::parse(&bad).is_err(), "accepted:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_component_interfaces() {
+        let i = ComponentInterfaces::of_component(&component("service")).unwrap();
+        assert!(i.exports.contains(&"test:hello/greet@0.1.0".to_string()));
         assert!(
-            Manifest::parse(
-                "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\ncomponent=\"../x.wasm\""
-            )
-            .is_err()
+            i.exports
+                .contains(&"noxerve:agent/lifecycle@0.1.0".to_string())
         );
-        assert!(
-            Manifest::parse("[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\nbogus=1").is_err()
+        assert!(i.imports.contains(&"noxerve:agent/node@0.1.0".to_string()));
+    }
+
+    #[test]
+    fn pack_refuses_what_the_manifest_does_not_declare() {
+        let out = tempfile::tempdir().unwrap();
+        let no_exports = MANIFEST_TEXT.replace("exports = [\"test:hello/greet@0.1.0\"]", "");
+        let err = pack(source(&no_exports, "service").path(), out.path()).unwrap_err();
+        assert!(err.to_string().contains("does not declare"), "{err}");
+
+        let err = pack(
+            source(MANIFEST_TEXT, "service-using-other").path(),
+            out.path(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("test:hello/other@0.1.0"), "{err}");
+
+        let with_import = MANIFEST_TEXT.replace(
+            "[interfaces]",
+            "[interfaces]\nimports = [\"test:hello/other@0.1.0\"]",
         );
+        pack(
+            source(&with_import, "service-using-other").path(),
+            out.path(),
+        )
+        .unwrap();
+
+        let err = pack(source(MANIFEST_TEXT, "bare").path(), out.path()).unwrap_err();
+        assert!(err.to_string().contains("service-worker"), "{err}");
     }
 
     #[test]
     fn pack_inspect_unpack_roundtrip() {
-        let src = source();
+        let src = source(MANIFEST_TEXT, "service");
         let out = tempfile::tempdir().unwrap();
         let pkg = pack(src.path(), out.path()).unwrap();
         let info = inspect(&pkg).unwrap();
         assert_eq!(
             info.files,
             vec!["assets/img/logo.txt", "manifest.toml", "service.wasm"]
+        );
+        assert!(
+            info.interfaces
+                .exports
+                .contains(&"test:hello/greet@0.1.0".to_string())
         );
 
         let dest = tempfile::tempdir().unwrap();
@@ -394,7 +637,7 @@ replicas = 3
 
     #[test]
     fn packing_is_reproducible() {
-        let src = source();
+        let src = source(MANIFEST_TEXT, "service");
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let da = inspect(&pack(src.path(), a.path()).unwrap())

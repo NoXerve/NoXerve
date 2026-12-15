@@ -19,15 +19,24 @@ The archive is a tar stream compressed with zstd (level 19). Packing is **reprod
 id = "org.noxerve.example.hello"       # reverse-DNS; letters, digits, . - _
 name = "Hello"
 version = "0.1.0"
-description = "Echoes calls and hands out a callable greeter."
-world = "noxerve:agent/service-worker@0.1.0"   # default
-component = "service.wasm"                      # default
+description = "Echoes text, opens greeting sessions and hands out a callable greeter."
+world = "example:hello/service@0.1.0"   # the service's own world; it includes
+                                        # noxerve:agent/service-worker@0.1.0
+component = "service.wasm"              # default
+
+[interfaces]            # the API, declared; checked against the component
+exports = ["example:hello/greet@0.1.0"]      # what activities may import
+imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its permissions
+
+[state.visitors]        # replicated state, opened in code by name
+kind = "map"            # map | register (counter, set, lock, queue planned)
+key = "room-id"         # optional placement key for related work
 
 [capabilities]          # all default to "denied"
-services = ["org.noxerve.log"]    # services this one may open sessions to
 network = ["api.example.com:443"] # outside destinations
 storage = true                    # private per-worker storage
 process = false                   # spawn host processes (privileged)
+admin = false                     # manage the node: install, describe, call anything (NoxShell)
 
 [workers]
 min = 1          # default 1
@@ -39,6 +48,17 @@ memory-mb = 64   # per worker, default 64
 ```
 
 Unknown keys are rejected, so typos fail loudly.
+
+### Interfaces are checked, not trusted
+
+A WebAssembly component carries the WIT of everything it imports and exports. `noxerve pack` reads it and refuses the package unless:
+
+- the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:agent/service-worker`);
+- its own exports are exactly `[interfaces].exports`;
+- every interface it imports from another service is in `[interfaces].imports`;
+- it imports `wasi:sockets` only with `[capabilities].network`.
+
+`noxerve inspect` prints the same lists, so what a package can do is visible before it is installed.
 
 ### Capabilities
 
@@ -61,5 +81,5 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 
 - **Declarative install**: a deployment file lists the packages to run, pinned by content hash in a lock file; every node converges on it, Nix style. Anyone can host packages: sources are plain URLs, directories or other nodes, and the hash makes the source irrelevant to trust.
 - **Signatures**: an ed25519 signature over the archive digest, checked on install.
-- **Dependencies**: `[capabilities].services` doubles as the dependency list; the installer will fetch missing base services.
+- **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
 - **Distribution between runtimes**: a runtime installing a package fetches it from peers that already have it, located by placement on the package digest.

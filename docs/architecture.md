@@ -8,7 +8,7 @@
 
 - hosts workers of any number of services in wasmtime, each sandboxed with the limits and capabilities its manifest grants;
 - connects peer-to-peer to the other runtimes of the deployment, one encrypted connection per pair of machines, multiplexed;
-- implements the `noxerve:agent` WIT interfaces that services import: worker sockets, scopes, groups, replicated variables, activity sessions, logging;
+- implements the `noxerve:agent` WIT interfaces that services import (node information, peer calls, replicated state, dynamic calls, logging) and routes calls to every service's own declared interfaces;
 - keeps the NoxDataType import/export tables, so a callable created on one machine can be invoked from any other;
 - computes placement and agrees on membership with the other runtimes;
 - installs, starts, stops and scales service packages.
@@ -17,23 +17,36 @@ There is no third layer. No machine runs a scheduler, a registry or a broker. Th
 
 ## The WIT boundary
 
-[`wit/noxerve.wit`](../wit/noxerve.wit) is the contract. A service is built against the world `noxerve:agent/service-worker@0.1.0`:
+Every service has two contracts, both in WIT:
+
+1. **Its own interfaces**, declared in its own WIT package and listed in `manifest.toml`. This is its API: typed functions and sessions (resources). Activities import them and get typed proxies. See [`examples/hello/wit/hello.wit`](../examples/hello/wit/hello.wit).
+2. **The platform**, [`wit/noxerve.wit`](../wit/noxerve.wit). The service's world includes `noxerve:agent/service-worker@0.1.0`:
 
 | Imported by the service | Purpose |
 |---|---|
-| `worker` | `my-id`, `peers`, `place`; `worker-socket` (one-to-one), `scope` (one-to-many), `group` and `variable` (replicated state) |
-| `activity` | `session`: call another service as a client |
+| `node` | `my-id`, `peers`, `place` |
+| `peer` | `call` one peer, `broadcast` to all, by `interface.function` |
+| `state` | `store`: the replicated objects declared under `[state.<name>]` |
+| `dynamic` | `describe`, `call` and `session` by name with NoxDataType values, for shells and gateways |
 | `log` | structured logging |
 | `types` | `payload`, `callable`, `error` |
 
 | Exported by the service | Purpose |
 |---|---|
-| `service.start` / `stop` | lifecycle |
-| `service.handle-call` | a function was called by an activity or another worker |
-| `service.invoke-callable` | someone invoked a callable this worker created |
-| `service.drop-callable` | the last handle to a callable is gone |
+| `lifecycle.start` / `stop` | lifecycle |
+| `callables.invoke` | someone invoked an untyped callable this worker created |
+| `callables.drop` | the last handle to such a callable is gone |
+| its own interfaces | everything activities call |
 
-Because the contract is WIT, the same service can be written in any language with Component Model tooling, and the runtime does not know or care which one.
+```wit
+world service {
+    include noxerve:agent/service-worker@0.1.0;
+    export greet;                        // example:hello/greet
+    // import example:chat/chat@1.0.0;   // another service it uses
+}
+```
+
+Because the contracts are WIT, a service can be written in any language with Component Model tooling, and a client in another language calls it with compile-time-checked types. The runtime does not know or care which language either uses. A component carries the WIT of everything it imports and exports, so `noxerve inspect` reads it back, and `noxerve pack` refuses a component that exports or imports anything the manifest does not declare.
 
 ## How a call travels
 
@@ -41,12 +54,13 @@ A worker of service A on machine 1 calls a function on a worker of service B on 
 
 ```text
 A (wasm) ──WIT──► runtime 1 ══ QUIC stream ══► runtime 2 ──WIT──► B (wasm)
-             session.call                          service.handle-call
+        import example:kv/store            export example:kv/store
+             store.put(k, v)                      store.put(k, v)
 ```
 
-1. A calls `session.call("put", payload)` through the `activity` interface.
-2. Runtime 1 finds B's worker for this session (placement, see [placement.md](placement.md)), encodes the payload, and exports any callables in it into its table for runtime 2.
-3. Runtime 2 imports those callables as proxies and calls B's `handle-call`.
+1. A calls `put` on the typed proxy of `example:kv/store`, an interface A imports and B exports.
+2. Runtime 1 picks B's worker (placement, see [placement.md](placement.md); a session stays with the worker that opened it), encodes the arguments, and exports any callables or handles in them into its table for runtime 2.
+3. Runtime 2 imports those as proxies and calls B's export with the decoded arguments.
 4. The result travels back the same way.
 
 If both workers are on the same machine, the runtime delivers the call in memory.

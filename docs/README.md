@@ -3,7 +3,7 @@
 | Document | What it covers |
 |---|---|
 | [architecture.md](architecture.md) | The runtime, services and workers, the WIT boundary, how a call travels |
-| [concepts.md](concepts.md) | Every term: worker, service, activity, socket, scope, group, variable, NoxDataType, view |
+| [concepts.md](concepts.md) | Every term: service, worker, interface, activity, session, peer call, state, NoxDataType, view |
 | [placement.md](placement.md) | Coordinator-free placement, membership views, the rotating master group |
 | [replication.md](replication.md) | Epoch-fenced quorum records, migrating ownership |
 | [datatype.md](datatype.md) | Callable values across machines and languages |

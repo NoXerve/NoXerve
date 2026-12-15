@@ -71,6 +71,25 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             println!("{} {} ({})", s.id, s.version, s.name);
             println!("world:  {}", s.world);
             println!("digest: blake3:{}", info.digest);
+            println!("exports:");
+            for e in &info.interfaces.exports {
+                println!("  {e}");
+            }
+            println!("imports:");
+            for i in &info.interfaces.imports {
+                println!("  {i}");
+            }
+            if !info.manifest.state.is_empty() {
+                println!("state:");
+                for (name, st) in &info.manifest.state {
+                    let key = st
+                        .key
+                        .as_deref()
+                        .map(|k| format!(", key {k}"))
+                        .unwrap_or_default();
+                    println!("  {name} ({:?}{key})", st.kind);
+                }
+            }
             println!("files:");
             for f in &info.files {
                 println!("  {f}");

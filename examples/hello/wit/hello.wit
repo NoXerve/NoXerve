@@ -1,0 +1,39 @@
+/// The hello example's own API. Activities import `example:hello/greet` and
+/// get typed proxies; the node routes their calls to a worker of this service.
+package example:hello@0.1.0;
+
+interface greet {
+    use noxerve:agent/types@0.1.0.{worker-id, callable};
+
+    /// Who answered a call.
+    record whoami-info {
+        worker: worker-id,
+        peers: list<worker-id>,
+    }
+
+    /// Returns `text` unchanged.
+    echo: func(text: string) -> string;
+
+    /// This worker's id and its peers.
+    whoami: func() -> whoami-info;
+
+    /// An untyped callable that greets from this worker. It can be stored in
+    /// replicated state and invoked later from anywhere.
+    greeter: func() -> callable;
+
+    /// A Session: one per connected activity, holding per-connection state.
+    resource session {
+        /// Opens a session for `name`. Refuses an empty name: opening a
+        /// session is where a service checks who is connecting.
+        constructor(name: string) -> result<session, string>;
+        /// Greets the session's name and counts the greetings.
+        greet: func() -> string;
+        /// How many times `greet` was called in this session.
+        count: func() -> u32;
+    }
+}
+
+world service {
+    include noxerve:agent/service-worker@0.1.0;
+    export greet;
+}
