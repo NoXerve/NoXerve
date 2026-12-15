@@ -57,6 +57,7 @@ Next is networking between workers, starting with the workers on one node.
 
 - [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
 - [ ] `health` and `drain` lifecycle exports; `pack` requires them
+- [ ] Call hints in the manifest (`read-only`, `idempotent`, `destructive` per function): the SDK retries only idempotent calls, and shells and AI tools show the hints
 - [ ] Routing fenced by the serving epoch: new calls go only to workers of the serving version
 - [ ] Supervision handoff: a new init service takes over a node's running worker processes without restarting them
 - [ ] `[workers] surge` capacity
