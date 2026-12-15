@@ -16,7 +16,14 @@ on:
     paths-ignore: ["**.md", "docs/**", "LICENSE", ".gitignore"]
   pull_request:
     paths-ignore: ["**.md", "docs/**", "LICENSE", ".gitignore"]
+  # Nightly: the scale checks at 10,000 nodes.
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      nodes:
+        description: Nodes for the scale checks
+        default: "1000"
 
 # A newer push to the same branch cancels the run it replaces.
 concurrency:
@@ -94,3 +101,30 @@ jobs:
           path: dist/*.nox
           if-no-files-found: error
           retention-days: 14
+
+  scale:
+    name: Scale checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: scale
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Simulate a deployment
+        env:
+          NODES: ${{ github.event_name == 'schedule' && '10000' || inputs.nodes || '1000' }}
+        # CI runners are slower and noisier than a workstation; the time
+        # limits are doubled there. Distribution limits are not relaxed.
+        run: >
+          cargo run --release --locked -p noxerve-sim --
+          --nodes "$NODES" --keys 100000 --time-factor 2
+          --summary "$GITHUB_STEP_SUMMARY" --json scale.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scale-${{ github.run_number }}
+          path: scale.json
+          retention-days: 90

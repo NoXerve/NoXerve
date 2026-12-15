@@ -1,0 +1,94 @@
+# Zero center
+
+NoXerve has no core and no center. This document states the rule, the tools that make it possible, and the limits that physics and theory put on it.
+
+## The rule
+
+- **No node, process or committee is special**, by configuration or by code. Every node runs the same program with the same settings schema.
+- **No role is held by a single process.** Anything that would be a "master" elsewhere is either computed by every node or spread over a replica set.
+- **No single failure, and no failure of a minority, may block the system.**
+- **A leader may appear only as an optional speed-up**, never as a requirement for correctness. If it disappears, any other replica can carry on.
+
+The prototype planned a rotating master group (the Random Dynamic Master Group). It is not part of this design. See [history.md](history.md) for why it was dropped.
+
+## The coordination ladder
+
+Different state needs different amounts of agreement. NoXerve always uses the **weakest form that is correct** for the job, because every step up costs messages, latency and availability.
+
+| Level | Form | Messages | Works on the minority side of a partition | Used for |
+|---|---|---|---|---|
+| 1 | **Computed** | none | yes | placement, replica sets, which worker handles a key |
+| 2 | **Coordination-free** (CRDTs) | gossip, in the background | yes | state kind `map` (last writer wins per key); later `counter`, `set` |
+| 3 | **Leaderless quorum** | one or two round trips to a majority | no | state kind `register` |
+| 4 | **Leaderless consensus** | a consensus round on a majority | no | state kinds `lock` and `queue` (planned) |
+
+```mermaid
+flowchart TD
+    q1{"Can every node compute<br/>the answer from shared inputs?"}
+    q2{"Can concurrent updates<br/>be merged afterwards?"}
+    q3{"Is it only read and write<br/>of a value?"}
+    l1["Level 1: computed<br/>(rendezvous placement)"]
+    l2["Level 2: coordination-free<br/>(CRDT: map, counter, set)"]
+    l3["Level 3: leaderless quorum<br/>(register)"]
+    l4["Level 4: leaderless consensus<br/>(lock, queue)"]
+    q1 -- yes --> l1
+    q1 -- no --> q2
+    q2 -- yes --> l2
+    q2 -- no --> q3
+    q3 -- yes --> l3
+    q3 -- "no: exclusion or order" --> l4
+```
+
+**Level 1: computed.** When every node can work out the answer from inputs it already has (the deployment salt, the membership view, the node profiles), it does not ask anyone. Rendezvous placement is the main example. See [placement.md](placement.md).
+
+**Level 2: coordination-free.** A CRDT (conflict-free replicated data type) accepts writes on any replica and merges replicas in any order to the same result. A `map` entry carries a tag of (logical timestamp, writer id); on merge, the higher tag wins. The timestamp is a logical clock, never a synchronized wall clock (see [platform.md](platform.md)).
+
+**Level 3: leaderless quorum.** A `register` gives linearizable reads and writes without a leader, as in the ABD algorithm (Attiya, Bar-Noy and Dolev, 1995). A write asks a majority for the highest tag, then stores the value with a higher (timestamp, writer) tag on a majority. A read collects a majority, takes the highest tag, and writes it back to a majority before it returns, so a later read cannot see an older value.
+
+**Level 4: leaderless consensus.** Locks and queues need every replica to agree on one order of operations. This needs consensus. NoXerve will use a leaderless protocol (EPaxos and CASPaxos are candidates), so that any replica can propose. This is planned, not built.
+
+See [replication.md](replication.md) for the state kinds and the checks the code already enforces.
+
+## What physics allows
+
+Some limits are not design choices:
+
+- **Strong agreement needs a reachable majority.** Locks, compare-and-set and linearizable registers (levels 3 and 4) need a majority of their replicas. This follows from FLP (Fischer, Lynch and Paterson, 1985) and CAP (Brewer 2000; Gilbert and Lynch 2002). During a partition, the minority side cannot take a lock. It can still do levels 1 and 2: compute placement and read and write `map` entries, which merge when the partition heals.
+- **Strong agreement needs at least three voters.** With two nodes, neither can tell a dead peer from a broken link, so neither can safely decide alone. A deployment that wants locks or registers should have three or more nodes that hold replicated state.
+- **Consensus cannot guarantee progress in every schedule** (FLP). NoXerve keeps safety always and uses timeouts and randomized retries for progress, as every practical protocol does.
+
+## Membership without a coordinator
+
+Membership is planned as **SWIM-style gossip** (Das, Gupta and Motivala, 2002):
+
+- Each node probes a few random peers at a time. If a peer does not answer, it asks a few others to probe it indirectly.
+- A peer that still does not answer becomes **suspected**. Suspicion and confirmation are piggybacked on ordinary gossip messages. A suspected node that is alive refutes the suspicion with a higher incarnation number.
+- A node **joins through any reachable peer**, presenting an admission credential (see [security.md](security.md)). No peer is a designated entry point.
+- **Views are versioned.** Messages that depend on placement carry the sender's view version, so two nodes can tell when they disagree, and gossip brings the older one up to date.
+
+Gossip means two nodes may briefly hold different views. Rendezvous placement tolerates that: only keys whose top-ranked nodes include a disputed member can be placed differently. Every other key gets the same answer on both nodes. See [placement.md](placement.md).
+
+## Rules that follow
+
+**Static stability.** A node that is cut off keeps working on what it has. Its workers keep running, it keeps serving local and `map` state, and it keeps answering from its last view. Only operations that need a majority wait or fail with `unavailable`. Nothing shuts down because a peer is gone.
+
+**The log carries the fact; a call only wakes the reader.** No state that must not be lost travels only inside a call. To hand work to another worker, write it into declared state (a `map` entry, later a `queue`), then call the worker to tell it to look. If the call is lost, the reader still finds the work the next time it reads.
+
+**Fencing tokens on every lease and lock.** Every lease or lock carries an epoch that increases each time it changes hands. A replica or resource refuses a request with an older epoch than one it has already seen. A holder that was paused or cut off and still believes it holds the lock is stopped this way. The code calls this tag `Stamp` (see [replication.md](replication.md)).
+
+## What "center" does not mean
+
+The machine's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one machine, not a center of the network. Zero center is about the deployment. No machine in it is needed by the others.
+
+## Status
+
+| Piece | State |
+|---|---|
+| Computed placement, with node profiles, needs, weights and sites | built: [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs) |
+| Quorum checks (`2w > n`, `r + w > n`) and stamp fencing | built: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
+| State kinds declared in the manifest | built: parsed and checked by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) |
+| Gossip membership | planned (milestone 2) |
+| `map` and `register` replication | planned (milestone 2) |
+| `counter`, `set`, `lock`, `queue` | planned (later) |
+
+Prior art: SWIM (2002), CRDTs (Shapiro et al., 2011), ABD (1995), EPaxos (2013), CASPaxos (2018), fencing tokens as described by Kleppmann (2016), static stability as described in the AWS Builders' Library.
