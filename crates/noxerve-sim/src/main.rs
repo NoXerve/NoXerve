@@ -6,21 +6,31 @@
 //! status 1, so CI catches regressions. Results are printed as Markdown and
 //! can be written as JSON.
 //!
-//! Scenarios so far cover placement. Membership, routing and state will add
+//! Scenarios cover placement and membership. Routing and state will add
 //! their own as they are built.
 
 use clap::Parser;
+use noxerve_membership::Rng;
+use noxerve_membership::sim::{NetConfig, Sim};
 use noxerve_placement::{ClusterSalt, Needs, Profile, View, WorkerId, place, place_on};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(about = "Scale checks for NoXerve placement")]
+#[command(about = "Scale checks for NoXerve placement and membership")]
 struct Args {
     /// Number of simulated nodes.
     #[arg(long, default_value_t = 1000)]
     nodes: u64,
+    /// Members in the membership scenario, one worker per node [default:
+    /// --nodes, at most 1000: every member holds the full list, so the
+    /// simulation needs memory and time in proportion to the square].
+    #[arg(long)]
+    members: Option<u64>,
+    /// Seed of the simulated network.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
     /// Number of keys to place.
     #[arg(long, default_value_t = 100_000)]
     keys: u32,
@@ -105,8 +115,11 @@ impl Report {
 
     fn markdown(&self, args: &Args) -> String {
         let mut s = format!(
-            "### Scale checks: {} nodes, {} keys, {} replicas\n\n| Scenario | Metric | Value | Limit | |\n|---|---|---|---|---|\n",
-            args.nodes, args.keys, args.replicas
+            "### Scale checks: {} nodes, {} keys, {} replicas, {} members\n\n| Scenario | Metric | Value | Limit | |\n|---|---|---|---|---|\n",
+            args.nodes,
+            args.keys,
+            args.replicas,
+            args.members()
         );
         for c in &self.checks {
             let mark = match (c.limit, c.passed()) {
@@ -140,12 +153,19 @@ impl Report {
             })
             .collect();
         format!(
-            "{{\"nodes\":{},\"keys\":{},\"replicas\":{},\"checks\":[{}]}}\n",
+            "{{\"nodes\":{},\"keys\":{},\"replicas\":{},\"members\":{},\"checks\":[{}]}}\n",
             args.nodes,
             args.keys,
             args.replicas,
+            args.members(),
             items.join(",")
         )
+    }
+}
+
+impl Args {
+    fn members(&self) -> u64 {
+        self.members.unwrap_or(self.nodes.min(1000))
     }
 }
 
@@ -384,14 +404,127 @@ fn weights_and_needs(args: &Args, r: &mut Report) {
     );
 }
 
+/// Membership on a simulated network: every member joins through a random
+/// member that is already in, one crashes, then 10% of all messages are
+/// lost. Times are virtual (one protocol period is 1 s); only "run time"
+/// at the end is wall-clock time.
+fn membership(args: &Args, r: &mut Report) {
+    const S: &str = "membership";
+    let n = args.members();
+    let start = Instant::now();
+    let config = noxerve_membership::Config::default();
+    let period = config.probe_interval;
+    let mut sim = Sim::new(args.seed, NetConfig::default());
+    for id in 0..n {
+        sim.add(id, config.clone());
+    }
+    sim.start(0, vec![]);
+    let mut rng = Rng::new(args.seed);
+    let gap = Duration::from_millis(20);
+    for id in 1..n {
+        sim.run_for(gap);
+        sim.start(id, vec![Sim::addr(rng.below(id))]);
+    }
+    // Convergence: every member's view lists exactly every member.
+    let limit = period * 120;
+    let converged = sim.run_until_true(limit, period / 2, Sim::converged);
+    r.add(
+        S,
+        format!(
+            "{n} joins, one every {} ms: views converge after the last join",
+            gap.as_millis()
+        ),
+        converged.unwrap_or(limit + period).as_secs_f64(),
+        "s",
+        Limit::AtMost(60.0),
+    );
+
+    // Load in a steady cluster.
+    let periods = 30;
+    let before = sim.stats().clone();
+    sim.run_for(period * periods);
+    let per_member = |now: u64, then: u64| (now - then) as f64 / (n * periods as u64) as f64;
+    r.add(
+        S,
+        "messages per member per period",
+        per_member(sim.stats().messages, before.messages),
+        "",
+        Limit::AtMost(3.0),
+    );
+    r.add(
+        S,
+        "bytes per member per period, right after the joins",
+        per_member(sim.stats().bytes, before.bytes),
+        "B",
+        Limit::Report,
+    );
+
+    // One member crashes.
+    let victim = rng.below(n);
+    sim.crash(victim);
+    // Bound: two periods to the first failed probe, the shortest suspicion
+    // timeout (a crashed member is soon confirmed by many), then
+    // 4 × ceil(log10 n) periods for the verdict to reach everyone.
+    let spread = 4 * (n as f64).log10().ceil() as u32;
+    let bound = config.suspicion_timeout(n as usize) + period * (2 + spread);
+    let detected = sim.run_until_true(bound, period / 10, |s| s.all_dropped(victim));
+    r.add(
+        S,
+        "a crash: detected by every member after",
+        detected.unwrap_or(bound + period).as_secs_f64(),
+        "s",
+        Limit::AtMost(bound.as_secs_f64()),
+    );
+
+    // 10% of all messages are lost.
+    let periods = 60;
+    sim.set_loss(0.10);
+    let before = sim.stats().clone();
+    sim.run_for(period * periods);
+    let after = sim.stats();
+    r.add(
+        S,
+        format!("10% loss, {periods} periods: members wrongly declared dead"),
+        (after.false_deaths - before.false_deaths) as f64,
+        "",
+        Limit::AtMost(0.0),
+    );
+    r.add(
+        S,
+        "10% loss: wrong suspicions per member per period",
+        (after.false_suspicions - before.false_suspicions) as f64
+            / ((n - 1) * u64::from(periods)) as f64,
+        "",
+        Limit::Report,
+    );
+    r.add(
+        S,
+        "10% loss: messages per member per period",
+        (after.messages - before.messages) as f64 / ((n - 1) * u64::from(periods)) as f64,
+        "",
+        // A lost ping or ack costs up to 12 more messages (ping-req, the
+        // helpers' pings and acks, forwarded acks): about 2 + 0.19 × 12.
+        Limit::AtMost(5.0),
+    );
+    r.add(
+        S,
+        "run time (wall clock)",
+        start.elapsed().as_secs_f64(),
+        "s",
+        Limit::AtMost(30.0 * (n as f64 / 1000.0).powi(2).max(1.0) * args.time_factor),
+    );
+}
+
 fn main() {
     let args = Args::parse();
     assert!(args.nodes >= 10, "use at least 10 nodes");
+    assert!(args.members() >= 10, "use at least 10 members");
     let mut report = Report { checks: Vec::new() };
     let start = Instant::now();
     load_balance(&args, &mut report);
     churn(&args, &mut report);
     weights_and_needs(&args, &mut report);
+    membership(&args, &mut report);
     report.add(
         "total",
         "run time",
