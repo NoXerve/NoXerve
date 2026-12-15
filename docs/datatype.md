@@ -8,7 +8,7 @@ NoxDataType (called NSDT, *NoXerve Supported Data Type*, in the prototype) is ho
 - **Pass it** to another worker, on another machine, in another language.
 - **Nest it** inside lists, maps and other callables' results.
 - **Store it** in replicated state, so it outlives the call that created it.
-- **Invoke it** from anywhere. The runtime routes the call back to the worker that created it.
+- **Invoke it** from anywhere. The nodes route the call back to the worker that created it.
 
 The 2020 report's example, a callable that hands back another callable:
 
@@ -45,8 +45,8 @@ Callables follow **object-capability RPC** (E's CapTP, Cap'n Proto, OCapN) rathe
 | Concern | Rule |
 |---|---|
 | Ownership | A callable always belongs to the worker that created it (`callable(local-id)`). |
-| Tables | Each runtime keeps, per peer, an **export table** (callables it lends) and an **import table** (callables it borrows). |
-| Invocation | Calling an imported callable sends the call to the exporting runtime, which calls the owner's `callables.invoke(local-id, args)`. |
+| Tables | Each node keeps, per peer, an **export table** (callables its worker lends) and an **import table** (callables it borrows). |
+| Invocation | Calling an imported callable sends the call to the exporting node, which calls its worker's `callables.invoke(local-id, args)`. |
 | Third parties | When A passes B's callable to C, the first version proxies through A. Direct handoff (C talks to B) comes later; it is hard enough that Cap'n Proto shipped 1.0 without it. |
 | Release | When no table anywhere holds a callable, the owner's `drop-callable(local-id)` runs. |
 | Owner gone | Calls fail with `unavailable`. A callable stored in replicated state survives the state's replicas, but not its owner. Services that need durable behaviour should store data and re-create callables. |

@@ -1,51 +1,67 @@
 # Roadmap
 
-Priorities follow the prior-art survey: build the part that is new (the capability layer) on mechanisms that are known to work.
+Priorities follow the prior-art survey: build the part that is new (the capability layer) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
 
 ## Done
 
 - [x] Cargo workspace and the `noxerve:agent@0.1.0` WIT world (validated in tests)
-- [x] `noxerve-placement`: rendezvous placement, views with epochs, rotating master schedule
+- [x] `noxerve-placement`: rendezvous placement, views with epochs
+- [x] `noxerve-placement`: node profiles and needs, weighted rendezvous in fixed-point arithmetic, `prefer_site`
 - [x] `noxerve-replication`: stamps, strict quorum checks, stale-write fencing, freshest read
 - [x] `noxerve-datatype`: CBOR values with a callable table, nested callables
 - [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
+- [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `pack`
+- [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
+- [x] Settings: the machine profile in `[node]`, `[links.quic]`, link-qualified `join` addresses (parsed; not yet used)
 - [x] `noxerve` CLI: `pack`, `inspect`, `place`
-- [x] `examples/hello`: a service written against the WIT world
+- [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
+- [x] CI: format, clippy and tests on Linux, macOS and Windows
 
-## Milestone 1: one machine
+## M1: one machine
 
-- [ ] Host services in wasmtime (component model, `service-worker` world)
-- [ ] Install, start, stop packages from `.nox`
-- [ ] Enforce manifest capabilities and memory limits
-- [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` and `[state]` in the manifest, checked by `pack`
-- [ ] Route typed calls, sessions and peer calls between local workers (in memory)
-- [ ] Callable tables within one runtime; `callables.invoke` and `callables.drop`
-- [ ] Build the hello example to `wasm32-wasip2` in CI
+- [ ] A node process that runs one worker in wasmtime (component model, `service-worker` world)
+- [ ] Enforce manifest capabilities, storage spaces and memory limits
+- [ ] Unix-socket link between nodes on one machine
+- [ ] Route typed calls, sessions and peer calls between those nodes
+- [ ] Callable tables; `callables.invoke` and `callables.drop`
+- [ ] Compiled-component cache on disk, shared by the nodes of one machine
+- [ ] CLI: `noxerve run` starts a node (today it parses settings and stops with "not implemented"), `install`, `call`
+- [ ] NoxShell: a service with the `admin` capability that describes and calls services by name
 
-## Milestone 2: many machines
+## M2: many nodes
 
-- [ ] `noxerve-net`: QUIC with mutual TLS 1.3, one connection per peer, multiplexed streams
-- [ ] Join credentials and view changes agreed by the master group
-- [ ] Cross-runtime calls and callable import/export tables (proxying; no third-party handoff yet)
-- [ ] Failure domains in settings and replica placement
+- [ ] QUIC link driver with mutual TLS 1.3
+- [ ] Gossip membership (SWIM style): probing, suspicion, join through any peer with an admission credential, versioned views
+- [ ] Placement wired to machine profiles and service needs
+- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the host of a per-host service (this host, a named host, or by key)
+- [ ] The `noxerve:agent/process` interface, granted with `[capabilities].process`
+- [ ] NoxHost: starts and stops node processes as placement assigns them, keeps the local package store, reports the machine's profile and health, answers local discovery
+- [ ] Routing calls, sessions and callables between nodes (proxying; no third-party handoff yet)
+- [ ] Worker-native services: the `workers` interface (`spawn(where, count, args)`, `stop`, `list`), respecting `[workers] max`
+- [ ] State kind `map` (CRDT, last writer wins per key)
+- [ ] State kind `register` (leaderless quorum, ABD)
+- [ ] End-to-end test with three machines
 
-## Milestone 3: replicated state
+## M3: declarative install
 
-- [ ] Per-group replication with an embedded Raft
-- [ ] `variable` with migrating ownership, hysteresis and a home node
-- [ ] Locker and queues (the prototype's LockerScope and QueueScope)
-- [ ] Callables stored in variables
-
-## Milestone 4: ecosystem
-
-- [ ] Package signatures (ed25519) and peer-to-peer package distribution
-- [ ] Base services: NoxFile, NoxLogging, NoxShell (with the `process` capability), NoxDatabase
-- [ ] SDK helpers for Rust, then Go, Python and JavaScript service authors
-- [ ] Optional OCI publishing of packages
+- [ ] `deployment.toml` listing the services to run, and `deployment.lock` pinning each package by BLAKE3 hash
+- [ ] Generations with rollback
+- [ ] Self-hostable sources: any URL, a folder, or other nodes
+- [ ] Every node converges on the deployment, with no control plane
+- [ ] Package signatures (ed25519)
 
 ## Later
 
-- [ ] Recursive groups ("worker shoaling"), following Astrolabe's zones
+- [ ] State kinds `counter` and `set` (CRDTs), `lock` and `queue` (leaderless consensus with fencing tokens)
+- [ ] Replica placement spread across sites and failure domains
+- [ ] Fast paths: a shared-memory link between nodes on one machine, co-location by placement key
+- [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the core where needed
+- [ ] UI services
+- [ ] SDK helpers in more languages: Rust first, then Go, Python and JavaScript
+- [ ] Base services: NoxFile, NoxLogging, NoxDatabase
+- [ ] Home-lab deployment: packaging and a guide for a few machines at home
 - [ ] Direct third-party handoff of callables
 - [ ] WASI 0.3 streams for yielding data (the prototype's `startYielding`)
-- [ ] A browser activity library
+- [ ] Recursive groups ("worker shoaling"), following Astrolabe's zones
+- [ ] Optional OCI publishing of packages
+- [ ] Embedded nodes (see [platform.md](platform.md)); a possibility, not yet designed

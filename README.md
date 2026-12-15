@@ -10,21 +10,22 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: rewrite in progress.** This is the Rust rewrite. The placement, replication, NoxDataType and package crates work and are tested; the runtime that hosts WebAssembly services is a skeleton. The original Node.js prototype (2019–2021) is preserved under the [`legacy-nodejs`](https://github.com/NoXerve/NoXerve/tree/legacy-nodejs) tag. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: rewrite in progress.** This is the Rust rewrite. The placement, replication, NoxDataType and package crates work and are tested; the node, the process that runs a WebAssembly worker, is a skeleton. The original Node.js prototype (2019–2021) is preserved under the [`legacy-nodejs`](https://github.com/NoXerve/NoXerve/tree/legacy-nodejs) tag. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What NoXerve is
 
-NoXerve runs **installable services across a cluster of machines**, with no control plane:
+NoXerve runs **installable services across a cluster of machines**, with no control plane and no center:
 
-- A **service** is an installable package: a WebAssembly component plus a manifest that declares what it needs and what it may do.
-- A service runs as many **workers** on many machines. They find each other and divide the work by deterministic placement.
+- A **service** is an installable package: a WebAssembly component plus a manifest that declares its interfaces, its state, what it needs from a machine and what it may do.
+- A service runs as many **workers**. Each worker runs in its own **node**: one process with the NoXerve kernel library, a WebAssembly engine and that one worker. Every worker is therefore a peer node, even next to others on the same machine.
+- Nodes find each other by gossip and divide the work by deterministic placement, which takes each machine's profile (capacity, site, features such as a GPU) into account.
 - Clients, called **activities**, reach a service through its declared interface.
+- The core is fully distributed. Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-host services (planned) that others call like any service.
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across machines.
-- Each machine runs one **NoXerve runtime**. Together the runtimes form a distributed operating system in which no node is special.
 
-Services are WebAssembly components. The contract between a service and the runtime is a [WIT](wit/noxerve.wit) interface, so a service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component.
+Services are WebAssembly components. The contract between a service and its node is a [WIT](wit/noxerve.wit) interface, so a service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component.
 
-Nothing in a deployment is provisioned as a scheduler, registry or broker. Every runtime computes the same placement from shared inputs, and the coordination roles that remain (who agrees on membership) rotate through the workers themselves. As the original project put it: *distributed not for decentralization, but for scalability and self-adoption*.
+No node, process or committee is special. Nothing is provisioned as a scheduler, registry, broker or master. Every node computes the same placement from shared inputs, and agreement uses the weakest form that is correct: computed, coordination-free (CRDTs), leaderless quorum, or leaderless consensus. As the original project put it: *distributed not for decentralization, but for scalability and self-adoption*. See [docs/zero-center.md](docs/zero-center.md).
 
 ## How it fits together
 
@@ -32,42 +33,36 @@ Nothing in a deployment is provisioned as a scheduler, registry or broker. Every
 flowchart LR
     subgraph A["Machine A"]
         direction TB
-        a1["service worker<br/>WASM component"]
-        a2["service worker<br/>WASM component"]
-        ra["NoXerve runtime<br/>Rust + wasmtime"]
-        a1 -- WIT --> ra
-        a2 -- WIT --> ra
+        a1["node<br/>worker of service X<br/>kernel + wasmtime"]
+        a2["node<br/>worker of service Y<br/>kernel + wasmtime"]
+        a1 <-- "shared memory" --> a2
     end
     subgraph B["Machine B"]
         direction TB
-        b1["service worker<br/>WASM component"]
-        rb["NoXerve runtime"]
-        b1 -- WIT --> rb
+        b1["node<br/>worker of service X<br/>kernel + wasmtime"]
     end
     subgraph C["Machine C"]
         direction TB
-        c1["service worker<br/>WASM component"]
-        rc["NoXerve runtime"]
-        c1 -- WIT --> rc
+        c1["node<br/>worker of service Y<br/>kernel + wasmtime"]
     end
-    ra <-- "QUIC + mutual TLS" --> rb
-    rb <--> rc
-    ra <--> rc
+    a1 <-- "QUIC + mutual TLS" --> b1
+    a2 <-- "QUIC" --> c1
+    b1 <-- "QUIC" --> c1
 ```
 
-Each machine runs one runtime. Services talk to it only through WIT interfaces, and runtimes talk to each other peer-to-peer. No machine is special: there is no scheduler, registry or broker.
+Each box is a node: one worker with its own kernel, identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
 
 ## Repository layout
 
 ```text
-wit/noxerve.wit           the service ⇄ runtime contract (WIT)
+wit/noxerve.wit           the service ⇄ node contract (WIT)
 crates/
-  noxerve-placement       rendezvous placement, membership views, rotating master group
-  noxerve-replication     epoch-fenced quorum records (successor of the Absence Tolerance Record)
-  noxerve-datatype            values that carry callable handles (CBOR + handle table)
+  noxerve-placement       rendezvous placement, views, machine profiles and needs
+  noxerve-replication     stamps (fencing tokens) and quorum checks
+  noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
-  noxerve-net             peer-to-peer transport interfaces (QUIC planned)
-  noxerve-runtime         the per-machine runtime (skeleton)
+  noxerve-net             peer-to-peer link interfaces (QUIC planned)
+  noxerve-runtime         the node: settings and state model (skeleton)
   noxerve-cli             the `noxerve` command
 examples/hello            a service written against the WIT interface
 docs/                     design documentation
@@ -105,21 +100,42 @@ exports = ["example:hello/greet@0.1.0"]
 imports = []            # other services' interfaces it may call
 
 [state.visitors]        # replicated state, opened in code by name
-kind = "map"
+kind = "map"            # coordination-free: last writer wins per key
+
+[needs]                 # what a machine must offer to run a worker
+at-least = { ram-mb = 512 }
 
 [workers]
 min = 2
 replicas = 3
 ```
 
+A machine's `settings.toml` states facts, never roles:
+
+```toml
+deployment-seed = "lab"
+join = ["quic://192.168.1.10:43100"]   # any member will do
+
+[node]                  # the machine's profile, used by placement
+weight = 2
+site = "home"
+features = ["gpu"]
+amounts = { ram-mb = 32000 }
+
+[links.quic]
+listen = "[::]:43100"
+```
+
 ## Documentation
 
 Start with [docs/README.md](docs/README.md). Highlights:
 
-- [Architecture](docs/architecture.md): runtime, services, workers, and how a call travels
-- [Concepts](docs/concepts.md): service, worker, interface, activity, session, peer call, state, NoxDataType
-- [Placement and membership](docs/placement.md): how workers agree on who does what without a coordinator
-- [Replication](docs/replication.md): quorum records with epochs
+- [Architecture](docs/architecture.md): nodes, workers, machines, and how a call travels
+- [Concepts](docs/concepts.md): node, service, worker, interface, activity, session, peer call, state, NoxDataType
+- [Zero center](docs/zero-center.md): no special node, and the coordination ladder
+- [Placement and membership](docs/placement.md): who does what, computed from shared inputs and machine profiles
+- [Replication](docs/replication.md): state kinds, from CRDTs to leaderless quorums
+- [Platform](docs/platform.md): what a node needs from the machine, and link drivers
 - [NoxDataType](docs/datatype.md): passing functions between machines and languages
 - [Packages](docs/packages.md): the `.nox` format and the manifest
 - [Prior art and novelty](docs/prior-art.md): what is new here and what is not

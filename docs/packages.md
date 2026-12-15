@@ -32,6 +32,10 @@ imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its
 kind = "map"            # map | register (counter, set, lock, queue planned)
 key = "room-id"         # optional placement key for related work
 
+[needs]                 # what a machine must offer to run a worker
+features = ["gpu"]
+at-least = { ram-mb = 4096 }
+
 [storage]               # the only places it may keep files; none by default
 data = { size-mb = 256 }   # /data: private to the worker, kept across restarts
 cache = { size-mb = 512 }  # /cache: private, may be emptied at any time
@@ -52,6 +56,10 @@ memory-mb = 64   # per worker, default 64
 
 Unknown keys are rejected, so typos fail loudly.
 
+`[needs]` is matched against each machine's profile (the `[node]` table of its settings). Placement only considers machines that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
+
+Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-host"` (one worker on every host whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. NoxHost, which starts the other nodes on its host, is one such service. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-core-local-edges).
+
 ### Storage: fixed places, not arbitrary paths
 
 A service never names a host path. The node mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the host's filesystem does not exist for the service.
@@ -59,12 +67,12 @@ A service never names a host path. The node mounts each declared space at a fixe
 | Path | Declared by | Lifetime | Use |
 |---|---|---|---|
 | `/assets` | the package's `assets/` | the package version; read-only | templates, models, static UI files |
-| `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
-| `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
+| `/data` | `[storage].data` | this worker on this machine, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
+| `/cache` | `[storage].cache` | until the machine needs the space | downloads, temporary files |
 
-On the host, the node keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}`), never where a service asks.
+On the host, they are kept under the machine's data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}`), never where a service asks.
 
-Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]` or in a storage service (NoxFile). Uninstalling a service deletes its spaces.
+Files are local to one machine. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]` or in a storage service (NoxFile). Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 
@@ -79,7 +87,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `n
 
 ### Capabilities
 
-Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless the runtime hands it the means, so the manifest is enforced, not advisory.
+Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its node hands it the means, so the manifest is enforced, not advisory.
 
 `process` deserves a note. The prototype's demo service, **NoxCommand**, ran shell commands on every worker (a small Ansible). That is impossible inside a sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it at install time.
 
@@ -96,7 +104,7 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 
 ## Planned
 
-- **Declarative install**: a deployment file lists the packages to run, pinned by content hash in a lock file; every node converges on it, Nix style. Anyone can host packages: sources are plain URLs, directories or other nodes, and the hash makes the source irrelevant to trust.
+- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the hash makes the source irrelevant to trust. NoxHost itself is installed, upgraded and rolled back this way; only its first start at boot comes from the OS service manager.
 - **Signatures**: an ed25519 signature over the archive digest, checked on install.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
-- **Distribution between runtimes**: a runtime installing a package fetches it from peers that already have it, located by placement on the package digest.
+- **Distribution between nodes**: a machine installing a package fetches it from peers that already have it, located by placement on the package digest. On each machine, NoxHost keeps the content-addressed package store.

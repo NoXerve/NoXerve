@@ -1,15 +1,19 @@
 # Zero center
 
-NoXerve has no core and no center. This document states the rule, the tools that make it possible, and the limits that physics and theory put on it.
+NoXerve has zero core and zero center: no node, process or group of them that the rest depends on. This document states the rule, the tools that make it possible, and the limits that physics and theory put on it.
 
 ## The rule
 
-- **No node, process or committee is special**, by configuration or by code. Every node runs the same program with the same settings schema.
+- **No node, process or committee is special**, by configuration or by code. Every node runs the same program with the same settings schema. A node is one process running one worker, so a crash takes down one worker only.
 - **No role is held by a single process.** Anything that would be a "master" elsewhere is either computed by every node or spread over a replica set.
 - **No single failure, and no failure of a minority, may block the system.**
 - **A leader may appear only as an optional speed-up**, never as a requirement for correctness. If it disappears, any other replica can carry on.
 
 The prototype planned a rotating master group (the Random Dynamic Master Group). It is not part of this design. See [history.md](history.md) for why it was dropped.
+
+## Distributed core, local edges
+
+NoXerve's core is fully distributed: nothing in it is tied to one machine. Some things cannot be distributed: a GPU, a disk, a device, a machine's processes, a legacy system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-host service, planned), and other services use it through its interface like any other service. If that host is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the core never is. See [architecture.md](architecture.md#distributed-core-local-edges).
 
 ## The coordination ladder
 
@@ -78,7 +82,7 @@ Gossip means two nodes may briefly hold different views. Rendezvous placement to
 
 ## What "center" does not mean
 
-The machine's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one machine, not a center of the network. Zero center is about the deployment. No machine in it is needed by the others.
+The machine's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one machine, not a center of the network. The same holds for NoxHost (planned), a per-host service that starts and stops node processes on its machine: no other machine depends on state it holds, and nodes that are already running keep running if it fails. Zero center is about the deployment. No machine in it is needed by the others.
 
 ## Status
 

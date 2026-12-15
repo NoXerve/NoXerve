@@ -12,7 +12,7 @@ The prototype is preserved under the [`legacy-nodejs`](https://github.com/NoXerv
 | Protocols | ~7,500 lines | Worker affairs (join, leave, handshakes), worker socket, scope, group, service/activity, NSDT, Global Deterministic Random with ACORN |
 | Worker group objects | ~600 lines | Variable (ownership moves to the last writer), Locker, sync and async queues |
 | Absence Tolerance Record | ~400 lines | Did not run: reused message codes 0x03 and 0x04, called an undefined `broadcast_record_update()`, referenced a missing `no_enough_alive_peers` code, `syncRecord` empty |
-| Random Dynamic Master Group | 0 lines | Designed in handwritten notes; the file was empty |
+| Random Dynamic Master Group | 0 lines | Designed in handwritten notes; the file was empty. Dropped in the rewrite (see below). |
 | NoxServiceSystem | ~1,400 lines | Launcher, CLI, worker affairs manager; installer, hosts manager and fundamental services manager were empty files |
 | Worker shoaling | stubs | Interfaces only, never merged (2021; tag `archive/worker-shoaling`) |
 | Python, Go, Rust, Deno agents | 0 lines | Placeholders |
@@ -35,7 +35,7 @@ From the design:
 - Services made of workers; activities as clients; service functions; worker sockets, scopes, groups.
 - Callables as data (NSDT, now [NoxDataType](datatype.md)).
 - Placement computed from a shared seed instead of asked of a scheduler.
-- A rotating, computed master group instead of a fixed controller.
+- Each worker as its own process carrying its own agent, so workers are peers. The rewrite keeps this: each worker runs in its own node.
 - Base services as ordinary services: NoxFile, NoxDatabase, NoxShell, NoxLogging, NoxAuthenticity, NoxPermission, NoxMonitor, NoxHTTP; apps such as Talksy.
 - Target hardware down to a Raspberry Pi.
 
@@ -43,16 +43,16 @@ From the design:
 
 | Prototype | Rewrite | Reason |
 |---|---|---|
-| A NoXerve Agent library inside every worker process | One runtime per machine hosting WebAssembly workers | The 2020 roadmap rejected thin wrappers as too heavy for small machines and planned one native agent per language. WebAssembly components remove that tradeoff: one runtime, services in any language. |
+| A NoXerve Agent library inside every worker process, one implementation per language (planned) | A node per worker: the kernel library, wasmtime and one WebAssembly worker | Same shape as 2020: each worker is a peer process with its own agent, and a crash takes down one worker only. The 2020 roadmap rejected thin wrappers as too heavy for small machines and planned one native agent per language. WebAssembly components remove that tradeoff: one node implementation, services in any language. An early draft of the rewrite put many workers in one shared per-machine process; it was rejected to keep crash isolation and to keep every worker a full peer. |
 | Node.js | Rust | Small footprint, no garbage-collection pauses, wasmtime is Rust |
 | Global Deterministic Random: `random(seed=T, 1..N, k)` | Rendezvous hashing over an epoch-numbered view | GDR remapped almost every key when N changed and could pick a worker twice. See [placement.md](placement.md). |
 | Each worker's own list of peers | An agreed view with an epoch | "Everyone computes the same answer" needs everyone to have the same input |
-| Absence Tolerance Record without epochs | Stamps `(epoch, sequence)`, strict quorums | Split brain after a false absence; reads that could miss writes. See [replication.md](replication.md). |
-| RDMG seed chain | Masters computed per (epoch, generation), rotation counted in a replicated log | Agreement on when to rotate and on handing over state. See [placement.md](placement.md). |
+| Absence Tolerance Record: an owner per record, without epochs | State kinds on a coordination ladder (CRDT maps, leaderless quorum registers); stamps `(epoch, sequence)` as fencing tokens; strict quorums | Split brain after a false absence; reads that could miss writes; an owner whose failure blocks writes. See [replication.md](replication.md). |
+| Random Dynamic Master Group: a rotating, computed master group that agreed on membership | Dropped. SWIM-style gossip membership; the coordination ladder for everything that needs agreement | A rotating master group is still a center. Membership changes would stop whenever the current group could not be reached, and the handover between groups needed its own agreement. Gossip needs no designated agreer, and rendezvous placement tolerates the brief disagreement gossip allows. An early draft of the rewrite kept the group (computed per epoch and generation); it was removed from the design and the code. See [zero-center.md](zero-center.md). |
 | A new "multidirectional NSDT protocol" | Object-capability semantics (CapTP, Cap'n Proto) on WIT resources | Tested semantics for tables, release and third parties. See [datatype.md](datatype.md). |
-| Homemade RSA + AES-CBC SecuredNode | QUIC with mutual TLS 1.3 | Forward secrecy and authenticated encryption. See [security.md](security.md). |
-| A tunnel and handshake per socket | One connection per machine pair, many streams | Far fewer handshakes |
-| NoxServiceSystem as one more service | Service management inside every runtime | No special service to keep alive |
+| Homemade RSA + AES-CBC SecuredNode | QUIC with mutual TLS 1.3; Noise or EDHOC on links without their own encryption | Forward secrecy and authenticated encryption. See [security.md](security.md). |
+| A tunnel and handshake per socket; WebSocket only | Link drivers; one connection per pair of nodes, many streams; shared memory between nodes on one machine | Far fewer handshakes; no transport assumed by the core. See [platform.md](platform.md). |
+| NoxServiceSystem as one more service, with a launcher | Service management in every node; NoxHost, a per-host service package, starts node processes on each machine (planned) | No special service to keep alive for the deployment; NoxHost is local to its machine and upgrades like any package |
 | `settings.json` with "worker rooms" | `settings.toml` and `.nox` packages with `manifest.toml` | Installable, reproducible service packages |
 
 ## The prior-art survey (2026)

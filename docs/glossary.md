@@ -4,9 +4,11 @@ Old names (Node.js prototype) and new names (Rust rewrite).
 
 | Prototype | Rewrite | Meaning |
 |---|---|---|
-| NoXerve Agent | NoXerve runtime | The thing that runs on each machine. The agent was a library inside each worker; the runtime hosts many workers. |
-| NoxServiceSystem (NSSystem) | the runtimes, together | Installing, starting and scaling services |
-| Worker | Worker | One instance of a service on one machine |
+| NoXerve Agent | **node** | One process per worker. The agent was a library inside each worker process; a node is the kernel library, a WebAssembly engine and one worker. |
+| (none) | runtime → **node** | Early drafts of the rewrite called the per-machine process "the runtime" and let it host many workers. That model was dropped: each worker is its own node. "Runtime" now only names the `noxerve-runtime` crate, which implements the node. |
+| NoxServiceSystem (NSSystem) | the nodes, together; NoxHost on each machine (planned) | Installing, starting and scaling services |
+| NoxServiceSystem launcher, hosts manager | NoxHost, a per-host service (planned) | Starting and stopping worker processes on a machine |
+| Worker | Worker | One instance of a service, running in its own node |
 | Service / Activity | Service / Activity | A service and a client of it |
 | `Service.define(name, fn)` / `Activity.call(name, …)` | functions of the service's own WIT interface, called through typed proxies | Service functions, declared instead of registered |
 | ServiceSocket (`ServiceOfActivity`) and ActivitySocket (`ActivityOfService`) | **Session**: a WIT `resource`, the service's end and the activity's handle | A connection with state of its own |
@@ -18,13 +20,13 @@ Old names (Node.js prototype) and new names (Rust rewrite).
 | NSDT (NoXerve Supported Data Type) | NoxDataType | Values that can contain callables |
 | Callable structure | `callable` | A function passed as a value |
 | `handleYielding` / `startYielding` | `stream<T>` in WIT (WASI 0.3); callable sinks until then | Streaming data |
-| Global Deterministic Random (GDR) | `place` (rendezvous hashing) | Deterministic placement |
+| Global Deterministic Random (GDR) | `place`, `place_on` (rendezvous hashing, weighted by machine profile) | Deterministic placement |
 | Static global random seed (4096 bytes) | Deployment seed → `ClusterSalt` | Shared input to placement |
-| Worker peers list | `View` (epoch + members) | Who exists |
-| Random Dynamic Master Group (RDMG), MGMC, MGOTTL, MGGSeed | `MasterSchedule`, `master-group-size`, rotation interval, generation | The rotating group that agrees on views |
-| Absence Tolerance Record (ATR), on-duty peer, iteration, absence challenge | Replicated record, owner, `Stamp`, epoch change | Quorum-replicated records |
-| SecuredNode | QUIC + mutual TLS | Encrypted transport |
-| Node / tunnel / interface | `noxerve-net` connection / stream | Transport |
+| Worker peers list | `View` (epoch + members), spread by gossip | Who exists |
+| Random Dynamic Master Group (RDMG), MGMC, MGOTTL, MGGSeed | dropped | A rotating master group, designed in notes but never built. Dropped because a master group is still a center: it must be reachable for membership to change. Gossip membership and the coordination ladder replace it. See [zero-center.md](zero-center.md). |
+| Absence Tolerance Record (ATR), on-duty peer, iteration, absence challenge | state kinds; `Stamp` as ordering tag and fencing token; `Quorum` checks | Replicated state without an owner per record. See [replication.md](replication.md). |
+| SecuredNode | QUIC + mutual TLS; Noise or EDHOC on links that lack encryption | Encrypted links |
+| Node / tunnel / interface (transport layer) | link driver / connection / stream | Transport. Note that "node" now means the NoXerve process, not a transport object. |
 | Worker shoaling | recursive groups (planned) | Groups of groups |
-| `settings.json` | `settings.toml` | Runtime settings |
+| `settings.json` | `settings.toml` | Settings: the machine's profile in `[node]`, links, peers to join |
 | Service manifest (`manifest.json`) | `manifest.toml` in a `.nox` | Service package |

@@ -1,6 +1,6 @@
 # Platform assumptions
 
-This document lists what NoXerve needs from the machine it runs on, and what it deliberately does not assume. The goal is a core that can run wherever a node can send a frame to a neighbour.
+This document lists what NoXerve needs from the machine it runs on, and what it deliberately does not assume. The goal is a core (the kernel library inside every node) that can run wherever a node can send a frame to a neighbour.
 
 ## What the core needs from below
 
@@ -17,7 +17,7 @@ No operating system is assumed by the core.
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. A node runs the drivers it has, and two nodes talk over any link they share.
+Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. A node runs the drivers it has, and two nodes talk over any link they share. Since every worker is its own node, two workers on the same machine also talk over a link: shared memory, with a Unix socket as the fallback.
 
 A driver declares what it provides:
 
@@ -56,14 +56,14 @@ join = ["quic://192.168.1.10:43100"]
 listen = "[::]:43100"
 ```
 
-IP addresses belong to the links that use IP, not to the core. Today only `[links.quic]` exists in the settings, and the QUIC driver itself is planned (milestone 2).
+IP addresses belong to the links that use IP, not to the core. Today only `[links.quic]` exists in the settings, and the QUIC driver itself is planned (milestone 2). Each node has its own links; how several nodes on one machine divide listening addresses is not designed yet.
 
 ## Assumptions removed from the core
 
 The core does not assume:
 
 - **filesystem paths.** Services see fixed spaces (`/data`, `/cache`, `/assets`), and the node decides where they live, or whether they exist. See [packages.md](packages.md).
-- **threads or processes.** Work is tasks on an executor.
+- **threads or processes.** Inside a node, work is tasks on an executor. On a hosted system a node is one OS process, but the core does not create threads or processes itself; starting node processes is the job of NoXerve's per-host service, NoxHost (planned, see [architecture.md](architecture.md#noxhost-planned)).
 - **DNS.** Services are found by id through the nodes; peers are found by link address or through gossip.
 - **a synchronized wall clock.** Ordering uses logical clocks and stamps; timeouts use a local monotonic clock.
 - **64-bit pointers.**
@@ -71,7 +71,7 @@ The core does not assume:
 
 ## How NoXerve ships
 
-**Supported now: hosted.** The node is an ordinary program on Linux, macOS or Windows. CI runs the tests on all three.
+**Supported now: hosted.** A node is an ordinary process on Linux, macOS or Windows, one per worker. CI runs the tests on all three. Running one engine per worker costs memory; compiled components are cached on disk and shared between processes through the OS page cache.
 
 **Future possibilities, not planned work:**
 
@@ -79,11 +79,11 @@ The core does not assume:
 - a unikernel build;
 - bare-metal and embedded builds.
 
-The machine's own kernel handling interrupts, devices and scheduling is fine. It is local to one machine, not a center of the network.
+The machine's own kernel handling interrupts, devices and scheduling is fine. So is the OS service manager (systemd, launchd) starting NoxHost's node at boot. Both are local to one machine, not a center of the network.
 
 ## Small devices
 
-Two further node profiles are kept in mind but not designed: **Embedded**, a node on a microcontroller that hosts a few small workers, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the core should rule them out, which is why the core assumes so little. There is no work planned on them yet.
+Two further node profiles are kept in mind but not designed: **Embedded**, a node on a microcontroller that runs one small worker, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the core should rule them out, which is why the core assumes so little. There is no work planned on them yet.
 
 ## Where the code is today
 
