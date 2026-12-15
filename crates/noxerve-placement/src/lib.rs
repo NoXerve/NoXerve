@@ -12,10 +12,16 @@
 //! win. Adding or removing one worker only moves the keys that worker wins or
 //! loses, and the result never contains duplicates.
 //!
+//! Nodes differ: some have a GPU, more memory or a disk, and they sit at
+//! different sites. [`place_on`] first keeps the nodes whose [`Profile`]
+//! meets the [`Needs`], then ranks them by *weighted* rendezvous hashing, so
+//! a node with weight 2 wins about twice as many keys as one with weight 1.
+//! [`prefer_site`] moves same-site nodes to the front of a ranking.
+//!
 //! Placement assumes everyone agrees on the membership. That agreement is the
-//! [`View`]: an epoch number plus the member list. Producing and agreeing on
-//! views is the job of the rotating master group (see [`MasterSchedule`]),
-//! not of this crate.
+//! [`View`]: an epoch number plus the member list. Producing views is the job
+//! of membership (gossip), not of this crate. There is no coordinator or
+//! master group: every node computes every answer itself.
 
 #![forbid(unsafe_code)]
 
@@ -119,33 +125,109 @@ pub fn place(
     scored.into_iter().take(k).map(|(_, w)| w).collect()
 }
 
-/// The rotating master group (the design formerly called *Random Dynamic
-/// Master Group*, RDMG).
-///
-/// A master group of `size` workers coordinates membership changes for one
-/// view. It rotates every *generation*. Generation `g` of view epoch `e`
-/// is chosen with [`place`] in its own domain, so every worker knows the
-/// current and future masters without messages.
-///
-/// This is a crash-fault design: the schedule is predictable by anyone who
-/// knows the salt. It is not safe against malicious workers.
-#[derive(Clone, Debug)]
-pub struct MasterSchedule {
-    size: usize,
+/// What a node offers, as declared in its settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    /// Relative capacity; a node with weight 2 wins about twice as many keys
+    /// as a node with weight 1. Weight 0 means the node takes no placed work.
+    pub weight: u32,
+    /// Where the node is (a home, a rack, a region). Used for preference,
+    /// never for correctness.
+    pub site: Option<String>,
+    /// Features the node has, such as `gpu` or `always-on`.
+    pub features: std::collections::BTreeSet<String>,
+    /// Amounts the node has, such as `ram-mb` or `vram-mb`.
+    pub amounts: std::collections::BTreeMap<String, u64>,
 }
 
-impl MasterSchedule {
-    /// A schedule with `size` masters per generation (the old `MGMC`).
-    pub fn new(size: usize) -> Self {
-        Self { size: size.max(1) }
-    }
+/// What a piece of work needs from a node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Needs {
+    /// Features the node must have.
+    pub features: std::collections::BTreeSet<String>,
+    /// Amounts the node must have at least.
+    pub at_least: std::collections::BTreeMap<String, u64>,
+}
 
-    /// The masters of `generation` under `view`, in slot order. Slot `i` of
-    /// one generation hands its state to slot `i` of the next.
-    pub fn masters(&self, salt: &ClusterSalt, view: &View, generation: u64) -> Vec<WorkerId> {
-        let key = [view.epoch.to_be_bytes(), generation.to_be_bytes()].concat();
-        place(salt, view, b"noxerve/master-group", &key, self.size)
+impl Needs {
+    /// Whether `profile` meets these needs. A node with weight 0 never does.
+    pub fn met_by(&self, profile: &Profile) -> bool {
+        profile.weight > 0
+            && self.features.iter().all(|f| profile.features.contains(f))
+            && self
+                .at_least
+                .iter()
+                .all(|(name, min)| profile.amounts.get(name).is_some_and(|have| have >= min))
     }
+}
+
+/// Places `key` on the `k` best nodes among those whose profile meets
+/// `needs`, by weighted rendezvous hashing.
+///
+/// With equal weights the order is the same as [`place`]'s. The arithmetic is
+/// integer-only (a fixed-point logarithm), so every implementation on every
+/// platform computes the same ranking.
+pub fn place_on<'a>(
+    salt: &ClusterSalt,
+    nodes: impl IntoIterator<Item = (WorkerId, &'a Profile)>,
+    needs: &Needs,
+    domain: &[u8],
+    key: &[u8],
+    k: usize,
+) -> Vec<WorkerId> {
+    let mut scored: Vec<(u128, [u8; 32], WorkerId)> = nodes
+        .into_iter()
+        .filter(|(_, p)| needs.met_by(p))
+        .map(|(w, p)| {
+            let score = salt.score(domain, key, w);
+            (weighted_score(&score, p.weight), score, w)
+        })
+        .collect();
+    scored.sort_unstable_by(|a, b| b.cmp(a));
+    scored.dedup_by_key(|s| s.2);
+    scored.into_iter().take(k).map(|(_, _, w)| w).collect()
+}
+
+/// Moves the nodes at `site` to the front of `ranked`, keeping the order
+/// within each part. `site_of` tells where each node is.
+pub fn prefer_site(
+    ranked: Vec<WorkerId>,
+    site: &str,
+    site_of: impl Fn(WorkerId) -> Option<String>,
+) -> Vec<WorkerId> {
+    let (mut near, far): (Vec<_>, Vec<_>) = ranked
+        .into_iter()
+        .partition(|&w| site_of(w).as_deref() == Some(site));
+    near.extend(far);
+    near
+}
+
+/// Weighted rendezvous score: `weight / -log2(h)`, where `h` in (0, 1) is the
+/// first 64 bits of the hash. Larger wins. `-log2(h)` is computed in 32.32
+/// fixed point, so the result is exact and portable.
+fn weighted_score(hash: &[u8; 32], weight: u32) -> u128 {
+    let h = u64::from_be_bytes(hash[..8].try_into().expect("8 bytes")) | 1;
+    let neg_log2 = neg_log2_fixed(h);
+    ((weight as u128) << 64) / neg_log2 as u128
+}
+
+/// `-log2(h / 2^64)` for `h` in `1..2^64`, in 32.32 fixed point. Always > 0.
+fn neg_log2_fixed(h: u64) -> u64 {
+    const FRAC_BITS: u32 = 32;
+    let int_part = 63 - h.leading_zeros(); // floor(log2 h), 0..=63
+    // Mantissa h / 2^int_part in [1, 2), as Q2.62.
+    let mut x: u128 = ((h as u128) << 62) >> int_part;
+    let one: u128 = 1 << 62;
+    let mut frac: u64 = 0;
+    for bit in (0..FRAC_BITS).rev() {
+        x = (x * x) >> 62;
+        if x >= 2 * one {
+            x >>= 1;
+            frac |= 1 << bit;
+        }
+    }
+    // log2 h = int_part + frac / 2^32, and -log2(h / 2^64) = 64 - log2 h.
+    ((64 - int_part as u64) << FRAC_BITS) - frac as u64
 }
 
 #[cfg(test)]
@@ -201,14 +283,84 @@ mod tests {
         }
     }
 
+    fn profile(weight: u32, features: &[&str], ram: u64, site: &str) -> Profile {
+        Profile {
+            weight,
+            site: Some(site.into()),
+            features: features.iter().map(|f| f.to_string()).collect(),
+            amounts: [("ram-mb".to_string(), ram)].into(),
+        }
+    }
+
     #[test]
-    fn master_groups_rotate() {
-        let view = View::new(3, 1..=50);
-        let schedule = MasterSchedule::new(4);
-        let g0 = schedule.masters(&salt(), &view, 0);
-        let g1 = schedule.masters(&salt(), &view, 1);
-        assert_eq!(g0.len(), 4);
-        assert_ne!(g0, g1);
-        assert_eq!(g0, schedule.masters(&salt(), &view, 0));
+    fn fixed_point_log_is_exact_enough() {
+        // h = 2^63 is one half: -log2 = 1.
+        assert_eq!(neg_log2_fixed(1 << 63), 1 << 32);
+        // h = 2^62 is one quarter: -log2 = 2.
+        assert_eq!(neg_log2_fixed(1 << 62), 2 << 32);
+        // h = 3 * 2^62 is three quarters: -log2 = 0.415037...
+        let v = neg_log2_fixed(3 << 62) as f64 / (1u64 << 32) as f64;
+        assert!((v - 0.415_037_499).abs() < 1e-8, "{v}");
+    }
+
+    #[test]
+    fn equal_weights_match_plain_rendezvous() {
+        let view = View::new(1, 1..=30);
+        let p = profile(1, &[], 0, "a");
+        for i in 0..500u32 {
+            let key = i.to_be_bytes();
+            let plain = place(&salt(), &view, b"task", &key, 3);
+            let weighted = place_on(
+                &salt(),
+                view.members().iter().map(|&w| (w, &p)),
+                &Needs::default(),
+                b"task",
+                &key,
+                3,
+            );
+            assert_eq!(plain, weighted, "key {i}");
+        }
+    }
+
+    #[test]
+    fn weights_shift_load_proportionally() {
+        let heavy = profile(3, &[], 0, "a");
+        let light = profile(1, &[], 0, "a");
+        let nodes = [(1, &heavy), (2, &light), (3, &light)];
+        let mut wins = [0usize; 4];
+        for i in 0..10_000u32 {
+            let w = place_on(&salt(), nodes, &Needs::default(), b"t", &i.to_be_bytes(), 1)[0];
+            wins[w as usize] += 1;
+        }
+        // Expected shares: 3/5, 1/5, 1/5.
+        assert!((5600..6400).contains(&wins[1]), "{wins:?}");
+        assert!((1600..2400).contains(&wins[2]), "{wins:?}");
+    }
+
+    #[test]
+    fn needs_filter_nodes() {
+        let gpu = profile(1, &["gpu"], 32_000, "home");
+        let small = profile(1, &[], 1_000, "home");
+        let off = profile(0, &["gpu"], 64_000, "home");
+        let nodes = [(1, &gpu), (2, &small), (3, &off)];
+        let needs = Needs {
+            features: ["gpu".to_string()].into(),
+            at_least: [("ram-mb".to_string(), 16_000)].into(),
+        };
+        for i in 0..100u32 {
+            assert_eq!(
+                place_on(&salt(), nodes, &needs, b"t", &i.to_be_bytes(), 3),
+                vec![1]
+            );
+        }
+    }
+
+    #[test]
+    fn same_site_first_keeps_order() {
+        let site = |w: WorkerId| Some(if w % 2 == 0 { "home" } else { "cloud" }.to_string());
+        assert_eq!(
+            prefer_site(vec![5, 2, 7, 4], "home", site),
+            vec![2, 4, 5, 7]
+        );
     }
 }

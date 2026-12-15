@@ -47,6 +47,9 @@ pub struct Manifest {
     /// Replicated state objects, by name (`[state.<name>]`).
     #[serde(default)]
     pub state: BTreeMap<String, State>,
+    /// What a node must offer to run this service's workers.
+    #[serde(default)]
+    pub needs: Needs,
     /// The only places a worker may keep files.
     #[serde(default)]
     pub storage: Storage,
@@ -135,6 +138,19 @@ pub enum StateKind {
     Lock,
     /// A FIFO queue; needs a reachable majority.
     Queue,
+}
+
+/// `[needs]`: what a node must offer to host a worker. Placement only
+/// considers nodes whose `[node]` settings meet these.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Needs {
+    /// Node features required, such as `gpu`.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Node amounts required at least, such as `ram-mb = 4096`.
+    #[serde(default)]
+    pub at_least: BTreeMap<String, u64>,
 }
 
 /// `[storage]`: where a worker may keep files. A service never chooses host
@@ -513,6 +529,10 @@ kind = "counter"
 kind = "map"
 key = "room-id"
 
+[needs]
+features = ["gpu"]
+at-least = { ram-mb = 4096 }
+
 [storage]
 data = { size-mb = 16 }
 
@@ -601,6 +621,8 @@ world bare {
         assert_eq!(m.state["rooms"].key.as_deref(), Some("room-id"));
         assert_eq!(m.storage.data, Some(Space { size_mb: 16 }));
         assert_eq!(m.storage.cache, None);
+        assert_eq!(m.needs.features, vec!["gpu"]);
+        assert_eq!(m.needs.at_least["ram-mb"], 4096);
         assert_eq!(m.file_name(), "org.noxerve.hello-0.1.0.nox");
     }
 

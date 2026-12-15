@@ -1,10 +1,10 @@
 //! The NoXerve runtime: one process per machine.
 //!
-//! A runtime hosts the workers of any number of services (WebAssembly
+//! A node hosts the workers of any number of services (WebAssembly
 //! components, executed by wasmtime), connects peer-to-peer to the other
-//! runtimes of the deployment, and implements the `noxerve:agent` WIT
-//! interfaces for its guests: worker sockets, scopes, groups and replicated
-//! variables, activity sessions, NoxDataType callables, logging.
+//! nodes of the deployment, and implements the `noxerve:agent` WIT
+//! interfaces for its guests: node information, peer calls, declared state,
+//! dynamic calls, NoxDataType callables, logging.
 //!
 //! **Status: skeleton.** This crate currently defines the runtime's settings
 //! and its state model; the wasmtime host, the transport and the membership
@@ -12,8 +12,9 @@
 
 #![forbid(unsafe_code)]
 
-use noxerve_placement::{ClusterSalt, MasterSchedule, View, WorkerId};
+use noxerve_placement::{ClusterSalt, Profile, View, WorkerId};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub use noxerve_datatype as datatype;
@@ -25,24 +26,100 @@ pub use noxerve_replication as replication;
 ///
 /// The old philosophy card said "say no to config, say yes to settings":
 /// operators state facts about the machine; the deployment works out roles
-/// (placement, masters, replicas) by itself.
+/// (placement, replicas) by itself. No setting makes a node special.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Settings {
     /// Where the runtime keeps installed packages and worker storage.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
-    /// UDP address to listen on for peers (QUIC).
-    #[serde(default = "default_listen")]
-    pub listen: String,
-    /// Peers to contact when joining. Any member will do; none is special.
+    /// Peers to contact when joining, as link addresses such as
+    /// `quic://192.168.1.10:43100`. Any member will do; none is special.
     #[serde(default)]
     pub join: Vec<String>,
-    /// Shared deployment seed (hex or any text). Same for every runtime.
+    /// Shared deployment seed (hex or any text). Same for every node.
     pub deployment_seed: String,
-    /// Masters per generation of the rotating master group.
-    #[serde(default = "default_masters")]
-    pub master_group_size: usize,
+    /// What this node offers, for placement.
+    #[serde(default)]
+    pub node: NodeSettings,
+    /// The links this node listens on. Each kind of link has its own table.
+    #[serde(default)]
+    pub links: Links,
+}
+
+/// `[node]`: facts about this machine that placement uses.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct NodeSettings {
+    /// Relative capacity (default 1). 0 means: take no placed work.
+    #[serde(default = "one")]
+    pub weight: u32,
+    /// Where the node is, such as `home` or `office`.
+    #[serde(default)]
+    pub site: Option<String>,
+    /// Features, such as `gpu` or `always-on`.
+    #[serde(default)]
+    pub features: BTreeSet<String>,
+    /// Amounts, such as `ram-mb = 16000` or `vram-mb = 8000`.
+    #[serde(default)]
+    pub amounts: BTreeMap<String, u64>,
+}
+
+impl Default for NodeSettings {
+    fn default() -> Self {
+        Self {
+            weight: 1,
+            site: None,
+            features: BTreeSet::new(),
+            amounts: BTreeMap::new(),
+        }
+    }
+}
+
+impl NodeSettings {
+    /// The placement profile these settings describe.
+    pub fn profile(&self) -> Profile {
+        Profile {
+            weight: self.weight,
+            site: self.site.clone(),
+            features: self.features.clone(),
+            amounts: self.amounts.clone(),
+        }
+    }
+}
+
+/// `[links.*]`: transports this node listens on. The core assumes only that
+/// some link can carry frames to a neighbour; IP addresses belong to the
+/// links that use IP.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Links {
+    /// QUIC over UDP/IP.
+    #[serde(default)]
+    pub quic: Option<QuicLink>,
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Self {
+            quic: Some(QuicLink {
+                listen: default_listen(),
+            }),
+        }
+    }
+}
+
+/// `[links.quic]`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct QuicLink {
+    /// UDP address to listen on.
+    #[serde(default = "default_listen")]
+    pub listen: String,
+}
+
+fn one() -> u32 {
+    1
 }
 
 fn default_data_dir() -> PathBuf {
@@ -50,9 +127,6 @@ fn default_data_dir() -> PathBuf {
 }
 fn default_listen() -> String {
     "0.0.0.0:43100".into()
-}
-fn default_masters() -> usize {
-    4
 }
 
 /// Runtime errors.
@@ -84,19 +158,16 @@ pub struct Runtime {
     settings: Settings,
     salt: ClusterSalt,
     view: View,
-    masters: MasterSchedule,
 }
 
 impl Runtime {
     /// Creates a runtime that, until it joins anyone, sees only itself.
     pub fn new(settings: Settings, me: WorkerId) -> Self {
         let salt = settings.salt();
-        let masters = MasterSchedule::new(settings.master_group_size);
         Self {
             settings,
             salt,
             view: View::new(0, [me]),
-            masters,
         }
     }
 
@@ -110,9 +181,9 @@ impl Runtime {
         &self.settings
     }
 
-    /// The current master group for `generation`.
-    pub fn masters(&self, generation: u64) -> Vec<WorkerId> {
-        self.masters.masters(&self.salt, &self.view, generation)
+    /// The deployment's placement salt.
+    pub fn salt(&self) -> &ClusterSalt {
+        &self.salt
     }
 
     /// Starts serving: listen, join peers, host installed services.
@@ -128,10 +199,35 @@ mod tests {
     #[test]
     fn settings_defaults() {
         let s = Settings::parse("deployment-seed = \"lab\"").unwrap();
-        assert_eq!(s.listen, "0.0.0.0:43100");
-        assert_eq!(s.master_group_size, 4);
+        assert_eq!(s.links.quic.as_ref().unwrap().listen, "0.0.0.0:43100");
+        assert_eq!(s.node.weight, 1);
         let rt = Runtime::new(s, 1);
-        assert_eq!(rt.masters(0), vec![1]);
+        assert_eq!(rt.view().members(), &[1]);
+    }
+
+    #[test]
+    fn node_profile_from_settings() {
+        let s = Settings::parse(
+            r#"
+deployment-seed = "lab"
+join = ["quic://192.168.1.10:43100"]
+
+[node]
+weight = 2
+site = "home"
+features = ["gpu"]
+amounts = { ram-mb = 32000 }
+
+[links.quic]
+listen = "[::]:43100"
+"#,
+        )
+        .unwrap();
+        let p = s.node.profile();
+        assert_eq!(p.weight, 2);
+        assert!(p.features.contains("gpu"));
+        assert_eq!(p.amounts["ram-mb"], 32000);
+        assert!(Settings::parse("deployment-seed = \"x\"\nmaster-group-size = 4").is_err());
     }
 
     #[test]
