@@ -72,11 +72,7 @@ Build and package the example service:
 
 ```sh
 rustup target add wasm32-wasip2
-cd examples/hello
-cargo build --release --target wasm32-wasip2
-cp target/wasm32-wasip2/release/noxerve_example_hello.wasm service.wasm
-cargo run --manifest-path ../../Cargo.toml -p noxerve-cli -- pack .
-cargo run --manifest-path ../../Cargo.toml -p noxerve-cli -- inspect org.noxerve.example.hello-0.1.0.nox.tar.zst
+make example        # builds the component, writes dist/org.noxerve.example.hello-0.1.0.nox.tar.zst
 ```
 
 A minimal `manifest.toml`:
