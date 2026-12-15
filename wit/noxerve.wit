@@ -1,0 +1,148 @@
+/// The NoXerve service interface.
+///
+/// This package is the language-agnostic contract between the NoXerve runtime
+/// (the host, written in Rust) and services (WebAssembly components written in
+/// any language that can target the Component Model).
+///
+/// A *service* is a component. One running instance of a service on one
+/// runtime is a *worker*. Services never open sockets to talk to each other:
+/// every call goes through these interfaces and the runtime routes it,
+/// peer-to-peer, to the right worker on the right machine.
+package noxerve:agent@0.1.0;
+
+/// Shared types.
+interface types {
+    /// Identifies a worker across the whole deployment.
+    type worker-id = u64;
+
+    /// Errors returned by runtime operations and remote calls.
+    variant error {
+        /// The target (worker, service, function, record) does not exist.
+        not-found(string),
+        /// The target exists but cannot be reached right now.
+        unavailable(string),
+        /// The caller lacks the capability declared in its manifest.
+        denied(string),
+        /// The operation did not finish in time.
+        timeout,
+        /// The remote side returned an application error.
+        remote(string),
+    }
+
+    /// A function that can be passed to other workers as a value (a NoxDataType
+    /// callable). The runtime remembers which worker created it and routes
+    /// every call back to that worker, wherever the handle travels.
+    resource callable {
+        /// Wraps one of this worker's own functions. `local-id` is chosen by
+        /// the guest; the runtime calls `service.invoke-callable(local-id, ..)`
+        /// on this worker when anyone invokes the handle.
+        constructor(local-id: u64);
+        /// Invokes the callable, wherever it lives.
+        call: func(args: payload) -> result<payload, error>;
+    }
+
+    /// A NoxDataType value: CBOR-encoded data plus the callables it refers to.
+    /// Inside `data`, a callable is a reference to an index in `callables`,
+    /// which is how nested callables survive the trip between languages.
+    record payload {
+        data: list<u8>,
+        callables: list<callable>,
+    }
+}
+
+/// Talking to other workers of the same service.
+interface worker {
+    use types.{worker-id, payload, error};
+
+    /// This worker's id.
+    my-id: func() -> worker-id;
+
+    /// The workers of this service currently known to the runtime.
+    peers: func() -> list<worker-id>;
+
+    /// Deterministic placement: the `k` distinct workers responsible for
+    /// `key`. Every worker computes the same answer without communicating.
+    place: func(key: list<u8>, k: u32) -> list<worker-id>;
+
+    /// A one-to-one channel to another worker.
+    resource worker-socket {
+        /// Opens a socket to `target` for a named purpose.
+        connect: static func(target: worker-id, purpose: string) -> result<worker-socket, error>;
+        /// Calls a function the target defined for this purpose.
+        call: func(function-name: string, args: payload) -> result<payload, error>;
+    }
+
+    /// A set of workers addressed together (one-to-many).
+    resource scope {
+        /// Creates or joins a named scope.
+        open: static func(name: string, members: list<worker-id>) -> result<scope, error>;
+        /// Sends the same request to every member and collects the replies.
+        broadcast: func(function-name: string, args: payload) -> list<tuple<worker-id, result<payload, error>>>;
+    }
+
+    /// A set of workers that share replicated objects.
+    resource group {
+        /// Creates or joins a named group.
+        open: static func(name: string, members: list<worker-id>) -> result<group, error>;
+        /// A replicated variable shared by the group.
+        variable: func(name: string) -> result<variable, error>;
+    }
+
+    /// A replicated value. The value may contain callables.
+    resource variable {
+        /// Reads the latest committed value.
+        get: func() -> result<payload, error>;
+        /// Replaces the value.
+        set: func(value: payload) -> result<_, error>;
+    }
+}
+
+/// Using other services, as a client (an "activity").
+interface activity {
+    use types.{payload, error};
+
+    /// A session with some worker of another service.
+    resource session {
+        /// Opens a session with a service by its id.
+        open: static func(service-id: string, purpose: string, params: payload) -> result<session, error>;
+        /// Calls a service function.
+        call: func(function-name: string, args: payload) -> result<payload, error>;
+    }
+}
+
+/// Structured logging through the runtime.
+interface log {
+    /// Severity.
+    enum level { trace, debug, info, warn, error }
+
+    /// Writes one log line.
+    write: func(level: level, message: string);
+}
+
+/// What every service exports to the runtime.
+interface service {
+    use types.{worker-id, payload, error};
+
+    /// Called once when this worker starts.
+    start: func() -> result<_, error>;
+
+    /// Called before this worker is stopped.
+    stop: func();
+
+    /// A service function was called by an activity or another worker.
+    handle-call: func(caller: option<worker-id>, function-name: string, args: payload) -> result<payload, error>;
+
+    /// Someone invoked a callable this worker created.
+    invoke-callable: func(local-id: u64, args: payload) -> result<payload, error>;
+
+    /// No handle to this callable remains anywhere; the guest may free it.
+    drop-callable: func(local-id: u64);
+}
+
+/// The world a NoXerve service is built against.
+world service-worker {
+    import worker;
+    import activity;
+    import log;
+    export service;
+}

@@ -1,0 +1,133 @@
+//! NoxDataType (called NSDT, *NoXerve Supported Data Type*, in the prototype).
+//!
+//! A NoxDataType value is ordinary data (numbers, text, bytes, lists, maps) that may
+//! also contain **callables**: functions owned by some worker that anyone
+//! holding the value can invoke. Callables can be nested inside values, passed
+//! on to third workers, returned from calls and stored in replicated group
+//! objects.
+//!
+//! On the wire and across the WIT boundary a value is a [`Payload`]: CBOR
+//! bytes plus a table of callable handles. Inside the CBOR, a callable is
+//! just an index into that table. This keeps the format language-agnostic
+//! (WIT has no recursive types and no way to embed a handle inside bytes).
+//!
+//! The semantics of callables follow object-capability RPC (CapTP,
+//! Cap'n Proto): the runtime keeps import/export tables per peer, routes
+//! calls to the owner, and releases a callable when no holder is left.
+
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A position in a [`Payload`]'s callable table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CallableIndex(pub u32);
+
+/// A self-describing NoxDataType value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Value {
+    /// Nothing.
+    Null,
+    /// A boolean.
+    Bool(bool),
+    /// A signed integer.
+    Int(i64),
+    /// A float.
+    Float(f64),
+    /// UTF-8 text.
+    Text(String),
+    /// Raw bytes.
+    Bytes(Vec<u8>),
+    /// An ordered list.
+    List(Vec<Value>),
+    /// A map with text keys.
+    Map(BTreeMap<String, Value>),
+    /// A callable, by its index in the payload's callable table.
+    Callable(CallableIndex),
+}
+
+/// An encoded value plus the callable handles it refers to.
+///
+/// `H` is whatever the host uses as a handle (a WIT resource, a runtime
+/// table id, ...).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Payload<H> {
+    /// CBOR encoding of a [`Value`].
+    pub data: Vec<u8>,
+    /// Handles referenced by [`Value::Callable`] indices inside `data`.
+    pub callables: Vec<H>,
+}
+
+/// Encoding and decoding errors.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// CBOR encoding failed.
+    #[error("encode: {0}")]
+    Encode(String),
+    /// CBOR decoding failed.
+    #[error("decode: {0}")]
+    Decode(String),
+    /// A value referred to a callable index that is not in the table.
+    #[error("callable index {0} out of range (table has {1})")]
+    DanglingCallable(u32, usize),
+}
+
+impl<H> Payload<H> {
+    /// Encodes `value` together with the handles it refers to.
+    pub fn encode(value: &Value, callables: Vec<H>) -> Result<Self, Error> {
+        check_indices(value, callables.len())?;
+        let mut data = Vec::new();
+        ciborium::into_writer(value, &mut data).map_err(|e| Error::Encode(e.to_string()))?;
+        Ok(Self { data, callables })
+    }
+
+    /// Decodes the value. Callable indices are validated against the table.
+    pub fn decode(&self) -> Result<Value, Error> {
+        let value: Value = ciborium::from_reader(self.data.as_slice())
+            .map_err(|e| Error::Decode(e.to_string()))?;
+        check_indices(&value, self.callables.len())?;
+        Ok(value)
+    }
+}
+
+fn check_indices(value: &Value, table_len: usize) -> Result<(), Error> {
+    match value {
+        Value::Callable(CallableIndex(i)) if *i as usize >= table_len => {
+            Err(Error::DanglingCallable(*i, table_len))
+        }
+        Value::List(items) => items.iter().try_for_each(|v| check_indices(v, table_len)),
+        Value::Map(entries) => entries
+            .values()
+            .try_for_each(|v| check_indices(v, table_len)),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_callables_roundtrip() {
+        // The 2020 report's example: a callable returning another callable.
+        let value = Value::Map(BTreeMap::from([
+            ("haha".into(), Value::Callable(CallableIndex(0))),
+            (
+                "inner".into(),
+                Value::List(vec![Value::Callable(CallableIndex(1)), Value::Int(321)]),
+            ),
+        ]));
+        let payload = Payload::encode(&value, vec!["handle-a", "handle-b"]).unwrap();
+        assert_eq!(payload.decode().unwrap(), value);
+    }
+
+    #[test]
+    fn dangling_index_is_rejected() {
+        let value = Value::Callable(CallableIndex(2));
+        assert!(matches!(
+            Payload::<()>::encode(&value, vec![()]),
+            Err(Error::DanglingCallable(2, 1))
+        ));
+    }
+}

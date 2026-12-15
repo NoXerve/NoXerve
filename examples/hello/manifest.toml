@@ -1,0 +1,12 @@
+[service]
+id = "org.noxerve.example.hello"
+name = "Hello"
+version = "0.1.0"
+description = "Echoes calls and hands out a callable greeter."
+
+[workers]
+min = 1
+replicas = 3
+
+[limits]
+memory-mb = 32

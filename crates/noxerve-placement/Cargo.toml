@@ -1,0 +1,14 @@
+[package]
+name = "noxerve-placement"
+description = "Deterministic, coordinator-free placement for NoXerve (rendezvous hashing over an epoch-numbered view)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = "1.8.9"

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["examples/*"]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/NoXerve/NoXerve"
+authors = ["The NoXerve Authors"]
+
+[workspace.dependencies]
+noxerve-net = { path = "crates/noxerve-net" }
+noxerve-datatype = { path = "crates/noxerve-datatype" }
+noxerve-pkg = { path = "crates/noxerve-pkg" }
+noxerve-placement = { path = "crates/noxerve-placement" }
+noxerve-replication = { path = "crates/noxerve-replication" }
+noxerve-runtime = { path = "crates/noxerve-runtime" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

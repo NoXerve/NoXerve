@@ -1,0 +1,15 @@
+[package]
+name = "noxerve-replication"
+description = "Epoch-fenced quorum replication primitives for NoXerve worker groups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+noxerve-placement.workspace = true

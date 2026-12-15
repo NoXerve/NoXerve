@@ -1,0 +1,24 @@
+[package]
+name = "noxerve-runtime"
+description = "The NoXerve runtime: one per machine, hosts WASM service workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+toml = "1.2.3"
+noxerve-net.workspace = true
+noxerve-datatype.workspace = true
+noxerve-pkg.workspace = true
+noxerve-placement.workspace = true
+noxerve-replication.workspace = true
+
+[dev-dependencies]
+wit-parser = "0.264.0"

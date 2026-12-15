@@ -1,0 +1,16 @@
+[package]
+name = "noxerve-datatype"
+description = "NoxDataType: NoXerve values that can carry remotely callable handles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ciborium = "0.2"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"

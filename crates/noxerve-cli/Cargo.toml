@@ -1,0 +1,21 @@
+[package]
+name = "noxerve-cli"
+description = "The noxerve command-line tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "noxerve"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+noxerve-pkg.workspace = true
+noxerve-placement.workspace = true
+noxerve-runtime.workspace = true
