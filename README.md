@@ -48,7 +48,8 @@ crates/
   noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets
   noxerve-runtime         the NoXerve runtime: settings, wasmtime hosting
   noxerve-cli             the `noxerve` command
-examples/hello            a service written against the WIT interface
+  noxerve-sdk             the Rust SDK services use (`noxerve::service!`; see docs/sdk.md)
+examples/hello            a service written with the SDK
 docs/                     design documentation
 ```
 
