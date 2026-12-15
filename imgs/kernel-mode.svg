@@ -6,21 +6,21 @@
 <text x="120" y="56" font-size="12" fill="#8c959f" text-anchor="middle" font-weight="600">User mode</text>
 <path d="M30,72 a6,6 0 0 1 6,-6 h168 a6,6 0 0 1 6,6 v46 h-180 z" fill="#ffffff"/>
 <text x="120.0" y="97.0" font-size="13" fill="#1f2328" text-anchor="middle">Worker of chat</text>
-<path d="M30,118 h180 v32 a6,6 0 0 1 -6,6 h-168 a6,6 0 0 1 -6,-6 z" fill="#0969da"/>
-<text x="120.0" y="142.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">runtime · kernel off</text>
-<rect x="30.75" y="66.75" width="178.5" height="88.5" rx="6" fill="none" stroke="#0969da" stroke-width="1.5"/>
+<path d="M30,118 h180 v32 a6,6 0 0 1 -6,6 h-168 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
+<text x="120.0" y="142.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime · kernel off</text>
+<rect x="30.75" y="66.75" width="178.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
 <text x="320" y="56" font-size="12" fill="#8c959f" text-anchor="middle" font-weight="600">User mode</text>
 <path d="M230,72 a6,6 0 0 1 6,-6 h168 a6,6 0 0 1 6,6 v46 h-180 z" fill="#ffffff"/>
 <text x="320.0" y="97.0" font-size="13" fill="#1f2328" text-anchor="middle">Worker of your service</text>
-<path d="M230,118 h180 v32 a6,6 0 0 1 -6,6 h-168 a6,6 0 0 1 -6,-6 z" fill="#0969da"/>
-<text x="320.0" y="142.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">runtime · kernel off</text>
-<rect x="230.75" y="66.75" width="178.5" height="88.5" rx="6" fill="none" stroke="#0969da" stroke-width="1.5"/>
+<path d="M230,118 h180 v32 a6,6 0 0 1 -6,6 h-168 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
+<text x="320.0" y="142.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime · kernel off</text>
+<rect x="230.75" y="66.75" width="178.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
 <text x="520" y="56" font-size="12" fill="#8c959f" text-anchor="middle" font-weight="600">Kernel mode</text>
 <path d="M430,72 a6,6 0 0 1 6,-6 h168 a6,6 0 0 1 6,6 v46 h-180 z" fill="#ffffff"/>
 <text x="520.0" y="97.0" font-size="13" fill="#1f2328" text-anchor="middle">Worker of NoxSystem</text>
-<path d="M430,118 h180 v32 a6,6 0 0 1 -6,6 h-168 a6,6 0 0 1 -6,-6 z" fill="#8250df"/>
-<text x="520.0" y="142.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">runtime · kernel on</text>
-<rect x="430.75" y="66.75" width="178.5" height="88.5" rx="6" fill="none" stroke="#0969da" stroke-width="1.5"/>
-<rect x="30" y="176" width="580" height="44" rx="6" fill="#6e7781"/>
+<path d="M430,118 h180 v32 a6,6 0 0 1 -6,6 h-168 a6,6 0 0 1 -6,-6 z" fill="#fc9c18"/>
+<text x="520.0" y="142.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime · kernel on</text>
+<rect x="430.75" y="66.75" width="178.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="30" y="176" width="580" height="44" rx="6" fill="#303434"/>
 <text x="320.0" y="203.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system and hardware</text>
 </svg>
