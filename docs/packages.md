@@ -43,7 +43,7 @@ cache = { size-mb = 512 }  # /cache: private, may be emptied at any time
 [capabilities]          # all default to "denied"
 network = ["api.example.com:443"] # outside destinations
 process = false                   # spawn processes on the node (privileged)
-admin = false                     # administration: install, describe, call anything (NoxShell)
+admin = false                     # administration: install, describe, call anything (shells)
 
 [workers]
 min = 1          # default 1

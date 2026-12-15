@@ -27,11 +27,12 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Unix-socket link between worker processes on one node
 - [ ] Route typed calls, sessions and peer calls between those worker processes
 - [ ] Callable import and export tables between worker processes; `callables.drop` when the last remote handle is gone
-- [ ] NoxShell: a service with the `admin` capability that describes and calls services by name
+- [ ] The `dynamic` interface: describe, call and open sessions by name, granted with the `admin` capability (what shells and gateways use)
+- [ ] Client library for activities (Rust first): connect to any worker of a service, call it, hold callables and sessions
 
 ## M2: many nodes
 
-- [ ] QUIC link driver with mutual TLS 1.3
+- [x] QUIC link driver with mutual TLS 1.3, and a Unix-socket link driver (`noxerve-net`)
 - [ ] Gossip membership (SWIM style): probing, suspicion, join through any peer with an admission credential, versioned views
 - [ ] Placement wired to node profiles and service needs
 - [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the node of a per-host service (this node, a named node, or by key)
