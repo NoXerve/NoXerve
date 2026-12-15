@@ -11,6 +11,7 @@
 | [datatype.md](datatype.md) | Callable values across nodes and languages |
 | [updates.md](updates.md) | Availability goal, updates without downtime (majority cutover), NoxSystem updating itself, the rules services follow |
 | [packages.md](packages.md) | The `.nox` format, `manifest.toml`, planned declarative install |
+| [sdk.md](sdk.md) | The Rust SDK: writing a service with `noxerve::service!`, callables, state, storage, logging, and how it helps with the service rules |
 | [security.md](security.md) | Link security, sandboxing, capabilities, threat model |
 | [prior-art.md](prior-art.md) | What NoXerve shares with existing systems, and what is new |
 | [history.md](history.md) | The 2019–2021 Node.js prototype, its ideas, and what changed |

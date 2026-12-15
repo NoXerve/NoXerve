@@ -1,0 +1,25 @@
+[package]
+name = "noxerve-sdk"
+description = "Write NoXerve services in Rust: platform bindings, callables, state, storage and logging"
+version = "0.1.0-dev"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/NoXerve/NoXerve"
+authors = ["The NoXerve Authors"]
+
+# Guest side only: services build it for wasm32-wasip2. It is kept out of
+# the host workspace (see the root Cargo.toml) and is its own workspace,
+# together with its macro crate.
+[workspace]
+members = ["macros"]
+
+[lib]
+name = "noxerve"
+
+[lints.rust]
+missing_docs = "warn"
+
+[dependencies]
+noxerve-datatype = { path = "../noxerve-datatype" }
+noxerve-sdk-macros = { path = "macros", version = "0.1.0-dev" }
+wit-bindgen = "0.64.1"

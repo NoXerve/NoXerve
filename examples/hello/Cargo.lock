@@ -157,9 +157,21 @@ dependencies = [
 name = "noxerve-example-hello"
 version = "0.1.0"
 dependencies = [
+ "noxerve-sdk",
+]
+
+[[package]]
+name = "noxerve-sdk"
+version = "0.1.0-dev"
+dependencies = [
  "noxerve-datatype",
+ "noxerve-sdk-macros",
  "wit-bindgen",
 ]
+
+[[package]]
+name = "noxerve-sdk-macros"
+version = "0.1.0-dev"
 
 [[package]]
 name = "prettyplease"

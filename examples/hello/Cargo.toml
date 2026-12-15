@@ -12,7 +12,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-noxerve-datatype = { path = "../../crates/noxerve-datatype" }
-wit-bindgen = "0.64.1"
+noxerve-sdk = { path = "../../crates/noxerve-sdk" }
 
 [workspace]
