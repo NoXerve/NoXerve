@@ -1,0 +1,96 @@
+# Formatting, lints, tests and the example package, on GitHub's runners
+# instead of the developer's machine. Clippy and tests run on Linux, macOS
+# and Windows; the example's component is the same on every OS, so it is
+# built once, on Linux.
+#
+# Caching: Swatinem/rust-cache keeps ~/.cargo and the compiled dependencies
+# (not the workspace's own crates, which change every commit). Caches are
+# saved only from pushes, so pull requests read the cache without filling it
+# with one-off entries. Incremental compilation is off, and Cargo.toml limits
+# debug info to line tables, which keeps the cache small and fast to restore.
+name: CI
+
+on:
+  push:
+    branches: [master, rust]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", ".gitignore"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE", ".gitignore"]
+  workflow_dispatch:
+
+# A newer push to the same branch cancels the run it replaces.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: short
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo fmt --all --check --manifest-path examples/hello/Cargo.toml
+
+  check:
+    name: Clippy and tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # One OS failing should not hide the others' results.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: host
+          save-if: ${{ github.event_name != 'pull_request' }}
+      # Clippy first: it shares the dependency build with the tests.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  example:
+    name: Example package (wasm32-wasip2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm
+          workspaces: |
+            . -> target
+            examples/hello -> target
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo clippy --locked --release --target wasm32-wasip2 --manifest-path examples/hello/Cargo.toml -- -D warnings
+      # Builds the component, then packs and inspects it with the CLI, which
+      # checks the component against its manifest.
+      - run: make example
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-nox
+          path: dist/*.nox
+          if-no-files-found: error
+          retention-days: 14

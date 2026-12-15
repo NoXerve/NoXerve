@@ -1,5 +1,6 @@
 <p align="center">
-  <img height="250" width="250" src="imgs/NoXerveDark.png" alt="NoXerve"/>
+  <!-- Width only: with both width and height, GitHub paints a grey placeholder box behind the transparent logo. -->
+  <img width="250" src="imgs/NoXerveDark.png" alt="NoXerve"/>
 </p>
 
 <p align="center"><b>A self-organizing service system for clusters of any size.</b><br/>

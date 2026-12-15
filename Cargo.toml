@@ -21,3 +21,11 @@ noxerve-runtime = { path = "crates/noxerve-runtime" }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+# Smaller, faster debug builds, locally and in CI: line tables are enough for
+# backtraces, and dependencies need no debug info at all.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -4,7 +4,27 @@ WASM_TARGET := wasm32-wasip2
 HELLO       := examples/hello
 DIST        := dist
 
-.PHONY: test check example clean-dist
+.PHONY: quick test check example clean-dist ci ci-watch
+
+# Heavy checks (clippy, tests, the wasm example) run on GitHub Actions; see
+# .github/workflows/ci.yml. Locally, `make quick` is usually enough.
+
+BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
+
+# Fast local feedback: formatting and a type check, no tests, no wasm.
+quick:
+	cargo fmt --all --check
+	cargo check --workspace --all-targets
+
+# Run CI for the current branch (it must be pushed) and follow it.
+ci:
+	gh workflow run ci.yml --ref $(BRANCH)
+	sleep 5
+	gh run watch $$(gh run list --workflow ci.yml --branch $(BRANCH) --limit 1 --json databaseId -q '.[0].databaseId') --exit-status
+
+# Follow the latest CI run of the current branch.
+ci-watch:
+	gh run watch $$(gh run list --workflow ci.yml --branch $(BRANCH) --limit 1 --json databaseId -q '.[0].databaseId') --exit-status
 
 test:
 	cargo test --workspace
