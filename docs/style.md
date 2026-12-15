@@ -1,0 +1,52 @@
+# Repository and documentation style
+
+Every NoXerve repository (NoXerve itself, NoxSystem, NoxShell, the base services) uses the same README layout, the same docs layout and the same diagram style, so a reader who knows one knows them all.
+
+## README
+
+The parts below come in this order. A section with nothing to say yet is left out; the order never changes.
+
+1. **Header**, centred:
+   - the logo, `imgs/NoXerveDark.png` (other repos link the raw file from NoXerve), with `width` only: with both width and height, GitHub paints a grey placeholder behind the transparent logo;
+   - `<h1>` with the repository's name, except in NoXerve itself, whose logo already shows it;
+   - the tagline in bold, then one plain sentence;
+   - the property line, the same in every repository:
+     **Fully distributed** · **Zero center** · **No single point of failure** · **No planned downtime**
+2. `---`
+3. **Status**, as a quote: `> **Status: <planned | in progress | usable | stable>.** <one or two sentences>`, linking the roadmap.
+4. `## What it is`: short bullets.
+5. `## How it fits together`: one diagram (below) and a short paragraph.
+6. Sections that only this repository needs, for example a planned manifest.
+7. `## Repository layout`: a `text` block, one line per folder or crate.
+8. `## Quick start`: commands that work today.
+9. `## Documentation`: a link to `docs/README.md` (or to NoXerve's docs when the repository has none) and one bullet per main document.
+10. `## License`: Apache License 2.0, linking `LICENSE`.
+
+## docs/
+
+- `docs/README.md` is the index: a table of `Document | What it covers`, then anything that applies to all documents (such as principles).
+- Every document starts with `# Title`. A document about something not built yet starts with a line `Status: planned.` and marks planned parts as "(planned)".
+- Terms follow [concepts.md](concepts.md) and [glossary.md](glossary.md): a **node** is a host; a **worker** is its own process on its own **NoXerve runtime**; a worker has a **peer ID**, and **identity** is for users; **kernel mode** is a service mode, not a user. The word "agent" is retired.
+- Relative links only between documents of the same repository; absolute GitHub links across repositories.
+
+## Diagrams
+
+- **Structure** (nodes, worker processes, layers): SVG files in `imgs/`, in the layered style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame; a worker process is one block, edge to edge, with the worker on top and the runtime as its base layer; the operating system is a bar underneath; links are a dashed layer at the bottom.
+- **Behaviour over time** (calls, protocols, updates): Mermaid `sequenceDiagram`.
+- Never ASCII art.
+- Embed SVGs centred, with `width` only: `<p align="center"><img width="…" src="…" alt="…"/></p>`, and always write a real `alt` text.
+
+The palette comes from the logo:
+
+| Use | Colour |
+|---|---|
+| NoXerve runtime | logo yellow `#f8c02c`, charcoal text |
+| kernel mode, links layer | logo orange `#fc9c18`, charcoal text |
+| operating system | logo charcoal `#303434`, white text |
+| worker | white `#ffffff`, text `#1f2328` |
+| frames, lines and labels | grey `#8c959f`, readable on light and dark pages |
+| in-between layers | light yellows `#fdefc4`, `#fbd46a` |
+
+## Writing
+
+Plain, precise technical English. Name things by what they do. Never say a planned feature works.

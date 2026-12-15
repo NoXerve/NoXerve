@@ -16,6 +16,7 @@
 | [history.md](history.md) | The 2019–2021 Node.js prototype, its ideas, and what changed |
 | [roadmap.md](roadmap.md) | What exists, what is next |
 | [glossary.md](glossary.md) | Old and new names side by side |
+| [style.md](style.md) | The README, docs and diagram layout every NoXerve repository uses |
 
 ## Design principles
 

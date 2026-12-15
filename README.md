@@ -12,7 +12,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 > **Status: rewrite in progress.** This is the Rust rewrite. The placement, replication, NoxDataType and package crates work and are tested; the NoXerve runtime hosts a WebAssembly worker in wasmtime; networking between workers is next. The original Node.js prototype (2019–2021) is preserved under the [`legacy-nodejs`](https://github.com/NoXerve/NoXerve/tree/legacy-nodejs) tag. See [docs/roadmap.md](docs/roadmap.md).
 
-## What NoXerve is
+## What it is
 
 NoXerve runs **installable services across a cluster of nodes**, with no control plane and no center:
 
