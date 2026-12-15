@@ -3,7 +3,7 @@
   <img width="250" src="imgs/NoXerveDark.png" alt="NoXerve"/>
 </p>
 
-<p align="center"><b>A self-organizing service system for clusters of any size.</b><br/>
+<p align="center"><b>NoXerve: a self-organizing service system for clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
 <p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>No single point of failure</b> · <b>No planned downtime</b></p>
