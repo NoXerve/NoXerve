@@ -26,6 +26,6 @@
 
 **Master group.** A small set of workers that agrees on view changes for one generation, then hands over to the next set. Computed, not configured. Formerly "Random Dynamic Master Group".
 
-**Capability.** Something a service is allowed to do, declared in its manifest. Calling another service is declared by importing its interface; reaching an outside host, keeping storage, spawning processes and managing the node (`admin`) are `[capabilities]`. Everything undeclared is denied.
+**Capability.** Something a service is allowed to do, declared in its manifest. Calling another service is declared by importing its interface; files only in the fixed spaces declared under `[storage]` (`/data`, `/cache`, read-only `/assets`); reaching an outside host, spawning processes and managing the node (`admin`) are `[capabilities]`. Everything undeclared is denied.
 
 **Base services.** Services that other services build on, planned since the prototype: NoxFile (distributed files), NoxDatabase, NoxShell, NoxLogging, NoxAuthenticity, NoxPermission, NoxMonitor, NoxHTTP. They are ordinary packages.

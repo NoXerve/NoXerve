@@ -22,7 +22,7 @@ The prototype's `SecuredNode` used its own construction: RSA-2048 to send random
 ## Inside a runtime
 
 - **WebAssembly sandbox** (wasmtime). A service has no access to the host except through the WIT interfaces.
-- **Capabilities** from the manifest decide which interfaces work: which services it may call, which outside hosts it may reach, whether it has storage, whether it may spawn processes. See [packages.md](packages.md).
+- **Capabilities** from the manifest decide which interfaces work: which services it may call, which outside hosts it may reach, which fixed storage spaces it gets (never a host path of its choosing), whether it may spawn processes. See [packages.md](packages.md).
 - **Limits**: memory per worker from the manifest; CPU time by fuel or epoch interruption.
 - **Callables are capabilities.** Holding a callable is the permission to invoke it. A service can grant access to one function by handing out a callable, without granting access to the whole service.
 

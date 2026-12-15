@@ -32,9 +32,12 @@ imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its
 kind = "map"            # map | register (counter, set, lock, queue planned)
 key = "room-id"         # optional placement key for related work
 
+[storage]               # the only places it may keep files; none by default
+data = { size-mb = 256 }   # /data: private to the worker, kept across restarts
+cache = { size-mb = 512 }  # /cache: private, may be emptied at any time
+
 [capabilities]          # all default to "denied"
 network = ["api.example.com:443"] # outside destinations
-storage = true                    # private per-worker storage
 process = false                   # spawn host processes (privileged)
 admin = false                     # manage the node: install, describe, call anything (NoxShell)
 
@@ -48,6 +51,20 @@ memory-mb = 64   # per worker, default 64
 ```
 
 Unknown keys are rejected, so typos fail loudly.
+
+### Storage: fixed places, not arbitrary paths
+
+A service never names a host path. The node mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the host's filesystem does not exist for the service.
+
+| Path | Declared by | Lifetime | Use |
+|---|---|---|---|
+| `/assets` | the package's `assets/` | the package version; read-only | templates, models, static UI files |
+| `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
+| `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
+
+On the host, the node keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}`), never where a service asks.
+
+Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]` or in a storage service (NoxFile). Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 

@@ -47,6 +47,9 @@ pub struct Manifest {
     /// Replicated state objects, by name (`[state.<name>]`).
     #[serde(default)]
     pub state: BTreeMap<String, State>,
+    /// The only places a worker may keep files.
+    #[serde(default)]
+    pub storage: Storage,
     /// What else the service may do. Everything is denied by default.
     #[serde(default)]
     pub capabilities: Capabilities,
@@ -134,6 +137,42 @@ pub enum StateKind {
     Queue,
 }
 
+/// `[storage]`: where a worker may keep files. A service never chooses host
+/// paths: the node mounts each declared space at a fixed path inside the
+/// sandbox (through WASI preopens) and enforces its size. Nothing else on
+/// the host is visible. The package's `assets/` is always mounted
+/// read-only at `/assets`.
+///
+/// Files are local to one node. Data that must survive a worker moving to
+/// another node belongs in declared `[state]` or in a storage service.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Storage {
+    /// `/data`: private to this worker, kept across restarts and upgrades.
+    #[serde(default)]
+    pub data: Option<Space>,
+    /// `/cache`: private to this worker; the node may empty it at any time.
+    #[serde(default)]
+    pub cache: Option<Space>,
+}
+
+/// One storage space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Space {
+    /// The most it may hold, in MiB.
+    pub size_mb: u32,
+}
+
+impl Storage {
+    /// The fixed path of the private persistent space.
+    pub const DATA: &'static str = "/data";
+    /// The fixed path of the evictable space.
+    pub const CACHE: &'static str = "/cache";
+    /// The fixed path of the package's read-only assets.
+    pub const ASSETS: &'static str = "/assets";
+}
+
 /// `[capabilities]`. Least privilege: declared up front, granted
 /// by the node, denied when absent. Calling other services is declared in
 /// `[interfaces].imports` instead.
@@ -143,9 +182,6 @@ pub struct Capabilities {
     /// Outbound network destinations outside NoXerve (`host:port`).
     #[serde(default)]
     pub network: Vec<String>,
-    /// Per-worker private storage directory.
-    #[serde(default)]
-    pub storage: bool,
     /// Privileged: spawn host processes (needed by a NoxCommand-style shell
     /// service). Requires operator approval at install time.
     #[serde(default)]
@@ -283,6 +319,13 @@ impl Manifest {
             {
                 return Err(Error::Manifest(format!(
                     "state name `{name}` must be lowercase kebab-case"
+                )));
+            }
+        }
+        for (name, space) in [("data", self.storage.data), ("cache", self.storage.cache)] {
+            if space.is_some_and(|s| s.size_mb == 0) {
+                return Err(Error::Manifest(format!(
+                    "storage.{name}.size-mb must be at least 1"
                 )));
             }
         }
@@ -470,6 +513,9 @@ kind = "counter"
 kind = "map"
 key = "room-id"
 
+[storage]
+data = { size-mb = 16 }
+
 [workers]
 min = 2
 replicas = 3
@@ -553,6 +599,8 @@ world bare {
         assert!(!m.capabilities.process && !m.capabilities.admin);
         assert_eq!(m.state["greetings"].kind, StateKind::Counter);
         assert_eq!(m.state["rooms"].key.as_deref(), Some("room-id"));
+        assert_eq!(m.storage.data, Some(Space { size_mb: 16 }));
+        assert_eq!(m.storage.cache, None);
         assert_eq!(m.file_name(), "org.noxerve.hello-0.1.0.nox");
     }
 
@@ -567,6 +615,9 @@ world bare {
             format!("{base}[interfaces]\nimports=[\"noxerve:agent/log@0.1.0\"]"),
             format!("{base}[state.Rooms]\nkind=\"map\""),
             format!("{base}[state.rooms]\nkind=\"spreadsheet\""),
+            format!("{base}[storage]\ndata={{size-mb=0}}"),
+            format!("{base}[storage]\nhome={{size-mb=1}}"),
+            format!("{base}[capabilities]\nstorage=true"),
         ] {
             assert!(Manifest::parse(&bad).is_err(), "accepted:\n{bad}");
         }
