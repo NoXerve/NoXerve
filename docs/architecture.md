@@ -98,6 +98,13 @@ block-beta
     style os stroke-dasharray: 5 5
 ```
 
+Because they are trusted, kernel-mode services may also take shortcuts that user-mode services cannot:
+
+- **Direct access to the agent.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
+- **Zero-copy local data.** They can share memory regions with the agent and with other nodes on the same machine, for example to hand a file or a frame to another service without copying it.
+- **Fewer checks per call.** Calls into them skip per-call metering and capability checks, and they get higher limits and scheduling priority.
+- **Ahead-of-time code.** They can ship precompiled for known machines, so they start at once.
+
 Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other (NoxHost is per-host), so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
 
 ### NoxHost (planned)

@@ -48,6 +48,6 @@
 
 **NoXerve Agent.** The library inside every node: links, membership, placement, call routing, NoxDataType tables and declared state. The name and the role come from the 2020 design, in which every worker process carried its own agent.
 
-**Kernel mode** (planned). As in Linux, where some processes run in kernel mode, some services run in kernel mode: the official service set (NoxHost, install and deployment, NoxShell, base services), with privileged platform interfaces the deployment grants. Every other service runs in **user mode**. Kernel mode is a set of granted interfaces, not a central process: kernel-mode services are ordinary distributed packages.
+**Kernel mode** (planned). As in Linux, where some processes run in kernel mode, some services run in kernel mode: the official service set (NoxHost, install and deployment, NoxShell, base services), with privileged platform interfaces the deployment grants. Being trusted, they may take faster shortcuts: direct access to the agent's view, routes and links, zero-copy shared memory on one machine, and calls without per-call metering. Every other service runs in **user mode**. Kernel mode is a set of granted interfaces, not a central process: kernel-mode services are ordinary distributed packages.
 
 **Base services.** Services that other services build on, planned since the prototype: NoxFile (distributed files), NoxDatabase, NoxShell, NoxLogging, NoxAuthenticity, NoxPermission, NoxMonitor, NoxHTTP. They are ordinary packages.
