@@ -1,0 +1,238 @@
+//! Both link drivers over loopback: frames both ways, authenticated peer IDs,
+//! peer pinning, admission and frame limits.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use noxerve_net::{Connection, Link, LinkAddr, LinkError, Listener, PeerId, PeerKey};
+
+/// Fails a test instead of hanging it.
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("timed out")
+}
+
+fn key() -> Arc<PeerKey> {
+    Arc::new(PeerKey::generate().unwrap())
+}
+
+/// `b` connects to `a`'s listener; returns (listener, a's end, b's end).
+async fn pair(
+    a: &dyn Link,
+    b: &dyn Link,
+    addr: &LinkAddr,
+    expected: Option<PeerId>,
+) -> (Box<dyn Listener>, Box<dyn Connection>, Box<dyn Connection>) {
+    let listener = a.listen(addr).await.unwrap();
+    let target = listener.local_addr();
+    let (b_end, a_end) =
+        within(async { tokio::join!(b.connect(&target, expected), listener.accept()) }).await;
+    (listener, a_end.unwrap(), b_end.unwrap())
+}
+
+async fn frames_both_ways(a: &dyn Link, a_id: PeerId, b: &dyn Link, b_id: PeerId, addr: &LinkAddr) {
+    let (_listener, a_end, b_end) = pair(a, b, addr, Some(a_id)).await;
+    assert_eq!(a_end.peer_id(), b_id);
+    assert_eq!(b_end.peer_id(), a_id);
+
+    within(async {
+        b_end.send(Bytes::from_static(b"ping")).await.unwrap();
+        assert_eq!(a_end.recv().await.unwrap().unwrap(), "ping");
+        a_end.send(Bytes::from_static(b"pong")).await.unwrap();
+        assert_eq!(b_end.recv().await.unwrap().unwrap(), "pong");
+
+        // Many frames, an empty one and a large one, in order, then close.
+        // Sending and receiving run concurrently: a socket buffer is smaller
+        // than what is sent.
+        let big = Bytes::from(vec![7u8; 200_000]);
+        let sending = async {
+            for i in 0..100u32 {
+                b_end
+                    .send(Bytes::from(i.to_be_bytes().to_vec()))
+                    .await
+                    .unwrap();
+            }
+            b_end.send(Bytes::new()).await.unwrap();
+            b_end.send(big.clone()).await.unwrap();
+            b_end.close().await;
+        };
+        let receiving = async {
+            for i in 0..100u32 {
+                assert_eq!(a_end.recv().await.unwrap().unwrap(), &i.to_be_bytes()[..]);
+            }
+            assert_eq!(a_end.recv().await.unwrap().unwrap(), "");
+            assert_eq!(a_end.recv().await.unwrap().unwrap(), big);
+            assert!(
+                a_end.recv().await.unwrap().is_none(),
+                "closed after the last frame"
+            );
+        };
+        tokio::join!(sending, receiving);
+        assert!(b_end.send(Bytes::from_static(b"late")).await.is_err());
+    })
+    .await;
+}
+
+async fn wrong_peer_is_rejected(a: &dyn Link, a_id: PeerId, b: &dyn Link, addr: &LinkAddr) {
+    let listener = a.listen(addr).await.unwrap();
+    let wrong = PeerKey::generate().unwrap().peer_id();
+    let result = within(b.connect(&listener.local_addr(), Some(wrong))).await;
+    match result {
+        Err(LinkError::PeerMismatch { expected, actual }) => {
+            assert_eq!(expected, wrong);
+            assert_eq!(actual, a_id);
+        }
+        Err(other) => panic!("expected a peer mismatch, got {other}"),
+        Ok(_) => panic!("connected to the wrong peer"),
+    }
+}
+
+async fn refused_by_admission(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
+    let listener = a.listen(addr).await.unwrap();
+    let result = within(b.connect(&listener.local_addr(), None)).await;
+    assert!(result.is_err(), "an unadmitted peer must not connect");
+}
+
+/// `a` accepts at most 1 KiB frames, `b` up to the default.
+async fn oversized_frames(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
+    let (_listener, a_end, b_end) = pair(a, b, addr, None).await;
+    within(async {
+        // The sender refuses a frame over its own limit, and stays usable.
+        match a_end.send(Bytes::from(vec![0u8; 1025])).await {
+            Err(LinkError::FrameTooLarge {
+                size: 1025,
+                max: 1024,
+            }) => {}
+            other => panic!("expected FrameTooLarge, got {other:?}"),
+        }
+        a_end.send(Bytes::from(vec![1u8; 1024])).await.unwrap();
+        assert_eq!(b_end.recv().await.unwrap().unwrap().len(), 1024);
+
+        // The receiver refuses a frame over its limit before reading it.
+        b_end.send(Bytes::from(vec![0u8; 2048])).await.unwrap();
+        match a_end.recv().await {
+            Err(LinkError::OversizedFrameReceived { max: 1024 }) => {}
+            other => panic!("expected OversizedFrameReceived, got {other:?}"),
+        }
+    })
+    .await;
+}
+
+mod quic {
+    use super::*;
+    use noxerve_net::QuicLink;
+
+    fn loopback() -> LinkAddr {
+        "quic://127.0.0.1:0".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn frames_both_ways() {
+        let (ka, kb) = (key(), key());
+        let a = QuicLink::new(&ka).unwrap();
+        let b = QuicLink::new(&kb).unwrap();
+        super::frames_both_ways(&a, ka.peer_id(), &b, kb.peer_id(), &loopback()).await;
+    }
+
+    #[tokio::test]
+    async fn wrong_expected_peer_is_rejected() {
+        let (ka, kb) = (key(), key());
+        let a = QuicLink::new(&ka).unwrap();
+        let b = QuicLink::new(&kb).unwrap();
+        super::wrong_peer_is_rejected(&a, ka.peer_id(), &b, &loopback()).await;
+    }
+
+    #[tokio::test]
+    async fn admission_hook_refuses() {
+        let (ka, kb) = (key(), key());
+        let refused = kb.peer_id();
+        let a = QuicLink::new(&ka)
+            .unwrap()
+            .with_admission(move |peer: &PeerId| *peer != refused);
+        let b = QuicLink::new(&kb).unwrap();
+        super::refused_by_admission(&a, &b, &loopback()).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_rejected() {
+        let (ka, kb) = (key(), key());
+        let a = QuicLink::new(&ka).unwrap().with_max_frame_size(1024);
+        let b = QuicLink::new(&kb).unwrap();
+        super::oversized_frames(&a, &b, &loopback()).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_other_schemes() {
+        let a = QuicLink::new(&key()).unwrap();
+        let addr = LinkAddr::unix("/tmp/x.sock");
+        assert!(matches!(
+            a.listen(&addr).await,
+            Err(LinkError::WrongScheme { .. })
+        ));
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use noxerve_net::UnixLink;
+
+    fn socket(dir: &tempfile::TempDir) -> LinkAddr {
+        LinkAddr::unix(dir.path().join("a.sock"))
+    }
+
+    #[tokio::test]
+    async fn frames_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb) = (key(), key());
+        let (a_id, b_id) = (ka.peer_id(), kb.peer_id());
+        let a = UnixLink::new(ka);
+        let b = UnixLink::new(kb);
+        super::frames_both_ways(&a, a_id, &b, b_id, &socket(&dir)).await;
+    }
+
+    #[tokio::test]
+    async fn wrong_expected_peer_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb) = (key(), key());
+        let a_id = ka.peer_id();
+        super::wrong_peer_is_rejected(&UnixLink::new(ka), a_id, &UnixLink::new(kb), &socket(&dir))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn admission_hook_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb) = (key(), key());
+        let refused = kb.peer_id();
+        let a = UnixLink::new(ka).with_admission(move |peer: &PeerId| *peer != refused);
+        let b = UnixLink::new(kb);
+        let listener = a.listen(&socket(&dir)).await.unwrap();
+        match within(b.connect(&listener.local_addr(), None)).await {
+            Err(LinkError::NotAdmitted(peer)) => assert_eq!(peer, refused),
+            Err(other) => panic!("expected NotAdmitted, got {other}"),
+            Ok(_) => panic!("an unadmitted peer connected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = UnixLink::new(key()).with_max_frame_size(1024);
+        let b = UnixLink::new(key());
+        super::oversized_frames(&a, &b, &socket(&dir)).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_listener_removes_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = socket(&dir);
+        let listener = UnixLink::new(key()).listen(&addr).await.unwrap();
+        assert!(dir.path().join("a.sock").exists());
+        drop(listener);
+        assert!(!dir.path().join("a.sock").exists());
+    }
+}

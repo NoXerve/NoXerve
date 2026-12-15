@@ -27,6 +27,8 @@ A driver declares what it provides:
 | ordered | frames arrive in the order sent |
 | max frame size | the largest frame it carries |
 | encrypted | frames are authenticated and encrypted end to end |
+| authenticated | the connection proves the peer's peer ID |
+| same node only | the link reaches only workers on the same node |
 
 The core adds only what is missing: framing, retries, fragmentation, and encryption (Noise, or EDHOC on constrained links).
 
@@ -56,7 +58,65 @@ join = ["quic://192.168.1.10:43100"]
 listen = "[::]:43100"
 ```
 
-IP addresses belong to the links that use IP, not to the core. Today only `[links.quic]` exists in the settings, and the QUIC driver itself is planned (milestone 2). Each worker has its own links; how the workers on one node divide listening addresses is not designed yet.
+IP addresses belong to the links that use IP, not to the core. Today only `[links.quic]` exists in the settings. Each worker has its own links; how the workers on one node divide listening addresses is not designed yet.
+
+## Link drivers in the code
+
+[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and two drivers, QUIC and Unix sockets, tested on loopback. The runtime does not use them yet: wiring links to settings, membership and calls comes with the runtime's main loop (milestone 2). Shared memory, TCP and the core's own framing and encryption for links that lack them are planned.
+
+### The interface
+
+- A **`Link`** is a driver. It declares its `LinkProperties` (the table above), can `listen(addr)`, and can `connect(addr, expected_peer)`.
+- A **`Listener`** `accept()`s connections. Handshakes run in the background, so a slow or failing peer does not hold up others.
+- A **`Connection`** carries frames both ways: `send(frame)`, `recv()` (which returns nothing once the peer has closed), `peer_id()` and `close()`. Frames arrive whole and in order. A frame above the link's maximum is refused: by the sender before anything is sent, and by the receiver before it reads the frame, after which the connection is unusable. The default maximum is 1 MiB.
+- A **`LinkAddr`** is a link-qualified address: `quic://host:port` (IPv6 in brackets, as in `quic://[::1]:43100`) or `unix:///absolute/path`.
+
+Every connection is authenticated, whatever the driver: `peer_id()` is the ID the other side proved it holds the peer key for. With `expected_peer`, `connect` fails unless the peer has that ID. After a peer is authenticated, in either direction, the driver asks an **admission hook** whether to accept it. Today the hook admits every authenticated peer; admission credentials and the membership view will plug in there.
+
+### Peer keys and peer IDs
+
+A worker's peer key is an Ed25519 key pair. Its peer ID is the BLAKE3 hash of the 32 bytes of the public key, written as 64 lowercase hexadecimal digits. The key is stored as a PEM-encoded PKCS#8 file (`-----BEGIN PRIVATE KEY-----`, readable with `openssl pkey`); on Unix the file's permissions are `0600`. `PeerKey` generates, saves and loads it.
+
+### QUIC
+
+The QUIC driver uses quinn and rustls, with TLS 1.3 only. Each side presents a self-signed certificate made from its peer key. There is no certificate authority: both sides' verifiers accept any well-formed, self-signed Ed25519 certificate, check its signature, and derive the peer ID from its public key, so the certificate only carries the key. TLS 1.3 proves that the peer holds the private key, and gives forward secrecy and authenticated encryption. This is mutual TLS with the peer ID pinned when the caller names one.
+
+A connection uses one bidirectional QUIC stream. Each side first writes a 4-byte stream header; then every frame is a 4-byte big-endian length followed by the frame. The connecting side waits for the accepting side's header, so `connect` returns only once the accepting side has authenticated and admitted it.
+
+```mermaid
+sequenceDiagram
+    participant C as connecting worker
+    participant A as accepting worker
+    C->>A: QUIC + TLS 1.3 handshake, both present self-signed Ed25519 certificates
+    Note over C: checks A's certificate, derives A's peer ID,<br/>compares it with the expected peer, asks admission
+    Note over A: checks C's certificate, derives C's peer ID,<br/>asks admission
+    C->>A: opens the frame stream, writes the stream header
+    A->>C: writes the stream header
+    Note over C,A: connected: length-prefixed frames both ways
+```
+
+The driver uses rustls with the *ring* crypto provider, which builds on every platform CI runs. It has no post-quantum key exchange; moving to a provider with one changes one function.
+
+### Unix sockets
+
+The Unix-socket driver (Unix only) links two workers on the same node. Its properties: reliable, ordered, authenticated, same node only, not encrypted. It relies on the operating system's process isolation, as described in [security.md](security.md); the socket's directory should be private to the workers' account. Dropping a listener removes its socket file.
+
+A socket proves nothing about the process at the other end, so the two sides prove their peer keys with a signed challenge before any frame:
+
+```mermaid
+sequenceDiagram
+    participant C as connecting worker
+    participant A as accepting worker
+    C->>A: header, C's public key, random challenge c
+    A->>C: header, A's public key, random challenge a, A's signature
+    Note over C: checks A's signature, derives A's peer ID,<br/>compares it with the expected peer, asks admission
+    C->>A: C's signature
+    Note over A: checks C's signature, derives C's peer ID, asks admission
+    A->>C: admitted (or not)
+    Note over C,A: connected: length-prefixed frames both ways
+```
+
+Each signature covers a label naming the signer's role, both challenges and both public keys. Fresh challenges keep an old handshake from being replayed, and the role label keeps one side's signature from being reused as the other's. After the handshake, frames use the same 4-byte length prefix as on QUIC.
 
 ## Assumptions removed from the core
 
@@ -87,4 +147,4 @@ Two further node profiles are kept in mind but not designed: **Embedded**, a mic
 
 ## Where the code is today
 
-The separation above is the target. The current crates use the Rust standard library and run hosted only. The settings use a filesystem path for `data-dir`. The pure crates ([placement](../crates/noxerve-placement/src/lib.rs), [replication](../crates/noxerve-replication/src/lib.rs), [datatype](../crates/noxerve-datatype/src/lib.rs)) do no I/O, which keeps them portable.
+The separation above is the target. The current crates use the Rust standard library and run hosted only. The settings use a filesystem path for `data-dir`. The pure crates ([placement](../crates/noxerve-placement/src/lib.rs), [replication](../crates/noxerve-replication/src/lib.rs), [datatype](../crates/noxerve-datatype/src/lib.rs)) do no I/O, which keeps them portable. The link drivers in [`noxerve-net`](../crates/noxerve-net/src/lib.rs) run on tokio and the operating system's sockets; the `Link`, `Listener` and `Connection` interface itself depends on neither.

@@ -1,63 +1,215 @@
-//! Peer-to-peer transport between NoXerve runtimes.
+//! Links between NoXerve runtimes: how one worker sends a frame to another.
 //!
-//! **Status: interface only.** The plan (see `docs/security.md` and
-//! `docs/architecture.md`):
+//! The runtime's core assumes only one thing about the network: it can send
+//! a bounded byte frame to a neighbour and receive frames back. Every way of
+//! doing that is a **link driver**, which implements [`Link`] and declares
+//! what it provides in [`LinkProperties`]. See `docs/platform.md`.
 //!
-//! * One authenticated, encrypted connection per pair of runtimes:
-//!   QUIC with mutual TLS 1.3 (quinn + rustls). This replaces the Node.js
-//!   prototype's homemade RSA-2048 + AES-256-CBC scheme, which had no forward
-//!   secrecy and no authenticated encryption.
-//! * Many logical streams multiplexed on that connection (worker sockets,
-//!   scope broadcasts, group traffic, NoxDataType calls). The prototype opened a
-//!   fresh tunnel and handshake for every socket.
-//! * Same-machine traffic never touches the network.
+//! Every connection is authenticated: whichever driver carries it,
+//! [`Connection::peer_id`] is the [`PeerId`] the other side proved it holds
+//! the peer key for.
+//!
+//! Drivers in this crate:
+//!
+//! | Driver | Address | Properties |
+//! |---|---|---|
+//! | [`QuicLink`] | `quic://host:port` | reliable, ordered, encrypted, authenticated (mutual TLS 1.3) |
+//! | [`UnixLink`] (Unix only) | `unix:///path` | reliable, ordered, authenticated (signed challenge), same node only |
+//!
+//! A frame is one message of at most [`LinkProperties::max_frame_size`]
+//! bytes. A connection delivers frames whole, in order, or not at all.
 
 #![forbid(unsafe_code)]
 
-use noxerve_placement::WorkerId;
+mod addr;
+mod frame;
+mod peer;
+mod quic;
+#[cfg(unix)]
+mod unix;
 
-/// Identifies a runtime (one per machine). Derived from its public key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RuntimeId(pub [u8; 32]);
+use std::sync::Arc;
 
-/// Where a runtime can be reached.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Address {
-    /// QUIC over UDP.
-    Quic(std::net::SocketAddr),
-    /// The local runtime (in-process delivery).
-    Local,
+use async_trait::async_trait;
+use bytes::Bytes;
+
+pub use addr::LinkAddr;
+pub use peer::{KeyError, PeerId, PeerKey};
+pub use quic::QuicLink;
+#[cfg(unix)]
+pub use unix::UnixLink;
+
+/// The default largest frame a driver accepts: 1 MiB.
+pub const DEFAULT_MAX_FRAME_SIZE: usize = 1 << 20;
+
+/// What a link driver provides. The core adds only what is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkProperties {
+    /// Frames are not lost while the connection is up.
+    pub reliable: bool,
+    /// Frames arrive in the order they were sent.
+    pub ordered: bool,
+    /// Frames are encrypted and integrity-protected end to end.
+    pub encrypted: bool,
+    /// [`Connection::peer_id`] is authenticated: the peer proved it holds
+    /// the peer key behind that ID.
+    pub authenticated: bool,
+    /// The largest frame, in bytes, the driver sends or accepts.
+    pub max_frame_size: usize,
+    /// The link only reaches workers on the same node.
+    pub same_node_only: bool,
 }
 
-/// What a runtime announces about itself to its peers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeerInfo {
-    /// The runtime.
-    pub runtime: RuntimeId,
-    /// How to reach it.
-    pub addresses: Vec<Address>,
-    /// The workers it currently hosts.
-    pub workers: Vec<WorkerId>,
+/// Decides which authenticated peers may hold a connection.
+///
+/// Every driver calls the hook once per connection, in either direction,
+/// right after the peer's ID is authenticated and before the connection is
+/// handed out. This is where admission control (an admission credential, or
+/// the current membership view) plugs in. Until that exists, use
+/// [`AdmitAll`].
+pub trait Admission: Send + Sync + 'static {
+    /// Whether `peer` may hold a connection with this worker.
+    fn admit(&self, peer: &PeerId) -> bool;
 }
 
-/// A logical, ordered, reliable message stream to a peer runtime.
-pub trait Stream: Send {
-    /// Sends one message.
-    fn send(&mut self, message: &[u8]) -> std::io::Result<()>;
-    /// Receives one message, or `None` when the stream is closed.
-    fn recv(&mut self) -> std::io::Result<Option<Vec<u8>>>;
+/// Admits every authenticated peer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdmitAll;
+
+impl Admission for AdmitAll {
+    fn admit(&self, _peer: &PeerId) -> bool {
+        true
+    }
 }
 
-/// A connection to one peer runtime, carrying many streams.
+impl<F> Admission for F
+where
+    F: Fn(&PeerId) -> bool + Send + Sync + 'static,
+{
+    fn admit(&self, peer: &PeerId) -> bool {
+        self(peer)
+    }
+}
+
+/// A link driver: opens connections of one kind, such as QUIC.
+#[async_trait]
+pub trait Link: Send + Sync {
+    /// The address scheme this driver handles, such as `"quic"`.
+    fn scheme(&self) -> &'static str;
+
+    /// What the driver provides.
+    fn properties(&self) -> LinkProperties;
+
+    /// Starts listening on `addr`.
+    async fn listen(&self, addr: &LinkAddr) -> Result<Box<dyn Listener>, LinkError>;
+
+    /// Connects to the worker at `addr`.
+    ///
+    /// With `expected_peer`, the connection fails with
+    /// [`LinkError::PeerMismatch`] unless the other side proves it holds the
+    /// peer key behind that ID. Without it, any authenticated peer that the
+    /// admission hook accepts will do.
+    async fn connect(
+        &self,
+        addr: &LinkAddr,
+        expected_peer: Option<PeerId>,
+    ) -> Result<Box<dyn Connection>, LinkError>;
+}
+
+/// Accepts incoming connections on one address.
+///
+/// Handshakes run in the background, so a slow or failing peer never holds
+/// up the others. Dropping the listener stops accepting; connections already
+/// accepted stay open.
+#[async_trait]
+pub trait Listener: Send + Sync {
+    /// The address actually listened on (with port 0 resolved).
+    fn local_addr(&self) -> LinkAddr;
+
+    /// Waits for the next authenticated, admitted connection.
+    async fn accept(&self) -> Result<Box<dyn Connection>, LinkError>;
+}
+
+/// An authenticated connection to one peer, carrying frames both ways.
+///
+/// Methods take `&self`, so one task can send while another receives.
+/// After an error other than [`LinkError::FrameTooLarge`] from `send`, the
+/// connection is broken and should be dropped.
+#[async_trait]
 pub trait Connection: Send + Sync {
-    /// The peer's identity, as authenticated by the handshake.
-    fn peer(&self) -> RuntimeId;
-    /// Opens a new logical stream.
-    fn open_stream(&self) -> std::io::Result<Box<dyn Stream>>;
+    /// The peer's ID, as authenticated by the handshake.
+    fn peer_id(&self) -> PeerId;
+
+    /// Sends one frame. Fails with [`LinkError::FrameTooLarge`], sending
+    /// nothing, if the frame is larger than the link's `max_frame_size`.
+    async fn send(&self, frame: Bytes) -> Result<(), LinkError>;
+
+    /// Receives the next frame, or `Ok(None)` once the peer has closed the
+    /// connection. Cancel-safe: a frame is never half read.
+    async fn recv(&self) -> Result<Option<Bytes>, LinkError>;
+
+    /// Closes the connection. Frames already sent are still delivered (on
+    /// QUIC, within a grace period of two seconds), then the peer's `recv`
+    /// returns `Ok(None)`. Sending after `close` fails.
+    async fn close(&self);
 }
 
-/// Something that can connect to peer runtimes.
-pub trait Transport: Send + Sync {
-    /// Connects (or reuses the existing connection) to a peer.
-    fn connect(&self, peer: &PeerInfo) -> std::io::Result<std::sync::Arc<dyn Connection>>;
+/// What can go wrong on a link.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LinkError {
+    /// An operating-system or socket error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The address could not be parsed.
+    #[error("invalid link address {addr:?}: {reason}")]
+    InvalidAddr {
+        /// The address as given.
+        addr: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// The address belongs to another driver.
+    #[error("the {driver} driver cannot use address {addr}")]
+    WrongScheme {
+        /// The driver asked.
+        driver: &'static str,
+        /// The address given.
+        addr: LinkAddr,
+    },
+    /// The peer authenticated, but with another peer ID than expected.
+    #[error("expected peer {expected}, but the peer is {actual}")]
+    PeerMismatch {
+        /// The peer ID the caller asked for.
+        expected: PeerId,
+        /// The peer ID the other side proved.
+        actual: PeerId,
+    },
+    /// The admission hook refused the peer (on either side).
+    #[error("peer {0} is not admitted")]
+    NotAdmitted(PeerId),
+    /// A frame to send is larger than the link allows. Nothing was sent.
+    #[error("frame of {size} bytes exceeds the maximum of {max}")]
+    FrameTooLarge {
+        /// The frame's size.
+        size: usize,
+        /// The link's `max_frame_size`.
+        max: usize,
+    },
+    /// The peer announced a frame larger than the link allows.
+    #[error("the peer sent a frame larger than the maximum of {max} bytes")]
+    OversizedFrameReceived {
+        /// The link's `max_frame_size`.
+        max: usize,
+    },
+    /// The handshake failed: bad certificate, bad signature, protocol error
+    /// or timeout.
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    /// The connection or listener is closed.
+    #[error("closed")]
+    Closed,
 }
+
+/// A shared, type-erased admission hook.
+pub(crate) type SharedAdmission = Arc<dyn Admission>;
