@@ -227,7 +227,7 @@ fn neg_log2_fixed(h: u64) -> u64 {
         }
     }
     // log2 h = int_part + frac / 2^32, and -log2(h / 2^64) = 64 - log2 h.
-    ((64 - int_part as u64) << FRAC_BITS) - frac as u64
+    ((64 - int_part as u64) << FRAC_BITS) - frac
 }
 
 #[cfg(test)]
@@ -357,7 +357,8 @@ mod tests {
 
     #[test]
     fn same_site_first_keeps_order() {
-        let site = |w: WorkerId| Some(if w % 2 == 0 { "home" } else { "cloud" }.to_string());
+        let site =
+            |w: WorkerId| Some(if w.is_multiple_of(2) { "home" } else { "cloud" }.to_string());
         assert_eq!(
             prefer_site(vec![5, 2, 7, 4], "home", site),
             vec![2, 4, 5, 7]
