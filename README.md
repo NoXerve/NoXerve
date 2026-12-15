@@ -45,7 +45,7 @@ crates/
   noxerve-replication     stamps (fencing tokens) and quorum checks
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
-  noxerve-net             peer-to-peer link interfaces (QUIC planned)
+  noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets
   noxerve-runtime         the NoXerve runtime: settings, wasmtime hosting
   noxerve-cli             the `noxerve` command
 examples/hello            a service written against the WIT interface
