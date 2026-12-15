@@ -64,9 +64,14 @@ block-beta
         end
     end
     net["peer-to-peer links: shared memory within a machine · QUIC + mutual TLS between machines"]:4
-    style ta fill:none,stroke:none
-    style tb fill:none,stroke:none
-    style tc fill:none,stroke:none
+    classDef worker fill:#dbeafe,stroke:#1e3a8a,color:#0b1b3f
+    classDef runtime fill:#1e3a8a,stroke:#1e3a8a,color:#ffffff,font-weight:bold
+    classDef links fill:#e5e7eb,stroke:#6b7280,color:#111827,stroke-dasharray:5 5
+    classDef title fill:none,stroke:none
+    class a1w,a2w,b1w,c1w worker
+    class a1r,a2r,b1r,c1r runtime
+    class net links
+    class ta,tb,tc title
 ```
 
 Each node is one process: a worker on top of the NoXerve runtime, with its own identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
