@@ -30,49 +30,50 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 ## How it fits together
 
 ```mermaid
-block-beta
-    columns 4
-    block:nA:2
-        columns 2
-        ta["Node A (a host)"]:2
-        block:a1
-            columns 1
+flowchart LR
+    subgraph A["Node A (host)"]
+        direction LR
+        subgraph a1[" "]
+            direction TB
             a1w["worker of service X"]
             a1r["NoXerve runtime"]
+            a1w ~~~ a1r
         end
-        block:a2
-            columns 1
+        subgraph a2[" "]
+            direction TB
             a2w["worker of service Y"]
             a2r["NoXerve runtime"]
+            a2w ~~~ a2r
         end
     end
-    block:nB
-        columns 1
-        tb["Node B"]
-        block:b1
-            columns 1
+    subgraph B["Node B (host)"]
+        subgraph b1[" "]
+            direction TB
             b1w["worker of service X"]
             b1r["NoXerve runtime"]
+            b1w ~~~ b1r
         end
     end
-    block:nC
-        columns 1
-        tc["Node C"]
-        block:c1
-            columns 1
+    subgraph C["Node C (host)"]
+        subgraph c1[" "]
+            direction TB
             c1w["worker of service Y"]
             c1r["NoXerve runtime"]
+            c1w ~~~ c1r
         end
     end
-    net["peer-to-peer links: shared memory within a node · QUIC + mutual TLS between nodes"]:4
+    a1 <-- "shared memory" --> a2
+    A <-- "QUIC + mutual TLS" --> B
+    B <-- "QUIC" --> C
+    A <-- "QUIC" --> C
     classDef worker fill:#dbeafe,stroke:#1e3a8a,color:#0b1b3f
-    classDef runtime fill:#1e3a8a,stroke:#1e3a8a,color:#ffffff,font-weight:bold
-    classDef links fill:#e5e7eb,stroke:#6b7280,color:#111827,stroke-dasharray:5 5
-    classDef title fill:none,stroke:none
+    classDef runtime fill:#1e3a8a,stroke:#1e3a8a,color:#ffffff
     class a1w,a2w,b1w,c1w worker
     class a1r,a2r,b1r,c1r runtime
-    class net links
-    class ta,tb,tc title
+    style a1 fill:none,stroke:none
+    style a2 fill:none,stroke:none
+    style b1 fill:none,stroke:none
+    style c1 fill:none,stroke:none
 ```
 
 Each node is a host. Each worker on it is one process: the worker on top of its own NoXerve runtime, with its own peer ID and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and workers talk to each other peer-to-peer over whatever link they share: shared memory on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
