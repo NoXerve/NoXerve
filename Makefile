@@ -18,7 +18,7 @@ example:
 	cargo build --release --target $(WASM_TARGET) --manifest-path $(HELLO)/Cargo.toml
 	cp $(HELLO)/target/$(WASM_TARGET)/release/noxerve_example_hello.wasm $(HELLO)/service.wasm
 	cargo run -q -p noxerve-cli -- pack $(HELLO) -o $(DIST)
-	cargo run -q -p noxerve-cli -- inspect $(DIST)/org.noxerve.example.hello-0.1.0.nox.tar.zst
+	cargo run -q -p noxerve-cli -- inspect $(DIST)/org.noxerve.example.hello-0.1.0.nox
 
 clean-dist:
 	rm -rf $(DIST) $(HELLO)/service.wasm

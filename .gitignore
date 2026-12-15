@@ -1,7 +1,7 @@
 /target
 **/target
 *.wasm
-*.tar.zst
+*.nox
 !**/testdata/*.wasm
 .DS_Store
 *.pem

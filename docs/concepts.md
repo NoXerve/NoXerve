@@ -4,7 +4,7 @@
 
 **Runtime.** The NoXerve process on one machine. Hosts workers, talks to other runtimes. Identified by its public key.
 
-**Service.** A WebAssembly component plus a `manifest.toml`, shipped as a `.nox.tar.zst` package. Identified by a reverse-DNS id such as `org.noxerve.file`. A service is what developers write.
+**Service.** A WebAssembly component plus a `manifest.toml`, shipped as a `.nox` package. Identified by a reverse-DNS id such as `org.noxerve.file`. A service is what developers write.
 
 **Worker.** One running instance of a service on one runtime. A service with five workers runs on up to five machines. Workers of the same service cooperate; the runtime tells each one its id and its peers.
 

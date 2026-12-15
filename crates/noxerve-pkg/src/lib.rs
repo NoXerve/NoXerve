@@ -1,7 +1,7 @@
 //! NoXerve service packages.
 //!
 //! A package is a zstd-compressed tar archive named
-//! `<id>-<version>.nox.tar.zst` with this layout:
+//! `<id>-<version>.nox` with this layout:
 //!
 //! ```text
 //! manifest.toml    what the service is, what it may do, how it scales
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 /// The file name of the manifest inside a package.
 pub const MANIFEST: &str = "manifest.toml";
 /// The extension every package file ends with.
-pub const EXTENSION: &str = ".nox.tar.zst";
+pub const EXTENSION: &str = ".nox";
 /// The WIT world services are built against.
 pub const DEFAULT_WORLD: &str = "noxerve:agent/service-worker@0.1.0";
 
@@ -356,7 +356,7 @@ replicas = 3
         assert_eq!(m.service.component, "service.wasm");
         assert_eq!(m.limits.memory_mb, 64);
         assert!(!m.capabilities.process);
-        assert_eq!(m.file_name(), "org.noxerve.hello-0.1.0.nox.tar.zst");
+        assert_eq!(m.file_name(), "org.noxerve.hello-0.1.0.nox");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Packages
 
-A NoXerve service ships as one file: `<id>-<version>.nox.tar.zst`. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs).
+A NoXerve service ships as one file: `<id>-<version>.nox`, a zstd-compressed tar archive. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs).
 
 ## Layout
 
@@ -53,12 +53,13 @@ noxerve pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
 noxerve inspect <package>            # manifest, files, blake3 digest
 ```
 
-## Why .tar.zst and not OCI
+## Why a .nox file (tar + zstd) and not OCI
 
-`.tar.zst` is simple, streamable, and needs no registry, which suits machines that install packages from each other. The prior-art survey recommends also publishing to OCI registries (the CNCF Wasm OCI artifact format) for existing signing and distribution tooling. A `.nox.tar.zst` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
+A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0.nox` opens it with standard tools. The format is simple, streamable, and needs no registry, which suits machines that install packages from each other. The prior-art survey recommends also publishing to OCI registries (the CNCF Wasm OCI artifact format) for existing signing and distribution tooling. A `.nox` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
 
 ## Planned
 
+- **Declarative install**: a deployment file lists the packages to run, pinned by content hash in a lock file; every node converges on it, Nix style. Anyone can host packages: sources are plain URLs, directories or other nodes, and the hash makes the source irrelevant to trust.
 - **Signatures**: an ed25519 signature over the archive digest, checked on install.
 - **Dependencies**: `[capabilities].services` doubles as the dependency list; the installer will fetch missing base services.
 - **Distribution between runtimes**: a runtime installing a package fetches it from peers that already have it, located by placement on the package digest.

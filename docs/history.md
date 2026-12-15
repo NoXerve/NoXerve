@@ -53,7 +53,7 @@ From the design:
 | Homemade RSA + AES-CBC SecuredNode | QUIC with mutual TLS 1.3 | Forward secrecy and authenticated encryption. See [security.md](security.md). |
 | A tunnel and handshake per socket | One connection per machine pair, many streams | Far fewer handshakes |
 | NoxServiceSystem as one more service | Service management inside every runtime | No special service to keep alive |
-| `settings.json` with "worker rooms" | `settings.toml` and `.nox.tar.zst` packages with `manifest.toml` | Installable, reproducible service packages |
+| `settings.json` with "worker rooms" | `settings.toml` and `.nox` packages with `manifest.toml` | Installable, reproducible service packages |
 
 ## The prior-art survey (2026)
 

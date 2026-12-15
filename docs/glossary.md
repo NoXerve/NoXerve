@@ -25,4 +25,4 @@ Old names (Node.js prototype) and new names (Rust rewrite).
 | Node / tunnel / interface | `noxerve-net` connection / stream | Transport |
 | Worker shoaling | recursive groups (planned) | Groups of groups |
 | `settings.json` | `settings.toml` | Runtime settings |
-| Service manifest (`manifest.json`) | `manifest.toml` in a `.nox.tar.zst` | Service package |
+| Service manifest (`manifest.json`) | `manifest.toml` in a `.nox` | Service package |

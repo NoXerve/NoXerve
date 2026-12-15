@@ -50,7 +50,7 @@ crates/
   noxerve-placement       rendezvous placement, membership views, rotating master group
   noxerve-replication     epoch-fenced quorum records (successor of the Absence Tolerance Record)
   noxerve-datatype            values that carry callable handles (CBOR + handle table)
-  noxerve-pkg             .nox.tar.zst packages: manifest, pack, inspect, unpack
+  noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
   noxerve-net             peer-to-peer transport interfaces (QUIC planned)
   noxerve-runtime         the per-machine runtime (skeleton)
   noxerve-cli             the `noxerve` command
@@ -72,7 +72,7 @@ Build and package the example service:
 
 ```sh
 rustup target add wasm32-wasip2
-make example        # builds the component, writes dist/org.noxerve.example.hello-0.1.0.nox.tar.zst
+make example        # builds the component, writes dist/org.noxerve.example.hello-0.1.0.nox
 ```
 
 A minimal `manifest.toml`:
@@ -100,7 +100,7 @@ Start with [docs/README.md](docs/README.md). Highlights:
 - [Placement and membership](docs/placement.md): how workers agree on who does what without a coordinator
 - [Replication](docs/replication.md): quorum records with epochs
 - [NoxDataType](docs/datatype.md): passing functions between machines and languages
-- [Packages](docs/packages.md): the `.nox.tar.zst` format and the manifest
+- [Packages](docs/packages.md): the `.nox` format and the manifest
 - [Prior art and novelty](docs/prior-art.md): what is new here and what is not
 - [History](docs/history.md): the 2019–2021 Node.js prototype and what changed
 

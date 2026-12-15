@@ -8,14 +8,14 @@ Priorities follow the prior-art survey: build the part that is new (the capabili
 - [x] `noxerve-placement`: rendezvous placement, views with epochs, rotating master schedule
 - [x] `noxerve-replication`: stamps, strict quorum checks, stale-write fencing, freshest read
 - [x] `noxerve-datatype`: CBOR values with a callable table, nested callables
-- [x] `noxerve-pkg`: manifest, reproducible `.nox.tar.zst` pack, inspect, safe unpack
+- [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
 - [x] `noxerve` CLI: `pack`, `inspect`, `place`
 - [x] `examples/hello`: a service written against the WIT world
 
 ## Milestone 1: one machine
 
 - [ ] Host services in wasmtime (component model, `service-worker` world)
-- [ ] Install, start, stop packages from `.nox.tar.zst`
+- [ ] Install, start, stop packages from `.nox`
 - [ ] Enforce manifest capabilities and memory limits
 - [ ] Local worker sockets, scopes and activity sessions (in memory)
 - [ ] Callable tables within one runtime; `invoke-callable` and `drop-callable`

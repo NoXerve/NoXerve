@@ -14,7 +14,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Pack a service directory (manifest.toml + component) into a .nox.tar.zst.
+    /// Pack a service directory (manifest.toml + component) into a .nox.
     Pack {
         /// Directory containing manifest.toml.
         dir: PathBuf,
@@ -24,7 +24,7 @@ enum Command {
     },
     /// Show the manifest, files and digest of a package.
     Inspect {
-        /// The .nox.tar.zst file.
+        /// The .nox file.
         package: PathBuf,
     },
     /// Show which workers a key is placed on.

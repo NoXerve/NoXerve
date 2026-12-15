@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-pkg"
-description = "NoXerve service packages (.nox.tar.zst): manifest, pack, unpack"
+description = "NoXerve service packages (.nox): manifest, pack, unpack"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

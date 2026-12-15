@@ -7,7 +7,7 @@
 | [placement.md](placement.md) | Coordinator-free placement, membership views, the rotating master group |
 | [replication.md](replication.md) | Epoch-fenced quorum records, migrating ownership |
 | [datatype.md](datatype.md) | Callable values across machines and languages |
-| [packages.md](packages.md) | The `.nox.tar.zst` format and `manifest.toml` |
+| [packages.md](packages.md) | The `.nox` format and `manifest.toml` |
 | [security.md](security.md) | Transport security, sandboxing, capabilities, threat model |
 | [prior-art.md](prior-art.md) | What NoXerve shares with existing systems, and what is new |
 | [history.md](history.md) | The 2019–2021 Node.js prototype, its ideas, and what changed |
