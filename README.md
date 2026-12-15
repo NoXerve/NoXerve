@@ -75,7 +75,7 @@ block-beta
     class ta,tb,tc title
 ```
 
-Each node is a host. Each worker on it is one process: the worker on top of its own NoXerve runtime, with its own identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
+Each node is a host. Each worker on it is one process: the worker on top of its own NoXerve runtime, with its own identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and workers talk to each other peer-to-peer over whatever link they share: shared memory on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
 
 ## Repository layout
 
