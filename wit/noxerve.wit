@@ -1,7 +1,7 @@
 /// The NoXerve platform interface.
 ///
-/// This package is the language-agnostic contract between a NoXerve node (the
-/// host) and the services it runs (WebAssembly components written in any
+/// This package is the language-agnostic contract between the NoXerve runtime
+/// (the host side, one copy in every worker process) and the services it runs (WebAssembly components written in any
 /// language that targets the Component Model).
 ///
 /// NoXerve is declarative: a service declares its own API in its own WIT

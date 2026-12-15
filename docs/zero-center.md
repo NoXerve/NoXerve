@@ -4,8 +4,8 @@ NoXerve has zero core and zero center: no node, process or group of them that th
 
 ## The rule
 
-- **No node, process or committee is special**, by configuration or by code. Every node runs the same program with the same settings schema. A node is one process running one worker, so a crash takes down one worker only.
-- **No role is held by a single process.** Anything that would be a "master" elsewhere is either computed by every node or spread over a replica set.
+- **No node, process or committee is special**, by configuration or by code. Every node runs the same software with the same settings schema. Each worker is its own process, so a crash takes down one worker only.
+- **No role is held by a single process.** Anything that would be a "master" elsewhere is either computed by every worker or spread over a replica set.
 - **No single failure, and no failure of a minority, may block the system.**
 - **A leader may appear only as an optional speed-up**, never as a requirement for correctness. If it disappears, any other replica can carry on.
 
@@ -13,7 +13,7 @@ The prototype planned a rotating master group (the Random Dynamic Master Group).
 
 ## Distributed core, local edges
 
-NoXerve's core is fully distributed: nothing in it is tied to one machine. Some things cannot be distributed: a GPU, a disk, a device, a machine's processes, a legacy system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-host service, planned), and other services use it through its interface like any other service. If that host is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the core never is. See [architecture.md](architecture.md#distributed-core-local-edges).
+NoXerve's core is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a legacy system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-host service, planned), and other services use it through its interface like any other service. If that node is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the core never is. See [architecture.md](architecture.md#distributed-core-local-edges).
 
 ## The coordination ladder
 
@@ -28,7 +28,7 @@ Different state needs different amounts of agreement. NoXerve always uses the **
 
 ```mermaid
 flowchart TD
-    q1{"Can every node compute<br/>the answer from shared inputs?"}
+    q1{"Can every worker compute<br/>the answer from shared inputs?"}
     q2{"Can concurrent updates<br/>be merged afterwards?"}
     q3{"Is it only read and write<br/>of a value?"}
     l1["Level 1: computed<br/>(rendezvous placement)"]
@@ -43,7 +43,7 @@ flowchart TD
     q3 -- "no: exclusion or order" --> l4
 ```
 
-**Level 1: computed.** When every node can work out the answer from inputs it already has (the deployment salt, the membership view, the node profiles), it does not ask anyone. Rendezvous placement is the main example. See [placement.md](placement.md).
+**Level 1: computed.** When every worker can work out the answer from inputs it already has (the deployment salt, the membership view, the node profiles), it does not ask anyone. Rendezvous placement is the main example. See [placement.md](placement.md).
 
 **Level 2: coordination-free.** A CRDT (conflict-free replicated data type) accepts writes on any replica and merges replicas in any order to the same result. A `map` entry carries a tag of (logical timestamp, writer id); on merge, the higher tag wins. The timestamp is a logical clock, never a synchronized wall clock (see [platform.md](platform.md)).
 
@@ -58,23 +58,23 @@ See [replication.md](replication.md) for the state kinds and the checks the code
 Some limits are not design choices:
 
 - **Strong agreement needs a reachable majority.** Locks, compare-and-set and linearizable registers (levels 3 and 4) need a majority of their replicas. This follows from FLP (Fischer, Lynch and Paterson, 1985) and CAP (Brewer 2000; Gilbert and Lynch 2002). During a partition, the minority side cannot take a lock. It can still do levels 1 and 2: compute placement and read and write `map` entries, which merge when the partition heals.
-- **Strong agreement needs at least three voters.** With two nodes, neither can tell a dead peer from a broken link, so neither can safely decide alone. A deployment that wants locks or registers should have three or more nodes that hold replicated state.
+- **Strong agreement needs at least three voters.** With two voters, neither can tell a dead peer from a broken link, so neither can safely decide alone. A deployment that wants locks or registers should have three or more workers that hold replicated state, on different nodes.
 - **Consensus cannot guarantee progress in every schedule** (FLP). NoXerve keeps safety always and uses timeouts and randomized retries for progress, as every practical protocol does.
 
 ## Membership without a coordinator
 
 Membership is planned as **SWIM-style gossip** (Das, Gupta and Motivala, 2002):
 
-- Each node probes a few random peers at a time. If a peer does not answer, it asks a few others to probe it indirectly.
-- A peer that still does not answer becomes **suspected**. Suspicion and confirmation are piggybacked on ordinary gossip messages. A suspected node that is alive refutes the suspicion with a higher incarnation number.
-- A node **joins through any reachable peer**, presenting an admission credential (see [security.md](security.md)). No peer is a designated entry point.
-- **Views are versioned.** Messages that depend on placement carry the sender's view version, so two nodes can tell when they disagree, and gossip brings the older one up to date.
+- Each worker probes a few random peers at a time. If a peer does not answer, it asks a few others to probe it indirectly.
+- A peer that still does not answer becomes **suspected**. Suspicion and confirmation are piggybacked on ordinary gossip messages. A suspected worker that is alive refutes the suspicion with a higher incarnation number.
+- A worker **joins through any reachable peer**, presenting an admission credential (see [security.md](security.md)). No peer is a designated entry point.
+- **Views are versioned.** Messages that depend on placement carry the sender's view version, so two workers can tell when they disagree, and gossip brings the older one up to date.
 
-Gossip means two nodes may briefly hold different views. Rendezvous placement tolerates that: only keys whose top-ranked nodes include a disputed member can be placed differently. Every other key gets the same answer on both nodes. See [placement.md](placement.md).
+Gossip means two workers may briefly hold different views. Rendezvous placement tolerates that: only keys whose top-ranked members include a disputed member can be placed differently. Every other key gets the same answer on both workers. See [placement.md](placement.md).
 
 ## Rules that follow
 
-**Static stability.** A node that is cut off keeps working on what it has. Its workers keep running, it keeps serving local and `map` state, and it keeps answering from its last view. Only operations that need a majority wait or fail with `unavailable`. Nothing shuts down because a peer is gone.
+**Static stability.** A node that is cut off keeps working on what it has. Its workers keep running, keep serving local and `map` state, and keep answering from their last views. Only operations that need a majority wait or fail with `unavailable`. Nothing shuts down because a peer is gone.
 
 **The log carries the fact; a call only wakes the reader.** No state that must not be lost travels only inside a call. To hand work to another worker, write it into declared state (a `map` entry, later a `queue`), then call the worker to tell it to look. If the call is lost, the reader still finds the work the next time it reads.
 
@@ -82,7 +82,7 @@ Gossip means two nodes may briefly hold different views. Rendezvous placement to
 
 ## What "center" does not mean
 
-The machine's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one machine, not a center of the network. The same holds for NoxHost (planned), a per-host service that starts and stops node processes on its machine: no other machine depends on state it holds, and nodes that are already running keep running if it fails. Zero center is about the deployment. No machine in it is needed by the others.
+The node's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one node, not a center of the network. The same holds for NoxHost (planned), a per-host service that starts and stops worker processes on its node: no other node depends on state it holds, and workers that are already running keep running if it fails. Zero center is about the deployment. No node in it is needed by the others.
 
 ## Status
 

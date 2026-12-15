@@ -32,7 +32,7 @@ imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its
 kind = "map"            # map | register (counter, set, lock, queue planned)
 key = "room-id"         # optional placement key for related work
 
-[needs]                 # what a machine must offer to run a worker
+[needs]                 # what a node must offer to run a worker
 features = ["gpu"]
 at-least = { ram-mb = 4096 }
 
@@ -42,8 +42,8 @@ cache = { size-mb = 512 }  # /cache: private, may be emptied at any time
 
 [capabilities]          # all default to "denied"
 network = ["api.example.com:443"] # outside destinations
-process = false                   # spawn host processes (privileged)
-admin = false                     # manage the node: install, describe, call anything (NoxShell)
+process = false                   # spawn processes on the node (privileged)
+admin = false                     # administration: install, describe, call anything (NoxShell)
 
 [workers]
 min = 1          # default 1
@@ -56,23 +56,23 @@ memory-mb = 64   # per worker, default 64
 
 Unknown keys are rejected, so typos fail loudly.
 
-`[needs]` is matched against each machine's profile (the `[node]` table of its settings). Placement only considers machines that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
+`[needs]` is matched against each node's profile (the `[node]` table of its settings). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
-Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-host"` (one worker on every host whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. NoxHost, which starts the other nodes on its host, is one such service. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-core-local-edges).
+Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-host"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. NoxHost, which starts the other worker processes on its node, is one such service. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-core-local-edges).
 
 ### Storage: fixed places, not arbitrary paths
 
-A service never names a host path. The node mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the host's filesystem does not exist for the service.
+A service never names a path on the node. The runtime mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the node's filesystem does not exist for the service.
 
 | Path | Declared by | Lifetime | Use |
 |---|---|---|---|
 | `/assets` | the package's `assets/` | the package version; read-only | templates, models, static UI files |
-| `/data` | `[storage].data` | this worker on this machine, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
-| `/cache` | `[storage].cache` | until the machine needs the space | downloads, temporary files |
+| `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
+| `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
 
-On the host, they are kept under the machine's data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}`), never where a service asks.
+On the node, they are kept under its data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}`), never where a service asks.
 
-Files are local to one machine. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]` or in a storage service (NoxFile). Uninstalling a service deletes its spaces.
+Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]` or in a storage service (NoxFile). Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 
@@ -87,7 +87,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `n
 
 ### Capabilities
 
-Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its node hands it the means, so the manifest is enforced, not advisory.
+Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its runtime hands it the means, so the manifest is enforced, not advisory.
 
 `process` deserves a note. The prototype's demo service, **NoxCommand**, ran shell commands on every worker (a small Ansible). That is impossible inside a sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it at install time.
 
@@ -100,11 +100,11 @@ noxerve inspect <package>            # manifest, files, blake3 digest
 
 ## Why a .nox file (tar + zstd) and not OCI
 
-A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0.nox` opens it with standard tools. The format is simple, streamable, and needs no registry, which suits machines that install packages from each other. The prior-art survey recommends also publishing to OCI registries (the CNCF Wasm OCI artifact format) for existing signing and distribution tooling. A `.nox` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
+A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0.nox` opens it with standard tools. The format is simple, streamable, and needs no registry, which suits nodes that install packages from each other. The prior-art survey recommends also publishing to OCI registries (the CNCF Wasm OCI artifact format) for existing signing and distribution tooling. A `.nox` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
 
 ## Planned
 
 - **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the hash makes the source irrelevant to trust. NoxHost itself is installed, upgraded and rolled back this way; only its first start at boot comes from the OS service manager.
 - **Signatures**: an ed25519 signature over the archive digest, checked on install.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
-- **Distribution between nodes**: a machine installing a package fetches it from peers that already have it, located by placement on the package digest. On each machine, NoxHost keeps the content-addressed package store.
+- **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. On each node, NoxHost keeps the content-addressed package store.

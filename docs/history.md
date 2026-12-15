@@ -19,7 +19,7 @@ The prototype is preserved under the [`legacy-nodejs`](https://github.com/NoXerv
 
 The last code change was in February 2021.
 
-Related repositories in the organization: NoXerve-Document (architecture notes and diagrams), NoxCommand (the demo service: shell commands across workers), NoxFileSystem-Service (NoxFile, a distributed file system modelled on Ceph), NoXerveServiceSet, NoxDatabase-Service, NoxServiceSystem-Service, NoXerveAgent-Library, NoXerve-Agent-Snippets. Most stopped in 2020; several contain only an initial commit.
+The prototype had related repositories: NoXerve-Document (architecture notes and diagrams), NoxCommand (the demo service: shell commands across workers), NoxFileSystem-Service (NoxFile, a distributed file system modelled on Ceph), NoXerveServiceSet, NoxDatabase-Service, NoxServiceSystem-Service, NoXerveAgent-Library and NoXerve-Agent-Snippets. Most stopped in 2020, and several held only an initial commit. They were removed from GitHub in 2026; the prototype code itself is kept at the `legacy-nodejs` tag.
 
 ## Ideas that carried over
 
@@ -35,7 +35,7 @@ From the design:
 - Services made of workers; activities as clients; service functions; worker sockets, scopes, groups.
 - Callables as data (NSDT, now [NoxDataType](datatype.md)).
 - Placement computed from a shared seed instead of asked of a scheduler.
-- Each worker as its own process carrying its own copy of the library, so workers are peers. The rewrite keeps this: each worker runs in its own node.
+- Each worker as its own process carrying its own copy of the library, so workers are peers. The rewrite keeps this: each worker is its own process, on its own copy of the NoXerve runtime.
 - Base services as ordinary services: NoxFile, NoxDatabase, NoxShell, NoxLogging, NoxAuthenticity, NoxPermission, NoxMonitor, NoxHTTP; apps such as Talksy.
 - Target hardware down to a Raspberry Pi.
 
@@ -43,7 +43,7 @@ From the design:
 
 | Prototype | Rewrite | Reason |
 |---|---|---|
-| The library (then called NoXerve Agent) inside every worker process, one implementation per language (planned) | A node per worker: the NoXerve runtime, wasmtime and one WebAssembly worker | Same shape as 2020: each worker is a peer process with its own runtime, and a crash takes down one worker only. The 2020 roadmap rejected thin wrappers as too heavy for small machines and planned one native agent per language. WebAssembly components remove that tradeoff: one node implementation, services in any language. An early draft of the rewrite put many workers in one shared per-machine process; it was rejected to keep crash isolation and to keep every worker a full peer. |
+| The library (then called NoXerve Agent) inside every worker process, one implementation per language (planned) | A process per worker: one WebAssembly worker on its own copy of the NoXerve runtime, which includes wasmtime | Same shape as 2020: each worker is a peer process with its own runtime, and a crash takes down one worker only. The 2020 roadmap rejected thin wrappers as too heavy for small devices and planned one native agent per language. WebAssembly components remove that tradeoff: one runtime implementation, services in any language. An early draft of the rewrite put many workers in one shared process per node; it was rejected to keep crash isolation and to keep every worker a full peer. |
 | Node.js | Rust | Small footprint, no garbage-collection pauses, wasmtime is Rust |
 | Global Deterministic Random: `random(seed=T, 1..N, k)` | Rendezvous hashing over an epoch-numbered view | GDR remapped almost every key when N changed and could pick a worker twice. See [placement.md](placement.md). |
 | Each worker's own list of peers | An agreed view with an epoch | "Everyone computes the same answer" needs everyone to have the same input |
@@ -51,10 +51,10 @@ From the design:
 | Random Dynamic Master Group: a rotating, computed master group that agreed on membership | Dropped. SWIM-style gossip membership; the coordination ladder for everything that needs agreement | A rotating master group is still a center. Membership changes would stop whenever the current group could not be reached, and the handover between groups needed its own agreement. Gossip needs no designated agreer, and rendezvous placement tolerates the brief disagreement gossip allows. An early draft of the rewrite kept the group (computed per epoch and generation); it was removed from the design and the code. See [zero-center.md](zero-center.md). |
 | A new "multidirectional NSDT protocol" | Object-capability semantics (CapTP, Cap'n Proto) on WIT resources | Tested semantics for tables, release and third parties. See [datatype.md](datatype.md). |
 | Homemade RSA + AES-CBC SecuredNode | QUIC with mutual TLS 1.3; Noise or EDHOC on links without their own encryption | Forward secrecy and authenticated encryption. See [security.md](security.md). |
-| A tunnel and handshake per socket; WebSocket only | Link drivers; one connection per pair of nodes, many streams; shared memory between nodes on one machine | Far fewer handshakes; no transport assumed by the core. See [platform.md](platform.md). |
-| NoxServiceSystem as one more service, with a launcher | Service management in every node; NoxHost, a per-host service package, starts node processes on each machine (planned) | No special service to keep alive for the deployment; NoxHost is local to its machine and upgrades like any package |
+| A tunnel and handshake per socket; WebSocket only | Link drivers; one connection per pair of workers that talk, many streams; shared memory between workers on one node | Far fewer handshakes; no transport assumed by the core. See [platform.md](platform.md). |
+| NoxServiceSystem as one more service, with a launcher | Service management in every runtime; NoxHost, a per-host service package, starts worker processes on each node (planned) | No special service to keep alive for the deployment; NoxHost is local to its node and upgrades like any package |
 | `settings.json` with "worker rooms" | `settings.toml` and `.nox` packages with `manifest.toml` | Installable, reproducible service packages |
 
 ## The prior-art survey (2026)
 
-Before the rewrite, the design was compared against more than thirty systems. Most mechanisms turned out to be independent rediscoveries of published techniques; the combination and the storable cross-machine callables did not. The rewrite therefore adopts the published mechanisms by name. See [prior-art.md](prior-art.md).
+Before the rewrite, the design was compared against more than thirty systems. Most mechanisms turned out to be independent rediscoveries of published techniques; the combination and the storable callables that cross nodes did not. The rewrite therefore adopts the published mechanisms by name. See [prior-art.md](prior-art.md).

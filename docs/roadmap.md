@@ -12,35 +12,36 @@ Priorities follow the prior-art survey: build the part that is new (the capabili
 - [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
 - [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `pack`
 - [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
-- [x] Settings: the machine profile in `[node]`, `[links.quic]`, link-qualified `join` addresses (parsed; not yet used)
+- [x] Settings: the node's profile in `[node]`, `[links.quic]`, link-qualified `join` addresses (parsed; not yet used)
 - [x] `noxerve` CLI: `pack`, `inspect`, `place`
+- [x] `noxerve-runtime`: the NoXerve runtime hosts one WebAssembly worker in wasmtime (component model, `service-worker` world): typed and dynamic calls, sessions, declared state kept locally, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
 
-## M1: one machine
+## M1: one node
 
-- [ ] A node process that runs one worker in wasmtime (component model, `service-worker` world)
-- [ ] Enforce manifest capabilities, storage spaces and memory limits
-- [ ] Unix-socket link between nodes on one machine
-- [ ] Route typed calls, sessions and peer calls between those nodes
-- [ ] Callable tables; `callables.invoke` and `callables.drop`
-- [ ] Compiled-component cache on disk, shared by the nodes of one machine
-- [ ] CLI: `noxerve run` starts a node (today it parses settings and stops with "not implemented"), `install`, `call`
+Next is networking between workers, starting with the workers on one node.
+
+- [ ] CLI: `noxerve run` starts a worker process (today it parses settings and stops with "not implemented"), `install`, `call`
+- [ ] Grant declared `[capabilities]` (today no worker gets sockets, even with `network` declared)
+- [ ] Unix-socket link between worker processes on one node
+- [ ] Route typed calls, sessions and peer calls between those worker processes
+- [ ] Callable import and export tables between worker processes; `callables.drop` when the last remote handle is gone
 - [ ] NoxShell: a service with the `admin` capability that describes and calls services by name
 
 ## M2: many nodes
 
 - [ ] QUIC link driver with mutual TLS 1.3
 - [ ] Gossip membership (SWIM style): probing, suspicion, join through any peer with an admission credential, versioned views
-- [ ] Placement wired to machine profiles and service needs
-- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the host of a per-host service (this host, a named host, or by key)
+- [ ] Placement wired to node profiles and service needs
+- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the node of a per-host service (this node, a named node, or by key)
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`
-- [ ] NoxHost: starts and stops node processes as placement assigns them, keeps the local package store, reports the machine's profile and health, answers local discovery
+- [ ] NoxHost: one kernel-mode worker per node that starts and stops the other worker processes as placement assigns them, keeps the node's package store, reports the node's profile and health, answers local discovery
 - [ ] Routing calls, sessions and callables between nodes (proxying; no third-party handoff yet)
 - [ ] Worker-native services: the `workers` interface (`spawn(where, count, args)`, `stop`, `list`), respecting `[workers] max`
 - [ ] State kind `map` (CRDT, last writer wins per key)
 - [ ] State kind `register` (leaderless quorum, ABD)
-- [ ] End-to-end test with three machines
+- [ ] End-to-end test with three nodes
 
 ## M3: declarative install
 
@@ -54,12 +55,12 @@ Priorities follow the prior-art survey: build the part that is new (the capabili
 
 - [ ] State kinds `counter` and `set` (CRDTs), `lock` and `queue` (leaderless consensus with fencing tokens)
 - [ ] Replica placement spread across sites and failure domains
-- [ ] Fast paths: a shared-memory link between nodes on one machine, co-location by placement key
+- [ ] Fast paths: a shared-memory link, pairwise between worker processes on one node, co-location by placement key
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the core where needed
 - [ ] UI services
 - [ ] SDK helpers in more languages: Rust first, then Go, Python and JavaScript
 - [ ] Base services: NoxFile, NoxLogging, NoxDatabase
-- [ ] Home-lab deployment: packaging and a guide for a few machines at home
+- [ ] Home-lab deployment: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
 - [ ] WASI 0.3 streams for yielding data (the prototype's `startYielding`)
 - [ ] Recursive groups ("worker shoaling"), following Astrolabe's zones

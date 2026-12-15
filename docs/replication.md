@@ -32,7 +32,7 @@ All six kinds are accepted by the manifest parser today. The WIT has one `store`
 
 ### Where replicas live
 
-Each object's entries are kept on a **replica set** of `n` workers (`[workers].replicas`, default 3), chosen by [placement](placement.md) on the entry's key. Every node computes the same replica set, so finding the replicas takes no messages (level 1 of the ladder).
+Each object's entries are kept on a **replica set** of `n` workers (`[workers].replicas`, default 3), chosen by [placement](placement.md) on the entry's key. Every worker computes the same replica set, so finding the replicas takes no messages (level 1 of the ladder).
 
 ### `map`: coordination-free
 

@@ -1,7 +1,7 @@
 //! Hosting one worker: the wasmtime engine, the platform imports
 //! (`noxerve:platform`), and dynamic calls into the worker's own exports.
 //!
-//! A node runs exactly one worker, so a [`Worker`] owns its whole wasmtime
+//! Each worker is its own process, so a [`Worker`] owns its whole wasmtime
 //! store. Several workers never share a process.
 
 use std::collections::BTreeMap;
