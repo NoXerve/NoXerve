@@ -33,13 +33,13 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 flowchart LR
     subgraph A["Node A (host)"]
         direction LR
-        subgraph a1[" "]
+        subgraph a1["worker process"]
             direction TB
             a1w["worker of service X"]
             a1r["NoXerve runtime"]
             a1w ~~~ a1r
         end
-        subgraph a2[" "]
+        subgraph a2["worker process"]
             direction TB
             a2w["worker of service Y"]
             a2r["NoXerve runtime"]
@@ -47,7 +47,7 @@ flowchart LR
         end
     end
     subgraph B["Node B (host)"]
-        subgraph b1[" "]
+        subgraph b1["worker process"]
             direction TB
             b1w["worker of service X"]
             b1r["NoXerve runtime"]
@@ -55,7 +55,7 @@ flowchart LR
         end
     end
     subgraph C["Node C (host)"]
-        subgraph c1[" "]
+        subgraph c1["worker process"]
             direction TB
             c1w["worker of service Y"]
             c1r["NoXerve runtime"]
@@ -70,10 +70,10 @@ flowchart LR
     classDef runtime fill:#1e3a8a,stroke:#1e3a8a,color:#ffffff
     class a1w,a2w,b1w,c1w worker
     class a1r,a2r,b1r,c1r runtime
-    style a1 fill:none,stroke:none
-    style a2 fill:none,stroke:none
-    style b1 fill:none,stroke:none
-    style c1 fill:none,stroke:none
+    style a1 fill:#eef2ff,stroke:#1e3a8a,stroke-width:2px
+    style a2 fill:#eef2ff,stroke:#1e3a8a,stroke-width:2px
+    style b1 fill:#eef2ff,stroke:#1e3a8a,stroke-width:2px
+    style c1 fill:#eef2ff,stroke:#1e3a8a,stroke-width:2px
 ```
 
 Each node is a host. Each worker on it is one process: the worker on top of its own NoXerve runtime, with its own peer ID and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and workers talk to each other peer-to-peer over whatever link they share: shared memory on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
