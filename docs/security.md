@@ -14,12 +14,8 @@ Inside that boundary:
 - **Every worker has its own peer key**, a key pair generated for its process; its peer ID is derived from the public key. Peer keys identify workers, not users.
 - **QUIC with mutual TLS 1.3** between nodes (planned: quinn + rustls). Forward secrecy and authenticated encryption come from TLS 1.3.
 - **Links without their own encryption** (plain TCP, serial, radio) get it from the core: Noise, or EDHOC on constrained links. See [platform.md](platform.md). Shared-memory and Unix-socket links between workers on one node rely on the operating system's process isolation.
-- **Joining** a deployment requires an admission credential issued by an existing member (the prototype had a "join new worker code" for this). A worker presents it to any reachable peer; no peer is a designated entry point. A worker that cannot present one is not admitted to any view.
+- **Joining** a deployment requires an admission credential issued by an existing member. A worker presents it to any reachable peer; no peer is a designated entry point. A worker that cannot present one is not admitted to any view.
 - One connection per pair of workers that talk, with many streams on it.
-
-### What this replaces
-
-The prototype's `SecuredNode` used its own construction: RSA-2048 to send random bytes, SHA-256 of those bytes and the public key as the shared key, AES-256-CBC for messages, and a SHA-256 checksum for integrity. It had no forward secrecy and no standard authenticated encryption, and every logical connection repeated the RSA exchange. It is not carried over.
 
 ## Inside a worker process
 

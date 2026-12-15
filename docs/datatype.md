@@ -1,6 +1,6 @@
 # NoxDataType: passing functions between nodes and languages
 
-NoxDataType (called NSDT, *NoXerve Supported Data Type*, in the prototype) is how NoXerve passes values that contain **callables**: functions of some worker that anyone holding the value can invoke. Code: [`crates/noxerve-datatype`](../crates/noxerve-datatype/src/lib.rs).
+NoxDataType is how NoXerve passes values that contain **callables**: functions of some worker that anyone holding the value can invoke. Code: [`crates/noxerve-datatype`](../crates/noxerve-datatype/src/lib.rs).
 
 ## What you can do with a callable
 
@@ -10,19 +10,14 @@ NoxDataType (called NSDT, *NoXerve Supported Data Type*, in the prototype) is ho
 - **Store it** in replicated state, so it outlives the call that created it.
 - **Invoke it** from anywhere. The runtimes route the call back to the worker that created it.
 
-The 2020 report's example, a callable that hands back another callable:
-
-```js
-const callable_structure = NSDT.createCallableStructure({haha: (callback) => {
-  const callable_structure_2 = NSDT.createCallableStructure({nah: () => {}});
-  callback(callable_structure, callable_structure_2, 321);
-}});
-```
-
-In the rewrite (see [`examples/hello`](../examples/hello/src/lib.rs)):
+A callable that hands back a greeting, written with the SDK (see [`examples/hello`](../examples/hello/src/lib.rs)):
 
 ```rust
-"greeter" => encode(Value::Callable(CallableIndex(0)), vec![Callable::new(GREETER)]),
+fn greeter() -> Callable {
+    noxerve::callables::new(|_args| {
+        Payload::encode(&Value::Text(format!("hello from worker {}", my_id())))
+    })
+}
 ```
 
 ## Wire format
@@ -58,4 +53,4 @@ Passing remote functions as values is old: E, Java RMI, CORBA, Jini, Cap'n Proto
 1. **storing such handles inside per-object replicated state** (Croquet forbids it; Agoric does it only through whole-chain consensus; Akka replicates actor references only for service discovery); and
 2. **WebAssembly component resources that cross nodes with capability semantics.** wRPC sends resources as opaque bytes and explicitly leaves distributed resource tables "to the application layer".
 
-That gap is where NoXerve's capability layer sits. See [prior-art.md](prior-art.md).
+That gap is where NoXerve's capability layer sits.

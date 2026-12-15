@@ -1,4 +1,4 @@
-//! NoxDataType (called NSDT, *NoXerve Supported Data Type*, in the prototype).
+//! NoxDataType.
 //!
 //! A NoxDataType value is ordinary data (numbers, text, bytes, lists, maps) that may
 //! also contain **callables**: functions owned by some worker that anyone
@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn nested_callables_roundtrip() {
-        // The 2020 report's example: a callable returning another callable.
+        // A callable next to a list that holds another callable.
         let value = Value::Map(BTreeMap::from([
             ("haha".into(), Value::Callable(CallableIndex(0))),
             (

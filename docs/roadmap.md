@@ -1,6 +1,6 @@
 # Roadmap
 
-Priorities follow the prior-art survey: build the part that is new (the capability layer) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
+Priorities: build the part that is new (the capability layer) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
 
 ## Done
 
@@ -75,7 +75,7 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Base services: NoxFile, NoxLogging, NoxDatabase
 - [ ] Home-lab deployment: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
-- [ ] WASI 0.3 streams for yielding data (the prototype's `startYielding`)
-- [ ] Recursive groups ("worker shoaling"), following Astrolabe's zones
+- [ ] WASI 0.3 streams for yielding data
+- [ ] Recursive groups, following Astrolabe's zones
 - [ ] Optional OCI publishing of packages
 - [ ] Embedded nodes (see [platform.md](platform.md)); a possibility, not yet designed

@@ -1,13 +1,6 @@
 //! Replication primitives for worker groups.
 //!
-//! This is the successor of the Node.js prototype's *Absence Tolerance Record*
-//! (ATR) and of the worker-group `Variable`. The old design had an "on-duty"
-//! owner per record, version ("iteration") numbers, writes to a majority
-//! subset and an "absence challenge" to replace a missing owner. It lacked an
-//! epoch (term) on ownership, so an owner wrongly judged absent could keep
-//! writing next to its replacement.
-//!
-//! Here every write carries a [`Stamp`] = (epoch, sequence). Replicas reject
+//! Every write carries a [`Stamp`] = (epoch, sequence). Replicas reject
 //! anything older than what they have seen, and a new owner must start a new
 //! epoch. Quorum sizes are checked so reads always overlap the latest write.
 //! The consensus protocol that drives this (a Raft- or VR-style view change)
@@ -20,7 +13,7 @@ use noxerve_placement::WorkerId;
 /// Orders writes: first by ownership epoch, then by sequence within it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Stamp {
-    /// Bumped every time ownership changes (the old "absence challenge").
+    /// Bumped every time ownership changes.
     pub epoch: u64,
     /// Bumped by the owner on every write within an epoch.
     pub sequence: u64,

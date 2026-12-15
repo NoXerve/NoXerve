@@ -89,7 +89,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `n
 
 Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its runtime hands it the means, so the manifest is enforced, not advisory.
 
-`process` deserves a note. The prototype's demo service, **NoxCommand**, ran shell commands on every worker (a small Ansible). That is impossible inside a sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it at install time.
+`process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it at install time.
 
 ## Commands
 
@@ -100,7 +100,7 @@ noxerve inspect <package>            # manifest, files, blake3 digest
 
 ## Why a .nox file (tar + zstd) and not OCI
 
-A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0.nox` opens it with standard tools. The format is simple, streamable, and needs no registry, which suits nodes that install packages from each other. The prior-art survey recommends also publishing to OCI registries (the CNCF Wasm OCI artifact format) for existing signing and distribution tooling. A `.nox` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
+A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0.nox` opens it with standard tools. The format is simple, streamable, and needs no registry, which suits nodes that install packages from each other. Packages may also be published to OCI registries (the CNCF Wasm OCI artifact format), to reuse existing signing and distribution tooling. A `.nox` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
 
 ## Planned
 

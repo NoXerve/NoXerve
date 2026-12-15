@@ -16,13 +16,12 @@
 
 Each worker process has its own peer key and its own links, so every worker is a peer, including workers on the same node. Workers never share a process, and a crash takes down one worker only. The runtime is the `noxerve-runtime` crate.
 
-One worker on each node is planned to belong to the node's **init service** ([below](#booting-a-node-and-managing-services-planned)), which starts and stops the other worker processes there. Every worker process, the init service's included, is a stack like the one above. Workers talk peer-to-peer over whichever link they share: shared memory (or a Unix socket) between two worker processes on the same node, QUIC with mutual TLS between nodes. Shared memory is pairwise between two worker processes; there is no hub or daemon on a node. There is no third layer. No worker runs a scheduler, a registry or a broker, and no node, worker or group of them coordinates the others. The workers together are the "service system", which the prototype called NoxServiceSystem and described as an operating system that runs on the network. See [zero-center.md](zero-center.md) for the rule and [platform.md](platform.md) for what the runtime needs from a node.
+One worker on each node is planned to belong to the node's **init service** ([below](#booting-a-node-and-managing-services-planned)), which starts and stops the other worker processes there. Every worker process, the init service's included, is a stack like the one above. Workers talk peer-to-peer over whichever link they share: shared memory (or a Unix socket) between two worker processes on the same node, QUIC with mutual TLS between nodes. Shared memory is pairwise between two worker processes; there is no hub or daemon on a node. There is no third layer. No worker runs a scheduler, a registry or a broker, and no node, worker or group of them coordinates the others. Together, the workers form a service system: an operating system that runs on the network. See [zero-center.md](zero-center.md) for the rule and [platform.md](platform.md) for what the runtime needs from a node.
 
 ### Why one process per worker
 
 - **A crash takes down one worker only.** A fault in wasmtime, in the runtime or in the platform interfaces serving one worker does not stop any other.
 - **Every worker is a full peer.** It has its own peer key, its own links and its own view, so the distributed protocols treat all workers alike, whether they share a node or not.
-- **It matches the 2020 design**, in which each worker process carried its own copy of the library.
 
 The cost is memory: one runtime and one engine per worker process. Compiled components are cached on disk and mapped from there, so worker processes that run the same service share the compiled code through the operating system's page cache.
 
@@ -75,7 +74,7 @@ NoXerve provides mechanisms; services provide policy. As the Linux kernel starts
 
 ### Worker-native services (planned)
 
-A service is a set of cooperating workers, as in the 2020 design, and it can grow that set from its own code. The planned platform interface `workers` offers:
+A service is a set of cooperating workers, and it can grow that set from its own code. The planned platform interface `workers` offers:
 
 | Function | Does |
 |---|---|
@@ -195,14 +194,3 @@ A call is a notification, not a store of record. If losing the call would lose d
 
 - **Same node**: two worker processes on one node connect through a pairwise shared-memory link, with a Unix-socket link as the fallback. No network stack and no encryption are involved, and no hub or daemon sits between them.
 - **Co-location**: work and state with the same placement key land on the same node, so most calls for one key stay on shared-memory links.
-
-## Comparison with the prototype
-
-| Prototype (Node.js, 2019–2021) | Rewrite |
-|---|---|
-| Each worker is a Node.js process that loads the NoXerve library | Each worker is its own process: one WebAssembly worker on its own copy of the NoXerve runtime, with wasmtime. Same shape, any language. |
-| One library implementation per language (planned) | One runtime implementation; services in any language |
-| Every socket, scope and activity opens its own tunnel and handshake | One connection per pair of workers that talk, many streams |
-| WebSocket only; TCP, UDP and Unix transports were empty stubs | Link drivers: shared memory and Unix sockets between workers on one node, QUIC with mutual TLS between nodes |
-| NoxServiceSystem is one more service | Mechanisms are part of every runtime; service management is done by services: each node's init service, a per-host kernel-mode service, starts its worker processes (planned) |
-| A rotating master group agrees on membership (designed, never built) | Gossip membership; no master |

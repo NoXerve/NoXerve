@@ -24,7 +24,8 @@ The parts below come in this order. A section with nothing to say yet is left ou
 
 - `docs/README.md` is the index: a table of `Document | What it covers`, then anything that applies to all documents (such as principles).
 - Every document starts with `# Title`. A document about something not built yet starts with a line `Status: planned.` and marks planned parts as "(planned)".
-- Terms follow [concepts.md](concepts.md) and [glossary.md](glossary.md): a **node** is a host; a **worker** is its own process on its own **NoXerve runtime**; a worker has a **peer ID**, and **identity** is for users; **kernel mode** is a service mode, not a user. The word "agent" is retired.
+- Terms follow [concepts.md](concepts.md): a **node** is a host; a **worker** is its own process on its own **NoXerve runtime**; a worker has a **peer ID**, and **identity** is for users; **kernel mode** is a service mode, not a user. The word "agent" is retired.
+- Public docs state the final design only: what NoXerve is and why it works, never how it was reached (no history, earlier versions, prior-art surveys or sources of inspiration). Published papers may be cited as references. That material lives in the organization's private project.
 - Relative links only between documents of the same repository; absolute GitHub links across repositories.
 
 ## Diagrams

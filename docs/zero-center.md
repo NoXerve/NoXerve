@@ -9,8 +9,6 @@ NoXerve has zero core and zero center: no node, process or group of them that th
 - **No single failure, and no failure of a minority, may block the system.**
 - **A leader may appear only as an optional speed-up**, never as a requirement for correctness. If it disappears, any other replica can carry on.
 
-The prototype planned a rotating master group (the Random Dynamic Master Group). It is not part of this design. See [history.md](history.md) for why it was dropped.
-
 ## Distributed core, local edges
 
 NoXerve's core is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a legacy system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-host service, planned), and other services use it through its interface like any other service. If that node is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the core never is. See [architecture.md](architecture.md#distributed-core-local-edges).
@@ -95,4 +93,4 @@ The node's own operating system kernel handles interrupts, schedules threads and
 | `map` and `register` replication | planned (milestone 2) |
 | `counter`, `set`, `lock`, `queue` | planned (later) |
 
-Prior art: SWIM (2002), CRDTs (Shapiro et al., 2011), ABD (1995), EPaxos (2013), CASPaxos (2018), fencing tokens as described by Kleppmann (2016), static stability as described in the AWS Builders' Library.
+References: SWIM (2002), CRDTs (Shapiro et al., 2011), ABD (1995), EPaxos (2013), CASPaxos (2018), fencing tokens as described by Kleppmann (2016), static stability as described in the AWS Builders' Library.

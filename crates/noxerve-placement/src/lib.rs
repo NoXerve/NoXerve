@@ -2,13 +2,9 @@
 //!
 //! Every runtime that holds the same [`ClusterSalt`] and the same [`View`]
 //! computes the same answer to "which workers are responsible for this key?"
-//! without sending a single message. This is the successor of the Node.js
-//! prototype's *Global Deterministic Random* (GDR).
+//! without sending a single message.
 //!
-//! GDR drew `k` numbers from `1..=N` with a generator seeded by the task id.
-//! That remapped almost every key whenever `N` changed and could pick the same
-//! worker twice. This crate uses rendezvous (highest-random-weight) hashing
-//! instead: each worker gets a pseudo-random score per key and the top `k`
+//! It uses rendezvous (highest-random-weight) hashing: each worker gets a pseudo-random score per key and the top `k`
 //! win. Adding or removing one worker only moves the keys that worker wins or
 //! loses, and the result never contains duplicates.
 //!
@@ -30,15 +26,13 @@ pub type WorkerId = u64;
 
 /// A per-deployment secret salt shared by every runtime.
 ///
-/// It plays the role of the old 4096-byte "static global random seed": two
-/// deployments with different salts place the same keys differently. It is
+/// Two deployments with different salts place the same keys differently. It is
 /// not a security boundary.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClusterSalt([u8; 32]);
 
 impl ClusterSalt {
-    /// Derives a salt from arbitrary seed material (e.g. the legacy 4096-byte
-    /// seed).
+    /// Derives a salt from arbitrary seed material.
     pub fn derive(seed_material: &[u8]) -> Self {
         Self(blake3::derive_key(
             "noxerve 2026 cluster salt",

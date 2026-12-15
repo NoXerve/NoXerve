@@ -26,8 +26,7 @@ pub use noxerve_replication as replication;
 
 /// `settings.toml`: everything a runtime needs to start.
 ///
-/// The old philosophy card said "say no to config, say yes to settings":
-/// operators state facts about the machine; the deployment works out roles
+/// Say no to config, say yes to settings: operators state facts about the machine; the deployment works out roles
 /// (placement, replicas) by itself. No setting makes a node special.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]

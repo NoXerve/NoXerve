@@ -90,7 +90,7 @@ replica.apply(other, Stamp { epoch: 1, sequence: 50 }, v)?;       // Err(Stale):
 - For **locks and leases**, the epoch is the fencing token.
 - For **registers**, the stamp is the ordering part of the tag. Breaking ties between writers with the same stamp by writer id is not in the crate yet; today an equal stamp is refused.
 
-`freshest` picks the value with the highest stamp from a set of replies, which is the read step of a register. `Replica` still names the writer field `owner`, a leftover of the prototype-era owner model described below.
+`freshest` picks the value with the highest stamp from a set of replies, which is the read step of a register.
 
 ### `Quorum`: sizes that overlap
 
@@ -103,17 +103,4 @@ Quorum::majority(n);     // the usual choice
 
 Two rules are enforced: writes need a majority (`2w > n`), and reads overlap writes (`r + w > n`). Registers and locks use this check. With `n = 3`, one replica may be down; with `n = 5`, two.
 
-## History: what the prototype had, and why it changed
-
-The prototype's **Absence Tolerance Record** (ATR) had an "on-duty" owner per record, iteration numbers, writes to a majority subset, an "absence challenge" to replace a missing owner, and corrections for stale writers. Its group `Variable` moved ownership to whichever member wrote last, an idea from Ivy shared memory (Li and Hudak, 1989). An earlier draft of this rewrite kept that model: an owner per record, ownership changed by a Raft-style election, a "home node" per variable that always knew the owner, and ownership that migrated to frequent writers.
-
-That model is dropped. An owner is a single process that every write must reach, so its failure blocks writes until a replacement is chosen, which breaks the zero-center rule. The coordination ladder gives the same guarantees without it: coordination-free merging where that is enough, and leaderless quorums or consensus where it is not.
-
-Two lessons from ATR stay:
-
-1. **Every write needs an epoch.** ATR had none, so a worker wrongly judged absent could keep writing next to its replacement. `Stamp` fixes this.
-2. **Read and write quorums must overlap.** ATR set read percentage = 100% − write percentage, which makes `r + w = n` and does not guarantee overlap. `Quorum` requires `r + w > n`.
-
-ATR's code also had bugs that kept it from running: reused message codes, a call to an undefined function, a reference to a missing error code, and an empty `syncRecord`. See [history.md](history.md).
-
-Prior art: Gifford's weighted voting (1979), ABD (1995), CRDTs (Shapiro et al., 2011), EPaxos (2013), CASPaxos (2018), Dynamo read repair (2007), fencing tokens (Kleppmann, 2016).
+References: Gifford's weighted voting (1979), ABD (1995), CRDTs (Shapiro et al., 2011), EPaxos (2013), CASPaxos (2018), Dynamo read repair (2007), fencing tokens (Kleppmann, 2016).
