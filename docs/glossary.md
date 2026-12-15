@@ -4,7 +4,8 @@ Old names (Node.js prototype) and new names (Rust rewrite).
 
 | Prototype | Rewrite | Meaning |
 |---|---|---|
-| NoXerve Agent | **node** | One process per worker. The agent was a library inside each worker process; a node is the kernel library, a WebAssembly engine and one worker. |
+| NoXerve Agent | **NoXerve Agent** (kept) | Still the library inside each worker's process, now in Rust. The agent, a WebAssembly engine and one worker together make a **node**. |
+| NoXerveServiceSet | **the service set**, running in **kernel mode** (planned) | The official services with privileged interfaces, like processes in Linux kernel mode |
 | (none) | runtime → **node** | Early drafts of the rewrite called the per-machine process "the runtime" and let it host many workers. That model was dropped: each worker is its own node. "Runtime" now only names the `noxerve-runtime` crate, which implements the node. |
 | NoxServiceSystem (NSSystem) | the nodes, together; NoxHost on each machine (planned) | Installing, starting and scaling services |
 | NoxServiceSystem launcher, hosts manager | NoxHost, a per-host service (planned) | Starting and stopping worker processes on a machine |

@@ -8,7 +8,7 @@
 
 **A node** is one operating-system process that runs **exactly one worker**. It contains:
 
-- the **kernel library**: links, membership, placement, call routing, NoxDataType tables, declared state;
+- the **NoXerve Agent**, the library every node carries: links, membership, placement, call routing, NoxDataType tables, declared state;
 - a **WebAssembly engine** (wasmtime) that runs the worker in a sandbox, with the limits and capabilities its manifest grants;
 - the **worker** itself.
 
@@ -18,7 +18,7 @@ block-beta
     w["Worker of service Y<br/>a WebAssembly component, written in any language"]
     i["WIT interfaces<br/>noxerve:agent plus the service's own"]
     e["wasmtime + WASI<br/>sandbox, memory and CPU limits, declared storage only"]
-    k["NoXerve kernel<br/>identity · membership · placement · state · call routing · NoxDataType"]
+    k["NoXerve Agent<br/>identity · membership · placement · state · call routing · NoxDataType"]
     l["Links<br/>shared memory · Unix socket · QUIC + mutual TLS"]
     space
     o["Operating system and hardware (not part of the node)"]
@@ -59,7 +59,7 @@ Each box is a node (the stack above), NoxHost included. Nodes talk peer-to-peer 
 
 ### Why one worker per node
 
-- **A crash takes down one worker only.** A fault in the engine, the kernel or the host code of one worker does not stop any other.
+- **A crash takes down one worker only.** A fault in the engine, the agent or the host code of one worker does not stop any other.
 - **Every worker is a full peer.** It has its own identity, its own links and its own view, so the distributed protocols treat all workers alike, whether they share a machine or not.
 - **It matches the 2020 design**, in which each worker process carried its own NoXerve Agent.
 
@@ -80,6 +80,25 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 - **`distributed`** (the default): workers run on hosts chosen by placement, and each call or piece of state goes to the workers responsible for its key.
 - **`per-host`**: one worker runs on every host (machine) whose profile meets `[needs]`. A client chooses the host: this host, a named host, or one picked by key over the hosts.
 - **A single global instance** is a per-host service whose `[needs]` match exactly one host.
+
+### Kernel mode and user mode (planned)
+
+NoXerve is a service system that runs on the network, and like an operating system it has two modes. As in Linux, where some processes run in kernel mode, some services run in **kernel mode**:
+
+- **Kernel-mode services** form the official service set (the prototype's NoXerveServiceSet): NoxHost, install and deployment, NoxShell, and the base services others build on. The deployment grants them privileged platform interfaces, such as `noxerve:agent/process` to start node processes, or the interfaces that change the deployment itself.
+- **User-mode services** are everything else. They see only the platform interfaces every service gets and the interfaces of other services they declare.
+
+```mermaid
+block-beta
+    columns 1
+    user["User mode: services (chat, home lab, your own)"]
+    kernel["Kernel mode: the service set (NoxHost, install, NoxShell, base services)"]
+    agent["NoXerve Agent in every node: links · membership · placement · routing · state"]
+    os["Machines: operating system and hardware"]
+    style os stroke-dasharray: 5 5
+```
+
+Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other (NoxHost is per-host), so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
 
 ### NoxHost (planned)
 
@@ -129,7 +148,7 @@ flowchart TB
     place --> member
 ```
 
-The kernel:
+The agent:
 
 - implements the `noxerve:agent` WIT interfaces that the worker imports (node information, peer calls, replicated state, dynamic calls, logging) and routes calls to other services' declared interfaces;
 - keeps the NoxDataType import and export tables, so a callable created by one worker can be invoked from any other node;
@@ -190,8 +209,8 @@ A worker of service A calls a function on a worker of service B. Each runs in it
 ```mermaid
 sequenceDiagram
     participant A as Worker of A (wasm)
-    participant NA as Node of A (kernel)
-    participant NB as Node of B (kernel)
+    participant NA as Node of A (agent)
+    participant NB as Node of B (agent)
     participant B as Worker of B (wasm)
     A->>NA: put(k, v) on its import of example:kv/store
     Note over NA: pick B's worker by placement<br/>(a session stays with its worker)<br/>export callables and handles in the arguments
@@ -218,7 +237,7 @@ A call is a notification, not a store of record. If losing the call would lose d
 
 | Prototype (Node.js, 2019–2021) | Rewrite |
 |---|---|
-| Each worker is a Node process that loads the NoXerve Agent library | Each worker is a node process: the kernel library, wasmtime and one WASM worker. Same shape, any language. |
+| Each worker is a Node process that loads the NoXerve Agent library | Each worker is a node process: the NoXerve Agent, wasmtime and one WASM worker. Same shape, any language. |
 | One agent implementation per language (planned) | One node implementation; services in any language |
 | Every socket, scope and activity opens its own tunnel and handshake | One connection per pair of nodes, many streams |
 | WebSocket only; TCP, UDP and Unix transports were empty stubs | Link drivers: shared memory and Unix sockets on one machine, QUIC with mutual TLS between machines |

@@ -15,10 +15,11 @@ Write a service once, in any language. Ship it as one self-contained package. It
 NoXerve runs **installable services across a cluster of machines**, with no control plane and no center:
 
 - A **service** is an installable package: a WebAssembly component plus a manifest that declares its interfaces, its state, what it needs from a machine and what it may do.
-- A service runs as many **workers**. Each worker runs in its own **node**: one process with the NoXerve kernel library, a WebAssembly engine and that one worker. Every worker is therefore a peer node, even next to others on the same machine.
+- A service runs as many **workers**. Each worker runs in its own **node**: one process with the NoXerve Agent (the library every node carries), a WebAssembly engine and that one worker. Every worker is therefore a peer node, even next to others on the same machine.
 - Nodes find each other by gossip and divide the work by deterministic placement, which takes each machine's profile (capacity, site, features such as a GPU) into account.
 - Clients, called **activities**, reach a service through its declared interface.
 - The core is fully distributed. Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-host services (planned) that others call like any service.
+- As in Linux, a service runs in **user mode** or **kernel mode**. The official service set (NoxHost, NoxShell, install and the other base services) runs in kernel mode, with privileged interfaces such as starting processes, but it is still made of ordinary distributed packages (planned).
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across machines.
 
 Services are WebAssembly components. The contract between a service and its node is a [WIT](wit/noxerve.wit) interface, so a service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component.
@@ -48,22 +49,7 @@ flowchart LR
     b1 <-- "QUIC" --> c1
 ```
 
-Each box is a node: one process that runs one worker, built as the stack below, with its own identity and links.
-
-```mermaid
-block-beta
-    columns 1
-    w["Worker of service Y<br/>a WebAssembly component, written in any language"]
-    i["WIT interfaces<br/>noxerve:agent plus the service's own"]
-    e["wasmtime + WASI<br/>sandbox, memory and CPU limits, declared storage only"]
-    k["NoXerve kernel<br/>identity · membership · placement · state · call routing · NoxDataType"]
-    l["Links<br/>shared memory · Unix socket · QUIC + mutual TLS"]
-    space
-    o["Operating system and hardware (not part of the node)"]
-    style o stroke-dasharray: 5 5
-```
-
-A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
+Each box is a node: one process that runs one worker, with its own identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
 
 ## Repository layout
 

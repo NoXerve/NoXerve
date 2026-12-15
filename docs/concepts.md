@@ -2,7 +2,7 @@
 
 **Deployment.** Every node that shares a deployment seed and can reach the others. One deployment can host many services.
 
-**Node.** One NoXerve process that runs exactly one worker: the kernel library, a WebAssembly engine and that worker. Each node has its own identity (its public key) and its own links, so every worker is a peer node, even next to others on the same machine. Every node runs the same program; none is special. The implementation is the `noxerve-runtime` crate.
+**Node.** One NoXerve process that runs exactly one worker: the NoXerve Agent, a WebAssembly engine and that worker. Each node has its own identity (its public key) and its own links, so every worker is a peer node, even next to others on the same machine. Every node runs the same program; none is special. The implementation is the `noxerve-runtime` crate.
 
 **Machine.** A computer that runs nodes. Its facts for placement (`weight`, `site`, `features`, `amounts`) are the machine's profile, declared in settings under `[node]`. See [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
@@ -45,5 +45,9 @@
 **Fencing token.** An epoch carried by every lease and lock. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
 
 **Capability.** Something a service is allowed to do, declared in its manifest. Calling another service is declared by importing its interface; files only in the fixed spaces declared under `[storage]` (`/data`, `/cache`, read-only `/assets`); reaching an outside host, spawning processes and managing the node (`admin`) are `[capabilities]`. Everything undeclared is denied.
+
+**NoXerve Agent.** The library inside every node: links, membership, placement, call routing, NoxDataType tables and declared state. The name and the role come from the 2020 design, in which every worker process carried its own agent.
+
+**Kernel mode** (planned). As in Linux, where some processes run in kernel mode, some services run in kernel mode: the official service set (NoxHost, install and deployment, NoxShell, base services), with privileged platform interfaces the deployment grants. Every other service runs in **user mode**. Kernel mode is a set of granted interfaces, not a central process: kernel-mode services are ordinary distributed packages.
 
 **Base services.** Services that other services build on, planned since the prototype: NoxFile (distributed files), NoxDatabase, NoxShell, NoxLogging, NoxAuthenticity, NoxPermission, NoxMonitor, NoxHTTP. They are ordinary packages.
