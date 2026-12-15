@@ -52,16 +52,23 @@ Because the contracts are WIT, a service can be written in any language with Com
 
 A worker of service A on machine 1 calls a function on a worker of service B on machine 2:
 
-```text
-A (wasm) ──WIT──► runtime 1 ══ QUIC stream ══► runtime 2 ──WIT──► B (wasm)
-        import example:kv/store            export example:kv/store
-             store.put(k, v)                      store.put(k, v)
+```mermaid
+sequenceDiagram
+    participant A as Service A (wasm)
+    participant R1 as Runtime 1
+    participant R2 as Runtime 2
+    participant B as Service B (wasm)
+    A->>R1: put(k, v) on its import of example:kv/store
+    Note over R1: pick B's worker by placement<br/>(a session stays with its worker)<br/>export callables and handles in the arguments
+    R1->>R2: the call, on a QUIC stream
+    Note over R2: import those callables and handles as proxies
+    R2->>B: put(k, v) on its export of example:kv/store
+    B-->>R2: result
+    R2-->>R1: result
+    R1-->>A: result
 ```
 
-1. A calls `put` on the typed proxy of `example:kv/store`, an interface A imports and B exports.
-2. Runtime 1 picks B's worker (placement, see [placement.md](placement.md); a session stays with the worker that opened it), encodes the arguments, and exports any callables or handles in them into its table for runtime 2.
-3. Runtime 2 imports those as proxies and calls B's export with the decoded arguments.
-4. The result travels back the same way.
+A imports the interface `example:kv/store` and B exports it. Each runtime encodes and decodes the arguments; callables and resource handles in them become entries in the runtimes' tables, so they keep working on the other machine.
 
 If both workers are on the same machine, the runtime delivers the call in memory.
 

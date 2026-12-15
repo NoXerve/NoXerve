@@ -28,20 +28,34 @@ Nothing in a deployment is provisioned as a scheduler, registry or broker. Every
 
 ## How it fits together
 
-```text
-┌──────────────────── machine A ────────────────────┐   ┌──── machine B ────┐
-│ ┌─────────┐ ┌─────────┐ ┌─────────┐               │   │ ┌─────────┐       │
-│ │ service │ │ service │ │ service │  .wasm        │   │ │ service │  ...  │
-│ │ worker  │ │ worker  │ │ worker  │  components   │   │ │ worker  │       │
-│ └────┬────┘ └────┬────┘ └────┬────┘               │   │ └────┬────┘       │
-│      └───── noxerve:agent WIT interface ──┘       │   │      │            │
-│ ┌───────────────────────────────────────────────┐ │   │ ┌────┴──────────┐ │
-│ │ NoXerve runtime (Rust, wasmtime)              │◄┼───┼►│ NoXerve       │ │
-│ │ placement · replication · NoxDataType · packages · net│ │   │ │ runtime       │ │
-│ └───────────────────────────────────────────────┘ │   │ └───────────────┘ │
-└───────────────────────────────────────────────────┘   └───────────────────┘
-          runtimes connect peer-to-peer (QUIC + mutual TLS); no central server
+```mermaid
+flowchart LR
+    subgraph A["Machine A"]
+        direction TB
+        a1["service worker<br/>WASM component"]
+        a2["service worker<br/>WASM component"]
+        ra["NoXerve runtime<br/>Rust + wasmtime"]
+        a1 -- WIT --> ra
+        a2 -- WIT --> ra
+    end
+    subgraph B["Machine B"]
+        direction TB
+        b1["service worker<br/>WASM component"]
+        rb["NoXerve runtime"]
+        b1 -- WIT --> rb
+    end
+    subgraph C["Machine C"]
+        direction TB
+        c1["service worker<br/>WASM component"]
+        rc["NoXerve runtime"]
+        c1 -- WIT --> rc
+    end
+    ra <-- "QUIC + mutual TLS" --> rb
+    rb <--> rc
+    ra <--> rc
 ```
+
+Each machine runs one runtime. Services talk to it only through WIT interfaces, and runtimes talk to each other peer-to-peer. No machine is special: there is no scheduler, registry or broker.
 
 ## Repository layout
 
