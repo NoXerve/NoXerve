@@ -1,0 +1,15 @@
+[package]
+name = "noxerve-sdk-macros"
+description = "The service! macro of the NoXerve SDK"
+version = "0.1.0-dev"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/NoXerve/NoXerve"
+authors = ["The NoXerve Authors"]
+
+[lib]
+proc-macro = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
