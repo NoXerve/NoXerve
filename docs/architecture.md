@@ -105,6 +105,8 @@ Some mechanisms are **reserved for kernel mode**, so that these services can do 
 - **Fewer checks per call.** Calls into them skip per-call metering and capability checks, and they get higher limits and scheduling priority.
 - **Ahead-of-time code.** They can ship precompiled for known machines, so they start at once.
 
+**How a node runs in kernel mode.** There is no separate kernel process and no separate kernel runtime. Every node runs the same runtime: the NoXerve Agent, wasmtime and one worker. The kernel features are built into every agent but are switched off, just as a CPU's privileged instructions exist on every core but only work in kernel mode. When the deployment grants a service kernel mode, the agents of that service's nodes switch the features on for it. The node is still one process with one worker, so a crash still takes down one worker only.
+
 Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other (NoxHost is per-host), so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
 
 ### NoxHost (planned)
