@@ -31,24 +31,39 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 flowchart LR
     subgraph A["Machine A"]
         direction TB
-        a1["node<br/>worker of service X<br/>kernel + wasmtime"]
-        a2["node<br/>worker of service Y<br/>kernel + wasmtime"]
+        a1["worker of service X"]
+        a2["worker of service Y"]
         a1 <-- "shared memory" --> a2
     end
     subgraph B["Machine B"]
         direction TB
-        b1["node<br/>worker of service X<br/>kernel + wasmtime"]
+        b1["worker of service X"]
     end
     subgraph C["Machine C"]
         direction TB
-        c1["node<br/>worker of service Y<br/>kernel + wasmtime"]
+        c1["worker of service Y"]
     end
     a1 <-- "QUIC + mutual TLS" --> b1
     a2 <-- "QUIC" --> c1
     b1 <-- "QUIC" --> c1
 ```
 
-Each box is a node: one worker with its own kernel, identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
+Each box is a node: one process that runs one worker, built as the stack below, with its own identity and links.
+
+```mermaid
+block-beta
+    columns 1
+    w["Worker of service Y<br/>a WebAssembly component, written in any language"]
+    i["WIT interfaces<br/>noxerve:agent plus the service's own"]
+    e["wasmtime + WASI<br/>sandbox, memory and CPU limits, declared storage only"]
+    k["NoXerve kernel<br/>identity · membership · placement · state · call routing · NoxDataType"]
+    l["Links<br/>shared memory · Unix socket · QUIC + mutual TLS"]
+    space
+    o["Operating system and hardware (not part of the node)"]
+    style o stroke-dasharray: 5 5
+```
+
+A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
 
 ## Repository layout
 

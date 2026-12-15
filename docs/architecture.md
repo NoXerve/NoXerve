@@ -12,6 +12,19 @@
 - a **WebAssembly engine** (wasmtime) that runs the worker in a sandbox, with the limits and capabilities its manifest grants;
 - the **worker** itself.
 
+```mermaid
+block-beta
+    columns 1
+    w["Worker of service Y<br/>a WebAssembly component, written in any language"]
+    i["WIT interfaces<br/>noxerve:agent plus the service's own"]
+    e["wasmtime + WASI<br/>sandbox, memory and CPU limits, declared storage only"]
+    k["NoXerve kernel<br/>identity · membership · placement · state · call routing · NoxDataType"]
+    l["Links<br/>shared memory · Unix socket · QUIC + mutual TLS"]
+    space
+    o["Operating system and hardware (not part of the node)"]
+    style o stroke-dasharray: 5 5
+```
+
 Each node has its own identity (a key pair) and its own links. Every worker is therefore a peer node, including workers on the same machine. Several workers never share one process. The implementation is the `noxerve-runtime` crate.
 
 **A machine** (a host) runs as many nodes as placement assigns to it. One of them is planned to run **NoxHost**, a per-host service (below) that starts and stops the others.
@@ -20,18 +33,18 @@ Each node has its own identity (a key pair) and its own links. Every worker is t
 flowchart LR
     subgraph M1["Machine 1"]
         direction TB
-        n1["node: worker of A<br/>kernel + wasmtime"]
-        n2["node: worker of B<br/>kernel + wasmtime"]
-        h1["node: worker of NoxHost<br/>kernel + wasmtime"]
+        n1["worker of A"]
+        n2["worker of B"]
+        h1["worker of NoxHost"]
         h1 -. "starts, stops" .-> n1
         h1 -. "starts, stops" .-> n2
         n1 <-- "shared memory" --> n2
     end
     subgraph M2["Machine 2"]
         direction TB
-        n3["node: worker of A<br/>kernel + wasmtime"]
-        n4["node: worker of C<br/>kernel + wasmtime"]
-        h2["node: worker of NoxHost<br/>kernel + wasmtime"]
+        n3["worker of A"]
+        n4["worker of C"]
+        h2["worker of NoxHost"]
         h2 -. "starts, stops" .-> n3
         h2 -. "starts, stops" .-> n4
         n3 <-- "shared memory" --> n4
@@ -42,7 +55,7 @@ flowchart LR
     n2 <-- QUIC --> n3
 ```
 
-Each box is a node: one worker with its own kernel, NoxHost included. Nodes talk peer-to-peer over whichever link they share: shared memory (or a Unix socket) on the same machine, QUIC between machines. There is no third layer. No node runs a scheduler, a registry or a broker, and no node or group of nodes coordinates the others. The nodes together are the "service system", which the prototype called NoxServiceSystem and described as an operating system that runs on the network. See [zero-center.md](zero-center.md) for the rule and [platform.md](platform.md) for what a node needs from the machine.
+Each box is a node (the stack above), NoxHost included. Nodes talk peer-to-peer over whichever link they share: shared memory (or a Unix socket) on the same machine, QUIC between machines. There is no third layer. No node runs a scheduler, a registry or a broker, and no node or group of nodes coordinates the others. The nodes together are the "service system", which the prototype called NoxServiceSystem and described as an operating system that runs on the network. See [zero-center.md](zero-center.md) for the rule and [platform.md](platform.md) for what a node needs from the machine.
 
 ### Why one worker per node
 
