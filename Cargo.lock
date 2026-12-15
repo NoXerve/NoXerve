@@ -1092,6 +1092,7 @@ name = "noxerve-sim"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "noxerve-membership",
  "noxerve-placement",
 ]
 
