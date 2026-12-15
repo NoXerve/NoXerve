@@ -1,8 +1,13 @@
-# Cooperation patterns
+# Primitives and patterns
 
-The workers of a service cooperate through a small set of patterns. They are layered: each pattern is built from the ones below it, and a service that needs something else builds it from the same parts. No pattern has a center. Where a pattern needs agreement, it uses the weakest rung of the [coordination ladder](replication.md) that is correct.
+The workers of a service cooperate through two layers:
 
-Every pattern is described the same way:
+- **Primitives** are what NoXerve itself provides, as interfaces in `noxerve:platform`. They cannot be built from one another, and a service cannot replace them. Each is described below.
+- **Patterns** are compositions of primitives. The SDK offers common ones, and a service that needs something else composes its own from the same primitives.
+
+Primitives are layered too: each is built on the ones below it. None of them has a center. Where a primitive needs agreement, it uses the weakest rung of the [coordination ladder](replication.md) that is correct.
+
+Every primitive and pattern is described the same way:
 
 - **Use it when**: the situation it fits.
 - **Limits**: what it does not do, and what it costs.
@@ -10,14 +15,15 @@ Every pattern is described the same way:
 - **Terms**: the names it introduces.
 - **How it works**: the mechanism.
 
-| Layer | Pattern | Status |
+| Layer | Members | Status |
 |---|---|---|
-| 0 | [Call](#call), [stream](#stream), [event](#event) | calls built within a worker process; streams and events planned |
-| 1 | [Peer call](#peer-call) | in the WIT; routing between workers planned |
-| 2 | [Group](#group), [shared state](#shared-state), [lock and queue](#lock-and-queue) | group and state kinds `map` and `register` in progress; lock and queue planned |
-| 3 | [Computed choice](#computed-choice) | built |
-| 4 | [Fan-out tree](#fan-out-tree) | planned |
-| 5 | [Pool](#pool), [room](#room) | planned |
+| Primitive, layer 0 | [Call](#call), [stream](#stream), [event](#event) | calls built within a worker process; streams and events planned |
+| Primitive, layer 1 | [Peer call](#peer-call) | in the WIT; routing between workers planned |
+| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lock and queue](#lock-and-queue) | group and state kinds `map` and `register` in progress; broadcast trees, lock and queue planned |
+| Primitive, layer 3 | [Computed choice](#computed-choice), [spawn](#spawn) | computed choice built; spawn planned |
+| Pattern | [Pool](#pool), [room](#room) | planned |
+
+# Primitives
 
 ## Layer 0: talking
 
@@ -49,7 +55,7 @@ Every pattern is described the same way:
 
 ### Peer call
 
-- **Use it when:** a worker needs one specific worker of its own service, for example the one placement picked for a key. It is also the part to build a new pattern from when none of the others fit.
+- **Use it when:** a worker needs one specific worker of its own service, for example the one placement picked for a key. It is also the primitive most new patterns start from.
 - **Limits:** the target may be gone; the caller handles the error, or picks another target with [computed choice](#computed-choice).
 - **Properties:** a [call](#call) between two workers of the same service, addressed by peer ID.
 - **Terms:** *peer* (another worker of the same service), *target*.
@@ -57,13 +63,13 @@ Every pattern is described the same way:
 
 ## Layer 2: groups
 
-### Group
+### Group and broadcast
 
-- **Use it when:** workers exchange data often, manage the same entities, or share a goal.
-- **Limits:** a small group can keep connections open between all its members; a large one cannot, and uses a [fan-out tree](#fan-out-tree) to reach everyone.
-- **Properties:** every member sees the same member list, from membership; members join and leave without anyone's permission.
-- **Terms:** *member*, *view* (the member list with its epoch).
-- **How it works:** the workers of a service are a group. `peer.broadcast` calls every member. Membership gossip keeps the view.
+- **Use it when:** workers exchange data often, manage the same entities, or share a goal; or one worker must tell all the others something.
+- **Limits:** a small group can keep connections open between all its members; a large one cannot. A broadcast to a large group takes several hops, and a member that misses one is repaired by gossip.
+- **Properties:** every member sees the same member list, from membership; members join and leave without anyone's permission. A broadcast has no master: no member forwards more than a bounded number of copies, and the load spreads evenly over time.
+- **Terms:** *member*, *view* (the member list with its epoch), *fan-out*.
+- **How it works:** the workers of a service are a group, and membership gossip keeps the view. `peer.broadcast` reaches every member. In a small group, it calls each one directly. In a large one, it sends along a fan-out tree: the tree for a message is a [computed choice](#computed-choice) keyed by the sender and the message, so every member derives the same tree from the same view and forwards to its own children (planned).
 
 ### Shared state
 
@@ -81,7 +87,7 @@ Every pattern is described the same way:
 - **Terms:** *lease*, *holder*, *fencing token*.
 - **How it works:** state kinds `lock` and `queue` on leaderless consensus (planned).
 
-## Layer 3: computed agreement
+## Layer 3: choosing and growing
 
 ### Computed choice
 
@@ -91,25 +97,26 @@ Every pattern is described the same way:
 - **Terms:** *key*, *salt* (the per-deployment secret that makes the choice unpredictable from outside), *domain* (the service, so different services choose independently).
 - **How it works:** rendezvous hashing over the view: `node.place(key, k)`. See [placement.md](placement.md).
 
-## Layer 4: one to many
+### Spawn
 
-### Fan-out tree
+- **Use it when:** a service needs more workers than it has: more capacity, or a worker on a particular node.
+- **Limits:** within `[workers] min` and `max`, and only on nodes whose profile meets `[needs]`.
+- **Properties:** spawned workers run the same component, receive their arguments in `lifecycle.start`, and join the group like any other member.
+- **Terms:** *spawn*, *where* (this node, a named node, or anywhere).
+- **How it works:** `spawn(where, count, args)`, `stop` and `list` in the planned `workers` interface. On each node, the init service starts the process.
 
-- **Use it when:** one member sends the same thing to a large group, too many to call one by one.
-- **Limits:** a message may take several hops; a member that misses one is repaired by gossip.
-- **Properties:** no master: each member computes its own children, so the tree has no fixed root and no member forwards more than a bounded number of copies; the load spreads evenly over time, because the tree changes with every message key.
-- **Terms:** *fan-out*, *children*.
-- **How it works:** the tree for a message is a [computed choice](#computed-choice) keyed by the sender and the message: every member derives the same tree from the same view, and forwards to its children (planned).
+# Patterns
 
-## Layer 5: composed
+Patterns are composed from the primitives above. They add no new mechanism, so a service can write its own the same way.
+
 
 ### Pool
 
 - **Use it when:** work arrives faster than one worker can handle, and any worker can do any piece of it.
 - **Limits:** pieces of work must be independent, or share state through [shared state](#shared-state).
-- **Properties:** the pool grows and shrinks within `[workers] min` and `max`; work is spread by key with [computed choice](#computed-choice), so there is no dispatcher.
+- **Properties:** the pool grows and shrinks with [spawn](#spawn); work is spread by key with [computed choice](#computed-choice), so there is no dispatcher.
 - **Terms:** *pool size*, *spawn*.
-- **How it works:** a service spawns workers through the `workers` interface; each piece of work goes to the worker placement picks for its key (planned).
+- **How it works:** [spawn](#spawn) and [computed choice](#computed-choice): each piece of work goes to the worker placement picks for its key. An SDK helper (planned).
 
 ### Room
 
@@ -117,4 +124,4 @@ Every pattern is described the same way:
 - **Limits:** each activity is connected to one worker at a time; members of the room on other workers are reached through the group.
 - **Properties:** activities join by opening a session; the room survives any worker, because its state is shared state; when its worker goes, an activity reconnects to another.
 - **Terms:** *room*, *participant*.
-- **How it works:** a session per activity, a `map` for the room's state, and a [fan-out tree](#fan-out-tree) or `peer.broadcast` to tell participants on other workers (planned).
+- **How it works:** a session per activity, a `map` for the room's state, and [broadcast](#group-and-broadcast) to tell participants on other workers. An SDK helper (planned).

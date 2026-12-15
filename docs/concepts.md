@@ -54,4 +54,8 @@
 
 **Kernel mode** (planned). As in Linux, where some processes run in kernel mode, some services run in kernel mode: privileged services, such as a node's init service, a service manager, a shell or an identity service, with privileged platform interfaces the deployment grants. Which services get kernel mode is the deployment's choice; NoXerve depends on none of them. A kernel-mode worker runs on the same runtime as any other worker, with the runtime's kernel features switched on for it. Some mechanisms are reserved for kernel mode so these services can do their job more efficiently: direct access to the runtime's view, routes and links, zero-copy shared memory between worker processes on one node, and calls without per-call metering. Every other service runs in **user mode**. Kernel mode is a set of granted interfaces, not a central process: kernel-mode services are ordinary distributed packages.
 
+**Primitive.** A building block NoXerve itself provides, as an interface in `noxerve:platform`: call, stream, event, peer call, group and broadcast, shared state, lock and queue, computed choice, spawn. Primitives cannot be built from one another. See [primitives.md](primitives.md).
+
+**Pattern.** A composition of primitives, such as a pool or a room. The SDK offers common patterns; a service can compose its own.
+
 **Base services.** Services that other services build on (planned): distributed files, a database, a shell, logging, identity and permissions, monitoring, HTTP. They are ordinary packages, and NoXerve depends on none of them in particular.

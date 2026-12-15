@@ -7,7 +7,7 @@
 | [zero-center.md](zero-center.md) | No special node; the coordination ladder; what physics allows; static stability and fencing |
 | [placement.md](placement.md) | Computed placement, gossip membership, node profiles, needs, weights and sites |
 | [replication.md](replication.md) | State kinds (map, register, later counter, set, lock, queue), stamps and quorums |
-| [patterns.md](patterns.md) | How the workers of a service cooperate: calls, peer calls, groups, shared state, computed choice, fan-out, pools, rooms |
+| [primitives.md](primitives.md) | How the workers of a service cooperate. Primitives NoXerve provides: call, stream, event, peer call, group and broadcast, shared state, lock and queue, computed choice, spawn. Patterns composed from them: pool, room |
 | [platform.md](platform.md) | What the runtime needs from a node, link drivers, how NoXerve ships |
 | [datatype.md](datatype.md) | Callable values across nodes and languages |
 | [updates.md](updates.md) | Availability goal, updates without downtime (majority cutover), NoxSystem updating itself, the rules services follow |
