@@ -1,12 +1,24 @@
-//! Replication primitives for worker groups.
+//! Replication for state objects, one module per rung of the coordination
+//! ladder ([`ladder`]):
 //!
-//! Every write carries a [`Stamp`] = (epoch, sequence). Replicas reject
-//! anything older than what they have seen, and a new owner must start a new
-//! epoch. Quorum sizes are checked so reads always overlap the latest write.
-//! The consensus protocol that drives this (a Raft- or VR-style view change)
-//! lives in the runtime; this crate holds the rules every replica applies.
+//! - [`map`]: coordination-free. A delta-state CRDT map, last writer wins
+//!   per key by hybrid logical clock ([`hlc`]).
+//! - [`register`]: leaderless quorum. A multi-writer atomic register (ABD).
+//!
+//! Every replica is a plain state machine that takes messages and returns
+//! messages. Nothing here opens a socket, spawns a task or reads a clock;
+//! the runtime carries the messages and owns the timers.
+//!
+//! The building blocks shared by the quorum rungs live at the top level: a
+//! [`Stamp`] (epoch, sequence) orders writes and fences clients working from
+//! an older epoch, and a [`Quorum`] checks that quorum sizes overlap.
 
 #![forbid(unsafe_code)]
+
+pub mod hlc;
+pub mod ladder;
+pub mod map;
+pub mod register;
 
 use noxerve_placement::WorkerId;
 
@@ -47,6 +59,14 @@ pub enum Error {
         n: usize,
         /// Write quorum.
         write: usize,
+    },
+    /// A replica set whose size is not the quorum's `n`.
+    #[error("{replicas} replicas, but the quorum is sized for {n}")]
+    WrongSize {
+        /// Distinct replicas given.
+        replicas: usize,
+        /// The quorum's replica count.
+        n: usize,
     },
     /// The write is older than what this replica already holds.
     #[error("stale write {got:?}, replica is at {current:?}")]

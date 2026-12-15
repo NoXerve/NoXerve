@@ -40,8 +40,8 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Booting a node: the OS service manager starts the init service named in the node's configuration, in kernel mode; worker processes outlive the process that started them
 - [ ] Routing calls, sessions and callables between nodes (proxying; no third-party handoff yet)
 - [ ] Worker-native services: the `workers` interface (`spawn(where, count, args)`, `stop`, `list`), respecting `[workers] max`
-- [ ] State kind `map` (CRDT, last writer wins per key)
-- [ ] State kind `register` (leaderless quorum, ABD)
+- [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`
+- [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`
 - [ ] End-to-end test with three nodes
 
 ## M3: declarative install
