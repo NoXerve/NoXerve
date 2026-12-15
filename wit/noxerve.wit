@@ -18,7 +18,7 @@
 /// }
 ///
 /// world service {
-///     include noxerve:agent/service-worker@0.1.0;
+///     include noxerve:platform/service-worker@0.1.0;
 ///     export chat;
 /// }
 /// ```
@@ -31,7 +31,7 @@
 /// This package only holds what every service needs: lifecycle, information
 /// about the node and its peers, replicated state, logging, untyped callables
 /// and a dynamic escape hatch for shells and gateways.
-package noxerve:agent@0.1.0;
+package noxerve:platform@0.1.0;
 
 /// Shared types.
 interface types {

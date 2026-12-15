@@ -21,7 +21,7 @@ name = "Hello"
 version = "0.1.0"
 description = "Echoes text, opens greeting sessions and hands out a callable greeter."
 world = "example:hello/service@0.1.0"   # the service's own world; it includes
-                                        # noxerve:agent/service-worker@0.1.0
+                                        # noxerve:platform/service-worker@0.1.0
 component = "service.wasm"              # default
 
 [interfaces]            # the API, declared; checked against the component
@@ -78,7 +78,7 @@ Files are local to one machine. When placement moves a worker, its `/data` does 
 
 A WebAssembly component carries the WIT of everything it imports and exports. `noxerve pack` reads it and refuses the package unless:
 
-- the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:agent/service-worker`);
+- the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`);
 - its own exports are exactly `[interfaces].exports`;
 - every interface it imports from another service is in `[interfaces].imports`;
 - it imports `wasi:sockets` only with `[capabilities].network`.

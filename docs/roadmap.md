@@ -4,7 +4,7 @@ Priorities follow the prior-art survey: build the part that is new (the capabili
 
 ## Done
 
-- [x] Cargo workspace and the `noxerve:agent@0.1.0` WIT world (validated in tests)
+- [x] Cargo workspace and the `noxerve:platform@0.1.0` WIT world (validated in tests)
 - [x] `noxerve-placement`: rendezvous placement, views with epochs
 - [x] `noxerve-placement`: node profiles and needs, weighted rendezvous in fixed-point arithmetic, `prefer_site`
 - [x] `noxerve-replication`: stamps, strict quorum checks, stale-write fencing, freshest read
@@ -34,7 +34,7 @@ Priorities follow the prior-art survey: build the part that is new (the capabili
 - [ ] Gossip membership (SWIM style): probing, suspicion, join through any peer with an admission credential, versioned views
 - [ ] Placement wired to machine profiles and service needs
 - [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the host of a per-host service (this host, a named host, or by key)
-- [ ] The `noxerve:agent/process` interface, granted with `[capabilities].process`
+- [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`
 - [ ] NoxHost: starts and stops node processes as placement assigns them, keeps the local package store, reports the machine's profile and health, answers local discovery
 - [ ] Routing calls, sessions and callables between nodes (proxying; no third-party handoff yet)
 - [ ] Worker-native services: the `workers` interface (`spawn(where, count, args)`, `stop`, `list`), respecting `[workers] max`

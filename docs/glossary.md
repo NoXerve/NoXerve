@@ -4,10 +4,10 @@ Old names (Node.js prototype) and new names (Rust rewrite).
 
 | Prototype | Rewrite | Meaning |
 |---|---|---|
-| NoXerve Agent | **NoXerve Agent** (kept) | Still the library inside each worker's process, now in Rust. The agent, a WebAssembly engine and one worker together make a **node**. |
+| NoXerve Agent | **NoXerve runtime** | The library inside each worker's process, now in Rust. The runtime, a WebAssembly engine and one worker together make a **node**. The old name is retired. |
 | NoXerveServiceSet | **the service set**, running in **kernel mode** (planned) | The official services with privileged interfaces, like processes in Linux kernel mode |
 | (none) | runtime → **node** | Early drafts of the rewrite called the per-machine process "the runtime" and let it host many workers. That model was dropped: each worker is its own node. "Runtime" now only names the `noxerve-runtime` crate, which implements the node. |
-| NoxServiceSystem (NSSystem) | the kernel-mode service set (planned); placement in every agent | The report's "operating system running on the network", with kernel space and user space. Its worker manager becomes placement computed by every agent plus NoxHost; its service manager becomes the install service. |
+| NoxServiceSystem (NSSystem) | the kernel-mode service set (planned); placement in every runtime | The report's "operating system running on the network", with kernel space and user space. Its worker manager becomes placement computed by every runtime plus NoxHost; its service manager becomes the install service. |
 | NoxServiceSystem launcher, hosts manager | NoxHost, a per-host service (planned) | Starting and stopping worker processes on a machine |
 | Worker | Worker | One instance of a service, running in its own node |
 | Service / Activity | Service / Activity | A service and a client of it |

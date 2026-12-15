@@ -3,7 +3,7 @@
 package example:hello@0.1.0;
 
 interface greet {
-    use noxerve:agent/types@0.1.0.{worker-id, callable};
+    use noxerve:platform/types@0.1.0.{worker-id, callable};
 
     /// Who answered a call.
     record whoami-info {
@@ -34,6 +34,6 @@ interface greet {
 }
 
 world service {
-    include noxerve:agent/service-worker@0.1.0;
+    include noxerve:platform/service-worker@0.1.0;
     export greet;
 }

@@ -5,10 +5,10 @@
 //!
 //! * One authenticated, encrypted connection per pair of runtimes:
 //!   QUIC with mutual TLS 1.3 (quinn + rustls). This replaces the Node.js
-//!   agent's homemade RSA-2048 + AES-256-CBC scheme, which had no forward
+//!   prototype's homemade RSA-2048 + AES-256-CBC scheme, which had no forward
 //!   secrecy and no authenticated encryption.
 //! * Many logical streams multiplexed on that connection (worker sockets,
-//!   scope broadcasts, group traffic, NoxDataType calls). The old agent opened a
+//!   scope broadcasts, group traffic, NoxDataType calls). The prototype opened a
 //!   fresh tunnel and handshake for every socket.
 //! * Same-machine traffic never touches the network.
 

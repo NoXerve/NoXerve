@@ -1,5 +1,5 @@
 //! Hosting one worker: the wasmtime engine, the platform imports
-//! (`noxerve:agent`), and dynamic calls into the worker's own exports.
+//! (`noxerve:platform`), and dynamic calls into the worker's own exports.
 //!
 //! A node runs exactly one worker, so a [`Worker`] owns its whole wasmtime
 //! store. Several workers never share a process.
@@ -21,21 +21,21 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit",
-        world: "noxerve:agent/service-worker",
+        world: "noxerve:platform/service-worker",
         imports: { default: async | trappable },
         exports: { default: async },
         with: {
-            "noxerve:agent/types.callable": super::CallableRef,
-            "noxerve:agent/state.store": super::StoreRef,
-            "noxerve:agent/dynamic.session": super::SessionRef,
+            "noxerve:platform/types.callable": super::CallableRef,
+            "noxerve:platform/state.store": super::StoreRef,
+            "noxerve:platform/dynamic.session": super::SessionRef,
         },
     });
 }
 
-use bindings::noxerve::agent::types::{Error as WitError, Payload as WitPayload};
-use bindings::noxerve::agent::{dynamic, log, node, peer, state, types};
+use bindings::noxerve::platform::types::{Error as WitError, Payload as WitPayload};
+use bindings::noxerve::platform::{dynamic, log, node, peer, state, types};
 
-pub use bindings::noxerve::agent::types::Error as CallError;
+pub use bindings::noxerve::platform::types::Error as CallError;
 
 /// How often the engine's epoch advances. A running worker yields to the
 /// node's other tasks at every tick.
@@ -511,7 +511,7 @@ impl Worker {
     pub async fn start(&mut self) -> Result<Result<(), CallError>, HostError> {
         Ok(self
             .bindings
-            .noxerve_agent_lifecycle()
+            .noxerve_platform_lifecycle()
             .call_start(&mut self.store)
             .await?)
     }
@@ -520,7 +520,7 @@ impl Worker {
     pub async fn stop(&mut self) -> Result<(), HostError> {
         Ok(self
             .bindings
-            .noxerve_agent_lifecycle()
+            .noxerve_platform_lifecycle()
             .call_stop(&mut self.store)
             .await?)
     }
@@ -539,7 +539,7 @@ impl Worker {
         })?;
         let reply = self
             .bindings
-            .noxerve_agent_callables()
+            .noxerve_platform_callables()
             .call_invoke(&mut self.store, local_id, &args)
             .await?;
         match reply {

@@ -8,14 +8,14 @@ The prototype is preserved under the [`legacy-nodejs`](https://github.com/NoXerv
 
 | Part | Size | State |
 |---|---|---|
-| NoXerve Agent (Node.js) | ~13,500 lines | Worked for its main paths. Only WebSocket and in-process transports were implemented; TCP, UDP and Unix sockets were empty stubs. |
+| Runtime library (Node.js; then called NoXerve Agent) | ~13,500 lines | Worked for its main paths. Only WebSocket and in-process transports were implemented; TCP, UDP and Unix sockets were empty stubs. |
 | Protocols | ~7,500 lines | Worker affairs (join, leave, handshakes), worker socket, scope, group, service/activity, NSDT, Global Deterministic Random with ACORN |
 | Worker group objects | ~600 lines | Variable (ownership moves to the last writer), Locker, sync and async queues |
 | Absence Tolerance Record | ~400 lines | Did not run: reused message codes 0x03 and 0x04, called an undefined `broadcast_record_update()`, referenced a missing `no_enough_alive_peers` code, `syncRecord` empty |
 | Random Dynamic Master Group | 0 lines | Designed in handwritten notes; the file was empty. Dropped in the rewrite (see below). |
 | NoxServiceSystem | ~1,400 lines | Launcher, CLI, worker affairs manager; installer, hosts manager and fundamental services manager were empty files |
 | Worker shoaling | stubs | Interfaces only, never merged (2021; tag `archive/worker-shoaling`) |
-| Python, Go, Rust, Deno agents | 0 lines | Placeholders |
+| Python, Go, Rust, Deno versions of the library | 0 lines | Placeholders |
 
 The last code change was in February 2021.
 
@@ -35,7 +35,7 @@ From the design:
 - Services made of workers; activities as clients; service functions; worker sockets, scopes, groups.
 - Callables as data (NSDT, now [NoxDataType](datatype.md)).
 - Placement computed from a shared seed instead of asked of a scheduler.
-- Each worker as its own process carrying its own agent, so workers are peers. The rewrite keeps this: each worker runs in its own node.
+- Each worker as its own process carrying its own copy of the library, so workers are peers. The rewrite keeps this: each worker runs in its own node.
 - Base services as ordinary services: NoxFile, NoxDatabase, NoxShell, NoxLogging, NoxAuthenticity, NoxPermission, NoxMonitor, NoxHTTP; apps such as Talksy.
 - Target hardware down to a Raspberry Pi.
 
@@ -43,7 +43,7 @@ From the design:
 
 | Prototype | Rewrite | Reason |
 |---|---|---|
-| A NoXerve Agent library inside every worker process, one implementation per language (planned) | A node per worker: the NoXerve Agent, wasmtime and one WebAssembly worker | Same shape as 2020: each worker is a peer process with its own agent, and a crash takes down one worker only. The 2020 roadmap rejected thin wrappers as too heavy for small machines and planned one native agent per language. WebAssembly components remove that tradeoff: one node implementation, services in any language. An early draft of the rewrite put many workers in one shared per-machine process; it was rejected to keep crash isolation and to keep every worker a full peer. |
+| The library (then called NoXerve Agent) inside every worker process, one implementation per language (planned) | A node per worker: the NoXerve runtime, wasmtime and one WebAssembly worker | Same shape as 2020: each worker is a peer process with its own runtime, and a crash takes down one worker only. The 2020 roadmap rejected thin wrappers as too heavy for small machines and planned one native agent per language. WebAssembly components remove that tradeoff: one node implementation, services in any language. An early draft of the rewrite put many workers in one shared per-machine process; it was rejected to keep crash isolation and to keep every worker a full peer. |
 | Node.js | Rust | Small footprint, no garbage-collection pauses, wasmtime is Rust |
 | Global Deterministic Random: `random(seed=T, 1..N, k)` | Rendezvous hashing over an epoch-numbered view | GDR remapped almost every key when N changed and could pick a worker twice. See [placement.md](placement.md). |
 | Each worker's own list of peers | An agreed view with an epoch | "Everyone computes the same answer" needs everyone to have the same input |

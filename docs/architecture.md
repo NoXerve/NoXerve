@@ -8,7 +8,7 @@
 
 **A node** is one operating-system process that runs **exactly one worker**. It contains:
 
-- the **NoXerve Agent**, the library every node carries: links, membership, placement, call routing, NoxDataType tables, declared state;
+- the **NoXerve runtime**, the library every node carries: links, membership, placement, call routing, NoxDataType tables, declared state;
 - a **WebAssembly engine** (wasmtime) that runs the worker in a sandbox, with the limits and capabilities its manifest grants;
 - the **worker** itself.
 
@@ -16,9 +16,9 @@
 block-beta
     columns 1
     w["Worker of service Y<br/>a WebAssembly component, written in any language"]
-    i["WIT interfaces<br/>noxerve:agent plus the service's own"]
+    i["WIT interfaces<br/>noxerve:platform plus the service's own"]
     e["wasmtime + WASI<br/>sandbox, memory and CPU limits, declared storage only"]
-    k["NoXerve Agent<br/>identity · membership · placement · state · call routing · NoxDataType"]
+    k["NoXerve runtime<br/>identity · membership · placement · state · call routing · NoxDataType"]
     l["Links<br/>shared memory · Unix socket · QUIC + mutual TLS"]
     space
     o["Operating system and hardware (not part of the node)"]
@@ -59,9 +59,9 @@ Each box is a node (the stack above), NoxHost included. Nodes talk peer-to-peer 
 
 ### Why one worker per node
 
-- **A crash takes down one worker only.** A fault in the engine, the agent or the host code of one worker does not stop any other.
+- **A crash takes down one worker only.** A fault in the engine, the runtime or the host code of one worker does not stop any other.
 - **Every worker is a full peer.** It has its own identity, its own links and its own view, so the distributed protocols treat all workers alike, whether they share a machine or not.
-- **It matches the 2020 design**, in which each worker process carried its own NoXerve Agent.
+- **It matches the 2020 design**, in which each worker process carried its own copy of the library.
 
 The cost is memory: one engine per worker process. Compiled components are cached on disk and mapped from there, so nodes that run the same service share the compiled code through the operating system's page cache.
 
@@ -85,7 +85,7 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 
 NoXerve is a service system that runs on the network, and like an operating system it has two modes. As in Linux, where some processes run in kernel mode, some services run in **kernel mode**:
 
-- **Kernel-mode services** form the official service set (the prototype's NoXerveServiceSet): NoxHost, install and deployment, NoxShell, and the base services others build on. The deployment grants them privileged platform interfaces, such as `noxerve:agent/process` to start node processes, or the interfaces that change the deployment itself.
+- **Kernel-mode services** form the official service set (the prototype's NoXerveServiceSet): NoxHost, install and deployment, NoxShell, and the base services others build on. The deployment grants them privileged platform interfaces, such as `noxerve:platform/process` to start node processes, or the interfaces that change the deployment itself.
 - **User-mode services** are everything else. They see only the platform interfaces every service gets and the interfaces of other services they declare.
 
 ```mermaid
@@ -93,19 +93,19 @@ block-beta
     columns 1
     user["User mode: services (chat, home lab, your own)"]
     kernel["Kernel mode: the service set (NoxHost, install, NoxShell, base services)"]
-    agent["NoXerve Agent in every node: links · membership · placement · routing · state"]
+    rt["NoXerve runtime in every node: links · membership · placement · routing · state"]
     os["Machines: operating system and hardware"]
     style os stroke-dasharray: 5 5
 ```
 
 Some mechanisms are **reserved for kernel mode**, so that these services can do their job more efficiently. User-mode services never get them:
 
-- **Direct access to the agent.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
-- **Zero-copy local data.** They can share memory regions with the agent and with other nodes on the same machine, for example to hand a file or a frame to another service without copying it.
+- **Direct access to the runtime.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
+- **Zero-copy local data.** They can share memory regions with the runtime and with other nodes on the same machine, for example to hand a file or a frame to another service without copying it.
 - **Fewer checks per call.** Calls into them skip per-call metering and capability checks, and they get higher limits and scheduling priority.
 - **Ahead-of-time code.** They can ship precompiled for known machines, so they start at once.
 
-**How a node runs in kernel mode.** There is no separate kernel process and no separate kernel runtime. Every node runs the same runtime: the NoXerve Agent, wasmtime and one worker. The kernel features are built into every agent but are switched off, just as a CPU's privileged instructions exist on every core but only work in kernel mode. When the deployment grants a service kernel mode, the agents of that service's nodes switch the features on for it. The node is still one process with one worker, so a crash still takes down one worker only.
+**How a node runs in kernel mode.** There is no separate kernel process and no separate kernel runtime. Every node runs the same NoXerve runtime with wasmtime and one worker. The kernel features are built into every runtime but are switched off, just as a CPU's privileged instructions exist on every core but only work in kernel mode. When the deployment grants a service kernel mode, the runtimes of that service's nodes switch the features on for it. The node is still one process with one worker, so a crash still takes down one worker only.
 
 Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other (NoxHost is per-host), so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
 
@@ -118,7 +118,7 @@ Kernel mode is a set of granted interfaces, not a place. A kernel-mode service i
 - reports the host's profile and health;
 - answers local discovery: which node on this host serves what.
 
-It starts and stops nodes through the platform interface `noxerve:agent/process` (spawn, stop and watch node processes), which a node grants only to a service with `[capabilities].process`.
+It starts and stops nodes through the platform interface `noxerve:platform/process` (spawn, stop and watch node processes), which a node grants only to a service with `[capabilities].process`.
 
 Only NoxHost's own node is started by the operating system's service manager (systemd, launchd) at boot. Everything after that is declared, and NoxHost is upgraded and rolled back like any other package. It is local to its host, not a network role: other hosts do not depend on state it holds, and its failure stops no node that is already running.
 
@@ -134,7 +134,7 @@ A service is a set of cooperating workers, as in the 2020 design, and it can gro
 
 Spawned workers run the same component and receive `args` in `lifecycle.start`. Spawning respects `[workers] max`. On each host, the actual process is started by NoxHost.
 
-None of this is built yet: the manifest does not accept `placement` today, and neither `noxerve:agent/process` nor `workers` is in the WIT.
+None of this is built yet: the manifest does not accept `placement` today, and neither `noxerve:platform/process` nor `workers` is in the WIT.
 
 ## Inside a node
 
@@ -147,7 +147,7 @@ flowchart TB
     member["membership<br/>(gossip)"]
     state["declared state<br/>(map, register, ...)"]
     links["link drivers<br/>shared memory, Unix socket, QUIC"]
-    svc -- "WIT: noxerve:agent" --> host
+    svc -- "WIT: noxerve:platform" --> host
     host --> calls
     calls --> place
     calls --> links
@@ -157,9 +157,9 @@ flowchart TB
     place --> member
 ```
 
-The agent:
+The runtime:
 
-- implements the `noxerve:agent` WIT interfaces that the worker imports (node information, peer calls, replicated state, dynamic calls, logging) and routes calls to other services' declared interfaces;
+- implements the `noxerve:platform` WIT interfaces that the worker imports (node information, peer calls, replicated state, dynamic calls, logging) and routes calls to other services' declared interfaces;
 - keeps the NoxDataType import and export tables, so a callable created by one worker can be invoked from any other node;
 - computes placement and takes part in gossip membership with the other nodes;
 - replicates the declared state its worker holds.
@@ -169,7 +169,7 @@ The agent:
 Every service has two contracts, both in WIT:
 
 1. **Its own interfaces**, declared in its own WIT package and listed in `manifest.toml`. This is its API: typed functions and sessions (resources). Activities import them and get typed proxies. See [`examples/hello/wit/hello.wit`](../examples/hello/wit/hello.wit).
-2. **The platform**, [`wit/noxerve.wit`](../wit/noxerve.wit). The service's world includes `noxerve:agent/service-worker@0.1.0`:
+2. **The platform**, [`wit/noxerve.wit`](../wit/noxerve.wit). The service's world includes `noxerve:platform/service-worker@0.1.0`:
 
 | Imported by the service | Purpose |
 |---|---|
@@ -189,7 +189,7 @@ Every service has two contracts, both in WIT:
 
 ```wit
 world service {
-    include noxerve:agent/service-worker@0.1.0;
+    include noxerve:platform/service-worker@0.1.0;
     export greet;                        // example:hello/greet
     // import example:chat/chat@1.0.0;   // another service it uses
 }
@@ -218,8 +218,8 @@ A worker of service A calls a function on a worker of service B. Each runs in it
 ```mermaid
 sequenceDiagram
     participant A as Worker of A (wasm)
-    participant NA as Node of A (agent)
-    participant NB as Node of B (agent)
+    participant NA as Node of A (runtime)
+    participant NB as Node of B (runtime)
     participant B as Worker of B (wasm)
     A->>NA: put(k, v) on its import of example:kv/store
     Note over NA: pick B's worker by placement<br/>(a session stays with its worker)<br/>export callables and handles in the arguments
@@ -246,8 +246,8 @@ A call is a notification, not a store of record. If losing the call would lose d
 
 | Prototype (Node.js, 2019–2021) | Rewrite |
 |---|---|
-| Each worker is a Node process that loads the NoXerve Agent library | Each worker is a node process: the NoXerve Agent, wasmtime and one WASM worker. Same shape, any language. |
-| One agent implementation per language (planned) | One node implementation; services in any language |
+| Each worker is a Node.js process that loads the NoXerve library (then called the agent) | Each worker is a node process: the NoXerve runtime, wasmtime and one WASM worker. Same shape, any language. |
+| One library implementation per language (planned) | One node implementation; services in any language |
 | Every socket, scope and activity opens its own tunnel and handshake | One connection per pair of nodes, many streams |
 | WebSocket only; TCP, UDP and Unix transports were empty stubs | Link drivers: shared memory and Unix sockets on one machine, QUIC with mutual TLS between machines |
 | NoxServiceSystem is one more service | Service management is part of every node; NoxHost, a per-host service, starts node processes (planned) |

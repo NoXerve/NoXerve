@@ -27,11 +27,11 @@ These come from the original project's planning board and design, and still hold
 5. **Event-based.** Everything a service sees is a call or an event.
 6. **Build an ecosystem.** Services are self-contained packages, installed by declaration; base services (files, database, shell, logging, auth) are services too.
 7. **Light enough for small machines.** A Raspberry Pi should be able to run nodes.
-8. **One worker per process.** Each worker runs in its own node, with its own identity and links, so a crash takes down one worker only. This matches the 2020 design, in which each worker process carried its own NoXerve Agent.
+8. **One worker per process.** Each worker runs in its own node, with its own identity and links, so a crash takes down one worker only. This matches the 2020 design, in which each worker process carried its own copy of the library.
 
 Four principles are new in the rewrite:
 
 9. **Zero center.** No node, process or committee is special, and no role is held by a single process. Agreement uses the weakest correct form: computed, coordination-free, leaderless quorum, leaderless consensus. A leader may only be a speed-up. No single failure, or failure of a minority, blocks the system. See [zero-center.md](zero-center.md).
 10. **Platform independence.** The core needs a clock, randomness, a task executor, a way to send frames to a neighbour, and memory. Storage is optional, every transport is an optional link driver, and no operating system is assumed. See [platform.md](platform.md).
 11. **Adopt published mechanisms; invent only where there is a gap.** The prior-art survey showed that most of the prototype's algorithms were reinventions. The rewrite uses the known versions (rendezvous hashing, SWIM gossip, CRDTs, ABD quorums, fencing tokens, CapTP semantics) and keeps the novelty for the integration and for storable cross-machine callables.
-12. **One implementation, any language.** The prototype planned a separate native agent per language. WebAssembly components make one node implementation enough.
+12. **One implementation, any language.** The prototype planned a separate native library per language. WebAssembly components make one node implementation enough.

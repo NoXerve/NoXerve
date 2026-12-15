@@ -15,7 +15,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 NoXerve runs **installable services across a cluster of machines**, with no control plane and no center:
 
 - A **service** is an installable package: a WebAssembly component plus a manifest that declares its interfaces, its state, what it needs from a machine and what it may do.
-- A service runs as many **workers**. Each worker runs in its own **node**: one process with the NoXerve Agent (the library every node carries), a WebAssembly engine and that one worker. Every worker is therefore a peer node, even next to others on the same machine.
+- A service runs as many **workers**. Each worker runs in its own **node**: one process with the NoXerve runtime (the library every node carries), a WebAssembly engine and that one worker. Every worker is therefore a peer node, even next to others on the same machine.
 - Nodes find each other by gossip and divide the work by deterministic placement, which takes each machine's profile (capacity, site, features such as a GPU) into account.
 - Clients, called **activities**, reach a service through its declared interface.
 - The core is fully distributed. Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-host services (planned) that others call like any service.
@@ -32,24 +32,34 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 flowchart LR
     subgraph A["Machine A"]
         direction TB
-        a1["worker of service X"]
-        a2["worker of service Y"]
+        subgraph a1["node"]
+            direction TB
+            a1w["worker of service X"] ~~~ a1r["NoXerve runtime"]
+        end
+        subgraph a2["node"]
+            direction TB
+            a2w["worker of service Y"] ~~~ a2r["NoXerve runtime"]
+        end
         a1 <-- "shared memory" --> a2
     end
     subgraph B["Machine B"]
-        direction TB
-        b1["worker of service X"]
+        subgraph b1["node"]
+            direction TB
+            b1w["worker of service X"] ~~~ b1r["NoXerve runtime"]
+        end
     end
     subgraph C["Machine C"]
-        direction TB
-        c1["worker of service Y"]
+        subgraph c1["node"]
+            direction TB
+            c1w["worker of service Y"] ~~~ c1r["NoXerve runtime"]
+        end
     end
     a1 <-- "QUIC + mutual TLS" --> b1
     a2 <-- "QUIC" --> c1
     b1 <-- "QUIC" --> c1
 ```
 
-Each box is a node: one process that runs one worker, with its own identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
+Each node is one process: a worker on top of the NoXerve runtime, with its own identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
 
 ## Repository layout
 

@@ -33,7 +33,7 @@ pub const MANIFEST: &str = "manifest.toml";
 /// The extension every package file ends with.
 pub const EXTENSION: &str = ".nox";
 /// The WIT world services are built against.
-pub const DEFAULT_WORLD: &str = "noxerve:agent/service-worker@0.1.0";
+pub const DEFAULT_WORLD: &str = "noxerve:platform/service-worker@0.1.0";
 
 /// `manifest.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,7 +78,7 @@ pub struct Service {
     #[serde(default)]
     pub description: String,
     /// The WIT world the component implements: usually the service's own
-    /// world, which includes `noxerve:agent/service-worker`.
+    /// world, which includes `noxerve:platform/service-worker`.
     #[serde(default = "default_world")]
     pub world: String,
     /// Path of the component inside the package.
@@ -103,7 +103,7 @@ pub struct Interfaces {
     pub exports: Vec<String>,
     /// Other services' interfaces this service uses. This is also the
     /// permission list: a service can call nothing it does not import.
-    /// The platform (`noxerve:agent/*`) is always available.
+    /// The platform (`noxerve:platform/*`) is always available.
     #[serde(default)]
     pub imports: Vec<String>,
 }
@@ -557,7 +557,7 @@ interface other {
 }
 
 world service {
-    include noxerve:agent/service-worker@0.1.0;
+    include noxerve:platform/service-worker@0.1.0;
     export greet;
 }
 
@@ -634,7 +634,7 @@ world bare {
             format!("{base}component=\"../x.wasm\""),
             format!("{base}bogus=1"),
             format!("{base}[interfaces]\nexports=[\"not-an-interface\"]"),
-            format!("{base}[interfaces]\nimports=[\"noxerve:agent/log@0.1.0\"]"),
+            format!("{base}[interfaces]\nimports=[\"noxerve:platform/log@0.1.0\"]"),
             format!("{base}[state.Rooms]\nkind=\"map\""),
             format!("{base}[state.rooms]\nkind=\"spreadsheet\""),
             format!("{base}[storage]\ndata={{size-mb=0}}"),
@@ -651,9 +651,12 @@ world bare {
         assert!(i.exports.contains(&"test:hello/greet@0.1.0".to_string()));
         assert!(
             i.exports
-                .contains(&"noxerve:agent/lifecycle@0.1.0".to_string())
+                .contains(&"noxerve:platform/lifecycle@0.1.0".to_string())
         );
-        assert!(i.imports.contains(&"noxerve:agent/node@0.1.0".to_string()));
+        assert!(
+            i.imports
+                .contains(&"noxerve:platform/node@0.1.0".to_string())
+        );
     }
 
     #[test]

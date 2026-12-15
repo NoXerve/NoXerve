@@ -3,7 +3,7 @@
 //! Every runtime that holds the same [`ClusterSalt`] and the same [`View`]
 //! computes the same answer to "which workers are responsible for this key?"
 //! without sending a single message. This is the successor of the Node.js
-//! agent's *Global Deterministic Random* (GDR).
+//! prototype's *Global Deterministic Random* (GDR).
 //!
 //! GDR drew `k` numbers from `1..=N` with a generator seeded by the task id.
 //! That remapped almost every key whenever `N` changed and could pick the same

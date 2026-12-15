@@ -7,7 +7,7 @@
 use crate::{Error, Manifest};
 
 /// The interface namespace every node provides.
-pub const PLATFORM: &str = "noxerve:agent/";
+pub const PLATFORM: &str = "noxerve:platform/";
 
 /// The platform interfaces every service must export.
 pub const REQUIRED_EXPORTS: [&str; 2] = ["lifecycle", "callables"];
@@ -66,7 +66,7 @@ impl Interfaces {
             let prefix = format!("{PLATFORM}{required}@");
             if !self.exports.iter().any(|e| e.starts_with(&prefix)) {
                 problems.push(format!(
-                    "does not export {PLATFORM}{required} (include the world noxerve:agent/service-worker)"
+                    "does not export {PLATFORM}{required} (include the world noxerve:platform/service-worker)"
                 ));
             }
         }

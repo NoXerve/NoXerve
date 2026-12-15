@@ -19,11 +19,11 @@ wit_bindgen::generate!({
 use std::cell::Cell;
 
 use exports::example::hello::greet::{Callable, Guest as Greet, GuestSession, WhoamiInfo};
-use exports::noxerve::agent::{callables::Guest as Callables, lifecycle::Guest as Lifecycle};
-use noxerve::agent::log::{Level, write as log};
-use noxerve::agent::node;
-use noxerve::agent::state::Store;
-use noxerve::agent::types::{Error, Payload};
+use exports::noxerve::platform::{callables::Guest as Callables, lifecycle::Guest as Lifecycle};
+use noxerve::platform::log::{Level, write as log};
+use noxerve::platform::node;
+use noxerve::platform::state::Store;
+use noxerve::platform::types::{Error, Payload};
 use noxerve_datatype::Value;
 
 const GREETER: u64 = 1;

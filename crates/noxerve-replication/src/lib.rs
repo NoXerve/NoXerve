@@ -1,6 +1,6 @@
 //! Replication primitives for worker groups.
 //!
-//! This is the successor of the Node.js agent's *Absence Tolerance Record*
+//! This is the successor of the Node.js prototype's *Absence Tolerance Record*
 //! (ATR) and of the worker-group `Variable`. The old design had an "on-duty"
 //! owner per record, version ("iteration") numbers, writes to a majority
 //! subset and an "absence challenge" to replace a missing owner. It lacked an

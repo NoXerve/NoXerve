@@ -2,7 +2,7 @@
 //!
 //! A node hosts the workers of any number of services (WebAssembly
 //! components, executed by wasmtime), connects peer-to-peer to the other
-//! nodes of the deployment, and implements the `noxerve:agent` WIT
+//! nodes of the deployment, and implements the `noxerve:platform` WIT
 //! interfaces for its guests: node information, peer calls, declared state,
 //! dynamic calls, NoxDataType callables, logging.
 //!

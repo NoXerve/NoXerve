@@ -1,6 +1,6 @@
 # Platform assumptions
 
-This document lists what NoXerve needs from the machine it runs on, and what it deliberately does not assume. The goal is a core (the NoXerve Agent inside every node) that can run wherever a node can send a frame to a neighbour.
+This document lists what NoXerve needs from the machine it runs on, and what it deliberately does not assume. The goal is a core (the NoXerve runtime inside every node) that can run wherever a node can send a frame to a neighbour.
 
 ## What the core needs from below
 
