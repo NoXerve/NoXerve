@@ -9,7 +9,7 @@ Write a service once, in any language. Install it like an app. Its workers find 
 
 ---
 
-> **Status: rewrite in progress.** This branch is the Rust rewrite. The placement, replication, NoxDataType and package crates work and are tested; the runtime that hosts WebAssembly services is a skeleton. The original Node.js prototype (2019–2021) lives on the `master` branch. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: rewrite in progress.** This is the Rust rewrite. The placement, replication, NoxDataType and package crates work and are tested; the runtime that hosts WebAssembly services is a skeleton. The original Node.js prototype (2019–2021) is preserved under the [`legacy-nodejs`](https://github.com/NoXerve/NoXerve/tree/legacy-nodejs) tag. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What NoXerve is
 

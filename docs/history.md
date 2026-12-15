@@ -4,7 +4,7 @@
 
 NoXerve started in late 2019 as the successor of an earlier project, NoService, and became a senior project at the Department of Computer Science of National Chiao Tung University in 2020. The project report, *分散式網路服務架構 (Distributed services architecture)*, stated the goal: remove the single point of failure of single-server architectures using microservice ideas, and give service developers an experience "like a game engine", where they focus on the service and not on deployment or networking.
 
-The prototype lives on the `master` branch:
+The prototype is preserved under the [`legacy-nodejs`](https://github.com/NoXerve/NoXerve/tree/legacy-nodejs) tag. Unmerged work is kept under the `archive/prototype-2` and `archive/worker-shoaling` tags.
 
 | Part | Size | State |
 |---|---|---|
@@ -14,7 +14,7 @@ The prototype lives on the `master` branch:
 | Absence Tolerance Record | ~400 lines | Did not run: reused message codes 0x03 and 0x04, called an undefined `broadcast_record_update()`, referenced a missing `no_enough_alive_peers` code, `syncRecord` empty |
 | Random Dynamic Master Group | 0 lines | Designed in handwritten notes; the file was empty |
 | NoxServiceSystem | ~1,400 lines | Launcher, CLI, worker affairs manager; installer, hosts manager and fundamental services manager were empty files |
-| Worker shoaling | stubs | Interfaces only, on the unmerged `worker_shoaling` branch (2021) |
+| Worker shoaling | stubs | Interfaces only, never merged (2021; tag `archive/worker-shoaling`) |
 | Python, Go, Rust, Deno agents | 0 lines | Placeholders |
 
 The last code change was in February 2021.
