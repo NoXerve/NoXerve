@@ -58,7 +58,7 @@ Unknown keys are rejected, so typos fail loudly.
 
 `[needs]` is matched against each node's profile (the `[node]` table of its settings). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
-Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-host"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. NoxSystem, which starts the other worker processes on its node, is one such service. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-core-local-edges).
+Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-host"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. A node's init service, which starts the other worker processes on its node, is one such service. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-core-local-edges).
 
 ### Storage: fixed places, not arbitrary paths
 
@@ -104,7 +104,7 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 
 ## Planned
 
-- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the hash makes the source irrelevant to trust. NoxSystem itself is installed, upgraded and rolled back this way; only its first start at boot comes from the OS service manager.
+- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the hash makes the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only the init service's first start at boot comes from the OS service manager.
 - **Signatures**: an ed25519 signature over the archive digest, checked on install.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
-- **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. On each node, NoxSystem keeps the content-addressed package store.
+- **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. Each node keeps a content-addressed package store.

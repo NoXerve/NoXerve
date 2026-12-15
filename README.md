@@ -20,7 +20,7 @@ NoXerve runs **installable services across a cluster of nodes**, with no control
 - Workers find each other by gossip and divide the work by deterministic placement, which takes each node's profile (capacity, site, features such as a GPU) into account.
 - Clients, called **activities**, reach a service through its declared interface.
 - The core is fully distributed. Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-host services (planned) that others call like any service.
-- As in Linux, a service runs in **user mode** or **kernel mode**. The official service set (NoxSystem, NoxShell, install and the other base services) runs in kernel mode, with privileged interfaces such as starting processes, but it is still made of ordinary distributed packages (planned).
+- As in Linux, a service runs in **user mode** or **kernel mode**. Privileged services, such as a node's init service or a service manager, run in kernel mode, with interfaces such as starting processes. They are still ordinary distributed packages, and NoXerve depends on none of them in particular (planned).
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across nodes.
 
 Services are WebAssembly components. The contract between a service and the runtime is a [WIT](wit/noxerve.wit) interface, so a service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component.

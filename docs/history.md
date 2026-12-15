@@ -52,7 +52,7 @@ From the design:
 | A new "multidirectional NSDT protocol" | Object-capability semantics (CapTP, Cap'n Proto) on WIT resources | Tested semantics for tables, release and third parties. See [datatype.md](datatype.md). |
 | Homemade RSA + AES-CBC SecuredNode | QUIC with mutual TLS 1.3; Noise or EDHOC on links without their own encryption | Forward secrecy and authenticated encryption. See [security.md](security.md). |
 | A tunnel and handshake per socket; WebSocket only | Link drivers; one connection per pair of workers that talk, many streams; shared memory between workers on one node | Far fewer handshakes; no transport assumed by the core. See [platform.md](platform.md). |
-| NoxServiceSystem as one more service, with a launcher | Service management in every runtime; NoxSystem, a per-host service package, starts worker processes on each node (planned) | No special service to keep alive for the deployment; NoxSystem is local to its node and upgrades like any package |
+| NoxServiceSystem as one more service, with a launcher | Mechanisms in every runtime, service management in services: each node's init service, a per-host kernel-mode service, starts its worker processes (planned; the project's own service manager is NoxSystem) | No special service to keep alive for the deployment; the init service is local to its node and upgrades like any package |
 | `settings.json` with "worker rooms" | `settings.toml` and `.nox` packages with `manifest.toml` | Installable, reproducible service packages |
 
 ## The prior-art survey (2026)
