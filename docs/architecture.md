@@ -98,7 +98,7 @@ block-beta
     style os stroke-dasharray: 5 5
 ```
 
-Because they are trusted, kernel-mode services may also take shortcuts that user-mode services cannot:
+Some mechanisms are **reserved for kernel mode**, so that these services can do their job more efficiently. User-mode services never get them:
 
 - **Direct access to the agent.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
 - **Zero-copy local data.** They can share memory regions with the agent and with other nodes on the same machine, for example to hand a file or a frame to another service without copying it.
