@@ -14,11 +14,11 @@ The closest systems each miss in a different place:
 
 | System | Has | Misses |
 |---|---|---|
-| Azure Service Fabric | Cluster app model with manifests and packages | Central system services; no activity concept |
+| Azure Service Fabric | Cluster application model with manifests and packages | Central system services; no activity concept |
 | HarmonyOS / OpenHarmony | App components (abilities) across devices, cross-device remote objects | "Centralized" service management by its own description; personal devices, not clusters |
 | Cornell Derecho | Subgroup layout computed deterministically from a view | Rank-based leader, configured contact node; handles not storable |
 | wasmCloud | Rust host, WIT components, capability grants | NATS broker and a Kubernetes operator; resources cross hosts only as opaque bytes |
-| Fluence | Rust peer hosting Wasm, closures that run on remote peers | No app model, no automatic placement, no replicated records |
+| Fluence | Rust peer hosting Wasm, closures that run on remote peers | No packaged application model, no automatic placement, no replicated records |
 | Akka | Actor references replicated in CRDTs | Seed nodes and a singleton coordinator; replication only for discovery |
 | Agoric | Capabilities inside replicated durable state | Whole-chain consensus, not per-object replication |
 

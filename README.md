@@ -4,7 +4,7 @@
 </p>
 
 <p align="center"><b>A self-organizing service system for clusters of any size.</b><br/>
-Write a service once, in any language. Install it like an app. Its workers find each other, place themselves and recover without a control plane.</p>
+Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
 <p align="center">NoXerve project is powered by Tapiocafox.</p>
 

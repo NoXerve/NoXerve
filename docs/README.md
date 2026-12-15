@@ -23,7 +23,7 @@ These come from the original project's planning board and still hold:
 3. **Distribute by deterministic computation.** When every node can compute an answer from shared inputs, it does not ask anyone.
 4. **No DNS.** Services are found by id through the runtimes, not by host names.
 5. **Event-based.** Everything a service sees is a call or an event.
-6. **Build an ecosystem.** Services are packages that install like apps; base services (files, database, shell, logging, auth) are services too.
+6. **Build an ecosystem.** Services are self-contained packages, installed by declaration; base services (files, database, shell, logging, auth) are services too.
 7. **Light enough for small machines.** A Raspberry Pi should be able to run a runtime.
 
 Two principles are new in the rewrite:
