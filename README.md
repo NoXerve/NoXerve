@@ -29,34 +29,44 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 ## How it fits together
 
 ```mermaid
-flowchart LR
-    subgraph A["Machine A"]
-        direction TB
-        subgraph a1["node"]
-            direction TB
-            a1w["worker of service X"] ~~~ a1r["NoXerve runtime"]
+block-beta
+    columns 4
+    block:mA:2
+        columns 2
+        ta["Machine A"]:2
+        block:a1
+            columns 1
+            a1w["worker of service X"]
+            a1r["NoXerve runtime"]
         end
-        subgraph a2["node"]
-            direction TB
-            a2w["worker of service Y"] ~~~ a2r["NoXerve runtime"]
-        end
-        a1 <-- "shared memory" --> a2
-    end
-    subgraph B["Machine B"]
-        subgraph b1["node"]
-            direction TB
-            b1w["worker of service X"] ~~~ b1r["NoXerve runtime"]
+        block:a2
+            columns 1
+            a2w["worker of service Y"]
+            a2r["NoXerve runtime"]
         end
     end
-    subgraph C["Machine C"]
-        subgraph c1["node"]
-            direction TB
-            c1w["worker of service Y"] ~~~ c1r["NoXerve runtime"]
+    block:mB
+        columns 1
+        tb["Machine B"]
+        block:b1
+            columns 1
+            b1w["worker of service X"]
+            b1r["NoXerve runtime"]
         end
     end
-    a1 <-- "QUIC + mutual TLS" --> b1
-    a2 <-- "QUIC" --> c1
-    b1 <-- "QUIC" --> c1
+    block:mC
+        columns 1
+        tc["Machine C"]
+        block:c1
+            columns 1
+            c1w["worker of service Y"]
+            c1r["NoXerve runtime"]
+        end
+    end
+    net["peer-to-peer links: shared memory within a machine · QUIC + mutual TLS between machines"]:4
+    style ta fill:none,stroke:none
+    style tb fill:none,stroke:none
+    style tc fill:none,stroke:none
 ```
 
 Each node is one process: a worker on top of the NoXerve runtime, with its own identity and links. A crash takes down one worker only. Workers reach the platform only through WIT interfaces, and nodes talk to each other peer-to-peer over whatever link they share: shared memory on one machine, QUIC between machines. No node is special: there is no scheduler, registry, broker or master.
