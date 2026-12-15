@@ -15,7 +15,7 @@ The parts below come in this order. A section with nothing to say yet is left ou
 2. `---`
 3. **Status**, as a quote: `> **Status: <planned | in progress | usable | stable>.** <one or two sentences>`, linking the roadmap.
 4. `## What it is`: short bullets.
-5. `## How it fits together`: one diagram (below) and a short paragraph.
+5. `## How it fits together`: a short paragraph, with one diagram (below) only in NoXerve itself and in services that have a topology of their own (for example a rolling master group). An ordinary service is workers placed by NoXerve, so NoXerve's diagram already shows it; draw nothing.
 6. Sections that only this repository needs, for example a planned manifest.
 7. `## Repository layout`: a `text` block, one line per folder or crate.
 8. `## Quick start`: commands that work today.
