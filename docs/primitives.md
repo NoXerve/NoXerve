@@ -19,7 +19,7 @@ Every primitive and pattern is described the same way:
 |---|---|---|
 | Primitive, layer 0 | [Call](#call), [stream](#stream), [event](#event) | calls built within a worker process; streams and events planned |
 | Primitive, layer 1 | [Peer call](#peer-call) | in the WIT; routing between workers planned |
-| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lock and queue](#lock-and-queue) | group and state kinds `map` and `register` in progress; broadcast trees and repair built, not yet wired to links; lock and queue planned |
+| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lease and queue](#lease-and-queue) | group and state kinds `map` and `register` in progress; broadcast trees and repair built, not yet wired to links; lock and queue planned |
 | Primitive, layer 3 | [Computed choice](#computed-choice), [spawn](#spawn) | computed choice built; spawn planned |
 | Pattern | [Pool](#pool), [room](#room) | planned |
 
@@ -143,15 +143,23 @@ The cost of the safety net is control messages: about 11 digests per member per 
 - **Limits:** a `map` merges concurrent writes, last writer wins per key; a `register` needs a majority of its replicas up.
 - **Properties:** declared in the manifest and opened by name; values may hold callables; no owner, no leader.
 - **Terms:** *state kind*, *replica*, *stamp* (an epoch and a sequence number that fence old writers).
-- **How it works:** see [replication.md](replication.md). `map` is coordination-free; `register` is a leaderless quorum (ABD).
+- **How it works:** see [replication.md](replication.md). `map` is coordination-free; `register` is a leaderless quorum (ABD). Planned kinds:
+  - `log`: one append-only log per writer; readers fold all writers' logs in an order-independent way, so no two writers ever contend;
+  - `blob`: large immutable objects addressed by their hash, replicated by placement.
+- **Typed, labelled, observable (planned):** a state declaration can name a WIT record type as its schema and a validator function that runs before each write commits; each record can carry an access label, checked against the caller's credential on every read; and members can subscribe to changes as events. NoXerve checks types and labels, never what records mean.
 
-### Lock and queue
+### Lease and queue
 
-- **Use it when:** exactly one member may act at a time (lock), or work must be taken exactly once, in order (queue).
+- **Use it when:** exactly one member may act at a time (lease), or work must be taken exactly once, in order (queue).
 - **Limits:** the most expensive rung: several message rounds per operation; needs a majority.
-- **Properties:** safe under any minority of failures; a lock holder that dies loses the lock after its lease; fenced by stamps, so a slow former holder cannot act.
-- **Terms:** *lease*, *holder*, *fencing token*.
-- **How it works:** state kinds `lock` and `queue` on leaderless consensus (planned).
+- **Properties:** safe under any minority of failures; a holder that dies loses the lease when it expires; fenced by stamps, so a slow former holder cannot act.
+- **Terms:** *lease*, *holder*, *fencing token*, *succession order*.
+- **How it works:** state kinds `lease` and `queue` on leaderless quorums (planned). A lease follows these rules:
+  - **Succession.** Candidates are ordered by placement. Each waits its rank times a step before asking, so the preferred member wins without a race, and a holder yields to a member earlier in the order once it is back.
+  - **The holder stops first.** The holder's own deadline is shorter than the lease, measured from the start of each renewal round on a monotonic clock, so it stops acting before any voter could grant the lease to someone else.
+  - **Voters stay honest.** A voter that restarts refuses grants for one lease period, a voter refuses a candidate whose state is behind its own, and a pre-vote records nothing.
+  - **Planned handover.** Moving a lease on purpose (an update, a drained node) reserves it for the successor, so there is neither a gap nor an overlap.
+  - **Fencing at the sink.** Effects outside the group carry an id derived from the request they answer, and the receiver takes each id once. A new holder redoes what the old one left unanswered, and nothing happens twice.
 
 ## Layer 3: choosing and growing
 
@@ -226,6 +234,7 @@ The user world plus:
 | `introspect` | any service's view, the routing table, link statistics; sending frames on a link directly | monitoring, debugging, a service manager | planned |
 | `shm` | mapping zero-copy memory regions with other worker processes on its node | file and data services | planned |
 | `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
+| `exec` | starting a host program in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that hosts native programs | planned |
 | `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
 
 ## How the boundary is enforced
@@ -235,4 +244,4 @@ A WebAssembly component lists its imports in its binary, so the boundary is chec
 1. `noxerve pack` and `install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. The deployment refuses it unless root granted kernel mode.
 2. The runtime links kernel interfaces only into workers of services that hold kernel mode. Anywhere else those imports cannot be satisfied, so the component does not start.
 
-No kernel primitive adds a center. `process`, `shm` and `resources` act only on their own node. `manage` and `privilege` change the deployment only through quorum-replicated state, so no single worker holds that power alone.
+No kernel primitive adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `manage` and `privilege` change the deployment only through quorum-replicated state, so no single worker holds that power alone.

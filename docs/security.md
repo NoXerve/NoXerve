@@ -22,7 +22,17 @@ Inside that boundary:
 - **WebAssembly sandbox** (wasmtime). A service has no access to the node except through the WIT interfaces.
 - **Capabilities** from the manifest decide which interfaces work: which services it may call, which outside destinations it may reach, which fixed storage spaces it gets (never a path of its choosing), whether it may spawn processes. See [packages.md](packages.md).
 - **Limits**: memory per worker from the manifest; CPU time by fuel or epoch interruption.
+- **Outbound reach.** A destination of `public` means globally routable addresses only. The address is checked on every connection and again on every redirect, and the socket is pinned to the address that was checked.
 - **Callables are capabilities.** Holding a callable is the permission to invoke it. A service can grant access to one function by handing out a callable, without granting access to the whole service.
+
+## Programs outside the sandbox (planned)
+
+- **Caller proof from the kernel.** A program that talks to its local runtime through a client library is identified by the operating system (the peer credentials of the local socket), never by anything it sends or its environment.
+- **Sandboxed by the operating system.** Native programs started through the kernel `exec` interface get only their declared files, devices, limits and outbound reach.
+
+## Destructive calls (planned)
+
+A call marked `destructive` in its service's call hints needs the user's answer, given outside the call itself (in the shell, or the AI tool's own confirmation), never a `confirm` flag that the caller sets.
 
 ## Known limits
 

@@ -70,9 +70,21 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] `pack` checks compatibility with the previous version (WIT and state declarations)
 - [ ] `noxerve test --chaos` on the deterministic network simulator
 
+## M5: data and native programs
+
+- [ ] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [primitives.md](primitives.md#lease-and-queue)
+- [ ] State kind `log`: one append-only log per writer, folded by readers in an order-independent way
+- [ ] State kind `blob`: large immutable objects addressed by hash
+- [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
+- [ ] Access labels on records, checked against the caller's credential on every read
+- [ ] Change subscriptions on declared state, delivered as events
+- [ ] Client libraries for programs outside the sandbox, over a local socket, Python first; the runtime identifies the calling process from the operating system, never from what it sends
+- [ ] The kernel `exec` interface: host programs in an operating-system sandbox (namespaces and cgroups on Linux, the system sandbox on macOS) with declared files, devices, limits and outbound reach
+- [ ] Platforms: a Nix flake for the runtime; Linux, Windows under WSL2, Raspberry Pi and macOS nodes
+
 ## Later
 
-- [ ] State kinds `counter` and `set` (CRDTs), `lock` and `queue` (leaderless consensus with fencing tokens)
+- [ ] State kinds `counter` and `set` (CRDTs), and `queue` (leaderless quorum with fencing tokens)
 - [ ] Replica placement spread across sites and failure domains
 - [ ] Fast paths: a shared-memory link, pairwise between worker processes on one node, co-location by placement key
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the core where needed

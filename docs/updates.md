@@ -60,6 +60,7 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 | **Deadlines on every call.** | A stuck worker must not hold others. | SDK default. |
 | **No singletons.** Never assume this is the only worker; use declared locks and registers. | Workers come and go in parallel. | Review, and `noxerve test --chaos`. |
 | **Start and stop fast,** within the limits the manifest declares. | Waves wait for them. | The service manager stops a worker that overruns. |
+| **Quorum holders last.** Nodes that hold quorums for leases and registers are switched last, one at a time, and never while only a bare majority answers. | Losing one more voter mid-update would stop the quorum. | The service manager's wave order. |
 | **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | `noxerve test --chaos`. |
 
 `noxerve test --chaos` runs a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before deployment.
