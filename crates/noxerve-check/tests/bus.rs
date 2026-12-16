@@ -1,0 +1,96 @@
+//! The seeded simulation bus over the lease and the register.
+//!
+//! `NOXERVE_SIM_SEEDS=start..end` replaces the fixed seeds, for sweeps, and
+//! `NOXERVE_SIM_FAILED=<file>` writes the failing seeds to a file.
+
+use noxerve_check::Mutant;
+use noxerve_check::bus::{self, Bus, Params};
+
+/// Seeds that once failed, each with what it found. They run first, on
+/// every change.
+const REGRESSIONS: &[(u64, &str)] = &[];
+
+/// Seeds on which the planted missed-grant bug fails liveness mode (a
+/// tenure that starts after healing is lost on a voter's refusal), and the
+/// protocol as it is passes. One seed in six finds it.
+const MISSED_GRANT: &[u64] = &[0, 17, 21];
+
+#[test]
+fn seeds_pass() {
+    let seeds: Vec<u64> = REGRESSIONS
+        .iter()
+        .map(|&(s, _)| s)
+        .chain(bus::seeds(0..64))
+        .collect();
+    let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
+    let mut failed = Vec::new();
+    for &seed in &seeds {
+        match bus::run(Params::for_seed(seed), seed) {
+            Ok(r) => {
+                held += r.held;
+                settled += r.held_settled;
+                ops += r.ops.0;
+                tenures += r.tenures;
+                crashes += r.crashes;
+            }
+            Err(e) => failed.push(format!("seed {seed}: {e}")),
+        }
+    }
+    let n = seeds.len() as f64;
+    eprintln!(
+        "{} seeds: lease held {:.1}% of the time, {:.1}% once settled; \
+         {tenures} tenures, {ops} register operations, {crashes} crashes",
+        seeds.len(),
+        100.0 * held / n,
+        100.0 * settled / n,
+    );
+    if !failed.is_empty()
+        && let Ok(path) = std::env::var("NOXERVE_SIM_FAILED")
+    {
+        std::fs::write(path, failed.join("\n") + "\n").expect("write the failing seeds");
+    }
+    assert!(failed.is_empty(), "failing seeds:\n{}", failed.join("\n"));
+}
+
+#[test]
+fn a_seed_gives_the_same_log_every_time() {
+    let p = Params {
+        faults: 5_000_000,
+        settle: 3_000_000,
+        ..Params::for_seed(7)
+    };
+    let a = Bus::new(p, 7, true).run().unwrap().log.unwrap();
+    let b = Bus::new(p, 7, true).run().unwrap().log.unwrap();
+    assert!(a.len() > 10_000, "a short log: {} bytes", a.len());
+    assert!(a == b, "two runs of one seed differ");
+    let c = Bus::new(p, 8, true).run().unwrap().log.unwrap();
+    assert!(a != c, "two seeds gave the same log");
+}
+
+#[test]
+fn the_missed_grant_bug_is_found() {
+    for &seed in MISSED_GRANT {
+        let p = Params::for_seed(seed);
+        bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let planted = Params {
+            mutant: Mutant::MissedGrant,
+            ..p
+        };
+        let e = bus::run(planted, seed).expect_err("the planted bug is found");
+        assert!(e.starts_with("liveness"), "seed {seed}: {e}");
+    }
+}
+
+#[test]
+fn a_margin_below_the_drift_is_caught() {
+    // Clocks 8% off, where the margin covers 2.5%.
+    let found = (0..40).any(|seed| {
+        let p = Params {
+            rho: 80_000,
+            settle: 0,
+            ..Params::for_seed(seed)
+        };
+        bus::run(p, seed).is_err_and(|e| e.starts_with("overlap"))
+    });
+    assert!(found, "no overlap with clocks beyond the bound");
+}
