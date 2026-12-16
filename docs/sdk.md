@@ -184,9 +184,10 @@ use noxerve::{Payload, Value};
 // The arguments: a list, one value per parameter.
 let args = Payload::encode(&Value::List(vec![Value::Text(key)]))?;
 
-// read-only: may be retried and hedged.
+// read-only: may be retried and hedged. The worker responsible for the
+// key runs it, or the next in rank while that one is overloaded.
 let text = functions::notes::GET
-    .call(worker, args)
+    .call_key(&key, args)
     .within(Duration::from_millis(200))
     .retry(2)
     .send()?;
@@ -202,11 +203,12 @@ let receipt = functions::billing::CHARGE
 | Method | What it does |
 |---|---|
 | `F.call(worker, args)` | a call of `F` on one worker; a retry goes to the same worker |
-| `F.call_any(workers, args)` | a call on the first of `workers` that answers, such as the workers `place(key, k)` ranks; each retry or hedge goes to the next, and this worker is skipped |
+| `F.call_key(key, args)` | a call on the other worker responsible for `key`: the first placement ranks, unless the runtime library sees it overloaded (bounded loads), then the next in rank; each retry or hedge goes to the next of that order, and this worker is left out |
+| `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn at random, by calls in flight and latency; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
 | `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#scopes-and-gathers) |
 | `.within(duration)`, `.by(deadline)` | the deadline; `send` exists only after one of them |
 | `.retry(n)` | after an `unavailable` or `timeout` failure, up to `n` more attempts while the deadline allows; only for `read-only` and `idempotent` functions |
-| `.hedge_after(d)` | a second copy to the next worker if the first has not answered after `d`; only for `read-only` and `idempotent` functions |
+| `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for `read-only` and `idempotent` functions |
 | `.send()` | sends the call and waits for the result, until the deadline at most |
 
 The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.

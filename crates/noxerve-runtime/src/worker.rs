@@ -71,6 +71,7 @@ use std::time::{Duration, Instant};
 use noxerve_datatype::{CallableIndex, Value};
 use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::{Law, Manifest, StateKind};
+use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::{View, WorkerId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -521,6 +522,7 @@ pub struct WorkerBuilder {
     credential: Vec<u8>,
     detail: Detail,
     replicas: usize,
+    loads: LoadConfig,
     state: BTreeMap<String, StateKind>,
     leases: BTreeMap<String, LeaseOptions>,
     lend: Vec<String>,
@@ -595,6 +597,15 @@ impl WorkerBuilder {
     /// default). A hosted component's manifest sets it.
     pub fn replicas(mut self, replicas: usize) -> Self {
         self.replicas = replicas;
+        self
+    }
+
+    /// How this worker weighs load when it chooses where a call runs: c of
+    /// bounded loads for calls with a key (1.25 by default), and the time
+    /// constant and failure penalty of the latency estimate for calls
+    /// without one. See [`noxerve_placement::balance`].
+    pub fn loads(mut self, loads: LoadConfig) -> Self {
+        self.loads = loads;
         self
     }
 
@@ -799,6 +810,7 @@ impl WorkerBuilder {
             digest: self.digest.clone(),
             seed,
             replicas: self.replicas,
+            loads: self.loads,
             state: self.state.clone(),
             leases,
             lending,
@@ -828,6 +840,7 @@ impl WorkerBuilder {
                         .iter()
                         .map(|(name, (law, _))| (name.clone(), *law))
                         .collect(),
+                    Vec::new(),
                 );
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
@@ -843,7 +856,7 @@ impl WorkerBuilder {
                 hosted.start().await?.map_err(|e| {
                     WorkerError::Invalid(format!("the component did not start: {e:?}"))
                 })?;
-                mesh.set_functions(hosted.functions(), hosted.laws());
+                mesh.set_functions(hosted.functions(), hosted.laws(), hosted.pinned());
                 let events = worker.inner.events.clone();
                 let host = w.host;
                 tokio::spawn(async move {
@@ -983,6 +996,7 @@ impl Worker {
             credential: Vec::new(),
             detail: Detail::new(),
             replicas: 3,
+            loads: LoadConfig::default(),
             state: BTreeMap::new(),
             leases: BTreeMap::new(),
             lend: Vec::new(),
@@ -1073,11 +1087,12 @@ impl Worker {
         answer.map(Reply::from_answer)
     }
 
-    /// Calls `function` on the worker placement picks for `key`. If the
-    /// function's law, as this worker's service declares it, is
-    /// `read-only` or `idempotent`, a failed attempt is tried on the next
-    /// worker placement ranks; a `once` function is sent to one worker
-    /// only.
+    /// Calls `function` on the worker responsible for `key`: the first in
+    /// placement's ranking, unless this worker sees it overloaded (bounded
+    /// loads), then the next in rank. If the function's law, as this
+    /// worker's service declares it, is `read-only` or `idempotent`, a
+    /// failed attempt is tried on the next worker of that order; a `once`
+    /// function is sent to one worker only.
     pub async fn call_key(
         &self,
         key: &[u8],
@@ -1095,6 +1110,31 @@ impl Worker {
                 key.to_vec(),
                 deadline,
                 Origin::default(),
+            )
+            .await
+            .map(Reply::from_answer)
+    }
+
+    /// Calls `function` on one worker of the service, this one included,
+    /// that this worker chooses by load: the cheapest of two workers drawn
+    /// from the view and this one, by calls in flight and latency. Retried
+    /// on another worker only if the function's law allows it.
+    pub async fn call_any(
+        &self,
+        function: &str,
+        args: Vec<Value>,
+        callables: Vec<Callable>,
+    ) -> Result<Reply, Failure> {
+        let handles = callables.into_iter().map(|c| c.0).collect();
+        let deadline = Instant::now() + CALL_DEADLINE;
+        self.mesh()
+            .route_any(
+                function.to_string(),
+                args,
+                handles,
+                deadline,
+                Origin::default(),
+                true,
             )
             .await
             .map(Reply::from_answer)

@@ -352,6 +352,45 @@ fn arguments(value: Value) -> Result<Vec<Value>, WitError> {
     }
 }
 
+impl WorkerState {
+    /// Sends a peer call once to `target`, a worker the runtime library
+    /// chose, with the deadline of every peer call.
+    async fn call_chosen(
+        &mut self,
+        target: Option<WorkerId>,
+        function: String,
+        args: WitPayload,
+    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        let (value, handles) = match self.take(args)? {
+            Ok(taken) => taken,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(target) = target else {
+            return Ok(Err(WitError::Invalid(format!(
+                "`{function}` has no other worker to run on; this worker calls its own functions directly"
+            ))));
+        };
+        let args = match arguments(value) {
+            Ok(args) => args,
+            Err(e) => return Ok(Err(e)),
+        };
+        let deadline = std::time::Instant::now() + crate::mesh::CALL_DEADLINE;
+        let answer = self
+            .mesh
+            .attempt(
+                target,
+                &function,
+                &args,
+                handles,
+                crate::mesh::Origin::default(),
+                deadline,
+                false,
+            )
+            .await;
+        self.answer(answer)
+    }
+}
+
 impl peer::Host for WorkerState {
     async fn call(
         &mut self,
@@ -374,6 +413,27 @@ impl peer::Host for WorkerState {
         };
         let answer = self.mesh.peer_call(target, &function, args, handles).await;
         self.answer(answer)
+    }
+
+    async fn call_any(
+        &mut self,
+        function: String,
+        args: WitPayload,
+    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        let target = self.mesh.choose_any(false, &[]);
+        self.call_chosen(target, function, args).await
+    }
+
+    async fn call_key(
+        &mut self,
+        key: Vec<u8>,
+        attempt: u32,
+        function: String,
+        args: WitPayload,
+    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        let order = self.mesh.key_order(&key, false);
+        let target = (!order.is_empty()).then(|| order[attempt as usize % order.len()]);
+        self.call_chosen(target, function, args).await
     }
 
     async fn broadcast(
@@ -823,6 +883,30 @@ impl Hosted {
         out
     }
 
+    /// The functions [`Hosted::functions`] lists that take or return a
+    /// handle other than a callable, such as a session, under both names a
+    /// call may use. Such a call runs on the worker its client is
+    /// connected to, which holds the client's sessions.
+    pub fn pinned(&mut self) -> Vec<String> {
+        let callable = ResourceType::host::<Handle>();
+        let mut out = Vec::new();
+        for name in self.functions() {
+            let Ok(func) = self.func(&name) else {
+                continue;
+            };
+            let ty = func.ty(&self.store);
+            let session = ty.params().any(|(_, t)| holds_session(&t, callable))
+                || ty.results().any(|t| holds_session(&t, callable));
+            if session {
+                if let Some((interface, function)) = self.resolve(&name) {
+                    out.push(format!("{interface}.{function}"));
+                }
+                out.push(name);
+            }
+        }
+        out
+    }
+
     /// Calls an exported function by name with component values.
     ///
     /// `function` is `interface.function`, where `interface` is either the
@@ -1099,6 +1183,28 @@ impl Hosted {
     }
 }
 
+/// Whether a value of type `t` holds a handle other than a `callable`.
+fn holds_session(t: &Type, callable: ResourceType) -> bool {
+    match t {
+        Type::Own(r) | Type::Borrow(r) => *r != callable,
+        Type::List(l) => holds_session(&l.ty(), callable),
+        Type::FixedLengthList(l) => holds_session(&l.ty(), callable),
+        Type::Map(m) => holds_session(&m.key(), callable) || holds_session(&m.value(), callable),
+        Type::Record(r) => r.fields().any(|f| holds_session(&f.ty, callable)),
+        Type::Tuple(t) => t.types().any(|t| holds_session(&t, callable)),
+        Type::Variant(v) => v
+            .cases()
+            .any(|c| c.ty.as_ref().is_some_and(|t| holds_session(t, callable))),
+        Type::Option(o) => holds_session(&o.ty(), callable),
+        Type::Result(r) => {
+            r.ok().is_some_and(|t| holds_session(&t, callable))
+                || r.err().is_some_and(|t| holds_session(&t, callable))
+        }
+        Type::Future(_) | Type::Stream(_) => true,
+        _ => false,
+    }
+}
+
 /// `example:hello/greet@0.1.0` → `greet`.
 fn short_name(interface: &str) -> &str {
     let tail = interface.rsplit_once('/').map_or(interface, |(_, t)| t);
@@ -1148,6 +1254,7 @@ mod tests {
             digest: "test".into(),
             seed: b"test".to_vec(),
             replicas: 3,
+            loads: Default::default(),
             state: manifest
                 .state
                 .iter()
@@ -1206,6 +1313,20 @@ mod tests {
         assert_eq!(laws["greet.greeter"], Law::Idempotent);
         assert_eq!(laws["greet.[method]session.greet"], Law::Once);
         assert_eq!(laws.len(), 2 * names.len());
+
+        // Session functions run where their client is connected; a
+        // function that only takes or returns callables does not.
+        let pinned = w.pinned();
+        for f in [
+            "greet.[constructor]session",
+            "greet.[method]session.greet",
+            "example:hello/greet@0.1.0.[constructor]session",
+        ] {
+            assert!(pinned.contains(&f.to_string()), "{f} in {pinned:?}");
+        }
+        for f in ["greet.echo", "greet.greeter", "greet.relay"] {
+            assert!(!pinned.contains(&f.to_string()), "{f} in {pinned:?}");
+        }
 
         // Plain typed functions, by short and by full interface name.
         let hi = vec![Val::String("hi".into())];

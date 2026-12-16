@@ -6,8 +6,9 @@
 //! sends a hello that names no service, with the credential and detail the
 //! worker's admission decision may ask for, then calls and invocations,
 //! and waits for each reply in turn. A worker answers any call; with a key,
-//! the call runs on the worker that placement picks for that key, which may
-//! be another one.
+//! the call runs on the worker responsible for that key, which may be
+//! another one, and with [`Options::any`] on the worker the connected one
+//! chooses by load.
 //!
 //! ```no_run
 //! use noxerve_runtime::Value;
@@ -98,6 +99,11 @@ pub struct Options {
     /// `idempotent` flag. It never decides a retry: the worker tries
     /// another worker only when the function's own law allows it.
     pub idempotent: bool,
+    /// Without a key: any worker of the service will do, so the worker
+    /// this client is connected to may run the call on another one, which
+    /// it chooses by load. Without this, a call without a key runs on the
+    /// connected worker.
+    pub any: bool,
     /// How long to wait for the result.
     pub deadline: Duration,
 }
@@ -107,6 +113,7 @@ impl Default for Options {
         Options {
             key: None,
             idempotent: false,
+            any: false,
             deadline: crate::mesh::CALL_DEADLINE,
         }
     }
@@ -240,6 +247,7 @@ impl Client {
             key: options.key.clone(),
             deadline_ms: millis(options.deadline),
             idempotent: options.idempotent,
+            any: options.any,
         });
         self.request(id, &frame, options.deadline).await
     }

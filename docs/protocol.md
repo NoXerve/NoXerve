@@ -436,6 +436,20 @@ With equal weights, `W` orders nodes as `S` does, and ties in `W` fall back to `
 
 Sites are a preference only. No result in sections 6.4 and 6.7 depends on a site.
 
+### 6.9 Choosing by load
+
+Sections 6.4 to 6.8 are pure functions of shared inputs, and every worker computes them alike. Choosing one worker for one call also weighs load, which each caller observes for itself, so this choice is local (section 10, rule 7): two callers may choose differently for the same key, and nothing in the protocol depends on their agreeing. A caller keeps, for each worker it sends calls to (itself included), the number of its own calls in flight there, `f(m)`.
+
+**With a key: bounded loads.** Given `ranked`, the full ranking of the key over the view (section 6.4), and `L`, the sum of `f(m)` over `ranked`, the capacity is
+
+```text
+cap = ceil(c × (L + 1) / len(ranked))
+```
+
+and the choice is the first `m` of `ranked` with `f(m) < cap`, where `c ≥ 1` is the load bound (the reference implementation uses 1.25, as an integer number of thousandths). Some member always qualifies, because the loads cannot all reach `cap`. When every `f(m)` is equal, `ranked[0]` qualifies, so a caller that sees no overload MUST choose `ranked[0]`: the key keeps its worker. The order for retries is the choice first, then the rest of `ranked` in rank order.
+
+**Without a key: two choices.** The caller draws two distinct members of the view at random (both, if there are only two) and, when the call may run on the caller's own worker, adds that worker; it chooses the candidate with the lowest cost `(f(m) + 1) × latency(m)`. `latency(m)` is a peak EWMA of the time its calls to `m` took, from sending to the reply, which is pure service time for the caller's own worker. In the reference implementation, with time constant τ = 10 s: a sample above the estimate replaces it; a sample of duration `d` below it moves the estimate toward it by the share `1 − e^(−d/τ)`; with no sample the estimate decays toward zero by `e^(−t/τ)`, so a worker not heard from is tried again; a call that fails with `unavailable` or `timeout` counts as a sample of at least 1 s; and a worker never measured costs 0 while idle and 1 s per call in flight. Ties go to the caller's own worker, then to the first member drawn.
+
 ## 7. Fencing: stamps and quorums
 
 ### 7.1 Stamps
@@ -727,7 +741,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `admitted` | `id`, `worker`, `epoch`, `members`, `seed` (section 9.7) | the member, admitting the newcomer |
 | `refused` | `id`, `reason`, `message` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
 | `membership` | one membership message (section 9.2) | workers of the same group |
-| `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent` (section 9.3) | clients and workers |
+| `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent`, `any` (section 9.3) | clients and workers |
 | `invoke` | `id`, `target`, `args`, `callables`, `deadline-ms` (section 9.4) | clients and workers |
 | `reply` | `id`, `result` (section 9.3) | the side that received a `call` or `invoke` |
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
@@ -795,20 +809,21 @@ A `call` asks the receiving worker to run its function `function`:
 | `key` | byte string, optional | route by placement, as below |
 | `deadline-ms` | unsigned integer | see section 9.1 |
 | `idempotent` | boolean, default false | a hint: the sender believes the call is safe to repeat. It never decides a retry |
+| `any` | boolean, default false | without `key`: any worker of the group may run the call, and the receiver chooses one by load |
 
 A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values.
 
-**Routing.** A call without `key` runs on the receiving worker. A call with `key` runs on the worker that placement ranks first for the key:
+**Routing.** A call with `key` runs on the worker responsible for the key:
 
 ```text
 ranked = place(salt, view, service_id, key, number of members in the view)
 ```
 
-with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. If `ranked[0]` is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
+with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. The receiver chooses by bounded loads over `ranked` (section 6.9), which is `ranked[0]` unless that worker is overloaded as the receiver sees it. A call without `key` runs on the receiving worker, unless it has `any` set and comes from a peer that is not a member of the group; the receiver then chooses among the members of its view and itself by two choices (section 6.9). It still runs a call with `any` itself when the function takes or returns a session (below), or when the caller is a local client (section 9.7), whose process only the receiver knows. If the chosen worker is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key` and without `any`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
 
-**Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries the next worker in `ranked`, up to three workers in all, while the deadline allows. A `once` function is never repeated: its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A native worker states its functions' laws when it registers them, and a function registered without one is `once`.
+**Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries another worker, up to three workers in all, while the deadline allows: for a call with `key`, the next in the order of section 6.9; for a call with `any`, a new choice by two choices among the workers not tried yet. A `once` function is never repeated: it goes to exactly one worker, whichever load chose, and its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A native worker states its functions' laws when it registers them, and a function registered without one is `once`.
 
-**Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view directly, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
+**Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service. `peer.call-any(function, args)` sends it to another member that the host chooses by two choices, and `peer.call-key(key, attempt, function, args)` to the member at position `attempt` (modulo the length) of the bounded-loads order for `key` (section 6.9), computed over the view without the calling worker, which cannot run its own exports while it waits. The host sends each of the three once; the SDK repeats them by the function's law. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view directly, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
 
 **Sessions.** A function that returns a session (a WIT resource other than `callable`) to a client connected directly to the worker returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. When the connection closes, its sessions are dropped, which tells the worker that the holder is gone.
 
@@ -821,7 +836,7 @@ sequenceDiagram
     participant W1 as Worker 1
     participant G1 as Worker 1 (wasm)
     C->>W2: call greet.greeter, key "ada", deadline 10000 ms
-    Note over W2: place(salt, view, service, "ada") ranks worker 1 first
+    Note over W2: place(salt, view, service, "ada") ranks worker 1 first<br/>and its load is within the bound
     W2->>W1: call greet.greeter, no key, deadline 9990 ms
     W1->>G1: greet.greeter()
     G1-->>W1: callable 1
@@ -1158,6 +1173,7 @@ The points below describe what the code does today where its behaviour looks acc
 29. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
 30. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
 31. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
+32. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
 
 ## 14. Caller credentials (version 0, provisional)
 

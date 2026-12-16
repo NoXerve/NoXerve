@@ -9,7 +9,7 @@ const CHARGE: Function<Once> = noxerve::__private::function("billing.charge");
 fn main() {
     let args = Payload::encode(&Value::List(vec![])).unwrap();
     let _ = CHARGE
-        .call_any([1, 2], args)
+        .call_any(args)
         .hedge_after(Duration::from_millis(20))
         .within(Duration::from_secs(2))
         .send();
