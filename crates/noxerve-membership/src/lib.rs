@@ -20,10 +20,11 @@
 //!   fail as well.
 //! - **Dissemination.** Every change is a rumor that rides, piggybacked, on
 //!   pings and acks. Each member sends a rumor at most
-//!   `retransmit_mult × ceil(log10(n + 1))` times. Failure news goes first,
-//!   then least-sent rumors, so the gossip per message stays bounded
-//!   however large the cluster, and a burst of joins cannot delay a
-//!   suspicion or a refutation.
+//!   `retransmit_mult × ceil(log10(n + 1))` times. Refutations go first,
+//!   then other failure news, then the rest, least-sent first within each
+//!   class, so the gossip per message stays bounded however large the
+//!   cluster, a burst of joins cannot delay a suspicion, and a burst of
+//!   failures cannot delay a refutation.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
 //!   `repair_after` exchanges full lists with a peer; this is how a burst
@@ -33,6 +34,19 @@
 //!   that member adds it, starts the rumor, and sends back its full list. A
 //!   member that leaves tells a few members, and the news spreads like any
 //!   rumor.
+//! - **Local health.** As in Lifeguard, a member keeps a score of its own
+//!   health: failed probes whose helpers sent no nack, suspicions about
+//!   itself, and its own missed deadlines raise it; answered probes lower
+//!   it. The score multiplies its probe interval and probe timeouts, so a
+//!   member that is slow itself stops accusing healthy ones. A probe with
+//!   missing nacks waits once more before it accuses, and after a missed
+//!   deadline the member holds its verdicts until the messages that queued
+//!   up meanwhile are handled.
+//! - **Sites.** A member's metadata can name its node's site
+//!   ([`SITE_KEY`]). Members probe mostly inside their own site and send a
+//!   fixed share of probes to other sites, ask helpers from the target's
+//!   site, confirm suspicions in other sites with a few probes out of
+//!   turn, and learn a probe timeout per site from measured round trips.
 //!
 //! The state machine is **sans-IO**. It opens no sockets, spawns no tasks
 //! and never reads a clock. The caller drives it with [`Membership::tick`]
@@ -55,22 +69,25 @@ pub mod sim;
 mod wire;
 
 pub use rng::Rng;
-pub use wire::{DecodeError, Message, Meta, Status, Update, decode, encode};
+pub use wire::{DecodeError, Message, Meta, SITE_KEY, Status, Update, decode, encode};
 
-use noxerve_placement::{View, WorkerId};
+use noxerve_placement::{Profile, View, WorkerId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 /// Tuning. The defaults suit a local network or a data centre and follow
-/// memberlist's LAN profile.
+/// memberlist's LAN profile; local health awareness and site awareness make
+/// them hold on slow members and between distant sites too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// One protocol period: the time between two probes started by the same
-    /// member. Default 1 s.
+    /// member, before the local health multiplier. Default 1 s.
     pub probe_interval: Duration,
     /// How long to wait for a direct ack before asking other members to
-    /// probe. Must be shorter than `probe_interval`. Default 500 ms.
+    /// probe, for a site with no measured round trips (or with
+    /// `learn_timeouts` off). Must be shorter than `probe_interval`.
+    /// Default 500 ms.
     pub probe_timeout: Duration,
     /// How many members are asked to probe indirectly (SWIM's `k`). Also the
     /// number of members a leaving member tells directly. Default 3.
@@ -111,6 +128,54 @@ pub struct Config {
     /// How long records of dead and left members are kept, so that stale
     /// gossip cannot bring them back. Default 120 s.
     pub tombstone_ttl: Duration,
+    /// Local health awareness (Lifeguard's LHA): the highest local health
+    /// multiplier. The score runs from 0 to `awareness_max - 1`; the probe
+    /// interval and probe timeouts are multiplied by `score + 1`. A failed
+    /// probe of a member in this member's own site raises the score by the
+    /// number of helpers that sent no nack (by 1 if no helper was asked), a
+    /// refuted suspicion about this member raises it by 1, a missed
+    /// deadline by 1, and every answered probe lowers it by 1. A probe with
+    /// missing nacks from this member's own site waits one more period
+    /// before it accuses. 1 turns local health awareness off. Default 8, as
+    /// in memberlist.
+    pub awareness_max: u32,
+    /// A [`Membership::tick`] this much later than
+    /// [`Membership::next_deadline`] is a missed deadline: the member was
+    /// not running (a pause, an overloaded machine). It raises the local
+    /// health score, and verdicts (indirect probes, suspicions, deaths)
+    /// wait for as long as the tick was late, up to one probe interval, so
+    /// that messages that arrived meanwhile are handled first. At most one
+    /// such hold per probe interval. Only with local health awareness on.
+    /// Default 100 ms.
+    pub tick_tolerance: Duration,
+    /// Site-aware probing, for members whose metadata names a site
+    /// ([`SITE_KEY`]): most probes go to members of the same site, a share
+    /// `cross_site_share` to members of other sites, and indirect probes
+    /// ask helpers from the target's site first. Default on.
+    pub site_aware: bool,
+    /// The share of probes sent to members of other sites, from 0 to 1.
+    /// Probes alternate deterministically, so with 0.25 every fourth probe
+    /// crosses sites. Each member is still probed about once per period on
+    /// average; a member whose whole site fails is probed from outside
+    /// about `cross_site_share` times per period. 0 means sites never
+    /// probe each other, which leaves failures of a whole site undetected.
+    /// Default 0.25.
+    pub cross_site_share: f64,
+    /// Learn a probe timeout per site from the round trips of answered
+    /// direct probes: a smoothed round trip and its mean deviation, as TCP
+    /// does (RFC 6298), timeout `srtt + 4 × rttvar`, clamped to
+    /// `probe_timeout_min..=probe_timeout_max`. Members without a site share
+    /// one estimate. Default on.
+    pub learn_timeouts: bool,
+    /// The shortest learned probe timeout. Default 200 ms.
+    pub probe_timeout_min: Duration,
+    /// The longest learned probe timeout. A probe whose timeout is above
+    /// half the probe interval waits twice its timeout before it fails.
+    /// Default 1 s.
+    pub probe_timeout_max: Duration,
+    /// Fixed probe timeouts for some sites, used instead of learned ones.
+    /// Default none.
+    pub site_timeouts: BTreeMap<String, Duration>,
 }
 
 impl Default for Config {
@@ -128,11 +193,31 @@ impl Default for Config {
             repair_after: Duration::from_secs(5),
             join_timeout: Duration::from_secs(1),
             tombstone_ttl: Duration::from_secs(120),
+            awareness_max: 8,
+            tick_tolerance: Duration::from_millis(100),
+            site_aware: true,
+            cross_site_share: 0.25,
+            learn_timeouts: true,
+            probe_timeout_min: Duration::from_millis(200),
+            probe_timeout_max: Duration::from_secs(1),
+            site_timeouts: BTreeMap::new(),
         }
     }
 }
 
 impl Config {
+    /// The defaults with local health awareness, site awareness and learned
+    /// timeouts all off: plain SWIM with Lifeguard's suspicion timeouts.
+    /// For comparisons.
+    pub fn uniform() -> Self {
+        Self {
+            awareness_max: 1,
+            site_aware: false,
+            learn_timeouts: false,
+            ..Self::default()
+        }
+    }
+
     /// The shortest suspicion timeout in a view of `n` members: the timeout
     /// of a fully confirmed suspicion.
     pub fn suspicion_timeout(&self, n: usize) -> Duration {
@@ -170,6 +255,21 @@ impl Config {
         };
         self.sync_interval * scale
     }
+
+    /// Whether local health awareness is on.
+    fn awareness(&self) -> bool {
+        self.awareness_max > 1
+    }
+}
+
+/// The metadata a worker announces for its node: the site of the node
+/// profile, under [`SITE_KEY`]. Callers may add keys of their own.
+pub fn node_meta(profile: &Profile) -> Meta {
+    let mut meta = Meta::new();
+    if let Some(site) = &profile.site {
+        meta.insert(SITE_KEY.to_string(), site.clone());
+    }
+    meta
 }
 
 /// A message to send.
@@ -264,7 +364,19 @@ struct Probe {
     target: WorkerId,
     seq: u64,
     sent: Duration,
+    /// How long to wait for the direct ack.
+    timeout: Duration,
+    /// How long the whole probe, indirect part included, may take.
+    window: Duration,
     indirect: bool,
+    /// Helpers asked to probe indirectly whose nacks count (those of this
+    /// member's own site), and nacks received from them.
+    expected: u32,
+    nacks: u32,
+    /// The window was extended once because nacks were missing.
+    extended: bool,
+    /// No missed deadline happened during the probe.
+    clean: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +384,43 @@ struct Forward {
     requester: WorkerId,
     seq: u64,
     expires: Duration,
+    /// When to send a nack if the target has not answered; `None` when no
+    /// nack was asked for or it was sent.
+    nack_at: Option<Duration>,
+}
+
+/// A shuffled round-robin list of probe targets (SWIM's time-bounded
+/// completeness: each member in it is probed once per round).
+#[derive(Default)]
+struct Ring {
+    order: Vec<WorkerId>,
+    pos: usize,
+}
+
+/// A smoothed round trip to one site and its mean deviation, in seconds
+/// (RFC 6298).
+#[derive(Clone, Copy, Debug)]
+struct Rtt {
+    srtt: f64,
+    rttvar: f64,
+}
+
+impl Rtt {
+    fn new(sample: f64) -> Self {
+        Self {
+            srtt: sample,
+            rttvar: sample / 2.0,
+        }
+    }
+
+    fn add(&mut self, sample: f64) {
+        self.rttvar += ((self.srtt - sample).abs() - self.rttvar) / 4.0;
+        self.srtt += (sample - self.srtt) / 8.0;
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs_f64(self.srtt + 4.0 * self.rttvar)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -281,10 +430,13 @@ struct Joining {
     retry_at: Duration,
 }
 
-/// Rumors waiting to be piggybacked: one per member. Failure news
-/// (suspicions, deaths, departures, refutations) goes before join and
-/// metadata news, because suspicion timeouts race against it. Within each
-/// class, least-sent rumors go first, and the newest among equals.
+/// Rumors waiting to be piggybacked: one per member. Refutations go first,
+/// then failure news (suspicions, deaths, departures), then join and
+/// metadata news. Suspicion timeouts race against failure news, and a
+/// refutation is the only news that stops a false death: when many members
+/// fail at once, fresh suspicions and confirmations keep coming, and must
+/// not crowd it out. Within each class, least-sent rumors go first, and
+/// the newest among equals.
 #[derive(Default)]
 struct Rumors {
     by_id: BTreeMap<WorkerId, Rumor>,
@@ -297,14 +449,21 @@ struct Rumor {
     key: RumorKey,
 }
 
-/// (class: 0 for failure news, 1 for the rest; times sent; newest first;
-/// member).
-type RumorKey = (u8, u32, Reverse<u64>, WorkerId);
+/// (class; times sent; newest first; member).
+type RumorKey = (Class, u32, Reverse<u64>, WorkerId);
+
+/// The priority class of a rumor, highest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    Refutation,
+    Failure,
+    News,
+}
 
 impl Rumors {
-    fn push(&mut self, update: Update, urgent: bool) {
+    fn push(&mut self, update: Update, class: Class) {
         self.remove(update.id);
-        let key = (u8::from(!urgent), 0, Reverse(self.next), update.id);
+        let key = (class, 0, Reverse(self.next), update.id);
         self.next += 1;
         self.queue.insert(key);
         self.by_id.insert(update.id, Rumor { update, key });
@@ -371,10 +530,28 @@ pub struct Membership {
     seq: u64,
     probe: Option<Probe>,
     next_probe: Duration,
-    order: Vec<WorkerId>,
-    order_pos: usize,
+    /// Probe targets in this member's site (every member, without site
+    /// awareness), and in other sites.
+    local: Ring,
+    remote: Ring,
+    /// Accumulates `cross_site_share` per probe; a probe crosses sites when
+    /// it reaches 1.
+    cross_credit: f64,
+    /// The local health score (Lifeguard's LHM minus one).
+    health: u32,
+    /// Verdicts wait until then, after a missed deadline.
+    hold_until: Duration,
+    /// The time of the latest call, and the deadline it announced (never
+    /// before that time): a tick later than it was late.
+    last_now: Duration,
+    announced: Option<Duration>,
+    last_hold: Option<Duration>,
+    /// Round-trip estimates by site ("" for members without one).
+    rtt: BTreeMap<String, Rtt>,
     suspects: BTreeMap<WorkerId, Suspicion>,
     urgent: VecDeque<WorkerId>,
+    /// Suspects in other sites to probe out of turn, to confirm or not.
+    confirm: VecDeque<WorkerId>,
     forwards: BTreeMap<u64, Forward>,
     rumors: Rumors,
     graves: VecDeque<(Duration, WorkerId, u64)>,
@@ -397,7 +574,8 @@ impl Membership {
     /// # Panics
     ///
     /// If `config.probe_timeout` is not shorter than
-    /// `config.probe_interval`.
+    /// `config.probe_interval`, or if `config.probe_timeout_min` is above
+    /// `config.probe_timeout_max`.
     pub fn new(
         id: WorkerId,
         addr: impl Into<String>,
@@ -408,6 +586,10 @@ impl Membership {
         assert!(
             config.probe_timeout < config.probe_interval,
             "probe_timeout must be shorter than probe_interval"
+        );
+        assert!(
+            config.probe_timeout_min <= config.probe_timeout_max,
+            "probe_timeout_min must not be above probe_timeout_max"
         );
         Self {
             config,
@@ -425,10 +607,18 @@ impl Membership {
             seq: 0,
             probe: None,
             next_probe: Duration::ZERO,
-            order: Vec::new(),
-            order_pos: 0,
+            local: Ring::default(),
+            remote: Ring::default(),
+            cross_credit: 0.0,
+            health: 0,
+            hold_until: Duration::ZERO,
+            last_now: Duration::ZERO,
+            announced: None,
+            last_hold: None,
+            rtt: BTreeMap::new(),
             suspects: BTreeMap::new(),
             urgent: VecDeque::new(),
+            confirm: VecDeque::new(),
             forwards: BTreeMap::new(),
             rumors: Rumors::default(),
             graves: VecDeque::new(),
@@ -478,6 +668,24 @@ impl Membership {
     /// Probes carry it, to detect lists that gossip has not reconciled.
     pub fn digest(&self) -> u64 {
         self.digest
+    }
+
+    /// This member's site, from its metadata ([`SITE_KEY`]).
+    pub fn site(&self) -> Option<&str> {
+        self.meta.get(SITE_KEY).map(String::as_str)
+    }
+
+    /// The local health score, from 0 (healthy) to
+    /// `config.awareness_max - 1`. Probe intervals and timeouts are
+    /// multiplied by one more than it.
+    pub fn local_health(&self) -> u32 {
+        self.health
+    }
+
+    /// The direct-probe timeout for a member of `site` (`None`: a member
+    /// without one), with the local health multiplier applied.
+    pub fn probe_timeout_for(&self, site: Option<&str>) -> Duration {
+        self.base_timeout(site.unwrap_or("")) * self.multiplier()
     }
 
     /// How many rumors wait to be piggybacked. For diagnostics.
@@ -548,13 +756,11 @@ impl Membership {
             return None;
         }
         let mut next = self.next_sync;
+        // Verdicts wait for the end of a hold.
+        let verdict = |t: Duration| t.max(self.hold_until);
         if let Some(p) = &self.probe {
-            let phase = if p.indirect {
-                self.config.probe_interval
-            } else {
-                self.config.probe_timeout
-            };
-            next = next.min(p.sent + phase);
+            let phase = if p.indirect { p.window } else { p.timeout };
+            next = next.min(verdict(p.sent + phase));
         } else {
             next = next.min(self.next_probe);
         }
@@ -562,6 +768,9 @@ impl Membership {
             next = next.min(j.retry_at);
         }
         if let Some(t) = self.suspects.values().map(|s| s.deadline).min() {
+            next = next.min(verdict(t));
+        }
+        if let Some(t) = self.forwards.values().filter_map(|f| f.nack_at).min() {
             next = next.min(t);
         }
         if let Some(&(t, _, _)) = self.graves.front() {
@@ -579,7 +788,7 @@ impl Membership {
         let seeds: Vec<String> = seeds.into_iter().filter(|s| *s != self.addr).collect();
         // Announce this member through its own gossip too, not only through
         // the member that lets it in.
-        self.rumors.push(self.self_update(), false);
+        self.rumors.push(self.self_update(), Class::News);
         if seeds.is_empty() {
             self.joined = true;
             self.join = None;
@@ -611,8 +820,9 @@ impl Membership {
         self.join = None;
         self.suspects.clear();
         self.urgent.clear();
+        self.confirm.clear();
         let me = self.self_update();
-        self.rumors.push(me.clone(), true);
+        self.rumors.push(me.clone(), Class::Failure);
         for helper in self.pick_alive(self.config.indirect_checks.max(1), None) {
             self.send(
                 helper,
@@ -630,7 +840,7 @@ impl Membership {
         if !self.left && meta != self.meta {
             self.meta = meta;
             self.incarnation += 1;
-            self.rumors.push(self.self_update(), false);
+            self.rumors.push(self.self_update(), Class::News);
         }
         self.take_output()
     }
@@ -640,21 +850,32 @@ impl Membership {
     /// retries a join and starts the periodic full-list exchange. Call it at
     /// [`next_deadline`](Self::next_deadline), or more often.
     pub fn tick(&mut self, now: Duration) -> Output {
+        let due = self.announced;
         self.init(now);
+        if let Some(due) = due
+            && self.config.awareness()
+            && !self.left
+            && now > due + self.config.tick_tolerance
+        {
+            self.missed_deadline(now, now - due);
+        }
         if let Some(j) = &self.join
             && now >= j.retry_at
         {
             self.retry_join(now);
         }
+        self.send_nacks(now);
         if !self.left {
-            let expired: Vec<WorkerId> = self
-                .suspects
-                .iter()
-                .filter(|(_, s)| s.deadline <= now)
-                .map(|(&id, _)| id)
-                .collect();
-            for id in expired {
-                self.suspicion_expired(now, id);
+            if now >= self.hold_until {
+                let expired: Vec<WorkerId> = self
+                    .suspects
+                    .iter()
+                    .filter(|(_, s)| s.deadline <= now)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in expired {
+                    self.suspicion_expired(now, id);
+                }
             }
             self.run_probe(now);
             if now >= self.next_sync {
@@ -719,17 +940,25 @@ impl Membership {
                 seq,
                 target,
                 target_addr,
+                nack_after_ms,
                 gossip,
             } => {
                 self.apply_all(now, gossip);
                 if target != self.id {
                     let own = self.next_seq();
+                    let timeout = self.timeout_of(target);
+                    let nack_at = nack_after_ms.map(|ms| now + Duration::from_millis(ms.into()));
+                    // Relay a late ack as long as this member would wait for
+                    // its own, and at least until the nack the requester
+                    // asked for, which may be later if it is unhealthy.
+                    let expires = (now + self.window(timeout)).max(nack_at.unwrap_or_default());
                     self.forwards.insert(
                         own,
                         Forward {
                             requester: from,
                             seq,
-                            expires: now + self.config.probe_interval,
+                            expires: expires + Duration::from_millis(1),
+                            nack_at,
                         },
                     );
                     let gossip = self.gossip(Some(target));
@@ -754,6 +983,13 @@ impl Membership {
                 self.compare_digest(now, from, digest);
                 if let Some(p) = self.probe.filter(|p| p.seq == seq) {
                     self.probe = None;
+                    self.adjust_health(-1);
+                    // A probe that was extended, or during which this
+                    // member missed a deadline, measured this member's own
+                    // delays as much as the link's.
+                    if from == p.target && p.clean && !p.extended {
+                        self.learn_rtt(p.target, now.saturating_sub(p.sent));
+                    }
                     // The suspect answered this member's own check: it is
                     // alive, whatever the gossip says. Start the timeout
                     // over rather than give a verdict.
@@ -777,6 +1013,16 @@ impl Membership {
                             gossip,
                         },
                     );
+                }
+            }
+            Message::Nack { seq } => {
+                let vouches = self.vouches(from);
+                if let Some(p) = &mut self.probe
+                    && p.seq == seq
+                    && from != p.target
+                    && vouches
+                {
+                    p.nacks += 1;
                 }
             }
             Message::Join { member } => {
@@ -832,6 +1078,7 @@ impl Membership {
     }
 
     fn init(&mut self, now: Duration) {
+        self.last_now = self.last_now.max(now);
         if !self.started {
             self.started = true;
             // Random phases keep members from probing in lockstep.
@@ -841,6 +1088,8 @@ impl Membership {
     }
 
     fn take_output(&mut self) -> Output {
+        // A deadline that is already past when announced is due now.
+        self.announced = self.next_deadline().map(|d| d.max(self.last_now));
         std::mem::take(&mut self.out)
     }
 
@@ -923,15 +1172,22 @@ impl Membership {
     }
 
     fn run_probe(&mut self, now: Duration) {
-        if let Some(p) = self.probe {
-            if !p.indirect && now >= p.sent + self.config.probe_timeout {
-                self.probe = Some(Probe {
-                    indirect: true,
-                    ..p
-                });
+        if let Some(p) = self.probe
+            && now >= self.hold_until
+        {
+            if !p.indirect && now >= p.sent + p.timeout {
                 let addr = self.members.get(&p.target).map(|r| r.addr.clone());
+                let mut expected = 0;
                 if let Some(target_addr) = addr {
-                    for helper in self.pick_alive(self.config.indirect_checks, Some(p.target)) {
+                    // Helpers nack halfway through the indirect part of the
+                    // probe, which leaves the other half for the request
+                    // and the nack to travel. An early nack accuses nobody:
+                    // it shows that this member hears its helpers.
+                    let nack_after_ms = self
+                        .config
+                        .awareness()
+                        .then(|| ((p.window - p.timeout) / 2).as_millis() as u32);
+                    for helper in self.pick_helpers(self.config.indirect_checks, p.target) {
                         let gossip = self.gossip(Some(helper));
                         self.send(
                             helper,
@@ -939,23 +1195,62 @@ impl Membership {
                                 seq: p.seq,
                                 target: p.target,
                                 target_addr: target_addr.clone(),
+                                nack_after_ms,
                                 gossip,
                             },
                         );
+                        expected += u32::from(self.vouches(helper));
                     }
                 }
+                self.probe = Some(Probe {
+                    indirect: true,
+                    expected,
+                    ..p
+                });
             }
-            if now >= p.sent + self.config.probe_interval {
-                self.probe = None;
-                self.suspect(now, p.target);
+            if now >= p.sent + p.window {
+                let mut p = self.probe.take().expect("a probe is running");
+                // Lifeguard: a helper whose nack arrived reached this
+                // member, so the failure is not this member's; a missing
+                // nack points at its own links or processing. Only probes
+                // inside this member's site count for its health: there all
+                // helpers vouch, so one lost message is not mistaken for
+                // ill health. Elsewhere one helper vouches, and its missing
+                // nack only makes the probe wait once more.
+                let missing = p.expected.saturating_sub(p.nacks);
+                let local = self
+                    .members
+                    .get(&p.target)
+                    .is_none_or(|r| !self.is_remote(r));
+                if self.config.awareness() && !p.extended && missing > 0 {
+                    // The answers may be waiting in this member's own
+                    // queue: wait once more, one period at the new health
+                    // multiplier, before accusing anyone.
+                    if local {
+                        self.adjust_health(missing as i32);
+                    }
+                    p.extended = true;
+                    p.window = now - p.sent + self.period();
+                    self.probe = Some(p);
+                } else {
+                    if local && p.expected == 0 && !p.extended {
+                        self.adjust_health(1);
+                    }
+                    self.suspect(now, p.target);
+                }
             }
         }
         if self.probe.is_none() && now >= self.next_probe {
-            self.next_probe += self.config.probe_interval;
+            let period = self.period();
+            self.next_probe += period;
             if self.next_probe <= now {
-                self.next_probe = now + self.config.probe_interval;
+                self.next_probe = now + period;
             }
-            if let Some(target) = self.next_urgent().or_else(|| self.next_target()) {
+            if let Some(target) = self
+                .next_urgent()
+                .or_else(|| self.next_confirm())
+                .or_else(|| self.next_target())
+            {
                 let seq = self.next_seq();
                 let gossip = self.gossip(Some(target));
                 let digest = self.digest;
@@ -968,14 +1263,180 @@ impl Membership {
                         gossip,
                     },
                 );
+                let timeout = self.timeout_of(target);
                 self.probe = Some(Probe {
                     target,
                     seq,
                     sent: now,
+                    timeout,
+                    window: self.window(timeout),
                     indirect: false,
+                    expected: 0,
+                    nacks: 0,
+                    extended: false,
+                    clean: true,
                 });
             }
         }
+    }
+
+    /// A tick came `late` after its deadline: this member was not running.
+    /// It counts against its local health, and verdicts wait as long as the
+    /// tick was late (up to one probe interval), so that the messages that
+    /// queued up meanwhile are handled before anything is concluded from
+    /// missing answers. At most one hold starts per probe interval, so a
+    /// member that is late all the time still gives verdicts; for it the
+    /// health multiplier does the work.
+    fn missed_deadline(&mut self, now: Duration, late: Duration) {
+        self.adjust_health(1);
+        if let Some(p) = &mut self.probe {
+            p.clean = false;
+        }
+        let interval = self.config.probe_interval;
+        if self.last_hold.is_none_or(|t| now >= t + interval) {
+            self.last_hold = Some(now);
+            self.hold_until = now + late.min(interval);
+        }
+    }
+
+    /// Sends the nacks that are due: helpers whose ping got no ack in time.
+    fn send_nacks(&mut self, now: Duration) {
+        let due: Vec<(WorkerId, u64)> = self
+            .forwards
+            .values_mut()
+            .filter(|f| f.nack_at.is_some_and(|t| t <= now))
+            .map(|f| {
+                f.nack_at = None;
+                (f.requester, f.seq)
+            })
+            .collect();
+        for (requester, seq) in due {
+            self.send(requester, Message::Nack { seq });
+        }
+    }
+
+    fn adjust_health(&mut self, delta: i32) {
+        if self.config.awareness() {
+            let max = self.config.awareness_max as i64 - 1;
+            self.health = (self.health as i64 + delta as i64).clamp(0, max) as u32;
+        }
+    }
+
+    /// The local health multiplier.
+    fn multiplier(&self) -> u32 {
+        self.health + 1
+    }
+
+    /// The protocol period, stretched by the local health multiplier.
+    fn period(&self) -> Duration {
+        self.config.probe_interval * self.multiplier()
+    }
+
+    /// How long a probe with direct timeout `timeout` may take in all: one
+    /// period, or twice the timeout if that is longer, so that the indirect
+    /// part has as long as the direct part.
+    fn window(&self, timeout: Duration) -> Duration {
+        self.period().max(timeout * 2)
+    }
+
+    /// The direct-probe timeout for a member of `site`, before the local
+    /// health multiplier: configured, learned, or the default.
+    fn base_timeout(&self, site: &str) -> Duration {
+        if let Some(&t) = self.config.site_timeouts.get(site) {
+            return t;
+        }
+        match self.rtt.get(site) {
+            Some(r) if self.config.learn_timeouts => r
+                .timeout()
+                .clamp(self.config.probe_timeout_min, self.config.probe_timeout_max),
+            _ => self.config.probe_timeout,
+        }
+    }
+
+    /// The direct-probe timeout for member `id`.
+    fn timeout_of(&self, id: WorkerId) -> Duration {
+        self.base_timeout(self.site_of(id)) * self.multiplier()
+    }
+
+    /// Adds a round-trip sample for `id`'s site.
+    fn learn_rtt(&mut self, id: WorkerId, rtt: Duration) {
+        if !self.config.learn_timeouts {
+            return;
+        }
+        let sample = rtt.as_secs_f64();
+        let key = self.members.get(&id).map_or("", |r| site(&r.meta));
+        match self.rtt.get_mut(key) {
+            Some(r) => r.add(sample),
+            None => {
+                let key = key.to_string();
+                self.rtt.insert(key, Rtt::new(sample));
+            }
+        }
+    }
+
+    /// The site of member `id`, "" if it has none or is unknown.
+    fn site_of(&self, id: WorkerId) -> &str {
+        self.members.get(&id).map_or("", |r| site(&r.meta))
+    }
+
+    /// Whether probing follows sites: site awareness is on and this member
+    /// has a site.
+    fn sited(&self) -> bool {
+        self.config.site_aware && self.meta.contains_key(SITE_KEY)
+    }
+
+    /// Whether a member belongs to the remote ring: probing follows sites
+    /// and the member is not in this member's site.
+    fn is_remote(&self, r: &Record) -> bool {
+        self.sited() && r.meta.get(SITE_KEY) != self.meta.get(SITE_KEY)
+    }
+
+    /// Whether a missing nack from `helper` counts against this member's
+    /// health: always without site awareness, otherwise only from helpers
+    /// in its own site. A helper in another site may be cut off together
+    /// with the target, so its silence says nothing about this member.
+    fn vouches(&self, helper: WorkerId) -> bool {
+        !self.sited()
+            || self
+                .members
+                .get(&helper)
+                .is_some_and(|r| !self.is_remote(r))
+    }
+
+    /// Up to `count` alive members to probe `target` indirectly. With site
+    /// awareness: from the target's site, which reaches it over short
+    /// links, except one from this member's own site when the target is
+    /// elsewhere, whose nack shows whether this member is the one cut off.
+    /// Any other members fill up the rest.
+    fn pick_helpers(&mut self, count: usize, target: WorkerId) -> Vec<WorkerId> {
+        let target_site = self
+            .members
+            .get(&target)
+            .and_then(|r| r.meta.get(SITE_KEY))
+            .filter(|_| self.config.site_aware)
+            .cloned();
+        let Some(ts) = target_site else {
+            return self.pick_alive(count, Some(target));
+        };
+        let alive = |id: WorkerId, r: &Record| id != target && r.status == Status::Alive;
+        let mut picked = Vec::with_capacity(count);
+        if let Some(mine) = self.meta.get(SITE_KEY).filter(|m| **m != ts && count >= 2) {
+            picked = sample(&self.members, &mut self.rng, 1, |id, r| {
+                alive(id, r) && r.meta.get(SITE_KEY) == Some(mine)
+            });
+        }
+        let want = count - picked.len();
+        picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
+            alive(id, r) && r.meta.get(SITE_KEY) == Some(&ts)
+        }));
+        if picked.len() < count {
+            let want = count - picked.len();
+            let taken = picked.clone();
+            picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
+                alive(id, r) && r.meta.get(SITE_KEY) != Some(&ts) && !taken.contains(&id)
+            }));
+        }
+        picked
     }
 
     /// `id` entered or left the view.
@@ -1008,6 +1469,45 @@ impl Membership {
         }
     }
 
+    /// A suspect in another site, to be probed out of turn: it is still
+    /// suspected, and this member has not accused it itself.
+    fn next_confirm(&mut self) -> Option<WorkerId> {
+        while let Some(id) = self.confirm.pop_front() {
+            if self
+                .suspects
+                .get(&id)
+                .is_some_and(|s| !s.checking && !s.accusers.contains(&self.id))
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Members outside a site probe it only a share `cross_site_share` of
+    /// the time, so suspicions there would be confirmed slowly. A member
+    /// that hears of a new suspicion of a member in another site therefore
+    /// probes it out of turn with probability `(k + 1) / r`, where `r` is
+    /// the number of members outside the suspect's site: about `k + 1`
+    /// extra probes in all, whatever the size of the cluster, and never a
+    /// flood of pings at one member.
+    fn maybe_confirm(&mut self, id: WorkerId) {
+        let Some(r) = self.members.get(&id).filter(|r| self.is_remote(r)) else {
+            return;
+        };
+        let suspect_site = r.meta.get(SITE_KEY);
+        let outside = self
+            .members
+            .values()
+            .filter(|m| m.status.in_view() && m.meta.get(SITE_KEY) != suspect_site)
+            .count()
+            + 1;
+        let p = (self.config.suspicion_confirmations + 1) as f64 / outside as f64;
+        if self.rng.chance(p.min(1.0)) {
+            self.confirm.push_back(id);
+        }
+    }
+
     /// A suspect whose timeout passed, to be probed out of turn.
     fn next_urgent(&mut self) -> Option<WorkerId> {
         while let Some(id) = self.urgent.pop_front() {
@@ -1018,64 +1518,83 @@ impl Membership {
         None
     }
 
-    /// The next member to probe, from a shuffled round-robin list (SWIM's
-    /// time-bounded completeness: each member is probed once per round).
+    /// The next member to probe. Without site awareness, from one
+    /// shuffled round-robin list of all members (SWIM's time-bounded
+    /// completeness: each member is probed once per round). With it, from
+    /// two such lists, one of this member's site and one of the others,
+    /// alternating so that a share `cross_site_share` of probes crosses
+    /// sites. When one list is empty, the other is used.
     fn next_target(&mut self) -> Option<WorkerId> {
+        if !self.sited() {
+            return self.next_in(false);
+        }
+        self.cross_credit += self.config.cross_site_share.clamp(0.0, 1.0);
+        let remote = self.cross_credit >= 1.0;
+        if remote {
+            self.cross_credit -= 1.0;
+        }
+        self.next_in(remote).or_else(|| self.next_in(!remote))
+    }
+
+    /// The next target from the remote or the local ring, rebuilding it
+    /// with a new shuffle when a round is over.
+    fn next_in(&mut self, remote: bool) -> Option<WorkerId> {
+        let fits = |m: &Self, r: &Record| r.status.in_view() && m.is_remote(r) == remote;
         loop {
-            if self.order_pos >= self.order.len() {
-                self.order = self
+            let ring = if remote { &self.remote } else { &self.local };
+            if ring.pos >= ring.order.len() {
+                let mut order: Vec<WorkerId> = self
                     .members
                     .iter()
-                    .filter(|(_, r)| r.status.in_view())
+                    .filter(|(_, r)| fits(self, r))
                     .map(|(&id, _)| id)
                     .collect();
-                self.rng.shuffle(&mut self.order);
-                self.order_pos = 0;
-                if self.order.is_empty() {
+                self.rng.shuffle(&mut order);
+                let empty = order.is_empty();
+                let ring = if remote {
+                    &mut self.remote
+                } else {
+                    &mut self.local
+                };
+                *ring = Ring { order, pos: 0 };
+                if empty {
                     return None;
                 }
             }
-            let id = self.order[self.order_pos];
-            self.order_pos += 1;
-            if self.members.get(&id).is_some_and(|r| r.status.in_view()) {
+            let ring = if remote {
+                &mut self.remote
+            } else {
+                &mut self.local
+            };
+            let id = ring.order[ring.pos];
+            ring.pos += 1;
+            if self.members.get(&id).is_some_and(|r| fits(self, r)) {
                 return Some(id);
             }
         }
     }
 
     /// Puts a member that entered the view at a random place in the rest of
-    /// the current round.
+    /// the current round of its ring.
     fn add_to_order(&mut self, id: WorkerId) {
-        self.order.push(id);
-        let last = self.order.len() - 1;
-        let j = self.order_pos + self.rng.index(self.order.len() - self.order_pos);
-        self.order.swap(j, last);
+        let remote = self.members.get(&id).is_some_and(|r| self.is_remote(r));
+        let ring = if remote {
+            &mut self.remote
+        } else {
+            &mut self.local
+        };
+        ring.order.push(id);
+        let last = ring.order.len() - 1;
+        let j = ring.pos + self.rng.index(ring.order.len() - ring.pos);
+        ring.order.swap(j, last);
     }
 
     /// Up to `count` distinct random members that are alive (not suspected),
     /// never `except`.
     fn pick_alive(&mut self, count: usize, except: Option<WorkerId>) -> Vec<WorkerId> {
-        let mut picked = Vec::with_capacity(count);
-        if count == 0 {
-            return picked;
-        }
-        let mut seen = 0u64;
-        for (&id, r) in &self.members {
-            if r.status != Status::Alive || Some(id) == except {
-                continue;
-            }
-            seen += 1;
-            // Reservoir sampling: one pass, uniform choice.
-            if picked.len() < count {
-                picked.push(id);
-            } else {
-                let j = self.rng.below(seen) as usize;
-                if j < count {
-                    picked[j] = id;
-                }
-            }
-        }
-        picked
+        sample(&self.members, &mut self.rng, count, |id, r| {
+            r.status == Status::Alive && Some(id) != except
+        })
     }
 
     /// Moves a known member to `status` at `incarnation`, keeping the view
@@ -1128,7 +1647,7 @@ impl Membership {
                 accuser: Some(self.id),
                 ..self.update_of(id, &self.members[&id])
             };
-            self.rumors.push(update, true);
+            self.rumors.push(update, Class::Failure);
         }
     }
 
@@ -1167,6 +1686,9 @@ impl Membership {
             );
             if status == Status::Alive {
                 self.out.events.push(Event::Suspected(id));
+            }
+            if accuser != Some(self.id) {
+                self.maybe_confirm(id);
             }
             return true;
         }
@@ -1222,7 +1744,7 @@ impl Membership {
         let incarnation = r.incarnation;
         self.set_status(now, id, incarnation, Status::Dead);
         let update = self.update_of(id, &self.members[&id]);
-        self.rumors.push(update, true);
+        self.rumors.push(update, Class::Failure);
         self.out.events.push(Event::Died(id));
     }
 
@@ -1256,7 +1778,7 @@ impl Membership {
                     self.add_to_order(u.id);
                     self.out.events.push(Event::Joined(u.id));
                     if !self.quiet {
-                        self.rumors.push(u, false);
+                        self.rumors.push(u, Class::News);
                     }
                 }
                 Status::Dead | Status::Left => {
@@ -1281,7 +1803,7 @@ impl Membership {
         let (old_status, old_incarnation) = (r.status, r.incarnation);
         if u.status == Status::Suspect {
             if self.accuse(now, u.id, u.incarnation, u.accuser) {
-                self.rumors.push(u, true);
+                self.rumors.push(u, Class::Failure);
             }
             return;
         }
@@ -1323,9 +1845,13 @@ impl Membership {
                 }
             }
         }
-        let urgent = u.status != Status::Alive || old_status == Status::Suspect;
-        if urgent || !self.quiet {
-            self.rumors.push(u, urgent);
+        let class = match u.status {
+            Status::Alive if old_status == Status::Suspect => Class::Refutation,
+            Status::Alive => Class::News,
+            _ => Class::Failure,
+        };
+        if class != Class::News || !self.quiet {
+            self.rumors.push(u, class);
         }
     }
 
@@ -1341,13 +1867,16 @@ impl Membership {
                     || (u.incarnation == self.incarnation && stale_info)
                 {
                     self.incarnation = u.incarnation + 1;
-                    self.rumors.push(self.self_update(), false);
+                    self.rumors.push(self.self_update(), Class::News);
                 }
             }
             Status::Suspect | Status::Dead | Status::Left => {
                 if u.incarnation >= self.incarnation {
                     self.incarnation = u.incarnation + 1;
-                    self.rumors.push(self.self_update(), true);
+                    // Lifeguard: being suspected while alive hints that
+                    // this member is slow to answer.
+                    self.adjust_health(1);
+                    self.rumors.push(self.self_update(), Class::Refutation);
                     self.out.events.push(Event::Refuted {
                         incarnation: self.incarnation,
                     });
@@ -1382,6 +1911,41 @@ fn mix(id: WorkerId) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// A member's site from its metadata, "" without one.
+fn site(meta: &Meta) -> &str {
+    meta.get(SITE_KEY).map_or("", String::as_str)
+}
+
+/// Up to `count` distinct random members that pass `keep`, by reservoir
+/// sampling: one pass, uniform choice.
+fn sample(
+    members: &BTreeMap<WorkerId, Record>,
+    rng: &mut Rng,
+    count: usize,
+    keep: impl Fn(WorkerId, &Record) -> bool,
+) -> Vec<WorkerId> {
+    let mut picked = Vec::with_capacity(count);
+    if count == 0 {
+        return picked;
+    }
+    let mut seen = 0u64;
+    for (&id, r) in members {
+        if !keep(id, r) {
+            continue;
+        }
+        seen += 1;
+        if picked.len() < count {
+            picked.push(id);
+        } else {
+            let j = rng.below(seen) as usize;
+            if j < count {
+                picked[j] = id;
+            }
+        }
+    }
+    picked
 }
 
 fn member(id: WorkerId, r: &Record) -> Member<'_> {
@@ -1590,7 +2154,8 @@ mod tests {
             for o in &out.messages {
                 match &o.message {
                     Message::Ping { target: 2, .. } => pinged = Some(t),
-                    // Member 3 answers its own probes but never helps.
+                    // Member 3 answers its own probes; asked to help, it
+                    // cannot reach 2 either and says so.
                     Message::Ping { target: 3, seq, .. } => {
                         m.receive(
                             t,
@@ -1602,7 +2167,15 @@ mod tests {
                             },
                         );
                     }
-                    Message::PingReq { target: 2, .. } => asked += 1,
+                    Message::PingReq {
+                        target: 2,
+                        seq,
+                        nack_after_ms: Some(_),
+                        ..
+                    } => {
+                        asked += 1;
+                        m.receive(t, 3, Message::Nack { seq: *seq });
+                    }
                     _ => {}
                 }
             }
@@ -1614,6 +2187,11 @@ mod tests {
         assert!(events.contains(&Event::Suspected(2)));
         assert!(events.contains(&Event::Died(2)));
         assert_eq!(m.view().members(), &[1, 3]);
+        assert_eq!(
+            m.local_health(),
+            0,
+            "every helper nacked: not this member's fault"
+        );
     }
 
     #[test]
@@ -1663,6 +2241,260 @@ mod tests {
         assert_eq!(m.status(2), None);
     }
 
+    fn in_site(id: WorkerId, site: &str) -> Update {
+        Update {
+            meta: [(SITE_KEY.to_string(), site.to_string())].into(),
+            ..alive(id, 0)
+        }
+    }
+
+    /// Member 1 in site "a", with members 2 to 7 in sites a, a, b, b, c, c.
+    fn three_sites() -> Membership {
+        let mut m = Membership::new(
+            1,
+            "test://1",
+            [(SITE_KEY.to_string(), "a".to_string())].into(),
+            Config::default(),
+            7,
+        );
+        m.join(at(0), []);
+        let gossip = (2..=7)
+            .map(|id| in_site(id, ["a", "b", "c"][(id as usize - 2) / 2]))
+            .collect();
+        m.receive(at(0), 2, Message::Gossip { gossip });
+        m
+    }
+
+    /// Ticks `m` every 10 ms from `from` to `to`, handing every message to
+    /// `answer`, which returns the answers to deliver at once.
+    fn drive(
+        m: &mut Membership,
+        from: u64,
+        to: u64,
+        mut answer: impl FnMut(Duration, &Outgoing) -> Vec<(WorkerId, Message)>,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut t = from;
+        while t < to {
+            let out = m.tick(at(t));
+            events.extend(out.events);
+            for o in &out.messages {
+                for (from, reply) in answer(at(t), o) {
+                    events.extend(m.receive(at(t), from, reply).events);
+                }
+            }
+            t += 10;
+        }
+        events
+    }
+
+    fn ack(seq: u64) -> Message {
+        Message::Ack {
+            seq,
+            digest: 0,
+            gossip: vec![],
+        }
+    }
+
+    #[test]
+    fn missing_nacks_raise_local_health_and_delay_the_accusation() {
+        let mut m = new(1);
+        m.join(at(0), []);
+        let gossip = (2..=5).map(|id| alive(id, 0)).collect();
+        m.receive(at(0), 2, Message::Gossip { gossip });
+        // The first probe goes unanswered, and no helper nacks: the fault
+        // may be this member's.
+        let mut first = None;
+        let events = drive(&mut m, 0, 3_000, |_, o| {
+            if let Message::Ping { target, seq, .. } = o.message
+                && first.is_none()
+            {
+                first = Some((target, seq));
+            }
+            vec![]
+        });
+        let (target, seq) = first.expect("a probe went out");
+        assert!(m.local_health() >= 3, "health {}", m.local_health());
+        assert!(
+            !events.contains(&Event::Suspected(target)),
+            "the probe waits once more before accusing"
+        );
+        // Its answer was only late: no suspicion, and health improves.
+        let health = m.local_health();
+        let out = m.receive(at(3_000), target, ack(seq));
+        assert!(out.events.is_empty());
+        assert_eq!(m.local_health(), health - 1);
+    }
+
+    #[test]
+    fn nacks_make_a_failed_probe_conclusive() {
+        let mut m = new(1);
+        m.join(at(0), []);
+        let gossip = (2..=5).map(|id| alive(id, 0)).collect();
+        m.receive(at(0), 2, Message::Gossip { gossip });
+        let mut first = None;
+        let events = drive(&mut m, 0, 1_600, |_, o| match o.message {
+            Message::Ping { target, .. } if first.is_none() || first == Some(target) => {
+                first = Some(target);
+                vec![]
+            }
+            Message::Ping { seq, target, .. } => vec![(target, ack(seq))],
+            Message::PingReq {
+                seq,
+                nack_after_ms: Some(_),
+                ..
+            } => {
+                vec![(o.to.expect("helper"), Message::Nack { seq })]
+            }
+            _ => vec![],
+        });
+        let target = first.expect("a probe went out");
+        assert!(events.contains(&Event::Suspected(target)));
+        assert_eq!(m.local_health(), 0);
+    }
+
+    #[test]
+    fn a_helper_nacks_when_the_requester_asked_even_if_late() {
+        let mut m = new(1);
+        m.join(at(0), []);
+        let gossip = vec![alive(2, 0), alive(3, 0)];
+        m.receive(at(0), 2, Message::Gossip { gossip });
+        // An unhealthy requester asks for a nack after 3 s, later than this
+        // member would wait for its own probe.
+        m.receive(
+            at(10),
+            2,
+            Message::PingReq {
+                seq: 77,
+                target: 3,
+                target_addr: "test://3".into(),
+                nack_after_ms: Some(3_000),
+                gossip: vec![],
+            },
+        );
+        let mut nacked = None;
+        drive(&mut m, 20, 4_000, |t, o| {
+            if o.message == (Message::Nack { seq: 77 }) {
+                assert_eq!(o.to, Some(2));
+                nacked = Some(t);
+            }
+            vec![]
+        });
+        let t = nacked.expect("the nack went out");
+        assert!(t >= at(3_010) && t < at(3_100), "{t:?}");
+    }
+
+    #[test]
+    fn a_late_tick_holds_verdicts_until_the_queue_is_handled() {
+        let mut m = new(1);
+        m.join(at(0), []);
+        m.receive(
+            at(0),
+            2,
+            Message::Gossip {
+                gossip: vec![alive(2, 0)],
+            },
+        );
+        let mut probe = None;
+        drive(&mut m, 0, 1_000, |_, o| {
+            if let Message::Ping { seq, .. } = o.message {
+                probe = Some(seq);
+            }
+            vec![]
+        });
+        let seq = probe.expect("a probe went out");
+        // The process stops for 3 s. Its first tick afterwards gives no
+        // verdict; the ack that waited in its queue then arrives.
+        let out = m.tick(at(4_000));
+        assert!(out.events.is_empty(), "{:?}", out.events);
+        assert!(m.local_health() >= 1);
+        let out = m.receive(at(4_001), 2, ack(seq));
+        assert!(out.events.is_empty());
+        let out = m.tick(at(5_200));
+        assert!(!out.events.contains(&Event::Suspected(2)));
+    }
+
+    #[test]
+    fn probes_stay_mostly_inside_the_site() {
+        let mut m = three_sites();
+        let mut local = 0;
+        let mut remote = 0;
+        drive(&mut m, 0, 200_000, |_, o| match o.message {
+            Message::Ping { seq, target, .. } => {
+                if target <= 3 {
+                    local += 1;
+                } else {
+                    remote += 1;
+                }
+                vec![(target, ack(seq))]
+            }
+            _ => vec![],
+        });
+        let share = remote as f64 / (local + remote) as f64;
+        assert!(
+            (0.24..=0.26).contains(&share),
+            "{local} local, {remote} remote"
+        );
+    }
+
+    #[test]
+    fn helpers_come_from_the_target_site_and_one_from_mine() {
+        let mut m = three_sites();
+        let mut groups: BTreeMap<u64, (WorkerId, Vec<WorkerId>)> = BTreeMap::new();
+        drive(&mut m, 0, 30_000, |_, o| match &o.message {
+            // Member 4, in site b, never answers.
+            Message::Ping { target: 4, .. } => vec![],
+            Message::Ping { seq, target, .. } => vec![(*target, ack(*seq))],
+            Message::PingReq { target, seq, .. } => {
+                let helper = o.to.expect("helper");
+                groups
+                    .entry(*seq)
+                    .or_insert((*target, vec![]))
+                    .1
+                    .push(helper);
+                vec![(helper, Message::Nack { seq: *seq })]
+            }
+            _ => vec![],
+        });
+        let (target, helpers) = groups.values().next().expect("an indirect probe");
+        assert_eq!(*target, 4);
+        assert_eq!(helpers.len(), 3);
+        // Site b has one other member, 5; one helper is from this member's
+        // site a (2 or 3); the third is from anywhere else.
+        assert!(helpers.contains(&5), "{helpers:?}");
+        assert!(helpers.iter().any(|&h| h == 2 || h == 3), "{helpers:?}");
+    }
+
+    #[test]
+    fn timeouts_are_learned_per_site() {
+        let mut m = three_sites();
+        let mut pending: Vec<(Duration, WorkerId, u64)> = Vec::new();
+        let mut t = 0;
+        while t < 120_000 {
+            let now = at(t);
+            let out = m.tick(now);
+            for o in out.messages {
+                if let Message::Ping { seq, target, .. } = o.message {
+                    // 2 ms round trips inside site a, 250 ms to b and c.
+                    let rtt = if target <= 3 { 2 } else { 250 };
+                    pending.push((now + at(rtt), target, seq));
+                }
+            }
+            for (_, from, seq) in pending.extract_if(.., |(due, _, _)| *due <= now) {
+                m.receive(now, from, ack(seq));
+            }
+            t += 1;
+        }
+        let c = Config::default();
+        assert_eq!(m.probe_timeout_for(Some("a")), c.probe_timeout_min);
+        let far = m.probe_timeout_for(Some("b"));
+        assert!(
+            far > at(250) && far < c.probe_timeout,
+            "learned {far:?} for site b"
+        );
+        assert_eq!(m.probe_timeout_for(Some("elsewhere")), c.probe_timeout);
+    }
+
     #[test]
     fn bounds_grow_with_log_n() {
         let c = Config::default();
@@ -1694,13 +2526,13 @@ mod rumor_tests {
     fn a_new_rumor_goes_first() {
         let mut r = Rumors::default();
         for id in 0..100 {
-            r.push(u(id), false);
+            r.push(u(id), Class::News);
         }
         let mut out = Vec::new();
         for _ in 0..10 {
             r.take(16, 16, 999, &mut out);
         }
-        r.push(u(500), false);
+        r.push(u(500), Class::News);
         out.clear();
         r.take(16, 16, 999, &mut out);
         assert_eq!(
