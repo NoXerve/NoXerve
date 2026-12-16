@@ -163,9 +163,15 @@ pub(crate) struct Replicas {
     turns: Mutex<HashMap<RegisterKey, Arc<tokio::sync::Mutex<()>>>>,
     /// The keys whose register replica is recovering.
     restoring: Mutex<HashSet<(String, Vec<u8>)>>,
+    /// A catch-up in flight: where answers to its listings go, by id.
+    catch_ups: Mutex<HashMap<u64, mpsc::UnboundedSender<KeysAnswer>>>,
     /// The watches this worker serves and runs.
     pub(crate) watches: Watches,
 }
+
+/// An answer to a catch-up's listing: who answered, for which object, the
+/// keys, and whether the list is complete.
+type KeysAnswer = (WorkerId, String, Vec<Vec<u8>>, bool);
 
 /// A register operation, as the runtime library runs it.
 #[derive(Clone)]
@@ -251,6 +257,7 @@ impl Replicas {
             pins: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
+            catch_ups: Mutex::new(HashMap::new()),
             watches: Watches::default(),
         }
     }
@@ -359,6 +366,145 @@ impl Replicas {
     }
 
     /// The kind of the object declared as `name`.
+    /// Whether this worker lost its state and has not caught up yet.
+    pub(crate) fn is_amnesic(&self) -> bool {
+        self.amnesia.load(Ordering::Relaxed)
+    }
+
+    /// Catches up after a loss of state: asks every other worker of the
+    /// universe, for each register object, which keys it keeps with this
+    /// worker in their replica set, until each has answered with a complete
+    /// list. Each key listed gets a recovering replica, stored; then the
+    /// worker no longer counts as one that lost its state, and keys it
+    /// first sees from then on start empty. A key it answered for before
+    /// its loss is held by another replica of a quorum that counted it, so
+    /// it is listed.
+    /// `members` are the workers the join answer listed: the universe
+    /// takes them in first.
+    pub(crate) fn catch_up(mesh: &Arc<Mesh>, members: &[WorkerId]) {
+        mesh.state
+            .universe
+            .lock()
+            .expect("universe lock")
+            .extend(members.iter().copied());
+        let mesh = mesh.clone();
+        tokio::spawn(async move {
+            let this = &mesh.state;
+            let names: Vec<String> = this
+                .kinds
+                .iter()
+                .filter(|(_, k)| **k == StateKind::Register)
+                .map(|(n, _)| n.clone())
+                .collect();
+            let others: Vec<WorkerId> = this
+                .universe
+                .lock()
+                .expect("universe lock")
+                .iter()
+                .copied()
+                .filter(|&w| w != this.me)
+                .collect();
+            let mut pending: BTreeSet<(String, WorkerId)> = names
+                .iter()
+                .flat_map(|n| others.iter().map(move |&w| (n.clone(), w)))
+                .collect();
+            let mut listed: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
+            let id = this.next.fetch_add(1, Ordering::Relaxed);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            this.catch_ups
+                .lock()
+                .expect("catch-ups lock")
+                .insert(id, tx);
+            while !pending.is_empty() {
+                for (name, to) in &pending {
+                    mesh.send_state(
+                        *to,
+                        StateFrame {
+                            name: name.clone(),
+                            message: StateMessage::RegisterKeys { id },
+                        },
+                    );
+                }
+                let tick = tokio::time::sleep(RESEND);
+                tokio::pin!(tick);
+                loop {
+                    tokio::select! {
+                        _ = &mut tick => break,
+                        answer = rx.recv() => {
+                            let Some((from, name, keys, complete)) = answer else { return };
+                            if complete && pending.remove(&(name.clone(), from)) {
+                                listed.extend(keys.into_iter().map(|k| (name.clone(), k)));
+                            }
+                        }
+                    }
+                }
+            }
+            this.catch_ups.lock().expect("catch-ups lock").remove(&id);
+            for k in &listed {
+                let turn = this.turn(k);
+                let _turn = turn.lock().await;
+                if this
+                    .registers
+                    .lock()
+                    .expect("registers lock")
+                    .contains_key(k)
+                {
+                    continue;
+                }
+                let next = KeyReplicas {
+                    register: RegisterReplica::recovering(this.incarnation),
+                    counter: EpochReplica::recovering(this.incarnation),
+                };
+                if !this.commit(&mesh, k, next).await {
+                    // Stays a worker that lost its state; a later start
+                    // catches up again.
+                    return;
+                }
+            }
+            this.amnesia.store(false, Ordering::Relaxed);
+            // A key no complete list holds was not kept here before the
+            // loss: its replica, made recovering since, has answered
+            // nothing, and starts empty instead.
+            let unlisted: Vec<(String, Vec<u8>)> = this
+                .registers
+                .lock()
+                .expect("registers lock")
+                .iter()
+                .filter(|(k, r)| {
+                    !listed.contains(*k)
+                        && (r.register.is_recovering() || r.counter.is_recovering())
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in unlisted {
+                let turn = this.turn(&k);
+                let _turn = turn.lock().await;
+                let next = {
+                    let registers = this.registers.lock().expect("registers lock");
+                    let Some(r) = registers.get(&k) else { continue };
+                    KeyReplicas {
+                        register: if r.register.is_recovering() {
+                            RegisterReplica::new(this.incarnation)
+                        } else {
+                            r.register.clone()
+                        },
+                        counter: if r.counter.is_recovering() {
+                            EpochReplica::new(this.incarnation)
+                        } else {
+                            r.counter.clone()
+                        },
+                    }
+                };
+                if !this.commit(&mesh, &k, next).await {
+                    return;
+                }
+            }
+            if let Some(root) = this.dir.get() {
+                let _ = std::fs::remove_file(root.join(LOST));
+            }
+        });
+    }
+
     pub(crate) fn kind(&self, name: &str) -> Option<StateKind> {
         self.kinds.get(name).copied()
     }
@@ -1384,6 +1530,28 @@ impl Replicas {
             }
             StateMessage::EpochReply { reply, .. } => {
                 self.route_epoch_reply(link.worker, epoch_reply_from_wire(reply));
+            }
+            StateMessage::RegisterKeys { id } => {
+                let from = link.worker;
+                let keys = self
+                    .registers
+                    .lock()
+                    .expect("registers lock")
+                    .iter()
+                    .filter(|((n, _), r)| *n == name && r.register.set().contains(&from))
+                    .map(|((_, key), _)| wire::ByteKey(key.clone()))
+                    .collect();
+                answer(StateMessage::RegisterKeysAnswer {
+                    id,
+                    keys,
+                    complete: !self.is_amnesic(),
+                });
+            }
+            StateMessage::RegisterKeysAnswer { id, keys, complete } => {
+                if let Some(tx) = self.catch_ups.lock().expect("catch-ups lock").get(&id) {
+                    let keys = keys.into_iter().map(|k| k.0).collect();
+                    let _ = tx.send((link.worker, name, keys, complete));
+                }
             }
             StateMessage::RegisterReply { reply, .. } => {
                 let reply = reply_from_wire(reply);

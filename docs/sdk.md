@@ -131,10 +131,10 @@ Every function a service exports states what running it twice does. That is its 
 | Law | Means | What the runtime library may do |
 |---|---|---|
 | `read-only` | the function changes nothing; it implies `idempotent` | retry it, send a second copy to another worker (hedge), run copies concurrently |
-| `idempotent` | running it twice has the effect of running it once | retry it and hedge it |
+| `idempotent` | copies of one call have the effect of one, whether they overlap or other calls run between them | retry it and hedge it |
 | `once` | it must not run twice for one call | nothing: it is sent to one worker, once, and its failure goes back to the caller |
 
-A `put` of a whole value is `idempotent`; adding to a balance or charging a card is `once`. A delete is `idempotent`: deleting twice leaves the same state as deleting once.
+A `put` of a whole value to a `merge` map is `idempotent` where its writers accept any order of their puts: a copy may land after another worker's put, as a concurrent put may. A write to keyed state with `linearizable` consistency is `once`: a copy that runs after another call's write brings the old value back, which no order of the calls explains. Adding to a balance or charging a card is `once`. A delete from a `merge` map is `idempotent`: deleting twice leaves the same state as deleting once.
 
 The laws live in the `[laws]` table of `manifest.toml`, keyed by `interface#function`, with the interface named as `[interfaces].exports` names it:
 

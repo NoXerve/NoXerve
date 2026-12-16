@@ -74,8 +74,8 @@ const REGRESSIONS: &[(u64, &str)] = &[
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. One seed in eight finds it.
-const MISSED_GRANT: &[u64] = &[4, 12, 14];
+/// protocol as it is passes. About one seed in four finds it.
+const MISSED_GRANT: &[u64] = &[2, 4, 7];
 
 #[test]
 fn seeds_pass() {
@@ -145,8 +145,9 @@ fn the_missed_grant_bug_is_found() {
 
 #[test]
 fn a_margin_below_the_drift_is_caught() {
-    // Clocks 8% off, where the margin covers 2.5%.
-    let found = (0..40).any(|seed| {
+    // Clocks 8% off, where the margin covers 2.5%: about one seed in fifty
+    // finds an overlap.
+    let found = (0..200).any(|seed| {
         let p = Params {
             rho: 80_000,
             settle: 0,
@@ -155,4 +156,20 @@ fn a_margin_below_the_drift_is_caught() {
         bus::run(p, seed).is_err_and(|e| e.starts_with("overlap"))
     });
     assert!(found, "no overlap with clocks beyond the bound");
+}
+
+#[test]
+fn a_majority_keeps_working_while_a_server_is_cut_off() {
+    let (mut ops, mut all) = (0, 0);
+    for seed in 0..16 {
+        let p = Params {
+            servers: if seed % 2 == 0 { 3 } else { 5 },
+            ..Params::ISOLATED
+        };
+        let r = bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        ops += r.ops.0;
+        all += r.ops.1;
+    }
+    eprintln!("{ops} of {all} register operations completed with a server cut off");
+    assert!(ops * 10 >= all * 9, "{ops} of {all}");
 }

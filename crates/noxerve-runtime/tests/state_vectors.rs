@@ -258,6 +258,21 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 },
             ),
         ),
+        (
+            "register-keys",
+            state("counter", StateMessage::RegisterKeys { id: 7 }),
+        ),
+        (
+            "register-keys-answer",
+            state(
+                "counter",
+                StateMessage::RegisterKeysAnswer {
+                    id: 7,
+                    keys: vec![wire::ByteKey(b"k".to_vec()), wire::ByteKey(b"n".to_vec())],
+                    complete: true,
+                },
+            ),
+        ),
     ]
 }
 

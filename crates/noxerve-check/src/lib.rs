@@ -27,6 +27,7 @@ pub mod bus;
 pub mod epoch_model;
 pub mod lease_model;
 pub mod linearizable;
+pub mod register_model;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::lease::{Instant, LeaseReply, LeaseRequest, LeaseVoter, Refusal};

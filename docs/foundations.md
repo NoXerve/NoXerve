@@ -289,7 +289,7 @@ Each law licenses one thing the runtime library may do without changing a result
 | Associative | (a ⊕ b) ⊕ c = a ⊕ (b ⊕ c) | split the input anywhere, combine parts in any grouping, combine early near the data, batch | combine the parts one at a time, left to right |
 | Identity | e ⊕ a = a = a ⊕ e | use empty or speculative parts, and drop them | use every part, and only real parts |
 | Commutative | a ⊕ b = b ⊕ a | combine parts in the order they arrive | wait, and combine in a fixed order |
-| Idempotent | a ⊕ a = a, or f ∘ f = f | retry, send a second copy when the first is slow, deliver at least once | run at most once, and let a failure reach the caller |
+| Idempotent | a ⊕ a = a, or f ∘ f = f, and f ∘ g ∘ f = g ∘ f for every g that may run between two copies | retry, send a second copy when the first is slow, deliver at least once | run at most once, and let a failure reach the caller |
 | Pure | the same input gives the same output, with no effect | recompute after a loss, run equal calls once, compute ahead | run once and keep the result |
 | No hidden state (S1), with the laws above | the result does not depend on the worker | place, replicate and move freely | keep the work on one worker |
 | Monotone, or invariant-confluent | S ⊆ T ⇒ P(S) ⊆ P(T) | skip coordination; release output early | coordinate, at the weakest correct rung of the [coordination ladder](zero-center.md#the-coordination-ladder) |

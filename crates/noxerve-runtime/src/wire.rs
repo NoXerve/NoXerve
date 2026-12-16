@@ -466,7 +466,28 @@ pub enum StateMessage {
         /// The reply.
         reply: EpochReply,
     },
+    /// `register`: from a worker that lost its state, "which keys of this
+    /// object do you keep with me in their replica set?"
+    RegisterKeys {
+        /// Matches the answer.
+        id: u64,
+    },
+    /// `register`: the answer to [`StateMessage::RegisterKeys`].
+    RegisterKeysAnswer {
+        /// The request's id.
+        id: u64,
+        /// The keys whose pinned replica set holds the asker.
+        keys: Vec<ByteKey>,
+        /// Whether the answerer knows every such key: false while it lost
+        /// its state itself and has not caught up.
+        complete: bool,
+    },
 }
+
+/// A key, as a CBOR byte string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ByteKey(#[serde(with = "plain_bytes")] pub Vec<u8>);
 
 /// An epoch: its number, the worker that made it and that worker's
 /// incarnation (protocol.md, section 7.8).

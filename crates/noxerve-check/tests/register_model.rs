@@ -1,0 +1,317 @@
+//! Model checks of the register with Stateright, over the real replicas,
+//! operations and recovery: three replicas and two or three clients.
+//!
+//! Every order of every request is explored in small runs, with one fault
+//! (a lost request or reply, a duplicate, a failed store, or a restart,
+//! which in some runs loses a replica's state): a write against a read; two
+//! compare-and-sets; and a client whose view shrank to one replica, which
+//! the pins send back to the whole set. A compare-and-set against a write
+//! runs without faults, with room for the rounds to bid again. With
+//! `NOXERVE_MODEL_FAULTS` at 2 or more (the nightly run), these runs get
+//! that budget (about 11 million states each), and a write against a
+//! compare-and-set, in that order, runs too.
+//!
+//! Longer runs are explored by random walks: `NOXERVE_MODEL_STATES` states
+//! for each of three (2 million by default; the nightly run takes 60
+//! million).
+//!
+//! Each planted bug ([`RegisterMutant`]) is found in a small run.
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use noxerve_check::register_model::{Action, RegisterModel, RegisterMutant, Script, World};
+use stateright::{Checker, HasDiscoveries, Model, Path, UniformChooser};
+
+/// One exhaustive check at a time: each can take gigabytes.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn faults() -> Option<u8> {
+    std::env::var("NOXERVE_MODEL_FAULTS")
+        .ok()
+        .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
+}
+
+fn states() -> usize {
+    std::env::var("NOXERVE_MODEL_STATES")
+        .ok()
+        .map(|v| v.parse().expect("NOXERVE_MODEL_STATES is a number"))
+        .unwrap_or(2_000_000)
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
+fn trace(m: &RegisterModel, path: Path<World, Action>) -> String {
+    let mut out = String::new();
+    for (state, action) in path.into_vec() {
+        out += &format!("{}\n", m.describe(&state));
+        if let Some(a) = action {
+            out += &format!("  {a:?}\n");
+        }
+    }
+    out
+}
+
+const SAFETY: [&str; 3] = [
+    "the history is linearizable",
+    "no replica's promise goes down",
+    "a replica without its state answers nothing",
+];
+
+fn failures(m: &RegisterModel, c: &impl Checker<RegisterModel>) {
+    let failed: Vec<_> = SAFETY
+        .into_iter()
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
+/// Checks `m` in full: no safety property fails, and the `sometimes`
+/// properties named are reached.
+fn check(what: &str, m: RegisterModel, reached: &[&'static str]) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "register model, {what}, {} faults: {} states ({} unique), depth {}, {:.1?}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        c.max_depth(),
+        start.elapsed()
+    );
+    failures(&m, &c);
+    for name in reached {
+        assert!(c.discovery(name).is_some(), "never: {name}");
+    }
+}
+
+/// Explores `m` by random walks from a fixed seed, up to `states()`
+/// states: no safety property fails.
+fn walk(what: &str, m: RegisterModel, seed: u64) {
+    let start = Instant::now();
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .target_state_count(states())
+        .target_max_depth(150)
+        .spawn_simulation(seed, UniformChooser)
+        .join();
+    eprintln!(
+        "register model, random walks, {what}: {} states, {:.1?}",
+        c.state_count(),
+        start.elapsed()
+    );
+    failures(&m, &c);
+}
+
+/// The nightly budget, if one is set.
+fn nightly() -> Option<u8> {
+    faults().filter(|&f| f > 1)
+}
+
+#[test]
+fn writes_and_reads_are_linearizable() {
+    let faults = nightly().unwrap_or(1);
+    check(
+        "a write and a read",
+        RegisterModel {
+            max_number: 2,
+            ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], faults, 1)
+        },
+        &["every operation completes", "a recovery completes"],
+    );
+}
+
+#[test]
+fn compare_and_sets_are_linearizable() {
+    let all = [
+        "every operation completes",
+        "a compare-and-set swaps",
+        "a compare-and-set mismatches",
+    ];
+    // Two rounds from the same value: tags up to sequence 1, so the round
+    // that loses ends by finding the other's value, not by bidding again.
+    check(
+        "two compare-and-sets",
+        RegisterModel {
+            max_number: 1,
+            ..RegisterModel::new(
+                [vec![Script::Cas], vec![Script::Cas]],
+                nightly().unwrap_or(1),
+                0,
+            )
+        },
+        &all,
+    );
+    // A write against a round of Paxos, with room to bid again: a write
+    // rejected by a promise goes on as a round of its own.
+    check(
+        "a compare-and-set and a write",
+        RegisterModel {
+            max_number: 2,
+            ..RegisterModel::new([vec![Script::Cas], vec![Script::Write]], 0, 0)
+        },
+        &all,
+    );
+    if nightly().is_some() {
+        check(
+            "a write and a compare-and-set",
+            RegisterModel {
+                max_number: 2,
+                ..RegisterModel::new([vec![Script::Write], vec![Script::Cas]], 0, 0)
+            },
+            &all,
+        );
+    }
+}
+
+/// A client whose view shrank to replica 1 alone is told the pinned set,
+/// runs again on it, and the history stays linearizable.
+#[test]
+fn a_minority_view_runs_again_on_the_pinned_set() {
+    let faults = nightly().unwrap_or(1);
+    check(
+        "a write, and a read from a shrunk view",
+        RegisterModel {
+            max_number: 2,
+            shrunk: Some(1),
+            ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], faults, 1)
+        },
+        &["every operation completes", "a recovery completes"],
+    );
+    check(
+        "a write, and a compare-and-set from a shrunk view",
+        RegisterModel {
+            max_number: 1,
+            shrunk: Some(1),
+            ..RegisterModel::new([vec![Script::Write], vec![Script::Cas]], faults, 0)
+        },
+        &[
+            "every operation completes",
+            "a compare-and-set swaps",
+            "a compare-and-set mismatches",
+        ],
+    );
+}
+
+#[test]
+fn random_runs_are_linearizable() {
+    let long = |scripts| RegisterModel {
+        max_number: 5,
+        ..RegisterModel::new(scripts, 3, 1)
+    };
+    walk(
+        "writes, compare-and-sets and reads, 3 faults",
+        long([
+            vec![Script::Write, Script::Cas, Script::Read],
+            vec![Script::Cas, Script::Read],
+        ]),
+        1,
+    );
+    walk(
+        "three clients, compare-and-sets, a write and reads, 3 faults, 2 losses of state",
+        RegisterModel {
+            max_number: 4,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Cas, Script::Read],
+                    vec![Script::Cas, Script::Cas],
+                    vec![Script::Write, Script::Read],
+                ],
+                3,
+                2,
+            )
+        },
+        2,
+    );
+    walk(
+        "a shrunk view, writes, a compare-and-set and reads, 3 faults",
+        RegisterModel {
+            shrunk: Some(1),
+            ..long([
+                vec![Script::Write, Script::Read],
+                vec![Script::Cas, Script::Write, Script::Read],
+            ])
+        },
+        3,
+    );
+}
+
+/// Finds a counterexample to linearizability in `m`.
+fn finds_a_bug(m: RegisterModel) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .finish_when(HasDiscoveries::AnyOf([SAFETY[0]].into()))
+        .spawn_bfs()
+        .join();
+    let path = c
+        .discovery(SAFETY[0])
+        .expect("the model finds the planted bug");
+    eprintln!(
+        "{:?}, {} states, {:.1?}:\n{}",
+        m.mutant,
+        c.state_count(),
+        start.elapsed(),
+        trace(&m, path)
+    );
+}
+
+/// Replicas that do not check pins let a client whose view shrank form a
+/// quorum of one.
+#[test]
+fn a_minority_view_must_not_form_a_quorum() {
+    finds_a_bug(RegisterModel {
+        mutant: RegisterMutant::MinorityQuorum,
+        shrunk: Some(1),
+        ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], 0, 0)
+    });
+}
+
+/// A replica that answers from nothing after losing its state loses a
+/// completed write.
+#[test]
+fn a_replica_that_lost_its_state_must_recover_first() {
+    finds_a_bug(RegisterModel {
+        mutant: RegisterMutant::Amnesia,
+        ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], 1, 1)
+    });
+}
+
+/// A write run a second time, with a new tag, after its first run took
+/// effect and another write completed, brings its old value back.
+#[test]
+fn a_write_must_not_be_copied() {
+    finds_a_bug(RegisterModel {
+        mutant: RegisterMutant::CopiedWrite,
+        ..RegisterModel::new(
+            [
+                vec![Script::Write],
+                vec![Script::Read, Script::Write, Script::Read],
+            ],
+            0,
+            0,
+        )
+    });
+}
+
+/// A replica that starts over from an empty state when a store fails,
+/// without a new incarnation, loses what it held.
+#[test]
+fn a_failed_store_must_keep_the_old_state() {
+    finds_a_bug(RegisterModel {
+        mutant: RegisterMutant::ForgottenPromise,
+        ..RegisterModel::new([vec![Script::Write, Script::Read], vec![Script::Cas]], 1, 0)
+    });
+}

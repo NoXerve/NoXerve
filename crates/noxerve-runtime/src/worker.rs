@@ -1109,6 +1109,9 @@ impl WorkerBuilder {
         if fresh && listed.contains(&me) {
             mesh.state.lost_state()?;
         }
+        if mesh.state.is_amnesic() {
+            crate::replicas::Replicas::catch_up(&mesh, &listed);
+        }
         let (stop, stopped) = oneshot::channel();
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());
         let complete = Arc::new(watch::channel(false).0);
@@ -1372,6 +1375,16 @@ impl Worker {
     /// This worker's id.
     pub fn id(&self) -> WorkerId {
         self.mesh().me()
+    }
+
+    /// Whether this worker lost its state (it was a member before this
+    /// start, and has no data directory, or one without its state) and has
+    /// not caught up yet: until then its replicas of keyed state with
+    /// `linearizable` consistency recover before they answer, and a second
+    /// worker of a replica set that loses its state meanwhile exceeds the
+    /// fault bound.
+    pub fn is_catching_up(&self) -> bool {
+        self.mesh().state.is_amnesic()
     }
 
     /// The service it runs.
