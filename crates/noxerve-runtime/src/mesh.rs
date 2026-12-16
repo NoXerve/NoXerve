@@ -1158,10 +1158,13 @@ mod tests {
             digest: "test".into(),
             salt: ClusterSalt::derive(b"test"),
             replicas: 3,
+            // The hello service declares a map; the mesh also keeps a
+            // register, which the tests use directly.
             state: manifest
                 .state
                 .iter()
                 .map(|(name, s)| (name.clone(), s.kind))
+                .chain([("config".to_string(), noxerve_pkg::StateKind::Register)])
                 .collect(),
         });
         let config = WorkerConfig {
@@ -1321,6 +1324,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(seen, Value::Int(a.me() as i64));
+
+        // A register: written on A, read on B through the quorum, removed
+        // on B, read on A.
+        let stored = crate::wire::Stored {
+            data: vec![1, 2, 3],
+            callables: vec![],
+        };
+        a.state
+            .put(&a, "config", b"mode".to_vec(), Some(stored.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            b.state.get(&b, "config", b"mode").await.unwrap(),
+            Some(stored)
+        );
+        b.state
+            .put(&b, "config", b"mode".to_vec(), None)
+            .await
+            .unwrap();
+        assert_eq!(a.state.get(&a, "config", b"mode").await.unwrap(), None);
         c.close().await;
     }
 }
