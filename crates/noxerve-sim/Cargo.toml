@@ -3,6 +3,7 @@ name = "noxerve-sim"
 description = "Simulates large NoXerve deployments in one process and checks that they stay distributed, fast and efficient"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

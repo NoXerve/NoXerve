@@ -3,6 +3,7 @@ name = "noxerve-placement"
 description = "Deterministic, coordinator-free placement for NoXerve (rendezvous hashing over an epoch-numbered view, and load-aware choice of a worker)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

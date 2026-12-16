@@ -45,8 +45,50 @@ def worker_id(pid: bytes) -> int:
     return int.from_bytes(pid[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF
 
 
+# The curve of Ed25519 (RFC 8032, section 5.1): the field prime, d, and a
+# square root of -1.
+_P = 2**255 - 19
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _small_order(encoding: bytes) -> bool:
+    """Whether a 32-byte point encoding is a point of small order, or no point.
+
+    Decodes as RFC 8032, section 5.1.3 (with y reduced modulo p), then checks
+    whether eight times the point is the neutral element.
+    """
+    y = int.from_bytes(encoding, "little") & ((1 << 255) - 1)
+    y %= _P
+    sign = encoding[31] >> 7
+    u, v = (y * y - 1) % _P, (_D * y * y + 1) % _P
+    x2 = u * pow(v, _P - 2, _P) % _P
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _SQRT_M1 % _P
+    if (x * x - x2) % _P or (x == 0 and sign):
+        return True
+    if x & 1 != sign:
+        x = _P - x
+    for _ in range(3):
+        xy = x * y % _P
+        t = _D * xy * xy % _P
+        x, y = 2 * xy * pow(1 + t, _P - 2, _P) % _P, (y * y + x * x) * pow(1 - t, _P - 2, _P) % _P
+    return x == 0
+
+
 def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
-    """Whether `signature` is a valid Ed25519 signature by `public_key`."""
+    """Whether `signature` is a valid Ed25519 signature by `public_key`, by
+    the strict rules of protocol.md, section 2.1.
+
+    OpenSSL checks that `S` is below the group order and compares `R` by its
+    encoding; keys and `R` of small order are refused here, since a key of
+    small order belongs to no one.
+    """
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    if _small_order(public_key) or _small_order(signature[:32]):
+        return False
     try:
         Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
         return True

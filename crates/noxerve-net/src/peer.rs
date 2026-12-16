@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use ring::rand::SystemRandom;
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 
 /// A worker's peer ID: the BLAKE3 hash of its Ed25519 public key (the 32
 /// raw key bytes).
@@ -200,11 +200,22 @@ impl fmt::Debug for PeerKey {
     }
 }
 
-/// Checks an Ed25519 signature.
+/// Checks an Ed25519 signature by the strict rules of the protocol
+/// (section 2.1): `S` below the group order, neither the public key nor `R`
+/// a point of small order, and `R` equal to the encoding of `[S]B - [k]A`.
+///
+/// The small-order checks matter here. For a public key of small order,
+/// `R` of small order and `S = 0` pass the plain RFC 8032 check for about
+/// one message in four, with no private key at all, so such a key would
+/// complete a handshake as a peer that nobody holds.
 pub(crate) fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(message, signature)
-        .is_ok()
+    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(public_key) else {
+        return false;
+    };
+    let Ok(signature) = ed25519_dalek::Signature::from_slice(signature) else {
+        return false;
+    };
+    key.verify_strict(message, &signature).is_ok()
 }
 
 #[cfg(test)]
@@ -250,5 +261,24 @@ mod tests {
         let sig = key.sign(b"hello");
         assert!(verify(&key.public_key(), b"hello", &sig));
         assert!(!verify(&key.public_key(), b"hellO", &sig));
+    }
+
+    /// A public key of small order (here the point of order 4 encoded as 32
+    /// zero bytes) with the signature `R` = that point, `S = 0`: the plain
+    /// RFC 8032 check that ring makes accepts it for about one message in
+    /// four, and the strict check never does.
+    #[test]
+    fn small_order_keys_are_refused() {
+        use ring::signature::{ED25519, UnparsedPublicKey};
+        let (weak, signature) = ([0u8; 32], [0u8; 64]);
+        let plain = |m: &[u8]| {
+            UnparsedPublicKey::new(&ED25519, &weak)
+                .verify(m, &signature)
+                .is_ok()
+        };
+        let messages: Vec<[u8; 1]> = (0..=255u8).map(|i| [i]).collect();
+        let forged = messages.iter().filter(|m| plain(&m[..])).count();
+        assert!(forged > 0, "no message forged under the plain check");
+        assert!(messages.iter().all(|m| !verify(&weak, m, &signature)));
     }
 }

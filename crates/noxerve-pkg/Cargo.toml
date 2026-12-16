@@ -3,6 +3,7 @@ name = "noxerve-pkg"
 description = "NoXerve service packages (.nox): manifest, pack, unpack, signatures and revocation lists"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

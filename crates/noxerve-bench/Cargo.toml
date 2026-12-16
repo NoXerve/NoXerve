@@ -3,6 +3,7 @@ name = "noxerve-bench"
 description = "Benchmarks of NoXerve's hot paths, counted in instructions, and their comparison with a committed baseline"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

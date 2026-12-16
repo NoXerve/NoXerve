@@ -3,6 +3,7 @@ name = "noxerve-example-lease"
 description = "Example: native workers that contend for a fenced, quorum-held lease and print when they hold and lose it"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
