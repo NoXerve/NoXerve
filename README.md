@@ -12,22 +12,16 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ## Declarative services, with distribution transparency
 
-A service is **declared**: its developer states the desired result, never the steps. The manifest and the code say *what* the service is: the interfaces it exports and imports, the state it keeps, the features and amounts a machine must offer to run it (for example a GPU), and how far it may scale. They never name a machine, an address or a moment to act, and the developer needs no knowledge of the machines.
+A service is declared. Its manifest and its code state what the service is, and never how to run it:
 
-The runtime library decides *who, where, when and how*, and hides it from the service. This is **distribution transparency**, in the terms of the ISO/IEC reference model for open distributed processing (RM-ODP):
+| The service declares | The service never sees |
+|---|---|
+| the interfaces it exports and imports | whether a call is local or remote, and which worker answers it |
+| the state it keeps, and its kind | where the copies of that state live |
+| what a machine must offer to run it (`[needs]`) | which machines exist, and how they are configured |
+| how far it may scale (`[workers] min` and `max`) | how many workers run, where, and when they start, stop or move |
 
-| Transparency | What the service never sees | How the runtime library provides it | Status |
-|---|---|---|---|
-| Access | whether a call is local or remote, and in what language the other side is written | typed WIT calls, the same over every link | built |
-| Location | which worker, on which machine, serves a call or holds a piece of state | deterministic placement by key | built |
-| Replication | that a group of workers and copies stands behind one interface | groups and replicated state kinds | built |
-| Failure | that a worker failed and another took over | gossip failure detection, retry of idempotent calls, placement over the live view | partly built |
-| Migration and relocation | that a worker moved to another machine | placement-driven moves, routing that follows them | planned |
-| Persistence | that a worker was stopped when idle and started again on demand | start on first call | planned |
-
-On top of these, **elasticity** (planned): the runtime library scales each service between `[workers] min` and `max`, on any machine whose profile meets `[needs]`, by a computed choice with no scheduler. Transactions are not hidden: a service that needs mutual exclusion uses a declared `lease` and its fencing tokens.
-
-The contract has two sides. The service follows a short list of [rules](docs/updates.md#the-rules-every-service-follows): no hidden state, idempotent calls, deadlines, no singletons. In return, the runtime library keeps it available and scales it on any set of machines, however they differ and whatever fails. This is NoXerve's first [design principle](docs/README.md#design-principles).
+The runtime library makes those decisions and hides them from the service. The contract has two sides: the service follows the [service rules](docs/updates.md#the-rules-every-service-follows), and in return the runtime library keeps it available and scales it as machines join, differ and fail. This is NoXerve's first [design principle](docs/README.md#design-principles).
 
 ## What it is
 
