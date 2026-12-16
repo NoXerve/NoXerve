@@ -1,0 +1,23 @@
+error[E0277]: a `once` function is never sent twice: `retry` and `hedge_after` need a `read-only` or `idempotent` function
+  --> tests/ui/retry_once.rs:14:10
+   |
+14 |         .retry(3)
+   |          ^^^^^ this function's law is `noxerve::law::Once`
+   |
+   = help: the trait `MayRepeat` is not implemented for `noxerve::law::Once`
+   = note: rule S2: a function that is not idempotent is declared so, and nothing repeats it; declare it `idempotent` in [laws] only if running it twice has the effect of running it once
+help: the following other types implement trait `MayRepeat`
+  --> src/law.rs
+   |
+   | impl MayRepeat for ReadOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ReadOnly`
+   | impl MayRepeat for Idempotent {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Idempotent`
+note: required by a bound in `Call::<L, D>::retry`
+  --> src/call.rs
+   |
+   |     pub fn retry(mut self, times: u32) -> Self
+   |            ----- required by a bound in this associated function
+   |     where
+   |         L: MayRepeat,
+   |            ^^^^^^^^^ required by this bound in `Call::<L, D>::retry`

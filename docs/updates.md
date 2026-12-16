@@ -55,7 +55,7 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 |---|---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | Any worker can be replaced at any time. | The sandbox: there is nowhere else to write. |
 | **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state; change in two steps (expand, then contract). | During cutover, A and B run side by side. | `cargo nox pack` compares the WIT and state declarations with the previous version (planned). |
-| **Idempotent by default.** Calls that are not idempotent are declared so, as call hints in the manifest (planned). | Calls are retried on another worker when one dies. | The SDK retries only idempotent calls. |
+| **Idempotent by default.** Calls that are not idempotent are declared so: every exported function has a law in the manifest's `[laws]`. | Calls are retried on another worker when one dies. | The SDK retries only idempotent calls. |
 | **Export `health` and `drain`.** | Cutover needs to know when B is ready and when A is done. | Required exports, checked by `cargo nox pack` (planned). |
 | **Deadlines on every call.** | A stuck worker must not hold others. | SDK default. |
 | **No singletons.** Never assume this is the only worker; use declared locks and registers. | Workers come and go in parallel. | Review, and chaos tests (planned). |

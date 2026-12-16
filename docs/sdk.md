@@ -4,7 +4,7 @@ The `noxerve-sdk` crate is what a service written in Rust builds on. Services im
 
 This SDK is for services shipped as WebAssembly packages. A program written in Rust can also be a worker natively, with no WebAssembly: it embeds the runtime library and registers its functions directly. See [architecture.md](architecture.md#the-runtime-library).
 
-A service author writes two things: the service's API, as a WIT interface, and plain Rust that implements it. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in small helpers.
+A service author writes three things: the service's API, as a WIT interface; the law of each exported function, in the manifest; and plain Rust that implements the API. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that follow the [service rules](contract.md#the-contract) by construction: code that would break a rule does not compile.
 
 ## A complete service
 
@@ -56,6 +56,10 @@ world = "example:notes/service@0.1.0"
 exports = ["example:notes/notes@0.1.0"]
 imports = []
 
+[laws]
+"example:notes/notes@0.1.0#put" = "idempotent"
+"example:notes/notes@0.1.0#get" = "read-only"
+
 [state.notes]
 kind = "map"
 ```
@@ -101,11 +105,13 @@ cargo nox pack . -o dist
 
 ## What `service!` does
 
-`noxerve::service!(Notes)` does three things:
+`noxerve::service!(Notes)` does five things:
 
 1. **Bindings.** It runs `wit_bindgen::generate!` for the service's world. It reads the world's name from `world` in the `[service]` table of `manifest.toml`, so the name is written once. `noxerve::service!(Notes, "example:notes/service")` names it explicitly. The platform WIT comes with the SDK, and the service's own WIT is read from its `wit/` directory. The platform imports are mapped to the SDK's own types, so a `noxerve::Payload`, `noxerve::Callable` or `noxerve::Error` passes between the service's code and the SDK unchanged. The service's own interfaces are generated as `wit_bindgen::generate!` always generates them: exported interfaces under `exports::<package>::<name>::<interface>`, each with a `Guest` trait.
 2. **Platform exports.** It implements `lifecycle` with the type's `noxerve::Service` hooks, and `callables` with the SDK's callables registry.
 3. **Export.** It exports the type as the component's implementation.
+4. **Laws.** It reads the service's WIT and the `[laws]` table of `manifest.toml`, and refuses to compile unless every function the world exports has exactly one valid law and every law names an exported function (see [Declaring laws](#declaring-laws)).
+5. **Function handles.** For every plain function of an exported interface it generates a handle typed by the function's law, `functions::<interface>::<FUNCTION>`: `functions::notes::GET` is a `Function<ReadOnly>`, `functions::notes::PUT` a `Function<Idempotent>`. Calls to other workers of the service go through these handles (see [Calls](#calls)).
 
 The service does not depend on `wit-bindgen` itself: the generated code uses the copy the SDK re-exports.
 
@@ -116,7 +122,40 @@ wit-bindgen 0.64 offers two ways to share bindings between crates, and the SDK u
 - **`with:` mappings.** The SDK generates the platform imports once, and every service's bindings are mapped onto them. This is what makes the SDK's helpers and the service's generated code use the same types. wit-bindgen only maps imports: exported interfaces are always generated in the crate that calls `generate!`. So the `lifecycle` and `callables` traits live in the service, and the SDK cannot implement them from outside.
 - **A procedural macro.** Writing the mappings, the path to the platform WIT and the two export implementations by hand would cost every service about 30 lines. `generate!` resolves every path from the directory of the crate that calls it. A `macro_rules!` macro in the SDK cannot supply the SDK's own location, because `env!` in its expansion reads the service's environment. A procedural macro knows where it was built. `service!` uses that to find the platform WIT, then writes the `generate!` call and the two export implementations into the service.
 
-The macro lives in `noxerve-sdk-macros`, because procedural macros need a crate of their own. It has no dependencies.
+The macro lives in `noxerve-sdk-macros`, because procedural macros need a crate of their own, with `#[noxerve::laws]`. It reads the WIT with `wit-parser`, which wit-bindgen's own macro already builds, and the manifest with `toml`.
+
+## Declaring laws
+
+Every function a service exports states what running it twice does. That is its **law**, one of three:
+
+| Law | Means | What the runtime library may do |
+|---|---|---|
+| `read-only` | the function changes nothing; it implies `idempotent` | retry it, send a second copy to another worker (hedge), run copies concurrently |
+| `idempotent` | running it twice has the effect of running it once | retry it and hedge it |
+| `once` | it must not run twice for one call | nothing: it is sent to one worker, once, and its failure goes back to the caller |
+
+A `put` of a whole value is `idempotent`; adding to a balance or charging a card is `once`. A delete is `idempotent`: deleting twice leaves the same state as deleting once.
+
+The laws live in the `[laws]` table of `manifest.toml`, keyed by `interface#function`, with the interface named as `[interfaces].exports` names it:
+
+```toml
+[laws]
+"example:notes/notes@0.1.0#get" = "read-only"
+"example:notes/notes@0.1.0#put" = "idempotent"
+"example:billing/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }
+"example:hello/greet@0.1.0#[constructor]session" = "once"
+"example:hello/greet@0.1.0#[method]session.greet" = "once"
+```
+
+`#` separates the interface from the function, as in the Component Model's own export names; resource functions use their Component Model names (`[constructor]session`, `[method]session.greet`, `[static]session.find`). A function the world exports directly is keyed by its name alone. An entry is a law, or a table with `law` and, for a `once` function, `effect-key`: the parameter whose value names the effect, such as an order id (see [planned](#planned)).
+
+There is no default law. A function without one is refused three times over: `service!` does not compile, naming each function without a law; `cargo nox pack` refuses the component; and a host refuses to install the package. Unknown laws, laws for functions the component does not export, and an `effect-key` that is not a parameter of its function are refused the same way.
+
+**The callee's law is authoritative.** The runtime library that hosts the service reads the laws from its package and attaches each function's law to its routing. It retries or hedges a call only if the function's law is `read-only` or `idempotent`. A caller cannot make a `once` function repeatable: the `idempotent` flag of the call frame is only a hint (see [protocol.md](protocol.md#93-calls-and-their-routing)). A native worker states the laws in code, when it registers its functions (`Functions::add_with(name, Law::Idempotent, f)`); a function registered without a law is `once`.
+
+**Why `[laws]` in the manifest, and not a laws file beside the WIT.** The package is what a host installs and what the runtime library reads, and a package holds the manifest, the component and assets, not the WIT sources. Laws in the manifest therefore travel with the code they describe, and are read and checked in one place: next to `[interfaces].exports`, whose names they use, with the same refusal of unknown keys. The WIT stays standard, so any language binds it. `service!` already reads the manifest for the service's world, so the SDK checks the laws from the same file. A caller does not need the callee's laws to be safe, because the callee decides.
+
+Laws of combiners, the operations that merge partial results, are declared in Rust, as types: see [Combiners and their laws](#combiners-and-their-laws).
 
 ## The API
 
@@ -133,6 +172,104 @@ impl noxerve::Service for Hello {
 ```
 
 Both methods default to doing nothing, so `impl noxerve::Service for Hello {}` is enough.
+
+### Calls
+
+A call to another worker of the service goes through the function's handle, which `service!` generates from `[laws]`, and has a deadline. There is no call without one:
+
+```rust
+use std::time::Duration;
+use noxerve::{Payload, Value};
+
+// The arguments: a list, one value per parameter.
+let args = Payload::encode(&Value::List(vec![Value::Text(key)]))?;
+
+// read-only: may be retried and hedged.
+let text = functions::notes::GET
+    .call(worker, args)
+    .within(Duration::from_millis(200))
+    .retry(2)
+    .send()?;
+
+// once: sent once. `.retry(..)` or `.hedge_after(..)` here does not compile.
+let order = Payload::encode(&Value::List(vec![Value::Text(order_id)]))?;
+let receipt = functions::billing::CHARGE
+    .call(worker, order)
+    .within(Duration::from_secs(2))
+    .send()?;
+```
+
+| Method | What it does |
+|---|---|
+| `F.call(worker, args)` | a call of `F` on one worker; a retry goes to the same worker |
+| `F.call_any(workers, args)` | a call on the first of `workers` that answers, such as the workers `place(key, k)` ranks; each retry or hedge goes to the next, and this worker is skipped |
+| `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#scopes-and-gathers) |
+| `.within(duration)`, `.by(deadline)` | the deadline; `send` exists only after one of them |
+| `.retry(n)` | after an `unavailable` or `timeout` failure, up to `n` more attempts while the deadline allows; only for `read-only` and `idempotent` functions |
+| `.hedge_after(d)` | a second copy to the next worker if the first has not answered after `d`; only for `read-only` and `idempotent` functions |
+| `.send()` | sends the call and waits for the result, until the deadline at most |
+
+The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.
+
+In this version a hosted component runs one call at a time. A hedge's second copy therefore goes out when the first attempt fails, as one more retry, and the host caps each peer call at its own deadline of 10 seconds; a shorter deadline is checked by the SDK before each attempt and when the reply arrives. Both are [planned](#planned) to move into the platform interface.
+
+### Scopes and gathers
+
+`noxerve::scope(within, |s| ...)` makes several calls that end by one deadline. Each call in the scope ends by the earlier of its own deadline and the scope's. `s.call(call)` returns a `Task`; `task.join()` takes its answer. The answers of tasks that are not joined come back from `scope` as a `Gather`. A task cannot leave its scope: the borrow checker refuses it, so no call outlives the scope that made it.
+
+```rust
+use noxerve::algebra::Sum;
+
+let parts = noxerve::scope(Duration::from_millis(300), |s| {
+    for &worker in &shards {
+        if let Ok(args) = Payload::encode(&query) {
+            s.call(functions::index::COUNT.call(worker, args));
+        }
+    }
+});
+let total: Sum<u64> = parts
+    .at_least(2)?
+    .try_map(|p| match p.decode()? {
+        Value::Int(n) => Ok(Sum(n as u64)),
+        other => Err(noxerve::Error::Invalid(format!("{other:?}"))),
+    })
+    .reduce();
+```
+
+A `Gather<T, O>` holds the parts that came back and the failures. `all()` and `at_least(k)` check how many answered, `first()` takes one part, `map` and `try_map` change each part. The parts of a broadcast or a scope are `Unordered`: they arrive in any order. `reduce()` combines them, and asks the parts' type for the laws the order needs: unordered parts need a `CommutativeMonoid`; `.ordered()` puts the parts in the order the calls were made, and then a `Monoid` is enough. `reduce` takes no closure: a closure states no laws.
+
+The runtime library chooses how many calls of a scope run at once. A hosted component runs one call at a time, so in this version the calls of a scope run one after another, each as it is made, which is one of the schedules a scope allows.
+
+### Combiners and their laws
+
+A combiner is a type with `Combine::combine(self, other) -> Self`. Its laws are traits of `noxerve::algebra`:
+
+| Trait | Law | Licenses |
+|---|---|---|
+| `Associative` | `(a ⊕ b) ⊕ c == a ⊕ (b ⊕ c)` | splitting parts anywhere, combining in a tree |
+| `Identity` | `e ⊕ a == a == a ⊕ e` | combining no parts |
+| `Commutative` | `a ⊕ b == b ⊕ a` | combining parts in arrival order |
+| `Idempotent` | `a ⊕ a == a` | parts that arrive more than once |
+
+`Monoid` is associative with an identity, `CommutativeMonoid` adds commutativity, and `Lattice` adds idempotence. The laws hold by construction for `Max`, `Min`, `Sum` (of integers, wrapping; there is no `Sum` of floating-point numbers, whose addition is not associative), `SetUnion`, `MapUnion` (with the laws of its values) and tuples of combiners. A combiner of your own declares its laws with an attribute that also tests them:
+
+```rust
+#[derive(Clone, Debug, Default, PartialEq)]
+#[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = means)]
+struct Mean { sum: i64, count: u64 } // a monoid; the mean itself is not
+
+impl noxerve::algebra::Combine for Mean {
+    fn combine(self, other: Self) -> Self {
+        Mean { sum: self.sum + other.sum, count: self.count + other.count }
+    }
+}
+
+fn means() -> Vec<Mean> {
+    vec![Mean::default(), Mean { sum: 3, count: 1 }, Mean { sum: -7, count: 4 }]
+}
+```
+
+The attribute implements the law traits it names, and generates a `#[test]` that checks each declared law on every pair and triple of the samples that `tested_by` returns. Without `tested_by` it does not compile, and the law traits cannot be implemented by hand, so no law is declared without its test. A test catches a false law on the samples it is given: include the identity and values on both sides of any edge the combiner has.
 
 ### Callables
 
@@ -186,6 +323,8 @@ visitors.remove("ada")?;
 
 The declared `kind` sets the consistency (see [replication.md](replication.md)). `State::open` fails with `Error::NotFound` when the manifest does not declare the object. Values that carry callables go through `state.store()`, the raw `state.store` handle, with `Payload::encode_with`.
 
+Writes are merges: `put` writes a whole value, and copies of a `map` that receive the same writes agree, in any order. There is no read-modify-write: a value that is read, changed and written back loses the writes other workers made in between, and a retry applies the change twice. `visitors.update(key, |v| ...)` does not compile, and the error says why. Keep parts that change independently under separate keys.
+
 ### Storage
 
 ```rust
@@ -214,30 +353,62 @@ noxerve::warn!("{} retries left", n);
 
 ### Everything else
 
-`noxerve::platform` holds the raw bindings of the platform imports: `types`, `group` (this worker's id, its peers, placement), `peer` (calls to other members of the group), `state`, `dynamic` (calls by service name) and `log`.
+`noxerve::platform` holds the raw bindings of the platform imports `types`, `group` (this worker's id, its peers, placement), `state` and `log`. The raw `peer` and `dynamic` imports are not part of the SDK's API, because their calls carry neither a deadline nor a law: calls to other workers go through [function handles](#calls).
 
 ## What you decide, and what you don't
 
-You declare **what** the service is: its interfaces, its state, its `[needs]` and how far it may grow (`[workers] min` and `max`). You never decide **who, where, when or how**: which worker answers a call, which node a worker runs on, when more workers start, or how they reach each other. The SDK has no way to name a node, and you need to know nothing about the nodes. The runtime library makes those choices and keeps the service running and scaled under any node conditions, as long as the service follows the rules below.
+You declare **what** the service is: its interfaces, its state, its `[needs]` and how far it may grow (`[workers] min` and `max`). You never decide **who, where, when or how**: which worker answers a call, which node a worker runs on, when more workers start, or how they reach each other. The SDK has no way to name a node, and you need to know nothing about the nodes: it has no node type, no address and no per-node placement. The runtime library makes those choices and keeps the service running and scaled under any node conditions, as long as the service follows the rules below.
 
 ## The service rules
 
-[updates.md](updates.md) lists the rules a service follows so that updates and failures never interrupt it. Some of what the SDK does for them is still planned.
+The [contract](contract.md#the-contract) lists the rules a service follows so that updates and failures never interrupt it, and [updates.md](updates.md) explains them. The SDK enforces what it can by construction: a required argument, a trait bound, a missing method, or a refusal at compile or pack time. Some of what it does for the rules is still planned.
 
 | Rule | How the SDK helps |
 |---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | `State` and `storage::data()` are the two places to keep data, and both refuse what the manifest does not declare. Memory, sessions and callables last only as long as the worker. |
 | **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo nox pack` compares versions (planned). |
-| **Idempotent by default.** | Write each function so that running it twice is harmless: `put` a whole value instead of reading, changing and writing it back. The SDK will retry only idempotent calls (planned). |
+| **Idempotent by default.** | Every exported function declares its law in `[laws]`; a service with a function that has none does not compile, and does not pack. `retry` and `hedge_after` exist only on handles to `read-only` and `idempotent` functions, and the runtime library repeats a call only when the callee's law allows it. State takes whole values: `put`, and no read-modify-write. |
 | **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
-| **Deadlines on every call.** | Planned: a default deadline on every call made through the SDK. |
+| **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A scope ends its calls by its own deadline. |
 | **No singletons.** | `place(key, k)` picks the workers responsible for a key, and every worker gets the same answer. `peers()` is the current view, which changes. Use declared registers and locks for anything exclusive. |
 | **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
-| **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. |
-| **Declared laws hold.** | Planned: function laws beside the WIT interface, combiner laws as Rust traits whose declarations generate their own law tests, and refusals of code that relies on a law it was not given (see [primitives.md](primitives.md#declaring-laws)). |
+| **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. Answers gathered from several workers are unordered, and reducing them needs a combiner whose result does not depend on which answered first. |
+| **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo nox pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
+
+## What does not compile
+
+Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) that checks the code is refused, with the error it gives.
+
+| Code | Error |
+|---|---|
+| a call or a broadcast sent without a deadline | `this call has no deadline` (rule S3) |
+| `.retry(..)` or `.hedge_after(..)` on a `once` function | ``a `once` function is never sent twice`` (rule S2) |
+| `reduce` on unordered parts whose type is a monoid but not commutative | ``... cannot reduce parts in order `Unordered` `` and ``the trait `Commutative` is not implemented`` |
+| `reduce` with a closure | `this method takes 0 arguments` |
+| `update(key, \|v\| ..)` on declared state | ``declared state has no read-modify-write `update` `` (rule S2) |
+| a scope's task kept after the scope | `borrowed data escapes outside of closure` |
+| `#[noxerve::laws(..)]` without `tested_by` | `` `#[noxerve::laws]` needs `tested_by = <function>` `` |
+| a law trait implemented by hand | `the laws of ... are not declared` |
+| naming a node | ``cannot find type `Node` in crate `noxerve` `` (guarantee G1) |
+| a raw peer call | ``could not find `peer` in `platform` `` |
+| an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
+
+Exclusive effects need a lease token, which a fenced sink asks for; leases are not in the platform interface yet, so that rule has no case here.
+
+## Planned
+
+- **Effect keys.** A `once` function that names an `effect-key` will have each key taken once by the callee's runtime library, which makes caller retries of it safe. Today the key is checked against the function's parameters, and the function is treated as `once`.
+- **Deadlines in the platform interface.** `peer.call`, `peer.broadcast`, callable invocations and dynamic calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
+- **Concurrent calls.** An asynchronous platform interface, so that the calls of a scope run at once, a hedge's second copy goes out while the first is running, and an error in one call of a scope cancels the others.
+- **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
+- **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.
+- **Leases and fenced effects.** A lease handle whose held token is the only way to write to a fenced sink.
+- **Version checks.** `cargo nox pack` comparing a version's laws with its predecessor's: weakening a law (`idempotent` to `once`) is an incompatible change (rule S7).
+- **Generated law tests by property.** `tested_by` naming a generator of random values, besides a list of samples, and `#[derive(Lattice)]` for structs of lattices.
 
 ## How the SDK is built
 
 - `crates/noxerve-sdk` (the library `noxerve`) and `crates/noxerve-sdk/macros` (`noxerve-sdk-macros`) form a workspace of their own. They are not members of the main workspace, because the SDK only means something inside a component. Their unit tests also run natively: `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --workspace`.
 - The SDK reads the platform WIT from `wit/` at the repository root, the same file the runtime library is built from, so the two cannot drift apart.
 - `make testdata` rebuilds `examples/hello` with the SDK and refreshes the component that the runtime library's tests run.
+- `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --test rules` runs the compile-fail cases. After changing an error message, `TRYBUILD=overwrite` rewrites the expected errors.

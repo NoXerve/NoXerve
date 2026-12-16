@@ -9,10 +9,17 @@
 //!   the caller can keep, pass to other workers or store in replicated state,
 //!   and invoke later. Every invocation is routed back here.
 //! * `seen` reads `visitors`, whichever worker wrote it.
-//! * `relay` gets another worker's greeter with a peer call and invokes it
-//!   from this worker.
+//! * `relay` gets another worker's greeter with a call to that worker, and
+//!   invokes it from this worker.
+//!
+//! Every function declares its law in `[laws]` of `manifest.toml`. The
+//! `service!` macro refuses to compile the service if one is missing, and
+//! generates `functions::greet::*`, a handle per function typed by its
+//! law: `relay` may retry `GREETER`, which is `idempotent`, but could not
+//! retry a `once` function.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use exports::example::hello::greet::{Guest, GuestSession, WhoamiInfo};
 use noxerve::{Callable, Error, Payload, State, Value, WorkerId, info, my_id};
@@ -60,9 +67,13 @@ impl Guest for Hello {
     }
 
     fn relay(worker: WorkerId) -> Result<String, String> {
-        // A peer call's arguments are a list, one value per parameter.
+        // A call's arguments are a list, one value per parameter.
         let none = Payload::encode(&Value::List(Vec::new()))?;
-        let reply = noxerve::platform::peer::call(worker, "greet.greeter", none)?;
+        let reply = functions::greet::GREETER
+            .call(worker, none)
+            .within(Duration::from_secs(5))
+            .retry(1)
+            .send()?;
         let Some(greeter) = reply.callables.first() else {
             return Err(format!("worker {worker} returned no callable"));
         };

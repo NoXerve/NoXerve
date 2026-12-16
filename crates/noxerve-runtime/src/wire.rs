@@ -200,8 +200,9 @@ pub struct Call {
     /// How long the caller waits, in milliseconds. The receiver gives up
     /// after that, and passes what is left on when it forwards.
     pub deadline_ms: u64,
-    /// The caller marked the call safe to repeat: a forwarded call that
-    /// fails is tried on the next worker placement ranks.
+    /// A hint: the sender believes the call is safe to repeat. It never
+    /// decides a retry: the receiver retries only a function whose own law
+    /// (`read-only` or `idempotent`) allows it, whatever this says.
     #[serde(default, skip_serializing_if = "is_false")]
     pub idempotent: bool,
 }

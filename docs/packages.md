@@ -28,6 +28,12 @@ component = "service.wasm"              # default
 exports = ["example:hello/greet@0.1.0"]      # what clients and other services may import
 imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its permissions
 
+[laws]                  # what running each exported function twice does: one law each
+"example:hello/greet@0.1.0#echo" = "read-only"                    # changes nothing
+"example:hello/greet@0.1.0#greeter" = "idempotent"                # twice = once
+"example:hello/greet@0.1.0#[method]session.greet" = "once"        # never repeated
+"example:pay/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }
+
 [state.visitors]        # replicated state, opened in code by name
 kind = "map"            # map | register (counter, set, lock, queue planned)
 key = "room-id"         # optional placement key for related work
@@ -56,6 +62,20 @@ memory-mb = 64   # per worker, default 64
 
 Unknown keys are rejected, so typos fail loudly.
 
+### Function laws
+
+`[laws]` gives every function the component exports exactly one law, keyed by `interface#function` with the interface named as `[interfaces].exports` names it. A function the world exports directly is keyed by its name; resource functions by their Component Model names (`[constructor]session`, `[method]session.greet`).
+
+| Law | Means | A call may be |
+|---|---|---|
+| `read-only` | changes nothing (implies `idempotent`) | retried, hedged, run concurrently |
+| `idempotent` | running it twice has the effect of running it once | retried and hedged |
+| `once` | must not run twice for one call | sent once, to one worker |
+
+An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `once` function names an `effect-key`, which must be one of its parameters: the value that names the call's effect, such as an order id (taking each key once is planned).
+
+There is no default: a function without a law is refused, as are unknown laws and laws for functions the component does not export. The runtime library that hosts the service reads the laws from the package and retries or hedges a call only when the function's law allows it; nothing the caller sends overrides that. [sdk.md](sdk.md#declaring-laws) explains how a Rust service declares and uses them, and why they live here rather than in a file beside the WIT: the package carries the manifest, not the WIT sources, so the laws travel with the code they describe and are checked against the component in one place.
+
 A manifest never names a node. `[needs]` is matched against each node's profile (planned: the host offering the node states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
 Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-node"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-protocol-local-edges).
@@ -81,9 +101,10 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 - the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`);
 - its own exports are exactly `[interfaces].exports`;
 - every interface it imports from another service is in `[interfaces].imports`;
-- it imports `wasi:sockets` only with `[capabilities].network`.
+- it imports `wasi:sockets` only with `[capabilities].network`;
+- every function it exports has a law in `[laws]`, every law names a function it exports, and every `effect-key` names a parameter of its function. Each function without a law is named.
 
-`cargo nox inspect` prints the same lists, so what a package can do is visible before it is installed.
+`cargo nox inspect` prints the same lists, and the law of each function, so what a package can do is visible before it is installed.
 
 ### Capabilities
 
@@ -97,7 +118,7 @@ Capabilities follow least privilege: declared up front, shown at install, denied
 
 ```sh
 cargo nox pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
-cargo nox inspect <package>            # manifest, interfaces, files, blake3 digest
+cargo nox inspect <package>            # manifest, interfaces, laws, files, blake3 digest
 cargo nox place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
 ```

@@ -1,0 +1,53 @@
+error[E0277]: the laws of `Concat` are not declared
+  --> tests/ui/laws_by_hand.rs:14:22
+   |
+14 | impl Associative for Concat {}
+   |                      ^^^^^^ a combiner's laws are declared with `#[noxerve::laws(...)]`, which also tests them
+   |
+help: the trait `noxerve::__private::Declared` is not implemented for `Concat`
+  --> tests/ui/laws_by_hand.rs:6:1
+   |
+ 6 | struct Concat(String);
+   | ^^^^^^^^^^^^^
+   = note: or build the combiner from `Max`, `Min`, `Sum`, `SetUnion`, `MapUnion` and tuples of them
+   = help: the following other types implement trait `noxerve::__private::Declared`:
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             MapUnion<K, V>
+             Max<T>
+             Min<T>
+             SetUnion<T>
+             noxerve::algebra::Sum<T>
+note: required by a bound in `Associative`
+  --> src/algebra.rs
+   |
+   | pub trait Associative: Combine + Declared {}
+   |                                  ^^^^^^^^ required by this bound in `Associative`
+
+error[E0277]: the laws of `Concat` are not declared
+  --> tests/ui/laws_by_hand.rs:15:22
+   |
+15 | impl Commutative for Concat {}
+   |                      ^^^^^^ a combiner's laws are declared with `#[noxerve::laws(...)]`, which also tests them
+   |
+help: the trait `noxerve::__private::Declared` is not implemented for `Concat`
+  --> tests/ui/laws_by_hand.rs:6:1
+   |
+ 6 | struct Concat(String);
+   | ^^^^^^^^^^^^^
+   = note: or build the combiner from `Max`, `Min`, `Sum`, `SetUnion`, `MapUnion` and tuples of them
+   = help: the following other types implement trait `noxerve::__private::Declared`:
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             MapUnion<K, V>
+             Max<T>
+             Min<T>
+             SetUnion<T>
+             noxerve::algebra::Sum<T>
+note: required by a bound in `Commutative`
+  --> src/algebra.rs
+   |
+   | pub trait Commutative: Combine + Declared {}
+   |                                  ^^^^^^^^ required by this bound in `Commutative`

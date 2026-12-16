@@ -688,8 +688,11 @@ written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8
 | `workers.max` | unsigned 32-bit integer | unbounded | at least `workers.min` |
 | `workers.replicas` | unsigned 32-bit integer | 3 | at least 1 |
 | `limits.memory-mb` | unsigned 32-bit integer | 64 | |
+| `laws.<function>` | string, or table of `law` (string) and `effect-key` (string) | none | the law: `read-only`, `idempotent` or `once`; `effect-key` only with `once`, a parameter name; `<function>` as below |
 
 An **interface name** is `namespace:package/interface`, optionally followed by `@` and a version. `namespace`, `package` and `interface` are not empty and use `a`-`z`, `0`-`9` and `-`.
+
+A **function key** of `laws` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (twice has the effect of once) or `once` (it must not run twice for one call).
 
 ### 8.5 The component
 
@@ -697,8 +700,9 @@ The component MUST be a WebAssembly component whose embedded WIT names its impor
 
 1. the component exports `noxerve:platform/lifecycle@<any>` and `noxerve:platform/callables@<any>`;
 2. its exports outside `noxerve:platform/` are exactly `interfaces.exports`;
-3. every import outside `noxerve:platform/` and `wasi:` is in `interfaces.imports`; and
-4. it imports a `wasi:sockets/` interface only if `capabilities.network` is not empty.
+3. every import outside `noxerve:platform/` and `wasi:` is in `interfaces.imports`;
+4. it imports a `wasi:sockets/` interface only if `capabilities.network` is not empty; and
+5. every function it exports outside `noxerve:platform/` has exactly one entry in `laws`, every entry of `laws` names such a function, and every `effect-key` names a parameter of its function.
 
 A packer MUST refuse to pack, and a reader MUST refuse to install, a package that breaks these rules.
 
@@ -790,7 +794,7 @@ A `call` asks the receiving worker to run its function `function`:
 | `callables` | array of descriptors, optional | the table that the arguments' callable indices refer to (section 9.4) |
 | `key` | byte string, optional | route by placement, as below |
 | `deadline-ms` | unsigned integer | see section 9.1 |
-| `idempotent` | boolean, default false | the caller declares the call safe to repeat |
+| `idempotent` | boolean, default false | a hint: the sender believes the call is safe to repeat. It never decides a retry |
 
 A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values.
 
@@ -802,7 +806,7 @@ ranked = place(salt, view, service_id, key, number of members in the view)
 
 with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. If `ranked[0]` is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
 
-**Retries.** If the forwarded call fails with `unavailable` or `timeout`, and the call is `idempotent`, the receiver tries the next worker in `ranked`, up to three workers in all, while the deadline allows. A call that is not marked idempotent is never repeated: its failure goes back to the caller. Without per-function hints (planned), only the caller can mark a call idempotent.
+**Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries the next worker in `ranked`, up to three workers in all, while the deadline allows. A `once` function is never repeated: its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A native worker states its functions' laws when it registers them, and a function registered without one is `once`.
 
 **Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view directly, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
 

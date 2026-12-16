@@ -21,7 +21,7 @@ Every service primitive and pattern is described the same way:
 
 | Group | Members | Status |
 |---|---|---|
-| [Declaring laws](#declaring-laws) | function laws, combiner laws, ordered and unordered results | planned: the SDK has no laws file, and `cargo nox pack` does not refuse a function without a law |
+| [Declaring laws](#declaring-laws) | function laws, combiner laws, ordered and unordered results | built: `[laws]` in the manifest, combiner laws with generated tests, compile-time refusals; effect keys and stream laws planned |
 | [Talking](#talking) | [call](#call), [stream](#stream), [event](#event), [peer call](#peer-call) | calls and peer calls built between processes; streams and service events planned |
 | [Doing several things at once](#doing-several-things-at-once) | [scope](#scope-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other member built; scopes, gather and reduce planned |
 | [Keeping state](#keeping-state) | [shared state](#shared-state) | `map`, `register` and `lease` run by the runtime library; `log` and `blob` built as state machines; other kinds and custom kinds planned |
@@ -63,44 +63,28 @@ A `once` function may name one of its parameters as its **effect key**. The runt
 8. a law declaration without a generator for its tests;
 9. any way to name a node: the SDK has no type for one (G1).
 
-A sketch of the planned SDK; the names, the file format and where the laws file lives are not fixed:
+Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; cases 4 and 7 wait for streams and for leases in the platform interface. A function's law is declared in the manifest:
 
 ```toml
-# the law of each exported function
-[functions."notes.put"]
-law = "idempotent"
-[functions."notes.get"]
-law = "read-only"
-[functions."billing.charge"]
-law = "once"
-effect-key = "order-id"      # the callee takes each order id once; callers may retry
+[laws]
+"example:notes/notes@0.1.0#get" = "read-only"
+"example:notes/notes@0.1.0#put" = "idempotent"
+"example:pay/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }   # effect keys taken once: planned
 ```
+
+and the Rust SDK turns each law into the type of the function's handle:
 
 ```rust
-// Calls: the deadline is required; retries and second copies exist only where the law allows.
-notes::get(&key).within(ms(50)).hedge_after(ms(20)).await?;      // read-only
-notes::put(&key, &text).within(ms(200)).retry(3).await?;         // idempotent
-billing::charge(&order).within(s(2)).await?;                     // once: no .retry()
+GET.call_any(noxerve::place(&key, 3), args).within(ms(50)).hedge_after(ms(20)).send()?;  // read-only
+PUT.call(worker, args).within(ms(200)).retry(3).send()?;                                    // idempotent
+CHARGE.call(worker, order).within(s(2)).send()?;                                            // once: no .retry()
+let total: Sum<u64> = COUNT.broadcast(args).within(ms(300)).send().at_least(2)?.map(..).reduce();
 
-// Concurrency: a scope that ends by its deadline; no task outlives it.
-let parts: Gather<Hits, Unordered> = noxerve::scope(ms(300), |s| {
-    for shard in &shards { s.call(index::search(shard, &q)); }
-}).await;
-let top = parts.at_least(3)?.reduce();     // requires Hits: CommutativeMonoid
-
-// Combiners: laws by construction, or declared with a generated test.
-#[derive(Clone, noxerve::Lattice)]
-struct Seen { users: SetUnion<UserId>, newest: Max<Tag> }
-
-#[derive(Clone, Default)]
-#[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = arb_mean)]
+#[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = means)]
 struct Mean { sum: i64, count: u64 }   // a monoid; the mean itself is not
-
-// State: coordination-free kinds take merges only.
-State::<Seen>::open("seen")?.merge(Seen::user(id))?;
-// Exclusive effects need a token that only a held lease yields.
-if let Some(token) = lease.held() { sink.write(token, effect_id, bytes).within(s(1)).await?; }
 ```
+
+See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused case gives.
 
 ## Talking
 
@@ -158,7 +142,7 @@ if let Some(token) = lease.held() { sink.write(token, effect_id, bytes).within(s
 - **What the runtime library may do:** run the parts one at a time, all at once, or anything between, chosen from capacity, since running parts one after another is always a correct way to run them at once.
 - **Rules it enforces:** S3 and S6: every part ends by the scope's deadline, which is the smaller of the caller's remaining time and its own; no part outlives the scope, which a lifetime enforces in Rust; an error in one part cancels the others and is raised in the scope.
 - **Built from:** [scoped composition](foundations.md#r7-scoped-composition-partly-planned).
-- **Today:** planned. A call's deadline, carried with each hop, is built.
+- **Today:** the Rust SDK's scope: no part outlives it, and every part ends by its deadline. Its parts run one after another for now; running them at once, and cancelling the others on an error, are planned.
 - **Terms:** *scope*, *part*.
 
 ### Gather
@@ -167,7 +151,7 @@ if let Some(token) = lease.held() { sink.write(token, effect_id, bytes).within(s
 - **Limits:** a wait for every answer runs at the pace of the slowest; with many parts, a few slow ones set its time (see [cost laws](foundations.md#cost-laws)).
 - **Laws it asks of you:** none to collect; a law of the combiner to [reduce](#reduce-and-scan-planned) the answers.
 - **What the runtime library may do:** cancel the calls whose answers are no longer needed; send the parts along a [fan-out tree](foundations.md#r6-fan-out-tree) to a large group.
-- **Rules it enforces:** S3: every wait names how many answers it needs (`all`, `first`, `at_least(k)`) and ends by the deadline. Answers are typed as unordered, since they arrive in any order (planned).
+- **Rules it enforces:** S3: every wait names how many answers it needs (`all`, `first`, `at_least(k)`) and ends by the deadline. Answers are typed as unordered (`Gather<T, Unordered>`), since they arrive in any order.
 - **Built from:** [scoped composition](foundations.md#r7-scoped-composition-partly-planned) (first-of and cancellation), [fan-out tree](foundations.md#r6-fan-out-tree).
 - **Today:** `broadcast` (`peer.broadcast` for a component) sends a call to every other member directly and collects their replies. Sending along a fan-out tree, and gathers over a scope, are planned.
 - **Terms:** *gather*, *broadcast* (a gather over every member of the group).

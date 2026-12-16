@@ -94,8 +94,9 @@ pub struct Returned {
 pub struct Options {
     /// Run the call on the worker placement picks for this key.
     pub key: Option<Vec<u8>>,
-    /// The call is safe to repeat, so a failed forward may try another
-    /// worker.
+    /// A hint that the call is safe to repeat, sent as the call frame's
+    /// `idempotent` flag. It never decides a retry: the worker tries
+    /// another worker only when the function's own law allows it.
     pub idempotent: bool,
     /// How long to wait for the result.
     pub deadline: Duration,

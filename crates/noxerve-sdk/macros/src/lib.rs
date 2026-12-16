@@ -1,10 +1,11 @@
-//! The `service!` macro of the NoXerve SDK. Use it through the SDK, as
-//! `noxerve::service!`; this crate exists only because procedural macros
-//! must live in a crate of their own.
+//! The `service!` and `#[laws]` macros of the NoXerve SDK. Use them through
+//! the SDK, as `noxerve::service!` and `#[noxerve::laws(...)]`; this crate
+//! exists only because procedural macros must live in a crate of their own.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use proc_macro::{TokenStream, TokenTree};
+use proc_macro::{Delimiter, TokenStream, TokenTree};
 
 /// The platform interfaces a service imports. The service's bindings use the
 /// SDK's types for them, so values pass between the two without conversion.
@@ -35,6 +36,14 @@ const PLATFORM_VERSION: &str = "0.1.0";
 ///
 /// Without a world, the macro reads `world` from the `[service]` table of
 /// the crate's `manifest.toml`, so the name is written once.
+///
+/// The macro also enforces the function laws. Every function the world
+/// exports must have exactly one law in the manifest's `[laws]` table
+/// (`read-only`, `idempotent` or `once`), keyed by `interface#function`;
+/// otherwise the service does not compile, and the error names each
+/// function without a law. For every plain function of an exported
+/// interface it generates a handle typed by the law,
+/// `functions::<interface>::<FUNCTION>`, for calls to other workers.
 #[proc_macro]
 pub fn service(input: TokenStream) -> TokenStream {
     match expand(input) {
@@ -48,34 +57,41 @@ fn expand(input: TokenStream) -> Result<TokenStream, String> {
     let crate_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").map_err(|_| "CARGO_MANIFEST_DIR is not set")?,
     );
-    let mut tracked = Vec::new();
+    let manifest_path = crate_dir.join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        format!(
+            "cannot read {}: {e}; a service declares its world and the laws of its functions there",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: toml::Table = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let world = match world {
         Some(world) => world,
-        None => {
-            let manifest = crate_dir.join("manifest.toml");
-            let text = std::fs::read_to_string(&manifest).map_err(|e| {
-                format!(
-                    "cannot read {}: {e}; name the world instead: \
-                     `service!({ty}, \"package:name/world\")`",
-                    manifest.display()
-                )
-            })?;
-            tracked.push(manifest.clone());
-            manifest_world(&text).ok_or_else(|| {
-                format!(
-                    "{} has no `world` in its [service] table; name the world instead: \
-                     `service!({ty}, \"package:name/world\")`",
-                    manifest.display()
-                )
-            })?
-        }
+        None => manifest_world(&manifest).ok_or_else(|| {
+            format!(
+                "{} has no `world` in its [service] table; name the world instead: \
+                 `service!({ty}, \"package:name/world\")`",
+                manifest_path.display()
+            )
+        })?,
     };
 
     let platform_wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wit");
     let platform_wit = platform_wit.canonicalize().unwrap_or(platform_wit);
+    let exported = exported_functions(&platform_wit, &crate_dir.join("wit"), &world)?;
+    // Problems with the laws do not stop the bindings, so that the law
+    // error is the only one.
+    let (laws, problems) = check_laws(&exported, manifest.get("laws"));
+
     let with: String = PLATFORM_IMPORTS
         .iter()
-        .map(|i| format!("\"noxerve:platform/{i}@{PLATFORM_VERSION}\": ::noxerve::platform::{i},"))
+        .map(|i| {
+            format!(
+                "\"noxerve:platform/{i}@{PLATFORM_VERSION}\": ::noxerve::__private::platform::{i},"
+            )
+        })
         .collect();
     let rt = "::noxerve::__private::wit_bindgen";
     let platform = "self::exports::noxerve::platform";
@@ -115,15 +131,243 @@ export!({ty});
 "#,
         platform_wit = platform_wit.display().to_string(),
     );
-    // Rebuild when the manifest changes (wit-bindgen tracks the WIT files).
-    for file in tracked {
-        out.push_str(&format!(
-            "const _: &[u8] = ::core::include_bytes!({:?});\n",
-            file.display().to_string()
-        ));
+    out.push_str(&functions_module(&exported, &laws));
+    if !problems.is_empty() {
+        let msg = laws_error(&manifest_path, &problems);
+        out.push_str(&format!("::core::compile_error!({msg:?});\n"));
     }
+    // Rebuild when the manifest changes (wit-bindgen tracks the WIT files).
+    out.push_str(&format!(
+        "const _: &[u8] = ::core::include_bytes!({:?});\n",
+        manifest_path.display().to_string()
+    ));
     out.parse()
         .map_err(|e| format!("noxerve::service!: bad expansion: {e}"))
+}
+
+/// A function the service's world exports, outside the platform.
+#[derive(Clone, Debug, PartialEq)]
+struct Exported {
+    /// The interface's full and short names (`example:hello/greet@0.1.0`,
+    /// `greet`), or `None` for a function the world exports directly.
+    interface: Option<(String, String)>,
+    /// The function's name in the interface: `echo`,
+    /// `[constructor]session`, `[method]session.greet`.
+    name: String,
+    /// Its parameters' names.
+    params: Vec<String>,
+}
+
+impl Exported {
+    /// Its key in `[laws]`.
+    fn key(&self) -> String {
+        match &self.interface {
+            Some((full, _)) => format!("{full}#{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The functions `world` exports, outside the platform, from the platform
+/// WIT and the service's own `wit/` directory.
+fn exported_functions(platform: &Path, own: &Path, world: &str) -> Result<Vec<Exported>, String> {
+    let mut resolve = wit_parser::Resolve::default();
+    resolve
+        .push_dir(platform)
+        .map_err(|e| format!("{}: {e:#}", platform.display()))?;
+    let (pkg, _) = resolve
+        .push_dir(own)
+        .map_err(|e| format!("{}: {e:#}", own.display()))?;
+    let world = resolve
+        .select_world(&[pkg], Some(world))
+        .map_err(|e| format!("world `{world}`: {e:#}"))?;
+    let mut out = Vec::new();
+    let params = |f: &wit_parser::Function| f.params.iter().map(|p| p.name.clone()).collect();
+    for (key, item) in &resolve.worlds[world].exports {
+        match item {
+            wit_parser::WorldItem::Interface { id, .. } => {
+                let Some(full) = resolve.id_of(*id) else {
+                    continue;
+                };
+                if full.starts_with("noxerve:platform/") {
+                    continue;
+                }
+                let short = short_name(&full).to_string();
+                for (name, f) in &resolve.interfaces[*id].functions {
+                    out.push(Exported {
+                        interface: Some((full.clone(), short.clone())),
+                        name: name.clone(),
+                        params: params(f),
+                    });
+                }
+            }
+            wit_parser::WorldItem::Function(f) => out.push(Exported {
+                interface: None,
+                name: resolve.name_world_key(key),
+                params: params(f),
+            }),
+            wit_parser::WorldItem::Type { .. } => {}
+        }
+    }
+    Ok(out)
+}
+
+/// `example:hello/greet@0.1.0` -> `greet`.
+fn short_name(interface: &str) -> &str {
+    let tail = interface.rsplit_once('/').map_or(interface, |(_, t)| t);
+    tail.split_once('@').map_or(tail, |(n, _)| n)
+}
+
+/// The laws.
+const LAWS: [&str; 3] = ["read-only", "idempotent", "once"];
+
+/// Checks `[laws]` against the exported functions: each has exactly one
+/// known law, every law names an exported function, and an effect key
+/// names a parameter of a `once` function. Returns each function's law by
+/// key, for the functions whose law is valid, and every problem found.
+fn check_laws(
+    exported: &[Exported],
+    laws: Option<&toml::Value>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let empty = toml::Table::new();
+    let table = match laws {
+        None => &empty,
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => return (BTreeMap::new(), vec!["[laws] is not a table".into()]),
+    };
+    let mut problems = Vec::new();
+    let mut found = BTreeMap::new();
+    for f in exported {
+        let key = f.key();
+        let Some(entry) = table.get(&key) else {
+            problems.push(format!("`{key}` has no law"));
+            continue;
+        };
+        let (law, effect_key) = match entry {
+            toml::Value::String(law) => (Some(law.as_str()), None),
+            toml::Value::Table(t) => {
+                if let Some(other) = t
+                    .keys()
+                    .find(|k| !["law", "effect-key"].contains(&k.as_str()))
+                {
+                    problems.push(format!(
+                        "`{key}`: unknown key `{other}`; expected `law` and `effect-key`"
+                    ));
+                }
+                (
+                    t.get("law").and_then(|l| l.as_str()),
+                    t.get("effect-key").and_then(|k| k.as_str()),
+                )
+            }
+            _ => (None, None),
+        };
+        match law {
+            Some(law) if LAWS.contains(&law) => {
+                if let Some(param) = effect_key {
+                    if law != "once" {
+                        problems.push(format!(
+                            "`{key}`: only a `once` function names an effect key"
+                        ));
+                    } else if !f.params.iter().any(|p| p == param) {
+                        problems.push(format!(
+                            "`{key}`: effect-key `{param}` is not one of its parameters"
+                        ));
+                    }
+                }
+                found.insert(key, law.to_string());
+            }
+            Some(law) => problems.push(format!(
+                "`{key}`: unknown law `{law}`; expected \"read-only\", \"idempotent\" or \"once\""
+            )),
+            None => problems.push(format!(
+                "`{key}`: a law is \"read-only\", \"idempotent\", \"once\" or {{ law = .., effect-key = .. }}"
+            )),
+        }
+    }
+    for key in table.keys() {
+        if !exported.iter().any(|f| f.key() == *key) {
+            problems.push(format!(
+                "`{key}` is in [laws], but the world exports no such function"
+            ));
+        }
+    }
+    (found, problems)
+}
+
+/// The compile error for problems in `[laws]`.
+fn laws_error(manifest: &Path, problems: &[String]) -> String {
+    format!(
+        "every exported function declares one law in the [laws] table of {}:\n  {}\n\
+         a law is \"read-only\" (changes nothing), \"idempotent\" (running it twice \
+         has the effect of running it once) or \"once\" (never repeated), for example:\n  \
+         [laws]\n  \"example:notes/notes@0.1.0#get\" = \"read-only\"",
+        manifest.display(),
+        problems.join("\n  ")
+    )
+}
+
+/// `functions::<interface>::<FUNCTION>`: a handle typed by its law for
+/// every plain function of an exported interface.
+fn functions_module(exported: &[Exported], laws: &BTreeMap<String, String>) -> String {
+    let mut by_interface: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for f in exported {
+        let Some((full, short)) = &f.interface else {
+            continue;
+        };
+        // Constructors, methods and static functions of resources are
+        // called through sessions, not by name.
+        if f.name.starts_with('[') {
+            continue;
+        }
+        let law = match laws.get(&f.key()).map(String::as_str) {
+            Some("read-only") => "ReadOnly",
+            Some("idempotent") => "Idempotent",
+            _ => "Once",
+        };
+        let call_name = format!("{short}.{}", f.name);
+        by_interface.entry(short).or_default().push(format!(
+            "    #[doc = \"`{full}#{name}`, declared `{law_name}`.\"]\n    \
+             pub const {konst}: ::noxerve::Function<::noxerve::law::{law}> = \
+             ::noxerve::__private::function({call_name:?});\n",
+            name = f.name,
+            law_name = laws.get(&f.key()).map_or("once", String::as_str),
+            konst = f.name.replace('-', "_").to_uppercase(),
+        ));
+    }
+    if by_interface.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "/// Handles to this service's exported functions, typed by the laws its\n\
+         /// manifest declares, for calls to other workers of the service.\n\
+         #[allow(dead_code)]\npub mod functions {\n",
+    );
+    for (short, consts) in by_interface {
+        out.push_str(&format!(
+            "/// The functions of the `{short}` interface.\npub mod {} {{\n{}}}\n",
+            module_name(short),
+            consts.concat()
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// A WIT name as a Rust module name.
+fn module_name(name: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern",
+        "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "static", "struct", "trait", "true", "type", "unsafe",
+        "use", "where", "while", "abstract", "become", "box", "do", "final", "macro", "override",
+        "priv", "try", "typeof", "unsized", "virtual", "yield",
+    ];
+    let snake = name.replace('-', "_");
+    if KEYWORDS.contains(&snake.as_str()) {
+        format!("r#{snake}")
+    } else {
+        snake
+    }
 }
 
 /// Splits `Type` or `Type, "world"`.
@@ -156,42 +400,305 @@ fn unquote(lit: &str) -> Option<String> {
     (!inner.contains('\\')).then(|| inner.to_string())
 }
 
-/// `world` from the `[service]` table of a manifest. A line scan is enough
-/// for the one key this needs; the CLI parses the full manifest.
-fn manifest_world(text: &str) -> Option<String> {
-    let mut in_service = false;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') {
-            in_service = line == "[service]";
-        } else if in_service
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "world"
-        {
-            return unquote(value.trim());
+/// `world` from the `[service]` table of a manifest.
+fn manifest_world(manifest: &toml::Table) -> Option<String> {
+    manifest
+        .get("service")?
+        .get("world")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Declares the laws of a combiner, and generates a test of each.
+///
+/// ```ignore
+/// #[derive(Clone, Debug, Default, PartialEq)]
+/// #[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = means)]
+/// struct Mean { sum: i64, count: u64 }
+/// ```
+///
+/// The type implements `noxerve::algebra::Combine` itself. The attribute
+/// takes the laws it obeys:
+///
+/// * `associative` (required): `(a ⊕ b) ⊕ c == a ⊕ (b ⊕ c)`;
+/// * `commutative`: `a ⊕ b == b ⊕ a`;
+/// * `idempotent`: `a ⊕ a == a`;
+/// * `identity = <expression>`: the neutral value;
+/// * `tested_by = <function>` (required): a function that returns sample
+///   values, a `Vec` of the type.
+///
+/// It implements the matching law traits of `noxerve::algebra`, and adds a
+/// `#[test]` that checks every declared law on every pair and triple of the
+/// samples. A declaration without `tested_by` does not compile, so no law
+/// is declared without its test. The type must implement `Clone`,
+/// `PartialEq` and `Debug`, and have no generic parameters.
+#[proc_macro_attribute]
+pub fn laws(args: TokenStream, item: TokenStream) -> TokenStream {
+    match expand_laws(args, item.clone()) {
+        Ok(out) => out,
+        Err(msg) => {
+            let mut out = item;
+            out.extend(
+                format!("::core::compile_error!({msg:?});")
+                    .parse::<TokenStream>()
+                    .unwrap(),
+            );
+            out
         }
     }
-    None
+}
+
+/// What `#[laws(...)]` declares.
+#[derive(Debug, Default, PartialEq)]
+struct Declared {
+    associative: bool,
+    commutative: bool,
+    idempotent: bool,
+    identity: Option<String>,
+    tested_by: Option<String>,
+}
+
+fn parse_laws(args: TokenStream) -> Result<Declared, String> {
+    const USAGE: &str = "expected `#[noxerve::laws(associative, commutative, idempotent, \
+                         identity = <expression>, tested_by = <function>)]`";
+    let mut declared = Declared::default();
+    let tokens: Vec<TokenTree> = args.into_iter().collect();
+    for arg in tokens.split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ',')) {
+        let (name, value) = match arg {
+            [] => continue,
+            [TokenTree::Ident(name)] => (name.to_string(), None),
+            [TokenTree::Ident(name), TokenTree::Punct(eq), value @ ..]
+                if eq.as_char() == '=' && !value.is_empty() =>
+            {
+                (
+                    name.to_string(),
+                    Some(TokenStream::from_iter(value.iter().cloned()).to_string()),
+                )
+            }
+            _ => return Err(USAGE.into()),
+        };
+        match (name.as_str(), value) {
+            ("associative", None) => declared.associative = true,
+            ("commutative", None) => declared.commutative = true,
+            ("idempotent", None) => declared.idempotent = true,
+            ("identity", Some(e)) => declared.identity = Some(e),
+            ("tested_by", Some(f)) => declared.tested_by = Some(f),
+            (other, _) => return Err(format!("unknown law `{other}`; {USAGE}")),
+        }
+    }
+    if declared.tested_by.is_none() {
+        return Err(
+            "`#[noxerve::laws]` needs `tested_by = <function>`: a function returning sample \
+             values on which every declared law is tested; a law without a test is not declared"
+                .into(),
+        );
+    }
+    if !declared.associative {
+        return Err(
+            "`#[noxerve::laws]` needs `associative`: every law of a combiner assumes that \
+             parts may be grouped in any way"
+                .into(),
+        );
+    }
+    Ok(declared)
+}
+
+/// The name of the type an item declares, refusing generic parameters.
+fn item_name(item: TokenStream) -> Result<String, String> {
+    let mut tokens = item.into_iter().peekable();
+    while let Some(t) = tokens.next() {
+        match t {
+            // Attributes and `pub(crate)`.
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                tokens.next();
+            }
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis => {}
+            TokenTree::Ident(kw)
+                if ["struct", "enum", "union"].contains(&kw.to_string().as_str()) =>
+            {
+                let Some(TokenTree::Ident(name)) = tokens.next() else {
+                    break;
+                };
+                if matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+                    return Err(format!(
+                        "`#[noxerve::laws]` takes a type without generic parameters; `{name}` has some"
+                    ));
+                }
+                return Ok(name.to_string());
+            }
+            _ => {}
+        }
+    }
+    Err("`#[noxerve::laws]` goes on a struct or an enum".into())
+}
+
+fn expand_laws(args: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
+    let declared = parse_laws(args)?;
+    let ty = item_name(item.clone())?;
+    let mut out = String::new();
+    let mut checks = String::new();
+    let alg = "::noxerve::algebra";
+    out.push_str(&format!(
+        "impl ::noxerve::__private::Declared for {ty} {{}}\n"
+    ));
+    for (law, on) in [
+        ("Associative", declared.associative),
+        ("Commutative", declared.commutative),
+        ("Idempotent", declared.idempotent),
+    ] {
+        if on {
+            out.push_str(&format!("impl {alg}::{law} for {ty} {{}}\n"));
+            checks.push_str(&format!(
+                "{alg}::check::{}::<{ty}>(&samples);\n",
+                law.to_lowercase()
+            ));
+        }
+    }
+    if let Some(e) = &declared.identity {
+        out.push_str(&format!(
+            "impl {alg}::Identity for {ty} {{ fn identity() -> Self {{ {e} }} }}\n"
+        ));
+        checks.push_str(&format!("{alg}::check::identity::<{ty}>(&samples);\n"));
+    }
+    let tested_by = declared.tested_by.as_deref().unwrap_or_default();
+    out.push_str(&format!(
+        "#[cfg(test)]\n#[test]\n#[allow(non_snake_case)]\nfn __noxerve_laws_of_{ty}() {{\n\
+         let samples: ::std::vec::Vec<{ty}> = {tested_by}();\n\
+         assert!(!samples.is_empty(), \"`{tested_by}` returns no samples\");\n{checks}}}\n"
+    ));
+    let mut item = item;
+    item.extend(
+        out.parse::<TokenStream>()
+            .map_err(|e| format!("noxerve::laws: bad expansion: {e}"))?,
+    );
+    Ok(item)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::manifest_world;
+    use super::*;
 
     #[test]
     fn reads_the_world_from_the_service_table() {
-        let manifest = r#"
+        let manifest: toml::Table = r#"
 [service]
 id = "org.example.x"   # comment
 world = "example:x/service@0.1.0"
 
 [other]
 world = "nope"
-"#;
+"#
+        .parse()
+        .unwrap();
         assert_eq!(
-            manifest_world(manifest).as_deref(),
+            manifest_world(&manifest).as_deref(),
             Some("example:x/service@0.1.0")
         );
-        assert_eq!(manifest_world("[other]\nworld = \"a:b/c\""), None);
+        let other: toml::Table = "[other]\nworld = \"a:b/c\"".parse().unwrap();
+        assert_eq!(manifest_world(&other), None);
+    }
+
+    fn hello() -> Vec<Exported> {
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR"));
+        exported_functions(
+            &wit.join("../../../wit"),
+            &wit.join("../../../examples/hello/wit"),
+            "example:hello/service@0.1.0",
+        )
+        .unwrap()
+    }
+
+    fn laws(text: &str) -> toml::Value {
+        let table: toml::Table = text.parse().unwrap();
+        table["laws"].clone()
+    }
+
+    #[test]
+    fn lists_the_exported_functions() {
+        let keys: Vec<String> = hello().iter().map(Exported::key).collect();
+        for f in [
+            "echo",
+            "relay",
+            "[constructor]session",
+            "[method]session.greet",
+        ] {
+            assert!(
+                keys.contains(&format!("example:hello/greet@0.1.0#{f}")),
+                "{f}: {keys:?}"
+            );
+        }
+        assert!(!keys.iter().any(|k| k.starts_with("noxerve:platform/")));
+    }
+
+    #[test]
+    fn every_function_needs_a_law() {
+        let exported = hello();
+        let all: String = exported
+            .iter()
+            .map(|f| format!("\"{}\" = \"idempotent\"\n", f.key()))
+            .collect();
+        let (found, problems) = check_laws(&exported, Some(&laws(&format!("[laws]\n{all}"))));
+        assert_eq!((found.len(), problems.len()), (exported.len(), 0));
+
+        let (_, problems) = check_laws(&exported, None);
+        assert_eq!(problems.len(), exported.len());
+        assert!(problems.contains(&"`example:hello/greet@0.1.0#echo` has no law".to_string()));
+
+        let echo = "\"example:hello/greet@0.1.0#echo\" = \"idempotent\"\n";
+        for (replace, why) in [
+            (
+                "\"example:hello/greet@0.1.0#echo\" = \"maybe\"\n",
+                "unknown law `maybe`",
+            ),
+            (
+                "\"example:hello/greet@0.1.0#echo\" = { law = \"once\", effect-key = \"id\" }\n",
+                "effect-key `id` is not one of its parameters",
+            ),
+            (
+                "\"example:hello/greet@0.1.0#echo\" = { law = \"read-only\", effect-key = \"text\" }\n",
+                "only a `once` function",
+            ),
+            (
+                "\"example:hello/greet@0.1.0#echo\" = \"once\"\n\"example:hello/greet@0.1.0#shout\" = \"once\"\n",
+                "`example:hello/greet@0.1.0#shout` is in [laws], but the world exports no such function",
+            ),
+        ] {
+            let text = format!("[laws]\n{}", all.replace(echo, replace));
+            let (found, problems) = check_laws(&exported, Some(&laws(&text)));
+            assert!(found.len() >= exported.len() - 1);
+            assert!(
+                problems.iter().any(|p| p.contains(why)),
+                "{why}: {problems:?}"
+            );
+        }
+        let keyed = all.replace(
+            echo,
+            "\"example:hello/greet@0.1.0#echo\" = { law = \"once\", effect-key = \"text\" }\n",
+        );
+        let (_, problems) = check_laws(&exported, Some(&laws(&format!("[laws]\n{keyed}"))));
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn generates_handles_typed_by_law() {
+        let exported = hello();
+        let mut found = BTreeMap::new();
+        for f in &exported {
+            found.insert(f.key(), "once".to_string());
+        }
+        found.insert("example:hello/greet@0.1.0#echo".into(), "read-only".into());
+        let module = functions_module(&exported, &found);
+        assert!(module.contains("pub mod greet {"), "{module}");
+        assert!(
+            module.contains(
+                "pub const ECHO: ::noxerve::Function<::noxerve::law::ReadOnly> = \
+                 ::noxerve::__private::function(\"greet.echo\");"
+            ),
+            "{module}"
+        );
+        assert!(module.contains("pub const RELAY: ::noxerve::Function<::noxerve::law::Once>"));
+        assert!(!module.contains("session"), "{module}");
+        assert_eq!(module_name("type"), "r#type");
+        assert_eq!(module_name("my-api"), "my_api");
     }
 }

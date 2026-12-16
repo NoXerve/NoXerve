@@ -1,0 +1,7 @@
+error: `#[noxerve::laws]` needs `tested_by = <function>`: a function returning sample values on which every declared law is tested; a law without a test is not declared
+ --> tests/ui/laws_without_test.rs:5:1
+  |
+5 | #[noxerve::laws(associative, commutative, identity = Total(0))]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `noxerve::laws` (in Nightly builds, run with -Z macro-backtrace for more info)

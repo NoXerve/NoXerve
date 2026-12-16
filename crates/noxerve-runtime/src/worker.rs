@@ -70,7 +70,7 @@ use std::time::{Duration, Instant};
 
 use noxerve_datatype::{CallableIndex, Value};
 use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
-use noxerve_pkg::{Manifest, StateKind};
+use noxerve_pkg::{Law, Manifest, StateKind};
 use noxerve_placement::{View, WorkerId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -389,11 +389,29 @@ where
 }
 
 /// The functions a native worker answers, by name (`interface.function`
-/// by convention). Each call runs in its own task, so calls run
-/// concurrently.
+/// by convention), each with its [`Law`]. Each call runs in its own task,
+/// so calls run concurrently.
+///
+/// The law decides whether the runtime library may send a call to the
+/// function again, on this worker or another, after a failure: only a
+/// `read-only` or `idempotent` function is retried, whatever the caller
+/// asks. A function added without a law is `once`, and never retried.
+///
+/// ```
+/// use noxerve_runtime::{Functions, Law, Reply, Value};
+///
+/// let functions = Functions::new()
+///     .add_with("notes.get", Law::ReadOnly, |req| async move {
+///         Ok(Reply::new(req.arg(0)?.clone()))
+///     })
+///     // No law: `once`.
+///     .add("billing.charge", |_req| async move { Ok(Reply::new(Value::Null)) });
+/// assert_eq!(functions.law("notes.get"), Some(Law::ReadOnly));
+/// assert_eq!(functions.law("billing.charge"), Some(Law::Once));
+/// ```
 #[derive(Clone, Default)]
 pub struct Functions {
-    map: BTreeMap<String, Function>,
+    map: BTreeMap<String, (Law, Function)>,
 }
 
 impl Functions {
@@ -402,14 +420,30 @@ impl Functions {
         Self::default()
     }
 
-    /// Adds `name`, answered by `f`.
-    pub fn add<F, Fut>(mut self, name: impl Into<String>, f: F) -> Self
+    /// Adds `name`, answered by `f`, with the law `once`: a call to it is
+    /// never sent twice. Use [`Functions::add_with`] for a function that
+    /// may run twice.
+    pub fn add<F, Fut>(self, name: impl Into<String>, f: F) -> Self
     where
         F: Fn(Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Reply, Failure>> + Send + 'static,
     {
-        self.map.insert(name.into(), function(f));
+        self.add_with(name, Law::Once, f)
+    }
+
+    /// Adds `name`, answered by `f`, with its law.
+    pub fn add_with<F, Fut>(mut self, name: impl Into<String>, law: Law, f: F) -> Self
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Reply, Failure>> + Send + 'static,
+    {
+        self.map.insert(name.into(), (law, function(f)));
         self
+    }
+
+    /// The law of `name`, if it was added.
+    pub fn law(&self, name: &str) -> Option<Law> {
+        self.map.get(name).map(|(law, _)| *law)
     }
 }
 
@@ -787,7 +821,14 @@ impl WorkerBuilder {
         let worker = Worker { inner };
         let task = match handler {
             Handler::Native(functions) => {
-                mesh.set_functions(functions.map.keys().cloned().collect());
+                mesh.set_functions(
+                    functions.map.keys().cloned().collect(),
+                    functions
+                        .map
+                        .iter()
+                        .map(|(name, (law, _))| (name.clone(), *law))
+                        .collect(),
+                );
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
             Handler::Wasm(w) => {
@@ -802,7 +843,7 @@ impl WorkerBuilder {
                 hosted.start().await?.map_err(|e| {
                     WorkerError::Invalid(format!("the component did not start: {e:?}"))
                 })?;
-                mesh.set_functions(hosted.functions());
+                mesh.set_functions(hosted.functions(), hosted.laws());
                 let events = worker.inner.events.clone();
                 let host = w.host;
                 tokio::spawn(async move {
@@ -1032,16 +1073,17 @@ impl Worker {
         answer.map(Reply::from_answer)
     }
 
-    /// Calls `function` on the worker placement picks for `key`. With
-    /// `idempotent`, a failed attempt is tried on the next worker
-    /// placement ranks.
+    /// Calls `function` on the worker placement picks for `key`. If the
+    /// function's law, as this worker's service declares it, is
+    /// `read-only` or `idempotent`, a failed attempt is tried on the next
+    /// worker placement ranks; a `once` function is sent to one worker
+    /// only.
     pub async fn call_key(
         &self,
         key: &[u8],
         function: &str,
         args: Vec<Value>,
         callables: Vec<Callable>,
-        idempotent: bool,
     ) -> Result<Reply, Failure> {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let deadline = Instant::now() + CALL_DEADLINE;
@@ -1052,7 +1094,6 @@ impl Worker {
                 handles,
                 key.to_vec(),
                 deadline,
-                idempotent,
                 Origin::default(),
             )
             .await
@@ -1287,7 +1328,7 @@ async fn run_native(
                 reply,
                 ..
             } => match functions.map.get(&function) {
-                Some(f) => (f.clone(), args, handles, local, reply),
+                Some((_, f)) => (f.clone(), args, handles, local, reply),
                 None => {
                     let _ = reply.send(Err(Failure::new(
                         FailureKind::NotFound,

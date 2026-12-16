@@ -155,6 +155,9 @@ world = "example:tiny/service@0.1.0"
 
 [interfaces]
 exports = ["example:tiny/echo@0.1.0"]
+
+[laws]
+"example:tiny/echo@0.1.0#echo" = "read-only"
 "#;
     let files: Vec<(&str, Vec<u8>)> = vec![
         ("manifest.toml", manifest.as_bytes().to_vec()),
@@ -175,6 +178,7 @@ exports = ["example:tiny/echo@0.1.0"]
     let info = inspect(&package).unwrap();
 
     let base = "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n";
+    let api = "[interfaces]\nexports = [\"example:x/api@1.0.0\"]\n[laws]\n";
     let manifest_inputs: Vec<(&str, String)> = vec![
         ("minimal, with every default", base.to_string()),
         (
@@ -186,7 +190,11 @@ exports = ["example:tiny/echo@0.1.0"]
                  [needs]\nfeatures = [\"gpu\"]\nat-least = {{ ram-mb = 4096 }}\n\
                  [storage]\ndata = {{ size-mb = 256 }}\ncache = {{ size-mb = 512 }}\n\
                  [capabilities]\nnetwork = [\"api.example.com:443\"]\nprocess = true\nadmin = false\n\
-                 [workers]\nmin = 2\nmax = 8\nreplicas = 5\n[limits]\nmemory-mb = 128\n"
+                 [workers]\nmin = 2\nmax = 8\nreplicas = 5\n[limits]\nmemory-mb = 128\n\
+                 [laws]\n\"example:x/api@1.0.0#get\" = \"read-only\"\n\
+                 \"example:x/api@1.0.0#put\" = \"idempotent\"\n\
+                 \"example:x/api@1.0.0#charge\" = {{ law = \"once\", effect-key = \"order-id\" }}\n\
+                 \"example:x/api@1.0.0#[method]session.send\" = {{ law = \"once\" }}\n"
             ),
         ),
         ("unknown key", format!("{base}bogus = 1\n")),
@@ -240,6 +248,28 @@ exports = ["example:tiny/echo@0.1.0"]
             format!("{base}[workers]\nmin = 3\nmax = 2\n"),
         ),
         ("zero replicas", format!("{base}[workers]\nreplicas = 0\n")),
+        (
+            "unknown law",
+            format!("{base}{api}\"example:x/api@1.0.0#get\" = \"safe\"\n"),
+        ),
+        (
+            "law for an interface not exported",
+            format!("{base}{api}\"example:y/api@1.0.0#get\" = \"once\"\n"),
+        ),
+        (
+            "law not keyed interface#function",
+            format!("{base}{api}\"api.get\" = \"once\"\n"),
+        ),
+        (
+            "effect key on an idempotent function",
+            format!(
+                "{base}{api}\"example:x/api@1.0.0#put\" = {{ law = \"idempotent\", effect-key = \"id\" }}\n"
+            ),
+        ),
+        (
+            "unknown key in a law",
+            format!("{base}{api}\"example:x/api@1.0.0#put\" = {{ law = \"once\", retries = 3 }}\n"),
+        ),
     ];
     let manifests: Vec<Json> = manifest_inputs
         .iter()
