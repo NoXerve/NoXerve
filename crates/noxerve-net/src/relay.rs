@@ -6,7 +6,8 @@
 //! 4.4). Whatever carries those bytes is a [`Carrier`]; this module only
 //! needs it to deliver chunks of bytes in order. Over it, the two ends run
 //! TLS 1.3 with the certificates and checks of the QUIC link (self-signed
-//! Ed25519 certificates, the peer ID pinned, the admission hook asked), but
+//! Ed25519 certificates, the peer ID pinned, the admission hook asked, both
+//! only once the handshake has proved the peer's key), but
 //! their own ALPN protocol ID, `noxerve-relay/1`. The workers in between
 //! see ciphertext only: they cannot read a frame, and a byte they change
 //! fails the receiving end's record check and ends the connection.
@@ -35,7 +36,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
 use crate::quic::{
-    ClientVerifier, Rejection, SERVER_NAME, ServerVerifier, certificate, peer_of_certificate,
+    ClientVerifier, SERVER_NAME, ServerVerifier, certificate, check_peer, peer_of_certificate,
     provider, tls_error,
 };
 use crate::{
@@ -136,12 +137,8 @@ impl RelaySession {
         expected: PeerId,
     ) -> Result<Box<dyn Connection>, LinkError> {
         let provider = provider();
-        let rejection: Rejection = Arc::new(Mutex::new(None));
         let verifier = Arc::new(ServerVerifier {
-            expected: Some(expected),
-            admission: self.admission.clone(),
             algorithms: provider.signature_verification_algorithms,
-            rejection: rejection.clone(),
         });
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -158,7 +155,7 @@ impl RelaySession {
         config.resumption = rustls::client::Resumption::disabled();
         let name = ServerName::try_from(SERVER_NAME).expect("a valid server name");
         let tls = rustls::ClientConnection::new(Arc::new(config), name).map_err(tls_error)?;
-        self.establish(tls.into(), carrier, rejection).await
+        self.establish(tls.into(), carrier, Some(expected)).await
     }
 
     /// Accepts a session over `carrier`, as the TLS server. With
@@ -169,12 +166,8 @@ impl RelaySession {
         expected: Option<PeerId>,
     ) -> Result<Box<dyn Connection>, LinkError> {
         let provider = provider();
-        let rejection: Rejection = Arc::new(Mutex::new(None));
         let verifier = Arc::new(ClientVerifier {
-            expected,
-            admission: self.admission.clone(),
             algorithms: provider.signature_verification_algorithms,
-            rejection: rejection.clone(),
         });
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -188,15 +181,16 @@ impl RelaySession {
         config.alpn_protocols = vec![RELAY_ALPN.to_vec()];
         config.send_tls13_tickets = 0;
         let tls = rustls::ServerConnection::new(Arc::new(config)).map_err(tls_error)?;
-        self.establish(tls.into(), carrier, rejection).await
+        self.establish(tls.into(), carrier, expected).await
     }
 
-    /// Runs the handshake and exchanges the stream headers.
+    /// Runs the handshake, checks the peer it proved, and exchanges the
+    /// stream headers. A refused peer gets no header: the session ends.
     async fn establish(
         &self,
         mut tls: rustls::Connection,
         carrier: Box<dyn Carrier>,
-        rejection: Rejection,
+        expected: Option<PeerId>,
     ) -> Result<Box<dyn Connection>, LinkError> {
         tls.set_buffer_limit(None);
         let mut inbox = Inbox::default();
@@ -220,6 +214,9 @@ impl RelaySession {
                 .and_then(|cert| {
                     peer_of_certificate(cert).map_err(|e| LinkError::Handshake(e.to_string()))
                 })?;
+            // The handshake is complete, `CertificateVerify` included: only
+            // now is the peer compared with the one expected, and admitted.
+            check_peer(peer, expected, &*self.admission)?;
             tls.writer().write_all(&RELAY_HEADER)?;
             flush(&mut tls, &*carrier)?;
             while inbox.plain.len() < RELAY_HEADER.len() {
@@ -255,11 +252,7 @@ impl RelaySession {
             })),
             Err(e) => {
                 carrier.close();
-                Err(rejection
-                    .lock()
-                    .expect("rejection lock")
-                    .take()
-                    .unwrap_or(e))
+                Err(e)
             }
         }
     }
