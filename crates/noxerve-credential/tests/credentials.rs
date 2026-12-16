@@ -8,8 +8,8 @@ use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, UnverifiedBiscuit};
 use noxerve_credential::*;
 use proptest::prelude::*;
 
-const NOW: u64 = 1_800_000_000;
-const HOUR: u64 = 3600;
+/// The trust set's revocation epoch in these tests.
+const EPOCH: u64 = 7;
 
 fn t(p: &str) -> Target {
     Target::parse(p).unwrap()
@@ -22,7 +22,7 @@ fn issuer() -> IssuerKey {
 fn alice() -> Credential {
     Credential::issue(
         &issuer(),
-        &Claims::new("alice", NOW + 8 * HOUR).groups(["ops", "staff"]),
+        &Claims::new("alice", EPOCH).groups(["ops", "staff"]),
     )
     .unwrap()
 }
@@ -36,8 +36,12 @@ fn open_policy() -> Policy {
     )
 }
 
+fn trust() -> TrustSet {
+    TrustSet::new([issuer().public_key()]).at_epoch(EPOCH)
+}
+
 fn checker() -> Checker {
-    Checker::new(TrustSet::new([issuer().public_key()]), open_policy())
+    Checker::new(trust(), open_policy())
 }
 
 fn get() -> Request {
@@ -51,7 +55,7 @@ fn put() -> Request {
 #[test]
 fn issued_credential_is_allowed() {
     let c = alice();
-    let allowed = checker().check(&c.to_bytes(), &put(), NOW).unwrap();
+    let allowed = checker().check(&c.to_bytes(), &put()).unwrap();
     assert_eq!(allowed.subject, "alice");
     assert_eq!(allowed.groups, ["ops", "staff"]);
     assert_eq!(allowed.issuer, issuer().public_key());
@@ -61,46 +65,120 @@ fn issued_credential_is_allowed() {
 }
 
 #[test]
-fn expiry_allows_for_skew() {
+fn raising_the_epoch_revokes() {
     let c = alice().to_bytes();
     let mut checker = checker();
-    checker.skew = 30;
-    let expires = NOW + 8 * HOUR;
-    assert!(checker.check(&c, &put(), expires + 29).is_ok());
+    // Valid in its own epoch, and in an earlier one.
+    assert!(checker.check(&c, &put()).is_ok());
+    checker.trust.epoch = 0;
+    assert!(checker.check(&c, &put()).is_ok());
+    checker.trust.epoch = EPOCH + 1;
+    assert_eq!(checker.check(&c, &put()), Err(Refusal::Epoch));
+
+    // An issuer may give a later epoch; a holder may give an earlier one.
+    let long =
+        Credential::issue(&issuer(), &Claims::new("alice", EPOCH + 2).groups(["ops"])).unwrap();
+    let short = long.attenuate(&Restrictions::none().epoch(EPOCH)).unwrap();
+    checker.trust.epoch = EPOCH;
+    assert!(checker.check(&short.to_bytes(), &put()).is_ok());
+    checker.trust.epoch = EPOCH + 1;
+    assert!(checker.check(&long.to_bytes(), &put()).is_ok());
     assert_eq!(
-        checker.check(&c, &put(), expires + 30),
-        Err(Refusal::Expired)
+        checker.check(&short.to_bytes(), &put()),
+        Err(Refusal::Epoch)
     );
-    let short = alice()
-        .attenuate(&Restrictions::none().expires(NOW + 600))
+    checker.trust.epoch = EPOCH + 3;
+    assert_eq!(checker.check(&long.to_bytes(), &put()), Err(Refusal::Epoch));
+}
+
+#[test]
+fn no_clock_is_read() {
+    // A date of issue is for people only.
+    let dated = Credential::issue(
+        &issuer(),
+        &Claims::new("alice", EPOCH)
+            .groups(["ops"])
+            .issued(1_800_000_000),
+    )
+    .unwrap();
+    assert!(
+        dated
+            .block_source(0)
+            .unwrap()
+            .contains("issued(2027-01-15T08:00:00Z)")
+    );
+    assert!(checker().check(&dated.to_bytes(), &put()).is_ok());
+
+    // No checker states a time, so a check on one never passes.
+    let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
+    let block = BlockBuilder::new()
+        .code("check if time($t), $t < 2100-01-01T00:00:00Z;")
         .unwrap();
-    assert!(checker.check(&short.to_bytes(), &put(), NOW + 629).is_ok());
+    let timed = token.append(block).unwrap().to_vec().unwrap();
+    assert_eq!(checker().check(&timed, &put()), Err(Refusal::Restricted));
+}
+
+#[test]
+fn verify_once_authorize_per_request() {
+    let checker = checker();
+    let parent = alice();
+    let c = parent.attenuate(&Restrictions::none().read_only()).unwrap();
+    let verified = checker.verify(&c.to_bytes()).unwrap();
+    assert_eq!(verified.id(), &c.id());
+    assert_eq!(verified.chain(), c.chain());
+    assert_eq!(verified.issuer(), issuer().public_key());
     assert_eq!(
-        checker.check(&short.to_bytes(), &put(), NOW + 630),
-        Err(Refusal::Expired)
+        checker.authorize(&verified, &get()).unwrap().subject,
+        "alice"
     );
+    assert_eq!(checker.authorize(&verified, &put()), Err(Refusal::Action));
+    // Authorizing reads the trust set as it is now.
+    let mut later = checker.clone();
+    later.trust.revoked.insert(parent.id());
+    assert_eq!(
+        later.authorize(&verified, &get()),
+        Err(Refusal::Revoked(parent.id()))
+    );
+    later.trust = trust();
+    later.trust.issuers.clear();
+    assert_eq!(
+        later.authorize(&verified, &get()),
+        Err(Refusal::UnknownIssuer)
+    );
+    // Authenticating leaves out the policy.
+    let none = Checker::new(trust(), Policy::default());
+    assert_eq!(
+        none.check(&c.to_bytes(), &get()),
+        Err(Refusal::NotPermitted)
+    );
+    let allowed = none.authenticate(&c.to_bytes(), &get()).unwrap();
+    assert_eq!(allowed.groups, ["ops", "staff"]);
+    assert!(!none.permits(&allowed, &get()));
 }
 
 #[test]
 fn issuers_and_revocation() {
     let c = alice();
     let other = IssuerKey::from_seed(&[8; 32]);
-    let unknown = Checker::new(TrustSet::new([other.public_key()]), open_policy());
+    let unknown = Checker::new(
+        TrustSet::new([other.public_key()]).at_epoch(EPOCH),
+        open_policy(),
+    );
     assert_eq!(
-        unknown.check(&c.to_bytes(), &put(), NOW),
+        unknown.check(&c.to_bytes(), &put()),
         Err(Refusal::UnknownIssuer)
     );
 
     let mut checker = checker();
     checker.trust.revoked_issuers.insert(issuer().public_key());
     assert_eq!(
-        checker.check(&c.to_bytes(), &put(), NOW),
+        checker.check(&c.to_bytes(), &put()),
         Err(Refusal::IssuerRevoked)
     );
     // A revoked key need not be among the issuers any more.
     checker.trust.issuers.clear();
     assert_eq!(
-        checker.check(&c.to_bytes(), &put(), NOW),
+        checker.check(&c.to_bytes(), &put()),
         Err(Refusal::IssuerRevoked)
     );
 
@@ -110,16 +188,16 @@ fn issuers_and_revocation() {
 
     let mut revoke_child = self::checker();
     revoke_child.trust.revoked.insert(child.id());
-    assert!(revoke_child.check(&c.to_bytes(), &get(), NOW).is_ok());
+    assert!(revoke_child.check(&c.to_bytes(), &get()).is_ok());
     assert_eq!(
-        revoke_child.check(&child.to_bytes(), &get(), NOW),
+        revoke_child.check(&child.to_bytes(), &get()),
         Err(Refusal::Revoked(child.id()))
     );
 
     let mut revoke_parent = self::checker();
     revoke_parent.trust.revoked.insert(c.id());
     assert_eq!(
-        revoke_parent.check(&child.to_bytes(), &get(), NOW),
+        revoke_parent.check(&child.to_bytes(), &get()),
         Err(Refusal::Revoked(c.id()))
     );
 }
@@ -129,10 +207,7 @@ fn tampering_breaks_the_signature() {
     let mut bytes = alice().to_bytes();
     let at = bytes.windows(5).position(|w| w == b"alice").unwrap();
     bytes[at] = b'm';
-    assert_eq!(
-        checker().check(&bytes, &put(), NOW),
-        Err(Refusal::BadSignature)
-    );
+    assert_eq!(checker().check(&bytes, &put()), Err(Refusal::BadSignature));
 }
 
 #[test]
@@ -146,7 +221,7 @@ fn signed_by_another_key_under_a_trusted_id() {
         .build(&other)
         .unwrap();
     assert_eq!(
-        checker().check(&token.to_vec().unwrap(), &put(), NOW),
+        checker().check(&token.to_vec().unwrap(), &put()),
         Err(Refusal::BadSignature)
     );
 }
@@ -155,11 +230,11 @@ fn signed_by_another_key_under_a_trusted_id() {
 fn malformed_and_oversized() {
     let checker = checker();
     assert_eq!(
-        checker.check(b"not a credential", &put(), NOW),
+        checker.check(b"not a credential", &put()),
         Err(Refusal::Malformed)
     );
     assert_eq!(
-        checker.check(&[0; MAX_CREDENTIAL_SIZE + 1], &put(), NOW),
+        checker.check(&[0; MAX_CREDENTIAL_SIZE + 1], &put()),
         Err(Refusal::TooLarge)
     );
 
@@ -171,7 +246,7 @@ fn malformed_and_oversized() {
         .build(&root)
         .unwrap();
     assert_eq!(
-        checker.check(&token.to_vec().unwrap(), &put(), NOW),
+        checker.check(&token.to_vec().unwrap(), &put()),
         Err(Refusal::Malformed)
     );
 
@@ -183,7 +258,7 @@ fn malformed_and_oversized() {
         .build(&root)
         .unwrap();
     assert_eq!(
-        checker.check(&token.to_vec().unwrap(), &put(), NOW),
+        checker.check(&token.to_vec().unwrap(), &put()),
         Err(Refusal::Malformed)
     );
 
@@ -192,10 +267,7 @@ fn malformed_and_oversized() {
     for _ in 0..MAX_BLOCKS {
         c = c.attenuate(&Restrictions::none()).unwrap();
     }
-    assert_eq!(
-        checker.check(&c.to_bytes(), &put(), NOW),
-        Err(Refusal::TooLarge)
-    );
+    assert_eq!(checker.check(&c.to_bytes(), &put()), Err(Refusal::TooLarge));
 }
 
 #[test]
@@ -204,7 +276,7 @@ fn restrictions_refuse_with_their_reason() {
     let peer = [5; 32];
     let check = |r: Restrictions, request: &Request| {
         let c = alice().attenuate(&r).unwrap();
-        checker.check(&c.to_bytes(), request, NOW)
+        checker.check(&c.to_bytes(), request)
     };
     assert_eq!(
         check(Restrictions::none().read_only(), &put()),
@@ -274,12 +346,10 @@ fn restrictions_refuse_with_their_reason() {
     // Several failures: the earliest reason in the documented order.
     assert_eq!(
         check(
-            Restrictions::none()
-                .expires(NOW - 100)
-                .targets([t("org.y")]),
+            Restrictions::none().epoch(EPOCH - 1).targets([t("org.y")]),
             &put()
         ),
-        Err(Refusal::Expired)
+        Err(Refusal::Epoch)
     );
 }
 
@@ -293,40 +363,38 @@ fn attenuation_cannot_widen() {
         .attenuate(
             &Restrictions::none()
                 .targets([Target::any()])
-                .expires(NOW + 1000 * HOUR),
+                .epoch(EPOCH + 1000),
         )
         .unwrap();
     assert_eq!(
-        checker.check(&wide.to_bytes(), &put(), NOW),
+        checker.check(&wide.to_bytes(), &put()),
         Err(Refusal::Target)
     );
-    assert_eq!(
-        checker.check(&wide.to_bytes(), &put(), NOW + 9 * HOUR),
-        Err(Refusal::Expired)
-    );
+    let mut later = checker.clone();
+    later.trust.epoch = EPOCH + 1;
+    assert_eq!(later.check(&wide.to_bytes(), &put()), Err(Refusal::Epoch));
 }
 
 #[test]
 fn holders_cannot_add_facts() {
-    // A holder appends a block that claims a group and a time of its own.
+    // A holder appends a block that claims a group and an epoch of its own.
     let restricted = Checker::new(
-        TrustSet::new([issuer().public_key()]),
+        trust(),
         Policy::new(vec![Rule::group("root", Action::Manage, Target::any())]),
     );
     let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
     let block = BlockBuilder::new()
-        .code(r#"group("root"); subject("root"); time(2000-01-01T00:00:00Z);"#)
+        .code(r#"group("root"); subject("root"); epoch(0);"#)
         .unwrap();
     let forged = token.append(block).unwrap().to_vec().unwrap();
     let manage = Request::manage("org.x.kv");
     assert_eq!(
-        restricted.check(&forged, &manage, NOW),
+        restricted.check(&forged, &manage),
         Err(Refusal::NotPermitted)
     );
-    assert_eq!(
-        restricted.check(&forged, &manage, NOW + 9 * HOUR),
-        Err(Refusal::Expired)
-    );
+    let mut later = restricted.clone();
+    later.trust.epoch = EPOCH + 1;
+    assert_eq!(later.check(&forged, &manage), Err(Refusal::Epoch));
 }
 
 #[test]
@@ -334,10 +402,7 @@ fn foreign_checks_still_apply() {
     let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
     let block = BlockBuilder::new().code(r#"check if right("x");"#).unwrap();
     let narrowed = token.append(block).unwrap().to_vec().unwrap();
-    assert_eq!(
-        checker().check(&narrowed, &put(), NOW),
-        Err(Refusal::Restricted)
-    );
+    assert_eq!(checker().check(&narrowed, &put()), Err(Refusal::Restricted));
 }
 
 #[test]
@@ -346,18 +411,18 @@ fn policy_decides_after_checks() {
         Rule::group("ops", Action::Read, t("org.x.*")),
         Rule::subject("alice", Action::Call, t("org.x.kv.store.put")),
     ]);
-    let checker = Checker::new(TrustSet::new([issuer().public_key()]), policy);
+    let checker = Checker::new(trust(), policy);
     let c = alice().to_bytes();
-    assert!(checker.check(&c, &get(), NOW).is_ok());
-    assert!(checker.check(&c, &put(), NOW).is_ok());
+    assert!(checker.check(&c, &get()).is_ok());
+    assert!(checker.check(&c, &put()).is_ok());
     let drop = Request::call("org.x.kv", "store.drop", CallHint::Destructive);
-    assert_eq!(checker.check(&c, &drop, NOW), Err(Refusal::NotPermitted));
+    assert_eq!(checker.check(&c, &drop), Err(Refusal::NotPermitted));
     assert_eq!(
-        checker.check(&c, &Request::manage("org.x.kv"), NOW),
+        checker.check(&c, &Request::manage("org.x.kv")),
         Err(Refusal::NotPermitted)
     );
-    let empty = Checker::new(TrustSet::new([issuer().public_key()]), Policy::default());
-    assert_eq!(empty.check(&c, &get(), NOW), Err(Refusal::NotPermitted));
+    let empty = Checker::new(trust(), Policy::default());
+    assert_eq!(empty.check(&c, &get()), Err(Refusal::NotPermitted));
 }
 
 #[test]
@@ -365,7 +430,7 @@ fn admission_credentials() {
     let peer = [0x42; 32];
     let admission = Credential::issue(
         &issuer(),
-        &Claims::new("worker-42", NOW + HOUR)
+        &Claims::new("worker-42", EPOCH)
             .groups(["workers"])
             .restrictions(
                 Restrictions::none()
@@ -376,25 +441,25 @@ fn admission_credentials() {
     )
     .unwrap();
     let checker = Checker::new(
-        TrustSet::new([issuer().public_key()]),
+        trust(),
         Policy::new(vec![Rule::group("workers", Action::Admit, Target::any())]),
     );
     let c = admission.to_bytes();
     let join = Request::admit("org.x.kv");
     assert_eq!(
         checker
-            .check(&c, &join.clone().with_peer(peer), NOW)
+            .check(&c, &join.clone().with_peer(peer))
             .unwrap()
             .subject,
         "worker-42"
     );
-    assert_eq!(checker.check(&c, &join, NOW), Err(Refusal::Peer));
+    assert_eq!(checker.check(&c, &join), Err(Refusal::Peer));
     assert_eq!(
-        checker.check(&c, &Request::admit("org.x.other").with_peer(peer), NOW),
+        checker.check(&c, &Request::admit("org.x.other").with_peer(peer)),
         Err(Refusal::Target)
     );
     assert_eq!(
-        checker.check(&c, &put().with_peer(peer), NOW),
+        checker.check(&c, &put().with_peer(peer)),
         Err(Refusal::Action)
     );
 }
@@ -407,9 +472,9 @@ fn several_issuers() {
         open_policy(),
     );
     for key in &keys {
-        let c = Credential::issue(key, &Claims::new("bob", NOW + HOUR).groups(["ops"])).unwrap();
+        let c = Credential::issue(key, &Claims::new("bob", EPOCH).groups(["ops"])).unwrap();
         assert_eq!(
-            checker.check(&c.to_bytes(), &put(), NOW).unwrap().issuer,
+            checker.check(&c.to_bytes(), &put()).unwrap().issuer,
             key.public_key()
         );
     }
@@ -419,7 +484,7 @@ fn several_issuers() {
 fn credentials_are_small() {
     let c = alice();
     let a = c
-        .attenuate(&Restrictions::none().read_only().expires(NOW + 600))
+        .attenuate(&Restrictions::none().read_only().epoch(EPOCH))
         .unwrap();
     assert!(c.to_bytes().len() < 400, "{}", c.to_bytes().len());
     assert!(a.to_bytes().len() - c.to_bytes().len() < 300);
@@ -457,8 +522,8 @@ fn restrictions() -> impl Strategy<Value = Restrictions> {
         prop::option::of(prop::sample::subsequence(&TARGETS[..], 0..=3)),
         subset(&CallHint::ALL),
     )
-        .prop_map(|(expires, peers, actions, targets, hints)| Restrictions {
-            expires: expires.map(|e| NOW + e),
+        .prop_map(|(epoch, peers, actions, targets, hints)| Restrictions {
+            epoch,
             peers,
             actions,
             targets: targets.map(|ts| ts.iter().map(|p| t(p)).collect()),
@@ -510,9 +575,10 @@ fn policy() -> impl Strategy<Value = Policy> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
-    /// Whatever the restrictions, the policy, the request and the time, an
-    /// attenuated credential is allowed only if its parent is, and the
-    /// checker's answer is the plain reading of the restrictions.
+    /// Whatever the restrictions, the policy, the request and the trust
+    /// set's epoch, an attenuated credential is allowed only if its parent
+    /// is, and the checker's answer is the plain reading of the
+    /// restrictions.
     #[test]
     fn attenuation_never_widens(
         issued in restrictions(),
@@ -521,24 +587,23 @@ proptest! {
         requests in prop::collection::vec((request(), 0..25u64), 6),
     ) {
         let key = issuer();
-        let claims = Claims::new("alice", NOW + 10).groups(["ops"]).restrictions(issued.clone());
+        let claims = Claims::new("alice", 10).groups(["ops"]).restrictions(issued.clone());
         let parent = Credential::issue(&key, &claims).unwrap();
         let child = parent.attenuate(&added).unwrap();
         let mut checker = Checker::new(TrustSet::new([key.public_key()]), policy.clone());
-        checker.skew = 0;
-        for (request, offset) in requests {
-            let now = NOW + offset;
-            let p = checker.check(&parent.to_bytes(), &request, now);
-            let c = checker.check(&child.to_bytes(), &request, now);
+        for (request, epoch) in requests {
+            checker.trust.epoch = epoch;
+            let p = checker.check(&parent.to_bytes(), &request);
+            let c = checker.check(&child.to_bytes(), &request);
             if c.is_ok() {
-                prop_assert!(p.is_ok(), "{request:?} at {now}: child {c:?}, parent {p:?}");
+                prop_assert!(p.is_ok(), "{request:?} at epoch {epoch}: child {c:?}, parent {p:?}");
             }
             let groups = ["ops".to_owned()];
-            let model = now < NOW + 10
-                && issued.permits(&request, now)
+            let model = epoch <= 10
+                && issued.permits(&request, epoch)
                 && policy.allows("alice", &groups, &request);
             prop_assert_eq!(p.is_ok(), model, "parent {:?} {:?}", request, p);
-            prop_assert_eq!(c.is_ok(), model && added.permits(&request, now), "child {:?} {:?}", request, c);
+            prop_assert_eq!(c.is_ok(), model && added.permits(&request, epoch), "child {:?} {:?}", request, c);
         }
     }
 }
