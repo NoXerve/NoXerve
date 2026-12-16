@@ -51,11 +51,12 @@ async fn answers_are_exact_or_say_what_is_missing() {
     assert!(answer.missing.is_empty());
     assert_eq!(answer.stats, truth());
 
-    // Worker 3 is cut off and sees itself alone: it takes every reading as
-    // its own. Its part overlaps the others'; as keyed parts, each reading
-    // still counts once. Summed as statistics, they would count twice.
+    // Worker 3 is cut off. The other three declare it dead and share its
+    // readings among themselves; worker 3 declares nobody dead (it is the one
+    // cut off), so it still takes its own share. The parts overlap; as keyed
+    // parts, each reading still counts once. Summed as statistics, the
+    // overlap counts twice.
     c.net.partition(&[&[0, 1, 2], &[3]]);
-    c.until_views(&[3]).await;
     c.until_views(&[0, 1, 2]).await;
     let mut parts = Vec::new();
     for i in 0..4 {
@@ -64,7 +65,7 @@ async fn answers_are_exact_or_say_what_is_missing() {
     let keyed = aggregate::gather(parts.clone()).stats();
     assert_eq!(keyed, truth());
     let summed = Stats::reduce(parts.iter().map(Part::stats));
-    assert_eq!(summed.count, 2 * N as u64, "overlapping parts double count");
+    assert!(summed.count > N as u64, "overlapping parts double count");
 
     // A worker crashes and the others have not noticed yet: its part is
     // missing, and the answer says so.
