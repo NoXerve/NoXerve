@@ -1,0 +1,23 @@
+[package]
+name = "cargo-nox"
+description = "Build tools for NoXerve services: cargo nox pack, inspect and place"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cargo-nox"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+noxerve-pkg.workspace = true
+noxerve-placement.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
