@@ -1,8 +1,8 @@
-//! Three `lease` processes, end to end: one holds the lease; it is killed
-//! without a word; another holds the lease once the voters' promises have
-//! run out, under a larger token, and no two hold it at once. The checks
-//! use the times the processes print, from the system clock they share
-//! with this test.
+//! Three `lease` processes, end to end: one holds the lease and keeps it;
+//! it is killed without a word; another holds the lease once the voters'
+//! promises have run out, under a larger token, and no two hold it at once.
+//! The checks use the times the processes print, from the system clock they
+//! share with this test.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -18,6 +18,11 @@ const LEASE_MS: u128 = 2_000;
 /// attempt's wait before the next (half a lease), the rank's wait (a tenth
 /// of a lease per rank), the rounds, and slack for a busy machine.
 const BOUND_MS: u128 = 3_000;
+
+/// How long the holder must keep the lease, with no tenure starting or
+/// ending, before it is killed: more than two renewals, which come every
+/// third of a lease.
+const STABLE_MS: u64 = 1_500;
 
 /// A running `lease`, killed if the test fails first.
 struct Running {
@@ -83,7 +88,12 @@ impl Lines {
 
     /// Waits for a line that `pick` accepts, among those seen or to come.
     fn expect(&mut self, pick: impl Fn(usize, &str) -> bool) -> (usize, String) {
-        if let Some(found) = self.seen.iter().find(|(p, l)| pick(*p, l)) {
+        self.expect_from(0, pick)
+    }
+
+    /// As `expect`, among the lines seen from the `start`th on.
+    fn expect_from(&mut self, start: usize, pick: impl Fn(usize, &str) -> bool) -> (usize, String) {
+        if let Some(found) = self.seen[start..].iter().find(|(p, l)| pick(*p, l)) {
             return found.clone();
         }
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -122,6 +132,42 @@ fn parse(line: &str) -> Option<(&str, (u64, u64), u128)> {
     Some((kind, token, words.next()?.parse().ok()?))
 }
 
+/// The worker that holds the lease once it has kept it for [`STABLE_MS`],
+/// and its token. A holder hands the lease over to a worker that ranks
+/// earlier in the succession order and asks after it, which happens at the
+/// start, while the views fill: the first worker to ask need not rank
+/// first. The protocol does not promise that the first holder keeps the
+/// lease, only that handovers leave neither a gap nor an overlap (checked
+/// with the other tenures below), and that a holder ranked first keeps it
+/// while it is up. Every handover goes to an earlier rank, so among
+/// `workers` there are fewer than `workers`, and each spoils at most two
+/// windows.
+fn stable_holder(lines: &mut Lines, workers: usize) -> (usize, (u64, u64)) {
+    for _ in 0..2 * workers {
+        let before = lines.seen.len();
+        std::thread::sleep(Duration::from_millis(STABLE_MS));
+        lines.drain();
+        let changed = lines.seen[before..].iter().any(|(_, l)| parse(l).is_some());
+        let mut current = None;
+        for (p, l) in &lines.seen {
+            match parse(l) {
+                Some(("held", t, _)) if current.is_none_or(|(_, c)| t > c) => {
+                    current = Some((*p, t));
+                }
+                Some(("lost", t, _)) if current == Some((*p, t)) => current = None,
+                _ => {}
+            }
+        }
+        if let (false, Some(holder)) = (changed, current) {
+            return holder;
+        }
+    }
+    panic!(
+        "no worker kept the lease for {STABLE_MS} ms: {:#?}",
+        lines.seen
+    );
+}
+
 fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -143,21 +189,16 @@ fn a_new_holder_takes_over_from_a_killed_one() {
     }
 
     // One of them holds the lease, and keeps it across renewals.
-    let (h, first) = lines.expect(|_, l| l.starts_with("held "));
-    let (_, t1, _) = parse(&first).unwrap();
-    std::thread::sleep(Duration::from_millis(1_500));
-    lines.drain();
-    for (p, l) in &lines.seen {
-        if let Some(("held", t, _)) = parse(l) {
-            assert_eq!((*p, t), (h, t1), "a second tenure before the kill: {l}");
-        }
-    }
+    lines.expect(|_, l| l.starts_with("held "));
+    let (h, t1) = stable_holder(&mut lines, names.len());
 
     // Kill it without a word.
     procs[h].child.kill().unwrap();
     procs[h].child.wait().unwrap();
     let killed = now_ms();
-    let (g, next) = lines.expect(|p, l| p != h && l.starts_with("held "));
+    lines.drain();
+    let after = lines.seen.len();
+    let (g, next) = lines.expect_from(after, |p, l| p != h && l.starts_with("held "));
     let (_, t2, at2) = parse(&next).unwrap();
     assert!(t2 > t1, "{t2:?} after {t1:?}");
     assert!(at2 > killed, "a new holder before the old one died");
@@ -196,7 +237,12 @@ fn a_new_holder_takes_over_from_a_killed_one() {
         assert!(b.1 > a.1, "tokens must grow: {tenures:?}");
         assert!(b.2 >= a.3, "tenures overlap: {tenures:?}");
     }
-    assert_eq!(tenures.last().map(|x| (x.0, x.1)), Some((g, t2)));
+    // The first new holder may hand the lease over to a live worker that
+    // ranks earlier, whose attempts came later, but only to one of earlier
+    // rank each time: two survivors make at most two tenures.
+    let since: Vec<_> = tenures.iter().filter(|x| x.2 > killed).collect();
+    assert_eq!(since.first().map(|x| (x.0, x.1)), Some((g, t2)));
+    assert!(since.len() < names.len(), "{tenures:?}");
 
     // What each process printed, for people reading the test's output.
     for (p, l) in &lines.seen {
