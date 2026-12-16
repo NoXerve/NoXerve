@@ -1147,9 +1147,14 @@ name = "noxerve-cli"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "noxerve-datatype",
+ "noxerve-net",
  "noxerve-pkg",
  "noxerve-placement",
  "noxerve-runtime",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1158,6 +1163,7 @@ version = "0.1.0-dev"
 dependencies = [
  "ciborium",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1216,6 +1222,8 @@ dependencies = [
 name = "noxerve-runtime"
 version = "0.1.0-dev"
 dependencies = [
+ "bytes",
+ "ciborium",
  "noxerve-datatype",
  "noxerve-net",
  "noxerve-pkg",
