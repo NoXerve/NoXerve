@@ -1,5 +1,5 @@
 {
-  "about": "Membership verdicts (protocol section 9.2). Each case starts member 1 alone, with the default configuration, and tells it of `members`, alive at incarnation 0, in one gossip message with heartbeat 0. Then come the steps. `message`: a gossip message from `from` carrying `heartbeat` and `updates`, each [id, incarnation, status] or, for a suspicion, [id, incarnation, \"suspect\", accuser]. `beats`: `count` messages from each member of `from` in turn, each without updates and with a fresh heartbeat (one above the largest that member sent before in the case). `rounds`: that many rounds of member 1's own loop; nobody answers its probes or requests. Each step's `then` gives the events member 1 reported during the step, in order, its count of fresh heartbeats observed so far (`progress`) and whether it is degraded. `after` gives member 1's belief about each member (null: forgotten), its count of fresh heartbeats (`progress`), whether it is degraded and its own incarnation. Probe targets and helpers are chosen at random, so no case depends on an answer to a probe.",
+  "about": "Membership verdicts (protocol section 9.2). Each case starts member 1 alone, with the default configuration, and tells it of `members`, alive at incarnation 0, in one gossip message with heartbeat 0. Then come the steps. `message`: a gossip message from `from` carrying `heartbeat` and `updates`, each [id, incarnation, status] or, for a suspicion, [id, incarnation, \"suspect\", accuser]. `beats`: `count` messages from each member of `from` in turn, each without updates and with a fresh heartbeat (one above the largest that member sent before in the case). `beat_rounds`: `count` rounds of member 1's own loop, each after one such message from each member of `from`; at most one fresh heartbeat per round counts toward a verdict. `rounds`: that many rounds of member 1's own loop; nobody answers its probes or requests. Each step's `then` gives the events member 1 reported during the step, in order, its count of fresh heartbeats observed so far (`progress`) and whether it is degraded. `after` gives member 1's belief about each member (null: forgotten), its count of fresh heartbeats (`progress`), whether it is degraded and its own incarnation. Probe targets and helpers are chosen at random, so no case depends on an answer to a probe.",
   "cases": [
     {
       "after": {
@@ -147,7 +147,7 @@
       "after": {
         "degraded": false,
         "incarnation": 0,
-        "progress": 14,
+        "progress": 22,
         "statuses": {
           "2": "dead",
           "3": "alive",
@@ -167,7 +167,7 @@
         7,
         8
       ],
-      "name": "a confirmed suspicion: dead once enough fresh heartbeats came from enough members",
+      "name": "a confirmed suspicion: dead once enough rounds with fresh heartbeats passed, from enough members",
       "steps": [
         {
           "message": {
@@ -260,7 +260,20 @@
           }
         },
         {
-          "beats": {
+          "beat_rounds": {
+            "count": 8,
+            "from": [
+              6
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 20
+          }
+        },
+        {
+          "beat_rounds": {
             "count": 1,
             "from": [
               7,
@@ -269,20 +282,12 @@
           },
           "then": {
             "degraded": false,
-            "events": [],
-            "progress": 14
-          }
-        },
-        {
-          "rounds": 1,
-          "then": {
-            "degraded": false,
             "events": [
               {
                 "died": 2
               }
             ],
-            "progress": 14
+            "progress": 22
           }
         }
       ]
@@ -388,7 +393,7 @@
       "after": {
         "degraded": false,
         "incarnation": 0,
-        "progress": 19,
+        "progress": 22,
         "statuses": {
           "2": "dead",
           "3": "alive",
@@ -472,8 +477,8 @@
           }
         },
         {
-          "beats": {
-            "count": 4,
+          "beat_rounds": {
+            "count": 3,
             "from": [
               6,
               7,
@@ -483,7 +488,7 @@
           "then": {
             "degraded": false,
             "events": [],
-            "progress": 12
+            "progress": 9
           }
         },
         {
@@ -495,7 +500,7 @@
           "then": {
             "degraded": false,
             "events": [],
-            "progress": 13
+            "progress": 10
           }
         },
         {
@@ -503,12 +508,12 @@
           "then": {
             "degraded": false,
             "events": [],
-            "progress": 13
+            "progress": 10
           }
         },
         {
-          "beats": {
-            "count": 2,
+          "beat_rounds": {
+            "count": 3,
             "from": [
               6,
               7,
@@ -522,7 +527,14 @@
           }
         },
         {
-          "rounds": 1,
+          "beat_rounds": {
+            "count": 1,
+            "from": [
+              6,
+              7,
+              8
+            ]
+          },
           "then": {
             "degraded": false,
             "events": [
@@ -530,7 +542,7 @@
                 "died": 2
               }
             ],
-            "progress": 19
+            "progress": 22
           }
         }
       ]
@@ -539,7 +551,7 @@
       "after": {
         "degraded": true,
         "incarnation": 0,
-        "progress": 52,
+        "progress": 73,
         "statuses": {
           "2": "suspect",
           "3": "alive",
@@ -585,8 +597,8 @@
           }
         },
         {
-          "beats": {
-            "count": 8,
+          "beat_rounds": {
+            "count": 23,
             "from": [
               6,
               7,
@@ -596,20 +608,12 @@
           "then": {
             "degraded": false,
             "events": [],
-            "progress": 25
+            "progress": 70
           }
         },
         {
-          "rounds": 1,
-          "then": {
-            "degraded": false,
-            "events": [],
-            "progress": 25
-          }
-        },
-        {
-          "beats": {
-            "count": 9,
+          "beat_rounds": {
+            "count": 1,
             "from": [
               6,
               7,
@@ -619,7 +623,7 @@
           "then": {
             "degraded": false,
             "events": [],
-            "progress": 52
+            "progress": 73
           }
         },
         {
@@ -627,7 +631,7 @@
           "then": {
             "degraded": true,
             "events": [],
-            "progress": 52
+            "progress": 73
           }
         }
       ]
@@ -704,7 +708,7 @@
           }
         },
         {
-          "beats": {
+          "beat_rounds": {
             "count": 24,
             "from": [
               6,
@@ -712,14 +716,6 @@
               8
             ]
           },
-          "then": {
-            "degraded": false,
-            "events": [],
-            "progress": 74
-          }
-        },
-        {
-          "rounds": 1,
           "then": {
             "degraded": false,
             "events": [],
@@ -1168,8 +1164,8 @@
     "alone_misses": 3,
     "confirmations": 3,
     "degraded_rounds": 5,
-    "suspicion_heartbeats_8": 4,
-    "suspicion_heartbeats_8_unconfirmed": 24,
+    "suspicion_rounds_8": 4,
+    "suspicion_rounds_8_unconfirmed": 24,
     "tombstone_heartbeats": 240,
     "witnesses": 3
   }

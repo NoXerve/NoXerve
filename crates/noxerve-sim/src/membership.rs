@@ -22,11 +22,10 @@ pub fn rounds(d: Duration) -> f64 {
 /// The detection bound, in rounds: four rounds to the first missed probe
 /// (one for the direct phase, up to three for the helpers' nacks), the
 /// progress a confirmed suspicion waits for (a crashed member is soon
-/// confirmed by its observers), counted as one fresh heartbeat per round,
-/// then `4 × ceil(log10 n)` rounds for the verdict to reach everyone.
+/// confirmed by its observers), in rounds with others' progress, then `4 × ceil(log10 n)` rounds for the verdict to reach everyone.
 pub fn crash_bound(config: &Config, n: u64) -> f64 {
     let spread = 4.0 * (n as f64).log10().ceil();
-    4.0 + config.suspicion_heartbeats(n as usize) as f64 + spread
+    4.0 + config.suspicion_rounds(n as usize) as f64 + spread
 }
 
 /// The longest a cluster of `n` members may take to converge after the

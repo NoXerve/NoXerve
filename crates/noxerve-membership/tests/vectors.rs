@@ -92,6 +92,9 @@ enum Step {
     /// heartbeat: one above the largest that member sent before in the
     /// case.
     Beats { from: Vec<WorkerId>, count: u64 },
+    /// `count` rounds of the member's own loop, each after one message
+    /// from each of `from` with a fresh heartbeat, as in `Beats`.
+    BeatRounds { from: Vec<WorkerId>, count: u64 },
     /// `n` rounds of the member's own loop, nobody answering.
     Rounds(u64),
 }
@@ -108,6 +111,9 @@ fn step_json(s: &Step) -> Json {
             "updates": updates.iter().map(update_json).collect::<Vec<_>>(),
         } }),
         Step::Beats { from, count } => json!({ "beats": { "from": from, "count": count } }),
+        Step::BeatRounds { from, count } => {
+            json!({ "beat_rounds": { "from": from, "count": count } })
+        }
         Step::Rounds(n) => json!({ "rounds": n }),
     }
 }
@@ -126,17 +132,25 @@ fn step_of(j: &Json) -> Step {
         }
     } else if let Some(b) = j.get("beats") {
         Step::Beats {
-            from: b["from"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|x| x.as_u64().unwrap())
-                .collect(),
+            from: ids_of(&b["from"]),
+            count: b["count"].as_u64().unwrap(),
+        }
+    } else if let Some(b) = j.get("beat_rounds") {
+        Step::BeatRounds {
+            from: ids_of(&b["from"]),
             count: b["count"].as_u64().unwrap(),
         }
     } else {
         Step::Rounds(j["rounds"].as_u64().unwrap())
     }
+}
+
+fn ids_of(j: &Json) -> Vec<WorkerId> {
+    j.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap())
+        .collect()
 }
 
 struct Case {
@@ -215,6 +229,23 @@ fn run(case: &Case) -> Outcome {
                     }
                 }
             }
+            Step::BeatRounds { from, count } => {
+                for _ in 0..*count {
+                    for &id in from {
+                        let top = sent.entry(id).or_default();
+                        *top += 1;
+                        let o = m.receive(
+                            id,
+                            Message::Gossip {
+                                heartbeat: *top,
+                                gossip: vec![],
+                            },
+                        );
+                        out.extend(o.events);
+                    }
+                    out.extend(m.tick().events);
+                }
+            }
             Step::Rounds(n) => {
                 for _ in 0..*n {
                     out.extend(m.tick().events);
@@ -259,6 +290,13 @@ fn beats(from: &[WorkerId], count: u64) -> Step {
     }
 }
 
+fn beat_rounds(from: &[WorkerId], count: u64) -> Step {
+    Step::BeatRounds {
+        from: from.to_vec(),
+        count,
+    }
+}
+
 fn u(id: WorkerId, incarnation: u64, status: Status) -> Update {
     Update {
         id,
@@ -280,8 +318,8 @@ fn accuse(id: WorkerId, incarnation: u64, accuser: WorkerId) -> Update {
 fn cases() -> Vec<Case> {
     let eight: Vec<WorkerId> = (2..=8).collect();
     let c = Config::default();
-    let confirmed = c.suspicion_heartbeats(8);
-    let alone = c.suspicion_heartbeats_after(8, 0);
+    let confirmed = c.suspicion_rounds(8);
+    let alone = c.suspicion_rounds_after(8, 0);
     vec![
         Case {
             name: "a heartbeat is fresh once: repeated and older ones count nothing",
@@ -304,7 +342,7 @@ fn cases() -> Vec<Case> {
             ],
         },
         Case {
-            name: "a confirmed suspicion: dead once enough fresh heartbeats came from enough members",
+            name: "a confirmed suspicion: dead once enough rounds with fresh heartbeats passed, from enough members",
             members: eight.clone(),
             steps: vec![
                 msg(3, 0, vec![accuse(2, 0, 3)]),
@@ -313,8 +351,8 @@ fn cases() -> Vec<Case> {
                 Step::Rounds(20),
                 beats(&[6], confirmed * 3),
                 Step::Rounds(1),
-                beats(&[7, 8], 1),
-                Step::Rounds(1),
+                beat_rounds(&[6], confirmed * 2),
+                beat_rounds(&[7, 8], 1),
             ],
         },
         Case {
@@ -334,11 +372,11 @@ fn cases() -> Vec<Case> {
                 msg(3, 0, vec![accuse(2, 0, 3)]),
                 msg(4, 0, vec![accuse(2, 0, 4)]),
                 msg(5, 0, vec![accuse(2, 0, 5)]),
-                beats(&[6, 7, 8], confirmed),
+                beat_rounds(&[6, 7, 8], confirmed - 1),
                 msg(2, 9, vec![]),
                 Step::Rounds(1),
-                beats(&[6, 7, 8], confirmed / 3 + 1),
-                Step::Rounds(1),
+                beat_rounds(&[6, 7, 8], confirmed - 1),
+                beat_rounds(&[6, 7, 8], 1),
             ],
         },
         Case {
@@ -346,9 +384,8 @@ fn cases() -> Vec<Case> {
             members: eight.clone(),
             steps: vec![
                 msg(3, 1, vec![accuse(2, 0, 3)]),
-                beats(&[6, 7, 8], alone / 3),
-                Step::Rounds(1),
-                beats(&[6, 7, 8], alone / 3 + 1),
+                beat_rounds(&[6, 7, 8], alone - 1),
+                beat_rounds(&[6, 7, 8], 1),
                 Step::Rounds(30),
             ],
         },
@@ -358,8 +395,7 @@ fn cases() -> Vec<Case> {
             steps: vec![
                 msg(3, 1, vec![accuse(2, 0, 3)]),
                 msg(4, 1, vec![u(2, 1, Status::Alive)]),
-                beats(&[6, 7, 8], alone),
-                Step::Rounds(1),
+                beat_rounds(&[6, 7, 8], alone),
             ],
         },
         Case {
@@ -452,7 +488,9 @@ fn generated() -> Json {
             "heartbeat 0. Then come the steps. `message`: a gossip message from `from` carrying `heartbeat` ",
             "and `updates`, each [id, incarnation, status] or, for a suspicion, [id, incarnation, \"suspect\", ",
             "accuser]. `beats`: `count` messages from each member of `from` in turn, each without updates and ",
-            "with a fresh heartbeat (one above the largest that member sent before in the case). `rounds`: ",
+            "with a fresh heartbeat (one above the largest that member sent before in the case). `beat_rounds`: ",
+            "`count` rounds of member 1's own loop, each after one such message from each member of `from`; at ",
+            "most one fresh heartbeat per round counts toward a verdict. `rounds`: ",
             "that many rounds of member 1's own loop; nobody answers its probes or requests. Each step's ",
             "`then` gives the events member 1 reported during the step, in order, its count of fresh ",
             "heartbeats observed so far (`progress`) and whether it is degraded. `after` gives member 1's belief about each ",
@@ -461,8 +499,8 @@ fn generated() -> Json {
             "on an answer to a probe."
         ),
         "config": {
-            "suspicion_heartbeats_8": c.suspicion_heartbeats(8),
-            "suspicion_heartbeats_8_unconfirmed": c.suspicion_heartbeats_after(8, 0),
+            "suspicion_rounds_8": c.suspicion_rounds(8),
+            "suspicion_rounds_8_unconfirmed": c.suspicion_rounds_after(8, 0),
             "confirmations": c.confirmations,
             "witnesses": c.witnesses,
             "degraded_rounds": c.degraded_rounds,

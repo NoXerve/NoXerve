@@ -10,9 +10,9 @@
 //!   value. Every round, a member raises its **heartbeat** by one, and it
 //!   puts its heartbeat on every message it sends. A message whose
 //!   heartbeat is above the last one heard from its sender is a **fresh
-//!   heartbeat**: evidence that the sender made progress. Fresh heartbeats
-//!   are the unit in which a member measures how long anything took: in the
-//!   progress of the others, never in seconds.
+//!   heartbeat**: evidence that the sender made progress. A member measures
+//!   how long anything took in its own rounds in which others made such
+//!   progress, never in seconds.
 //! - **Rank probes.** Each round a member pings one other member, taken
 //!   from a shuffled round-robin list. If no ack arrives before its next
 //!   round (or within the rounds learned for the target's site), it asks
@@ -28,10 +28,12 @@
 //!   **observers**: the members ranked first for it by a fixed hash, which
 //!   probe it out of turn. A suspicion is **confirmed** once `H` members
 //!   accused the same incarnation. It turns into a **dead** verdict once a
-//!   member has observed `F'` fresh heartbeats from at least `Q` other
-//!   members while it stood: `F'` scales with `log10 n` and falls as
-//!   confirmations come in. An
-//!   unconfirmed suspect is declared dead only after two probes of the
+//!   member has run `F'` rounds, each with a fresh heartbeat from another
+//!   member, while it stood, and the fresh heartbeats came from at least
+//!   `Q` members: `F'` scales with `log10 n` and falls as confirmations
+//!   come in. At most one fresh heartbeat counts per round, so a member
+//!   that hears many messages decides no sooner than one that hears few.
+//!   An unconfirmed suspect is declared dead only after two probes of the
 //!   member's own fail as well. Hearing from the suspect starts the count
 //!   again, and the suspect refutes the suspicion by raising its
 //!   incarnation; probes sent to a suspect carry the suspicion, so it hears
@@ -140,14 +142,15 @@ pub struct Config {
     /// views too small to produce them. Default 3.
     pub confirmations: usize,
     /// The progress a confirmed suspicion waits for before its verdict, in
-    /// fresh heartbeats, is `suspicion_mult × max(1, log10 n)`. Default 4:
-    /// 8 fresh heartbeats with 100 members, 12 with 1000.
+    /// rounds of this member with a fresh heartbeat from another member,
+    /// is `suspicion_mult × max(1, log10 n)`. Default 4: 8 rounds with 100
+    /// members, 12 with 1000.
     pub suspicion_mult: u32,
     /// A suspicion nobody confirms waits `suspicion_max_mult` times as long.
     /// In between, the wait falls logarithmically with the confirmations.
     /// Default 6.
     pub suspicion_max_mult: u32,
-    /// The fresh heartbeats a verdict waits for must come from at least
+    /// The fresh heartbeats counted toward a verdict must come from at least
     /// this many distinct members other than the suspect (`Q`). Fewer are
     /// needed in views too small to provide them. Default 3.
     pub witnesses: usize,
@@ -246,17 +249,18 @@ impl Config {
         }
     }
 
-    /// The fresh heartbeats a fully confirmed suspicion waits for, in a
-    /// view of `n` members.
-    pub fn suspicion_heartbeats(&self, n: usize) -> u64 {
+    /// The rounds with others' progress a fully confirmed suspicion waits
+    /// for, in a view of `n` members.
+    pub fn suspicion_rounds(&self, n: usize) -> u64 {
         let units = self.suspicion_mult as f64 * (n.max(1) as f64).log10().max(1.0);
         (units.ceil() as u64).max(1)
     }
 
-    /// The fresh heartbeats a suspicion waits for after `confirmations`
-    /// accusers besides the first, in a view of `n` members.
-    pub fn suspicion_heartbeats_after(&self, n: usize, confirmations: usize) -> u64 {
-        let min = self.suspicion_heartbeats(n);
+    /// The rounds with others' progress a suspicion waits for after
+    /// `confirmations` accusers besides the first, in a view of `n`
+    /// members.
+    pub fn suspicion_rounds_after(&self, n: usize, confirmations: usize) -> u64 {
+        let min = self.suspicion_rounds(n);
         let max = min * u64::from(self.suspicion_max_mult.max(1));
         let k = self.confirmations_in(n).saturating_sub(1);
         if k == 0 || confirmations >= k {
@@ -404,10 +408,14 @@ impl Record {
 #[derive(Clone, Debug, Default)]
 struct Suspicion {
     accusers: BTreeSet<WorkerId>,
-    /// Fresh heartbeats from members other than the suspect (or this
-    /// member's own rounds, in a view too small for witnesses) since the
-    /// suspicion started, or since the suspect was last heard.
+    /// The rounds of this member in which a fresh heartbeat came from a
+    /// member other than the suspect (or all its rounds, in a view too
+    /// small for witnesses), since the suspicion started or since the
+    /// suspect was last heard.
     progress: u64,
+    /// A fresh heartbeat from another member already counted in this
+    /// round.
+    counted: bool,
     /// Distinct members those heartbeats came from, up to `witnesses`.
     witnesses: BTreeSet<WorkerId>,
     /// The progress is enough but the suspicion is unconfirmed: this
@@ -421,6 +429,7 @@ impl Suspicion {
     /// The suspect was heard from: the count starts again.
     fn restart(&mut self) {
         self.progress = 0;
+        self.counted = false;
         self.witnesses.clear();
         self.checking = false;
         self.failed_checks = 0;
@@ -1010,6 +1019,9 @@ impl Membership {
             for id in suspects {
                 self.verdict(id);
             }
+            for s in self.suspects.values_mut() {
+                s.counted = false;
+            }
             self.run_probes();
             self.start_probes();
             if self.round >= self.next_sync {
@@ -1387,7 +1399,10 @@ impl Membership {
                 s.restart();
                 continue;
             }
-            s.progress += 1;
+            if !s.counted {
+                s.progress += 1;
+                s.counted = true;
+            }
             if s.witnesses.len() < q {
                 s.witnesses.insert(from);
             }
@@ -1518,6 +1533,13 @@ impl Membership {
                 .count()
         });
         self.adjust_health((missing as i32).max(1));
+        // A check of an unconfirmed suspect that ended inconclusive is
+        // tried again: the verdict waits for a check that concludes.
+        if self.suspects.get(&p.target).is_some_and(|s| s.checking)
+            && !self.urgent.contains(&p.target)
+        {
+            self.urgent.push_back(p.target);
+        }
     }
 
     /// The target of probe `seq` answered, or was heard from.
@@ -1988,7 +2010,7 @@ impl Membership {
             return;
         }
         let confirmations = s.accusers.len().saturating_sub(1);
-        if s.progress < self.config.suspicion_heartbeats_after(n, confirmations) {
+        if s.progress < self.config.suspicion_rounds_after(n, confirmations) {
             return;
         }
         if s.accusers.len() >= self.config.confirmations_in(n) {
@@ -2652,7 +2674,7 @@ mod tests {
     fn a_confirmed_suspicion_waits_for_the_others_progress() {
         let mut m = with_members(2..=8);
         let n = m.len();
-        let need = m.config().suspicion_heartbeats(n);
+        let need = m.config().suspicion_rounds(n);
         assert_eq!(m.config().confirmations_in(n), 3);
         // Three accusers of 2's incarnation 0.
         for accuser in [3, 4, 5] {
@@ -2666,24 +2688,25 @@ mod tests {
         // However many rounds pass, without others' progress no verdict.
         let events = drive(&mut m, 50, |_, _| vec![]);
         assert!(!events.contains(&Event::Died(2)));
-        // Many fresh heartbeats from one member are not enough: they must
-        // come from `witnesses` members.
+        // Many rounds with fresh heartbeats from one member are not
+        // enough: they must come from `witnesses` members.
         for beat in 1..=need * 3 {
             m.receive(6, gossip(beat, vec![]));
+            assert!(!m.tick().events.contains(&Event::Died(2)));
         }
-        assert!(!m.tick().events.contains(&Event::Died(2)));
         // Hearing from the suspect starts the count again.
-        m.receive(7, gossip(1, vec![]));
         m.receive(2, gossip(1, vec![]));
-        m.receive(8, gossip(1, vec![]));
+        assert!(!m.tick().events.contains(&Event::Died(2)));
+        // Many fresh heartbeats from three members in one round count once.
+        for beat in 1..=need * 3 {
+            m.receive(6 + beat % 3, gossip(1_000 + beat, vec![]));
+        }
         assert!(!m.tick().events.contains(&Event::Died(2)));
         for beat in 2..need {
-            m.receive(6 + beat % 3, gossip(100 + beat, vec![]));
+            m.receive(6 + beat % 3, gossip(2_000 + beat, vec![]));
+            assert!(!m.tick().events.contains(&Event::Died(2)));
         }
-        assert!(!m.tick().events.contains(&Event::Died(2)));
-        m.receive(6, gossip(1_000, vec![]));
-        m.receive(7, gossip(1_000, vec![]));
-        m.receive(8, gossip(1_000, vec![]));
+        m.receive(6, gossip(3_000, vec![]));
         let out = m.tick();
         assert!(out.events.contains(&Event::Died(2)), "{:?}", out.events);
     }
@@ -2692,27 +2715,20 @@ mod tests {
     fn an_unconfirmed_suspicion_waits_longer_and_checks_first() {
         let c = Config::default();
         let n = 8;
-        assert!(c.suspicion_heartbeats_after(n, 0) > c.suspicion_heartbeats_after(n, 1));
-        assert!(c.suspicion_heartbeats_after(n, 1) > c.suspicion_heartbeats_after(n, 2));
-        assert_eq!(
-            c.suspicion_heartbeats_after(n, 2),
-            c.suspicion_heartbeats(n)
-        );
+        assert!(c.suspicion_rounds_after(n, 0) > c.suspicion_rounds_after(n, 1));
+        assert!(c.suspicion_rounds_after(n, 1) > c.suspicion_rounds_after(n, 2));
+        assert_eq!(c.suspicion_rounds_after(n, 2), c.suspicion_rounds(n));
         let mut m = with_members(2..=8);
         let u = Update {
             accuser: Some(3),
             ..with(alive(2, 0), Status::Suspect)
         };
         m.receive(3, gossip(0, vec![u]));
-        let wait = c.suspicion_heartbeats_after(n, 0);
-        for beat in 1..=wait {
-            for id in 6..=8 {
-                m.receive(id, gossip(beat, vec![]));
-            }
-        }
-        // Enough progress, but one accuser: this member probes 2 itself.
+        let wait = c.suspicion_rounds_after(n, 0);
+        // Every round brings fresh heartbeats from 6, 7 and 8; everyone
+        // but 2 answers, and helpers nack the probes of 2.
         let mut probed = 0;
-        let events = drive(&mut m, 12, |round, o| match o.message {
+        let mut answer = |round: u64, o: &Outgoing| match o.message {
             Message::Ping { target: 2, .. } => {
                 probed += 1;
                 vec![]
@@ -2720,9 +2736,24 @@ mod tests {
             Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
             Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, seq))],
             _ => vec![],
-        });
+        };
+        let mut died = None;
+        for round in 1..=wait + 12 {
+            for id in 6..=8 {
+                m.receive(id, gossip(10_000 + round, vec![]));
+            }
+            if drive(&mut m, 1, &mut answer).contains(&Event::Died(2)) {
+                died = Some(round);
+                break;
+            }
+        }
+        // This member's own probes of 2 miss too, so it accuses 2 as well:
+        // two accusers, not the three that confirm. The verdict waits for
+        // the longer wait, and this member probed 2 itself before it.
+        let died = died.expect("a verdict");
+        assert!(died > c.suspicion_rounds_after(n, 1), "{died} rounds");
+        assert!(wait > c.suspicion_rounds_after(n, 1));
         assert!(probed >= 2, "{probed}");
-        assert!(events.contains(&Event::Died(2)), "{events:?}");
     }
 
     #[test]
@@ -2950,9 +2981,9 @@ mod tests {
     #[test]
     fn bounds_grow_with_log_n() {
         let c = Config::default();
-        assert_eq!(c.suspicion_heartbeats(5), 4);
-        assert_eq!(c.suspicion_heartbeats(1000), 12);
-        assert_eq!(c.suspicion_heartbeats_after(1000, 0), 72);
+        assert_eq!(c.suspicion_rounds(5), 4);
+        assert_eq!(c.suspicion_rounds(1000), 12);
+        assert_eq!(c.suspicion_rounds_after(1000, 0), 72);
         assert_eq!(c.retransmit_limit(50), 8);
         assert_eq!(c.retransmit_limit(1000), 16);
         assert_eq!(c.sync_rounds_for(10), 30);

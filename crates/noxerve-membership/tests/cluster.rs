@@ -71,12 +71,12 @@ fn fifty_members_converge_from_joins_through_random_members() {
 /// The detection bound the tests hold the protocol to, in rounds: four
 /// rounds to the first missed probe (one for the direct phase, up to three
 /// for the helpers' nacks), the progress a confirmed suspicion waits for
-/// (a crashed member is soon confirmed by its observers), counted as one
-/// fresh heartbeat per round, then `4 × ceil(log10 n)` rounds for the
+/// (a crashed member is soon confirmed by its observers), in rounds with
+/// others' progress, then `4 × ceil(log10 n)` rounds for the
 /// verdict to reach everyone.
 fn detection_bound(n: usize) -> Duration {
     let spread = 4.0 * (n as f64).log10().ceil();
-    let wait = Config::default().suspicion_heartbeats(n) as f64;
+    let wait = Config::default().suspicion_rounds(n) as f64;
     rounds(4.0 + wait + spread)
 }
 
