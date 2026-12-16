@@ -1,0 +1,444 @@
+//! Issuing and attenuating credentials.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+use biscuit_auth::builder::{Algorithm, BlockBuilder, Term};
+use biscuit_auth::datalog::SymbolTable;
+use biscuit_auth::{Biscuit, PrivateKey, UnverifiedBiscuit};
+
+use crate::target::Form;
+use crate::{Action, CallHint, Error, Target};
+
+/// The root key id of credentials signed by an issuer key: the first four
+/// bytes of the 32-byte Ed25519 public key, read as a big-endian integer.
+pub fn key_id(public_key: &[u8; 32]) -> u32 {
+    u32::from_be_bytes([public_key[0], public_key[1], public_key[2], public_key[3]])
+}
+
+/// An issuer's Ed25519 signing key. Its public key goes in the trust set.
+pub struct IssuerKey(PrivateKey);
+
+impl IssuerKey {
+    /// A fresh key from the operating system's secure random source.
+    pub fn generate() -> Self {
+        IssuerKey(PrivateKey::new_with_algorithm(Algorithm::Ed25519))
+    }
+
+    /// The key with this 32-byte Ed25519 secret (the RFC 8032 seed).
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        IssuerKey(PrivateKey::from_bytes(seed, Algorithm::Ed25519).expect("32 bytes"))
+    }
+
+    /// Reads an Ed25519 key from a PKCS#8 document in DER form, such as a
+    /// peer key file.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
+        PrivateKey::from_private_key_der_with_algorithm(der, Algorithm::Ed25519)
+            .map(IssuerKey)
+            .map_err(|e| Error::Format(e.to_string()))
+    }
+
+    /// The 32-byte Ed25519 public key.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.0
+            .public()
+            .to_bytes()
+            .try_into()
+            .expect("an Ed25519 public key is 32 bytes")
+    }
+}
+
+impl fmt::Debug for IssuerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuerKey")
+            .field("public_key", &Hex(&self.public_key()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// A credential id: the revocation identifier of a credential's last block,
+/// which for Ed25519 is that block's 64-byte signature.
+///
+/// Revoking it refuses the credential and every credential derived from it,
+/// but not the credential it was derived from.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CredentialId(pub Vec<u8>);
+
+impl fmt::Display for CredentialId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Hex(&self.0).fmt(f)
+    }
+}
+
+impl fmt::Debug for CredentialId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CredentialId({self})")
+    }
+}
+
+struct Hex<'a>(&'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl fmt::Debug for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Limits on what a credential allows. Each field that is set narrows it;
+/// a field that is not set leaves it as it is. An empty set allows nothing.
+///
+/// The issuer can set restrictions when it issues a credential, and any
+/// holder can add more by attenuating it. A request must pass the
+/// restrictions of every block.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Restrictions {
+    /// Valid only before this time, in seconds since the Unix epoch.
+    pub expires: Option<u64>,
+    /// Only for requests from these peer IDs (section 2.2 of the protocol).
+    pub peers: Option<BTreeSet<[u8; 32]>>,
+    /// Only for these actions. `read` allows read-only calls.
+    pub actions: Option<BTreeSet<Action>>,
+    /// Only for requests that one of these patterns matches.
+    pub targets: Option<BTreeSet<Target>>,
+    /// Only for calls of functions with one of these hints.
+    pub hints: Option<BTreeSet<CallHint>>,
+}
+
+impl Restrictions {
+    /// No restriction.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Valid only before `time`.
+    pub fn expires(mut self, time: u64) -> Self {
+        self.expires = Some(time);
+        self
+    }
+
+    /// Only from these peers.
+    pub fn peers(mut self, peers: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        self.peers = Some(peers.into_iter().collect());
+        self
+    }
+
+    /// Only these actions.
+    pub fn actions(mut self, actions: impl IntoIterator<Item = Action>) -> Self {
+        self.actions = Some(actions.into_iter().collect());
+        self
+    }
+
+    /// Only these targets.
+    pub fn targets(mut self, targets: impl IntoIterator<Item = Target>) -> Self {
+        self.targets = Some(targets.into_iter().collect());
+        self
+    }
+
+    /// Only calls with these hints.
+    pub fn hints(mut self, hints: impl IntoIterator<Item = CallHint>) -> Self {
+        self.hints = Some(hints.into_iter().collect());
+        self
+    }
+
+    /// Only read-only calls.
+    pub fn read_only(self) -> Self {
+        self.actions([Action::Read])
+    }
+
+    /// Whether these restrictions alone let `request` through at `time`
+    /// (the checker's clock less the skew allowance). This is what the
+    /// block's Datalog checks compute; the checker runs those.
+    pub fn permits(&self, request: &crate::Request, time: u64) -> bool {
+        let full = request.full_name();
+        self.expires.is_none_or(|e| time < e)
+            && self
+                .peers
+                .as_ref()
+                .is_none_or(|p| request.peer().is_some_and(|x| p.contains(x)))
+            && self
+                .actions
+                .as_ref()
+                .is_none_or(|a| request.actions().iter().any(|x| a.contains(x)))
+            && self
+                .targets
+                .as_ref()
+                .is_none_or(|t| t.iter().any(|t| t.matches(request.service(), &full)))
+            && self
+                .hints
+                .as_ref()
+                .is_none_or(|h| request.hint().is_some_and(|x| h.contains(&x)))
+    }
+}
+
+/// What an issuer says about a credential's holder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claims {
+    /// Who the holder is: a user, a machine or an AI agent, or for an
+    /// admission credential a worker.
+    pub subject: String,
+    /// The groups the holder is in.
+    pub groups: BTreeSet<String>,
+    /// Valid only before this time, in seconds since the Unix epoch.
+    pub expires: u64,
+    /// Further limits.
+    pub restrictions: Restrictions,
+}
+
+impl Claims {
+    /// Claims for `subject`, valid before `expires`, with no groups and no
+    /// restrictions.
+    pub fn new(subject: &str, expires: u64) -> Self {
+        Claims {
+            subject: subject.to_owned(),
+            groups: BTreeSet::new(),
+            expires,
+            restrictions: Restrictions::none(),
+        }
+    }
+
+    /// The same claims with the holder in these groups.
+    pub fn groups<S: AsRef<str>>(mut self, groups: impl IntoIterator<Item = S>) -> Self {
+        self.groups = groups.into_iter().map(|g| g.as_ref().to_owned()).collect();
+        self
+    }
+
+    /// The same claims with these restrictions.
+    pub fn restrictions(mut self, restrictions: Restrictions) -> Self {
+        self.restrictions = restrictions;
+        self
+    }
+}
+
+/// Datalog source with its parameters, so that no value is ever spliced
+/// into the source text.
+#[derive(Default)]
+pub(crate) struct Code {
+    pub(crate) source: String,
+    pub(crate) params: HashMap<String, Term>,
+}
+
+impl Code {
+    pub(crate) fn param(&mut self, term: Term) -> String {
+        let name = format!("p{}", self.params.len());
+        self.params.insert(name.clone(), term);
+        format!("{{{name}}}")
+    }
+
+    fn line(&mut self, line: String) {
+        self.source.push_str(&line);
+        self.source.push_str(";\n");
+    }
+
+    /// `check if a or b or ...`; with no alternative, a check on
+    /// `predicate` that never holds.
+    fn check_any(&mut self, predicate: &str, alternatives: Vec<String>) {
+        if alternatives.is_empty() {
+            self.line(format!("check if {predicate}($x), false"));
+        } else {
+            self.line(format!("check if {}", alternatives.join(" or ")));
+        }
+    }
+
+    fn expiry(&mut self, time: u64) {
+        let p = self.param(Term::Date(time));
+        self.line(format!("check if time($t), $t < {p}"));
+    }
+
+    fn restrictions(&mut self, r: &Restrictions) {
+        if let Some(time) = r.expires {
+            self.expiry(time);
+        }
+        if let Some(peers) = &r.peers {
+            let alts = peers
+                .iter()
+                .map(|p| format!("peer({})", self.param(Term::Bytes(p.to_vec()))))
+                .collect();
+            self.check_any("peer", alts);
+        }
+        if let Some(actions) = &r.actions {
+            let alts = actions
+                .iter()
+                .map(|a| format!("action({})", self.param(Term::Str(a.as_str().into()))))
+                .collect();
+            self.check_any("action", alts);
+        }
+        if let Some(targets) = &r.targets
+            && !targets.iter().any(|t| t.form() == Form::Any)
+        {
+            let mut alts = Vec::new();
+            for t in targets {
+                match t.form() {
+                    Form::Any => unreachable!("handled above"),
+                    Form::Exact(name) => {
+                        alts.push(format!("service({})", self.param(Term::Str(name.into()))));
+                        alts.push(format!("name({})", self.param(Term::Str(name.into()))));
+                    }
+                    Form::Prefix(prefix) => {
+                        let p = self.param(Term::Str(prefix.into()));
+                        alts.push(format!("name($n), $n.starts_with({p})"));
+                    }
+                }
+            }
+            self.check_any("name", alts);
+        }
+        if let Some(hints) = &r.hints {
+            let alts = hints
+                .iter()
+                .map(|h| format!("hint({})", self.param(Term::Str(h.as_str().into()))))
+                .collect();
+            self.check_any("hint", alts);
+        }
+    }
+
+    fn block(self) -> Result<BlockBuilder, Error> {
+        BlockBuilder::new()
+            .code_with_params(&self.source, self.params, HashMap::new())
+            .map_err(|e| Error::Format(e.to_string()))
+    }
+}
+
+/// A caller credential: a Biscuit token whose authority block an issuer
+/// signed, followed by any attenuation blocks its holders added.
+///
+/// Parsing a credential does not check it; [`crate::Checker::check`] does.
+#[derive(Clone)]
+pub struct Credential(UnverifiedBiscuit);
+
+impl Credential {
+    /// Issues a credential, signed by `issuer`.
+    pub fn issue(issuer: &IssuerKey, claims: &Claims) -> Result<Self, Error> {
+        Self::issue_with(
+            issuer,
+            claims,
+            &PrivateKey::new_with_algorithm(Algorithm::Ed25519),
+        )
+    }
+
+    /// Issues a credential whose next key (the key that signs the first
+    /// attenuation block) is the Ed25519 key with secret `next_key`. Only
+    /// for reproducible test vectors: [`Credential::issue`] draws a fresh
+    /// one.
+    pub fn issue_with_next_key(
+        issuer: &IssuerKey,
+        claims: &Claims,
+        next_key: &[u8; 32],
+    ) -> Result<Self, Error> {
+        let next = PrivateKey::from_bytes(next_key, Algorithm::Ed25519).expect("32 bytes");
+        Self::issue_with(issuer, claims, &next)
+    }
+
+    fn issue_with(issuer: &IssuerKey, claims: &Claims, next: &PrivateKey) -> Result<Self, Error> {
+        if claims.subject.is_empty() || claims.groups.iter().any(String::is_empty) {
+            return Err(Error::InvalidName(String::new()));
+        }
+        let mut code = Code::default();
+        let s = code.param(Term::Str(claims.subject.clone()));
+        code.line(format!("subject({s})"));
+        for g in &claims.groups {
+            let g = code.param(Term::Str(g.clone()));
+            code.line(format!("group({g})"));
+        }
+        code.expiry(claims.expires);
+        code.restrictions(&claims.restrictions);
+        let token = Biscuit::builder()
+            .merge(code.block()?)
+            .root_key_id(key_id(&issuer.public_key()))
+            .build_with_key_pair(&issuer.0, SymbolTable::default(), next)
+            .map_err(|e| Error::Format(e.to_string()))?;
+        let bytes = token.to_vec().map_err(|e| Error::Format(e.to_string()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Parses a credential without checking it, for example to attenuate it.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        UnverifiedBiscuit::from(bytes)
+            .map(Credential)
+            .map_err(|e| Error::Format(e.to_string()))
+    }
+
+    /// The credential's bytes: what a caller sends.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.0.to_vec().expect("a parsed credential serializes")
+    }
+
+    /// A weaker credential: this one with `restrictions` added. Any holder
+    /// can do this, offline. The result allows at most what this one allows.
+    pub fn attenuate(&self, restrictions: &Restrictions) -> Result<Self, Error> {
+        self.attenuate_with(
+            restrictions,
+            &PrivateKey::new_with_algorithm(Algorithm::Ed25519),
+        )
+    }
+
+    /// [`Credential::attenuate`] with a given next key, for reproducible test
+    /// vectors only.
+    pub fn attenuate_with_next_key(
+        &self,
+        restrictions: &Restrictions,
+        next_key: &[u8; 32],
+    ) -> Result<Self, Error> {
+        let next = PrivateKey::from_bytes(next_key, Algorithm::Ed25519).expect("32 bytes");
+        self.attenuate_with(restrictions, &next)
+    }
+
+    fn attenuate_with(
+        &self,
+        restrictions: &Restrictions,
+        next: &PrivateKey,
+    ) -> Result<Self, Error> {
+        let mut code = Code::default();
+        code.restrictions(restrictions);
+        self.0
+            .append_with_key(next, code.block()?)
+            .map(Credential)
+            .map_err(|e| Error::Format(e.to_string()))
+    }
+
+    /// The credential's id: the revocation identifier of its last block.
+    pub fn id(&self) -> CredentialId {
+        self.chain().pop().expect("a credential has a block")
+    }
+
+    /// The ids of this credential and of every credential it was derived
+    /// from, the issued one first.
+    pub fn chain(&self) -> Vec<CredentialId> {
+        let mut ids = self.0.revocation_identifiers();
+        ids.truncate(self.blocks());
+        ids.into_iter().map(CredentialId).collect()
+    }
+
+    /// The number of blocks: 1 for an issued credential, plus one per
+    /// attenuation.
+    pub fn blocks(&self) -> usize {
+        self.0.block_count()
+    }
+
+    /// The root key id, naming the issuer key that signed it.
+    pub fn key_id(&self) -> Option<u32> {
+        self.0.root_key_id()
+    }
+
+    /// The Datalog source of block `index`, for inspection.
+    pub fn block_source(&self, index: usize) -> Option<String> {
+        self.0.print_block_source(index).ok()
+    }
+
+    pub(crate) fn token(&self) -> &UnverifiedBiscuit {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credential")
+            .field("id", &self.id())
+            .field("blocks", &self.blocks())
+            .finish_non_exhaustive()
+    }
+}

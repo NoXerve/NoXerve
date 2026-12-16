@@ -31,7 +31,8 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Sessions held by other workers (today a session is returned only to a client connected directly to its worker)
 - [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `pack`, `install` and the runtime's linker enforce the boundary
 - [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
-- [ ] Caller credentials on every call: the runtime checks signature, expiry and permissions locally against the deployment's trust set (issued by whichever identity service the deployment runs)
+- [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
+- [ ] Caller credentials on every call: the runtime carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
 - [ ] Client library for activities (Rust first): connect to any worker of a service, call it, hold callables and sessions
 
 ## M2: many nodes

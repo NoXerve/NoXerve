@@ -30,6 +30,17 @@ Inside that boundary:
 - **Caller proof from the kernel.** A program that talks to its local runtime through a client library is identified by the operating system (the peer credentials of the local socket), never by anything it sends or its environment.
 - **Sandboxed by the operating system.** Native programs started through the kernel `exec` interface get only their declared files, devices, limits and outbound reach.
 
+## Caller credentials
+
+- **Who a caller is.** A caller (a person, a machine, an AI agent or a worker) presents a credential that a service issued, for example [NoxIdentity](https://github.com/NoXerve/NoxIdentity). NoXerve defines the format and the check; the issuing service decides who the users are and publishes the policy.
+- **Checked offline, with public keys.** A credential is a Biscuit token signed by an issuer key in the deployment's trust set. The runtime library checks the signature, the expiry with a stated clock skew allowance, the revocations, the credential's restrictions and the policy locally, with no call to the issuer. Checkers hold public keys only, so no checker can issue credentials.
+- **Delegation only narrows.** Any holder can add a block of restrictions offline: services and functions, actions, call hints, peers, an earlier expiry. The check does not trust facts in added blocks, so a holder cannot add a group or extend the expiry.
+- **Revocation.** Credentials are short-lived. The trust set lists revoked credential ids and revoked issuer keys; a runtime refuses them as soon as its copy of the trust set has the change. Revoking a credential also revokes every credential derived from it.
+- **Bearer tokens.** Whoever holds a credential can present it. A credential bound to peer IDs is accepted only from those workers; admission credentials are bound to the joining worker's peer ID.
+- **Checks on calls (planned).** Runtimes do not yet carry credentials on calls or check them, and links and membership do not yet ask for admission credentials.
+
+The format and the check are specified in [protocol.md](protocol.md), section 15.
+
 ## Destructive calls (planned)
 
 A call marked `destructive` in its service's call hints needs the user's answer, given outside the call itself (in the shell, or the AI tool's own confirmation), never a `confirm` flag that the caller sets.

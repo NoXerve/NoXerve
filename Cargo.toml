@@ -14,6 +14,7 @@ authors = ["The NoXerve Authors"]
 
 [workspace.dependencies]
 noxerve-net = { path = "crates/noxerve-net" }
+noxerve-credential = { path = "crates/noxerve-credential" }
 noxerve-datatype = { path = "crates/noxerve-datatype" }
 noxerve-membership = { path = "crates/noxerve-membership" }
 noxerve-pkg = { path = "crates/noxerve-pkg" }
