@@ -125,3 +125,21 @@ Patterns are composed from the primitives above. They add no new mechanism, so a
 - **Properties:** activities join by opening a session; the room survives any worker, because its state is shared state; when its worker goes, an activity reconnects to another.
 - **Terms:** *room*, *participant*.
 - **How it works:** a session per activity, a `map` for the room's state, and [broadcast](#group-and-broadcast) to tell participants on other workers. An SDK helper (planned).
+
+# User mode and kernel mode
+
+Every primitive above is a **user primitive**: every service gets it, and it reaches only the service's own interfaces, workers, group and state. Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
+
+**Kernel primitives** reach across services or into the platform. Root grants them to a few services ([kernel mode](architecture.md#kernel-mode-and-user-mode-planned)); the rest of the deployment never sees them.
+
+| Kernel primitive | Allows | Used by |
+|---|---|---|
+| **Process** | starting, stopping and watching any worker process on its node | the init service |
+| **Deployment** | changing the desired state and installing packages into nodes' stores | a service manager |
+| **Any-service call** | describing and calling any service by name, on behalf of a user | shells, gateways, AI tools |
+| **Introspection** | reading any service's view, the routing table and link statistics; sending frames on a link directly | monitoring, debugging, a service manager |
+| **Shared memory** | mapping zero-copy memory regions with other worker processes on its node | file and data services |
+| **Privilege** | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service |
+| **Resource control** | setting other workers' limits and priority; skipping per-call metering for itself; shipping ahead-of-time code | a service manager, services on hot paths |
+
+No kernel primitive adds a center. Process, shared memory and resource control act only on their own node. Deployment and privilege change the deployment only through quorum-replicated state, so no single worker holds that power alone. All kernel primitives are planned.
