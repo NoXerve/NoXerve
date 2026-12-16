@@ -22,26 +22,50 @@ pub(crate) fn epoch_term(epoch: u64) -> i64 {
     i64::try_from(epoch).unwrap_or(i64::MAX)
 }
 
-/// An issuer's Ed25519 signing key. Its public key goes in the trust set.
-pub struct IssuerKey(PrivateKey);
+/// An Ed25519 signing key. The deployment's trust set names each public key
+/// in one role: an issuer key signs credentials (this crate); a publisher
+/// key signs packages, and a revocation key signs package revocation lists
+/// (`noxerve-pkg`). A key is trusted only in the roles it is listed in.
+pub struct SigningKey(PrivateKey);
 
-impl IssuerKey {
+/// An issuer's signing key. Its public key goes in the trust set.
+pub type IssuerKey = SigningKey;
+
+impl SigningKey {
     /// A fresh key from the operating system's secure random source.
     pub fn generate() -> Self {
-        IssuerKey(PrivateKey::new_with_algorithm(Algorithm::Ed25519))
+        SigningKey(PrivateKey::new_with_algorithm(Algorithm::Ed25519))
     }
 
     /// The key with this 32-byte Ed25519 secret (the RFC 8032 seed).
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        IssuerKey(PrivateKey::from_bytes(seed, Algorithm::Ed25519).expect("32 bytes"))
+        SigningKey(PrivateKey::from_bytes(seed, Algorithm::Ed25519).expect("32 bytes"))
     }
 
     /// Reads an Ed25519 key from a PKCS#8 document in DER form, such as a
     /// peer key file.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
         PrivateKey::from_private_key_der_with_algorithm(der, Algorithm::Ed25519)
-            .map(IssuerKey)
+            .map(SigningKey)
             .map_err(|e| Error::Format(e.to_string()))
+    }
+
+    /// Reads an Ed25519 key from a PKCS#8 document in PEM form
+    /// (`-----BEGIN PRIVATE KEY-----`), as [`SigningKey::to_pkcs8_pem`]
+    /// writes it.
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
+        PrivateKey::from_private_key_pem_with_algorithm(pem, Algorithm::Ed25519)
+            .map(SigningKey)
+            .map_err(|e| Error::Format(e.to_string()))
+    }
+
+    /// The key as a PKCS#8 document in PEM form, for a key file. It holds
+    /// the secret: whoever reads it can sign.
+    pub fn to_pkcs8_pem(&self) -> String {
+        self.0
+            .to_private_key_pem()
+            .expect("an Ed25519 key encodes as PKCS#8")
+            .to_string()
     }
 
     /// The 32-byte Ed25519 public key.
@@ -52,14 +76,40 @@ impl IssuerKey {
             .try_into()
             .expect("an Ed25519 public key is 32 bytes")
     }
+
+    /// The pure Ed25519 signature (RFC 8032, section 5.1.6) of `message`.
+    /// Signatures are deterministic: the same key and message give the same
+    /// bytes.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        let signature = self.0.sign(message).expect("Ed25519 signing does not fail");
+        signature
+            .to_bytes()
+            .try_into()
+            .expect("an Ed25519 signature is 64 bytes")
+    }
 }
 
-impl fmt::Debug for IssuerKey {
+impl fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IssuerKey")
+        f.debug_struct("SigningKey")
             .field("public_key", &Hex(&self.public_key()))
             .finish_non_exhaustive()
     }
+}
+
+/// Whether `signature` is a valid Ed25519 signature of `message` by
+/// `public_key`, under the strict rules: the signature's `S` is below the
+/// group order, and neither the public key nor the signature's `R` is a
+/// point of small order. Such keys and signatures are refused, so that one
+/// signature cannot verify for several messages or keys.
+pub fn verify_signature(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let Ok(key) = biscuit_auth::PublicKey::from_bytes(public_key, Algorithm::Ed25519) else {
+        return false;
+    };
+    let Ok(signature) = biscuit_auth::Signature::from_bytes(signature) else {
+        return false;
+    };
+    key.verify_signature(message, &signature).is_ok()
 }
 
 /// A credential id: the revocation identifier of a credential's last block,

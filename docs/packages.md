@@ -10,7 +10,9 @@ service.wasm     the WebAssembly component (path configurable in the manifest)
 assets/...       optional read-only files
 ```
 
-The archive is a tar stream compressed with zstd (level 19). Packing is **reproducible**: entries are sorted, and timestamps, owners and permissions are normalized, so the same inputs always give the same bytes and the same BLAKE3 digest. Unpacking refuses any path that would escape the destination.
+The archive is a tar stream compressed with zstd (level 19). Packing is **reproducible**: entries are sorted, and timestamps, owners and permissions are normalized, so the same inputs always give the same tar stream. The package's **digest** is the BLAKE3 hash of that tar stream, written `blake3:<hex>`: it names the package's contents, whatever compressed them, so every packer gives the same digest for the same inputs. Unpacking refuses any path that would escape the destination.
+
+A publisher signs the digest; the signature is a small file next to the package, `<id>-<version>.nox.sig` (see [Signatures](#signatures-and-revocation)).
 
 ## manifest.toml
 
@@ -139,26 +141,48 @@ Capabilities follow least privilege: declared up front, shown at install, denied
 
 `process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it when a service manager installs it.
 
+## Signatures and revocation
+
+A host knows who published a package, not only what it contains: a publisher signs the package's digest with an Ed25519 key, and a host admits only packages signed by a publisher it trusts. The format and the checks are in [protocol.md, sections 8.7 to 8.9](protocol.md#87-signatures).
+
+**The signature is a separate file.** `cargo noxerve sign` writes `<id>-<version>.nox.sig`, 132 bytes, next to the package; whoever copies the package copies it too. Signing changes neither the package nor its digest, so a package is pinned by digest the same way before and after it is signed, and a publisher that changes keys signs its packages again without changing any digest. The `.nox` file stays a plain tar archive.
+
+**The trust set.** A deployment's trust set has a package part next to the credential issuers: `publishers`, the keys whose package signatures count, and `revokers`, the keys whose revocation lists count. A key is trusted only in the roles it is listed in, so an issuer key cannot sign packages and a publisher key cannot sign revocation lists, unless the trust set lists it there too. The trust set is the host's configuration; a package never brings its own.
+
+**Install policy.** A host with a package trust set installs and starts only packages that a trusted publisher signed and that are not revoked, and refuses everything else: it fails closed. A development host chooses to allow unsigned packages explicitly; a signature that a package does carry must still be valid. The runtime library's `PackageStore` takes the policy (`InstallPolicy::Signed` with a `PackageTrust`, or `InstallPolicy::AllowUnsigned`), and checks it on `install` and again whenever it hands out an installed package (`get`, `find`, `list`), so a revocation or a change to the trust set also covers packages installed before it.
+
+**Revocation.** A revocation key signs a list of revoked package digests and revoked keys. Lists are ordered by an **epoch**, a counter that grows with every list, never by dates: a host accepts a list only if its epoch is larger than the newest list it holds, stores it before it uses it, and refuses older lists, so it never goes back. Each list is complete and replaces the one before. A host that cannot get a newer list keeps checking against the newest one it has; nothing waits for a list, and no list expires. `PackageStore::accept_revocations` takes a list from wherever the host got it, and returns the installed packages it revokes, for the host to stop.
+
+**Keys.** A key file is a PKCS#8 Ed25519 key in PEM form, as `cargo noxerve keygen` writes it; the trust set names keys by their 32-byte public keys, in hex. A leaked publisher key is revoked, and its packages signed again with a new one. A leaked revocation key is removed from the trust set, which also sets aside the lists it signed.
+
 ## Build tools
 
 `cargo noxerve` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-noxerve`). It builds and reads packages; it runs nothing:
 
 ```sh
-cargo noxerve pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
-cargo noxerve inspect <package>            # manifest, interfaces, laws, files, blake3 digest
+cargo noxerve pack <dir> [-o <out-dir>] [--sign <key-file>]
+                                       # dir contains manifest.toml + component
+cargo noxerve inspect <package>            # manifest, interfaces, laws, files, digest, signer
+cargo noxerve keygen <key-file>            # a new Ed25519 key; prints its public key
+cargo noxerve sign <package> --key <key-file>
+                                       # writes <package>.sig
+cargo noxerve verify <package> --publisher <public-key>... [--revocations <list> --revoker <public-key>...]
+                                       # checks the signature as a host does
+cargo noxerve revoke --key <key-file> --epoch <n> [--package <digest>]... [--revoke-key <public-key>]... -o <list>
+                                       # writes a signed revocation list
 cargo noxerve place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
 ```
 
-Installing a package is the job of a host: the runtime library's `PackageStore` checks and unpacks it, and a service manager decides where it runs.
+Installing a package is the job of a host: the runtime library's `PackageStore` checks its signature against the host's trust set, checks the package and unpacks it, and a service manager decides where it runs.
 
 ## Why a .nox file (tar + zstd) and not OCI
 
-A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0.nox` opens it with standard tools. The format is simple, streamable, and needs no registry, which suits nodes that install packages from each other. Packages may also be published to OCI registries (the CNCF Wasm OCI artifact format), to reuse existing signing and distribution tooling. A `.nox` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
+A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0.nox` opens it with standard tools, and `zstd -dc hello-0.1.0.nox | b3sum` gives its digest. The format is simple, streamable, and needs no registry, which suits nodes that install packages from each other. Packages may also be published to OCI registries (the CNCF Wasm OCI artifact format), to reuse existing distribution tooling. A `.nox` can be pushed as an OCI layer unchanged, so this can be added later without changing the format.
 
 ## Planned
 
-- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the hash makes the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
-- **Signatures**: an ed25519 signature over the archive digest, checked on install.
+- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the digest and the signature make the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
+- **Revocation lists between nodes**: hosts pass the newest revocation list they hold on to the hosts they share packages with.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
 - **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. Each node keeps a content-addressed package store.

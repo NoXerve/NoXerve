@@ -1,0 +1,326 @@
+{
+  "about": "Package signatures, the package trust set and revocation lists (docs/protocol.md, sections 8.7 to 8.9). Keys are the RFC 8032 test keys 1 to 3, by seed and public key. `package.digest` is the digest of the tiny package of pkg.json; `message` is what its signature signs, and `signature_file` the publisher's signature file. `trust` is the package trust set of every case. `lists` are signed revocation lists with their fields and bytes. `checks`: a package digest, its signature file (null: unsigned) and the host's newest list (null: none), with the publisher the check admits or the refusal. `accepts`: the host's newest list (null: none) and the bytes of a list it receives, with `newer` (the list replaces the host's), `same` (nothing changes) or the refusal.",
+  "accepts": [
+    {
+      "bytes": "4e58563100000000000000013d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000006337aefd695194acaf89c54f5e6fa91126616763ba4fbe01b1f49109b6b69c90d5de8dc3b8a985f1a9df5b34af51b4b9c004700c09a0d0e55c94efb26149270d",
+      "current": null,
+      "name": "a first list",
+      "result": "newer"
+    },
+    {
+      "bytes": "4e58563100000000000000023d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000025c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3ff936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e53cec297ca7afbec7d3fb232b88f071a1b38f502e8a93d21de5d3ff82732975ff95e57ce9d8baa2cdf9d370c9d17cad61987027590aa4d6ec97c3c072b276c6908",
+      "current": "empty, epoch 1",
+      "name": "a newer list",
+      "result": "newer"
+    },
+    {
+      "bytes": "4e58563100000000000000023d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000025c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3ff936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e53cec297ca7afbec7d3fb232b88f071a1b38f502e8a93d21de5d3ff82732975ff95e57ce9d8baa2cdf9d370c9d17cad61987027590aa4d6ec97c3c072b276c6908",
+      "current": "the package, epoch 2",
+      "name": "the newest list again",
+      "result": "same"
+    },
+    {
+      "bytes": "4e58563100000000000000013d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000006337aefd695194acaf89c54f5e6fa91126616763ba4fbe01b1f49109b6b69c90d5de8dc3b8a985f1a9df5b34af51b4b9c004700c09a0d0e55c94efb26149270d",
+      "current": "the package, epoch 2",
+      "name": "an older list",
+      "result": {
+        "refused": "stale"
+      }
+    },
+    {
+      "bytes": "4e58563100000000000000033d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000000000001f936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e537c6a0a8b6395b7efc61c7fa4e2f9389cc2e900d0829d2b4dd086f04a748cc811da60f4eec5546dea017647585a85ac34931852d51dc55562a4e8752749ffff00",
+      "current": "the publisher, epoch 3",
+      "name": "another list with the same epoch",
+      "result": {
+        "refused": "conflict"
+      }
+    },
+    {
+      "bytes": "4e58563100000000000000003d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000007324e998ce60305dd2a4ebe41a67192e82238c6ca1fc6231718c5add11a694988f7e4ca97d3714770104d07626e411a101c7137f25ece570af0644bc65db1e06",
+      "current": null,
+      "name": "epoch 0 with no list",
+      "result": {
+        "refused": "stale"
+      }
+    },
+    {
+      "bytes": "4e5856310000000000000005fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb91154890802500000000000000001576dc5613a3f6fb4f71b468d62b78e049533dfe0f29514b88c6360fed26ba6c972b112a7ef60a490f990d939e103aff85fc4133536e44f91ae52c4351e0fd0e",
+      "current": "empty, epoch 1",
+      "name": "signed by a key outside the trust set",
+      "result": {
+        "refused": "unknown-revoker"
+      }
+    },
+    {
+      "bytes": "4e5856310000000000000005d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a00000000000000001b73f38e3079ecf738f52356c3d474708bc37825e409dcc21d92c445f8b01f0f9b141e50e083831284043a7a9777773b5a8fdbf10b82ec3049ef5fd84a7a460b",
+      "current": "empty, epoch 1",
+      "name": "signed by a publisher that is not a revocation key",
+      "result": {
+        "refused": "unknown-revoker"
+      }
+    },
+    {
+      "bytes": "4e58563100000000000000053d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000000000000057fcd1d865279868f2d0b42c4c72358b49b3f4f30ba91027be9fc7b3e5c83d35d3a0e9cf6fbf66adb11f92ed5573fcae1d0055f43cfe32fe4fa4ed5b0f51c0c",
+      "current": "empty, epoch 1",
+      "name": "a changed signature",
+      "result": {
+        "refused": "bad-signature"
+      }
+    },
+    {
+      "bytes": "4e58563100000000000000043d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c000000013d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000052b48c016f4f01dce15ed96c99ad0c19fcce1d8af9639dcc6ca87410317f6943671ed63083494fd932d1912c59dce317aa6cfbaa1c525aa2d54aa7093393dd0a",
+      "current": "the publisher, epoch 3",
+      "name": "a list that revokes its own signer",
+      "result": "newer"
+    },
+    {
+      "bytes": "4e58563100000000000000053d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000000000000057fcd1d865279868f2d0b42c4c72358b49b3f4f30ba91027be9fc7b3e5c83d35d3a0e9cf6fbf66adb11f92ed5573fcae1d0055f43cfe32fe4fa4ed5b0f51c0d",
+      "current": "the revocation key itself, epoch 4",
+      "name": "a list by a revoked revocation key",
+      "result": {
+        "refused": "revoker-revoked"
+      }
+    },
+    {
+      "bytes": "4e58563100000000000000023d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000025c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3ff936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e53cec297ca7afbec7d3fb232b88f071a1b38f502e8a93d21de5d3ff82732975ff95e57ce9d8baa2cdf9d370c9d17cad61987027590aa4d6ec97c3c072b276c69",
+      "current": null,
+      "name": "one byte short",
+      "result": {
+        "refused": "malformed"
+      }
+    },
+    {
+      "bytes": "4e58563100000000000000023d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000000000002f936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e535c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fcec297ca7afbec7d3fb232b88f071a1b38f502e8a93d21de5d3ff82732975ff95e57ce9d8baa2cdf9d370c9d17cad61987027590aa4d6ec97c3c072b276c6908",
+      "current": null,
+      "name": "digests out of order",
+      "result": {
+        "refused": "malformed"
+      }
+    },
+    {
+      "bytes": "4e58563100000000000000023d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000025c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fcec297ca7afbec7d3fb232b88f071a1b38f502e8a93d21de5d3ff82732975ff95e57ce9d8baa2cdf9d370c9d17cad61987027590aa4d6ec97c3c072b276c6908",
+      "current": null,
+      "name": "a digest twice",
+      "result": {
+        "refused": "malformed"
+      }
+    },
+    {
+      "bytes": "4e58563200000000000000013d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000006337aefd695194acaf89c54f5e6fa91126616763ba4fbe01b1f49109b6b69c90d5de8dc3b8a985f1a9df5b34af51b4b9c004700c09a0d0e55c94efb26149270d",
+      "current": null,
+      "name": "another magic",
+      "result": {
+        "refused": "malformed"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": null,
+      "name": "trusted",
+      "result": {
+        "publisher": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+      },
+      "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67fc9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd095181827106"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": "empty, epoch 1",
+      "name": "trusted, with a list that revokes nothing",
+      "result": {
+        "publisher": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+      },
+      "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67fc9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd095181827106"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": null,
+      "name": "unsigned",
+      "result": {
+        "refused": "unsigned"
+      },
+      "signature_file": null
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": null,
+      "name": "a signature file one byte short",
+      "result": {
+        "refused": "malformed"
+      },
+      "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67fc9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd0951818271"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": null,
+      "name": "another magic",
+      "result": {
+        "refused": "malformed"
+      },
+      "signature_file": "4e585332d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67fc9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd095181827106"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": null,
+      "name": "the signature of another package",
+      "result": {
+        "refused": "wrong-package"
+      },
+      "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511af936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e53aee6d36fea7bd3d5baf551c0cc2663459708471116f8fe0888d1b48306ad101352ec17ef582289ff9141e6c9fdeaae8460d2a8b05abe79772156fb1ecc983404"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": null,
+      "name": "signed by a key outside the trust set",
+      "result": {
+        "refused": "unknown-publisher"
+      },
+      "signature_file": "4e585331fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb9115489080255c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f41c8621cd2279a1908e03c4bc25cc7816c0925f66f394f18d33221c9f8728df248b7021e9450aad5039154b1c49f74467bbd60b14b8a7b5b8892676e5f59d804"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": null,
+      "name": "a changed signature",
+      "result": {
+        "refused": "bad-signature"
+      },
+      "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67ec9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd095181827106"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": "the publisher, epoch 3",
+      "name": "the publisher is revoked",
+      "result": {
+        "refused": "publisher-revoked"
+      },
+      "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67fc9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd095181827106"
+    },
+    {
+      "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+      "list": "the package, epoch 2",
+      "name": "the package is revoked",
+      "result": {
+        "refused": "package-revoked"
+      },
+      "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67fc9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd095181827106"
+    }
+  ],
+  "keys": [
+    {
+      "name": "publisher",
+      "public": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    },
+    {
+      "name": "revoker",
+      "public": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+    },
+    {
+      "name": "stranger",
+      "public": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "seed": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"
+    }
+  ],
+  "labels": {
+    "revocations": "6e6f7865727665207061636b6167652076313a207265766f636174696f6e73",
+    "signature": "6e6f7865727665207061636b6167652076313a207369676e6174757265"
+  },
+  "lists": [
+    {
+      "bytes": "4e58563100000000000000013d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000006337aefd695194acaf89c54f5e6fa91126616763ba4fbe01b1f49109b6b69c90d5de8dc3b8a985f1a9df5b34af51b4b9c004700c09a0d0e55c94efb26149270d",
+      "digests": [],
+      "epoch": 1,
+      "keys": [],
+      "name": "empty, epoch 1",
+      "signer": "revoker"
+    },
+    {
+      "bytes": "4e58563100000000000000023d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000025c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3ff936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e53cec297ca7afbec7d3fb232b88f071a1b38f502e8a93d21de5d3ff82732975ff95e57ce9d8baa2cdf9d370c9d17cad61987027590aa4d6ec97c3c072b276c6908",
+      "digests": [
+        "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+        "f936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e53"
+      ],
+      "epoch": 2,
+      "keys": [],
+      "name": "the package, epoch 2",
+      "signer": "revoker"
+    },
+    {
+      "bytes": "4e58563100000000000000033d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000001d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0000000037f4ec6d56849ea5d2156b00f34ba18f2bcd72008f1c673dae125503690be60d3ab8d1edb2a8882b5b69aeeaa2963543b61103daa3907bafc7324bd993f71f08",
+      "digests": [],
+      "epoch": 3,
+      "keys": [
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+      ],
+      "name": "the publisher, epoch 3",
+      "signer": "revoker"
+    },
+    {
+      "bytes": "4e58563100000000000000033d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000000000001f936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e537c6a0a8b6395b7efc61c7fa4e2f9389cc2e900d0829d2b4dd086f04a748cc811da60f4eec5546dea017647585a85ac34931852d51dc55562a4e8752749ffff00",
+      "digests": [
+        "f936f7deee6113d1d988fa03dfa153a3beb13006aacd094e396c9db95db81e53"
+      ],
+      "epoch": 3,
+      "keys": [],
+      "name": "another epoch 3",
+      "signer": "revoker"
+    },
+    {
+      "bytes": "4e58563100000000000000043d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c000000013d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000052b48c016f4f01dce15ed96c99ad0c19fcce1d8af9639dcc6ca87410317f6943671ed63083494fd932d1912c59dce317aa6cfbaa1c525aa2d54aa7093393dd0a",
+      "digests": [],
+      "epoch": 4,
+      "keys": [
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+      ],
+      "name": "the revocation key itself, epoch 4",
+      "signer": "revoker"
+    },
+    {
+      "bytes": "4e5856310000000000000005fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb91154890802500000000000000001576dc5613a3f6fb4f71b468d62b78e049533dfe0f29514b88c6360fed26ba6c972b112a7ef60a490f990d939e103aff85fc4133536e44f91ae52c4351e0fd0e",
+      "digests": [],
+      "epoch": 5,
+      "keys": [],
+      "name": "by the stranger, epoch 5",
+      "signer": "stranger"
+    },
+    {
+      "bytes": "4e5856310000000000000005d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a00000000000000001b73f38e3079ecf738f52356c3d474708bc37825e409dcc21d92c445f8b01f0f9b141e50e083831284043a7a9777773b5a8fdbf10b82ec3049ef5fd84a7a460b",
+      "digests": [],
+      "epoch": 5,
+      "keys": [],
+      "name": "by the publisher, epoch 5",
+      "signer": "publisher"
+    },
+    {
+      "bytes": "4e58563100000000000000003d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c00000000000000007324e998ce60305dd2a4ebe41a67192e82238c6ca1fc6231718c5add11a694988f7e4ca97d3714770104d07626e411a101c7137f25ece570af0644bc65db1e06",
+      "digests": [],
+      "epoch": 0,
+      "keys": [],
+      "name": "epoch 0",
+      "signer": "revoker"
+    },
+    {
+      "bytes": "4e58563100000000000000053d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000000000000057fcd1d865279868f2d0b42c4c72358b49b3f4f30ba91027be9fc7b3e5c83d35d3a0e9cf6fbf66adb11f92ed5573fcae1d0055f43cfe32fe4fa4ed5b0f51c0d",
+      "digests": [],
+      "epoch": 5,
+      "keys": [],
+      "name": "epoch 5",
+      "signer": "revoker"
+    }
+  ],
+  "package": {
+    "digest": "5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+    "message": "6e6f7865727665207061636b6167652076313a207369676e61747572655c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f",
+    "signature_file": "4e585331d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3fa56eb308f977ac1982ab7f80f7c6f1b17b879c5a1f4b1bbb67bac1b941fcdbc67fc9bd9722e7fa1a525595dd854ebfd87597f78ded44f2781edd095181827106"
+  },
+  "trust": {
+    "publishers": [
+      "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    ],
+    "revokers": [
+      "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    ]
+  }
+}

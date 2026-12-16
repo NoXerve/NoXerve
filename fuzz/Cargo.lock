@@ -1420,6 +1420,8 @@ name = "noxerve-pkg"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-credential",
+ "noxerve-datatype",
  "serde",
  "tar",
  "thiserror 2.0.21",

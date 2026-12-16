@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-pkg"
-description = "NoXerve service packages (.nox): manifest, pack, unpack"
+description = "NoXerve service packages (.nox): manifest, pack, unpack, signatures and revocation lists"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 blake3 = "1.8.9"
+noxerve-credential.workspace = true
 noxerve-datatype.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 tar = "0.4.47"

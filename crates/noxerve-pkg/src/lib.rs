@@ -14,13 +14,18 @@
 //! scales. [`pack`] checks the component against it (see [`component`]).
 //!
 //! Archives are reproducible: entries are sorted and timestamps, owners and
-//! permissions are normalized, so the same inputs give the same bytes and the
-//! same [`Inspection::digest`].
+//! permissions are normalized, so the same inputs give the same tar stream
+//! and the same [`Inspection::digest`], the BLAKE3 hash of that stream.
+//!
+//! A publisher signs a package's digest; the signature is a file next to
+//! the package, `<id>-<version>.nox.sig`. [`signing`] has the format, the
+//! package trust set and revocation lists.
 
 #![forbid(unsafe_code)]
 
 pub mod component;
 pub mod describe;
+pub mod signing;
 
 pub use component::Interfaces as ComponentInterfaces;
 pub use describe::Description;
@@ -791,7 +796,8 @@ pub struct Inspection {
     pub manifest: Manifest,
     /// Every file in the archive, sorted.
     pub files: Vec<String>,
-    /// BLAKE3 digest of the compressed archive, hex.
+    /// The package digest: the BLAKE3 hash of its uncompressed tar stream,
+    /// hex. It does not depend on the compression.
     pub digest: String,
     /// The component's imported and exported interfaces.
     pub interfaces: ComponentInterfaces,
@@ -860,8 +866,7 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<(), Error> 
 /// Reads a package without unpacking it to disk.
 pub fn inspect(package: &Path) -> Result<Inspection, Error> {
     let bytes = std::fs::read(package)?;
-    let digest = blake3::hash(&bytes).to_hex().to_string();
-    let mut archive = tar::Archive::new(zstd::Decoder::new(bytes.as_slice())?);
+    let mut archive = tar::Archive::new(Hashing::new(zstd::Decoder::new(bytes.as_slice())?));
     let mut files = Vec::new();
     let mut contents = BTreeMap::new();
     for entry in archive.entries()? {
@@ -875,6 +880,11 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
         }
         files.push(path);
     }
+    // The digest covers the whole stream, also what follows the end of the
+    // archive.
+    let mut rest = archive.into_inner();
+    std::io::copy(&mut rest, &mut std::io::sink())?;
+    let digest = rest.hasher.finalize().to_hex().to_string();
     let manifest_text = contents
         .get(MANIFEST)
         .map(|b| String::from_utf8_lossy(b).into_owned());
@@ -895,6 +905,61 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
         digest,
         interfaces,
     })
+}
+
+/// A reader that hashes what it reads.
+struct Hashing<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+}
+
+impl<R> Hashing<R> {
+    fn new(inner: R) -> Self {
+        Hashing {
+            inner,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Where the signature of `package` is kept: next to it, with
+/// [`signing::SIGNATURE_EXTENSION`] added (`hello-0.1.0.nox.sig`).
+pub fn signature_path(package: &Path) -> PathBuf {
+    let mut name = package.as_os_str().to_owned();
+    name.push(signing::SIGNATURE_EXTENSION);
+    PathBuf::from(name)
+}
+
+/// Reads the signature next to `package`, if there is one.
+pub fn read_signature(package: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match std::fs::read(signature_path(package)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Signs `package` with `key`: checks the package as [`inspect`] does, and
+/// writes its signature next to it. Returns the signature's path and the
+/// signature. Signing changes neither the package nor its digest.
+pub fn sign(
+    package: &Path,
+    key: &signing::SigningKey,
+) -> Result<(PathBuf, signing::Signature), Error> {
+    let info = inspect(package)?;
+    let digest = signing::from_hex(&info.digest).expect("inspect gives a hex digest");
+    let signature = signing::Signature::sign(key, &digest);
+    let path = signature_path(package);
+    std::fs::write(&path, signature.to_bytes())?;
+    Ok((path, signature))
 }
 
 /// Unpacks a package into `dest`, refusing paths that escape it.
@@ -1709,6 +1774,43 @@ world rich-service {
             .unwrap()
             .digest;
         assert_eq!(da, db);
+    }
+
+    #[test]
+    fn the_digest_is_the_tar_streams_whatever_the_compression() {
+        let src = source(MANIFEST_TEXT, "service");
+        let out = tempfile::tempdir().unwrap();
+        let pkg = pack(src.path(), out.path()).unwrap();
+        let mut tar = Vec::new();
+        zstd::Decoder::new(std::fs::File::open(&pkg).unwrap())
+            .unwrap()
+            .read_to_end(&mut tar)
+            .unwrap();
+        let digest = inspect(&pkg).unwrap().digest;
+        assert_eq!(digest, blake3::hash(&tar).to_hex().as_str());
+
+        let other = out.path().join("level-1.nox");
+        std::fs::write(&other, zstd::encode_all(tar.as_slice(), 1).unwrap()).unwrap();
+        assert_ne!(std::fs::read(&other).unwrap(), std::fs::read(&pkg).unwrap());
+        assert_eq!(inspect(&other).unwrap().digest, digest);
+    }
+
+    #[test]
+    fn signing_writes_a_signature_next_to_the_package() {
+        let src = source(MANIFEST_TEXT, "service");
+        let out = tempfile::tempdir().unwrap();
+        let pkg = pack(src.path(), out.path()).unwrap();
+        assert_eq!(read_signature(&pkg).unwrap(), None);
+        let key = signing::SigningKey::from_seed(&[4; 32]);
+        let (path, signature) = sign(&pkg, &key).unwrap();
+        assert_eq!(path, out.path().join("org.noxerve.hello-0.1.0.nox.sig"));
+        let bytes = read_signature(&pkg).unwrap().unwrap();
+        assert_eq!(bytes, signature.to_bytes());
+        let digest = signing::from_hex(&inspect(&pkg).unwrap().digest).unwrap();
+        assert_eq!(
+            signing::Signature::check(&bytes, &digest),
+            Ok(key.public_key())
+        );
     }
 
     #[test]
