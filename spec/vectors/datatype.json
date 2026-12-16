@@ -1,0 +1,625 @@
+{
+  "about": "NoxDataType payloads (docs/protocol.md, section 5). `data` is the CBOR bytes in hex; `callables` is the length of the callable table. Values use a one-entry object naming the kind; a float is the 16 hex digits of its IEEE 754 binary64 bits. A decode case has either `value` (decoding succeeds) or `error`: `decode` (not a valid payload) or `dangling-callable` (an index outside the table).",
+  "decode": [
+    {
+      "callables": 0,
+      "data": "",
+      "error": "decode",
+      "name": "empty input"
+    },
+    {
+      "callables": 0,
+      "data": "644e756c6c00",
+      "name": "trailing bytes after a value",
+      "value": {
+        "null": null
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1644e756c6cf6",
+      "name": "unit variant as a map",
+      "value": {
+        "null": null
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163466f6f01",
+      "error": "decode",
+      "name": "unknown variant"
+    },
+    {
+      "callables": 0,
+      "data": "a263496e740163496e7402",
+      "error": "decode",
+      "name": "two entries in the variant map"
+    },
+    {
+      "callables": 0,
+      "data": "a163496e741801",
+      "name": "int, non-minimal length",
+      "value": {
+        "int": 1
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e741bffffffffffffffff",
+      "error": "decode",
+      "name": "int, above i64"
+    },
+    {
+      "callables": 0,
+      "data": "a163496e74c24105",
+      "name": "int, bignum tag",
+      "value": {
+        "int": 5
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e74f93e00",
+      "error": "decode",
+      "name": "int, given as a float"
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f93e00",
+      "name": "float, binary16 1.5",
+      "value": {
+        "float": "3ff8000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174fb3ff8000000000000",
+      "name": "float, binary64 1.5",
+      "value": {
+        "float": "3ff8000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f617401",
+      "error": "decode",
+      "name": "float, given as an int"
+    },
+    {
+      "callables": 0,
+      "data": "a1645465787461ff",
+      "error": "decode",
+      "name": "text, invalid UTF-8"
+    },
+    {
+      "callables": 0,
+      "data": "a164546578747f61616162ff",
+      "name": "text, indefinite length",
+      "value": {
+        "text": "ab"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1654279746573420102",
+      "name": "bytes, as a byte string",
+      "value": {
+        "bytes": "0102"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1644c6973749f644e756c6cff",
+      "name": "list, indefinite length",
+      "value": {
+        "list": [
+          {
+            "null": null
+          }
+        ]
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1634d6170a26162644e756c6c6161644e756c6c",
+      "name": "map, keys out of order",
+      "value": {
+        "map": {
+          "a": {
+            "null": null
+          },
+          "b": {
+            "null": null
+          }
+        }
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1634d6170a26161644e756c6c6161a163496e7401",
+      "name": "map, duplicate key",
+      "value": {
+        "map": {
+          "a": {
+            "int": 1
+          }
+        }
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1634d6170a101644e756c6c",
+      "error": "decode",
+      "name": "map, integer key"
+    },
+    {
+      "callables": 0,
+      "data": "c1a163496e7401",
+      "name": "tag before a value",
+      "value": {
+        "int": 1
+      }
+    },
+    {
+      "callables": 2,
+      "data": "a16843616c6c61626c6501",
+      "name": "callable in range",
+      "value": {
+        "callable": 1
+      }
+    },
+    {
+      "callables": 1,
+      "data": "a16843616c6c61626c6501",
+      "error": "dangling-callable",
+      "name": "callable out of range"
+    },
+    {
+      "callables": 0,
+      "data": "a16843616c6c61626c6500",
+      "error": "dangling-callable",
+      "name": "callable with an empty table"
+    },
+    {
+      "callables": 9,
+      "data": "a16843616c6c61626c651b0000000100000000",
+      "error": "decode",
+      "name": "callable index above u32"
+    },
+    {
+      "callables": 5,
+      "data": "a1634d6170a16178a16843616c6c61626c6505",
+      "error": "dangling-callable",
+      "name": "dangling callable nested in a map"
+    },
+    {
+      "callables": 0,
+      "data": "a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481644e756c6c",
+      "name": "list nested to the decoder's limit",
+      "value": {
+        "nested-list": 127
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481644e756c6c",
+      "error": "decode",
+      "name": "list nested one past the decoder's limit"
+    }
+  ],
+  "encode": [
+    {
+      "callables": 0,
+      "data": "644e756c6c",
+      "name": "null",
+      "value": {
+        "null": null
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a164426f6f6cf5",
+      "name": "bool true",
+      "value": {
+        "bool": true
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a164426f6f6cf4",
+      "name": "bool false",
+      "value": {
+        "bool": false
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e7400",
+      "name": "int 0",
+      "value": {
+        "int": 0
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e7417",
+      "name": "int 23",
+      "value": {
+        "int": 23
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e741818",
+      "name": "int 24",
+      "value": {
+        "int": 24
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e7418ff",
+      "name": "int 255",
+      "value": {
+        "int": 255
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e74190100",
+      "name": "int 256",
+      "value": {
+        "int": 256
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e741a00010000",
+      "name": "int 65536",
+      "value": {
+        "int": 65536
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e741b0000000100000000",
+      "name": "int 4294967296",
+      "value": {
+        "int": 4294967296
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e7420",
+      "name": "int -1",
+      "value": {
+        "int": -1
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e7437",
+      "name": "int -24",
+      "value": {
+        "int": -24
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e743818",
+      "name": "int -25",
+      "value": {
+        "int": -25
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e741b7fffffffffffffff",
+      "name": "int max",
+      "value": {
+        "int": 9223372036854775807
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e743b7fffffffffffffff",
+      "name": "int min",
+      "value": {
+        "int": -9223372036854775808
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f93e00",
+      "name": "float 1.5 (fits binary16)",
+      "value": {
+        "float": "3ff8000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174fa47c35000",
+      "name": "float 100000 (fits binary32)",
+      "value": {
+        "float": "40f86a0000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174fb3fb999999999999a",
+      "name": "float 0.1 (needs binary64)",
+      "value": {
+        "float": "3fb999999999999a"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f90000",
+      "name": "float 0",
+      "value": {
+        "float": "0000000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f98000",
+      "name": "float -0",
+      "value": {
+        "float": "8000000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f97c00",
+      "name": "float infinity",
+      "value": {
+        "float": "7ff0000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f97e00",
+      "name": "float NaN",
+      "value": {
+        "float": "7ff8000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1645465787460",
+      "name": "text empty",
+      "value": {
+        "text": ""
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a164546578746568656c6c6f",
+      "name": "text hello",
+      "value": {
+        "text": "hello"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a164546578746f6772c3bcc39f652c20e4b896e7958c",
+      "name": "text non-ASCII",
+      "value": {
+        "text": "grüße, 世界"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165427974657380",
+      "name": "bytes empty",
+      "value": {
+        "bytes": ""
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165427974657383010218ff",
+      "name": "bytes 01 02 ff",
+      "value": {
+        "bytes": "0102ff"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1644c69737480",
+      "name": "list empty",
+      "value": {
+        "list": []
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1644c69737484a163496e7401a164546578746374776f644e756c6ca164426f6f6cf4",
+      "name": "list mixed",
+      "value": {
+        "list": [
+          {
+            "int": 1
+          },
+          {
+            "text": "two"
+          },
+          {
+            "null": null
+          },
+          {
+            "bool": false
+          }
+        ]
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1634d6170a0",
+      "name": "map empty",
+      "value": {
+        "map": {}
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1634d6170a46142a163496e74046161a163496e7403626161a163496e74026162a163496e7401",
+      "name": "map key order",
+      "value": {
+        "map": {
+          "B": {
+            "int": 4
+          },
+          "a": {
+            "int": 3
+          },
+          "aa": {
+            "int": 2
+          },
+          "b": {
+            "int": 1
+          }
+        }
+      }
+    },
+    {
+      "callables": 1,
+      "data": "a16843616c6c61626c6500",
+      "name": "callable 0",
+      "value": {
+        "callable": 0
+      }
+    },
+    {
+      "callables": 4,
+      "data": "a16843616c6c61626c6503",
+      "name": "callable 3 of 4",
+      "value": {
+        "callable": 3
+      }
+    },
+    {
+      "callables": 2,
+      "data": "a1634d6170a26468616861a16843616c6c61626c650065696e6e6572a1644c69737482a16843616c6c61626c6501a163496e74190141",
+      "name": "nested callables",
+      "value": {
+        "map": {
+          "haha": {
+            "callable": 0
+          },
+          "inner": {
+            "list": [
+              {
+                "callable": 1
+              },
+              {
+                "int": 321
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "callables": 2,
+      "data": "a1644c69737482a1634d6170a16868616e646c657273a1644c69737482a1634d6170a2686f6e2d636c6f7365a16843616c6c61626c65006a6f6e2d6d657373616765a16843616c6c61626c6501a16843616c6c61626c6501a16542797465738218ca18fe",
+      "name": "callable used twice, deep",
+      "value": {
+        "list": [
+          {
+            "map": {
+              "handlers": {
+                "list": [
+                  {
+                    "map": {
+                      "on-close": {
+                        "callable": 0
+                      },
+                      "on-message": {
+                        "callable": 1
+                      }
+                    }
+                  },
+                  {
+                    "callable": 1
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "bytes": "cafe"
+          }
+        ]
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481a1644c69737481644e756c6c",
+      "name": "list nested 8 deep",
+      "value": {
+        "list": [
+          {
+            "list": [
+              {
+                "list": [
+                  {
+                    "list": [
+                      {
+                        "list": [
+                          {
+                            "list": [
+                              {
+                                "list": [
+                                  {
+                                    "list": [
+                                      {
+                                        "null": null
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "encode_errors": [
+    {
+      "callables": 0,
+      "name": "callable with an empty table",
+      "value": {
+        "callable": 0
+      }
+    },
+    {
+      "callables": 2,
+      "name": "nested dangling callable",
+      "value": {
+        "list": [
+          {
+            "callable": 0
+          },
+          {
+            "map": {
+              "x": {
+                "callable": 2
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "max_list_depth": 127
+}

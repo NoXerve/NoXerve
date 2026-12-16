@@ -1,0 +1,2926 @@
+{
+  "about": "Placement (docs/protocol.md, section 6). Byte strings (seeds, salts, domains, keys, scores) are hex. Member and node ids are unsigned 64-bit integers. `h` is the first 8 bytes of the score, big-endian, with the lowest bit set, in hex; `neg_log2` is -log2(h / 2^64) in 32.32 fixed point; a weighted score is 32 hex digits (128 bits). Results list ids best first.",
+  "needs": [
+    {
+      "met": true,
+      "name": "no needs",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 8000
+        },
+        "features": [],
+        "site": "home",
+        "weight": 1
+      }
+    },
+    {
+      "met": false,
+      "name": "no needs, weight 0",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 64000
+        },
+        "features": [
+          "gpu"
+        ],
+        "site": "cloud",
+        "weight": 0
+      }
+    },
+    {
+      "met": true,
+      "name": "feature present",
+      "needs": {
+        "at_least": {},
+        "features": [
+          "gpu"
+        ]
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 64000
+        },
+        "features": [
+          "gpu"
+        ],
+        "site": "cloud",
+        "weight": 1
+      }
+    },
+    {
+      "met": false,
+      "name": "feature missing",
+      "needs": {
+        "at_least": {},
+        "features": [
+          "gpu"
+        ]
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 8000
+        },
+        "features": [],
+        "site": "home",
+        "weight": 1
+      }
+    },
+    {
+      "met": true,
+      "name": "amount equal",
+      "needs": {
+        "at_least": {
+          "ram-mb": 8000
+        },
+        "features": []
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 8000
+        },
+        "features": [],
+        "site": "home",
+        "weight": 1
+      }
+    },
+    {
+      "met": false,
+      "name": "amount below",
+      "needs": {
+        "at_least": {
+          "ram-mb": 8001
+        },
+        "features": []
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 8000
+        },
+        "features": [],
+        "site": "home",
+        "weight": 1
+      }
+    },
+    {
+      "met": false,
+      "name": "amount not declared",
+      "needs": {
+        "at_least": {
+          "vram-mb": 0
+        },
+        "features": []
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 8000
+        },
+        "features": [],
+        "site": "home",
+        "weight": 1
+      }
+    },
+    {
+      "met": true,
+      "name": "feature and amount",
+      "needs": {
+        "at_least": {
+          "ram-mb": 16000
+        },
+        "features": [
+          "gpu"
+        ]
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 32000
+        },
+        "features": [
+          "gpu"
+        ],
+        "site": "home",
+        "weight": 2
+      }
+    },
+    {
+      "met": false,
+      "name": "weight 0 with everything else met",
+      "needs": {
+        "at_least": {
+          "ram-mb": 16000
+        },
+        "features": [
+          "gpu"
+        ]
+      },
+      "profile": {
+        "amounts": {
+          "ram-mb": 64000
+        },
+        "features": [
+          "gpu"
+        ],
+        "site": "cloud",
+        "weight": 0
+      }
+    }
+  ],
+  "neg_log2": [
+    {
+      "h": "0000000000000001",
+      "neg_log2": 274877906944
+    },
+    {
+      "h": "0000000000000003",
+      "neg_log2": 268070544839
+    },
+    {
+      "h": "0000000100000000",
+      "neg_log2": 137438953472
+    },
+    {
+      "h": "4000000000000000",
+      "neg_log2": 8589934592
+    },
+    {
+      "h": "c000000000000000",
+      "neg_log2": 1782572487
+    },
+    {
+      "h": "8000000000000000",
+      "neg_log2": 4294967296
+    },
+    {
+      "h": "8000000000000001",
+      "neg_log2": 4294967296
+    },
+    {
+      "h": "ffffffffffffffff",
+      "neg_log2": 1
+    },
+    {
+      "h": "9e3779b97f4a7c15",
+      "neg_log2": 2981746315
+    }
+  ],
+  "place": [
+    {
+      "domain": "7461736b",
+      "epoch": 7,
+      "k": 4,
+      "key": "3133313030",
+      "members": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "name": "4 of 10",
+      "result": [
+        3,
+        10,
+        9,
+        5
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "epoch": 7,
+      "k": 10,
+      "key": "3133313030",
+      "members": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "name": "all of 10",
+      "result": [
+        3,
+        10,
+        9,
+        5,
+        4,
+        6,
+        2,
+        8,
+        1,
+        7
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "epoch": 3,
+      "k": 5,
+      "key": "3133313030",
+      "members": [
+        9,
+        3,
+        4,
+        9,
+        8,
+        6,
+        3
+      ],
+      "name": "unsorted members with duplicates",
+      "result": [
+        3,
+        9,
+        4,
+        6,
+        8
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "64",
+      "epoch": 1,
+      "k": 5,
+      "key": "6b",
+      "members": [
+        7,
+        3
+      ],
+      "name": "k larger than the view",
+      "result": [
+        3,
+        7
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "64",
+      "epoch": 1,
+      "k": 0,
+      "key": "6b",
+      "members": [
+        1,
+        2,
+        3
+      ],
+      "name": "k = 0",
+      "result": [],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "64",
+      "epoch": 1,
+      "k": 3,
+      "key": "6b",
+      "members": [],
+      "name": "empty view",
+      "result": [],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7265706c69636173",
+      "epoch": 2,
+      "k": 5,
+      "key": "726f6f6d2d3432",
+      "members": [
+        0,
+        1,
+        283686952306183,
+        4503599627370496,
+        9007199254740991
+      ],
+      "name": "large member ids",
+      "result": [
+        283686952306183,
+        4503599627370496,
+        9007199254740991,
+        0,
+        1
+      ],
+      "salt": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "domain": "",
+      "epoch": 9,
+      "k": 6,
+      "key": "",
+      "members": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "name": "empty domain and key",
+      "result": [
+        1,
+        5,
+        6,
+        3,
+        4,
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    }
+  ],
+  "place_on": [
+    {
+      "domain": "73657276696365",
+      "k": 2,
+      "key": "6f72672e6578616d706c652e7472616e736372696265",
+      "name": "the placement guide's example",
+      "needs": {
+        "at_least": {
+          "ram-mb": 16000
+        },
+        "features": [
+          "gpu"
+        ]
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {
+              "ram-mb": 32000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "home",
+            "weight": 2
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {
+              "ram-mb": 8000
+            },
+            "features": [],
+            "site": "home",
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {
+              "ram-mb": 64000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "cloud",
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        1,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "73657276696365",
+      "k": 3,
+      "key": "6f72672e6578616d706c652e7472616e736372696265",
+      "name": "no needs, every node",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {
+              "ram-mb": 32000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "home",
+            "weight": 2
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {
+              "ram-mb": 8000
+            },
+            "features": [],
+            "site": "home",
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {
+              "ram-mb": 64000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "cloud",
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        1,
+        3,
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "74",
+      "k": 2,
+      "key": "6b",
+      "name": "weight 0 never qualifies",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {
+              "ram-mb": 64000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "cloud",
+            "weight": 0
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {
+              "ram-mb": 64000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "cloud",
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "74",
+      "k": 2,
+      "key": "6b",
+      "name": "nothing qualifies",
+      "needs": {
+        "at_least": {},
+        "features": [
+          "tpu"
+        ]
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {
+              "ram-mb": 32000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "home",
+            "weight": 2
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {
+              "ram-mb": 8000
+            },
+            "features": [],
+            "site": "home",
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {
+              "ram-mb": 64000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "cloud",
+            "weight": 1
+          }
+        }
+      ],
+      "result": [],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "74",
+      "k": 3,
+      "key": "6b",
+      "name": "a missing amount fails the need",
+      "needs": {
+        "at_least": {
+          "vram-mb": 1
+        },
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {
+              "ram-mb": 32000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "home",
+            "weight": 2
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {
+              "ram-mb": 8000
+            },
+            "features": [],
+            "site": "home",
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {
+              "ram-mb": 64000
+            },
+            "features": [
+              "gpu"
+            ],
+            "site": "cloud",
+            "weight": 1
+          }
+        }
+      ],
+      "result": [],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "74",
+      "k": 3,
+      "key": "6b",
+      "name": "the largest weight",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 4294967295
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        }
+      ],
+      "result": [
+        1,
+        3,
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000000",
+      "name": "mixed weights, key 0",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        1,
+        5,
+        4,
+        283686952306183,
+        3,
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000001",
+      "name": "mixed weights, key 1",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        1,
+        5,
+        283686952306183,
+        4,
+        2,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000002",
+      "name": "mixed weights, key 2",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        2,
+        1,
+        4,
+        5,
+        283686952306183,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000003",
+      "name": "mixed weights, key 3",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        2,
+        4,
+        1,
+        283686952306183,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000004",
+      "name": "mixed weights, key 4",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        2,
+        1,
+        4,
+        283686952306183,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000005",
+      "name": "mixed weights, key 5",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        1,
+        5,
+        4,
+        3,
+        283686952306183,
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000006",
+      "name": "mixed weights, key 6",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        1,
+        4,
+        3,
+        2,
+        283686952306183
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000007",
+      "name": "mixed weights, key 7",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        2,
+        4,
+        283686952306183,
+        1,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000008",
+      "name": "mixed weights, key 8",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        4,
+        1,
+        2,
+        283686952306183,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000009",
+      "name": "mixed weights, key 9",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        4,
+        283686952306183,
+        3,
+        2,
+        1
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "0000000a",
+      "name": "mixed weights, key 10",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        1,
+        4,
+        3,
+        283686952306183,
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "0000000b",
+      "name": "mixed weights, key 11",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        4,
+        283686952306183,
+        1,
+        2,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "0000000c",
+      "name": "mixed weights, key 12",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        2,
+        5,
+        283686952306183,
+        4,
+        1,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "0000000d",
+      "name": "mixed weights, key 13",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        283686952306183,
+        5,
+        1,
+        3,
+        2,
+        4
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "0000000e",
+      "name": "mixed weights, key 14",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        1,
+        4,
+        2,
+        3,
+        283686952306183
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "0000000f",
+      "name": "mixed weights, key 15",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        2,
+        4,
+        5,
+        283686952306183,
+        1,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000010",
+      "name": "mixed weights, key 16",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        1,
+        2,
+        5,
+        4,
+        3,
+        283686952306183
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000011",
+      "name": "mixed weights, key 17",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        3,
+        5,
+        1,
+        4,
+        2,
+        283686952306183
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000012",
+      "name": "mixed weights, key 18",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        2,
+        5,
+        283686952306183,
+        4,
+        1,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000013",
+      "name": "mixed weights, key 19",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        2,
+        4,
+        5,
+        3,
+        1,
+        283686952306183
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000014",
+      "name": "mixed weights, key 20",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        283686952306183,
+        1,
+        5,
+        2,
+        4,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000015",
+      "name": "mixed weights, key 21",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        283686952306183,
+        3,
+        1,
+        4,
+        2
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000016",
+      "name": "mixed weights, key 22",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        2,
+        3,
+        283686952306183,
+        5,
+        4,
+        1
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 6,
+      "key": "00000017",
+      "name": "mixed weights, key 23",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 3
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 2
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 7
+          }
+        },
+        {
+          "id": 283686952306183,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        5,
+        1,
+        4,
+        2,
+        283686952306183,
+        3
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    },
+    {
+      "domain": "7461736b",
+      "k": 10,
+      "key": "3133313030",
+      "name": "equal weights rank as place",
+      "needs": {
+        "at_least": {},
+        "features": []
+      },
+      "nodes": [
+        {
+          "id": 1,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 2,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 3,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 4,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 5,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 6,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 7,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 8,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 9,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        },
+        {
+          "id": 10,
+          "profile": {
+            "amounts": {},
+            "features": [],
+            "site": null,
+            "weight": 1
+          }
+        }
+      ],
+      "result": [
+        3,
+        10,
+        9,
+        5,
+        4,
+        6,
+        2,
+        8,
+        1,
+        7
+      ],
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67"
+    }
+  ],
+  "prefer_site": [
+    {
+      "name": "near first, order kept",
+      "ranked": [
+        5,
+        2,
+        7,
+        4
+      ],
+      "result": [
+        2,
+        4,
+        5,
+        7
+      ],
+      "site": "home",
+      "sites": {
+        "2": "home",
+        "4": "home",
+        "5": "cloud",
+        "7": null,
+        "9": "Home"
+      }
+    },
+    {
+      "name": "no node at the site",
+      "ranked": [
+        5,
+        2,
+        7,
+        4
+      ],
+      "result": [
+        5,
+        2,
+        7,
+        4
+      ],
+      "site": "lab",
+      "sites": {
+        "2": "home",
+        "4": "home",
+        "5": "cloud",
+        "7": null,
+        "9": "Home"
+      }
+    },
+    {
+      "name": "site names are compared exactly",
+      "ranked": [
+        9,
+        5,
+        2
+      ],
+      "result": [
+        2,
+        9,
+        5
+      ],
+      "site": "home",
+      "sites": {
+        "2": "home",
+        "4": "home",
+        "5": "cloud",
+        "7": null,
+        "9": "Home"
+      }
+    },
+    {
+      "name": "empty ranking",
+      "ranked": [],
+      "result": [],
+      "site": "home",
+      "sites": {
+        "2": "home",
+        "4": "home",
+        "5": "cloud",
+        "7": null,
+        "9": "Home"
+      }
+    }
+  ],
+  "salt_context": "noxerve 2026 cluster salt",
+  "salts": [
+    {
+      "salt": "cb4ee2e3dcace27eef622240ac92ea65ae6c824390c4eca581dcb2bddcb406ae",
+      "seed": ""
+    },
+    {
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67",
+      "seed": "6c6162"
+    },
+    {
+      "salt": "b76410c8c01dfc54e11414df746cbef32884b41730129be5acdc044881b27357",
+      "seed": "74657374206465706c6f796d656e74"
+    },
+    {
+      "salt": "6e14138f1f3c54fe661e9aa927e1d1760c1f1e7ac3c7076fb95da2684f6331bc",
+      "seed": "00010203ff"
+    }
+  ],
+  "scores": [
+    {
+      "domain": "7461736b",
+      "h": "1c1125dd78dcf313",
+      "key": "3133313030",
+      "member": 1,
+      "neg_log2": 13697500508,
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67",
+      "score": "1c1125dd78dcf313b50706e60b753e922c0fc79b651d5e21a40dcfff4cffe066",
+      "weighted": [
+        {
+          "score": "00000000000000000000000050455e2c",
+          "weight": 1
+        },
+        {
+          "score": "000000000000000000000000a08abc58",
+          "weight": 2
+        },
+        {
+          "score": "000000000000000000000000f0d01a84",
+          "weight": 3
+        },
+        {
+          "score": "00000000000000000000001f5b18c93b",
+          "weight": 100
+        },
+        {
+          "score": "000000000000000050455e2bcdb561ef",
+          "weight": 4294967295
+        }
+      ]
+    },
+    {
+      "domain": "7461736b",
+      "h": "4f952069297bf0b5",
+      "key": "3133313030",
+      "member": 4,
+      "neg_log2": 7239683706,
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67",
+      "score": "4f952069297bf0b506302f4ae366510638582aef402a15395be9977d0ca41915",
+      "weighted": [
+        {
+          "score": "00000000000000000000000097df752e",
+          "weight": 1
+        },
+        {
+          "score": "0000000000000000000000012fbeea5d",
+          "weight": 2
+        },
+        {
+          "score": "000000000000000000000001c79e5f8b",
+          "weight": 3
+        },
+        {
+          "score": "00000000000000000000003b5349c62f",
+          "weight": 100
+        },
+        {
+          "score": "000000000000000097df752df7655564",
+          "weight": 4294967295
+        }
+      ]
+    },
+    {
+      "domain": "",
+      "h": "14b89ebca4407559",
+      "key": "",
+      "member": 0,
+      "neg_log2": 15577701604,
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67",
+      "score": "14b89ebca4407559dbc8b66049dc556967ec10f044e9381092ef97a356b41234",
+      "weighted": [
+        {
+          "score": "0000000000000000000000004695186d",
+          "weight": 1
+        },
+        {
+          "score": "0000000000000000000000008d2a30da",
+          "weight": 2
+        },
+        {
+          "score": "000000000000000000000000d3bf4948",
+          "weight": 3
+        },
+        {
+          "score": "00000000000000000000001b923d8ac2",
+          "weight": 100
+        },
+        {
+          "score": "00000000000000004695186d2f587afc",
+          "weight": 4294967295
+        }
+      ]
+    },
+    {
+      "domain": "73657276696365",
+      "h": "11daac1eec40f15b",
+      "key": "6f72672e6578616d706c652e7472616e736372696265",
+      "member": 3,
+      "neg_log2": 16500445360,
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67",
+      "score": "11daac1eec40f15b51cb8deb8cce5f02800a30539c8eedb510d2bf80d3fd657f",
+      "weighted": [
+        {
+          "score": "00000000000000000000000042a2a10a",
+          "weight": 1
+        },
+        {
+          "score": "00000000000000000000000085454214",
+          "weight": 2
+        },
+        {
+          "score": "000000000000000000000000c7e7e31e",
+          "weight": 3
+        },
+        {
+          "score": "00000000000000000000001a0786e7eb",
+          "weight": 100
+        },
+        {
+          "score": "000000000000000042a2a109c64e2d97",
+          "weight": 4294967295
+        }
+      ]
+    },
+    {
+      "domain": "7461736b",
+      "h": "90e59f5baac47d73",
+      "key": "3133313030",
+      "member": 283686952306183,
+      "neg_log2": 3526668320,
+      "salt": "0000000000000000000000000000000000000000000000000000000000000000",
+      "score": "90e59f5baac47d72b3bc8992bb6c3a4b8b7bf7708defcfa97f915f69684e6ae7",
+      "weighted": [
+        {
+          "score": "00000000000000000000000137c54873",
+          "weight": 1
+        },
+        {
+          "score": "0000000000000000000000026f8a90e6",
+          "weight": 2
+        },
+        {
+          "score": "000000000000000000000003a74fd95a",
+          "weight": 3
+        },
+        {
+          "score": "000000000000000000000079c9104d15",
+          "weight": 100
+        },
+        {
+          "score": "000000000000000137c54872339bf95e",
+          "weight": 4294967295
+        }
+      ]
+    },
+    {
+      "domain": "6162",
+      "h": "9e1a8f7eaf9da919",
+      "key": "63",
+      "member": 7,
+      "neg_log2": 2986171381,
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67",
+      "score": "9e1a8f7eaf9da918c1095d366952ec14ae2c6b63c4cce0d06b3a04fa9d11bbfe",
+      "weighted": [
+        {
+          "score": "00000000000000000000000170337c2d",
+          "weight": 1
+        },
+        {
+          "score": "000000000000000000000002e066f85b",
+          "weight": 2
+        },
+        {
+          "score": "000000000000000000000004509a7489",
+          "weight": 3
+        },
+        {
+          "score": "00000000000000000000008fd41c81d9",
+          "weight": 100
+        },
+        {
+          "score": "000000000000000170337c2c424f661d",
+          "weight": 4294967295
+        }
+      ]
+    },
+    {
+      "domain": "61",
+      "h": "a7bef8ea64e2cd93",
+      "key": "6263",
+      "member": 7,
+      "neg_log2": 2619352673,
+      "salt": "fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67",
+      "score": "a7bef8ea64e2cd920c85ce3d11b149d9aac7c6534df3967defe3504133056c4f",
+      "weighted": [
+        {
+          "score": "000000000000000000000001a3c3bf58",
+          "weight": 1
+        },
+        {
+          "score": "00000000000000000000000347877eb1",
+          "weight": 2
+        },
+        {
+          "score": "000000000000000000000004eb4b3e09",
+          "weight": 3
+        },
+        {
+          "score": "0000000000000000000000a3f876be99",
+          "weight": 100
+        },
+        {
+          "score": "0000000000000001a3c3bf56eedebf9b",
+          "weight": 4294967295
+        }
+      ]
+    }
+  ]
+}
