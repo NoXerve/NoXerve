@@ -2,13 +2,14 @@
 //! quorum, following ABD (Attiya, Bar-Noy and Dolev, 1995).
 //!
 //! Every value carries a [`Tag`]: a [`Stamp`] (epoch, sequence), then the
-//! writer's [`WorkerId`], its boot and the number of the operation that made
-//! the tag. The boot is a number the writer draws at random each time its
-//! process starts, and operations are numbered within a boot, so a tag names
-//! one write: two writes never share a tag, even when the writer restarts
-//! with no memory of the tags it used, or runs operations at the same time.
-//! Request ids carry the same boot and operation number, so a reply to an
-//! earlier lifetime of a client is never taken for a reply to this one.
+//! writer's [`WorkerId`], its [`Incarnation`] and the number of the
+//! operation that made the tag. The incarnation names one start of the
+//! writer's process, and operations are numbered within an incarnation, so a
+//! tag names one write: two writes never share a tag, even when the writer
+//! restarts with no memory of the tags it used, or runs operations at the
+//! same time. Request ids carry the same incarnation and operation number,
+//! so a reply to an earlier lifetime of a client is never taken for a reply
+//! to this one.
 //! Replicas keep the value with the largest tag. Any worker can run an
 //! [`Operation`]:
 //!
@@ -70,9 +71,10 @@ use std::collections::BTreeSet;
 
 use noxerve_placement::WorkerId;
 
-use crate::{Error, Quorum, Stamp};
+use crate::{Error, Incarnation, Quorum, Stamp};
 
-/// Orders register values: by stamp, then by writer, boot and operation.
+/// Orders register values: by stamp, then by writer, incarnation and
+/// operation.
 /// A tag names one write: equal tags carry equal values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tag {
@@ -80,10 +82,11 @@ pub struct Tag {
     pub stamp: Stamp,
     /// The worker that wrote it. Breaks ties between equal stamps.
     pub writer: WorkerId,
-    /// The writer's boot: drawn at random each time its process starts.
-    /// Breaks ties between the writer's lifetimes.
-    pub boot: u64,
-    /// The writer's operation that made the tag, numbered within the boot.
+    /// The writer's incarnation: names the start of its process that made
+    /// the tag. Breaks ties between the writer's lifetimes.
+    pub incarnation: Incarnation,
+    /// The writer's operation that made the tag, numbered within the
+    /// incarnation.
     /// Breaks ties between the writer's operations.
     pub op: u64,
 }
@@ -93,9 +96,9 @@ pub struct Tag {
 /// lifetime of the client never matches a request of this one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId {
-    /// The client's boot: drawn at random each time its process starts.
-    pub boot: u64,
-    /// The operation, numbered by its client within the boot.
+    /// The client's incarnation: names the start of its process.
+    pub incarnation: Incarnation,
+    /// The operation, numbered by its client within the incarnation.
     pub op: u64,
     /// Bumped each time the operation starts over after being fenced.
     pub attempt: u32,
@@ -435,13 +438,13 @@ impl<V: Clone + PartialEq> Operation<V> {
         kind: Kind<V>,
     ) -> (Self, Outgoing<V>) {
         let cas = matches!(kind, Kind::Cas { .. });
-        let (client, boot) = client;
+        let (client, incarnation) = client;
         let mut this = Self {
             client,
             config,
             epoch,
             id: RequestId {
-                boot,
+                incarnation,
                 op,
                 attempt: 0,
             },
@@ -461,12 +464,12 @@ impl<V: Clone + PartialEq> Operation<V> {
         (this, out)
     }
 
-    /// Starts a read by `client` (its worker id and boot), as its operation
-    /// number `op`, at `epoch`. Returns the operation and the requests to
-    /// send.
+    /// Starts a read by `client` (its worker id and incarnation), as its
+    /// operation number `op`, at `epoch`. Returns the operation and the
+    /// requests to send.
     ///
-    /// The boot must be drawn at random each time the client's process
-    /// starts, and `op` must differ between the operations of one boot:
+    /// The incarnation must be new at each start of the client's process,
+    /// and `op` must differ between the operations of one incarnation:
     /// together they keep the client's request ids and tags apart from those
     /// of its other operations, in this lifetime and in earlier ones.
     pub fn read(
@@ -478,10 +481,11 @@ impl<V: Clone + PartialEq> Operation<V> {
         Self::start(client, config, epoch, op, Kind::Read)
     }
 
-    /// Starts a compare-and-set by `client` (its worker id and boot), as its
-    /// operation number `op`, at `epoch`: stores `new` if the register holds
-    /// `expected` (`None`: never written). Returns the operation and the
-    /// requests to send. See [`read`](Self::read) for the boot and `op`.
+    /// Starts a compare-and-set by `client` (its worker id and incarnation),
+    /// as its operation number `op`, at `epoch`: stores `new` if the
+    /// register holds `expected` (`None`: never written). Returns the
+    /// operation and the requests to send. See [`read`](Self::read) for the
+    /// incarnation and `op`.
     pub fn compare_and_set(
         client: (WorkerId, u64),
         config: Config,
@@ -493,9 +497,10 @@ impl<V: Clone + PartialEq> Operation<V> {
         Self::start(client, config, epoch, op, Kind::Cas { expected, new })
     }
 
-    /// Starts a write of `value` by `client` (its worker id and boot), as
-    /// its operation number `op`, at `epoch`. Returns the operation and the
-    /// requests to send. See [`read`](Self::read) for the boot and `op`.
+    /// Starts a write of `value` by `client` (its worker id and
+    /// incarnation), as its operation number `op`, at `epoch`. Returns the
+    /// operation and the requests to send. See [`read`](Self::read) for the
+    /// incarnation and `op`.
     pub fn write(
         client: (WorkerId, u64),
         config: Config,
@@ -566,7 +571,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                 sequence: max.sequence + 1,
             },
             writer: self.client,
-            boot: self.id.boot,
+            incarnation: self.id.incarnation,
             op: self.id.op,
         }
     }
@@ -769,7 +774,7 @@ impl<V: Clone + PartialEq> Operation<V> {
 #[derive(Clone, Debug)]
 pub struct RegisterClient {
     id: WorkerId,
-    boot: u64,
+    incarnation: Incarnation,
     config: Config,
     epoch: u64,
     next_op: u64,
@@ -777,11 +782,11 @@ pub struct RegisterClient {
 
 impl RegisterClient {
     /// A client on worker `id` for the register kept by `config`, at `epoch`.
-    /// `boot` must be drawn at random each time the worker's process starts.
-    pub fn new(id: WorkerId, boot: u64, config: Config, epoch: u64) -> Self {
+    /// `incarnation` must be new at each start of the worker's process.
+    pub fn new(id: WorkerId, incarnation: Incarnation, config: Config, epoch: u64) -> Self {
         Self {
             id,
-            boot,
+            incarnation,
             config,
             epoch,
             next_op: 0,
@@ -811,21 +816,26 @@ impl RegisterClient {
         new: V,
     ) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
-        let client = (self.id, self.boot);
+        let client = (self.id, self.incarnation);
         Operation::compare_and_set(client, self.config.clone(), self.epoch, op, expected, new)
     }
 
     /// Starts a read.
     pub fn read<V: Clone + PartialEq>(&mut self) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
-        Operation::read((self.id, self.boot), self.config.clone(), self.epoch, op)
+        Operation::read(
+            (self.id, self.incarnation),
+            self.config.clone(),
+            self.epoch,
+            op,
+        )
     }
 
     /// Starts a write of `value`.
     pub fn write<V: Clone + PartialEq>(&mut self, value: V) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
         Operation::write(
-            (self.id, self.boot),
+            (self.id, self.incarnation),
             self.config.clone(),
             self.epoch,
             op,
@@ -1057,10 +1067,10 @@ mod tests {
         };
         rs[0].1.handle(store);
         assert_eq!(to, 1);
-        // It restarts under the same worker id, at a new boot, with no
+        // It restarts under the same worker id, at a new incarnation, with no
         // memory of that store. Its query reaches replicas 2 and 3, which
         // missed it, so it picks the same stamp, and its operation number
-        // starts over too; the boot keeps the tags apart.
+        // starts over too; the incarnation keeps the tags apart.
         rs[0].2 = false;
         let mut after = RegisterClient::new(102, 0xb007, config.clone(), 1);
         let (mut w, out) = after.write(150);
@@ -1094,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_to_an_earlier_boot_is_ignored() {
+    fn a_reply_to_an_earlier_incarnation_is_ignored() {
         let config = Config::majority([1, 2, 3]).unwrap();
         let mut rs = replicas(&[true, true, true]);
         // Brings a write to its store phase and returns its stores.

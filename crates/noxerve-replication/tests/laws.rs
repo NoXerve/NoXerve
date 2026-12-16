@@ -7,7 +7,7 @@
 //!   that inflated the state.
 //! - R2 reduction: no monoid or homomorphism helpers exist yet; the map's
 //!   digest fold (XOR of entry hashes per bucket) is tested as one.
-//! - R3 stamp order: stamps, tags and hybrid logical clocks, and
+//! - R3 stamp order: stamps, tags and Lamport clocks, map tags, and
 //!   [`freshest`].
 //! - R4 quorum system: [`Quorum`].
 //! - R7 scoped composition: no scope object exists yet; a pure model of
@@ -24,7 +24,7 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::blob::{
     BlobConfig, BlobId, BlobStore, Manifest, MemoryStorage, chunk_hash,
 };
-use noxerve_replication::hlc::{Clock, Timestamp};
+use noxerve_replication::lamport::Clock;
 use noxerve_replication::lease::{SinkFence, SinkRefusal};
 use noxerve_replication::log::{self, Log};
 use noxerve_replication::map::{self, Delta, Map, MapReplica};
@@ -46,22 +46,23 @@ fn any_stamp() -> impl Strategy<Value = Stamp> {
     (any::<u64>(), any::<u64>()).prop_map(|(epoch, sequence)| Stamp { epoch, sequence })
 }
 
-fn timestamp() -> impl Strategy<Value = Timestamp> {
-    (0u64..6, 0u64..3).prop_map(|(physical, logical)| Timestamp { physical, logical })
-}
-
 fn map_entry() -> impl Strategy<Value = (Vec<u8>, map::Entry)> {
     (
         prop::collection::vec(0u8..4, 1..3),
-        timestamp(),
+        0u64..6,
         1u64..4,
+        0u64..2,
         prop::option::of(prop::collection::vec(any::<u8>(), 0..3)),
     )
-        .prop_map(|(key, time, writer, value)| {
+        .prop_map(|(key, counter, writer, incarnation, value)| {
             (
                 key,
                 map::Entry {
-                    tag: map::Tag { time, writer },
+                    tag: map::Tag {
+                        counter,
+                        writer,
+                        incarnation,
+                    },
                     value,
                 },
             )
@@ -105,13 +106,13 @@ fn log_entry() -> impl Strategy<Value = log::Entry> {
     (
         1u64..4,
         1u64..5,
-        timestamp(),
+        0u64..6,
         prop::collection::vec(0u8..3, 0..2),
     )
-        .prop_map(|(writer, seq, time, payload)| log::Entry {
+        .prop_map(|(writer, seq, counter, payload)| log::Entry {
             writer,
             seq,
-            time,
+            counter,
             payload,
         })
 }
@@ -121,10 +122,7 @@ fn honest_entry(writer: WorkerId, seq: u64) -> log::Entry {
     log::Entry {
         writer,
         seq,
-        time: Timestamp {
-            physical: seq * 10 + writer,
-            logical: 0,
-        },
+        counter: seq * 10 + writer,
         payload: vec![writer as u8, seq as u8],
     }
 }
@@ -272,14 +270,13 @@ proptest! {
         d in a_map(),
         key in prop::collection::vec(0u8..4, 1..3),
         value in prop::option::of(any::<u8>()),
-        now in 0u64..8,
     ) {
-        let mut r = MapReplica::new(2);
+        let mut r = MapReplica::new(2, 1);
         r.handle(map::MapMessage::Delta(a.to_delta()));
         let before = r.map().clone();
         let sent = match value {
-            Some(v) => r.put(key, vec![v], now),
-            None => r.remove(key, now),
+            Some(v) => r.put(key, vec![v]),
+            None => r.remove(key),
         };
         prop_assert!(map_le(&before, r.map()));
         // The delta a write sends is part of the new state.
@@ -350,7 +347,7 @@ proptest! {
     /// R1 (log): updates are inflationary: inserting an entry, or appending
     /// one, never loses anything: s ≤ s • u.
     #[test]
-    fn log_updates_are_inflationary(a in a_log(), e in log_entry(), payload in any::<u8>(), now in 0u64..8) {
+    fn log_updates_are_inflationary(a in a_log(), e in log_entry(), payload in any::<u8>()) {
         let mut l = a.clone();
         l.insert(&e);
         prop_assert!(log_le(&a, &l));
@@ -358,7 +355,7 @@ proptest! {
         let mut r = log::LogReplica::new(9, |s, e| s.extend(&e.payload));
         r.handle(log::LogMessage::Delta(held(&a)));
         let before = r.log().clone();
-        r.append(vec![payload], now).unwrap();
+        r.append(vec![payload]).unwrap();
         prop_assert!(log_le(&before, r.log()));
     }
 
@@ -703,8 +700,91 @@ fn reply() -> impl Strategy<Value = Replica<u8>> {
 
 #[derive(Clone, Debug)]
 enum ClockOp {
-    Tick(u64),
-    Observe(Timestamp),
+    Tick,
+    Observe(u64),
+}
+
+/// One step of a run of map replicas: replica `at` writes `key`, or the
+/// delta of an earlier write is delivered to replica `to`, or replica `at`
+/// restarts with nothing, at a new incarnation.
+#[derive(Clone, Debug)]
+enum MapStep {
+    Write {
+        at: usize,
+        key: u8,
+    },
+    Deliver {
+        write: prop::sample::Index,
+        to: usize,
+    },
+    Restart {
+        at: usize,
+    },
+}
+
+fn map_steps() -> impl Strategy<Value = Vec<MapStep>> {
+    prop::collection::vec(
+        prop_oneof![
+            3 => (0usize..3, 0u8..2).prop_map(|(at, key)| MapStep::Write { at, key }),
+            3 => (any::<prop::sample::Index>(), 0usize..3)
+                .prop_map(|(write, to)| MapStep::Deliver { write, to }),
+            1 => (0usize..3).prop_map(|at| MapStep::Restart { at }),
+        ],
+        1..40,
+    )
+}
+
+/// One write of a map run: its key and tag, and the writes its replica had
+/// merged (or made) before it: its causal past.
+struct Write {
+    key: u8,
+    tag: map::Tag,
+    delta: map::MapMessage,
+    past: BTreeSet<usize>,
+}
+
+/// Runs `steps` over three map replicas of workers 1, 2 and 3. Returns the
+/// writes in the order they were made.
+fn run_map(steps: &[MapStep]) -> Vec<Write> {
+    let mut incarnations = [1u64; 3];
+    let mut rs: Vec<MapReplica> = (0..3)
+        .map(|i| MapReplica::new(i as WorkerId + 1, 1))
+        .collect();
+    // The writes each replica has made or merged.
+    let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); 3];
+    let mut writes: Vec<Write> = Vec::new();
+    for step in steps {
+        match step {
+            MapStep::Write { at, key } => {
+                let delta = rs[*at].put(vec![*key], vec![writes.len() as u8]);
+                let map::MapMessage::Delta(d) = &delta else {
+                    unreachable!()
+                };
+                let tag = d.get(&[*key]).unwrap().tag;
+                writes.push(Write {
+                    key: *key,
+                    tag,
+                    delta: delta.clone(),
+                    past: seen[*at].clone(),
+                });
+                seen[*at].insert(writes.len() - 1);
+            }
+            MapStep::Deliver { write, to } if !writes.is_empty() => {
+                let i = write.index(writes.len());
+                rs[*to].handle(writes[i].delta.clone());
+                let past = writes[i].past.clone();
+                seen[*to].insert(i);
+                seen[*to].extend(past);
+            }
+            MapStep::Deliver { .. } => {}
+            MapStep::Restart { at } => {
+                incarnations[*at] += 1;
+                rs[*at] = MapReplica::new(*at as WorkerId + 1, incarnations[*at]);
+                seen[*at].clear();
+            }
+        }
+    }
+    writes
 }
 
 proptest! {
@@ -733,23 +813,23 @@ proptest! {
     ) {
         if a.epoch < b.epoch {
             prop_assert!(a < b);
-            let tag = |stamp, (writer, boot, op)| register::Tag { stamp, writer, boot, op };
+            let tag = |stamp, (writer, incarnation, op)| register::Tag { stamp, writer, incarnation, op };
             let (ta, tb) = (tag(a, wa), tag(b, wb));
             prop_assert!(ta < tb);
         }
     }
 
-    /// R3: register tags are ordered by stamp first; the writer, its boot
-    /// and its operation break ties only between equal stamps, and two
-    /// tags are equal only if all four are.
+    /// R3: register tags are ordered by stamp first; the writer, its
+    /// incarnation and its operation break ties only between equal stamps,
+    /// and two tags are equal only if all four are.
     #[test]
-    fn register_tags_order_by_stamp_then_writer_boot_and_op(
+    fn register_tags_order_by_stamp_then_writer_incarnation_and_op(
         a in any_stamp(),
         b in any_stamp(),
         wa in (0u64..3, 0u64..3, 0u64..3),
         wb in (0u64..3, 0u64..3, 0u64..3),
     ) {
-        let tag = |stamp, (writer, boot, op)| register::Tag { stamp, writer, boot, op };
+        let tag = |stamp, (writer, incarnation, op)| register::Tag { stamp, writer, incarnation, op };
         let (ta, tb) = (tag(a, wa), tag(b, wb));
         if a != b {
             prop_assert_eq!(ta.cmp(&tb), a.cmp(&b));
@@ -759,31 +839,71 @@ proptest! {
         prop_assert_eq!(ta == tb, a == b && wa == wb);
     }
 
-    /// R3: a hybrid logical clock grows strictly: under any sequence of
-    /// physical times and observed timestamps, every tick is larger than
-    /// everything the clock issued or observed before.
+    /// R3: a Lamport clock is monotone: under any sequence of local events
+    /// and observed counters, every tick is larger than everything the
+    /// clock issued or observed before, and the clock never goes back.
     #[test]
-    fn hlc_ticks_grow_strictly(ops in prop::collection::vec(
+    fn lamport_counters_grow_strictly(ops in prop::collection::vec(
         prop_oneof![
-            (0u64..20).prop_map(ClockOp::Tick),
-            (0u64..20, 0u64..4).prop_map(|(physical, logical)| ClockOp::Observe(Timestamp { physical, logical })),
+            Just(ClockOp::Tick),
+            (0u64..40).prop_map(ClockOp::Observe),
         ],
         1..30,
     )) {
         let mut clock = Clock::new();
-        let mut seen: Option<Timestamp> = None;
+        let mut seen: Option<u64> = None;
         for op in ops {
+            let before = clock.last();
             match op {
-                ClockOp::Tick(now) => {
-                    let t = clock.tick(now);
+                ClockOp::Tick => {
+                    let t = clock.tick();
                     if let Some(s) = seen {
-                        prop_assert!(t > s, "{t:?} after {s:?}");
+                        prop_assert!(t > s, "{t} after {s}");
                     }
                     seen = Some(t);
                 }
                 ClockOp::Observe(t) => {
                     clock.observe(t);
                     seen = seen.max(Some(t));
+                }
+            }
+            prop_assert!(clock.last() >= before);
+        }
+    }
+
+    /// R3: map tags are unique per writer and incarnation: under any run of
+    /// writes, deliveries and restarts that forget everything, no two
+    /// writes share a tag, and a writer's tags grow within an incarnation.
+    #[test]
+    fn map_tags_are_unique_per_writer_and_incarnation(steps in map_steps()) {
+        let writes = run_map(&steps);
+        let tags: BTreeSet<map::Tag> = writes.iter().map(|w| w.tag).collect();
+        prop_assert_eq!(tags.len(), writes.len());
+        for (i, a) in writes.iter().enumerate() {
+            for b in &writes[i + 1..] {
+                if (a.tag.writer, a.tag.incarnation) == (b.tag.writer, b.tag.incarnation) {
+                    prop_assert!(a.tag.counter < b.tag.counter);
+                }
+            }
+        }
+    }
+
+    /// R3: causally later map writes win: a write made after its replica
+    /// merged (or made) another write to the same key has a larger tag,
+    /// so every replica that merges both keeps the later one, whatever the
+    /// order of delivery.
+    #[test]
+    fn map_causally_later_writes_win(steps in map_steps()) {
+        let writes = run_map(&steps);
+        for w in &writes {
+            for &p in &w.past {
+                prop_assert!(writes[p].tag < w.tag, "{:?} after {:?}", w.tag, writes[p].tag);
+                if writes[p].key == w.key {
+                    let mut r = MapReplica::new(9, 1);
+                    r.handle(w.delta.clone());
+                    r.handle(writes[p].delta.clone());
+                    let map::MapMessage::Delta(d) = &w.delta else { unreachable!() };
+                    prop_assert_eq!(r.get(&[w.key]), d.get(&[w.key]).unwrap().value.as_deref());
                 }
             }
         }

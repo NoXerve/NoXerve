@@ -26,17 +26,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use noxerve_pkg::StateKind;
 use noxerve_placement::WorkerId;
-use noxerve_replication::Stamp;
-use noxerve_replication::hlc::Timestamp;
 use noxerve_replication::map::{BUCKETS, Delta, Digest, Entry, MapMessage, MapReplica, Tag};
 use noxerve_replication::register::{
     self, Operation, Outcome, RegisterReplica, Reply, Request, RequestId,
 };
 use noxerve_replication::watch::MapBatch;
+use noxerve_replication::{Incarnation, Stamp};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::lease::hex;
@@ -69,10 +68,10 @@ type Registers = HashMap<(String, Vec<u8>), RegisterReplica<Vec<u8>>>;
 /// The replicas of one worker. See the module documentation.
 pub(crate) struct Replicas {
     me: WorkerId,
-    /// This start's boot, drawn at random: with the operation's number, it
-    /// keeps the tags of this worker's register writes apart from those of
-    /// its earlier starts.
-    boot: u64,
+    /// This start's incarnation: with the operation's number, it keeps the
+    /// tags of this worker's register writes apart from those of its
+    /// earlier starts.
+    incarnation: Incarnation,
     kinds: BTreeMap<String, StateKind>,
     maps: Mutex<BTreeMap<String, MapReplica>>,
     registers: Mutex<Registers>,
@@ -108,15 +107,19 @@ struct DurableRegister {
 }
 
 impl Replicas {
-    pub(crate) fn new(me: WorkerId, kinds: BTreeMap<String, StateKind>) -> Self {
+    pub(crate) fn new(
+        me: WorkerId,
+        incarnation: Incarnation,
+        kinds: BTreeMap<String, StateKind>,
+    ) -> Self {
         let maps = kinds
             .iter()
             .filter(|(_, k)| **k == StateKind::Map)
-            .map(|(name, _)| (name.clone(), MapReplica::new(me)))
+            .map(|(name, _)| (name.clone(), MapReplica::new(me, incarnation)))
             .collect();
         Replicas {
             me,
-            boot: crate::mesh::random_u64(),
+            incarnation,
             kinds,
             maps: Mutex::new(maps),
             registers: Mutex::new(HashMap::new()),
@@ -257,8 +260,8 @@ impl Replicas {
                     let mut maps = self.maps.lock().expect("maps lock");
                     let replica = maps.get_mut(name).ok_or_else(|| undeclared(name))?;
                     match &value {
-                        Some(v) => replica.put(key.clone(), wire::to_cbor(v), now_ms()),
-                        None => replica.remove(key.clone(), now_ms()),
+                        Some(v) => replica.put(key.clone(), wire::to_cbor(v)),
+                        None => replica.remove(key.clone()),
                     }
                 };
                 let MapMessage::Delta(delta) = message else {
@@ -417,7 +420,7 @@ impl Replicas {
             })?;
         let epoch = mesh.epoch().max(self.epoch.load(Ordering::Relaxed));
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let client = (self.me, self.boot);
+        let client = (self.me, self.incarnation);
         let (mut op, out) = match operation {
             RegisterOp::Write(v) => Operation::write(client, config, epoch, op_no, v),
             RegisterOp::Read => Operation::read(client, config, epoch, op_no),
@@ -637,7 +640,7 @@ impl Replicas {
                 };
                 // A reply to an earlier start of this worker answers
                 // nothing that runs now.
-                if id.boot != self.boot {
+                if id.incarnation != self.incarnation {
                     return;
                 }
                 if let Some(tx) = self.operations.lock().expect("operations lock").get(&id.op) {
@@ -686,19 +689,12 @@ fn undeclared(name: &str) -> Failure {
     )
 }
 
-/// Milliseconds since the Unix epoch: the physical part of map tags.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn entry_to_wire(key: &[u8], e: &Entry) -> MapEntry {
     MapEntry {
         key: key.to_vec(),
-        physical: e.tag.time.physical,
-        logical: e.tag.time.logical,
+        counter: e.tag.counter,
         writer: e.tag.writer,
+        incarnation: e.tag.incarnation,
         value: e.value.clone(),
     }
 }
@@ -714,11 +710,9 @@ pub(crate) fn from_entries(entries: &[MapEntry]) -> Delta {
             e.key.clone(),
             Entry {
                 tag: Tag {
-                    time: Timestamp {
-                        physical: e.physical,
-                        logical: e.logical,
-                    },
+                    counter: e.counter,
                     writer: e.writer,
+                    incarnation: e.incarnation,
                 },
                 value: e.value.clone(),
             },
@@ -747,7 +741,7 @@ fn digest_from_bytes(bytes: &[u8]) -> Digest {
 
 fn id_to_wire(id: RequestId) -> RegisterId {
     RegisterId {
-        boot: id.boot,
+        incarnation: id.incarnation,
         op: id.op,
         attempt: id.attempt,
     }
@@ -755,7 +749,7 @@ fn id_to_wire(id: RequestId) -> RegisterId {
 
 fn id_from_wire(id: RegisterId) -> RequestId {
     RequestId {
-        boot: id.boot,
+        incarnation: id.incarnation,
         op: id.op,
         attempt: id.attempt,
     }
@@ -766,7 +760,7 @@ fn tag_to_wire(t: register::Tag) -> RegisterTag {
         epoch: t.stamp.epoch,
         sequence: t.stamp.sequence,
         writer: t.writer,
-        boot: t.boot,
+        incarnation: t.incarnation,
         op: t.op,
     }
 }
@@ -778,7 +772,7 @@ fn tag_from_wire(t: RegisterTag) -> register::Tag {
             sequence: t.sequence,
         },
         writer: t.writer,
-        boot: t.boot,
+        incarnation: t.incarnation,
         op: t.op,
     }
 }
@@ -901,8 +895,8 @@ mod tests {
 
     #[test]
     fn digests_round_trip() {
-        let mut m = MapReplica::new(1);
-        m.put(b"a".to_vec(), b"1".to_vec(), 5);
+        let mut m = MapReplica::new(1, 1);
+        m.put(b"a".to_vec(), b"1".to_vec());
         let d = m.map().digest();
         assert_eq!(digest_from_bytes(&digest_to_bytes(&d)), d);
         assert_eq!(digest_from_bytes(&[1, 2]).buckets().len(), 0);
@@ -910,8 +904,8 @@ mod tests {
 
     #[test]
     fn entries_round_trip() {
-        let mut m = MapReplica::new(1);
-        let MapMessage::Delta(delta) = m.put(b"a".to_vec(), b"1".to_vec(), 5) else {
+        let mut m = MapReplica::new(1, 7);
+        let MapMessage::Delta(delta) = m.put(b"a".to_vec(), b"1".to_vec()) else {
             panic!("a delta");
         };
         assert_eq!(from_entries(&to_entries(&delta)), delta);

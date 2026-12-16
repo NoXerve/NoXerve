@@ -67,6 +67,7 @@ pub mod blob;
 mod callables;
 pub mod client;
 pub mod host;
+mod incarnation;
 pub mod lease;
 pub mod lend;
 mod mesh;

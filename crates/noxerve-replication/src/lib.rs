@@ -2,7 +2,7 @@
 //! ladder ([`ladder`]):
 //!
 //! - [`map`]: coordination-free. A delta-state CRDT map, last writer wins
-//!   per key by hybrid logical clock ([`hlc`]).
+//!   per key by Lamport clock ([`lamport`]).
 //! - [`log`]: coordination-free. One append-only log per writer, folded by
 //!   readers in one deterministic order, and compacted into a snapshot below
 //!   a cut that the holder of a [`lease`] chooses.
@@ -25,8 +25,8 @@
 #![forbid(unsafe_code)]
 
 pub mod blob;
-pub mod hlc;
 pub mod ladder;
+pub mod lamport;
 pub mod lease;
 pub mod log;
 pub mod map;
@@ -34,6 +34,14 @@ pub mod register;
 pub mod watch;
 
 use noxerve_placement::WorkerId;
+
+/// Names one start of a worker's process. Every start takes a new one: with
+/// stable storage, one greater than the last, stored before it is used;
+/// without, a random 64-bit number. A worker id and an incarnation together
+/// name one lifetime of a worker, so whatever a worker numbers within a
+/// lifetime (operations, rounds, writes) is told apart from what it numbered
+/// in an earlier one, even when it forgot everything.
+pub type Incarnation = u64;
 
 /// Orders writes: first by ownership epoch, then by sequence within it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

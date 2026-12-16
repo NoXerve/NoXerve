@@ -1271,6 +1271,7 @@ mod tests {
                 channel: tokio::sync::broadcast::channel(16).0,
                 callback: None,
             },
+            incarnation: 1,
         });
         let config = HostedConfig {
             mesh,

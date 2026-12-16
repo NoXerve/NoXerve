@@ -69,7 +69,7 @@
 //! writing a temporary file, syncing it, renaming it over the old one and
 //! syncing the directory, before its reply leaves. A worker that starts
 //! with stored state refuses grants for one lease period, since it no
-//! longer knows what it promised; every start has a new boot id.
+//! longer knows what it promised; every start has a new incarnation.
 //!
 //! A worker without a data directory does not vote: it answers every
 //! request as a voter that is restarting. Its promises would be safe after
@@ -88,6 +88,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant as StdInstant};
 
 use noxerve_placement::WorkerId;
+use noxerve_replication::Incarnation;
 use noxerve_replication::lease::{
     BootId, Instant, LeaseCandidate, LeaseConfig, LeaseEvent as MachineEvent, LeaseReply,
     LeaseRequest, LeaseVoter, Output, PeerMessage, RoundId, VoterDurable, succession,
@@ -96,7 +97,7 @@ pub use noxerve_replication::lease::{Refusal, SinkFence, SinkRefusal};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
-use crate::mesh::{Link, Mesh, random_u64};
+use crate::mesh::{Link, Mesh};
 use crate::wire::{
     self, LeaseFrame, LeaseMessage, LeasePeer, LeaseRefusal, LeaseRound, LeaseToken,
 };
@@ -306,7 +307,7 @@ impl Lease {
             st.contend = true;
             st.trying += 1;
             self.rt.refresh(&self.mesh, &mut st);
-            let now = self.rt.cand_now(&st);
+            let now = self.rt.now();
             let me = self.rt.me;
             let out = match st.candidate.as_mut() {
                 // Ask now, as a successor does, rather than after the
@@ -381,7 +382,7 @@ impl Lease {
     pub fn held_for(&self) -> Option<(Token, Duration)> {
         let st = self.rt.lock();
         let token = self.rt.holding(&st)?;
-        let now = self.rt.cand_now(&st);
+        let now = self.rt.now();
         let deadline = st.candidate.as_ref()?.deadline()?;
         Some((
             token,
@@ -438,7 +439,7 @@ impl Lease {
             if self.rt.holding(&st).is_none() {
                 return Err(LeaseError::NotHeld);
             }
-            let now = self.rt.cand_now(&st);
+            let now = self.rt.now();
             let c = st.candidate.as_mut().expect("a holder has a candidate");
             let out = match to {
                 Some(to) => c.hand_over(to, now),
@@ -495,7 +496,8 @@ pub(crate) struct LeaseRt {
     name: String,
     options: LeaseOptions,
     me: WorkerId,
-    /// This start's boot id, for the voter's clock.
+    /// This start's incarnation: the boot id of the voter's and the
+    /// candidate's clocks, and of the candidate's rounds.
     boot: BootId,
     /// The origin of every clock reading.
     clock: StdInstant,
@@ -523,7 +525,9 @@ struct RtState {
     candidate: Option<LeaseCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
-    cand_boot: BootId,
+    /// The rounds that the candidates of this start numbered: a new
+    /// candidate numbers its rounds after them.
+    rounds: u64,
     contend: bool,
     acquiring: usize,
     trying: usize,
@@ -591,17 +595,16 @@ struct Stored {
 }
 
 impl LeaseRt {
-    /// The lease `name` on worker `me`, with the voter's state loaded from
-    /// `data_dir` if there is one.
+    /// The lease `name` on worker `me` at its incarnation, with the voter's
+    /// state loaded from `data_dir` if there is one.
     pub(crate) fn new(
         name: &str,
         options: LeaseOptions,
-        me: WorkerId,
+        (me, boot): (WorkerId, Incarnation),
         data_dir: Option<&Path>,
         admitted: Vec<WorkerId>,
     ) -> Result<Self, WorkerError> {
         let clock = StdInstant::now();
-        let boot = random_u64();
         let file = data_dir.map(|d| d.join("leases").join(hex(name.as_bytes())));
         let length = micros(options.length);
         let now = Instant::new(boot, 0);
@@ -651,7 +654,7 @@ impl LeaseRt {
                 pinned: pinned.clone(),
                 candidate: None,
                 cand_voters: Vec::new(),
-                cand_boot: random_u64(),
+                rounds: 0,
                 contend: false,
                 acquiring: 0,
                 trying: 0,
@@ -702,23 +705,27 @@ impl LeaseRt {
         ))
     }
 
-    fn reading(&self, boot: BootId) -> Instant {
-        Instant::new(boot, micros(self.clock.elapsed()))
+    fn reading(&self) -> Instant {
+        Instant::new(self.boot, micros(self.clock.elapsed()))
     }
 
-    fn voter_now(&self) -> Instant {
-        self.reading(self.boot)
+    /// A reading of the clock, for the voter and the candidate alike.
+    fn now(&self) -> Instant {
+        self.reading()
     }
 
-    fn cand_now(&self, st: &RtState) -> Instant {
-        self.reading(st.cand_boot)
+    /// Drops the candidate, keeping the count of the rounds it numbered.
+    fn drop_candidate(st: &mut RtState) {
+        if let Some(c) = st.candidate.take() {
+            st.rounds = st.rounds.max(c.rounds());
+        }
     }
 
     fn holding(&self, st: &RtState) -> Option<Token> {
         if st.stopped {
             return None;
         }
-        st.candidate.as_ref()?.holding(self.cand_now(st))
+        st.candidate.as_ref()?.holding(self.now())
     }
 
     /// Stops the lease on this worker: it no longer holds it, contends or
@@ -729,7 +736,7 @@ impl LeaseRt {
         if let Some(t) = st.held.take() {
             let _ = self.events.send(LeaseEvent::Lost(t));
         }
-        st.candidate = None;
+        Self::drop_candidate(&mut st);
         drop(st);
         self.changed.notify_waiters();
     }
@@ -761,7 +768,7 @@ impl LeaseRt {
             self.after(&mut st);
             return LOOK;
         }
-        let now = self.cand_now(&st);
+        let now = self.now();
         let Some(c) = st.candidate.as_mut() else {
             return LOOK;
         };
@@ -772,7 +779,7 @@ impl LeaseRt {
             self.after(&mut st);
         }
         let next = st.candidate.as_ref().map_or(u64::MAX, |c| c.next_wake().at);
-        let now = self.cand_now(&st).at;
+        let now = self.now().at;
         Duration::from_micros(next.saturating_sub(now))
             .min(LOOK)
             .max(Duration::from_millis(1))
@@ -813,22 +820,17 @@ impl LeaseRt {
             .as_ref()
             .is_some_and(|c| c.is_idle() && (c.rank() != rank || st.cand_voters != voters));
         if stale || (!st.contend && st.candidate.as_ref().is_some_and(|c| c.is_idle())) {
-            st.candidate = None;
+            Self::drop_candidate(st);
         }
         if st.candidate.is_none() && st.contend {
             let Ok(config) = self.options.config(voters.clone()) else {
                 return;
             };
-            st.cand_boot = random_u64();
             st.cand_voters = voters;
-            let now = self.cand_now(st);
-            st.candidate = Some(LeaseCandidate::new(
-                self.me,
-                config,
-                rank,
-                mesh.epoch(),
-                now,
-            ));
+            let now = self.now();
+            let mut candidate = LeaseCandidate::new(self.me, config, rank, mesh.epoch(), now);
+            candidate.resume_rounds(st.rounds);
+            st.candidate = Some(candidate);
         }
     }
 
@@ -877,7 +879,7 @@ impl LeaseRt {
                         match self.vote(mesh, st, self.me, &voters, request) {
                             Some(Vote::Reply(reply)) => {
                                 note_refusal(st, &reply);
-                                let now = self.cand_now(st);
+                                let now = self.now();
                                 if let Some(c) = st.candidate.as_mut() {
                                     queue.extend(c.handle(self.me, reply, now));
                                 }
@@ -898,7 +900,7 @@ impl LeaseRt {
                 }
                 Output::Peer(to, message) => {
                     if to == self.me {
-                        let now = self.cand_now(st);
+                        let now = self.now();
                         if let Some(c) = st.candidate.as_mut() {
                             queue.extend(c.handle_peer(self.me, message, now));
                         }
@@ -922,7 +924,7 @@ impl LeaseRt {
 
     /// Notes the end of attempts and wakes whoever waits.
     fn after(&self, st: &mut RtState) {
-        let now = self.cand_now(st);
+        let now = self.now();
         let (attempting, holding) = match st.candidate.as_ref() {
             Some(c) => (c.is_attempting(), c.holding(now).is_some()),
             None => (false, false),
@@ -1007,7 +1009,7 @@ impl LeaseRt {
             return Some(Vote::Voters(pinned.clone()));
         }
         let before = voter.durable();
-        let reply = voter.handle(from, request, self.voter_now());
+        let reply = voter.handle(from, request, self.now());
         let durable = voter.durable();
         if durable != before {
             let pin = st.pinned.is_none();
@@ -1072,7 +1074,7 @@ impl LeaseRt {
             LeaseMessage::Reply(reply) => {
                 let reply = reply_from_wire(reply);
                 note_refusal(&mut st, &reply);
-                let now = self.cand_now(&st);
+                let now = self.now();
                 if let Some(c) = st.candidate.as_mut() {
                     let out = c.handle(from, reply, now);
                     self.run(mesh, &mut st, out);
@@ -1089,7 +1091,7 @@ impl LeaseRt {
                     st.contend = true;
                     self.refresh(mesh, &mut st);
                 }
-                let now = self.cand_now(&st);
+                let now = self.now();
                 if let Some(c) = st.candidate.as_mut() {
                     let out = c.handle_peer(from, message, now);
                     self.run(mesh, &mut st, out);
@@ -1139,7 +1141,7 @@ impl LeaseRt {
             .as_ref()
             .is_some_and(|c| c.is_idle() || c.is_attempting())
         {
-            st.candidate = None;
+            Self::drop_candidate(st);
             st.attempting = false;
         }
     }
@@ -1264,14 +1266,14 @@ fn token_from_wire(t: LeaseToken) -> Token {
 
 fn round_to_wire(r: RoundId) -> LeaseRound {
     LeaseRound {
-        boot: r.boot,
+        incarnation: r.incarnation,
         seq: r.seq,
     }
 }
 
 fn round_from_wire(r: LeaseRound) -> RoundId {
     RoundId {
-        boot: r.boot,
+        incarnation: r.incarnation,
         seq: r.seq,
     }
 }
