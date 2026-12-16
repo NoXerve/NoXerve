@@ -1,0 +1,83 @@
+# The contract between a service and the runtime library
+
+Status: design. Guarantees G2 and G10 depend on parts that are planned; see [roadmap.md](roadmap.md).
+
+**Principle.** A service declares only what it is: its interfaces, its state and the kind of that state, what a node must offer to run it, and the bounds of its scale. The runtime library alone decides, and hides from the service, which worker serves each call, where workers and copies of state live, and how many workers run and when they start, stop or move.
+
+## Definitions
+
+- **Node.** A machine.
+- **Worker.** An operating-system process that embeds the runtime library and runs the service's code.
+- **Declaration.** The service's exported and imported interfaces; its state and the kind of each part (for example `map`, `register`, `lease`); its needs (`[needs]`: the features and amounts a node must offer); and its scale bounds (`[workers] min` and `max`).
+- **Eligible node.** A node whose stated profile meets the service's `[needs]`.
+- **Placement.** Which worker serves each call; on which nodes workers and copies of state live; how many workers run; and when each starts, stops or moves.
+- **Placement transparency.** No interface lets the service name a node, an address, a number of workers per node or a moment to act; and the service gives the same results under every placement, except that a call may fail by its deadline.
+- **Deadline.** The time by which a call returns a result or fails. A call that fails may or may not have taken effect.
+- **Available.** Every call from a client that can reach an eligible worker of the service is eventually answered.
+- **Elastic.** The runtime library changes the number of workers to follow the load, within `min` and `max`, without the service acting.
+- **Safety property.** Something that never goes wrong, in any run.
+- **Liveness property.** Something that eventually happens, in every run that meets the stated assumptions.
+
+## The contract
+
+The contract is a pair: assumptions and guarantees. The guarantees hold in every run in which the assumptions hold.
+
+**Assumptions the service meets (the service rules).**
+
+| | Rule |
+|---|---|
+| S1 | **No hidden state.** Durable data lives only in declared state. |
+| S2 | **Idempotent by default.** A call that is not idempotent is declared so. |
+| S3 | **Deadlines on every call,** including calls the service makes. |
+| S4 | **No singletons.** The service never assumes it is the only worker; exclusivity uses declared locks, leases and registers. |
+| S5 | **Start and stop fast,** within the limits the manifest declares. |
+| S6 | **Any worker may vanish.** The service is correct if any worker stops at any instant. |
+| S7 | **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state. |
+
+**Assumptions about the environment.**
+
+| | Assumption |
+|---|---|
+| E1 | Workers and nodes fail only by stopping. An admitted worker follows the protocol. |
+| E2 | Messages may be delayed, lost or reordered, but the network is eventually stable for long enough for workers that are up to reach each other. |
+| E3 | Enough eligible nodes exist for the load, up to `[workers] max`. |
+| E4 | For state that needs a quorum (`register`, `lease`), a majority of the workers holding it are up and can reach each other. |
+
+**Guarantees: safety.** These hold always, under any pattern of failures and delays.
+
+| | Guarantee |
+|---|---|
+| G1 | No interface lets the service name a node, an address, a number of workers per node or a moment to act. |
+| G2 | A worker runs only on an eligible node. |
+| G3 | A call not declared idempotent is never sent to a second worker. |
+| G4 | No call waits past its deadline: it returns a result or fails by then. |
+| G5 | Workers that share the same view of their group agree on which worker serves each key. |
+| G6 | Declared state keeps the semantics of its kind: a `register` behaves as a single copy; copies of a `map` that received the same updates hold the same value; a `lease` accepts writes from at most one holder at a time. |
+
+**Guarantees: liveness.** These hold eventually, whenever E2–E4 hold.
+
+| | Guarantee |
+|---|---|
+| G7 | A worker that stops or becomes unreachable is detected, and its calls and keys move to other workers. |
+| G8 | The service is available: every call from a client that can reach an eligible worker is answered within its deadline. |
+| G9 | Every update to declared state reaches every copy that is up and connected. |
+| G10 | The number of workers returns to within `[workers] min` and `max` and follows the load, and workers lost to failures are replaced. |
+
+**Not guaranteed.**
+
+- Exactly-once execution: a call that failed by its deadline may or may not have taken effect. S2 makes retries safe.
+- Progress for quorum state on the side of a network split that holds less than a majority: those calls fail by their deadline.
+- Any response time while the network is unstable.
+- Failure detection without mistakes: a slow worker can be taken for a stopped one. S4 and S6 make this safe.
+- `[workers] min` when fewer eligible nodes exist than it needs.
+- Behaviour under workers that do not follow the protocol.
+
+## References
+
+- L. Lamport. Proving the correctness of multiprocess programs. IEEE TSE 3(2), 1977.
+- B. Alpern, F. B. Schneider. Defining liveness. Information Processing Letters 21(4), 1985.
+- M. Abadi, L. Lamport. Conjoining specifications. ACM TOPLAS 17(3), 1995.
+- C. Dwork, N. Lynch, L. Stockmeyer. Consensus in the presence of partial synchrony. JACM 35(2), 1988.
+- J. Waldo, G. Wyant, A. Wollrath, S. Kendall. A note on distributed computing. Sun Microsystems Laboratories, SMLI TR-94-29, 1994.
+- G. Candea, A. Fox. Crash-only software. HotOS IX, 2003.
+- N. R. Herbst, S. Kounev, R. Reussner. Elasticity in cloud computing: what it is, and what it is not. ICAC 2013.

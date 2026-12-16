@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map` and `register` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)); carrying `log` and `lease` messages is planned.
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map` and `register` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)); carrying `log`, `blob` and `lease` messages is planned.
 
 ## Declaring state
 
@@ -23,6 +23,7 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 |---|---|---|---|---|
 | `map` | 2: coordination-free | each entry converges; last writer wins per key | `n − 1` (one live replica is enough) | built (replica state machine) |
 | `log` | 2: coordination-free | each writer's log converges; every replica folds the logs in the same order | `n − 1` | built (replica state machine) |
+| `blob` | 2: coordination-free | immutable and addressed by content, so replicas only differ in what they hold | `n − 1` (one replica that holds it) | built (store state machine) |
 | `register` | 3: leaderless quorum | linearizable reads and writes | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
 | `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines) |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
@@ -36,7 +37,7 @@ The table is also in code, in the `ladder` module:
 
 ```rust
 pub enum Rung { Computed = 1, CoordinationFree = 2, LeaderlessQuorum = 3, LeaderlessConsensus = 4 }
-pub enum StateKind { Map, Register, Lease, Log, Counter, Set, Lock, Queue }
+pub enum StateKind { Map, Register, Lease, Log, Blob, Counter, Set, Lock, Queue }
 
 StateKind::from_name("register")?.rung();          // Rung::LeaderlessQuorum
 Rung::LeaderlessQuorum.needs_majority();           // true
@@ -361,9 +362,10 @@ Two rules are enforced: writes need a majority (`2w > n`), and reads overlap wri
 
 ## Planned
 
-- **Running `log` and `lease` in the runtime library:** carrying their messages between workers, timers for lease ticks, and storing a lease voter's durable state.
-- **`log` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
-- **`log` compaction:** a snapshot plus a compaction point per writer. Compacting needs a cut that no writer can still append below, and knowing that needs every writer to confirm it, as dropping a `map` tombstone does; a lease holder can choose the cut.
+- **Running `log`, `blob` and `lease` in the runtime library:** carrying their messages between workers, timers for lease ticks, compaction rounds and blob fetches, and storing a lease voter's durable state, blob pins and each writer's log and clock.
+- **`log`, `blob` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
+- **Compaction without every replica:** today a compaction round waits for every replica of the log, so one unreachable replica pauses compaction (never appends).
+- **Content-defined chunks for `blob`,** so an edited file shares most chunks with its previous version.
 - **Bounded memory in the `SinkFence`:** today it keeps every effect id it has taken.
 - **Rung 4, leaderless consensus,** for `lock` and `queue`. A leaderless protocol (EPaxos or CASPaxos are candidates) lets any replica propose. A replica that recently succeeded may skip a round as a speed-up, but no replica is required. Every lock grant carries a fencing token: an epoch that increases with each grant. A resource refuses a request whose token is older than one it has already seen, so a holder that was paused and lost its lock cannot act on it.
 - **`counter` and `set`,** coordination-free like `map`.

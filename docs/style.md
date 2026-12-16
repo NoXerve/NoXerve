@@ -12,7 +12,7 @@ The parts below come in this order. A section with nothing to say yet is left ou
    - the tagline in bold, starting with the repository's name (`NoxSystem: the service manager of NoXerve.`), then one plain sentence. NoXerve's sentence also names the platform's properties (fully distributed, no center, no single point of failure, no planned downtime); services inherit them and do not repeat them;
 2. `---`
 3. **Status**, as a quote: `> **Status: <planned | in progress | usable | stable>.** <one or two sentences>`, linking the roadmap.
-4. In NoXerve only: `## Declarative services, with distribution transparency`. The first design principle, stated before anything else, with its table.
+4. In NoXerve only: `## Declarative services, with placement transparency`. The first design principle, stated before anything else, with its table.
 5. `## What it is`: short bullets.
 6. `## How it fits together`: a short paragraph, with one diagram (below) only in NoXerve itself and in services whose workers are placed in a way of their own (for example one per node, or a rolling master group): they draw NoXerve's README graph with their own workers in it. An ordinary service is workers placed by NoXerve, so NoXerve's diagram already shows it; draw nothing.
 7. Sections that only this repository needs, for example a planned manifest.

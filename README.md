@@ -10,18 +10,20 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 > **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
 
-## Declarative services, with distribution transparency
+## Declarative services, with placement transparency
 
-A service is declared. Its manifest and its code state what the service is, and never how to run it:
+A service declares what it is, and never how to run it. The runtime library decides the rest and hides it from the service:
 
-| The service declares | The service never sees |
+| The service declares | The runtime library decides, and the service never sees |
 |---|---|
-| the interfaces it exports and imports | whether a call is local or remote, and which worker answers it |
-| the state it keeps, and its kind | where the copies of that state live |
-| what a machine must offer to run it (`[needs]`) | which machines exist, and how they are configured |
-| how far it may scale (`[workers] min` and `max`) | how many workers run, where, and when they start, stop or move |
+| the interfaces it exports and imports | which worker answers each call, and whether that worker is local or remote |
+| the state it keeps, and the kind of each part | where the copies of that state live |
+| what a node must offer to run it (`[needs]`) | which nodes exist, and how they are configured |
+| how far it may scale (`[workers] min` and `max`) | how many workers run, on which nodes, and when they start, stop or move |
 
-The runtime library makes those decisions and hides them from the service. The contract has two sides: the service follows the [service rules](docs/updates.md#the-rules-every-service-follows), and in return the runtime library keeps it available and scales it as machines join, differ and fail. This is NoXerve's first [design principle](docs/README.md#design-principles).
+No interface lets a service name a node, an address, a number of workers per node or a moment to act. Failure is not hidden: every call has a deadline, and returns a result or fails by then.
+
+The contract has two sides. The service follows the [service rules](docs/updates.md#the-rules-every-service-follows). In return, the runtime library guarantees that the service behaves the same wherever its workers run, and keeps it available and elastic while enough nodes that meet its needs are up and connected. This is NoXerve's first [design principle](docs/README.md#design-principles); its full contract is in [docs/contract.md](docs/contract.md).
 
 ## What it is
 

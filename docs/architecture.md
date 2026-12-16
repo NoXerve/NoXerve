@@ -183,7 +183,7 @@ NoXerve defines the parts every service manager needs (planned): the kernel inte
 
 ### What a service declares, and what the runtime library decides
 
-A service is declarative: its developer states the desired result (**what**), and the runtime library decides **who, where, when and how**, hiding it from the service (distribution transparency; see the [README](../README.md#declarative-services-with-distribution-transparency)). The developer never names a node and knows nothing about how the nodes are configured.
+A service is declarative: its developer states the desired result (**what**), and the runtime library decides **who, where, when and how**, hiding it from the service (placement transparency; see [contract.md](contract.md)). The developer never names a node and knows nothing about how the nodes are configured.
 
 | The developer declares (what) | The runtime library decides |
 |---|---|
