@@ -1,5 +1,5 @@
 """The client: calls a worker on this node over its Unix socket, and holds a
-lease through it (protocol.md, sections 9.1, 9.3, 9.4 and 9.5.1).
+hold through it (protocol.md, sections 9.1, 9.3, 9.4 and 9.5.1).
 
 A :class:`Client` runs one reader thread per connection, so its methods may
 be called from several threads at once.
@@ -18,8 +18,8 @@ from .datatype import Index, Raw
 from .errors import (
     CallFailed,
     ConnectionClosed,
-    LeaseRefused,
-    LeaseTimeout,
+    HoldRefused,
+    HoldTimeout,
     NotHeld,
     ProtocolError,
     Refused,
@@ -50,7 +50,7 @@ class Callable:
 
 @dataclass(frozen=True)
 class Refusal:
-    """Why the voters refused to grant a lease (section 7.5): ``recovering``,
+    """Why the voters refused to grant a hold (section 7.5): ``recovering``,
     ``behind``, ``held``, ``reserved``, ``stale`` or ``superseded``."""
 
     kind: str
@@ -70,18 +70,18 @@ class Refusal:
 
 @dataclass(frozen=True)
 class Holder:
-    """A holder of a lease, as the worker knows it."""
+    """A holder of a hold, as the worker knows it."""
 
     worker: int
     token: Token
-    #: Whether it holds the lease for this client.
+    #: Whether it has the hold for this client.
     yours: bool
 
 
 @dataclass(frozen=True)
-class LeaseEvent:
-    """News of a lease: ``held`` (this client holds it under ``token``), ``lost``
-    (this client no longer holds the lease it held under ``token``) or ``holder``
+class HoldEvent:
+    """News of a hold: ``held`` (this client holds it under ``token``), ``lost``
+    (this client no longer has the hold it held under ``token``) or ``holder``
     (``worker`` holds it under ``token``, for itself or for another client)."""
 
     kind: str
@@ -221,7 +221,7 @@ class Client:
 
     def close(self) -> None:
         """Closes the connection. The worker gives up what it lent on it, and
-        releases a lease it holds for this client."""
+        releases a hold it holds for this client."""
         self._link.close()
         self._reader.join(timeout=2.0)
 
@@ -270,24 +270,24 @@ class Client:
                 elif kind == "refused":
                     error = Refused(str(body.get("reason")), str(body.get("message", "")))
                     break
-                elif kind in ("reply", "local-lease-reply"):
+                elif kind in ("reply", "local-hold-reply"):
                     with self._lock:
                         waiter = self._waiting.pop(body.get("id"), None)
                     if waiter is not None:
                         waiter.frame = {kind: body}
                         waiter.event.set()
-                elif kind == "local-lease-event":
+                elif kind == "local-hold-event":
                     with self._lock:
                         q = self._watches.get(body.get("id"))
                     if q is not None:
                         event = body["event"]
                         if isinstance(event, dict) and "held" in event:
-                            q.put(LeaseEvent("held", _token(event["held"])))
+                            q.put(HoldEvent("held", _token(event["held"])))
                         elif isinstance(event, dict) and "lost" in event:
-                            q.put(LeaseEvent("lost", _token(event["lost"])))
+                            q.put(HoldEvent("lost", _token(event["lost"])))
                         elif isinstance(event, dict) and "holder" in event:
                             h = event["holder"]
-                            q.put(LeaseEvent("holder", _token(h["token"]), int(h["worker"])))
+                            q.put(HoldEvent("holder", _token(h["token"]), int(h["worker"])))
                 # Other frames are not for clients.
         except Exception as e:  # noqa: BLE001
             error = e if isinstance(e, (ConnectionClosed, ProtocolError)) else ConnectionClosed(str(e))
@@ -468,64 +468,64 @@ class Client:
         """The worker's functions, as ``interface.function``."""
         return list(self._call("functions", deadline=deadline))
 
-    # ----- leases -------------------------------------------------------------
+    # ----- holds -------------------------------------------------------------
 
-    def _lease_op(self, name: str, op, wait: float | None = CALL_DEADLINE + 2.0):
+    def _hold_op(self, name: str, op, wait: float | None = CALL_DEADLINE + 2.0):
         body = {"id": self._new_id(), "name": name, "op": op}
-        _, reply = self._request("local-lease", body, wait)
+        _, reply = self._request("local-hold", body, wait)
         return body["id"], self._result(reply)
 
-    def lease(self, name: str, wait: float | None = None) -> Lease:
-        """Holds the lease `name` through the worker.
+    def hold(self, name: str, wait: float | None = None) -> Hold:
+        """Has the hold `name` through the worker.
 
-        With `wait` None, the worker contends until it holds the lease for
+        With `wait` None, the worker contends until it has the hold for
         this client; with a `wait` of 0, it makes one attempt. With another
         `wait`, this client gives up after that many seconds of its own: it
         tells the worker to stop contending for it, and raises
-        :class:`~noxerve.errors.LeaseTimeout`. The wait is this client's
-        patience; nothing in the lease depends on it.
+        :class:`~noxerve.errors.HoldTimeout`. The wait is this client's
+        patience; nothing in the hold depends on it.
 
-        Returns a :class:`Lease`, which releases the lease when it is used as
+        Returns a :class:`Hold`, which releases the hold when it is used as
         a context manager and the block ends. Raises
-        :class:`~noxerve.errors.LeaseRefused` if the voters refused the one
-        attempt, and :class:`~noxerve.errors.NotHeld` if the lease was not
+        :class:`~noxerve.errors.HoldRefused` if the voters refused the one
+        attempt, and :class:`~noxerve.errors.NotHeld` if the hold was not
         granted.
         """
         if wait == 0:
-            _, answer = self._lease_op(name, "try")
+            _, answer = self._hold_op(name, "try")
         else:
             try:
-                _, answer = self._lease_op(name, "acquire", wait)
+                _, answer = self._hold_op(name, "acquire", wait)
             except CallFailed as e:
                 if e.kind != "timeout":
                     raise
                 # Stop the worker contending for this client; if it won the
-                # lease meanwhile, this releases it.
-                self._lease_op(name, "release")
-                raise LeaseTimeout(f"the lease {name} was not granted within {wait} s") from e
+                # hold meanwhile, this releases it.
+                self._hold_op(name, "release")
+                raise HoldTimeout(f"the hold {name} was not granted within {wait} s") from e
         if isinstance(answer, dict) and "refused" in answer:
-            raise LeaseRefused(_refusal(answer["refused"]))
+            raise HoldRefused(_refusal(answer["refused"]))
         if not (isinstance(answer, dict) and "held" in answer):
-            raise NotHeld(f"the lease {name} was not granted: {answer!r}")
-        return Lease(self, name, _token(answer["held"]["token"]))
+            raise NotHeld(f"the hold {name} was not granted: {answer!r}")
+        return Hold(self, name, _token(answer["held"]["token"]))
 
     def holder(self, name: str) -> Holder | None:
-        """The holder of the lease `name` that the worker knows of, if any."""
-        _, answer = self._lease_op(name, "holder")
+        """The holder of the hold `name` that the worker knows of, if any."""
+        _, answer = self._hold_op(name, "holder")
         h = answer.get("holder") if isinstance(answer, dict) else None
         if h is None:
             return None
         return Holder(int(h["worker"]), _token(h["token"]), bool(h.get("yours", False)))
 
     def watch(self, name: str) -> Watch:
-        """A stream of :class:`LeaseEvent` for the lease `name`, from now on,
+        """A stream of :class:`HoldEvent` for the hold `name`, from now on,
         while the connection is open."""
         q: queue.Queue = queue.Queue()
         body = {"id": self._new_id(), "name": name, "op": "watch"}
         with self._lock:
             self._watches[body["id"]] = q
         try:
-            _, reply = self._request("local-lease", body, CALL_DEADLINE)
+            _, reply = self._request("local-hold", body, CALL_DEADLINE)
             self._result(reply)
         except BaseException:
             with self._lock:
@@ -535,7 +535,7 @@ class Client:
 
 
 class Watch:
-    """News of a lease, in the order the worker sent it. Iterate over it, or
+    """News of a hold, in the order the worker sent it. Iterate over it, or
     call :meth:`next` with a timeout."""
 
     def __init__(self, client: Client, id: int, q: queue.Queue):
@@ -543,19 +543,19 @@ class Watch:
         self._id = id
         self._queue = q
 
-    def next(self, timeout: float | None = None) -> LeaseEvent:
+    def next(self, timeout: float | None = None) -> HoldEvent:
         """The next event; raises ``TimeoutError`` after `timeout` seconds, and
         :class:`~noxerve.errors.ConnectionClosed` once the connection closed."""
         try:
             event = self._queue.get(timeout=timeout)
         except queue.Empty as e:
-            raise TimeoutError("no lease event in time") from e
+            raise TimeoutError("no hold event in time") from e
         if event is None:
             self._queue.put(None)
             raise ConnectionClosed("the connection closed")
         return event
 
-    def __iter__(self) -> Iterator[LeaseEvent]:
+    def __iter__(self) -> Iterator[HoldEvent]:
         while True:
             try:
                 yield self.next()
@@ -568,13 +568,13 @@ class Watch:
             self._client._watches.pop(self._id, None)
 
 
-class Lease:
-    """A lease this client holds through the worker, under :attr:`token`.
+class Hold:
+    """A hold this client holds through the worker, under :attr:`token`.
 
-    The worker holds the lease for this client while the client keeps
+    The worker has the hold for this client while the client keeps
     asking: each question (:meth:`held`, :meth:`confirm`) is a sign of
     life, and a client that asks nothing for a number of the worker's own
-    rounds loses the lease. No clock decides whether the client holds it:
+    rounds loses the hold. No clock decides whether the client holds it:
     the worker's answer does. Send :attr:`token` with every action, to a
     sink that fences by it (:class:`~noxerve.fence.SinkFence`): a newer
     holder may exist that the worker has not heard of yet, and only the
@@ -600,14 +600,14 @@ class Lease:
         # A confirm waits for a majority of the voters, however long.
         wait = None if op == "confirm" else CALL_DEADLINE + 2.0
         try:
-            _, answer = self._client._lease_op(self.name, op, wait)
+            _, answer = self._client._hold_op(self.name, op, wait)
         except ConnectionClosed:
             self._ended = True
             return False
         return self._answer(answer)
 
     def held(self, refresh: bool = True) -> bool:
-        """Whether this client still holds the lease, as the worker says.
+        """Whether this client still has the hold, as the worker says.
 
         With `refresh`, asks the worker, which counts as a sign of life;
         without, answers from what the worker last said. Check it before
@@ -620,37 +620,37 @@ class Lease:
     def confirm(self) -> bool:
         """Asks the worker to have a majority of the voters confirm that
         :attr:`token` is still their newest and this worker's; True once
-        they did, False if the lease was lost. It narrows, before an action
+        they did, False if the hold was lost. It narrows, before an action
         on a sink that cannot check tokens, the time in which a newer holder
         may exist unknown to the worker; it cannot close it. It waits until
         a majority answers."""
         return self._ask("confirm")
 
     def release(self) -> bool:
-        """Stops acting and releases the lease, so that another contender is
+        """Stops acting and releases the hold, so that another contender is
         granted it at once. Returns False if this client no longer held it."""
         if self._ended:
             return False
         self._ended = True
-        _, answer = self._client._lease_op(self.name, "release")
+        _, answer = self._client._hold_op(self.name, "release")
         return answer == "done"
 
     def handover(self, worker: int) -> None:
-        """Stops acting and hands the lease over to worker `worker` of the same
+        """Stops acting and hands the hold over to worker `worker` of the same
         service, which takes it at once, for the client waiting there if any.
         Raises :class:`~noxerve.errors.NotHeld` if this client no longer held it."""
         if self._ended:
             raise NotHeld(f"this client no longer holds {self.name}")
         self._ended = True
-        _, answer = self._client._lease_op(self.name, {"handover": {"to": int(worker)}})
+        _, answer = self._client._hold_op(self.name, {"handover": {"to": int(worker)}})
         if answer != "done":
             raise NotHeld(f"this client no longer held {self.name}")
 
     def watch(self) -> Watch:
-        """A stream of news of this lease; see :meth:`Client.watch`."""
+        """A stream of news of this hold; see :meth:`Client.watch`."""
         return self._client.watch(self.name)
 
-    def __enter__(self) -> Lease:
+    def __enter__(self) -> Hold:
         return self
 
     def __exit__(self, *exc) -> None:

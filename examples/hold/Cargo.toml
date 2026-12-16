@@ -1,6 +1,6 @@
 [package]
-name = "noxerve-example-lease"
-description = "Example: native workers that contend for a fenced, quorum-held lease and print when they hold and lose it"
+name = "noxerve-example-hold"
+description = "Example: workers that contend for a fenced hold, granted by a quorum of voters, and print when they have it and lose it"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ publish = false
 workspace = true
 
 [[bin]]
-name = "lease"
+name = "hold"
 path = "src/main.rs"
 
 [dependencies]

@@ -5,14 +5,14 @@
 //!   per key by Lamport clock ([`lamport`]).
 //! - [`log`]: coordination-free. One append-only log per writer, folded by
 //!   readers in one deterministic order, and compacted into a snapshot below
-//!   a cut that the holder of a [`lease`] chooses.
+//!   a cut that the holder of a [`hold`] chooses.
 //! - [`blob`]: coordination-free. Large immutable objects addressed by
 //!   their BLAKE3 hash, cut into chunks that replicas pull from each other.
 //! - [`register`]: leaderless quorum. A multi-writer atomic register (ABD).
 //! - [`epoch`]: leaderless quorum. A monotone counter whose increments are
 //!   unique and ordered in real time: the epochs that fence registers.
-//! - [`lease`]: leaderless quorum. A lease held by a majority of voters,
-//!   with fencing tokens, succession by placement and planned handover.
+//! - [`hold`]: leaderless quorum. A hold held by a majority of voters,
+//!   fenced by epochs, succession by placement and planned handover.
 //! - [`watch`]: read-only replicas of a projection of `map` or `log`
 //!   state, fed by optimal deltas from any replica, with portable cursors.
 //!
@@ -28,9 +28,9 @@
 
 pub mod blob;
 pub mod epoch;
+pub mod hold;
 pub mod ladder;
 pub mod lamport;
-pub mod lease;
 pub mod log;
 pub mod map;
 pub mod register;
@@ -92,16 +92,16 @@ pub enum Error {
         /// The quorum's replica count.
         n: usize,
     },
-    /// A lease needs at least one voter.
-    #[error("a lease needs at least one voter")]
+    /// A hold needs at least one voter.
+    #[error("a hold needs at least one voter")]
     NoVoters,
-    /// Lease round counts that cannot work: a holder that stops after
+    /// Hold round counts that cannot work: a holder that stops after
     /// `stop_after` rounds without a successful confirm must start a confirm
     /// round sooner than that.
     #[error(
         "confirm every {confirm_every} rounds, stop after {stop_after}: need 0 < confirm_every < stop_after, or stop_after = 0"
     )]
-    LeaseRounds {
+    HoldRounds {
         /// Rounds between the holder's confirm rounds.
         confirm_every: u64,
         /// Rounds without a successful confirm before the holder stops.

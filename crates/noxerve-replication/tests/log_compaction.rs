@@ -1,5 +1,5 @@
-//! Log compaction driven by a real lease: the holder of the log's lease
-//! chooses cuts under its fencing token. When the lease moves to another
+//! Log compaction driven by a real hold: the holder of the log's hold
+//! chooses cuts under its epoch. When the hold moves to another
 //! member, the new holder's cuts go on from the old ones, and cuts made
 //! under the old token are refused by replicas that have seen the new one.
 
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
-use noxerve_replication::lease::{LeaseCandidate, LeaseConfig, LeaseVoter, Output, Verdict};
+use noxerve_replication::hold::{HoldCandidate, HoldConfig, HoldVoter, Output, Verdict};
 use noxerve_replication::log::{Compactor, Entry, LogMessage, LogReplica};
 
 fn fold(state: &mut Vec<u8>, e: &Entry) {
@@ -16,23 +16,23 @@ fn fold(state: &mut Vec<u8>, e: &Entry) {
     state.extend(&e.payload);
 }
 
-/// Three workers, each a lease voter, a lease candidate and a log replica.
-/// Lease messages are delivered at once, except to and from workers that
+/// Three workers, each a hold voter, a hold candidate and a log replica.
+/// Hold messages are delivered at once, except to and from workers that
 /// are down.
 struct World {
-    voters: BTreeMap<WorkerId, LeaseVoter>,
-    cands: BTreeMap<WorkerId, LeaseCandidate>,
+    voters: BTreeMap<WorkerId, HoldVoter>,
+    cands: BTreeMap<WorkerId, HoldCandidate>,
     logs: BTreeMap<WorkerId, LogReplica>,
     down: Vec<WorkerId>,
 }
 
 impl World {
     fn new() -> Self {
-        let config = LeaseConfig::new([1, 2, 3]).unwrap();
+        let config = HoldConfig::new([1, 2, 3]).unwrap();
         Self {
-            voters: (1..=3).map(|v| (v, LeaseVoter::new())).collect(),
+            voters: (1..=3).map(|v| (v, HoldVoter::new())).collect(),
             cands: (1..=3)
-                .map(|c| (c, LeaseCandidate::new(c, 1, config.clone(), c as u32 - 1)))
+                .map(|c| (c, HoldCandidate::new(c, 1, config.clone(), c as u32 - 1)))
                 .collect(),
             logs: (1..=3).map(|r| (r, LogReplica::new(r, fold))).collect(),
             down: Vec::new(),
@@ -68,7 +68,7 @@ impl World {
         }
     }
 
-    /// The members that believe they hold the lease, and their tokens.
+    /// The members that believe they have the hold, and their tokens.
     fn holders(&self) -> Vec<(WorkerId, Stamp)> {
         self.cands
             .iter()
@@ -128,13 +128,13 @@ impl World {
 }
 
 #[test]
-fn the_lease_holder_compacts_and_its_successor_goes_on() {
+fn the_hold_holder_compacts_and_its_successor_goes_on() {
     let mut w = World::new();
     w.rounds(4);
     let [(first, token)] = w.holders()[..] else {
         panic!("one holder")
     };
-    assert_eq!(first, 1, "the rank-0 candidate holds the lease");
+    assert_eq!(first, 1, "the rank-0 candidate has the hold");
     for (i, writer) in [1, 2, 3, 1, 2].into_iter().enumerate() {
         w.append(writer, &[i as u8]);
     }

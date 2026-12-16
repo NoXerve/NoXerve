@@ -4,7 +4,7 @@
 
 use noxerve_example_challenges::cluster::{Cluster, eventually};
 use noxerve_example_challenges::election::{self, Leader, Sink};
-use noxerve_runtime::{LeaseError, Refusal, SinkRefusal};
+use noxerve_runtime::{HoldError, Refusal, SinkRefusal};
 
 const SERVICE: &str = "org.example.challenges.election";
 
@@ -106,9 +106,9 @@ async fn one_acting_leader_through_crashes_and_partitions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_data_directories_nobody_votes() {
     let c = Cluster::start(SERVICE, 3, false, |b, _| election::declare(b)).await;
-    let lease = c.worker(0).lease(election::LEASE).unwrap();
-    match lease.try_acquire().await {
-        Err(LeaseError::Refused(Refusal::Recovering)) | Err(LeaseError::NoMajority) => {}
+    let hold = c.worker(0).hold(election::HOLD).unwrap();
+    match hold.try_acquire().await {
+        Err(HoldError::Refused(Refusal::Recovering)) | Err(HoldError::NoMajority) => {}
         other => panic!("{other:?}"),
     }
 }

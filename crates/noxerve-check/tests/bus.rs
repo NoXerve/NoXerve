@@ -1,4 +1,4 @@
-//! The seeded simulation bus over the lease and the register.
+//! The seeded simulation bus over the hold and the register.
 //!
 //! `NOXERVE_SIM_SEEDS=start..end` replaces the fixed seeds, for sweeps, and
 //! `NOXERVE_SIM_FAILED=<file>` writes the failing seeds to a file;
@@ -91,7 +91,7 @@ fn seeds_pass() {
     }
     let n = seeds.len() as f64;
     eprintln!(
-        "{} seeds: lease held {:.1}% of the time, {:.1}% once settled; \
+        "{} seeds: hold held {:.1}% of the time, {:.1}% once settled; \
          {tenures} tenures, {ops} register operations, {crashes} crashes; \
          holders overlapped for {overlap} µs at most, the sink fenced {fenced} effects",
         seeds.len(),

@@ -1,5 +1,5 @@
 """End to end: three `local` worker processes (examples/local) in one group,
-and Python programs on the same node that call them and hold their lease
+and Python programs on the same node that call them and have their hold
 through them over Unix sockets.
 
 The worker binary is found in $NOXERVE_LOCAL_BIN, or in the Cargo target
@@ -27,9 +27,9 @@ if sys.platform == "win32":
     pytest.skip("Unix sockets only", allow_module_level=True)
 
 SERVICE = "org.noxerve.example.local"
-LEASE = "leader"
+HOLD = "leader"
 # The workers' rounds: every 20 ms; a client that asks nothing for 10 rounds
-# loses the lease.
+# loses the hold.
 PACE_MS = 20
 STOP_AFTER = 10
 HERE = Path(__file__).resolve().parent
@@ -163,7 +163,7 @@ def group():
 def contender(socket: str, name: str, lines: Lines) -> Process:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(HERE.parent), env.get("PYTHONPATH")]))
-    return Process(name, [sys.executable, "-u", str(HERE / "contender.py"), socket, LEASE], lines, env)
+    return Process(name, [sys.executable, "-u", str(HERE / "contender.py"), socket, HOLD], lines, env)
 
 
 def test_a_call_sees_this_process_from_the_kernel(group):
@@ -198,7 +198,7 @@ def test_another_uid_is_refused(group):
 
 
 def contend(group, sockets: list[str]) -> None:
-    """Two Python processes contend for the lease through `sockets`: one holds
+    """Two Python processes contend for the hold through `sockets`: one holds
     it while it keeps asking, and the other waits; when the holder is killed,
     the other holds it under a newer epoch."""
     lines = Lines()
@@ -238,61 +238,61 @@ def test_two_processes_contend_through_one_worker(group):
     contend(group, [w["w2"]["socket"], w["w2"]["socket"]])
 
 
-def test_a_client_that_stops_asking_loses_the_lease(group):
-    """A client that asks nothing for the worker's rounds loses the lease:
+def test_a_client_that_stops_asking_loses_the_hold(group):
+    """A client that asks nothing for the worker's rounds loses the hold:
     the worker releases it, and says so to the client's next question."""
     w0 = group["workers"]["w0"]
     lines = group["lines"]
     lines.drain()
     with Client.connect_unix(w0["socket"]) as c:
-        lease = c.lease(LEASE)
-        tok = lease.token
+        hold = c.hold(HOLD)
+        tok = hold.token
         assert tok.sequence == 0
         # A majority of the voters confirms the token.
-        assert lease.confirm()
-        assert lease.held()
+        assert hold.confirm()
+        assert hold.held()
         # No more questions: the worker counts its rounds, and releases.
         lines.expect(lambda p, l: p == "w0" and l == f"lost {tok} Released")
-        assert not lease.held()
-        assert not lease.confirm()
+        assert not hold.held()
+        assert not hold.confirm()
         # It is granted again, under a newer epoch.
-        again = c.lease(LEASE)
+        again = c.hold(HOLD)
         assert again.token > tok
         assert again.release()
 
 
 def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
     """A client that waits no longer than it chose leaves the worker's
-    queue; the holder, which keeps asking, keeps the lease."""
-    from noxerve import LeaseTimeout
+    queue; the holder, which keeps asking, keeps the hold."""
+    from noxerve import HoldTimeout
 
     w1 = group["workers"]["w1"]["socket"]
     with Client.connect_unix(w1) as a, Client.connect_unix(w1) as b:
-        with a.lease(LEASE) as lease:
+        with a.hold(HOLD) as hold:
             outcome: list = []
 
             def wait_briefly():
                 try:
-                    b.lease(LEASE, wait=0.5)
+                    b.hold(HOLD, wait=0.5)
                     outcome.append("held")
-                except LeaseTimeout:
+                except HoldTimeout:
                     outcome.append("gave up")
 
             waiting = threading.Thread(target=wait_briefly)
             waiting.start()
             # The holder keeps asking while the other waits.
             while waiting.is_alive():
-                assert lease.held()
+                assert hold.held()
                 time.sleep(0.02)
             assert outcome == ["gave up"]
-            assert lease.held()
+            assert hold.held()
         # Released: b is granted it, under a newer epoch.
-        with b.lease(LEASE) as taken:
-            assert taken.token > lease.token
+        with b.hold(HOLD) as taken:
+            assert taken.token > hold.token
 
 
 def test_asyncio(group):
-    """The asyncio variant: a call, then the lease held, watched and released."""
+    """The asyncio variant: a call, then the hold held, watched and released."""
     import asyncio
 
     from noxerve.aio import AsyncClient
@@ -303,16 +303,16 @@ def test_asyncio(group):
         async with await AsyncClient.connect_unix(w1["socket"]) as c:
             me = await c.call(SERVICE, "jobs.whoami")
             assert me["pid"] == os.getpid() and me["worker"] == w1["id"]
-            async with await c.lease(LEASE) as lease:
-                assert await lease.held()
-                assert await lease.confirm()
-                holder = await c.holder(LEASE)
-                assert holder.worker == w1["id"] and holder.yours and holder.token == lease.token
-                watch = await lease.watch()
-                assert await lease.release()
+            async with await c.hold(HOLD) as hold:
+                assert await hold.held()
+                assert await hold.confirm()
+                holder = await c.holder(HOLD)
+                assert holder.worker == w1["id"] and holder.yours and holder.token == hold.token
+                watch = await hold.watch()
+                assert await hold.release()
                 event = await watch.next(timeout=5)
-                assert event.kind == "lost" and event.token == lease.token
-            assert not await lease.held()
+                assert event.kind == "lost" and event.token == hold.token
+            assert not await hold.held()
 
     asyncio.run(main())
 

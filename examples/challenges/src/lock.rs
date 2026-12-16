@@ -10,7 +10,7 @@
 //! **Property.** Storage never takes a write from a holder whose lock was
 //! superseded, however long the holder paused.
 //!
-//! **Solution.** The lock is a `lease`; taking it returns an epoch, and
+//! **Solution.** The lock is a `hold`; taking it returns an epoch, and
 //! every write carries it. The voters grant a newer epoch only once the
 //! holder released it or membership declared the holder dead. Storage
 //! refuses an epoch older than the newest it has seen. Two kinds of storage
@@ -24,13 +24,13 @@
 //! [`Unfenced`] is the storage that has the bug.
 
 use noxerve_runtime::{
-    Failure, FailureKind, Lease, LeaseError, LeaseOptions, Reply, SinkFence, SinkRefusal, Store,
-    Swap, Token, Value, Worker, WorkerBuilder,
+    Failure, FailureKind, Hold, HoldError, HoldOptions, Reply, SinkFence, SinkRefusal, Store, Swap,
+    Token, Value, Worker, WorkerBuilder,
 };
 
 use crate::values::{field, int, record, text};
 
-/// The lease used as the lock.
+/// The hold used as the lock.
 pub const LOCK: &str = "lock";
 
 /// The register that holds the fenced value inside the group.
@@ -38,13 +38,13 @@ pub const FILES: &str = "files";
 
 /// Declares the lock and the register.
 pub fn declare(b: WorkerBuilder) -> WorkerBuilder {
-    b.lease_with(LOCK, LeaseOptions::new().voters(3))
+    b.hold_with(LOCK, HoldOptions::new().voters(3))
         .register(FILES)
 }
 
 /// The lock, on one worker.
 pub struct Lock {
-    lease: Lease,
+    hold: Hold,
 }
 
 /// Proof of holding the lock when it was taken: the epoch to write with.
@@ -58,19 +58,19 @@ impl Lock {
     /// The lock on `worker`.
     pub fn new(worker: &Worker) -> Lock {
         Lock {
-            lease: worker.lease(LOCK).expect("the lock is declared"),
+            hold: worker.hold(LOCK).expect("the lock is declared"),
         }
     }
 
     /// Waits until this worker holds the lock.
-    pub async fn lock(&self) -> Result<Guard, LeaseError> {
-        let token = self.lease.acquire().await?;
+    pub async fn lock(&self) -> Result<Guard, HoldError> {
+        let token = self.hold.acquire().await?;
         Ok(Guard { token })
     }
 
     /// Gives the lock up at once, for the next worker.
-    pub async fn unlock(&self) -> Result<(), LeaseError> {
-        self.lease.release().await
+    pub async fn unlock(&self) -> Result<(), HoldError> {
+        self.hold.release().await
     }
 }
 

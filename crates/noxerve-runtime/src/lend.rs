@@ -1,8 +1,8 @@
-//! Lending a declared lease to the clients on the worker's node.
+//! Lending a declared hold to the clients on the worker's node.
 //!
-//! A program lets local clients hold a lease through its worker with
+//! A program lets local clients have a hold through its worker with
 //! [`WorkerBuilder::lend`](crate::WorkerBuilder::lend). The worker is the
-//! lease's candidate; it holds the lease for one client at a time, the
+//! hold's candidate; it has the hold for one client at a time, the
 //! **lessee**, and other clients that ask wait in turn. A client is local
 //! when its link is a Unix socket, so that the kernel names its process
 //! ([`noxerve_net::LocalPeer`]); clients on other links are refused.
@@ -10,11 +10,11 @@
 //! The lending is tied to the client:
 //!
 //! - its connection closes, or its process dies: the worker releases the
-//!   lease at once;
-//! - it stops asking whether it holds the lease: the worker releases the
-//!   lease once [`LeaseOptions::stop_after`](crate::LeaseOptions::stop_after)
+//!   hold at once;
+//! - it stops asking whether it has the hold: the worker releases the
+//!   hold once [`HoldOptions::stop_after`](crate::HoldOptions::stop_after)
 //!   of its own rounds have passed without a question;
-//! - the worker loses the lease: the lending ends, and the client learns
+//! - the worker loses the hold: the lending ends, and the client learns
 //!   it on its next question.
 //!
 //! Each lending is a grant of its own: a client never gets the token of the
@@ -26,29 +26,29 @@ use std::sync::{Arc, Mutex, Weak};
 use noxerve_placement::WorkerId;
 use tokio::sync::{Notify, broadcast};
 
-use crate::lease::{Lease, LeaseError, LeaseEvent, LeaseRt, Token, refusal_to_wire, token_to_wire};
+use crate::hold::{Hold, HoldError, HoldEvent, HoldRt, Token, refusal_to_wire, token_to_wire};
 use crate::mesh::{Link, Mesh};
 use crate::wire::{
-    Failure, FailureKind, Frame, LocalLeaseAnswer, LocalLeaseEvent, LocalLeaseHolder,
-    LocalLeaseNews, LocalLeaseOp,
+    Failure, FailureKind, Frame, LocalHoldAnswer, LocalHoldEvent, LocalHoldNews, LocalHoldOp,
+    LocalHolder,
 };
 
-/// One lease that a worker lends to local clients.
+/// One hold that a worker lends to local clients.
 pub(crate) struct Lending {
-    rt: Arc<LeaseRt>,
+    rt: Arc<HoldRt>,
     state: Mutex<LendState>,
     changed: Notify,
 }
 
 #[derive(Default)]
 struct LendState {
-    /// The client connection the lease is lent to, or acquired for.
+    /// The client connection the hold is lent to, or acquired for.
     lessee: Option<u64>,
     /// Client connections waiting for their turn, in order.
     queue: VecDeque<u64>,
     /// Client connections that gave up waiting.
     cancelled: Vec<u64>,
-    /// The token lent to the lessee, once the worker holds the lease for
+    /// The token lent to the lessee, once the worker has the hold for
     /// it.
     lent: Option<Token>,
     /// The last connection and token lent, so that its watchers learn
@@ -58,13 +58,13 @@ struct LendState {
     asked: u64,
     /// A release is under way; no one becomes the lessee until it ends.
     releasing: bool,
-    /// Clients that watch the lease: their connection and the id of their
+    /// Clients that watch the hold: their connection and the id of their
     /// `watch` request.
     watchers: Vec<(Arc<Link>, u64)>,
 }
 
 impl Lending {
-    pub(crate) fn new(rt: Arc<LeaseRt>) -> Self {
+    pub(crate) fn new(rt: Arc<HoldRt>) -> Self {
         Lending {
             rt,
             state: Mutex::new(LendState::default()),
@@ -76,8 +76,8 @@ impl Lending {
         self.state.lock().expect("lending lock")
     }
 
-    fn lease(&self, mesh: &Arc<Mesh>) -> Lease {
-        Lease::new(mesh.clone(), self.rt.clone())
+    fn hold(&self, mesh: &Arc<Mesh>) -> Hold {
+        Hold::new(mesh.clone(), self.rt.clone())
     }
 
     fn me(&self) -> WorkerId {
@@ -90,51 +90,51 @@ impl Lending {
         mesh: &Arc<Mesh>,
         link: &Arc<Link>,
         id: u64,
-        op: LocalLeaseOp,
-    ) -> Result<LocalLeaseAnswer, Failure> {
+        op: LocalHoldOp,
+    ) -> Result<LocalHoldAnswer, Failure> {
         match op {
-            LocalLeaseOp::Acquire => self.acquire(mesh, link, false).await,
-            LocalLeaseOp::Try => self.acquire(mesh, link, true).await,
-            LocalLeaseOp::Held => {
+            LocalHoldOp::Acquire => self.acquire(mesh, link, false).await,
+            LocalHoldOp::Try => self.acquire(mesh, link, true).await,
+            LocalHoldOp::Held => {
                 let mut st = self.lock();
                 Ok(self.answer(mesh, &mut st, link.id))
             }
-            LocalLeaseOp::Confirm => self.confirm(mesh, link.id).await,
-            LocalLeaseOp::Release => self.give_up(mesh, link.id, None).await,
-            LocalLeaseOp::Handover { to } => self.give_up(mesh, link.id, Some(to)).await,
-            LocalLeaseOp::Holder => {
+            LocalHoldOp::Confirm => self.confirm(mesh, link.id).await,
+            LocalHoldOp::Release => self.give_up(mesh, link.id, None).await,
+            LocalHoldOp::Handover { to } => self.give_up(mesh, link.id, Some(to)).await,
+            LocalHoldOp::Holder => {
                 let st = self.lock();
-                let holder = self.lease(mesh).holder().map(|(worker, token)| {
+                let holder = self.hold(mesh).holder().map(|(worker, token)| {
                     let yours = worker == self.me()
                         && st.lessee == Some(link.id)
                         && st.lent == Some(token)
                         && !st.releasing;
-                    LocalLeaseHolder {
+                    LocalHolder {
                         worker,
                         token: token_to_wire(token),
                         yours,
                     }
                 });
-                Ok(LocalLeaseAnswer::Holder(holder))
+                Ok(LocalHoldAnswer::Holder(holder))
             }
-            LocalLeaseOp::Watch => {
+            LocalHoldOp::Watch => {
                 self.lock().watchers.push((link.clone(), id));
-                Ok(LocalLeaseAnswer::Done)
+                Ok(LocalHoldAnswer::Done)
             }
         }
     }
 
-    /// Whether the client on `link` holds the lease; a question from the
+    /// Whether the client on `link` has the hold; a question from the
     /// lessee counts as a sign of life.
-    fn answer(&self, mesh: &Arc<Mesh>, st: &mut LendState, link: u64) -> LocalLeaseAnswer {
+    fn answer(&self, mesh: &Arc<Mesh>, st: &mut LendState, link: u64) -> LocalHoldAnswer {
         let Some(lent) = st.lent.filter(|_| st.lessee == Some(link) && !st.releasing) else {
-            return LocalLeaseAnswer::NotHeld;
+            return LocalHoldAnswer::NotHeld;
         };
-        if self.lease(mesh).held() != Some(lent) {
-            return LocalLeaseAnswer::NotHeld;
+        if self.hold(mesh).held() != Some(lent) {
+            return LocalHoldAnswer::NotHeld;
         }
         st.asked = self.rt.rounds();
-        LocalLeaseAnswer::Held {
+        LocalHoldAnswer::Held {
             token: token_to_wire(lent),
         }
     }
@@ -145,19 +145,19 @@ impl Lending {
         self: &Arc<Self>,
         mesh: &Arc<Mesh>,
         link: u64,
-    ) -> Result<LocalLeaseAnswer, Failure> {
+    ) -> Result<LocalHoldAnswer, Failure> {
         let lent = {
             let mut st = self.lock();
-            if self.answer(mesh, &mut st, link) == LocalLeaseAnswer::NotHeld {
-                return Ok(LocalLeaseAnswer::NotHeld);
+            if self.answer(mesh, &mut st, link) == LocalHoldAnswer::NotHeld {
+                return Ok(LocalHoldAnswer::NotHeld);
             }
             st.lent
         };
-        let confirmed = self.lease(mesh).confirm().await;
+        let confirmed = self.hold(mesh).confirm().await;
         let mut st = self.lock();
         match confirmed {
             Ok(token) if Some(token) == lent => Ok(self.answer(mesh, &mut st, link)),
-            _ => Ok(LocalLeaseAnswer::NotHeld),
+            _ => Ok(LocalHoldAnswer::NotHeld),
         }
     }
 
@@ -173,7 +173,7 @@ impl Lending {
         mesh: &Arc<Mesh>,
         link: &Arc<Link>,
         once: bool,
-    ) -> Result<LocalLeaseAnswer, Failure> {
+    ) -> Result<LocalHoldAnswer, Failure> {
         // Wait for this client's turn.
         loop {
             let changed = self.changed.notified();
@@ -185,7 +185,7 @@ impl Lending {
                     st.queue.retain(|&l| l != link.id);
                     drop(st);
                     self.changed.notify_waiters();
-                    return Ok(LocalLeaseAnswer::NotHeld);
+                    return Ok(LocalHoldAnswer::NotHeld);
                 }
                 // A lending of this client that is being released ends
                 // first; then this client waits its turn like any other.
@@ -194,7 +194,7 @@ impl Lending {
                         Some(_) => Ok(self.answer(mesh, &mut st, link.id)),
                         None => Err(Failure::new(
                             FailureKind::Invalid,
-                            "this connection is already acquiring the lease",
+                            "this connection is already acquiring the hold",
                         )),
                     };
                 }
@@ -205,7 +205,7 @@ impl Lending {
                     break;
                 }
                 if once {
-                    return Ok(LocalLeaseAnswer::NotHeld);
+                    return Ok(LocalHoldAnswer::NotHeld);
                 }
                 if !st.queue.contains(&link.id) {
                     st.queue.push_back(link.id);
@@ -221,12 +221,12 @@ impl Lending {
             }
         }
 
-        let lease = self.lease(mesh);
+        let hold = self.hold(mesh);
         let attempt = async {
             if once {
-                lease.try_acquire().await
+                hold.try_acquire().await
             } else {
-                lease.acquire().await
+                hold.acquire().await
             }
         };
         let cancelled = async {
@@ -242,8 +242,8 @@ impl Lending {
         };
         let result = tokio::select! {
             r = attempt => r,
-            () = link.gone() => Err(LeaseError::Stopped),
-            () = cancelled => Err(LeaseError::NotHeld),
+            () = link.gone() => Err(HoldError::Stopped),
+            () = cancelled => Err(HoldError::NotHeld),
         };
         let mut st = self.lock();
         let gave_up = Self::take_cancel(&mut st, link.id);
@@ -252,7 +252,7 @@ impl Lending {
                 st.lent = Some(token);
                 st.last = Some((link.id, token));
                 let answer = self.answer(mesh, &mut st, link.id);
-                if answer == LocalLeaseAnswer::NotHeld {
+                if answer == LocalHoldAnswer::NotHeld {
                     // Lost already.
                     self.release(mesh, &mut st);
                 }
@@ -269,32 +269,30 @@ impl Lending {
                     self.changed.notify_waiters();
                 }
                 match other {
-                    _ if gave_up => Ok(LocalLeaseAnswer::NotHeld),
-                    Ok(_) | Err(LeaseError::Stopped) => Err(Failure::new(
+                    _ if gave_up => Ok(LocalHoldAnswer::NotHeld),
+                    Ok(_) | Err(HoldError::Stopped) => Err(Failure::new(
                         FailureKind::Unavailable,
                         "the client or the worker went away",
                     )),
-                    Err(LeaseError::Refused(r)) => {
-                        Ok(LocalLeaseAnswer::Refused(refusal_to_wire(r)))
-                    }
-                    Err(LeaseError::NoMajority) => Err(Failure::new(
+                    Err(HoldError::Refused(r)) => Ok(LocalHoldAnswer::Refused(refusal_to_wire(r))),
+                    Err(HoldError::NoMajority) => Err(Failure::new(
                         FailureKind::Unavailable,
                         "no majority of the voters answered the attempt",
                     )),
-                    Err(LeaseError::NotHeld) => Ok(LocalLeaseAnswer::NotHeld),
+                    Err(HoldError::NotHeld) => Ok(LocalHoldAnswer::NotHeld),
                 }
             }
         }
     }
 
-    /// The client stops acting and releases the lease, or hands it over to
+    /// The client stops acting and releases the hold, or hands it over to
     /// worker `to`; a client still waiting gives up.
     async fn give_up(
         self: &Arc<Self>,
         mesh: &Arc<Mesh>,
         link: u64,
         to: Option<WorkerId>,
-    ) -> Result<LocalLeaseAnswer, Failure> {
+    ) -> Result<LocalHoldAnswer, Failure> {
         {
             let mut st = self.lock();
             let waiting =
@@ -303,33 +301,33 @@ impl Lending {
                 st.cancelled.push(link);
                 drop(st);
                 self.changed.notify_waiters();
-                return Ok(LocalLeaseAnswer::Done);
+                return Ok(LocalHoldAnswer::Done);
             }
             if st.lessee != Some(link) || st.lent.is_none() || st.releasing {
-                return Ok(LocalLeaseAnswer::NotHeld);
+                return Ok(LocalHoldAnswer::NotHeld);
             }
             st.releasing = true;
             st.lent = None;
         }
-        let lease = self.lease(mesh);
+        let hold = self.hold(mesh);
         let result = match to {
-            Some(to) => lease.handover(to).await,
-            None => lease.release().await,
+            Some(to) => hold.handover(to).await,
+            None => hold.release().await,
         };
         self.end();
         match result {
-            Ok(()) => Ok(LocalLeaseAnswer::Done),
+            Ok(()) => Ok(LocalHoldAnswer::Done),
             // Lost already; the client is no longer the holder.
-            Err(LeaseError::NotHeld) => Ok(LocalLeaseAnswer::NotHeld),
+            Err(HoldError::NotHeld) => Ok(LocalHoldAnswer::NotHeld),
             // It stopped acting either way; a release that no majority
             // took is repeated whenever a contender reports a voter that
             // still names this worker.
-            Err(_) if to.is_none() => Ok(LocalLeaseAnswer::Done),
+            Err(_) if to.is_none() => Ok(LocalHoldAnswer::Done),
             Err(e) => Err(Failure::new(FailureKind::Unavailable, e.to_string())),
         }
     }
 
-    /// Ends the lending in a task: releases the lease, then frees the
+    /// Ends the lending in a task: releases the hold, then frees the
     /// lessee's place. The caller holds the state's lock.
     fn release(self: &Arc<Self>, mesh: &Arc<Mesh>, st: &mut LendState) {
         if st.releasing {
@@ -337,10 +335,10 @@ impl Lending {
         }
         st.releasing = true;
         st.lent = None;
-        let lease = self.lease(mesh);
+        let hold = self.hold(mesh);
         let this = self.clone();
         tokio::spawn(async move {
-            let _ = lease.release().await;
+            let _ = hold.release().await;
             this.end();
         });
     }
@@ -357,7 +355,7 @@ impl Lending {
     }
 
     /// A client connection closed: it no longer waits or watches, and if
-    /// it holds the lease, the worker releases it at once.
+    /// it has the hold, the worker releases it at once.
     pub(crate) fn closed(self: &Arc<Self>, mesh: &Arc<Mesh>, link: u64) {
         let mut st = self.lock();
         st.queue.retain(|&l| l != link);
@@ -372,7 +370,7 @@ impl Lending {
     }
 
     /// Checks the lessee after every round of the worker, and forwards the
-    /// lease's events to the watchers, until the worker stops.
+    /// hold's events to the watchers, until the worker stops.
     pub(crate) async fn drive(self: Arc<Self>, mesh: Weak<Mesh>) {
         let mut events = self.rt.subscribe();
         loop {
@@ -391,15 +389,15 @@ impl Lending {
     }
 
     /// Ends a lending whose client stopped asking for the worker's
-    /// `stop_after` rounds, or whose lease the worker lost; releases a
-    /// lease the worker holds for no client, such as one handed over to it
+    /// `stop_after` rounds, or whose hold the worker lost; releases a
+    /// hold the worker holds for no client, such as one handed over to it
     /// while no client waits.
     fn check(self: &Arc<Self>, mesh: &Arc<Mesh>) {
         let mut st = self.lock();
         if st.releasing {
             return;
         }
-        let held = self.lease(mesh).held();
+        let held = self.hold(mesh).held();
         match (st.lessee, st.lent) {
             (Some(_), Some(lent)) => {
                 let limit = self.rt.options().stop_rounds();
@@ -421,27 +419,27 @@ impl Lending {
     }
 
     /// Tells the watchers what happened.
-    fn forward(&self, event: LeaseEvent) {
+    fn forward(&self, event: HoldEvent) {
         let st = self.lock();
         for (link, id) in &st.watchers {
             let news = match event {
-                LeaseEvent::Held(t) if st.lessee == Some(link.id) => {
-                    LocalLeaseNews::Held(token_to_wire(t))
+                HoldEvent::Held(t) if st.lessee == Some(link.id) => {
+                    LocalHoldNews::Held(token_to_wire(t))
                 }
-                LeaseEvent::Held(t) => LocalLeaseNews::Holder {
+                HoldEvent::Held(t) => LocalHoldNews::Holder {
                     worker: self.me(),
                     token: token_to_wire(t),
                 },
-                LeaseEvent::Lost(t, _) if st.last == Some((link.id, t)) => {
-                    LocalLeaseNews::Lost(token_to_wire(t))
+                HoldEvent::Lost(t, _) if st.last == Some((link.id, t)) => {
+                    LocalHoldNews::Lost(token_to_wire(t))
                 }
-                LeaseEvent::Lost(..) | LeaseEvent::Confirmed(_) => continue,
-                LeaseEvent::Holder(worker, t) => LocalLeaseNews::Holder {
+                HoldEvent::Lost(..) | HoldEvent::Confirmed(_) => continue,
+                HoldEvent::Holder(worker, t) => LocalHoldNews::Holder {
                     worker,
                     token: token_to_wire(t),
                 },
             };
-            let _ = link.post(&Frame::LocalLeaseEvent(LocalLeaseEvent {
+            let _ = link.post(&Frame::LocalHoldEvent(LocalHoldEvent {
                 id: *id,
                 name: self.rt.name().to_string(),
                 event: news,

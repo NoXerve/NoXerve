@@ -1,12 +1,12 @@
 """Unit tests that need no worker: BLAKE3, tokens, the sink fence and the
-client's lease, which the worker's answers decide (protocol.md, section
+client's hold, which the worker's answers decide (protocol.md, section
 9.5.1)."""
 
 import pytest
 
 from noxerve import Duplicate, SinkFence, Stale, Token
 from noxerve._blake3 import blake3
-from noxerve.client import Lease
+from noxerve.client import Hold
 
 
 def test_blake3_known_digests():
@@ -48,14 +48,14 @@ def test_a_new_holder_raises_the_fence_before_it_reads():
 
 
 class _Answers:
-    """Stands in for the client: answers lease questions in turn, and keeps
+    """Stands in for the client: answers hold questions in turn, and keeps
     what was asked."""
 
     def __init__(self, *answers):
         self.answers = list(answers)
         self.asked = []
 
-    def _lease_op(self, name, op, wait=None):
+    def _hold_op(self, name, op, wait=None):
         self.asked.append(op)
         return 0, self.answers.pop(0)
 
@@ -66,23 +66,23 @@ def _held(epoch: int) -> dict:
 
 def test_the_workers_answer_decides():
     client = _Answers(_held(2), _held(2), "not-held")
-    lease = Lease(client, "leader", Token(2, 0))
-    assert lease.held()
-    assert lease.confirm()
+    hold = Hold(client, "leader", Token(2, 0))
+    assert hold.held()
+    assert hold.confirm()
     # Without a question, the last answer.
-    assert lease.held(refresh=False)
-    assert not lease.held()
-    assert not lease.held(refresh=False)
+    assert hold.held(refresh=False)
+    assert not hold.held()
+    assert not hold.held(refresh=False)
     # Once lost, no more questions, and nothing to release.
-    assert not lease.confirm()
-    assert not lease.release()
+    assert not hold.confirm()
+    assert not hold.release()
     assert client.asked == ["held", "confirm", "held"]
 
 
-def test_another_grant_ends_this_lease():
-    lease = Lease(_Answers(_held(3)), "leader", Token(2, 0))
-    assert not lease.held()
-    assert not lease.held(refresh=False)
+def test_another_grant_ends_this_hold():
+    hold = Hold(_Answers(_held(3)), "leader", Token(2, 0))
+    assert not hold.held()
+    assert not hold.held(refresh=False)
 
 
 class _EchoLink:

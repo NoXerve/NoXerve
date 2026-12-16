@@ -1,4 +1,4 @@
-//! Model checks of the lease with Stateright, over the real voter and
+//! Model checks of the hold with Stateright, over the real voter and
 //! candidate.
 //!
 //! The bounds: three voters, two candidates, faults during the first three
@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use noxerve_check::Mutant;
-use noxerve_check::lease_model::{LeaseModel, World};
+use noxerve_check::hold_model::{HoldModel, World};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 const CALM_BY: u64 = 3;
@@ -25,7 +25,7 @@ fn threads() -> usize {
 }
 
 /// The steps of a path, one line each, with the state after it.
-fn trace(m: &LeaseModel, path: Path<World, noxerve_check::lease_model::Action>) -> String {
+fn trace(m: &HoldModel, path: Path<World, noxerve_check::hold_model::Action>) -> String {
     let mut out = String::new();
     for (state, action) in path.into_vec() {
         out += &format!("{}\n", m.describe(&state));
@@ -37,12 +37,12 @@ fn trace(m: &LeaseModel, path: Path<World, noxerve_check::lease_model::Action>) 
 }
 
 #[test]
-fn the_lease_is_safe_and_live() {
-    let m = LeaseModel::new(CALM_BY, faults());
+fn the_hold_is_safe_and_live() {
+    let m = HoldModel::new(CALM_BY, faults());
     let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_bfs().join();
     eprintln!(
-        "lease model, {} faults: {} states ({} unique), depth {}, {:.1?}",
+        "hold model, {} faults: {} states ({} unique), depth {}, {:.1?}",
         m.faults,
         c.state_count(),
         c.unique_state_count(),
@@ -75,10 +75,10 @@ fn the_lease_is_safe_and_live() {
 /// properties are not vacuous.
 #[test]
 fn an_answer_before_the_store_is_found() {
-    let m = LeaseModel {
+    let m = HoldModel {
         mutant: Mutant::AnswerBeforeStore,
         liveness: false,
-        ..LeaseModel::new(CALM_BY, 1)
+        ..HoldModel::new(CALM_BY, 1)
     };
     let name = "each epoch has one holder";
     let c = m
@@ -93,14 +93,14 @@ fn an_answer_before_the_store_is_found() {
 }
 
 /// A planted bug: a voter that missed a grant refuses the holder's
-/// confirms, and any refused confirm stops the holder, so the lease is lost
+/// confirms, and any refused confirm stops the holder, so the hold is lost
 /// with nothing failed. Planted back in the voter's adapter, it
-/// must be found; without it, `the_lease_is_safe_and_live` passes.
+/// must be found; without it, `the_hold_is_safe_and_live` passes.
 #[test]
 fn the_missed_grant_bug_is_found() {
-    let m = LeaseModel {
+    let m = HoldModel {
         mutant: Mutant::MissedGrant,
-        ..LeaseModel::new(CALM_BY, 1)
+        ..HoldModel::new(CALM_BY, 1)
     };
     let name = "once calm, no holder is superseded unless declared dead";
     let c = m

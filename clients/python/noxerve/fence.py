@@ -8,7 +8,7 @@ from typing import Hashable
 
 @dataclass(frozen=True, order=True)
 class Token:
-    """A fencing token: a stamp, ``(epoch, 0)`` for a grant of a lease, with
+    """The epoch of a hold, as a stamp: ``(epoch, 0)`` for a grant, with
     a newer epoch for every grant.
 
     Send it with every effect of the holder, so that a :class:`SinkFence` can

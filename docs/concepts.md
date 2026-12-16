@@ -23,7 +23,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Zero center.** No member, process or address is special: there is no master, coordinator, registry, leader or name service. Any member can start a group and any member can admit others. A worker joins through the addresses it is given, so it is given several.
 
-**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, a lease's authority is its epoch, held until a newer epoch supersedes it, and a worker's starts are told apart by its incarnation, not by a clock. Membership counts rounds of each member's own loop and fresh heartbeats of the others, and the fan-out relay, the blob store and watches count ticks, answers and heartbeats. Blob collection still waits a grace period counted in ticks; moving it to counters is under way ([roadmap](roadmap.md)).
+**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, a hold's authority is its epoch, held until a newer epoch supersedes it, and a worker's starts are told apart by its incarnation, not by a clock. Membership counts rounds of each member's own loop and fresh heartbeats of the others, and the fan-out relay, the blob store and watches count ticks, answers and heartbeats. Blob collection still waits a grace period counted in ticks; moving it to counters is under way ([roadmap](roadmap.md)).
 
 **No planned downtime.** Installing, updating, restarting and scaling a service never stop it from serving. Unplanned failures are survived up to the limits in [updates.md](updates.md#the-goal): coordination-free state needs one live worker, quorum state a majority.
 
@@ -42,7 +42,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Client.** A program that calls the workers of a service without being one of them. It connects to any worker over a link, presents a credential, makes calls, and holds the callables and sessions it gets back. A shell is a client; so is a worker of one service when it calls another service (planned). The client side is part of the runtime library.
 
-**Local client.** A client on the same node as the worker it talks to, connected over the worker's Unix socket. The worker learns who it is from the operating system, never from what it sends: its user, group and process id, which the program's admission decision sees. A local client can hold a lease through the worker, which lends it for as long as the client's connection is open and the client keeps asking, counted in the worker's rounds. NoXerve's Python client library (`clients/python`) is one. See [protocol.md](protocol.md#97-admission-and-joining).
+**Local client.** A client on the same node as the worker it talks to, connected over the worker's Unix socket. The worker learns who it is from the operating system, never from what it sends: its user, group and process id, which the program's admission decision sees. A local client can have a hold through the worker, which lends it for as long as the client's connection is open and the client keeps asking, counted in the worker's rounds. NoXerve's Python client library (`clients/python`) is one. See [protocol.md](protocol.md#97-admission-and-joining).
 
 **Service manager.** A service built on NoXerve, not part of it, that installs, places, starts, stops and updates other services on a set of nodes. It usually has a per-node daemon, started by the operating system (systemd, launchd), which embeds the runtime library, joins the manager's own group and hosts the workers it places; and a command for people, which is a client. NoXerve's own is NoxSystem: the daemon `noxsysd` and the command `noxsys`. NoXerve depends on no particular service manager.
 
@@ -76,7 +76,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Placement mode.** `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-node"`.
 
-**Per-node service.** A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client reaches the worker on its own node, found through the group's `members`, or one picked by key. A service that must run as a single instance declares `[workers] max = 1` and holds a `lease`; the runtime library places it and moves it when its node fails. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+**Per-node service.** A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client reaches the worker on its own node, found through the group's `members`, or one picked by key. A service that must run as a single instance declares `[workers] max = 1` and holds a `hold`; the runtime library places it and moves it when its node fails. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 **Scaling** (planned). The runtime library keeps a service between `[workers] min` and `max`, starting workers when load rises and stopping them when it falls, on nodes that meet `[needs]`. The decision is a computed choice over the group's shared view and load, so no scheduler makes it.
 
@@ -102,7 +102,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## State and agreement
 
-**State.** A replicated object a service declares (under `[state.<name>]` in a manifest, or with the runtime library's builder) and opens by name. Its `kind` (`map`, `register`, `log`, `lease`, `blob`, later `counter`, `set`, `queue`) picks the weakest coordination that is correct for it. Values may contain callables. See [replication.md](replication.md).
+**State.** A replicated object a service declares (under `[state.<name>]` in a manifest, or with the runtime library's builder) and opens by name. Its `kind` (`map`, `register`, `log`, `hold`, `blob`, later `counter`, `set`, `queue`) picks the weakest coordination that is correct for it. Values may contain callables. See [replication.md](replication.md).
 
 **Blob.** An immutable byte string kept in a declared `blob` object: a file, a snapshot, media, an encrypted value. It is cut into chunks of 1 MiB; its **manifest** lists the hash of every chunk, and its id is the hash of the manifest, so every byte read is checked against the id. A blob is kept on its replica set while a **holder**, whatever references it, pins it, and removed after a grace period once none does. See [replication.md](replication.md#blob-coordination-free).
 
@@ -112,13 +112,13 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Coordination ladder.** The four forms of agreement, weakest first: computed, coordination-free (CRDTs), leaderless quorum, leaderless consensus. The protocol always uses the weakest that is correct. See [zero-center.md](zero-center.md).
 
-**Incarnation.** A number that names one start of a worker's process: one more than the last start's, kept in the data directory, or drawn at random without one. Tags, request ids and lease rounds carry it, so nothing a worker sent before a restart is taken for something it sends after. It is not the incarnation that gossip membership uses to refute suspicion. See [protocol.md](protocol.md#25-incarnation).
+**Incarnation.** A number that names one start of a worker's process: one more than the last start's, kept in the data directory, or drawn at random without one. Tags, request ids and hold rounds carry it, so nothing a worker sent before a restart is taken for something it sends after. It is not the incarnation that gossip membership uses to refute suspicion. See [protocol.md](protocol.md#25-incarnation).
 
 **Lamport counter.** A worker's counter for the writes it makes: one more at each write, and never below the largest counter it has merged. A `map` entry's tag is (counter, writer, incarnation), so a write made after seeing another always wins over it, whatever the clocks say.
 
 **Epoch counter.** A counter kept by a quorum of replicas, whose values are epochs (number, maker, incarnation): it can be read, incremented and advanced by compare-and-set, increments are unique and ordered in real time, and a replica that lost its state recovers before it answers. Each `register` key has one, and its number fences the key's operations. A runtime primitive, [R10](foundations.md#r10-epoch-counter).
 
-**Fencing token.** A stamp carried by every lease and lock, larger for every grant; a lease's token is `(epoch, 0)`. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
+**Epoch of a hold.** The epoch that a grant of a hold names, larger for every grant, carried as the stamp `(epoch, 0)`. A fenced resource refuses a request with an older epoch than one it has seen. In code, a `Stamp`, which the hold API calls a `Token`. See [zero-center.md](zero-center.md#rules-that-follow).
 
 ## Permissions
 
@@ -132,7 +132,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Runtime primitive.** An algebraic object that the protocol and the runtime library are built from, stated with its laws, each law checked by a property test: merge, reduction, stamp order, quorum system, placement, fan-out tree, scoped composition, effect keys, epoch counter, and later agreed sequence. Runtime primitives are for implementers of the protocol and the runtime library; services never use them directly. See [foundations.md](foundations.md).
 
-**Service primitive.** A building block that the SDK and the platform interfaces give services: call, stream, event, peer call, scope, gather, reduce and scan, shared state, choice, lease, lock and queue, fenced effects, workers. Each is built only from runtime primitives, asks the service for the laws it relies on, and refuses code that would break a service rule. Kernel interfaces such as `process` are service primitives that only kernel-mode services may import. See [primitives.md](primitives.md).
+**Service primitive.** A building block that the SDK and the platform interfaces give services: call, stream, event, peer call, scope, gather, reduce and scan, shared state, choice, hold, lock and queue, fenced effects, workers. Each is built only from runtime primitives, asks the service for the laws it relies on, and refuses code that would break a service rule. Kernel interfaces such as `process` are service primitives that only kernel-mode services may import. See [primitives.md](primitives.md).
 
 **Pattern.** A composition of service primitives, such as a pool or a room. It adds no mechanism; the SDK offers common patterns, and a service can compose its own.
 

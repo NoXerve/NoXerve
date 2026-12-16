@@ -1,5 +1,5 @@
-//! Three `lease` processes, end to end: one holds the lease and keeps it;
-//! it is killed without a word; another holds the lease under a newer epoch
+//! Three `hold` processes, end to end: one has the hold and keeps it;
+//! it is killed without a word; another has the hold under a newer epoch
 //! once membership declares the first dead. The checks are of what the
 //! processes print, never of when: each epoch has one holder, each process
 //! holds ever newer epochs, and the new holder's epoch is newer than the
@@ -11,14 +11,14 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const LEASE: &str = env!("CARGO_BIN_EXE_lease");
+const HOLD: &str = env!("CARGO_BIN_EXE_hold");
 
-/// How long the holder must keep the lease, with no tenure starting or
+/// How long the holder must keep the hold, with no tenure starting or
 /// ending, before the test takes it for the one that stays. It decides
-/// which worker the test kills, not whether the lease is right.
+/// which worker the test kills, not whether the hold is right.
 const STABLE_MS: u64 = 1_500;
 
-/// A running `lease`, killed if the test fails first.
+/// A running `hold`, killed if the test fails first.
 struct Running {
     name: &'static str,
     child: Child,
@@ -52,13 +52,13 @@ impl Lines {
     }
 
     fn start(&mut self, i: usize, name: &'static str, args: &[&str]) -> Running {
-        let mut child = Command::new(LEASE)
+        let mut child = Command::new(HOLD)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("lease starts");
+            .expect("hold starts");
         let stdout = child.stdout.take().unwrap();
         let stdin = child.stdin.take();
         let tx = self.tx.clone();
@@ -124,12 +124,12 @@ fn parse(line: &str) -> Option<(&str, (u64, u64))> {
     Some((kind, (epoch.parse().ok()?, sequence.parse().ok()?)))
 }
 
-/// The worker that holds the lease once it has kept it for [`STABLE_MS`],
-/// and its token. A holder hands the lease over to a worker that ranks
+/// The worker that has the hold once it has kept it for [`STABLE_MS`],
+/// and its token. A holder hands the hold over to a worker that ranks
 /// earlier in the succession order and asks after it, which happens at the
 /// start, while the views fill: the first worker to ask need not rank
 /// first. The protocol does not promise that the first holder keeps the
-/// lease, only that each epoch has one holder (checked below), and that a
+/// hold, only that each epoch has one holder (checked below), and that a
 /// holder ranked first keeps it while it is up. Every handover goes to an earlier rank, so among
 /// `workers` there are fewer than `workers`, and each spoils at most two
 /// windows.
@@ -154,7 +154,7 @@ fn stable_holder(lines: &mut Lines, workers: usize) -> (usize, (u64, u64)) {
         }
     }
     panic!(
-        "no worker kept the lease for {STABLE_MS} ms: {:#?}",
+        "no worker kept the hold for {STABLE_MS} ms: {:#?}",
         lines.seen
     );
 }
@@ -172,7 +172,7 @@ fn a_new_holder_takes_over_from_a_killed_one() {
         procs.push(lines.start(i, name, &["--data", &data(name), "--join", &at]));
     }
 
-    // One of them holds the lease, and keeps it across confirm rounds.
+    // One of them has the hold, and keeps it across confirm rounds.
     lines.expect(|_, l| l.starts_with("held "));
     let (h, t1) = stable_holder(&mut lines, names.len());
 
@@ -210,7 +210,7 @@ fn a_new_holder_takes_over_from_a_killed_one() {
         procs[h].name, procs[h].worker, t1.0, t1.1, procs[g].name, procs[g].worker, t2.0, t2.1,
     );
 
-    // The others leave: the holder releases the lease first.
+    // The others leave: the holder releases the hold first.
     for (i, p) in procs.iter_mut().enumerate() {
         if i != h {
             drop(p.stdin.take());

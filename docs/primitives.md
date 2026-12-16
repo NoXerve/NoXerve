@@ -24,8 +24,8 @@ Every service primitive and pattern is described the same way:
 | [Declaring laws](#declaring-laws) | function laws, combiner laws, ordered and unordered results | built: `[laws]` in the manifest, combiner laws with generated tests, compile-time refusals; effect keys and stream laws planned |
 | [Talking](#talking) | [call](#call), [stream](#stream), [event](#event), [peer call](#peer-call) | calls and peer calls built between processes; streams and service events planned |
 | [Doing several things at once](#doing-several-things-at-once) | [scope](#scope-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other member built; scopes, gather and reduce planned |
-| [Keeping state](#keeping-state) | [shared state](#shared-state) | `map`, `register`, `lease` and `blob` run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
-| [Choosing and acting alone](#choosing-and-acting-alone) | [choice](#choice), [lease](#lease), [lock and queue](#lock-and-queue-planned), [fenced effects](#fenced-effects) | choice and leases built; the sink fence built; lock and queue planned |
+| [Keeping state](#keeping-state) | [shared state](#shared-state) | `map`, `register`, `hold` and `blob` run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
+| [Choosing and acting alone](#choosing-and-acting-alone) | [choice](#choice), [hold](#hold), [lock and queue](#lock-and-queue-planned), [fenced effects](#fenced-effects) | choice and holds built; the sink fence built; lock and queue planned |
 | [Growing](#growing) | [workers](#workers-planned) | planned |
 | [Patterns](#patterns) | [pool](#pool), [room](#room), [scatter-gather](#scatter-gather), [pipeline](#pipeline) | planned |
 
@@ -59,11 +59,11 @@ A `once` function may name one of its parameters as its **effect key**. The runt
 4. a fold over a stream that may repeat items, with a combiner that is not idempotent and items without keys;
 5. a read-modify-write on state that merges;
 6. a task that outlives its scope;
-7. a write to a fenced sink without a lease's token;
+7. a write to a fenced sink without a hold's token;
 8. a law declaration without a generator for its tests;
 9. any way to name a node: the SDK has no type for one (G1).
 
-Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; cases 4 and 7 wait for streams and for leases in the platform interface. A function's law is declared in the manifest:
+Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; cases 4 and 7 wait for streams and for holds in the platform interface. A function's law is declared in the manifest:
 
 ```toml
 [laws]
@@ -180,21 +180,21 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 ### Shared state
 
 - **Use it when:** members must see the same data.
-- **Limits:** each kind has the cost of its rung of the ladder: a `map` keeps one of two concurrent writes to a key; a `log` is compacted only while every replica of its set answers; a `register` and a `lease` need a majority of their replicas up.
+- **Limits:** each kind has the cost of its rung of the ladder: a `map` keeps one of two concurrent writes to a key; a `log` is compacted only while every replica of its set answers; a `register` and a `hold` need a majority of their replicas up.
 - **Laws it asks of you:** the kind declares them. A custom kind (planned) is a type that implements `Lattice`.
 - **What the runtime library may do:** on coordination-free kinds, apply each update on any replica, in any order, any number of times, with no agreement; place replicas where placement says.
-- **Rules it enforces:** S1, because only declared state exists; and, planned, the coordination-free kinds accept only merges (`put` of a whole value, `add`, `insert`, `append`), with no read-modify-write. A read-modify-write exists only as a `register` compare-and-set (planned) or under a [lease](#lease).
+- **Rules it enforces:** S1, because only declared state exists; and, planned, the coordination-free kinds accept only merges (`put` of a whole value, `add`, `insert`, `append`), with no read-modify-write. A read-modify-write exists only as a `register` compare-and-set (planned) or under a [hold](#hold).
 - **Built from:** [merge](foundations.md#r1-merge), [stamp order](foundations.md#r3-stamp-order), [quorum system](foundations.md#r4-quorum-system), [placement](foundations.md#r5-placement); [agreed sequence](foundations.md#r9-agreed-sequence-planned) for `lock` and `queue` (planned).
 - **Today:** declared in the manifest and opened by name; values may hold callables; no owner, no leader.
 
   | Kind | Rung | Accepts | Status |
   |---|---|---|---|
   | `map` | 2: coordination-free | `put` of a whole value, `remove`; last writer wins per key | run by the runtime library |
-  | `log` | 2: coordination-free | `append` to the writer's own log; compaction below a cut chosen by a lease holder | built as a state machine |
+  | `log` | 2: coordination-free | `append` to the writer's own log; compaction below a cut chosen by a holder of the hold | built as a state machine |
   | `blob` | 2: coordination-free | `put` of an immutable object addressed by its hash, streamed in chunks; pins | run by the runtime library (not yet in the WIT) |
   | `counter`, `set` | 2: coordination-free | increments; additions and removals | planned |
   | `register` | 3: leaderless quorum | linearizable `get` and `put` | run by the runtime library |
-  | `lease` | 3: leaderless quorum | see [lease](#lease) | run by the runtime library |
+  | `hold` | 3: leaderless quorum | see [hold](#hold) | run by the runtime library |
   | `lock`, `queue` | 4: leaderless consensus | see [lock and queue](#lock-and-queue-planned) | planned |
 
   See [replication.md](replication.md) for how each kind works.
@@ -210,21 +210,21 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **Limits:** members agree only while they share the same view; during a view change, two members may briefly choose differently, so the result is fenced by the view's epoch. A choice by load is each caller's own and may differ between callers: it serves speed, never correctness.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** compute it locally, with no message.
-- **Rules it enforces:** S4: `place(key, k)` returns workers, together with the view epoch (planned), and there is no "am I the leader?" query. Acting alone needs a [lease](#lease) token.
+- **Rules it enforces:** S4: `place(key, k)` returns workers, together with the view epoch (planned), and there is no "am I the leader?" query. Acting alone needs a [hold](#hold) token.
 - **Built from:** [placement](foundations.md#r5-placement), [stamp order](foundations.md#r3-stamp-order).
 - **Today:** rendezvous hashing over the view: `place(key, k)` in the runtime library and the SDK, `group.place(key, k)` for a hosted component. Deterministic; stable, because when one member joins or leaves only the keys it wins or loses move; respects node weights, needs and sites. For one call, the runtime library adds load, from what the caller observes: bounded loads for a key, which keeps the first in rank unless it is overloaded, and two choices without one. See [placement.md](placement.md#choosing-by-load).
 - **Terms:** *key*, *salt* (derived from the group's placement seed, so groups with different seeds choose differently), *domain* (the service, so different services choose independently).
 
-### Lease
+### Hold
 
 - **Use it when:** one member should act for the group: run a scheduler, compact a log, talk to a device that allows one client.
-- **Limits:** several message rounds per grant; needs a majority of its voters up. It orders tenures by epoch; it does not exclude them in real time. A holder that pauses may act once more after a newer holder began, so effects that must not overlap go through a [fenced sink](#fenced-effects).
-- **Laws it asks of you:** none; every effect of the holder carries the holder's token and an effect id ([fenced effects](#fenced-effects)).
-- **What the runtime library may do:** move the lease to another worker when membership declares its holder dead, or hand it over on purpose.
-- **Rules it enforces:** S4 and S6: safe under any minority of failures, any pace, pause or clock step; each epoch has one holder, and epochs only grow; the holder keeps the lease until a newer epoch supersedes it, and learns it is behind and stops: from its confirm rounds, from the new holder, or from a sink's refusal.
+- **Limits:** several message rounds per grant; needs a majority of its voters up. It orders its holders by epoch; it does not exclude them in real time. A holder that pauses may act once more after a newer holder began, so effects that must not overlap go through a [fenced sink](#fenced-effects).
+- **Laws it asks of you:** none; every effect of the holder carries the holder's epoch and an effect id ([fenced effects](#fenced-effects)).
+- **What the runtime library may do:** move the hold to another worker when membership declares its holder dead, or hand it over on purpose.
+- **Rules it enforces:** S4 and S6: safe under any minority of failures, any pace, pause or clock step; each epoch has one holder, and epochs only grow; the holder keeps the hold until a newer epoch supersedes it, and learns it is behind and stops: from its confirm rounds, from the new holder, or from a sink's refusal.
 - **Built from:** [quorum system](foundations.md#r4-quorum-system), [stamp order](foundations.md#r3-stamp-order), [effect keys](foundations.md#r8-effect-keys), [placement](foundations.md#r5-placement) (succession).
-- **Today:** state kind `lease`, run by the runtime library between workers that run their own functions, with each voter's state stored in the worker's data directory; leases for hosted components are planned. Succession, grants, holding, planned handover and the voters' stored state are in [replication.md](replication.md#lease-leaderless-quorum).
-- **Terms:** *lease*, *holder*, *epoch*, *fencing token*, *confirm*, *succession order*.
+- **Today:** state kind `hold`, run by the runtime library between workers that run their own functions, with each voter's state stored in the worker's data directory; holds for hosted components are planned. Succession, grants, holding, planned handover and the voters' stored state are in [replication.md](replication.md#hold-leaderless-quorum).
+- **Terms:** *hold*, *holder*, *epoch*, *confirm*, *succession order*.
 
 ### Lock and queue (planned)
 
@@ -239,13 +239,13 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ### Fenced effects
 
-- **Use it when:** a lease holder's effects leave the group: a write to a database, a message to a device, a charge to a card. Under zero time, the fence is what keeps a former holder from acting: the lease orders holders, the sink refuses the older one.
+- **Use it when:** a holder's effects leave the group: a write to a database, a message to a device, a charge to a card. Under zero time, the fence is what keeps a former holder from acting: the hold orders holders, the sink refuses the older one.
 - **Limits:** the receiver keeps every effect id it has taken (bounded memory is planned).
 - **Laws it asks of you:** every effect carries an id derived from the request it answers.
 - **What the runtime library may do:** let a new holder redo what the old one left unanswered: nothing happens twice.
-- **Rules it enforces:** S4: a write to a fenced sink needs a token that only a held lease or lock can produce (planned in the SDK).
+- **Rules it enforces:** S4: a write to a fenced sink needs an epoch that only a granted hold can produce (planned in the SDK).
 - **Built from:** [effect keys](foundations.md#r8-effect-keys), [stamp order](foundations.md#r3-stamp-order).
-- **Today:** `SinkFence`, exported by the runtime library and the Python client for programs that receive a holder's effects: it takes each id at most once and refuses tokens older than the newest it has seen. A new holder raises the fence to its token before it reads, so what it reads comes after every effect of an older epoch the sink will take. A refusal names the newest token; the former holder passes it to its lease, which stops.
+- **Today:** `SinkFence`, exported by the runtime library and the Python client for programs that receive a holder's effects: it takes each id at most once and refuses epochs older than the newest it has seen. A new holder raises the fence to its epoch before it reads, so what it reads comes after every effect of an older epoch the sink will take. A refusal names the newest epoch; the former holder passes it to its hold, which stops.
 - **Terms:** *sink*, *effect id*.
 
 ## Growing

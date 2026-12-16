@@ -21,7 +21,7 @@ Different state needs different amounts of agreement. NoXerve always uses the **
 |---|---|---|---|---|
 | 1 | **Computed** | none | yes | placement, replica sets, which worker handles a key |
 | 2 | **Coordination-free** (CRDTs) | gossip, in the background | yes | state kinds `map` (last writer wins per key) and `log` (one log per writer); later `counter`, `set` |
-| 3 | **Leaderless quorum** | one or two round trips to a majority | no | state kinds `register` and `lease`; the epoch counter that fences each `register` key |
+| 3 | **Leaderless quorum** | one or two round trips to a majority | no | state kinds `register` and `hold`; the epoch counter that fences each `register` key |
 | 4 | **Leaderless consensus** | a consensus round on a majority | no | state kinds `lock` and `queue` (planned) |
 
 ```mermaid
@@ -76,7 +76,7 @@ Gossip means two workers may briefly hold different views. Rendezvous placement 
 
 **The log carries the fact; a call only wakes the reader.** No state that must not be lost travels only inside a call. To hand work to another worker, write it into declared state (a `map` entry, later a `queue`), then call the worker to tell it to look. If the call is lost, the reader still finds the work the next time it reads.
 
-**Fencing tokens on every lease and lock.** Every lease or lock carries a fencing token, a stamp that increases with every grant. A replica or resource refuses a request with an older token than one it has already seen. A holder that was paused or cut off and still believes it holds the lock is stopped this way. The code calls this tag `Stamp` (see [replication.md](replication.md)).
+**Fencing tokens on every hold and lock.** Every hold or lock carries a fencing token, a stamp that increases with every grant. A replica or resource refuses a request with an older token than one it has already seen. A holder that was paused or cut off and still believes it holds the lock is stopped this way. The code calls this tag `Stamp` (see [replication.md](replication.md)).
 
 ## What "center" does not mean
 
@@ -90,7 +90,7 @@ The node's own operating system kernel handles interrupts, schedules threads and
 | Quorum checks (`2w > n`, `r + w > n`) and stamp fencing | built: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | State kinds declared in the manifest | built: parsed and checked by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) |
 | Gossip membership | built and run by the runtime library over links: [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs), simulated at 1,000 members |
-| `map` (CRDT), `register` (ABD), epoch counters and `lease` (fenced quorum) replication | built and run by the runtime library between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs), [`noxerve-runtime`](../crates/noxerve-runtime/src/lease.rs) |
+| `map` (CRDT), `register` (ABD), epoch counters and `hold` (fenced quorum) replication | built and run by the runtime library between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs), [`noxerve-runtime`](../crates/noxerve-runtime/src/hold.rs) |
 | `log` (coordination-free) replication | built as a state machine, not yet run by the runtime library: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | `counter`, `set`, `lock`, `queue` | planned (later) |
 

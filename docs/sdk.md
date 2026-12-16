@@ -455,7 +455,7 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | a raw peer call | ``could not find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 
-Exclusive effects need a lease token, which a fenced sink asks for; leases are not in the platform interface yet, so that rule has no case here.
+Exclusive effects need a hold token, which a fenced sink asks for; holds are not in the platform interface yet, so that rule has no case here.
 
 ## Planned
 
@@ -464,7 +464,7 @@ Exclusive effects need a lease token, which a fenced sink asks for; leases are n
 - **Concurrent calls.** An asynchronous platform interface, so that the calls of a scope run at once, a hedge's second copy goes out while the first is running, and an error in one call of a scope cancels the others.
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.
-- **Leases and fenced effects.** A lease handle whose held token is the only way to write to a fenced sink.
+- **Holds and fenced effects.** A hold handle whose held token is the only way to write to a fenced sink.
 - **Version checks.** `cargo noxerve pack` comparing a version's laws with its predecessor's: weakening a law (`idempotent` to `once`) is an incompatible change (rule S7).
 - **Generated law tests by property.** `tested_by` naming a generator of random values, besides a list of samples, and `#[derive(Lattice)]` for structs of lattices.
 

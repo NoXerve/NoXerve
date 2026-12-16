@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where something must happen again (a `lease` candidate's attempts and confirm rounds), the caller ticks the state machine at its own pace, and every wait is a count of ticks. The runtime library carries `map`, `register`, `lease` and `blob` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's and register replica's durable state and each worker's blobs; carrying `log` messages is planned.
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `hold` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where something must happen again (a `hold` candidate's attempts and confirm rounds), the caller ticks the state machine at its own pace, and every wait is a count of ticks. The runtime library carries `map`, `register`, `hold` and `blob` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each hold voter's and register replica's durable state and each worker's blobs; carrying `log` messages is planned.
 
 ## Declaring state
 
@@ -29,25 +29,25 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | `log` | 2: coordination-free | each writer's log converges; every replica folds the logs in the same order | `n − 1` | built (replica state machine) |
 | `blob` | 2: coordination-free | immutable and addressed by content, so replicas only differ in what they hold | `n − 1` (one replica that holds it) | built (store state machine), run by the runtime library |
 | `register` | 3: leaderless quorum (compare-and-set: 4) | linearizable reads, writes and compare-and-sets | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
-| `lease` | 3: leaderless quorum | at most one holder per epoch; epochs grow, and fenced sinks take them in order | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
+| `hold` | 3: leaderless quorum | at most one holder per epoch; epochs grow, and fenced sinks take them in order | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
 | epoch counter | 3: leaderless quorum (compare-and-set: 4) | a monotone counter; increments unique and ordered in real time | `⌊(n − 1) / 2⌋` | built (replica, operation and recovery state machines); a runtime primitive, used by the runtime library for each `register` key |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
 | `set` | 2: coordination-free | converges (add and remove both kept correctly) | `n − 1` | planned |
 | `lock` | 4: leaderless consensus | mutual exclusion with fencing tokens | `⌊(n − 1) / 2⌋` | planned |
 | `queue` | 4: leaderless consensus | one agreed FIFO order | `⌊(n − 1) / 2⌋` | planned |
 
-The manifest parser accepts `map`, `register`, `blob`, `counter`, `set`, `lock` and `queue` today; `log` and `lease` are not yet accepted there. The WIT has one `store` resource, used by `map` and `register`; the other kinds will get resources of their own.
+The manifest parser accepts `map`, `register`, `blob`, `counter`, `set`, `lock` and `queue` today; `log` and `hold` are not yet accepted there. The WIT has one `store` resource, used by `map` and `register`; the other kinds will get resources of their own.
 
 The table is also in code, in the `ladder` module:
 
 ```rust
 pub enum Rung { Computed = 1, CoordinationFree = 2, LeaderlessQuorum = 3, LeaderlessConsensus = 4 }
-pub enum StateKind { Map, Register, Lease, Log, Blob, Counter, Set, Lock, Queue }
+pub enum StateKind { Map, Register, Hold, Log, Blob, Counter, Set, Lock, Queue }
 
 StateKind::from_name("register")?.rung();          // Rung::LeaderlessQuorum
 Rung::LeaderlessQuorum.needs_majority();           // true
 Rung::LeaderlessQuorum.tolerated_failures(5);      // 2
-StateKind::from_name("lease")?.rung();             // Rung::LeaderlessQuorum
+StateKind::from_name("hold")?.rung();             // Rung::LeaderlessQuorum
 StateKind::Lock.is_built();                        // false
 ```
 
@@ -115,7 +115,7 @@ Code: `Compactor`, `Cut` and `Snapshot` in [`log`](../crates/noxerve-replication
 
 A log's entries are folded into a **snapshot** below a **cut**, then dropped. The cut is a position in the fold order, a key (time, writer, sequence): the snapshot holds exactly the entries whose key is at most the cut's. The snapshot's state is an opaque byte string made by a fold function that the service supplies: starting from the empty string, it takes each entry in fold order. A snapshot is that state plus the cut. A replica's state is its snapshot followed by its entries above the cut, and it equals the fold of the whole log as if nothing had been dropped, because no entry can ever join the log at or below the cut.
 
-**Who chooses the cut.** The holder of the log's lease (a `lease` object), under its fencing token. Compaction is the one operation on a log that needs every replica of the set to answer. Appends never wait for it; while a replica is unreachable, the log is not compacted and keeps growing.
+**Who chooses the cut.** The holder of the log's hold (a `hold` object), under its epoch. Compaction is the one operation on a log that needs every replica of the set to answer. Appends never wait for it; while a replica is unreachable, the log is not compacted and keeps growing.
 
 **A safe cut.** The holder asks every replica for an **ack**: its high-water marks, the last sequence number it appended itself, and its clock's latest time, its **floor**. Every entry the replica appends later has a time above its floor. With an ack from every replica, the holder takes, per writer, `A`: the smallest of the acked marks. Every replica holds that writer's entries `1..=A`. Each writer then bounds the cut:
 
@@ -132,7 +132,7 @@ The cut is the smallest bound. Every entry at or below it, whether appended alre
 
 ```mermaid
 sequenceDiagram
-    participant H as Lease holder (a replica)
+    participant H as Hold holder (a replica)
     participant R2 as Replica 2
     participant R3 as Replica 3
     H->>R2: Query(token)
@@ -158,7 +158,7 @@ Compaction messages (`LogMessage`), from the holder to the replicas and back, or
 | `Fetch` | the asker's digest | `Install` |
 | `Install` | the snapshot, and the entries above the asker's marks | none |
 
-**How compaction is tested.** Unit tests cover each rule above: a cut held back by an entry not yet everywhere, a cut bounded by a writer whose entries are not yet everywhere, a writer with a slow clock appending above the cut, catching up from a snapshot, a corrupt snapshot, a replica whose fold disagrees, and fencing by token. A property test (proptest, 256 cases) runs 2 to 4 replicas, and one replica outside the set that never appends and only syncs, through up to 200 random steps: appends; deliveries reordered, lost and duplicated; anti-entropy; compaction rounds over that lossy network by changing holders under growing tokens; and rounds whose queries and acks get through at once. After every step, every replica's state must equal the fold of the full, never compacted log up to that replica's marks. At the end, after anti-entropy, every replica, including the one outside the set, which catches up from a snapshot, must hold the fold of every entry appended. An integration test drives compaction from a real `lease` that moves from one holder to another.
+**How compaction is tested.** Unit tests cover each rule above: a cut held back by an entry not yet everywhere, a cut bounded by a writer whose entries are not yet everywhere, a writer with a slow clock appending above the cut, catching up from a snapshot, a corrupt snapshot, a replica whose fold disagrees, and fencing by token. A property test (proptest, 256 cases) runs 2 to 4 replicas, and one replica outside the set that never appends and only syncs, through up to 200 random steps: appends; deliveries reordered, lost and duplicated; anti-entropy; compaction rounds over that lossy network by changing holders under growing tokens; and rounds whose queries and acks get through at once. After every step, every replica's state must equal the fold of the full, never compacted log up to that replica's marks. At the end, after anti-entropy, every replica, including the one outside the set, which catches up from a snapshot, must hold the fold of every entry appended. An integration test drives compaction from a real `hold` that moves from one holder to another.
 
 ## `blob`: coordination-free
 
@@ -311,7 +311,7 @@ sequenceDiagram
 | `map` | the keys under a prefix | the watcher's copy of the projection, sent as its digest | `Put(key, value)` for a new or newer value | `Removed(key)`, always, because tombstones are kept | no cut: tombstones are kept for good | run by the runtime library |
 | `log` | the whole log | per writer, the high-water mark of what the watcher has seen, and the cut of its last reset | `Appended(entry)`, each writer's entries in sequence, never past a gap | none: a log only grows | `Reset(snapshot)`, then every entry above the cut | built as a state machine |
 | `register` | one key | the register's tag | the new value | as a value | none | planned |
-| `lease` | the lease | the token | `Held`, `Lost`, `Holder` | none | none | `watch()` on a lease |
+| `hold` | the hold | the epoch | `Held`, `Lost`, `Holder` | none | none | `watch()` on a hold |
 
 **`map`.** The cursor is the watcher's copy of the projection, removals included. To resume, the watcher sends the digest of its copy ([`map`](#map-coordination-free)), and the replica answers with the entries of the buckets where its projection differs. That needs nothing remembered about the watcher and works whatever was lost before, so any replica can serve it at any time. A removal reaches the watcher as a tombstone and is reported as `Removed` if the watcher held a value for the key: deletes are events, never silence. A new watch starts from the empty copy, so its first batch reports every key present.
 
@@ -387,7 +387,7 @@ sequenceDiagram
 
 A promise keeps any write that the compare-and-set did not see from completing under it. ABD writes pick their tags above the promises their query reported, so only a compare-and-set that runs at the same time refuses them. An operation that a replica refuses goes on as a round of Paxos with a larger ballot: a read stores back the value it finds under its ballot, a write stores its value. One case ends it instead: the operation stored its own value before, and the round finds a newer value that is not its own. Its first store may have been read and then overwritten, so storing again could make it take effect twice; it fails with `failed`, having taken effect or not. Without compare-and-sets on a register, no replica promises anything and reads and writes are plain ABD.
 
-**Durable replicas.** A worker with a data directory stores each register replica's epoch, promise, tag and value, and its key's epoch counter replica, there before it sends a reply that follows from a change: a temporary file, synced, renamed over the old one, then the directory synced, as a lease voter does. A worker that restarts with the same peer key and data directory reads its replicas back, so a register keeps its value when every worker of the group restarts. A worker without one keeps its replicas in memory; a replica that restarts empty under the same worker id can then answer a read with an older value, so a service whose registers matter gives its workers data directories.
+**Durable replicas.** A worker with a data directory stores each register replica's epoch, promise, tag and value, and its key's epoch counter replica, there before it sends a reply that follows from a change: a temporary file, synced, renamed over the old one, then the directory synced, as a hold voter does. A worker that restarts with the same peer key and data directory reads its replicas back, so a register keeps its value when every worker of the group restarts. A worker without one keeps its replicas in memory; a replica that restarts empty under the same worker id can then answer a read with an older value, so a service whose registers matter gives its workers data directories.
 
 ## Epoch counter: leaderless quorum
 
@@ -425,44 +425,44 @@ sequenceDiagram
 
 **Replicas that lose their state.** A replica stores its epoch, ballot and promise and the recoveries it recorded before the reply that follows from a change. One that restarts with them goes on at once. One that lost them answers `recovering` until it has read enough other replicas that every quorum includes one of them (with majorities, a majority of the whole set), and takes the epoch accepted under the largest ballot and the largest promise among them. It marks that epoch as adopted, and says so in its answers until it accepts an epoch itself: before it lost its state, it may have promised a larger ballot that it had accepted nothing, so an operation does not count an adopted epoch among the answers that show a write quorum holds it. Each replica it reads records the incarnation it recovered in, and every reply names the replica's incarnation and the recoveries it recorded. An operation drops an answer from an incarnation older than a recovery it learns of: that answer may have counted for a store the recovery did not see. So an epoch stored on a quorum stays on a quorum as long as fewer than a quorum of replicas lose their state at once. In the runtime library, a worker with a data directory never loses its counters; a worker without one recovers each counter replica before it answers for it if the join answer listed it as a member already, and otherwise starts at zero.
 
-## `lease`: leaderless quorum
+## `hold`: leaderless quorum
 
-Code: [`lease`](../crates/noxerve-replication/src/lease.rs).
+Code: [`hold`](../crates/noxerve-replication/src/hold.rs).
 
-A `lease` names one member that acts for the group, and orders its tenures. It is held by a majority of a fixed set of **voters**; the members that may hold it are **candidates**. There is no leader among the voters, and a candidate needs no other candidate's help. No clock decides anything: a member's only notion of time is its own **round**, which paces its own loop and is never sent or compared.
+A `hold` grants **epochs**, each to at most one member, its **holder**, which acts for the group under that epoch. A majority of a fixed set of **voters** grants it; the members that may have it are **candidates**. There is no leader among the voters, and a candidate needs no other candidate's help. No clock decides anything: a member's only notion of time is its own **round**, which paces its own loop and is never sent or compared.
 
-**Authority is the epoch.** A grant carries a **fencing token**, a `Stamp` `(epoch, 0)`. A voter grants only a token newer than every token it has granted, and stores it before it answers, so the voters keep an epoch counter, and since two majorities share a voter:
+**Authority is the epoch.** A grant names a new epoch, carried as the `Stamp` `(epoch, 0)`, which the runtime library's API calls a `Token`. A voter grants only an epoch newer than every epoch it has granted, and stores it before it answers, so the voters keep an epoch counter, and since two majorities share a voter:
 
-- epochs are unique and grow from tenure to tenure;
+- epochs are unique and grow from holder to holder;
 - each epoch has at most one holder;
 - each fenced sink takes effects in epoch order, and never takes an older epoch after a newer one.
 
-These hold under any pace, pause, loss or clock step. Nothing here claims that two members never act at the same instant: a holder that pauses may act once more after a newer holder began, and only the sink's fence stops that effect. A lease without fenced sinks orders tenures; it does not exclude them in real time.
+These hold under any pace, pause, loss or clock step. Nothing here claims that two members never act at the same instant: a holder that pauses may act once more after a newer holder began, and only the sink's fence stops that effect. A hold without fenced sinks orders its holders; it does not exclude them in real time.
 
-**Succession.** Candidates are ordered by placement (`succession`, a rendezvous ranking of the view). A candidate of rank `r` waits `r × step` of its own rounds before each attempt, so the preferred live candidate usually asks first and wins without a race. When an earlier candidate comes back while a later one holds the lease, the voters' refusals name the holder; the earlier candidate tells the holder it is back (`Back`), and the holder hands the lease over to it.
+**Succession.** Candidates are ordered by placement (`succession`, a rendezvous ranking of the view). A candidate of rank `r` waits `r × step` of its own rounds before each attempt, so the preferred live candidate usually asks first and wins without a race. When an earlier candidate comes back while a later one has the hold, the voters' refusals name the holder; the earlier candidate tells the holder it is back (`Back`), and the holder hands the hold over to it.
 
-**Grant.** An attempt starts with a pre-vote: the candidate asks every voter whether it would grant now. A pre-vote changes nothing on a voter, so a candidate that cannot win disturbs nobody. With a majority of yes answers, the candidate asks for the grant under the next epoch: `(e + 1, 0)` for the newest epoch `e` in the answers. A voter that knows a newer state version than the candidate's ends the attempt at once. A reservation at a voter whose newest token is older than one the candidate knows counts as a yes, since the grant will name a token past the reserved epoch. A voter grants if:
+**Grant.** An attempt starts with a pre-vote: the candidate asks every voter whether it would grant now. A pre-vote changes nothing on a voter, so a candidate that cannot win disturbs nobody. With a majority of yes answers, the candidate asks for the grant under the next epoch: `(e + 1, 0)` for the newest epoch `e` in the answers. A voter that knows a newer state version than the candidate's ends the attempt at once. A reservation at a voter whose newest epoch is older than one the candidate knows counts as a yes, since the grant will name an epoch past the reserved one. A voter grants if:
 
-- the token is newer than every token it has granted;
+- the epoch is newer than every epoch it has granted;
 - the candidate's state version is not behind its own;
-- no other member's lease is reserved with it for that epoch: a reservation binds only the epoch after the one released, and a token past it shows that the next epoch was asked for elsewhere;
+- no other member's hold is reserved with it for that epoch: a reservation binds only the epoch after the one released, and an epoch past it shows that the next one was asked for elsewhere;
 - the holder it last granted to has released, or its **lifetime** is over: the voter's membership declared that worker dead, or the voter has heard from a newer start of it (a newer incarnation). A worker that is only suspected is still alive.
 
-A voter that grants stores the new token, the holder and its incarnation before the reply leaves.
+A voter that grants stores the new epoch, the holder and its incarnation before the reply leaves.
 
-**Holding.** The holder keeps the lease until it releases it or hands it over, or a newer epoch supersedes it, which a majority grants only once the holder's lifetime is over for them. No grant runs out. The holder learns that it is behind, and stops:
+**Holding.** The holder keeps the hold until it releases it or hands it over, or a newer epoch supersedes it, which a majority grants only once the holder's lifetime is over for them. No grant runs out. The holder learns that it is behind, and stops:
 
-- a **confirm** round, which asks the voters whether its token is still their newest and its own, gets refusals from a majority (`Superseded`), or a voter knows a newer state version (`Behind`);
-- it learns of a newer epoch from elsewhere (`observe`): the new holder's announcement, or a sink's refusal that names the newest token it took;
+- a **confirm** round, which asks the voters whether its epoch is still their newest and its own, gets refusals from a majority (`Superseded`), or a voter knows a newer state version (`Behind`);
+- it learns of a newer epoch from elsewhere (`observe`): the new holder's announcement, or a sink's refusal that names the newest epoch it took;
 - it learns that its own lifetime was suspected: it stops, and holds again only under a new grant, with a newer epoch.
 
-The holder runs a confirm round every `confirm_every` of its rounds. It also stops after `stop_after` of its rounds without a successful confirm. That rule is local and serves liveness only: a holder cut off from the voters stops acting on its own. A program that is about to act on a sink that cannot check tokens can ask for a confirm round at once: it narrows the time in which a newer holder may exist unknown to this one, and cannot close it.
+The holder runs a confirm round every `confirm_every` of its rounds. It also stops after `stop_after` of its rounds without a successful confirm. That rule is local and serves liveness only: a holder cut off from the voters stops acting on its own. A program that is about to act on a sink that cannot check epochs can ask for a confirm round at once: it narrows the time in which a newer holder may exist unknown to this one, and cannot close it.
 
-A voter that missed the grant, which a majority gave without it, takes a confirm with a newer token as that grant, under the same checks.
+A voter that missed the grant, which a majority gave without it, takes a confirm with a newer epoch as that grant, under the same checks.
 
-**Planned handover.** The holder stops acting, then asks the voters to release its lease and reserve it for a named successor. A voter that holds a reservation grants only to that successor. Once a majority has reserved it, the former holder tells the successor to ask (`TakeOver`), and the successor is granted the next epoch at once. Releasing without a successor works the same way: the next contender is granted the next epoch at once.
+**Planned handover.** The holder stops acting, then asks the voters to release its hold and reserve it for a named successor. A voter that holds a reservation grants only to that successor. Once a majority has reserved it, the former holder tells the successor to ask (`TakeOver`), and the successor is granted the next epoch at once. Releasing without a successor works the same way: the next contender is granted the next epoch at once.
 
-**Fencing at the sink.** Effects outside the group carry the holder's token and an id derived from the request they answer. The receiver keeps a `SinkFence`: it takes each id at most once and refuses tokens older than the newest it has seen. A new holder first raises the fence of every sink it will read or write (`raise`), then reads: whatever it reads then comes after every effect of an older epoch the sink will ever take. A new holder redoes what the old one left unanswered, and nothing happens twice. A refusal names the newest token, which the former holder passes to `observe`.
+**Fencing at the sink.** Effects outside the group carry the holder's epoch and an id derived from the request they answer. The receiver keeps a `SinkFence`: it takes each id at most once and refuses epochs older than the newest it has seen. A new holder first raises the fence of every sink it will read or write (`raise`), then reads: whatever it reads then comes after every effect of an older epoch the sink will ever take. A new holder redoes what the old one left unanswered, and nothing happens twice. A refusal names the newest epoch, which the former holder passes to `observe`.
 
 ```mermaid
 sequenceDiagram
@@ -470,7 +470,7 @@ sequenceDiagram
     participant V as Voters (a majority)
     participant B as Candidate B (rank 1)
     A->>V: PreVote
-    V-->>A: would grant; newest token (4, 0)
+    V-->>A: would grant; newest epoch (4, 0)
     A->>V: Grant (5, 0)
     V-->>A: Granted
     Note over A: holds epoch 5
@@ -505,60 +505,60 @@ sequenceDiagram
     Note over A: observes epoch 6, stops
 ```
 
-**Failures.** A lease can be granted and confirmed while a majority of voters is up and reachable: `f = ⌊(n − 1) / 2⌋`. Without a majority, nobody is granted the lease, and a holder that cannot confirm stops after `stop_after` of its rounds. A holder that crashes loses the lease once the voters' membership declares it dead, or once it restarts: a new start is a new incarnation, and the voters that hear from it know the old lifetime is over.
+**Failures.** A hold can be granted and confirmed while a majority of voters is up and reachable: `f = ⌊(n − 1) / 2⌋`. Without a majority, nobody is granted the hold, and a holder that cannot confirm stops after `stop_after` of its rounds. A holder that crashes loses the hold once the voters' membership declares it dead, or once it restarts: a new start is a new incarnation, and the voters that hear from it know the old lifetime is over.
 
-### Running a lease between workers
+### Running a hold between workers
 
-Code: [`lease`](../crates/noxerve-runtime/src/lease.rs) in the runtime library.
+Code: [`hold`](../crates/noxerve-runtime/src/hold.rs) in the runtime library.
 
-A program declares a lease with `Worker::builder(..).lease(name)`, or `lease_with(name, options)` to set the pace of the worker's rounds, the counts of rounds (`step`, `confirm_every`, `stop_after`) and the number of voters, and opens it with `worker.lease(name)`. The options pace this worker only: workers may run with different paces and counts. Each worker runs a voter, and a candidate while it contends. The runtime library carries their messages as `lease` frames ([protocol.md, section 9.5](protocol.md#95-replicated-state)), ticks the candidate once a round, and feeds the voter membership's verdicts: a worker that joined or recovered is alive, a suspected one is alive, one that died or left is dead, and a worker that membership does not know once the worker has settled is dead. A voter learns a worker's lifetime from the incarnation in its `hello`.
+A program declares a hold with `Worker::builder(..).hold(name)`, or `hold_with(name, options)` to set the pace of the worker's rounds, the counts of rounds (`step`, `confirm_every`, `stop_after`) and the number of voters, and opens it with `worker.hold(name)`. The options pace this worker only: workers may run with different paces and counts. Each worker runs a voter, and a candidate while it contends. The runtime library carries their messages as `hold` frames ([protocol.md, section 9.5](protocol.md#95-replicated-state)), ticks the candidate once a round, and feeds the voter membership's verdicts: a worker that joined or recovered is alive, a suspected one is alive, one that died or left is dead, and a worker that membership does not know once the worker has settled is dead. A voter learns a worker's lifetime from the incarnation in its `hello`.
 
 ```rust
 let worker = Worker::builder("org.example.jobs")
     .key_file("jobs.key")
     .admit(admit)                   // the program's admission decision
     .data_dir("jobs-data")          // where the voter keeps its durable state
-    .lease("scheduler")             // or .lease_with("scheduler", LeaseOptions::new().voters(5))
+    .hold("scheduler")             // or .hold_with("scheduler", HoldOptions::new().voters(5))
     .start()
     .await?;
-let lease = worker.lease("scheduler")?;
-let token = lease.acquire().await?;
-while let Some(token) = lease.held() {
-    run_one_job(token).await;       // every effect carries the token
+let hold = worker.hold("scheduler")?;
+let epoch = hold.acquire().await?;
+while let Some(epoch) = hold.held() {
+    run_one_job(epoch).await;       // every effect carries the epoch
 }
 ```
 
 | The program calls | Does |
 |---|---|
-| `acquire()` | contends until this worker holds the lease and returns its token; the worker stays a contender, and asks again if it loses the lease, until it releases or hands it over |
-| `try_acquire()` | makes one attempt at once: the token, or the voters' most telling refusal |
-| `held()` | the token while this worker holds the lease, as far as it knows |
-| `confirm()` | asks a majority of the voters now whether the token is still theirs; the token once they answer yes |
-| `observe(token)` | takes in a token learned elsewhere, such as the newest one a sink names when it refuses an effect; a newer one makes this worker stop |
-| `watch()` | a stream of `Held(token)`, `Confirmed(token)`, `Lost(token, reason)` and `Holder(worker, token)` |
+| `acquire()` | contends until this worker has the hold and returns its epoch; the worker stays a contender, and asks again if it loses the hold, until it releases or hands it over |
+| `try_acquire()` | makes one attempt at once: the epoch, or the voters' most telling refusal |
+| `held()` | the epoch while this worker has the hold, as far as it knows |
+| `confirm()` | asks a majority of the voters now whether the epoch is still theirs; the epoch once they answer yes |
+| `observe(epoch)` | takes in an epoch learned elsewhere, such as the newest one a sink names when it refuses an effect; a newer one makes this worker stop |
+| `watch()` | a stream of `Held(epoch)`, `Confirmed(epoch)`, `Lost(epoch, reason)` and `Holder(worker, epoch)` |
 | `holder()` | the holder this worker knows of: itself, or the worker that last announced the newest epoch, until it announces that it stopped |
-| `release()` | stops contending, gives up an attempt under way, stops acting and releases the lease; the next contender is granted the next epoch at once |
-| `handover(worker)` | stops acting and reserves the lease for `worker`, which takes it at once and contends from then on |
+| `release()` | stops contending, gives up an attempt under way, stops acting and releases the hold; the next contender is granted the next epoch at once |
+| `handover(worker)` | stops acting and reserves the hold for `worker`, which takes it at once and contends from then on |
 
 `Lost` says why: `Superseded` (a newer epoch), `Behind` (a newer state version), `Suspected` (this worker's lifetime was suspected; it asks again), `Unconfirmed` (no confirm for `stop_after` rounds), `Released`, `HandedOver`, or `Stopped` (the worker stops). `SinkFence` is exported next to them, for the programs that receive a holder's effects. The holder announces its epoch to every other member in a `holder` frame; a receiver that holds an older epoch stops.
 
-**Ranks.** A candidate's rank is its position in `succession` over the live view, keyed by the lease's name. When the view changes, an idle candidate takes its new rank.
+**Ranks.** A candidate's rank is its position in `succession` over the live view, keyed by the hold's name. When the view changes, an idle candidate takes its new rank.
 
-**The voter set is pinned.** The voters are the first `k` workers of the succession order, with `k` from the options or, by default, `min(5, n)` made odd for a view of `n` workers. Once chosen, the set no longer follows the view. Views are local: two workers that see different views, for example the two sides of a partition, would compute voter sets whose majorities need not overlap, and each side could grant the lease. A pinned set keeps every grant within one set of voters, so any two majorities share a voter.
+**The voter set is pinned.** The voters are the first `k` workers of the succession order, with `k` from the options or, by default, `min(5, n)` made odd for a view of `n` workers. Once chosen, the set no longer follows the view. Views are local: two workers that see different views, for example the two sides of a partition, would compute voter sets whose majorities need not overlap, and each side could grant the hold. A pinned set keeps every grant within one set of voters, so any two majorities share a voter.
 
 - The first worker that contends and knows no pinned set chooses one from its view. It waits until its view holds the members its join answer listed, and at least `k` workers when the options set `k`.
 - Every request carries the candidate's voter set. A voter pins the set of the first grant it accepts and stores it with its durable state. It answers a request that names another set with its own, and the candidate uses that one.
-- Every worker advertises the set it is pinned to in its membership metadata (`lease.<name>`), so that a worker that joins later uses the pinned set instead of choosing one.
+- Every worker advertises the set it is pinned to in its membership metadata (`hold.<name>`), so that a worker that joins later uses the pinned set instead of choosing one.
 
-A voter that fails or leaves still counts: the lease stays available while a majority of the pinned voters is up. The set is chosen safely when the workers that choose it at the same time see the same view; set `k` in the options so that it is chosen only once the group has formed.
+A voter that fails or leaves still counts: the hold stays available while a majority of the pinned voters is up. The set is chosen safely when the workers that choose it at the same time see the same view; set `k` in the options so that it is chosen only once the group has formed.
 
-**Durable state.** With a data directory (`Worker::builder(..).data_dir(path)`), a voter keeps its `VoterDurable` (the newest token it granted, its holder and the holder's incarnation, whether it was released, a reservation, and the state version) and its pinned set in `leases/<name in hex>`. A voter decides without changing anything, writes the new state to a temporary file, syncs it, renames it over the old file and syncs the directory, and only then takes the new state in memory and sends its reply. A write that fails changes nothing and sends nothing. The write runs off the worker's async threads and holds no lock that other work waits on; a voter's decisions on one lease are taken one at a time, so the next waits for the write before it. A worker that starts with stored state votes at once: it promised nothing for a time. A stored state that does not say whether its holder released is read as released, and its newest token may carry a sequence; the next grant takes the next epoch either way. The state belongs to the worker id, so the data directory goes with the worker's peer key.
+**Durable state.** With a data directory (`Worker::builder(..).data_dir(path)`), a voter keeps its `VoterDurable` (the newest epoch it granted, its holder and the holder's incarnation, whether it was released, a reservation, and the state version) and its pinned set in `holds/<name in hex>`. A voter decides without changing anything, writes the new state to a temporary file, syncs it, renames it over the old file and syncs the directory, and only then takes the new state in memory and sends its reply. A write that fails changes nothing and sends nothing. The write runs off the worker's async threads and holds no lock that other work waits on; a voter's decisions on one hold are taken one at a time, so the next waits for the write before it. A worker that starts with stored state votes at once: it promised nothing for a time. A stored state that does not say whether its holder released is read as released, and its newest epoch may carry a sequence; the next grant takes the next epoch either way. A data directory that keeps the state under `leases/` has it moved to `holds/` when the worker starts. The state belongs to the worker id, so the data directory goes with the worker's peer key.
 
-A worker without a data directory does not vote: it answers every request with `recovering`. It would have forgotten the newest token it granted, and after such restarts a majority could grant an epoch granted before, to a second holder. Epochs must be unique, so a voter needs its stored state.
+A worker without a data directory does not vote: it answers every request with `recovering`. It would have forgotten the newest epoch it granted, and after such restarts a majority could grant an epoch granted before, to a second holder. Epochs must be unique, so a voter needs its stored state.
 
 ## Messages (provisional)
 
-These are the messages the state machines exchange today. They are provisional: the wire format and its versioning will be fixed by the protocol specification. The fields and rules of the `log` and `lease` messages are in [protocol.md, sections 7.5 and 7.6](protocol.md#75-leases-version-0-provisional).
+These are the messages the state machines exchange today. They are provisional: the wire format and its versioning will be fixed by the protocol specification. The fields and rules of the `log` and `hold` messages are in [protocol.md, sections 7.5 and 7.6](protocol.md#75-holds-version-0-provisional).
 
 `map` (`MapMessage`), between any two replicas:
 
@@ -603,19 +603,19 @@ Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering 
 | `Digest` | the sender's high-water marks | `Repair`, or none if there is nothing to exchange |
 | `Repair` | the entries above the asker's marks, and the answerer's marks | `Delta` with what the answerer lacks, or none |
 
-`lease`, from a candidate to a voter (`LeaseRequest`) and back (`LeaseReply`), and between candidates (`PeerMessage`):
+`hold`, from a candidate to a voter (`HoldRequest`) and back (`HoldReply`), and between candidates (`PeerMessage`):
 
 | Request | Carries | Reply |
 |---|---|---|
-| `PreVote` | round, state version | `PreVote`: would grant, or why not; the newest token granted |
-| `Grant` | round, new token, state version | `Granted`, or `Refused` with a reason and the newest token |
-| `Confirm` | round, token, state version | `Granted`, or `Refused` |
-| `Release` | round, token, successor if any | `Released`, or `Refused` |
+| `PreVote` | round, state version | `PreVote`: would grant, or why not; the newest epoch granted |
+| `Grant` | round, new epoch, state version | `Granted`, or `Refused` with a reason and the newest epoch |
+| `Confirm` | round, epoch, state version | `Granted`, or `Refused` |
+| `Release` | round, epoch, successor if any | `Released`, or `Refused` |
 
 | Peer message | Carries | Effect |
 |---|---|---|
-| `Back` | rank, state version | the holder hands the lease over if the sender ranks earlier and is not behind |
-| `TakeOver` | the former holder's token | the successor asks for the lease at once |
+| `Back` | rank, state version | the holder hands the hold over if the sender ranks earlier and is not behind |
+| `TakeOver` | the former holder's epoch | the successor asks for the hold at once |
 
 A round is the candidate's incarnation and a counter that candidates of one start number on, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Recovering`, `Behind`, `Held`, `Reserved`, `Stale` and `Superseded`.
 
@@ -634,7 +634,7 @@ replica.apply(writer, Stamp { epoch: 2, sequence: 0 }, value)?;   // accepted
 replica.apply(other, Stamp { epoch: 1, sequence: 50 }, v)?;       // Err(Stale): fenced
 ```
 
-For a lease, the whole stamp is the fencing token: `(epoch, 0)`, with a newer epoch for every grant. `freshest` picks the value with the highest stamp from a set of replies; between equal stamps the larger writer wins, so the choice never depends on the order the replies came in.
+For a hold, the stamp carries the epoch: `(epoch, 0)`, with a newer epoch for every grant. `freshest` picks the value with the highest stamp from a set of replies; between equal stamps the larger writer wins, so the choice never depends on the order the replies came in.
 
 ### `Quorum`: sizes that overlap
 
@@ -652,27 +652,27 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 
 - **`map`:** property tests (proptest) check that merge is commutative, associative and idempotent; that the incremental digest equals one computed from scratch; that the delta for a peer's digest brings that peer up to the merged state; and that replicas converge after any mix of lost, duplicated and reordered deltas followed by anti-entropy.
 - **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
-- **`lease`:** unit tests for every rule above, driven by rounds alone: a candidate waits its rank in rounds, a holder keeps the lease until it lets go or is declared dead, a holder cut off from the voters stops after its rounds, a voter grants another candidate only after a release, a death or a new lifetime, a vote changes nothing until it is stored, any stored token, whatever its sequence, yields the next epoch, a voter that missed the grant takes the confirm as the grant, and a holder ignores a refusal of its own older confirm. A property test sends a voter random pre-votes, grants, confirms, releases and verdicts, with restarts in between, and checks that it never grants one token twice, never lowers its token or version, changes nothing on a pre-vote or before it stores, and grants over a holder that has not let go only once that holder's lifetime is over or the lease is reserved for the asker. The lease is also model checked, and runs with `register` on a seeded simulation bus with adversarial pacing that requires progress once a majority heals (see [foundations.md](foundations.md#how-the-laws-are-tested)).
-- **Lease voters' stored state:** a voter whose write fails changes nothing and answers nothing; a slow write holds its answer and the voter's next decision, but no async thread; a voter without storage answers `recovering`; a stored state that does not say whether its holder released is read as released.
-- **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; the first-ranked worker ends with the lease; an attempt the voters refuse while the holder keeps the lease is granted the next epoch as soon as the holder releases it; a handover gives the lease to the named worker, which was not contending; a holder whose worker stops is replaced once membership declares it gone; a holder that observes a newer epoch stops. Workers restarted with their data directories keep their pinned set and grant at once, a newer epoch than any before; workers without one answer `recovering`. No test bounds how long anything takes. `examples/lease` runs three processes, kills the holder, and checks from what they print that a new holder appears under a newer epoch, that each epoch has one holder, and that each process holds ever newer epochs.
+- **`hold`:** unit tests for every rule above, driven by rounds alone: a candidate waits its rank in rounds, a holder keeps the hold until it lets go or is declared dead, a holder cut off from the voters stops after its rounds, a voter grants another candidate only after a release, a death or a new lifetime, a vote changes nothing until it is stored, any stored token, whatever its sequence, yields the next epoch, a voter that missed the grant takes the confirm as the grant, and a holder ignores a refusal of its own older confirm. A property test sends a voter random pre-votes, grants, confirms, releases and verdicts, with restarts in between, and checks that it never grants one token twice, never lowers its token or version, changes nothing on a pre-vote or before it stores, and grants over a holder that has not let go only once that holder's lifetime is over or the hold is reserved for the asker. The hold is also model checked, and runs with `register` on a seeded simulation bus with adversarial pacing that requires progress once a majority heals (see [foundations.md](foundations.md#how-the-laws-are-tested)).
+- **Hold voters' stored state:** a voter whose write fails changes nothing and answers nothing; a slow write holds its answer and the voter's next decision, but no async thread; a voter without storage answers `recovering`; a stored state that does not say whether its holder released is read as released.
+- **`hold` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the epochs it sees never go down and that each token belongs to one worker; the first-ranked worker ends with the hold; an attempt the voters refuse while the holder keeps the hold is granted the next epoch as soon as the holder releases it; a handover gives the hold to the named worker, which was not contending; a holder whose worker stops is replaced once membership declares it gone; a holder that observes a newer epoch stops. Workers restarted with their data directories keep their pinned set and grant at once, a newer epoch than any before; workers without one answer `recovering`. No test bounds how long anything takes. `examples/hold` runs three processes, kills the holder, and checks from what they print that a new holder appears under a newer epoch, that each epoch has one holder, and that each process holds ever newer epochs.
 - **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; for `map` and `log`, the optimal delta brings its base up to the join, is minimal, and is empty between equal states, merge returns exactly the entries that inflated the state so that a duplicate delivery returns nothing, a `map` delta needs no base, and a `log` entry is folded only on its base; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, Lamport clocks grow strictly, `map` tags are unique per writer and incarnation and causally later writes win, and `freshest` is invariant under permutation; the epoch counter's six laws hold over seeded runs with loss, duplication, restarts that keep or lose state, and partitions; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients doing reads, writes and compare-and-sets, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers with compare-and-set (a Wing and Gong search), where an operation that failed may or may not have taken effect. With a majority down, no operation completes. `spec/vectors/register.json` fixes a replica's answers.
-- **Epoch counter:** a Stateright model in `noxerve-check` runs three replicas and two or three clients, exploring every order of the requests of small runs and longer ones by random walks, with lost requests and replies, duplicates, restarts, and a replica that loses its state and recovers, and checks the counter's laws on every history; it finds the planted bugs: an answer lost in a recovery that still counts, a replica that answers from nothing, and an epoch adopted in a recovery that counts as held. The simulation bus runs counters next to leases and registers. `spec/vectors/epoch.json` fixes a replica's answers.
+- **Epoch counter:** a Stateright model in `noxerve-check` runs three replicas and two or three clients, exploring every order of the requests of small runs and longer ones by random walks, with lost requests and replies, duplicates, restarts, and a replica that loses its state and recovers, and checks the counter's laws on every history; it finds the planted bugs: an answer lost in a recovery that still counts, a replica that answers from nothing, and an epoch adopted in a recovery that counts as held. The simulation bus runs counters next to holds and registers. `spec/vectors/epoch.json` fixes a replica's answers.
 
 ## Planned
 
 - **Running `log` in the runtime library:** carrying its messages between workers, compaction rounds, and storing each writer's log and clock.
 - **`blob` in the WIT:** a resource with streams for writes and reads, for hosted components.
 - **Moving a blob whose holders' workers are all gone:** such a blob stays on the replicas that pinned it, and reads find it there and on the next workers in the ranking; nothing pins it on workers that join its replica set later.
-- **Watches, next steps:** per-writer dots `(writer, sequence)` on every `map` write and a causal context (a version vector plus the dots past its gaps) carried in deltas and anti-entropy, so that a `map` cursor becomes a version vector and a resume sends exactly the entries the cursor lacks; `Stable` for a `map`, over a replica set agreed in a quorum register, which also allows dropping tombstones once every replica holds them, with a reset for a watcher below that horizon; `log` and `register` watches between workers; a retention mark that a `log` watcher holds on its serving replica with a lease-bounded lifetime, taken by the compaction holder as one more lower bound for the cut; watches of derived views, for a feed over the whole of a large map; handlers that receive net changes (a value replaced comes as the old value out and the new one in), and watches in the WIT and the SDK.
-- **Moving a lease's voter set:** today the set stays pinned while workers come and go. Moving it safely needs the old set's majority to hand over to the new one, for example through the holder, which already acts alone.
-- **`log` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
+- **Watches, next steps:** per-writer dots `(writer, sequence)` on every `map` write and a causal context (a version vector plus the dots past its gaps) carried in deltas and anti-entropy, so that a `map` cursor becomes a version vector and a resume sends exactly the entries the cursor lacks; `Stable` for a `map`, over a replica set agreed in a quorum register, which also allows dropping tombstones once every replica holds them, with a reset for a watcher below that horizon; `log` and `register` watches between workers; a retention mark that a `log` watcher holds on its serving replica with a hold-bounded lifetime, taken by the compaction holder as one more lower bound for the cut; watches of derived views, for a feed over the whole of a large map; handlers that receive net changes (a value replaced comes as the old value out and the new one in), and watches in the WIT and the SDK.
+- **Moving a hold's voter set:** today the set stays pinned while workers come and go. Moving it safely needs the old set's majority to hand over to the new one, for example through the holder, which already acts alone.
+- **`log` and `hold` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
 - **Compaction without every replica:** today a compaction round waits for every replica of the log, so one unreachable replica pauses compaction (never appends).
 - **Content-defined chunks for `blob`,** so an edited file shares most chunks with its previous version.
 - **Bounded memory in the `SinkFence`:** today it keeps every effect id it has taken.
 - **Rung 4, leaderless consensus,** for `lock` and `queue`. A leaderless protocol (EPaxos or CASPaxos are candidates) lets any replica propose. A replica that recently succeeded may skip a round as a speed-up, but no replica is required. Every lock grant carries a fencing token: an epoch that increases with each grant. A resource refuses a request whose token is older than one it has already seen, so a holder that was paused and lost its lock cannot act on it.
 - **`counter` and `set`,** coordination-free like `map`.
-- **Moving a register or a lease to a new replica set** when the view changes, with its value carried over; today the replica set and the lease's voters are fixed, and the epoch only fences clients and orders tokens.
+- **Moving a register or a hold to a new replica set** when the view changes, with its value carried over; today the replica set and the hold's voters are fixed, and the epoch only fences clients and orders tokens.
 - **Finer digests for large maps:** a tree of buckets, so a sync sends only the entries that differ.
 - **The protocol specification,** which fixes the messages above.
 

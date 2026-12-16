@@ -1,4 +1,4 @@
-//! A seeded simulation bus over the real lease, register and epoch counter
+//! A seeded simulation bus over the real hold, register and epoch counter
 //! state machines.
 //!
 //! One seed drives everything: the order of events, every delay, loss and
@@ -9,17 +9,17 @@
 //!
 //! # Members
 //!
-//! - **Servers** (`1..=servers`) each run a [`LeaseVoter`], a
+//! - **Servers** (`1..=servers`) each run a [`HoldVoter`], a
 //!   [`RegisterReplica`] and an [`EpochReplica`]. The voter keeps its
 //!   [`VoterDurable`] across crashes and the register replica everything;
 //!   the epoch replica keeps its [`EpochDurable`], or loses it in some
 //!   crashes and recovers ([`Recovery`]) when it restarts. Only one server
 //!   at a time is without its epoch state.
-//! - **Clients** (`101..`) each run a [`LeaseCandidate`], a
+//! - **Clients** (`101..`) each run a [`HoldCandidate`], a
 //!   [`RegisterClient`] that reads and writes one register, and an
 //!   [`EpochClient`] that reads, increments and compares-and-sets one epoch
 //!   counter, one operation of each at a time. A client that holds the
-//!   lease sends effects to the sink. Its incarnation counts its boots.
+//!   hold sends effects to the sink. Its incarnation counts its boots.
 //! - **The sink** (`0`) is a [`SinkFence`] outside the group. It answers a
 //!   refused effect with the newest token it has taken, which stops a
 //!   holder that a newer epoch superseded.
@@ -29,7 +29,7 @@
 //! Messages are lost, duplicated, delayed and so reordered. Partitions cut
 //! a group of members off from the rest, in both directions or in one.
 //! Members crash and restart in a new incarnation. Members pause: they
-//! handle nothing until the pause ends. Each client runs its lease rounds
+//! handle nothing until the pause ends. Each client runs its hold rounds
 //! at its own pace, which changes at random over a wide range.
 //!
 //! Membership's verdicts come from an oracle. A voter learns a client's
@@ -47,8 +47,8 @@
 //! core stay crashed. Every voter of the core learns the truth about every
 //! client, the oracle is right from then on, and the clients' paces stay
 //! within a factor of two of each other. Some client must then hold the
-//! lease within a bound, a tenure that starts after healing must not end
-//! unless its holder gives the lease up, and every register operation must
+//! hold within a bound, a tenure that starts after healing must not end
+//! unless its holder gives the hold up, and every register operation must
 //! complete. So must every
 //! epoch counter operation, unless a server of the core is still without
 //! its epoch state and too few others are in the core for it to recover.
@@ -67,7 +67,7 @@
 //! ([`check_epochs`](crate::linearizable::check_epochs)); a recovered epoch
 //! replica must hold every epoch completed before its recovery started.
 //! The epoch counter draws its faults and delays from a second generator
-//! of the same seed, so that it leaves the lease's and the register's runs
+//! of the same seed, so that it leaves the hold's and the register's runs
 //! as they were. A run can keep
 //! its event log, so that two runs of one seed can be compared byte for
 //! byte.
@@ -81,9 +81,9 @@ use noxerve_replication::epoch::{
     Epoch, EpochClient, EpochDurable, EpochOp, EpochOutcome, EpochReplica, EpochReply,
     EpochRequest, Recovery,
 };
-use noxerve_replication::lease::{
-    LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter, Output,
-    PeerMessage, SinkFence, SinkRefusal, StopReason, Verdict, VoterDurable,
+use noxerve_replication::hold::{
+    HoldCandidate, HoldConfig, HoldEvent, HoldReply, HoldRequest, HoldVoter, Output, PeerMessage,
+    SinkFence, SinkRefusal, StopReason, Verdict, VoterDurable,
 };
 use noxerve_replication::register::{
     Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request,
@@ -126,18 +126,18 @@ impl Rng {
 /// The parameters of a run. Times are microseconds of true time.
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
-    /// Servers: lease voters and register replicas.
+    /// Servers: hold voters and register replicas.
     pub servers: usize,
-    /// Clients: lease candidates and register clients.
+    /// Clients: hold candidates and register clients.
     pub clients: usize,
     /// Length of the fault phase.
     pub faults: u64,
     /// Length of the liveness phase after it; 0 for none.
     pub settle: u64,
-    /// The time between a client's lease rounds during the fault phase:
+    /// The time between a client's hold rounds during the fault phase:
     /// each client's pace changes at random within this range.
     pub pace: (u64, u64),
-    /// The time between a client's lease rounds once healed.
+    /// The time between a client's hold rounds once healed.
     pub pace_settled: (u64, u64),
     /// Mean time between changes of some client's pace.
     pub pace_every: u64,
@@ -168,7 +168,7 @@ pub struct Params {
     pub pause_every: u64,
     /// How long a pause lasts.
     pub pause: (u64, u64),
-    /// After healing, some client must hold the lease within this time.
+    /// After healing, some client must have the hold within this time.
     pub progress: u64,
     /// A planted bug, or none.
     pub mutant: Mutant,
@@ -176,7 +176,7 @@ pub struct Params {
 
 impl Params {
     /// The parameters checked on every change: 3 servers, 3 clients, 20 s of
-    /// faults and 10 s to settle; lease rounds every 5 to 200 ms during the
+    /// faults and 10 s to settle; hold rounds every 5 to 200 ms during the
     /// faults, every 40 to 80 ms once healed.
     pub const DEFAULT: Params = Params {
         servers: 3,
@@ -224,8 +224,8 @@ fn client_id(i: usize) -> WorkerId {
 
 #[derive(Clone, Debug)]
 enum Msg {
-    Lease(LeaseRequest),
-    LeaseReply(LeaseReply),
+    Hold(HoldRequest),
+    HoldReply(HoldReply),
     Peer(PeerMessage),
     Register(Request<u64>),
     RegisterReply(Reply<u64>),
@@ -245,7 +245,7 @@ enum Ev {
         msg: Msg,
     },
     Wake(WorkerId),
-    /// A client's next lease round.
+    /// A client's next hold round.
     Round(WorkerId),
     EpochWake(WorkerId),
     /// Membership's verdict on a client's lifetime `boot` reaches a server.
@@ -268,7 +268,7 @@ enum Ev {
 }
 
 struct Client {
-    candidate: LeaseCandidate,
+    candidate: HoldCandidate,
     /// An attempt is under way, when it started, and the newest epoch
     /// acquired by anyone then.
     attempting: bool,
@@ -295,9 +295,9 @@ struct Client {
 struct Node {
     /// Counts the member's boots: its incarnation.
     boot: u64,
-    /// The time between its lease rounds.
+    /// The time between its hold rounds.
     pace: u64,
-    /// The pending lease round, if any.
+    /// The pending hold round, if any.
     round: Option<u64>,
     up: bool,
     /// Never restarts: a server outside the core after healing.
@@ -306,7 +306,7 @@ struct Node {
     /// The pending wake-up, if any.
     wake: Option<u64>,
     /// A server's voter while it is up, and what the voter stored.
-    voter: Option<LeaseVoter>,
+    voter: Option<HoldVoter>,
     durable: VoterDurable,
     /// A server's replica: all of it is stored.
     replica: RegisterReplica<u64>,
@@ -342,7 +342,7 @@ impl Tenure {
         self.stopped.unwrap_or(u64::MAX)
     }
 
-    /// The holder released the lease or handed it over.
+    /// The holder released the hold or handed it over.
     fn planned(&self) -> bool {
         matches!(
             self.reason,
@@ -354,11 +354,11 @@ impl Tenure {
 /// What a run measured.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
-    /// Tenures of the lease.
+    /// Tenures of the hold.
     pub tenures: usize,
-    /// Share of the run the lease was held.
+    /// Share of the run in which some client had the hold.
     pub held: f64,
-    /// Share of the liveness phase, from the first tenure in it, the lease
+    /// Share of the liveness phase, from the first tenure in it, the hold
     /// was held.
     pub held_settled: f64,
     /// The longest time two holders held at once in true time, each in its
@@ -392,7 +392,7 @@ pub struct Bus {
     steps: u64,
     queue: BTreeMap<(u64, u64), Ev>,
     nodes: BTreeMap<WorkerId, Node>,
-    lease: LeaseConfig,
+    hold: HoldConfig,
     version: u64,
     /// The members on one side of the partition, and whether it is cut in
     /// one direction only (from them to the others).
@@ -427,10 +427,10 @@ impl Bus {
     /// A run of `p` from `seed`, keeping its event log if `log`.
     pub fn new(p: Params, seed: u64, log: bool) -> Self {
         let servers: Vec<WorkerId> = (1..=p.servers as WorkerId).collect();
-        let lease = LeaseConfig::new(servers.clone())
+        let hold = HoldConfig::new(servers.clone())
             .map(|c| c.with_step(2).with_retry(4).with_resend(2).with_attempt(10))
             .and_then(|c| c.with_confirm(5, 40))
-            .expect("valid lease rounds");
+            .expect("valid hold rounds");
         let register = RegisterConfig::majority(servers.clone()).expect("servers");
         let mut bus = Self {
             p,
@@ -441,7 +441,7 @@ impl Bus {
             steps: 0,
             queue: BTreeMap::new(),
             nodes: BTreeMap::new(),
-            lease,
+            hold,
             version: 0,
             partition: None,
             healed: None,
@@ -525,7 +525,7 @@ impl Bus {
     }
 
     fn servers(&self) -> Vec<WorkerId> {
-        self.lease.voters().to_vec()
+        self.hold.voters().to_vec()
     }
 
     fn members(&self) -> Vec<WorkerId> {
@@ -538,14 +538,14 @@ impl Bus {
 
     /// Starts a member's process in its current incarnation.
     fn start(&mut self, id: WorkerId, register: &RegisterConfig) {
-        let config = self.lease.clone();
+        let config = self.hold.clone();
         let rank = (id as usize).saturating_sub(101) as u32;
         let boot = self.nodes[&id].boot;
         let node = self.nodes.get_mut(&id).unwrap();
         node.up = true;
         if Self::is_client(id) {
             node.client = Some(Client {
-                candidate: LeaseCandidate::new(id, boot, config, rank),
+                candidate: HoldCandidate::new(id, boot, config, rank),
                 attempting: false,
                 asked: 0,
                 floor: None,
@@ -563,7 +563,7 @@ impl Bus {
             self.epoch_wake(id, self.now);
             return;
         }
-        node.voter = Some(LeaseVoter::from_durable(node.durable));
+        node.voter = Some(HoldVoter::from_durable(node.durable));
         // Membership tells the restarted server which clients are dead.
         let down: Vec<_> = self
             .nodes
@@ -635,7 +635,7 @@ impl Bus {
         }
     }
 
-    /// Schedules a client's next lease round, one pace from now.
+    /// Schedules a client's next hold round, one pace from now.
     fn next_round(&mut self, id: WorkerId) {
         let node = self.nodes.get_mut(&id).unwrap();
         let t = self.now + node.pace;
@@ -643,7 +643,7 @@ impl Bus {
         self.at(t, Ev::Round(id));
     }
 
-    /// A client's lease round.
+    /// A client's hold round.
     fn on_round(&mut self, id: WorkerId) {
         let Some(c) = self.client(id) else { return };
         let out = c.candidate.tick();
@@ -704,7 +704,7 @@ impl Bus {
     fn outputs(&mut self, id: WorkerId, out: Vec<Output>) {
         for o in out {
             match o {
-                Output::Request(v, r) => self.send(id, v, Msg::Lease(r)),
+                Output::Request(v, r) => self.send(id, v, Msg::Hold(r)),
                 Output::Peer(to, m) => self.send(id, to, Msg::Peer(m)),
                 Output::Event(e) => self.event(id, e),
             }
@@ -719,10 +719,10 @@ impl Bus {
         c.attempting = attempting;
     }
 
-    fn event(&mut self, id: WorkerId, e: LeaseEvent) {
+    fn event(&mut self, id: WorkerId, e: HoldEvent) {
         self.log(format_args!("{id} {e:?}"));
         match e {
-            LeaseEvent::Acquired { token } => {
+            HoldEvent::Acquired { token } => {
                 if self.open.contains_key(&id) {
                     self.errors.push(format!("{id} acquired while holding"));
                 }
@@ -750,20 +750,20 @@ impl Bus {
                     reason: None,
                 });
             }
-            LeaseEvent::Confirmed { token } => {
+            HoldEvent::Confirmed { token } => {
                 if let Some(&i) = self.open.get(&id)
                     && self.tenures[i].token != token
                 {
                     self.errors.push(format!("{id} confirmed another token"));
                 }
             }
-            LeaseEvent::Stopped { reason, .. } => {
+            HoldEvent::Stopped { reason, .. } => {
                 if let Some(i) = self.open.remove(&id) {
                     self.tenures[i].stopped = Some(self.now);
                     self.tenures[i].reason = Some(reason);
                 }
             }
-            LeaseEvent::HandedOver { .. } | LeaseEvent::Released { .. } => {}
+            HoldEvent::HandedOver { .. } | HoldEvent::Released { .. } => {}
         }
     }
 
@@ -1035,7 +1035,7 @@ impl Bus {
     /// the core; the rest stay down.
     fn heal(&mut self) {
         let mut servers = self.servers();
-        let quorum = self.lease.quorum();
+        let quorum = self.hold.quorum();
         let size = self.rng.range(quorum as u64, servers.len() as u64) as usize;
         while servers.len() > size {
             let i = self.rng.next_u64() as usize % servers.len();
@@ -1046,7 +1046,7 @@ impl Bus {
         self.log(format_args!("heal, core servers {servers:?}"));
         // A server of the core without its epoch state recovers from
         // `n + 1 − quorum` others of the core.
-        let n = self.lease.voters().len();
+        let n = self.hold.voters().len();
         let lost = servers.iter().filter(|s| self.nodes[s].lost).count();
         self.epoch_live = lost == 0 || servers.len() - lost > n - quorum;
         self.healed = Some(self.now);
@@ -1107,7 +1107,7 @@ impl Bus {
             .filter(|n| Self::is_client(from) && n.up)
             .map(|n| n.boot);
         match msg {
-            Msg::Lease(r) => {
+            Msg::Hold(r) => {
                 let node = self.nodes.get_mut(&to).unwrap();
                 let Some(voter) = node.voter.as_mut() else {
                     return;
@@ -1118,7 +1118,7 @@ impl Bus {
                 let reply = answer(mutant, voter, from, &r);
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
-                self.send(to, from, Msg::LeaseReply(reply));
+                self.send(to, from, Msg::HoldReply(reply));
             }
             Msg::Register(r) => {
                 if let Request::Store { tag, value, .. } = &r {
@@ -1130,7 +1130,7 @@ impl Bus {
                 let reply = self.nodes.get_mut(&to).unwrap().replica.handle(r);
                 self.send(to, from, Msg::RegisterReply(reply));
             }
-            Msg::LeaseReply(r) => {
+            Msg::HoldReply(r) => {
                 let Some(c) = self.client(to) else { return };
                 let out = c.candidate.handle(from, r);
                 self.outputs(to, out);
@@ -1501,7 +1501,7 @@ impl Bus {
                 }
             }
             // A tenure asked for once healed ends only when its holder gives
-            // the lease up, or with the run: no holder is superseded,
+            // the hold up, or with the run: no holder is superseded,
             // suspected or left unconfirmed once membership is right. (A
             // grant asked for before may complete after healing under an
             // epoch already superseded, or with a majority that healing
@@ -1511,7 +1511,7 @@ impl Bus {
                 .find(|t| t.asked >= healed && !t.planned() && t.end() < end)
             {
                 return Err(format!(
-                    "liveness: {} lost the lease {:?} at {} after healing at {healed}: {:?}",
+                    "liveness: {} lost the hold {:?} at {} after healing at {healed}: {:?}",
                     t.holder,
                     t.token,
                     t.end(),

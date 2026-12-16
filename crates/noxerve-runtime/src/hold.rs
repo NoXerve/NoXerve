@@ -1,33 +1,33 @@
-//! Leases: the state kind `lease`, run by the runtime library between the
+//! Holds: the state kind `hold`, run by the runtime library between the
 //! workers of a service.
 //!
-//! A program declares a lease with [`WorkerBuilder::lease`] or
-//! [`WorkerBuilder::lease_with`] and opens it with [`Worker::lease`]. The
-//! [`Lease`] handle contends for the lease, says whether this worker holds
+//! A program declares a hold with [`WorkerBuilder::hold`] or
+//! [`WorkerBuilder::hold_with`] and opens it with [`Worker::hold`]. The
+//! [`Hold`] handle contends for the hold, says whether this worker holds
 //! it and under which fencing [`Token`], confirms it, and releases or hands
 //! it over:
 //!
 //! ```no_run
-//! use noxerve_runtime::{LeaseEvent, Worker};
+//! use noxerve_runtime::{HoldEvent, Worker};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let worker = Worker::builder("org.example.jobs")
 //!     .admit_any() // for a closed network; see WorkerBuilder::admit
 //!     .key_file("jobs.key")
 //!     .data_dir("jobs-data")
-//!     .lease("scheduler")
+//!     .hold("scheduler")
 //!     .start()
 //!     .await?;
-//! let lease = worker.lease("scheduler")?;
-//! let mut news = lease.watch();
-//! let token = lease.acquire().await?;
-//! println!("holding the scheduler lease under {token:?}");
-//! while let Some(token) = lease.held() {
+//! let hold = worker.hold("scheduler")?;
+//! let mut news = hold.watch();
+//! let token = hold.acquire().await?;
+//! println!("holding the scheduler hold under {token:?}");
+//! while let Some(token) = hold.held() {
 //!     // Act, and send `token` with every effect, for the sink's fence.
 //!     # let _ = token;
 //!     # break;
 //! }
-//! if let Ok(LeaseEvent::Lost(token, why)) = news.recv().await {
+//! if let Ok(HoldEvent::Lost(token, why)) = news.recv().await {
 //!     println!("lost {token:?}: {why:?}");
 //! }
 //! # Ok(())
@@ -35,37 +35,37 @@
 //! ```
 //!
 //! The state machines are those of `noxerve-replication`'s
-//! [`lease`](noxerve_replication::lease) module: a voter on every worker, a
+//! [`hold`](noxerve_replication::hold) module: a voter on every worker, a
 //! candidate on every worker that contends, and a [`SinkFence`] wherever a
 //! holder's effects land. This module carries their messages as
-//! [`Frame::Lease`](crate::wire::Frame::Lease) frames, runs the candidate's
-//! rounds at the pace [`LeaseOptions::pace`] sets, feeds the voter
+//! [`Frame::Hold`](crate::wire::Frame::Hold) frames, runs the candidate's
+//! rounds at the pace [`HoldOptions::pace`] sets, feeds the voter
 //! membership's verdicts, and stores each voter's durable state.
 //!
 //! # Epochs, not time
 //!
-//! Every grant carries a new **epoch**, the fencing token. A holder keeps
-//! the lease until it lets it go, or until membership declares its
+//! Every grant names a new **epoch**. A holder keeps
+//! the hold until it lets it go, or until membership declares its
 //! lifetime over and a majority of the voters grants a newer epoch to
 //! another worker. It then learns that it was superseded, from a confirm
 //! round, from the new holder's announcement, or from a sink that refused
-//! its effect, and stops ([`LeaseEvent::Lost`]). Until it learns, it still
-//! holds the lease in its own eyes: only the sinks' fences keep its late
-//! effects out. Nothing in the lease reads a clock; the pace decides only
+//! its effect, and stops ([`HoldEvent::Lost`]). Until it learns, it still
+//! has the hold in its own eyes: only the sinks' fences keep its late
+//! effects out. Nothing in the hold reads a clock; the pace decides only
 //! how soon things happen.
 //!
 //! # Voters
 //!
-//! The voters are the first `k` workers of the lease's succession order,
-//! placement's ranking of the view keyed by the lease's name, with `k` from
-//! [`LeaseOptions::voters`] or, by default, `min(5, n)` made odd for a view
+//! The voters are the first `k` workers of the hold's succession order,
+//! placement's ranking of the view keyed by the hold's name, with `k` from
+//! [`HoldOptions::voters`] or, by default, `min(5, n)` made odd for a view
 //! of `n` workers. The set is **pinned**: once chosen it no longer follows
 //! the view, because voter sets taken from two different views could hold
 //! two disjoint majorities.
 //!
 //! - The first worker that contends and knows no pinned set computes it
 //!   from its view. It waits until its view holds the members its join
-//!   answer listed, and at least [`LeaseOptions::voters`] workers when that
+//!   answer listed, and at least [`HoldOptions::voters`] workers when that
 //!   is set.
 //! - Every request carries the candidate's voter set. A voter takes the set
 //!   of the first grant it accepts as its pin, stores it with its durable
@@ -74,7 +74,7 @@
 //! - Every worker advertises the set it is pinned to in its membership
 //!   metadata, so a worker that joins later learns it before it contends.
 //!
-//! A voter that leaves the group, or fails, still counts: the lease stays
+//! A voter that leaves the group, or fails, still counts: the hold stays
 //! available while a majority of the pinned voters is up.
 //!
 //! A voter learns which lifetime of a worker runs now from the incarnation
@@ -84,8 +84,8 @@
 //! # Durable state
 //!
 //! With a data directory ([`WorkerBuilder::data_dir`]), each voter stores
-//! its [`VoterDurable`](noxerve_replication::lease::VoterDurable) and its
-//! pinned set in `leases/<name in hex>` there, writing a temporary file,
+//! its [`VoterDurable`](noxerve_replication::hold::VoterDurable) and its
+//! pinned set in `holds/<name in hex>` there, writing a temporary file,
 //! syncing it, renaming it over the old one and syncing the directory,
 //! before its answer leaves. Its decisions are taken
 //! one at a time; the write runs on a blocking thread, outside every lock,
@@ -96,10 +96,10 @@
 //! request with `recovering`. A voter that forgets the newest epoch it
 //! granted could help grant an older one, and epochs must only grow.
 //!
-//! [`WorkerBuilder::lease`]: crate::WorkerBuilder::lease
-//! [`WorkerBuilder::lease_with`]: crate::WorkerBuilder::lease_with
+//! [`WorkerBuilder::hold`]: crate::WorkerBuilder::hold
+//! [`WorkerBuilder::hold_with`]: crate::WorkerBuilder::hold_with
 //! [`WorkerBuilder::data_dir`]: crate::WorkerBuilder::data_dir
-//! [`Worker::lease`]: crate::Worker::lease
+//! [`Worker::hold`]: crate::Worker::hold
 
 mod desk;
 
@@ -114,29 +114,27 @@ use noxerve_membership::Event as MemberEvent;
 use noxerve_membership::Status;
 use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
-use noxerve_replication::lease::{
-    LeaseCandidate, LeaseConfig, LeaseEvent as MachineEvent, LeaseReply, LeaseRequest, Output,
+use noxerve_replication::hold::{
+    HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Output,
     PeerMessage, RoundId, StopReason, Verdict, succession,
 };
-pub use noxerve_replication::lease::{Refusal, SinkFence, SinkRefusal};
+pub use noxerve_replication::hold::{Refusal, SinkFence, SinkRefusal};
 use tokio::sync::{Notify, broadcast};
 
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
 use crate::mesh::{Link, Mesh};
-use crate::wire::{
-    self, LeaseFrame, LeaseMessage, LeasePeer, LeaseRefusal, LeaseRound, LeaseToken,
-};
+use crate::wire::{self, HoldFrame, HoldMessage, HoldPeer, HoldRefusal, HoldRound, HoldToken};
 use crate::worker::WorkerError;
 
-/// A fencing token: a new epoch for every grant of a lease. Send it with
-/// every effect of the holder, so that a [`SinkFence`] can refuse the
-/// effects of a former holder.
+/// The epoch of a grant of a hold, as a stamp `(epoch, 0)`: a new one for
+/// every grant. Send it with every effect of the holder, so that a
+/// [`SinkFence`] can refuse the effects of a former holder.
 pub type Token = noxerve_replication::Stamp;
 
-/// How this worker runs a lease. All counts are of this worker's own
+/// How this worker runs a hold. All counts are of this worker's own
 /// rounds, so the options may differ from worker to worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LeaseOptions {
+pub struct HoldOptions {
     pace: Duration,
     step: u32,
     confirm_every: u32,
@@ -144,7 +142,7 @@ pub struct LeaseOptions {
     voters: Option<usize>,
 }
 
-impl Default for LeaseOptions {
+impl Default for HoldOptions {
     fn default() -> Self {
         Self {
             pace: Duration::from_millis(100),
@@ -156,7 +154,7 @@ impl Default for LeaseOptions {
     }
 }
 
-impl LeaseOptions {
+impl HoldOptions {
     /// The defaults: a round every 100 ms; a wait of 2 rounds per place of
     /// the succession order before an attempt; a confirm round every 5
     /// rounds while holding, and a stop after 20 rounds without a
@@ -181,7 +179,7 @@ impl LeaseOptions {
     }
 
     /// Rounds between the holder's confirm rounds; 0 for none but those
-    /// [`Lease::confirm`] asks for.
+    /// [`Hold::confirm`] asks for.
     pub fn confirm_every(mut self, rounds: u32) -> Self {
         self.confirm_every = rounds;
         self
@@ -189,7 +187,7 @@ impl LeaseOptions {
 
     /// Rounds without a successful confirm after which the holder stops on
     /// its own, and without a question after which a local client loses
-    /// the lease it holds through this worker; 0 for never. Must exceed
+    /// the hold it holds through this worker; 0 for never. Must exceed
     /// [`confirm_every`](Self::confirm_every).
     pub fn stop_after(mut self, rounds: u32) -> Self {
         self.stop_after = rounds;
@@ -209,8 +207,8 @@ impl LeaseOptions {
         u64::from(self.stop_after)
     }
 
-    fn config(&self, voters: Vec<WorkerId>) -> Result<LeaseConfig, String> {
-        LeaseConfig::new(voters)
+    fn config(&self, voters: Vec<WorkerId>) -> Result<HoldConfig, String> {
+        HoldConfig::new(voters)
             .map(|c| c.with_step(u64::from(self.step)))
             .and_then(|c| c.with_confirm(u64::from(self.confirm_every), u64::from(self.stop_after)))
             .map_err(|e| e.to_string())
@@ -219,31 +217,31 @@ impl LeaseOptions {
     pub(crate) fn check(&self) -> Result<(), String> {
         self.config(vec![0])?;
         if self.pace.is_zero() {
-            return Err("a lease needs a pace above zero".into());
+            return Err("a hold needs a pace above zero".into());
         }
         match self.voters {
             Some(k) if k == 0 || k % 2 == 0 => {
-                Err(format!("a lease needs an odd number of voters, not {k}"))
+                Err(format!("a hold needs an odd number of voters, not {k}"))
             }
             _ => Ok(()),
         }
     }
 }
 
-/// Why this worker no longer holds a lease it held.
+/// Why this worker no longer has a hold it held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LostReason {
-    /// A newer epoch exists: another worker was granted the lease.
+    /// A newer epoch exists: another worker was granted the hold.
     Superseded,
     /// A voter knows newer state than this worker's.
     Behind,
     /// Membership suspected this worker; it asks again at once.
     Suspected,
-    /// No confirm round succeeded in [`LeaseOptions::stop_after`] rounds.
+    /// No confirm round succeeded in [`HoldOptions::stop_after`] rounds.
     Unconfirmed,
-    /// It released the lease.
+    /// It released the hold.
     Released,
-    /// It handed the lease over.
+    /// It handed the hold over.
     HandedOver,
     /// The worker stopped.
     Stopped,
@@ -262,76 +260,76 @@ impl From<StopReason> for LostReason {
     }
 }
 
-/// What a [`Lease::watch`] stream reports.
+/// What a [`Hold::watch`] stream reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeaseEvent {
-    /// This worker holds the lease under the token, and may act.
+pub enum HoldEvent {
+    /// This worker has the hold under the token, and may act.
     Held(Token),
     /// A majority of the voters answered that the token is still theirs
     /// and this worker's.
     Confirmed(Token),
-    /// This worker no longer holds the lease it held under the token.
+    /// This worker no longer has the hold it held under the token.
     Lost(Token, LostReason),
-    /// Another worker said it holds the lease under the token.
+    /// Another worker said it has the hold under the token.
     Holder(WorkerId, Token),
 }
 
-/// Why a lease operation failed.
+/// Why a hold operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LeaseError {
+pub enum HoldError {
     /// The voters refused this worker's attempt; the most telling reason.
     #[error("the voters refused: {0:?}")]
     Refused(Refusal),
     /// No majority of the voters answered the round.
     #[error("no majority of the voters answered")]
     NoMajority,
-    /// This worker does not hold the lease.
-    #[error("this worker does not hold the lease")]
+    /// This worker does not have the hold.
+    #[error("this worker does not have the hold")]
     NotHeld,
     /// The worker stopped.
     #[error("the worker stopped")]
     Stopped,
 }
 
-/// A declared lease, opened with [`Worker::lease`](crate::Worker::lease).
+/// A declared hold, opened with [`Worker::hold`](crate::Worker::hold).
 /// See the [module documentation](self).
 #[derive(Clone)]
-pub struct Lease {
+pub struct Hold {
     mesh: Arc<Mesh>,
-    rt: Arc<LeaseRt>,
+    rt: Arc<HoldRt>,
 }
 
-impl std::fmt::Debug for Lease {
+impl std::fmt::Debug for Hold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lease")
+        f.debug_struct("Hold")
             .field("name", &self.rt.name)
             .finish_non_exhaustive()
     }
 }
 
-impl Lease {
-    pub(crate) fn new(mesh: Arc<Mesh>, rt: Arc<LeaseRt>) -> Self {
+impl Hold {
+    pub(crate) fn new(mesh: Arc<Mesh>, rt: Arc<HoldRt>) -> Self {
         Self { mesh, rt }
     }
 
-    /// The lease's name.
+    /// The hold's name.
     pub fn name(&self) -> &str {
         &self.rt.name
     }
 
-    /// Contends for the lease until this worker holds it, and returns its
+    /// Contends for the hold until this worker holds it, and returns its
     /// token. The worker stays a contender until it releases or hands over
-    /// the lease: if it loses the lease, it asks again. To give up waiting,
+    /// the hold: if it loses the hold, it asks again. To give up waiting,
     /// drop the future: the worker stops contending unless something else
     /// keeps it a contender.
-    pub async fn acquire(&self) -> Result<Token, LeaseError> {
+    pub async fn acquire(&self) -> Result<Token, HoldError> {
         {
             let mut st = self.rt.lock();
             if st.stopped {
-                return Err(LeaseError::Stopped);
+                return Err(HoldError::Stopped);
             }
             st.contend = true;
-            if let Some(t) = LeaseRt::holding(&st) {
+            if let Some(t) = HoldRt::holding(&st) {
                 return Ok(t);
             }
             st.acquiring += 1;
@@ -345,16 +343,16 @@ impl Lease {
     }
 
     /// Makes one attempt at once, and returns the token if it succeeds; why
-    /// the voters refused; or [`LeaseError::NoMajority`] if no majority
+    /// the voters refused; or [`HoldError::NoMajority`] if no majority
     /// answered within the attempt's rounds. The worker contends only for
     /// this attempt, unless it is already a contender.
-    pub async fn try_acquire(&self) -> Result<Token, LeaseError> {
+    pub async fn try_acquire(&self) -> Result<Token, HoldError> {
         let failures = {
             let mut st = self.rt.lock();
             if st.stopped {
-                return Err(LeaseError::Stopped);
+                return Err(HoldError::Stopped);
             }
-            if let Some(t) = LeaseRt::holding(&st) {
+            if let Some(t) = HoldRt::holding(&st) {
                 return Ok(t);
             }
             st.keep |= st.contend;
@@ -372,18 +370,18 @@ impl Lease {
         self.rt.wake.notify_one();
         self.wait_until(move |st| {
             (st.failures > failures).then_some(match st.last_failure {
-                Some(r) => LeaseError::Refused(r),
-                None => LeaseError::NoMajority,
+                Some(r) => HoldError::Refused(r),
+                None => HoldError::NoMajority,
             })
         })
         .await
     }
 
-    /// Waits until this worker holds the lease, or `fail` says why not.
+    /// Waits until this worker has the hold, or `fail` says why not.
     async fn wait_until(
         &self,
-        fail: impl Fn(&RtState) -> Option<LeaseError>,
-    ) -> Result<Token, LeaseError> {
+        fail: impl Fn(&RtState) -> Option<HoldError>,
+    ) -> Result<Token, HoldError> {
         loop {
             let changed = self.rt.changed.notified();
             tokio::pin!(changed);
@@ -391,9 +389,9 @@ impl Lease {
             {
                 let st = self.rt.lock();
                 if st.stopped {
-                    return Err(LeaseError::Stopped);
+                    return Err(HoldError::Stopped);
                 }
-                if let Some(t) = LeaseRt::holding(&st) {
+                if let Some(t) = HoldRt::holding(&st) {
                     return Ok(t);
                 }
                 if let Some(e) = fail(&st) {
@@ -404,27 +402,27 @@ impl Lease {
         }
     }
 
-    /// The token under which this worker holds the lease, as far as it
+    /// The token under which this worker has the hold, as far as it
     /// knows now, or `None`. Check it before every action, and send the
     /// token with the action: a newer holder may exist that this worker
     /// has not heard of yet, and only a sink's fence refuses its effects.
     pub fn held(&self) -> Option<Token> {
-        LeaseRt::holding(&self.rt.lock())
+        HoldRt::holding(&self.rt.lock())
     }
 
     /// Asks a majority of the voters now whether this worker's token is
     /// still their newest and this worker's; returns the token once they
     /// answer yes. Narrows, before an effect on a sink that cannot check
     /// tokens, the time in which a newer holder may exist unknown to this
-    /// worker; it cannot close it. [`LeaseError::NotHeld`] if this worker
-    /// does not hold the lease, or stops holding it meanwhile.
-    pub async fn confirm(&self) -> Result<Token, LeaseError> {
+    /// worker; it cannot close it. [`HoldError::NotHeld`] if this worker
+    /// does not have the hold, or stops holding it meanwhile.
+    pub async fn confirm(&self) -> Result<Token, HoldError> {
         let (token, confirmed) = {
             let mut st = self.rt.lock();
-            let Some(token) = LeaseRt::holding(&st) else {
-                return Err(LeaseError::NotHeld);
+            let Some(token) = HoldRt::holding(&st) else {
+                return Err(HoldError::NotHeld);
             };
-            let out = st.candidate.as_mut().map(LeaseCandidate::confirm);
+            let out = st.candidate.as_mut().map(HoldCandidate::confirm);
             let confirmed = st.confirmed;
             self.rt.run(&self.mesh, &mut st, out.unwrap_or_default());
             (token, confirmed)
@@ -435,8 +433,8 @@ impl Lease {
             changed.as_mut().enable();
             {
                 let st = self.rt.lock();
-                if LeaseRt::holding(&st) != Some(token) {
-                    return Err(LeaseError::NotHeld);
+                if HoldRt::holding(&st) != Some(token) {
+                    return Err(HoldError::NotHeld);
                 }
                 if st.confirmed > confirmed {
                     return Ok(token);
@@ -448,7 +446,7 @@ impl Lease {
 
     /// Takes in a token learned elsewhere, such as the newest token a sink
     /// names when it refuses an effect: if it is newer than this worker's,
-    /// this worker stops holding the lease ([`LostReason::Superseded`]).
+    /// this worker stops having the hold ([`LostReason::Superseded`]).
     pub fn observe(&self, token: Token) {
         let mut st = self.rt.lock();
         if let Some(c) = st.candidate.as_mut() {
@@ -461,7 +459,7 @@ impl Lease {
     /// announced the newest epoch, until it announces that it stopped.
     pub fn holder(&self) -> Option<(WorkerId, Token)> {
         let st = self.rt.lock();
-        if let Some(t) = LeaseRt::holding(&st) {
+        if let Some(t) = HoldRt::holding(&st) {
             return Some((self.rt.me, t));
         }
         st.holder
@@ -472,45 +470,45 @@ impl Lease {
         self.rt.lock().voters.clone()
     }
 
-    /// A stream of [`LeaseEvent`]s from now on. A subscriber that falls
+    /// A stream of [`HoldEvent`]s from now on. A subscriber that falls
     /// more than 256 events behind loses the oldest.
-    pub fn watch(&self) -> broadcast::Receiver<LeaseEvent> {
+    pub fn watch(&self) -> broadcast::Receiver<HoldEvent> {
         self.rt.events.subscribe()
     }
 
-    /// Stops contending, and if this worker holds the lease, stops acting
+    /// Stops contending, and if this worker has the hold, stops acting
     /// under it and releases it, so that another contender can be granted
     /// it at once. Returns once a majority of the voters took the release;
-    /// [`LeaseError::NoMajority`] if none did within the round, in which
+    /// [`HoldError::NoMajority`] if none did within the round, in which
     /// case this worker releases it again whenever a contender reports a
-    /// voter that still names it; [`LeaseError::NotHeld`] if this worker
+    /// voter that still names it; [`HoldError::NotHeld`] if this worker
     /// did not hold it.
-    pub async fn release(&self) -> Result<(), LeaseError> {
+    pub async fn release(&self) -> Result<(), HoldError> {
         self.give_up(None).await
     }
 
-    /// Stops acting under the lease and hands it over to worker `to`: the
+    /// Stops acting under the hold and hands it over to worker `to`: the
     /// voters reserve it for `to`, which then takes it at once under the
     /// next epoch. This worker stops contending; `to` contends from then
     /// on, as if it had called [`acquire`](Self::acquire). Fails with
-    /// [`LeaseError::NoMajority`] if no majority of the voters reserved it
+    /// [`HoldError::NoMajority`] if no majority of the voters reserved it
     /// within the round.
-    pub async fn handover(&self, to: WorkerId) -> Result<(), LeaseError> {
+    pub async fn handover(&self, to: WorkerId) -> Result<(), HoldError> {
         self.give_up(Some(to)).await
     }
 
-    async fn give_up(&self, to: Option<WorkerId>) -> Result<(), LeaseError> {
+    async fn give_up(&self, to: Option<WorkerId>) -> Result<(), HoldError> {
         let let_go = {
             let mut st = self.rt.lock();
             st.contend = false;
-            if LeaseRt::holding(&st).is_none() {
+            if HoldRt::holding(&st).is_none() {
                 // An attempt still under way is given up, so that it
-                // cannot win a lease this worker no longer wants.
+                // cannot win a hold this worker no longer wants.
                 if let Some(c) = st.candidate.as_mut() {
                     let out = c.abandon();
                     self.rt.run(&self.mesh, &mut st, out);
                 }
-                return Err(LeaseError::NotHeld);
+                return Err(HoldError::NotHeld);
             }
             let c = st.candidate.as_mut().expect("a holder has a candidate");
             let out = match to {
@@ -532,10 +530,10 @@ impl Lease {
                     return Ok(());
                 }
                 if st.stopped {
-                    return Err(LeaseError::Stopped);
+                    return Err(HoldError::Stopped);
                 }
                 if st.candidate.as_ref().is_none_or(|c| !c.is_releasing()) {
-                    return Err(LeaseError::NoMajority);
+                    return Err(HoldError::NoMajority);
                 }
             }
             changed.await;
@@ -551,13 +549,13 @@ impl Lease {
 /// join answer listed, before it may pin a voter set anyway.
 const SETTLE_ROUNDS: u64 = 150;
 
-/// One declared lease on one worker: its voter, its candidate and its
+/// One declared hold on one worker: its voter, its candidate and its
 /// rounds.
-pub(crate) struct LeaseRt {
-    /// This lease, to hand to the tasks it starts.
-    this: Weak<LeaseRt>,
+pub(crate) struct HoldRt {
+    /// This hold, to hand to the tasks it starts.
+    this: Weak<HoldRt>,
     name: String,
-    options: LeaseOptions,
+    options: HoldOptions,
     me: WorkerId,
     /// This start's incarnation: names the candidate's rounds.
     incarnation: Incarnation,
@@ -568,7 +566,7 @@ pub(crate) struct LeaseRt {
     admitted: Vec<WorkerId>,
     state: Mutex<RtState>,
     /// The pinned set, advertised in membership metadata. Kept apart from
-    /// `state`, so that reading the metadata never waits for the lease.
+    /// `state`, so that reading the metadata never waits for the hold.
     advert: Mutex<Option<Vec<WorkerId>>>,
     /// Rounds this worker ran.
     rounds: AtomicU64,
@@ -576,13 +574,13 @@ pub(crate) struct LeaseRt {
     ticked: Notify,
     changed: Notify,
     wake: Notify,
-    events: broadcast::Sender<LeaseEvent>,
+    events: broadcast::Sender<HoldEvent>,
 }
 
 struct RtState {
     /// The voter set this worker's candidate uses.
     voters: Option<Vec<WorkerId>>,
-    candidate: Option<LeaseCandidate>,
+    candidate: Option<HoldCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
     contend: bool,
@@ -614,10 +612,10 @@ impl RtState {
 }
 
 /// Counts a waiting `acquire` or `try_acquire`. When the last one ends
-/// without the lease, the worker stops contending, unless it was a
+/// without the hold, the worker stops contending, unless it was a
 /// contender before.
 struct Busy<'a> {
-    rt: &'a LeaseRt,
+    rt: &'a HoldRt,
     trying: bool,
 }
 
@@ -629,7 +627,7 @@ impl Drop for Busy<'_> {
         } else {
             st.acquiring -= 1;
         }
-        if LeaseRt::holding(&st).is_none() && st.busy() == 0 && !st.keep {
+        if HoldRt::holding(&st).is_none() && st.busy() == 0 && !st.keep {
             st.contend = false;
         }
         if st.trying == 0 {
@@ -641,21 +639,37 @@ impl Drop for Busy<'_> {
 
 /// What a voter answers.
 enum Answer {
-    Reply(LeaseReply),
+    Reply(HoldReply),
     Voters(Vec<WorkerId>),
 }
 
-impl LeaseRt {
-    /// The lease `name` on worker `me` at its incarnation, with the voter's
+/// Where the voter of hold `name` keeps its state in `data_dir`. A data
+/// directory that keeps it in the older place, `leases/`, has it moved
+/// first, so that the voter never starts from nothing while its state
+/// exists.
+fn voter_file(data_dir: &Path, name: &str) -> Result<std::path::PathBuf, WorkerError> {
+    let file = data_dir.join("holds").join(hex(name.as_bytes()));
+    let older = data_dir.join("leases").join(hex(name.as_bytes()));
+    if !file.exists() && older.exists() {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::rename(&older, &file)?;
+    }
+    Ok(file)
+}
+
+impl HoldRt {
+    /// The hold `name` on worker `me` at its incarnation, with the voter's
     /// state loaded from `data_dir` if there is one.
     pub(crate) fn new(
         name: &str,
-        options: LeaseOptions,
+        options: HoldOptions,
         (me, incarnation): (WorkerId, Incarnation),
         data_dir: Option<&Path>,
         admitted: Vec<WorkerId>,
     ) -> Result<Arc<Self>, WorkerError> {
-        let file = data_dir.map(|d| d.join("leases").join(hex(name.as_bytes())));
+        let file = data_dir.map(|d| voter_file(d, name)).transpose()?;
         let stored = match &file {
             None => None,
             Some(path) => match std::fs::read(path) {
@@ -711,10 +725,10 @@ impl LeaseRt {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RtState> {
-        self.state.lock().expect("lease lock")
+        self.state.lock().expect("hold lock")
     }
 
-    /// The lease's name.
+    /// The hold's name.
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -724,8 +738,8 @@ impl LeaseRt {
         self.me
     }
 
-    /// The options this worker runs the lease with.
-    pub(crate) fn options(&self) -> &LeaseOptions {
+    /// The options this worker runs the hold with.
+    pub(crate) fn options(&self) -> &HoldOptions {
         &self.options
     }
 
@@ -739,8 +753,8 @@ impl LeaseRt {
         self.ticked.notified().await;
     }
 
-    /// A stream of the lease's events, as [`Lease::watch`] gives.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<LeaseEvent> {
+    /// A stream of the hold's events, as [`Hold::watch`] gives.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<HoldEvent> {
         self.events.subscribe()
     }
 
@@ -748,7 +762,7 @@ impl LeaseRt {
     pub(crate) fn advert(&self) -> Option<(String, String)> {
         let pinned = self.advert.lock().expect("advert lock").clone()?;
         Some((
-            format!("{}{}", wire::META_LEASE, self.name),
+            format!("{}{}", wire::META_HOLD, self.name),
             ids_text(&pinned),
         ))
     }
@@ -760,13 +774,13 @@ impl LeaseRt {
         st.candidate.as_ref()?.holding()
     }
 
-    /// Stops the lease on this worker: it no longer holds it, contends or
+    /// Stops the hold on this worker: it no longer holds it, contends or
     /// votes. Nothing is sent.
     pub(crate) fn stop(&self) {
         let mut st = self.lock();
         st.stopped = true;
         if let Some(t) = st.held.take() {
-            let _ = self.events.send(LeaseEvent::Lost(t, LostReason::Stopped));
+            let _ = self.events.send(HoldEvent::Lost(t, LostReason::Stopped));
         }
         st.candidate = None;
         drop(st);
@@ -776,7 +790,7 @@ impl LeaseRt {
 
     /// Takes in a membership event: the voter's verdicts on other workers'
     /// lifetimes, and a suspicion of this worker's own, which stops it
-    /// holding the lease until it is granted again.
+    /// having the hold until it is granted again.
     pub(crate) fn member_event(&self, mesh: &Arc<Mesh>, event: &MemberEvent) {
         match *event {
             MemberEvent::Joined(id) | MemberEvent::Recovered(id) => {
@@ -913,7 +927,7 @@ impl LeaseRt {
             let Ok(config) = self.options.config(voters.clone()) else {
                 return;
             };
-            let mut candidate = LeaseCandidate::new(self.me, self.incarnation, config, rank);
+            let mut candidate = HoldCandidate::new(self.me, self.incarnation, config, rank);
             if let Some(earlier) = &st.candidate {
                 candidate.continue_from(earlier);
             }
@@ -934,7 +948,7 @@ impl LeaseRt {
     /// The voter set another member advertises, if any; the one most of
     /// them advertise if they disagree.
     fn advertised(&self, mesh: &Arc<Mesh>) -> Option<Vec<WorkerId>> {
-        let key = format!("{}{}", wire::META_LEASE, self.name);
+        let key = format!("{}{}", wire::META_HOLD, self.name);
         let mut counts: Vec<(Vec<WorkerId>, usize)> = Vec::new();
         for text in mesh.peer_meta(&key) {
             let Some(set) = parse_ids(&text) else {
@@ -964,7 +978,7 @@ impl LeaseRt {
                         self.send(
                             mesh,
                             to,
-                            LeaseMessage::Request {
+                            HoldMessage::Request {
                                 voters,
                                 request: request_to_wire(request),
                             },
@@ -972,7 +986,7 @@ impl LeaseRt {
                     }
                 }
                 // A worker that no longer contends does not claim the
-                // lease from a holder that ranks later, though an attempt
+                // hold from a holder that ranks later, though an attempt
                 // of its own may still be under way.
                 Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {}
                 Output::Peer(to, message) => {
@@ -985,7 +999,7 @@ impl LeaseRt {
                         self.send(
                             mesh,
                             to,
-                            LeaseMessage::Peer {
+                            HoldMessage::Peer {
                                 voters,
                                 message: peer_to_wire(message),
                             },
@@ -996,7 +1010,7 @@ impl LeaseRt {
                     let unwanted = matches!(event, MachineEvent::Acquired { .. }) && !st.contend;
                     self.event(mesh, st, event);
                     // An attempt that began while the worker contended won
-                    // after it stopped: it lets the lease go at once.
+                    // after it stopped: it lets the hold go at once.
                     if unwanted && let Some(c) = st.candidate.as_mut() {
                         queue.extend(c.release());
                     }
@@ -1008,7 +1022,7 @@ impl LeaseRt {
 
     /// Hands a request of this worker's candidate to its own voter, in a
     /// task: the voter may have to store first.
-    fn ask_self(&self, mesh: &Arc<Mesh>, voters: Vec<WorkerId>, request: LeaseRequest) {
+    fn ask_self(&self, mesh: &Arc<Mesh>, voters: Vec<WorkerId>, request: HoldRequest) {
         let Some(rt) = self.this.upgrade() else {
             return;
         };
@@ -1028,7 +1042,7 @@ impl LeaseRt {
         });
     }
 
-    fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: LeaseReply) {
+    fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: HoldReply) {
         if st.attempting {
             note_refusal(st, &reply);
         }
@@ -1062,17 +1076,17 @@ impl LeaseRt {
         match event {
             MachineEvent::Acquired { token } => {
                 st.held = Some(token);
-                let _ = self.events.send(LeaseEvent::Held(token));
+                let _ = self.events.send(HoldEvent::Held(token));
                 self.announce(mesh, token, true);
             }
             MachineEvent::Confirmed { token } => {
                 st.confirmed += 1;
-                let _ = self.events.send(LeaseEvent::Confirmed(token));
+                let _ = self.events.send(HoldEvent::Confirmed(token));
                 self.announce(mesh, token, true);
             }
             MachineEvent::Stopped { token, reason } => {
                 if st.held.take().is_some() {
-                    let _ = self.events.send(LeaseEvent::Lost(token, reason.into()));
+                    let _ = self.events.send(HoldEvent::Lost(token, reason.into()));
                 }
                 self.announce(mesh, token, false);
             }
@@ -1081,14 +1095,14 @@ impl LeaseRt {
     }
 
     /// Tells every other member that this worker holds, or stopped holding,
-    /// the lease under `token`.
+    /// the hold under `token`.
     fn announce(&self, mesh: &Arc<Mesh>, token: Token, holding: bool) {
         for w in mesh.view().members() {
             if *w != self.me {
                 self.send(
                     mesh,
                     *w,
-                    LeaseMessage::Holder {
+                    HoldMessage::Holder {
                         token: token_to_wire(token),
                         holding,
                     },
@@ -1097,10 +1111,10 @@ impl LeaseRt {
         }
     }
 
-    fn send(&self, mesh: &Arc<Mesh>, to: WorkerId, message: LeaseMessage) {
-        mesh.send_lease(
+    fn send(&self, mesh: &Arc<Mesh>, to: WorkerId, message: HoldMessage) {
+        mesh.send_hold(
             to,
-            LeaseFrame {
+            HoldFrame {
                 name: self.name.clone(),
                 message,
             },
@@ -1114,7 +1128,7 @@ impl LeaseRt {
         mesh: &Arc<Mesh>,
         from: WorkerId,
         voters: &[WorkerId],
-        request: &LeaseRequest,
+        request: &HoldRequest,
     ) -> Option<Answer> {
         if !voters.contains(&self.me) {
             return None;
@@ -1136,7 +1150,7 @@ impl LeaseRt {
             Decision::Failed(e) => {
                 fault(
                     mesh,
-                    format!("lease {}: cannot store the voter's state: {e}", self.name),
+                    format!("hold {}: cannot store the voter's state: {e}", self.name),
                 );
                 None
             }
@@ -1168,14 +1182,14 @@ impl LeaseRt {
         }
     }
 
-    /// Handles a lease frame from worker `link` of this service.
-    pub(crate) fn receive(&self, mesh: &Arc<Mesh>, link: &Arc<Link>, message: LeaseMessage) {
+    /// Handles a hold frame from worker `link` of this service.
+    pub(crate) fn receive(&self, mesh: &Arc<Mesh>, link: &Arc<Link>, message: HoldMessage) {
         let from = link.worker;
         if self.lock().stopped {
             return;
         }
         match message {
-            LeaseMessage::Request { voters, request } => {
+            HoldMessage::Request { voters, request } => {
                 let request = request_from_wire(request);
                 let (Some(rt), link, mesh) = (self.this.upgrade(), link.clone(), mesh.clone())
                 else {
@@ -1183,31 +1197,31 @@ impl LeaseRt {
                 };
                 tokio::spawn(async move {
                     let answer = match rt.answer(&mesh, from, &voters, &request).await {
-                        Some(Answer::Reply(reply)) => LeaseMessage::Reply(reply_to_wire(reply)),
-                        Some(Answer::Voters(pinned)) => LeaseMessage::Voters(pinned),
+                        Some(Answer::Reply(reply)) => HoldMessage::Reply(reply_to_wire(reply)),
+                        Some(Answer::Voters(pinned)) => HoldMessage::Voters(pinned),
                         None => return,
                     };
                     // Posting only queues the frame.
-                    let _ = link.post(&wire::Frame::Lease(LeaseFrame {
+                    let _ = link.post(&wire::Frame::Hold(HoldFrame {
                         name: rt.name.clone(),
                         message: answer,
                     }));
                 });
                 return;
             }
-            LeaseMessage::Reply(reply) => {
+            HoldMessage::Reply(reply) => {
                 let mut st = self.lock();
                 self.take_reply(mesh, &mut st, from, reply_from_wire(reply));
             }
-            LeaseMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), set),
-            LeaseMessage::Peer { voters, message } => {
+            HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), set),
+            HoldMessage::Peer { voters, message } => {
                 let mut st = self.lock();
                 if st.voters.is_none() && !voters.is_empty() {
                     st.voters = Some(voters);
                 }
                 let message = peer_from_wire(message);
                 if let PeerMessage::TakeOver { .. } = message {
-                    // The lease was handed to this worker: it takes it.
+                    // The hold was handed to this worker: it takes it.
                     st.contend = true;
                     self.refresh(mesh, &mut st);
                 }
@@ -1216,14 +1230,14 @@ impl LeaseRt {
                     self.run(mesh, &mut st, out);
                 }
             }
-            LeaseMessage::Holder { token, holding } => {
+            HoldMessage::Holder { token, holding } => {
                 let token = token_from_wire(token);
                 let mut st = self.lock();
                 if holding {
                     let newest = st.holder.is_none_or(|(_, t)| token >= t);
                     if newest && st.holder != Some((from, token)) {
                         st.holder = Some((from, token));
-                        let _ = self.events.send(LeaseEvent::Holder(from, token));
+                        let _ = self.events.send(HoldEvent::Holder(from, token));
                     }
                     if let Some(c) = st.candidate.as_mut() {
                         let out = c.observe(token);
@@ -1251,7 +1265,7 @@ impl LeaseRt {
                 fault(
                     mesh,
                     format!(
-                        "lease {}: voters pinned to different sets: {} and {}",
+                        "hold {}: voters pinned to different sets: {} and {}",
                         self.name,
                         ids_text(&pinned),
                         ids_text(&set)
@@ -1278,19 +1292,19 @@ impl LeaseRt {
 }
 
 /// Reports a fault to the program from a task, so that its event callback
-/// never runs under the lease's lock.
+/// never runs under the hold's lock.
 fn fault(mesh: &Arc<Mesh>, message: String) {
     let mesh = mesh.clone();
     tokio::spawn(async move { mesh.fault(message) });
 }
 
 /// Records a refusal from a voter during an attempt.
-fn note_refusal(st: &mut RtState, reply: &LeaseReply) {
+fn note_refusal(st: &mut RtState, reply: &HoldReply) {
     match *reply {
-        LeaseReply::PreVote {
+        HoldReply::PreVote {
             refusal: Some(r), ..
         }
-        | LeaseReply::Refused { refusal: r, .. } => st.refusals.push(r),
+        | HoldReply::Refused { refusal: r, .. } => st.refusals.push(r),
         _ => {}
     }
 }
@@ -1360,85 +1374,85 @@ fn parse_ids(text: &str) -> Option<Vec<WorkerId>> {
 
 // ----- wire conversions ------------------------------------------------------
 
-pub(crate) fn token_to_wire(t: Token) -> LeaseToken {
-    LeaseToken {
+pub(crate) fn token_to_wire(t: Token) -> HoldToken {
+    HoldToken {
         epoch: t.epoch,
         sequence: t.sequence,
     }
 }
 
-pub(crate) fn token_from_wire(t: LeaseToken) -> Token {
+pub(crate) fn token_from_wire(t: HoldToken) -> Token {
     Token {
         epoch: t.epoch,
         sequence: t.sequence,
     }
 }
 
-fn round_to_wire(r: RoundId) -> LeaseRound {
-    LeaseRound {
+fn round_to_wire(r: RoundId) -> HoldRound {
+    HoldRound {
         incarnation: r.incarnation,
         seq: r.seq,
     }
 }
 
-fn round_from_wire(r: LeaseRound) -> RoundId {
+fn round_from_wire(r: HoldRound) -> RoundId {
     RoundId {
         incarnation: r.incarnation,
         seq: r.seq,
     }
 }
 
-pub(crate) fn refusal_to_wire(r: Refusal) -> LeaseRefusal {
+pub(crate) fn refusal_to_wire(r: Refusal) -> HoldRefusal {
     match r {
-        Refusal::Recovering => LeaseRefusal::Recovering,
-        Refusal::Behind { version } => LeaseRefusal::Behind { version },
-        Refusal::Held { holder } => LeaseRefusal::Held { holder },
-        Refusal::Reserved { successor } => LeaseRefusal::Reserved { successor },
-        Refusal::Stale => LeaseRefusal::Stale,
-        Refusal::Superseded => LeaseRefusal::Superseded,
+        Refusal::Recovering => HoldRefusal::Recovering,
+        Refusal::Behind { version } => HoldRefusal::Behind { version },
+        Refusal::Held { holder } => HoldRefusal::Held { holder },
+        Refusal::Reserved { successor } => HoldRefusal::Reserved { successor },
+        Refusal::Stale => HoldRefusal::Stale,
+        Refusal::Superseded => HoldRefusal::Superseded,
     }
 }
 
-fn refusal_from_wire(r: LeaseRefusal) -> Refusal {
+fn refusal_from_wire(r: HoldRefusal) -> Refusal {
     match r {
-        LeaseRefusal::Recovering => Refusal::Recovering,
-        LeaseRefusal::Behind { version } => Refusal::Behind { version },
-        LeaseRefusal::Held { holder } => Refusal::Held { holder },
-        LeaseRefusal::Reserved { successor } => Refusal::Reserved { successor },
-        LeaseRefusal::Stale => Refusal::Stale,
-        LeaseRefusal::Superseded => Refusal::Superseded,
+        HoldRefusal::Recovering => Refusal::Recovering,
+        HoldRefusal::Behind { version } => Refusal::Behind { version },
+        HoldRefusal::Held { holder } => Refusal::Held { holder },
+        HoldRefusal::Reserved { successor } => Refusal::Reserved { successor },
+        HoldRefusal::Stale => Refusal::Stale,
+        HoldRefusal::Superseded => Refusal::Superseded,
     }
 }
 
-pub(crate) fn request_to_wire(r: LeaseRequest) -> wire::LeaseRequest {
+pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
     match r {
-        LeaseRequest::PreVote { round, version } => wire::LeaseRequest::PreVote {
+        HoldRequest::PreVote { round, version } => wire::HoldRequest::PreVote {
             round: round_to_wire(round),
             version,
         },
-        LeaseRequest::Grant {
+        HoldRequest::Grant {
             round,
             token,
             version,
-        } => wire::LeaseRequest::Grant {
-            round: round_to_wire(round),
-            token: token_to_wire(token),
-            version,
-        },
-        LeaseRequest::Confirm {
-            round,
-            token,
-            version,
-        } => wire::LeaseRequest::Confirm {
+        } => wire::HoldRequest::Grant {
             round: round_to_wire(round),
             token: token_to_wire(token),
             version,
         },
-        LeaseRequest::Release {
+        HoldRequest::Confirm {
+            round,
+            token,
+            version,
+        } => wire::HoldRequest::Confirm {
+            round: round_to_wire(round),
+            token: token_to_wire(token),
+            version,
+        },
+        HoldRequest::Release {
             round,
             token,
             successor,
-        } => wire::LeaseRequest::Release {
+        } => wire::HoldRequest::Release {
             round: round_to_wire(round),
             token: token_to_wire(token),
             successor,
@@ -1446,35 +1460,35 @@ pub(crate) fn request_to_wire(r: LeaseRequest) -> wire::LeaseRequest {
     }
 }
 
-pub(crate) fn request_from_wire(r: wire::LeaseRequest) -> LeaseRequest {
+pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
     match r {
-        wire::LeaseRequest::PreVote { round, version } => LeaseRequest::PreVote {
+        wire::HoldRequest::PreVote { round, version } => HoldRequest::PreVote {
             round: round_from_wire(round),
             version,
         },
-        wire::LeaseRequest::Grant {
+        wire::HoldRequest::Grant {
             round,
             token,
             version,
-        } => LeaseRequest::Grant {
+        } => HoldRequest::Grant {
             round: round_from_wire(round),
             token: token_from_wire(token),
             version,
         },
-        wire::LeaseRequest::Confirm {
+        wire::HoldRequest::Confirm {
             round,
             token,
             version,
-        } => LeaseRequest::Confirm {
+        } => HoldRequest::Confirm {
             round: round_from_wire(round),
             token: token_from_wire(token),
             version,
         },
-        wire::LeaseRequest::Release {
+        wire::HoldRequest::Release {
             round,
             token,
             successor,
-        } => LeaseRequest::Release {
+        } => HoldRequest::Release {
             round: round_from_wire(round),
             token: token_from_wire(token),
             successor,
@@ -1482,29 +1496,29 @@ pub(crate) fn request_from_wire(r: wire::LeaseRequest) -> LeaseRequest {
     }
 }
 
-pub(crate) fn reply_to_wire(r: LeaseReply) -> wire::LeaseReply {
+pub(crate) fn reply_to_wire(r: HoldReply) -> wire::HoldReply {
     match r {
-        LeaseReply::PreVote {
+        HoldReply::PreVote {
             round,
             refusal,
             highest,
-        } => wire::LeaseReply::PreVote {
+        } => wire::HoldReply::PreVote {
             round: round_to_wire(round),
             refusal: refusal.map(refusal_to_wire),
             highest: token_to_wire(highest),
         },
-        LeaseReply::Granted { round, token } => wire::LeaseReply::Granted {
+        HoldReply::Granted { round, token } => wire::HoldReply::Granted {
             round: round_to_wire(round),
             token: token_to_wire(token),
         },
-        LeaseReply::Released { round } => wire::LeaseReply::Released {
+        HoldReply::Released { round } => wire::HoldReply::Released {
             round: round_to_wire(round),
         },
-        LeaseReply::Refused {
+        HoldReply::Refused {
             round,
             refusal,
             highest,
-        } => wire::LeaseReply::Refused {
+        } => wire::HoldReply::Refused {
             round: round_to_wire(round),
             refusal: refusal_to_wire(refusal),
             highest: token_to_wire(highest),
@@ -1512,29 +1526,29 @@ pub(crate) fn reply_to_wire(r: LeaseReply) -> wire::LeaseReply {
     }
 }
 
-fn reply_from_wire(r: wire::LeaseReply) -> LeaseReply {
+fn reply_from_wire(r: wire::HoldReply) -> HoldReply {
     match r {
-        wire::LeaseReply::PreVote {
+        wire::HoldReply::PreVote {
             round,
             refusal,
             highest,
-        } => LeaseReply::PreVote {
+        } => HoldReply::PreVote {
             round: round_from_wire(round),
             refusal: refusal.map(refusal_from_wire),
             highest: token_from_wire(highest),
         },
-        wire::LeaseReply::Granted { round, token } => LeaseReply::Granted {
+        wire::HoldReply::Granted { round, token } => HoldReply::Granted {
             round: round_from_wire(round),
             token: token_from_wire(token),
         },
-        wire::LeaseReply::Released { round } => LeaseReply::Released {
+        wire::HoldReply::Released { round } => HoldReply::Released {
             round: round_from_wire(round),
         },
-        wire::LeaseReply::Refused {
+        wire::HoldReply::Refused {
             round,
             refusal,
             highest,
-        } => LeaseReply::Refused {
+        } => HoldReply::Refused {
             round: round_from_wire(round),
             refusal: refusal_from_wire(refusal),
             highest: token_from_wire(highest),
@@ -1542,19 +1556,19 @@ fn reply_from_wire(r: wire::LeaseReply) -> LeaseReply {
     }
 }
 
-fn peer_to_wire(m: PeerMessage) -> LeasePeer {
+fn peer_to_wire(m: PeerMessage) -> HoldPeer {
     match m {
-        PeerMessage::Back { rank, version } => LeasePeer::Back { rank, version },
-        PeerMessage::TakeOver { token } => LeasePeer::TakeOver {
+        PeerMessage::Back { rank, version } => HoldPeer::Back { rank, version },
+        PeerMessage::TakeOver { token } => HoldPeer::TakeOver {
             token: token_to_wire(token),
         },
     }
 }
 
-fn peer_from_wire(m: LeasePeer) -> PeerMessage {
+fn peer_from_wire(m: HoldPeer) -> PeerMessage {
     match m {
-        LeasePeer::Back { rank, version } => PeerMessage::Back { rank, version },
-        LeasePeer::TakeOver { token } => PeerMessage::TakeOver {
+        HoldPeer::Back { rank, version } => PeerMessage::Back { rank, version },
+        HoldPeer::TakeOver { token } => PeerMessage::TakeOver {
             token: token_from_wire(token),
         },
     }
@@ -1566,14 +1580,14 @@ mod tests {
 
     #[test]
     fn options_are_checked() {
-        assert!(LeaseOptions::new().check().is_ok());
-        assert!(LeaseOptions::new().voters(4).check().is_err());
-        assert!(LeaseOptions::new().voters(0).check().is_err());
-        assert!(LeaseOptions::new().pace(Duration::ZERO).check().is_err());
-        assert!(LeaseOptions::new().confirm_every(20).check().is_err());
-        assert!(LeaseOptions::new().confirm_every(0).check().is_err());
+        assert!(HoldOptions::new().check().is_ok());
+        assert!(HoldOptions::new().voters(4).check().is_err());
+        assert!(HoldOptions::new().voters(0).check().is_err());
+        assert!(HoldOptions::new().pace(Duration::ZERO).check().is_err());
+        assert!(HoldOptions::new().confirm_every(20).check().is_err());
+        assert!(HoldOptions::new().confirm_every(0).check().is_err());
         assert!(
-            LeaseOptions::new()
+            HoldOptions::new()
                 .confirm_every(0)
                 .stop_after(0)
                 .check()
@@ -1584,7 +1598,7 @@ mod tests {
     #[test]
     fn stored_state_is_replaced_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("leases").join("6c");
+        let path = dir.path().join("holds").join("6c");
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");

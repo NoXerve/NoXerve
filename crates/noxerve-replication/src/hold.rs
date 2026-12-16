@@ -1,15 +1,15 @@
-//! State kind `lease`: a lease fenced by epoch, held by a majority of a
+//! State kind `hold`: a hold fenced by epoch, held by a majority of a
 //! fixed set of voters. No clock decides anything.
 //!
-//! Three state machines take part. A [`LeaseVoter`] runs on each voter and
-//! decides whom it grants the lease to. A [`LeaseCandidate`] runs on every
-//! member that may hold the lease; it asks for the lease, confirms it while
+//! Three state machines take part. A [`HoldVoter`] runs on each voter and
+//! decides whom it grants the hold to. A [`HoldCandidate`] runs on every
+//! member that may have the hold; it asks for the hold, confirms it while
 //! it holds it, and releases or hands it over. A [`SinkFence`] runs wherever
 //! the holder's effects land.
 //!
 //! # Authority is the epoch
 //!
-//! A grant carries a fencing token, a [`Stamp`] `(epoch, 0)`: the **epoch**.
+//! A grant names a new **epoch**, carried as the [`Stamp`] `(epoch, 0)`.
 //! A voter grants only a token newer than every token it has granted, and
 //! stores it before it answers, so the voters keep an epoch counter: every
 //! epoch is granted by a majority to at most one candidate, and a candidate
@@ -28,27 +28,27 @@
 //!
 //! # Holding
 //!
-//! A voter that granted the lease to a holder grants it to nobody else while
+//! A voter that granted the hold to a holder grants it to nobody else while
 //! the holder keeps it: until the holder releases it or hands it over, or
 //! the voter's membership declares the holder's lifetime dead ([`Verdict`],
-//! [`LeaseVoter::lifetime`]). Only then can a candidate win a newer epoch,
+//! [`HoldVoter::lifetime`]). Only then can a candidate win a newer epoch,
 //! and the holder learns it is behind and stops:
 //!
-//! - a confirm round ([`LeaseCandidate::confirm`]) that a majority cannot
+//! - a confirm round ([`HoldCandidate::confirm`]) that a majority cannot
 //!   answer with the holder's own epoch;
-//! - a newer epoch from elsewhere ([`LeaseCandidate::observe`]): the new
+//! - a newer epoch from elsewhere ([`HoldCandidate::observe`]): the new
 //!   holder's announcement, or a sink's refusal;
-//! - a suspicion of its own lifetime ([`LeaseCandidate::suspected`]); it
+//! - a suspicion of its own lifetime ([`HoldCandidate::suspected`]); it
 //!   holds again only under a new grant.
 //!
-//! A holder also stops after [`LeaseConfig::stop_after`] of its own rounds
+//! A holder also stops after [`HoldConfig::stop_after`] of its own rounds
 //! without a successful confirm. That rule is local and serves liveness
 //! only: a holder cut off from the voters stops acting on its own.
 //!
 //! # Rounds, not time
 //!
 //! A candidate's only notion of time is its own **round**: the caller calls
-//! [`LeaseCandidate::tick`] at whatever pace it likes, and every wait is a
+//! [`HoldCandidate::tick`] at whatever pace it likes, and every wait is a
 //! count of ticks: the rank's wait before an attempt, the wait after a
 //! failed one, resends, and the holder's confirm rounds. Voters have no
 //! timers at all. Rounds pace one member's own loop; no message carries
@@ -56,10 +56,10 @@
 //!
 //! # Durable state
 //!
-//! A voter's [`VoterDurable`] must survive restarts. [`LeaseVoter::vote`]
+//! A voter's [`VoterDurable`] must survive restarts. [`HoldVoter::vote`]
 //! decides without changing the voter, and returns the state to store with
 //! the reply; the caller stores it, then hands it to
-//! [`LeaseVoter::stored`], and only then sends the reply. A voter whose
+//! [`HoldVoter::stored`], and only then sends the reply. A voter whose
 //! write fails keeps its old state and sends nothing. A voter that restarts
 //! with its stored state goes on at once: it promised nothing for a time. A
 //! voter without durable state answers every request with
@@ -82,10 +82,10 @@ pub struct RoundId {
     pub seq: u64,
 }
 
-/// The voters of one lease, and the counts of rounds a candidate waits.
-/// Every count is in the candidate's own rounds ([`LeaseCandidate::tick`]).
+/// The voters of one hold, and the counts of rounds a candidate waits.
+/// Every count is in the candidate's own rounds ([`HoldCandidate::tick`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct LeaseConfig {
+pub struct HoldConfig {
     voters: Vec<WorkerId>,
     step: u64,
     retry: u64,
@@ -95,8 +95,8 @@ pub struct LeaseConfig {
     stop_after: u64,
 }
 
-impl LeaseConfig {
-    /// A lease over `voters`. Defaults: a rank waits 2 rounds per place
+impl HoldConfig {
+    /// A hold over `voters`. Defaults: a rank waits 2 rounds per place
     /// before an attempt, a failed attempt 4 more; unanswered requests go
     /// out again every 2 rounds; an attempt or a release that no majority
     /// answers is given up after 10; the holder confirms every 5 rounds and
@@ -150,7 +150,7 @@ impl LeaseConfig {
     /// confirms only when asked.
     pub fn with_confirm(mut self, confirm_every: u64, stop_after: u64) -> Result<Self, Error> {
         if stop_after > 0 && (confirm_every == 0 || confirm_every >= stop_after) {
-            return Err(Error::LeaseRounds {
+            return Err(Error::HoldRounds {
                 confirm_every,
                 stop_after,
             });
@@ -202,11 +202,11 @@ impl LeaseConfig {
     }
 }
 
-/// The ranking of `view`'s members as holders of the lease `name`, best
+/// The ranking of `view`'s members as holders of the hold `name`, best
 /// first: a member's rank is its position. Every member computes the same
 /// order.
 pub fn succession(salt: &ClusterSalt, view: &View, name: &[u8]) -> Vec<WorkerId> {
-    place(salt, view, b"noxerve lease", name, view.members().len())
+    place(salt, view, b"noxerve hold", name, view.members().len())
 }
 
 /// The first token newer than `highest`: the next epoch. Stored voter state
@@ -221,19 +221,19 @@ pub fn next_token(highest: Stamp) -> Stamp {
 /// A request from a candidate to a voter. Provisional: the wire format is
 /// defined by the protocol specification.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LeaseRequest {
-    /// "Would you grant me the lease now?" Changes nothing on the voter.
+pub enum HoldRequest {
+    /// "Would you grant me the hold now?" Changes nothing on the voter.
     PreVote {
         /// Matches the reply.
         round: RoundId,
         /// The candidate's state version.
         version: u64,
     },
-    /// "Grant me the lease under this token."
+    /// "Grant me the hold under this token."
     Grant {
         /// Matches the reply.
         round: RoundId,
-        /// The new fencing token.
+        /// The new epoch.
         token: Stamp,
         /// The candidate's state version.
         version: u64,
@@ -247,19 +247,19 @@ pub enum LeaseRequest {
         /// The holder's state version.
         version: u64,
     },
-    /// "I have stopped; drop my lease", and with a successor, "reserve it
+    /// "I have stopped; drop my hold", and with a successor, "reserve it
     /// for that member".
     Release {
         /// Matches the reply.
         round: RoundId,
         /// The token released.
         token: Stamp,
-        /// The member the lease is handed to, if any.
+        /// The member the hold is handed to, if any.
         successor: Option<WorkerId>,
     },
 }
 
-impl LeaseRequest {
+impl HoldRequest {
     /// The round the request belongs to.
     pub fn round(&self) -> RoundId {
         match self {
@@ -281,12 +281,12 @@ pub enum Refusal {
         /// The voter's version.
         version: u64,
     },
-    /// Another member holds the lease, and its lifetime is not over.
+    /// Another member has the hold, and its lifetime is not over.
     Held {
         /// That holder.
         holder: WorkerId,
     },
-    /// The lease is reserved for another member.
+    /// The hold is reserved for another member.
     Reserved {
         /// That member.
         successor: WorkerId,
@@ -301,7 +301,7 @@ pub enum Refusal {
 /// A voter's reply. Provisional: the wire format is defined by the protocol
 /// specification.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LeaseReply {
+pub enum HoldReply {
     /// The answer to a pre-vote.
     PreVote {
         /// Matches the request.
@@ -335,7 +335,7 @@ pub enum LeaseReply {
     },
 }
 
-impl LeaseReply {
+impl HoldReply {
     /// The round the reply answers.
     pub fn round(&self) -> RoundId {
         match self {
@@ -349,14 +349,14 @@ impl LeaseReply {
 
 /// The answer of a voter without durable state: `recovering`, whatever the
 /// request.
-pub fn recovering(request: &LeaseRequest) -> LeaseReply {
+pub fn recovering(request: &HoldRequest) -> HoldReply {
     match *request {
-        LeaseRequest::PreVote { round, .. } => LeaseReply::PreVote {
+        HoldRequest::PreVote { round, .. } => HoldReply::PreVote {
             round,
             refusal: Some(Refusal::Recovering),
             highest: Stamp::default(),
         },
-        _ => LeaseReply::Refused {
+        _ => HoldReply::Refused {
             round: request.round(),
             refusal: Refusal::Recovering,
             highest: Stamp::default(),
@@ -370,7 +370,7 @@ pub enum PeerMessage {
     /// From a candidate to a member that a voter named as holder: "I am
     /// back, at this rank and state version". A holder yields if the sender
     /// ranks earlier and is not behind; a member that does not hold the
-    /// lease releases whatever token a voter may still keep for it.
+    /// hold releases whatever token a voter may still keep for it.
     Back {
         /// The sender's rank.
         rank: u32,
@@ -378,7 +378,7 @@ pub enum PeerMessage {
         version: u64,
     },
     /// To a successor, from the former holder once a majority reserved the
-    /// lease for it, or from a candidate that a reservation for it held up:
+    /// hold for it, or from a candidate that a reservation for it held up:
     /// "ask now".
     TakeOver {
         /// The newest token the sender knows.
@@ -408,30 +408,30 @@ pub enum StopReason {
     Behind,
     /// Membership suspects this member.
     Suspected,
-    /// No confirm round succeeded in [`LeaseConfig::stop_after`] rounds.
+    /// No confirm round succeeded in [`HoldConfig::stop_after`] rounds.
     Unconfirmed,
-    /// It released the lease.
+    /// It released the hold.
     Released,
-    /// It is handing the lease over to `successor`.
+    /// It is handing the hold over to `successor`.
     HandingOver {
-        /// The member the lease goes to.
+        /// The member the hold goes to.
         successor: WorkerId,
     },
 }
 
 /// Something the caller should know about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LeaseEvent {
-    /// This member holds the lease under `token` and may act from now on,
+pub enum HoldEvent {
+    /// This member has the hold under `token` and may act from now on,
     /// sending the token with every effect.
     Acquired {
-        /// The fencing token: the epoch.
+        /// The epoch.
         token: Stamp,
     },
     /// A majority of the voters answered that `token` is still their newest
     /// and this member's.
     Confirmed {
-        /// The fencing token.
+        /// The epoch.
         token: Stamp,
     },
     /// This member must stop acting now.
@@ -442,12 +442,12 @@ pub enum LeaseEvent {
         reason: StopReason,
     },
     /// A majority took a release of `token`: no voter of it keeps the
-    /// lease for this member.
+    /// hold for this member.
     Released {
         /// The token released.
         token: Stamp,
     },
-    /// A majority reserved the lease for the successor.
+    /// A majority reserved the hold for the successor.
     HandedOver {
         /// The token that was held.
         token: Stamp,
@@ -460,11 +460,11 @@ pub enum LeaseEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     /// Send a request to a voter.
-    Request(WorkerId, LeaseRequest),
+    Request(WorkerId, HoldRequest),
     /// Send a message to another candidate.
     Peer(WorkerId, PeerMessage),
     /// Report an event.
-    Event(LeaseEvent),
+    Event(HoldEvent),
 }
 
 // ---------------------------------------------------------------------------
@@ -476,7 +476,7 @@ pub enum Output {
 pub struct Holder {
     /// The member.
     pub worker: WorkerId,
-    /// Its incarnation when it was granted the lease.
+    /// Its incarnation when it was granted the hold.
     pub incarnation: Incarnation,
 }
 
@@ -489,7 +489,7 @@ pub struct VoterDurable {
     pub holder: Option<Holder>,
     /// The holder released `highest`.
     pub released: bool,
-    /// With `released`: the member the holder handed the lease to.
+    /// With `released`: the member the holder handed the hold to.
     pub reserved: Option<WorkerId>,
     /// The newest state version the voter knows of.
     pub version: u64,
@@ -499,16 +499,16 @@ pub struct VoterDurable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vote {
     /// The reply to send once `store` is stored.
-    pub reply: LeaseReply,
+    pub reply: HoldReply,
     /// The new durable state, if the decision changes it. Store it, hand it
-    /// to [`LeaseVoter::stored`], then send the reply; if it cannot be
+    /// to [`HoldVoter::stored`], then send the reply; if it cannot be
     /// stored, send nothing.
     pub store: Option<VoterDurable>,
 }
 
-/// One voter of a lease.
+/// One voter of a hold.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct LeaseVoter {
+pub struct HoldVoter {
     durable: VoterDurable,
     /// Members whose current lifetime membership declared dead or gone.
     dead: BTreeSet<WorkerId>,
@@ -516,7 +516,7 @@ pub struct LeaseVoter {
     lifetimes: BTreeMap<WorkerId, Incarnation>,
 }
 
-impl LeaseVoter {
+impl HoldVoter {
     /// A voter that has never granted anything.
     pub fn new() -> Self {
         Self::default()
@@ -571,7 +571,7 @@ impl LeaseVoter {
         self.lifetimes.insert(member, incarnation);
     }
 
-    /// The member this voter granted the lease to, if it holds it still:
+    /// The member this voter granted the hold to, if it holds it still:
     /// not released, and its lifetime not over as far as the voter knows.
     pub fn holding(&self) -> Option<Holder> {
         let d = &self.durable;
@@ -637,7 +637,7 @@ impl LeaseVoter {
     fn grant(&self, from: WorkerId, round: RoundId, token: Stamp, version: u64) -> Vote {
         let d = self.durable;
         let refused = |refusal| Vote {
-            reply: LeaseReply::Refused {
+            reply: HoldReply::Refused {
                 round,
                 refusal,
                 highest: d.highest,
@@ -651,7 +651,7 @@ impl LeaseVoter {
             return refused(Refusal::Stale);
         }
         Vote {
-            reply: LeaseReply::Granted { round, token },
+            reply: HoldReply::Granted { round, token },
             store: Some(VoterDurable {
                 highest: token,
                 holder: Some(Holder {
@@ -667,7 +667,7 @@ impl LeaseVoter {
 
     /// The decision on a grant or confirm of the token this voter granted
     /// to `from` already: yes, and the version raised, unless the holder's
-    /// state is behind or it released the lease.
+    /// state is behind or it released the hold.
     fn again(&self, round: RoundId, token: Stamp, version: u64) -> Vote {
         let d = self.durable;
         let refusal = if d.released {
@@ -679,7 +679,7 @@ impl LeaseVoter {
         };
         match refusal {
             Some(refusal) => Vote {
-                reply: LeaseReply::Refused {
+                reply: HoldReply::Refused {
                     round,
                     refusal,
                     highest: d.highest,
@@ -687,7 +687,7 @@ impl LeaseVoter {
                 store: None,
             },
             None => Vote {
-                reply: LeaseReply::Granted { round, token },
+                reply: HoldReply::Granted { round, token },
                 store: (version > d.version).then_some(VoterDurable { version, ..d }),
             },
         }
@@ -695,18 +695,18 @@ impl LeaseVoter {
 
     /// Decides on `request` from candidate `from`. Changes nothing: the
     /// [`Vote`] says what to store before the reply leaves.
-    pub fn vote(&self, from: WorkerId, request: &LeaseRequest) -> Vote {
+    pub fn vote(&self, from: WorkerId, request: &HoldRequest) -> Vote {
         let d = self.durable;
         match *request {
-            LeaseRequest::PreVote { round, version } => Vote {
-                reply: LeaseReply::PreVote {
+            HoldRequest::PreVote { round, version } => Vote {
+                reply: HoldReply::PreVote {
                     round,
                     refusal: self.check(from, version, None).err(),
                     highest: d.highest,
                 },
                 store: None,
             },
-            LeaseRequest::Grant {
+            HoldRequest::Grant {
                 round,
                 token,
                 version,
@@ -718,7 +718,7 @@ impl LeaseVoter {
                     self.grant(from, round, token, version)
                 }
             }
-            LeaseRequest::Confirm {
+            HoldRequest::Confirm {
                 round,
                 token,
                 version,
@@ -732,7 +732,7 @@ impl LeaseVoter {
                     self.grant(from, round, token, version)
                 } else {
                     Vote {
-                        reply: LeaseReply::Refused {
+                        reply: HoldReply::Refused {
                             round,
                             refusal: Refusal::Superseded,
                             highest: d.highest,
@@ -741,7 +741,7 @@ impl LeaseVoter {
                     }
                 }
             }
-            LeaseRequest::Release {
+            HoldRequest::Release {
                 round,
                 token,
                 successor,
@@ -753,7 +753,7 @@ impl LeaseVoter {
                 };
                 if self.of_record(from, round, token) {
                     Vote {
-                        reply: LeaseReply::Released { round },
+                        reply: HoldReply::Released { round },
                         store: (released != d).then_some(released),
                     }
                 } else if token > d.highest && self.check(from, u64::MAX, Some(token)).is_ok() {
@@ -761,7 +761,7 @@ impl LeaseVoter {
                     // still bring: it takes the release first, so that the
                     // grant, should it arrive, finds the token used.
                     Vote {
-                        reply: LeaseReply::Released { round },
+                        reply: HoldReply::Released { round },
                         store: Some(VoterDurable {
                             highest: token,
                             holder: Some(Holder {
@@ -773,7 +773,7 @@ impl LeaseVoter {
                     }
                 } else {
                     Vote {
-                        reply: LeaseReply::Refused {
+                        reply: HoldReply::Refused {
                             round,
                             refusal: Refusal::Superseded,
                             highest: d.highest,
@@ -787,7 +787,7 @@ impl LeaseVoter {
 
     /// Decides on `request`, stores at once and returns the reply: for
     /// callers whose storage cannot fail, such as simulations.
-    pub fn handle(&mut self, from: WorkerId, request: &LeaseRequest) -> LeaseReply {
+    pub fn handle(&mut self, from: WorkerId, request: &HoldRequest) -> HoldReply {
         let vote = self.vote(from, request);
         if let Some(durable) = vote.store {
             self.stored(durable);
@@ -811,7 +811,7 @@ struct Round {
     no: BTreeSet<WorkerId>,
     /// Members that voters named as holders in refusals.
     held_by: BTreeSet<WorkerId>,
-    /// A member a voter named as the successor it reserved the lease for.
+    /// A member a voter named as the successor it reserved the hold for.
     reserved_for: Option<WorkerId>,
 }
 
@@ -858,11 +858,11 @@ enum State {
     },
 }
 
-/// One member that may hold the lease.
+/// One member that may have the hold.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct LeaseCandidate {
+pub struct HoldCandidate {
     id: WorkerId,
-    config: LeaseConfig,
+    config: HoldConfig,
     rank: u32,
     incarnation: Incarnation,
     version: u64,
@@ -871,17 +871,17 @@ pub struct LeaseCandidate {
     /// The newest token it asked for.
     last: Option<Stamp>,
     /// A member that a voter names as holder said it is back, while this
-    /// one did not hold the lease: once idle, it releases `last`.
+    /// one did not have the hold: once idle, it releases `last`.
     stray: bool,
     next_round: u64,
     state: State,
 }
 
-impl LeaseCandidate {
+impl HoldCandidate {
     /// A candidate on worker `id`, in its lifetime `incarnation`, with
     /// succession rank `rank` (0 is the most preferred). Its first attempt
     /// comes after `rank × step` rounds.
-    pub fn new(id: WorkerId, incarnation: Incarnation, config: LeaseConfig, rank: u32) -> Self {
+    pub fn new(id: WorkerId, incarnation: Incarnation, config: HoldConfig, rank: u32) -> Self {
         let wait = u64::from(rank) * config.step;
         Self {
             id,
@@ -907,8 +907,8 @@ impl LeaseCandidate {
         self.rank
     }
 
-    /// The candidate's lease configuration.
-    pub fn config(&self) -> &LeaseConfig {
+    /// The candidate's hold configuration.
+    pub fn config(&self) -> &HoldConfig {
         &self.config
     }
 
@@ -931,14 +931,14 @@ impl LeaseCandidate {
     /// round numbers, so that a late reply to one of its rounds never
     /// matches one of this candidate's, the newest token it saw, and the
     /// last token it asked for, which it releases when asked to.
-    pub fn continue_from(&mut self, earlier: &LeaseCandidate) {
+    pub fn continue_from(&mut self, earlier: &HoldCandidate) {
         self.next_round = self.next_round.max(earlier.next_round);
         self.highest = self.highest.max(earlier.highest);
         self.last = self.last.max(earlier.last);
         self.version = self.version.max(earlier.version);
     }
 
-    /// The token under which this member may act, if it holds the lease.
+    /// The token under which this member may act, if it has the hold.
     /// Check it before every action.
     pub fn holding(&self) -> Option<Stamp> {
         match self.state {
@@ -989,7 +989,7 @@ impl LeaseCandidate {
         })
     }
 
-    fn to_all(&self, request: LeaseRequest) -> Vec<Output> {
+    fn to_all(&self, request: HoldRequest) -> Vec<Output> {
         self.config
             .voters
             .iter()
@@ -997,20 +997,20 @@ impl LeaseCandidate {
             .collect()
     }
 
-    fn request(&self) -> Option<(&Round, LeaseRequest)> {
+    fn request(&self) -> Option<(&Round, HoldRequest)> {
         let version = self.version;
         Some(match &self.state {
             State::Idle { .. } | State::Holding { confirm: None, .. } => return None,
             State::PreVote { round } => (
                 round,
-                LeaseRequest::PreVote {
+                HoldRequest::PreVote {
                     round: round.id,
                     version,
                 },
             ),
             State::Grant { round, token } => (
                 round,
-                LeaseRequest::Grant {
+                HoldRequest::Grant {
                     round: round.id,
                     token: *token,
                     version,
@@ -1022,7 +1022,7 @@ impl LeaseCandidate {
                 ..
             } => (
                 round,
-                LeaseRequest::Confirm {
+                HoldRequest::Confirm {
                     round: round.id,
                     token: *token,
                     version,
@@ -1035,7 +1035,7 @@ impl LeaseCandidate {
                 ..
             } => (
                 round,
-                LeaseRequest::Release {
+                HoldRequest::Release {
                     round: round.id,
                     token: *token,
                     successor: *successor,
@@ -1078,7 +1078,7 @@ impl LeaseCandidate {
         self.send_round()
     }
 
-    /// Releases `token` to every voter, reserving the lease for
+    /// Releases `token` to every voter, reserving the hold for
     /// `successor` if given, then waits `then` rounds.
     fn start_release(
         &mut self,
@@ -1164,7 +1164,7 @@ impl LeaseCandidate {
     /// Stops holding `token` for `reason`, and releases it: then it waits
     /// `then` rounds before it asks again.
     fn stop(&mut self, token: Stamp, reason: StopReason, then: u64) -> Vec<Output> {
-        let mut out = vec![Output::Event(LeaseEvent::Stopped { token, reason })];
+        let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
         let last = self.last_token(token);
         out.extend(self.start_release(last, None, then));
         out
@@ -1251,11 +1251,11 @@ impl LeaseCandidate {
 
     /// Handles a reply from voter `from`. Replies from non-voters, to other
     /// rounds, or repeated, are ignored.
-    pub fn handle(&mut self, from: WorkerId, reply: LeaseReply) -> Vec<Output> {
+    pub fn handle(&mut self, from: WorkerId, reply: HoldReply) -> Vec<Output> {
         if self.config.voters.binary_search(&from).is_err() {
             return Vec::new();
         }
-        if let LeaseReply::PreVote { highest, .. } | LeaseReply::Refused { highest, .. } = reply {
+        if let HoldReply::PreVote { highest, .. } | HoldReply::Refused { highest, .. } = reply {
             self.highest = self.highest.max(highest);
         }
         if self.answers_older_copy(&reply) {
@@ -1272,7 +1272,7 @@ impl LeaseCandidate {
         let ok = match (&self.state, &reply) {
             (
                 State::PreVote { .. },
-                LeaseReply::PreVote {
+                HoldReply::PreVote {
                     refusal, highest, ..
                 },
             ) => match refusal {
@@ -1284,9 +1284,9 @@ impl LeaseCandidate {
                 Some(Refusal::Reserved { .. }) => floor > *highest,
                 Some(_) => false,
             },
-            (State::Grant { token, .. }, LeaseReply::Granted { token: t, .. })
-            | (State::Holding { token, .. }, LeaseReply::Granted { token: t, .. }) => t == token,
-            (State::Releasing { .. }, LeaseReply::Released { .. }) => true,
+            (State::Grant { token, .. }, HoldReply::Granted { token: t, .. })
+            | (State::Holding { token, .. }, HoldReply::Granted { token: t, .. }) => t == token,
+            (State::Releasing { .. }, HoldReply::Released { .. }) => true,
             _ => false,
         };
         let Some(round) = self.round_mut() else {
@@ -1296,21 +1296,21 @@ impl LeaseCandidate {
             return Vec::new();
         }
         match reply {
-            LeaseReply::PreVote {
+            HoldReply::PreVote {
                 refusal: Some(Refusal::Held { holder }),
                 ..
             }
-            | LeaseReply::Refused {
+            | HoldReply::Refused {
                 refusal: Refusal::Held { holder },
                 ..
             } => {
                 round.held_by.insert(holder);
             }
-            LeaseReply::PreVote {
+            HoldReply::PreVote {
                 refusal: Some(Refusal::Reserved { successor }),
                 ..
             }
-            | LeaseReply::Refused {
+            | HoldReply::Refused {
                 refusal: Refusal::Reserved { successor },
                 ..
             } => round.reserved_for = Some(successor),
@@ -1350,7 +1350,7 @@ impl LeaseCandidate {
                         unconfirmed: 0,
                         confirm: None,
                     };
-                    vec![Output::Event(LeaseEvent::Acquired { token })]
+                    vec![Output::Event(HoldEvent::Acquired { token })]
                 } else if no > most_no {
                     self.fail_attempt()
                 } else {
@@ -1368,7 +1368,7 @@ impl LeaseCandidate {
                         unconfirmed: 0,
                         confirm: None,
                     };
-                    vec![Output::Event(LeaseEvent::Confirmed { token })]
+                    vec![Output::Event(HoldEvent::Confirmed { token })]
                 } else if no > most_no {
                     let then = self.after_failure();
                     self.stop(token, StopReason::Superseded, then)
@@ -1387,12 +1387,12 @@ impl LeaseCandidate {
                     let mut out = match successor {
                         Some(s) => vec![
                             Output::Peer(s, PeerMessage::TakeOver { token }),
-                            Output::Event(LeaseEvent::HandedOver {
+                            Output::Event(HoldEvent::HandedOver {
                                 token,
                                 successor: s,
                             }),
                         ],
-                        None => vec![Output::Event(LeaseEvent::Released { token })],
+                        None => vec![Output::Event(HoldEvent::Released { token })],
                     };
                     out.extend(self.released(then));
                     out
@@ -1409,13 +1409,13 @@ impl LeaseCandidate {
     /// Whether `reply` refuses with `behind` a version this candidate has
     /// reached: it answers a copy of a request sent before the candidate's
     /// version rose, and says nothing about the candidate's state now.
-    fn answers_older_copy(&self, reply: &LeaseReply) -> bool {
+    fn answers_older_copy(&self, reply: &HoldReply) -> bool {
         matches!(
             reply,
-            LeaseReply::Refused {
+            HoldReply::Refused {
                 refusal: Refusal::Behind { version },
                 ..
-            } | LeaseReply::PreVote {
+            } | HoldReply::PreVote {
                 refusal: Some(Refusal::Behind { version }),
                 ..
             } if *version <= self.version
@@ -1427,13 +1427,13 @@ impl LeaseCandidate {
     /// other refusal counts against the round, and a holder stops only once
     /// a majority can no longer confirm: a newer token at one voter may be
     /// a rival's that never won.
-    fn is_behind(&self, reply: &LeaseReply) -> bool {
+    fn is_behind(&self, reply: &HoldReply) -> bool {
         matches!(
             reply,
-            LeaseReply::Refused {
+            HoldReply::Refused {
                 refusal: Refusal::Behind { version },
                 ..
-            } | LeaseReply::PreVote {
+            } | HoldReply::PreVote {
                 refusal: Some(Refusal::Behind { version }),
                 ..
             } if *version > self.version
@@ -1503,7 +1503,7 @@ impl LeaseCandidate {
     }
 
     /// Starts a confirm round now, dropping one under way: once a majority
-    /// answers that the token is still theirs, [`LeaseEvent::Confirmed`]
+    /// answers that the token is still theirs, [`HoldEvent::Confirmed`]
     /// follows. Narrows, before an effect on a sink that cannot check
     /// tokens, the time in which a newer holder may exist unknown to this
     /// one; it cannot close it. Does nothing unless holding.
@@ -1522,26 +1522,26 @@ impl LeaseCandidate {
             Some(successor) => StopReason::HandingOver { successor },
             None => StopReason::Released,
         };
-        let mut out = vec![Output::Event(LeaseEvent::Stopped { token, reason })];
+        let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
         let then = self.after_failure();
         out.extend(self.start_release(token, successor, then));
         out
     }
 
-    /// Stops acting and releases the lease, so the next candidate need not
+    /// Stops acting and releases the hold, so the next candidate need not
     /// wait for anything. Does nothing unless holding.
     pub fn release(&mut self) -> Vec<Output> {
         self.give_up(None)
     }
 
-    /// Stops acting and reserves the lease for `successor`, which is told
+    /// Stops acting and reserves the hold for `successor`, which is told
     /// to ask once a majority has reserved it. Does nothing unless holding.
     pub fn hand_over(&mut self, successor: WorkerId) -> Vec<Output> {
         self.give_up(Some(successor))
     }
 
     /// Gives up an attempt under way, for a member that no longer wants
-    /// the lease: after a grant was asked for, it releases the token, so
+    /// the hold: after a grant was asked for, it releases the token, so
     /// that no voter keeps a grant of it and a late grant finds it used.
     /// Does nothing while holding or releasing.
     pub fn abandon(&mut self) -> Vec<Output> {

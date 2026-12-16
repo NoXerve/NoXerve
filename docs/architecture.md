@@ -72,9 +72,9 @@ let worker = Worker::builder("org.example.greeter")
     .credential(b"the shared secret".to_vec())
     .detail("name", "office")
     .map("visitors")                          // declared state
-    .lease("scheduler")                       // a lease fenced by epoch, one holder per epoch
+    .hold("scheduler")                       // a hold fenced by epoch, one holder per epoch
     .blob("files")                            // content-addressed blobs, in chunks
-    .data_dir("greeter-data")                 // durable state: a lease voter's, blobs
+    .data_dir("greeter-data")                 // durable state: a hold voter's, blobs
     .admit(|p| {
         if p.credential == b"the shared secret" {
             Decision::Allow
@@ -100,8 +100,8 @@ let worker = Worker::builder("org.example.greeter")
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link; required, and `admit_any` admits every peer for tests and closed networks |
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
 | native functions, or a WebAssembly component | what answers calls |
-| declared state | `map`, `register` and `blob` objects, and leases; a component's manifest declares the objects |
-| a data directory | where the worker keeps durable state: each lease voter's, each register replica's, and its blobs' chunks and pins |
+| declared state | `map`, `register` and `blob` objects, and holds; a component's manifest declares the objects |
+| a data directory | where the worker keeps durable state: each hold voter's, each register replica's, and its blobs' chunks and pins |
 
 | The program calls | Does |
 |---|---|
@@ -111,7 +111,7 @@ let worker = Worker::builder("org.example.greeter")
 | `broadcast(function, ...)` | calls every other member at once |
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`, and streams the changes to the keys under a prefix with `watch(prefix, cursor)`, served by a replica the runtime library picks and resumed from any replica; a register also has `compare_and_set` |
-| `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `confirm`, `observe`, `watch`, `holder`, `release`, `handover` |
+| `hold(name)` | opens a declared hold, then `acquire`, `try_acquire`, `held`, `confirm`, `observe`, `watch`, `holder`, `release`, `handover` |
 | `blob(name)` | opens a declared `blob` object, then `put` or `put_reader` (streamed in chunks), `get` (a reader that fetches missing chunks from the replicas), `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`; see [replication.md](replication.md#running-blobs-between-workers) |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member (its addresses, detail, node and health), placement |
 | `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest member on a node |
@@ -131,7 +131,7 @@ The client side is in the same library: `noxerve_runtime::client::Client::connec
 2. Every worker named in the join answer is in the view, or the worker learned that it died or left.
 3. The view's member set then stayed the same for one full round of the worker's membership loop.
 
-**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its lease voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. The member it joins through checks the links it still has to that worker id: a link that does not answer within a second leads to the process that is gone, and is closed; only one that answers is a collision of two live processes. The member list the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
+**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its hold voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. The member it joins through checks the links it still has to that worker id: a link that does not answer within a second leads to the process that is gone, and is closed; only one that answers is a collision of two live processes. The member list the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
 
 ```mermaid
 sequenceDiagram
@@ -166,7 +166,7 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 - **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client reaches the worker on its own node, or one picked by key. The manifest takes no `[workers] max`: the eligible nodes decide how many run.
 
 For a per-node service, the host that starts a worker names the node it runs on (`node(name)` on the worker builder), and the runtime library announces it to the group; a hosted per-node component does not start without it. Service code never names a node. A client asks any worker for the group's `members`, each with its node, its addresses and its health, and connects to the one on its own node (`on_node(name)` does the same inside the group). For work tied to a key, a client calls any worker with the key, and placement picks the worker as for any service. Which nodes get a worker is the host's part: one on every node whose profile meets `[needs]` (`Needs::met_by` in `noxerve-placement`).
-- **A single instance**: `[workers] max = 1` with a `lease`. The runtime library places it and moves it when its node fails.
+- **A single instance**: `[workers] max = 1` with a `hold`. The runtime library places it and moves it when its node fails.
 
 ### Kernel mode and user mode
 
@@ -374,7 +374,7 @@ Every call between processes is a frame on a link: a client's call to a worker, 
 
 **Choosing the worker.** Every caller balances its own calls, from what it observes itself: there is no balancer and no message about load. For each worker it routes calls to, the runtime library keeps two numbers: the calls it has in flight there, and a peak EWMA of their latency, which jumps to a slow sample at once and comes down slowly. The worker itself is one of these workers, with no link in its latency.
 
-- **A call with a key** goes to the first member of placement's ranking for that key, over the receiving worker's view, with the service id as the domain, unless that member is overloaded: rendezvous hashing with bounded loads. A member is skipped when its calls in flight from this worker, with the new call counted, would exceed ⌈c × mean⌉ over the view, and the call goes to the next in rank (c = 1.25 by default, set with `WorkerBuilder::loads`). With equal load, and so with no overload, the choice is the first in rank, which keeps a key's calls on one worker and its caches warm. Key affinity is a matter of speed, never of correctness: a function that must run on one worker at a time holds a lease.
+- **A call with a key** goes to the first member of placement's ranking for that key, over the receiving worker's view, with the service id as the domain, unless that member is overloaded: rendezvous hashing with bounded loads. A member is skipped when its calls in flight from this worker, with the new call counted, would exceed ⌈c × mean⌉ over the view, and the call goes to the next in rank (c = 1.25 by default, set with `WorkerBuilder::loads`). With equal load, and so with no overload, the choice is the first in rank, which keeps a key's calls on one worker and its caches warm. Key affinity is a matter of speed, never of correctness: a function that must run on one worker at a time has a hold.
 - **A call without a key** runs where it arrives, unless its sender lets the worker choose (the call frame's `any` flag, `Options::any` in the client library, `Worker::call_any`, and the SDK's `call_any`). Then the worker draws two members of its view at random and takes the one with the lower cost, (calls in flight + 1) × latency: the power of two choices. The worker itself is a third candidate when the call may run there, so an idle worker keeps its own calls and saves the hop, and a busy or slow one passes them on. A call that takes or returns a session, and a call from a local client, always runs where it arrives.
 
 If the chosen worker is another member, the receiving worker forwards the call once, over a pooled link to that member, and passes its reply back; a forwarded call runs where it arrives. A client does not pick a worker per call: its connection, which holds its sessions and callables, goes to one worker, and that worker chooses for it. Every call has a deadline, and the time left travels with each hop. Only a call to a function whose declared law is `read-only` or `idempotent` is tried again, on another member (the next in rank for a key, a new choice among the members not tried yet otherwise), when its worker cannot be reached or does not answer in time; the callee's law decides, not the caller. Balancing chooses which worker runs a call, never how many: a `once` function goes to exactly one.

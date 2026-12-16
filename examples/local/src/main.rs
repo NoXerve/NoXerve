@@ -1,6 +1,6 @@
 //! `local`: an example program that embeds the NoXerve runtime library,
 //! becomes a worker of the service `org.noxerve.example.local`, and lets
-//! programs on its node call it and hold the service's lease `leader`
+//! programs on its node call it and hold the service's hold `leader`
 //! through it, over a Unix socket.
 //!
 //! Run three. The first starts a group; the others join it through the
@@ -17,7 +17,7 @@
 //! the kernel says it runs as the user `--uid` (by default, the owner of
 //! `--data`, the account that runs this worker), and answers
 //! `jobs.whoami` with what the kernel says about the caller. The client
-//! can hold the lease `leader` through the worker; the worker releases it
+//! can have the hold `leader` through the worker; the worker releases it
 //! when the client releases it, closes its connection, dies, or stops
 //! asking for `--stop-after` of the worker's rounds. Each worker prints
 //! what it sees:
@@ -52,12 +52,12 @@ use clap::Parser;
 #[cfg_attr(not(unix), allow(dead_code))]
 const SERVICE: &str = "org.noxerve.example.local";
 
-/// The lease they lend to local clients.
+/// The hold they lend to local clients.
 #[cfg_attr(not(unix), allow(dead_code))]
-const LEASE: &str = "leader";
+const HOLD: &str = "leader";
 
 #[derive(Parser)]
-#[command(about = "Example: a worker that local programs call and hold a lease through")]
+#[command(about = "Example: a worker that local programs call and have a hold through")]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct Args {
     /// The worker's directory: its peer key and its durable state.
@@ -72,14 +72,14 @@ struct Args {
     /// Join the group through the worker at this address.
     #[arg(long)]
     join: Option<String>,
-    /// How many workers vote on the lease.
+    /// How many workers vote on the hold.
     #[arg(long, default_value_t = 3)]
     voters: usize,
-    /// The time between two of the worker's lease rounds, in milliseconds.
+    /// The time between two of the worker's hold rounds, in milliseconds.
     #[arg(long, default_value_t = 100)]
     pace_ms: u64,
     /// The worker's rounds after which a local client that asks nothing
-    /// loses the lease it holds.
+    /// loses the hold it holds.
     #[arg(long, default_value_t = 20)]
     stop_after: u32,
     /// Admit local clients that run as this user; by default, the owner of
@@ -120,7 +120,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     use noxerve_runtime::credential::{Policy, TrustSet};
     use noxerve_runtime::{
-        Credentials, Decision, Event, Functions, Law, LeaseEvent, LeaseOptions, Reply, Role, Value,
+        Credentials, Decision, Event, Functions, HoldEvent, HoldOptions, Law, Reply, Role, Value,
         Who, Worker,
     };
 
@@ -129,7 +129,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Some(uid) => uid,
         None => std::fs::metadata(&args.data)?.uid(),
     };
-    let options = LeaseOptions::new()
+    let options = HoldOptions::new()
         .pace(Duration::from_millis(args.pace_ms))
         .stop_after(args.stop_after)
         .voters(args.voters);
@@ -180,8 +180,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .data_dir(&args.data)
         .listen(&args.listen)
         .listen(format!("unix://{}", args.socket.display()))
-        .lease_with(LEASE, options)
-        .lend(LEASE)
+        .hold_with(HOLD, options)
+        .lend(HOLD)
         .admit(move |p| match (p.role, p.local) {
             (Role::Worker { same_group, .. }, _) if *same_group => Decision::Allow,
             (Role::Client, Some(local)) => {
@@ -213,15 +213,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     println!("listen: {}", worker.addrs()[0]);
     println!("socket: {}", args.socket.display());
 
-    let lease = worker.lease(LEASE)?;
-    let mut news = lease.watch();
+    let hold = worker.hold(HOLD)?;
+    let mut news = hold.watch();
     tokio::spawn(async move {
         while let Ok(event) = news.recv().await {
             match event {
-                LeaseEvent::Held(t) => println!("held {}.{}", t.epoch, t.sequence),
-                LeaseEvent::Lost(t, why) => println!("lost {}.{} {why:?}", t.epoch, t.sequence),
-                LeaseEvent::Confirmed(_) => {}
-                LeaseEvent::Holder(w, t) => println!("holder {w} {}.{}", t.epoch, t.sequence),
+                HoldEvent::Held(t) => println!("held {}.{}", t.epoch, t.sequence),
+                HoldEvent::Lost(t, why) => println!("lost {}.{} {why:?}", t.epoch, t.sequence),
+                HoldEvent::Confirmed(_) => {}
+                HoldEvent::Holder(w, t) => println!("holder {w} {}.{}", t.epoch, t.sequence),
             }
         }
     });

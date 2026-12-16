@@ -1,12 +1,12 @@
 """A contender for the end-to-end tests: connects to a worker's socket, holds
-the lease through it, and prints a line each time the worker says it still
+the hold through it, and prints a line each time the worker says it still
 holds it:
 
     held <epoch>.<sequence>
 
-It stops when it loses the lease, or when it is killed.
+It stops when it loses the hold, or when it is killed.
 
-    python contender.py <socket> <lease>
+    python contender.py <socket> <hold>
 """
 
 import sys
@@ -21,9 +21,9 @@ def main() -> None:
     socket, name = sys.argv[1], sys.argv[2]
     c = Client.connect_unix(socket)
     print(f"connected worker {c.worker}", flush=True)
-    with c.lease(name) as lease:
-        while lease.held():
-            print(f"held {lease.token}", flush=True)
+    with c.hold(name) as hold:
+        while hold.held():
+            print(f"held {hold.token}", flush=True)
             time.sleep(0.05)
     print("lost", flush=True)
 

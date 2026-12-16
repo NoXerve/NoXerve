@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 
-fn config() -> LeaseConfig {
-    LeaseConfig::new([1, 2, 3])
+fn config() -> HoldConfig {
+    HoldConfig::new([1, 2, 3])
         .unwrap()
         .with_step(2)
         .with_retry(3)
@@ -16,10 +16,10 @@ fn config() -> LeaseConfig {
 /// Three voters (1, 2, 3) and some candidates. Every message is delivered
 /// at once, except to and from voters that are down.
 struct World {
-    voters: BTreeMap<WorkerId, LeaseVoter>,
+    voters: BTreeMap<WorkerId, HoldVoter>,
     down: BTreeSet<WorkerId>,
-    cands: BTreeMap<WorkerId, LeaseCandidate>,
-    events: Vec<(WorkerId, LeaseEvent)>,
+    cands: BTreeMap<WorkerId, HoldCandidate>,
+    events: Vec<(WorkerId, HoldEvent)>,
 }
 
 impl World {
@@ -27,12 +27,12 @@ impl World {
         Self {
             voters: [1, 2, 3]
                 .into_iter()
-                .map(|v| (v, LeaseVoter::new()))
+                .map(|v| (v, HoldVoter::new()))
                 .collect(),
             down: BTreeSet::new(),
             cands: cands
                 .iter()
-                .map(|&(id, rank)| (id, LeaseCandidate::new(id, 1, config(), rank)))
+                .map(|&(id, rank)| (id, HoldCandidate::new(id, 1, config(), rank)))
                 .collect(),
             events: Vec::new(),
         }
@@ -89,7 +89,7 @@ impl World {
             .collect()
     }
 
-    fn take_events(&mut self) -> Vec<(WorkerId, LeaseEvent)> {
+    fn take_events(&mut self) -> Vec<(WorkerId, HoldEvent)> {
         std::mem::take(&mut self.events)
     }
 
@@ -97,7 +97,7 @@ impl World {
         self.take_events()
             .into_iter()
             .filter_map(|(id, e)| match e {
-                LeaseEvent::Stopped { reason, .. } => Some((id, reason)),
+                HoldEvent::Stopped { reason, .. } => Some((id, reason)),
                 _ => None,
             })
             .collect()
@@ -122,25 +122,25 @@ fn token(epoch: u64) -> Stamp {
     Stamp { epoch, sequence: 0 }
 }
 
-fn grant(seq: u64, epoch: u64) -> LeaseRequest {
-    LeaseRequest::Grant {
+fn grant(seq: u64, epoch: u64) -> HoldRequest {
+    HoldRequest::Grant {
         round: r(seq),
         token: token(epoch),
         version: 0,
     }
 }
 
-fn pre_vote(seq: u64) -> LeaseRequest {
-    LeaseRequest::PreVote {
+fn pre_vote(seq: u64) -> HoldRequest {
+    HoldRequest::PreVote {
         round: r(seq),
         version: 0,
     }
 }
 
-fn refusal(reply: &LeaseReply) -> Option<Refusal> {
+fn refusal(reply: &HoldReply) -> Option<Refusal> {
     match reply {
-        LeaseReply::PreVote { refusal, .. } => *refusal,
-        LeaseReply::Refused { refusal, .. } => Some(*refusal),
+        HoldReply::PreVote { refusal, .. } => *refusal,
+        HoldReply::Refused { refusal, .. } => Some(*refusal),
         _ => None,
     }
 }
@@ -148,16 +148,16 @@ fn refusal(reply: &LeaseReply) -> Option<Refusal> {
 #[test]
 fn config_checks_the_round_counts() {
     assert_eq!(
-        LeaseConfig::new(Vec::<WorkerId>::new()),
+        HoldConfig::new(Vec::<WorkerId>::new()),
         Err(Error::NoVoters)
     );
-    let c = LeaseConfig::new([3, 1, 2, 1]).unwrap();
+    let c = HoldConfig::new([3, 1, 2, 1]).unwrap();
     assert_eq!(c.voters(), &[1, 2, 3]);
     assert_eq!(c.quorum(), 2);
     for (every, stop) in [(0, 5), (5, 5), (6, 5)] {
         assert!(matches!(
             c.clone().with_confirm(every, stop),
-            Err(Error::LeaseRounds { .. })
+            Err(Error::HoldRounds { .. })
         ));
     }
     assert!(c.clone().with_confirm(0, 0).is_ok());
@@ -181,13 +181,13 @@ fn succession_ranks_every_member_the_same_way() {
             .collect::<BTreeSet<_>>()
             .len(),
         1,
-        "different leases prefer different members"
+        "different holds prefer different members"
     );
 }
 
 #[test]
 fn a_candidate_waits_its_rank_in_rounds() {
-    let mut c = LeaseCandidate::new(7, 1, config(), 2);
+    let mut c = HoldCandidate::new(7, 1, config(), 2);
     for _ in 0..4 {
         assert!(c.tick().is_empty());
     }
@@ -195,7 +195,7 @@ fn a_candidate_waits_its_rank_in_rounds() {
     assert_eq!(out.len(), 3);
     assert!(
         out.iter()
-            .all(|o| matches!(o, Output::Request(_, LeaseRequest::PreVote { .. })))
+            .all(|o| matches!(o, Output::Request(_, HoldRequest::PreVote { .. })))
     );
 }
 
@@ -207,7 +207,7 @@ fn the_preferred_candidate_wins_without_a_race() {
     let acquired = w
         .take_events()
         .into_iter()
-        .filter(|(_, e)| matches!(e, LeaseEvent::Acquired { .. }))
+        .filter(|(_, e)| matches!(e, HoldEvent::Acquired { .. }))
         .count();
     assert_eq!(acquired, 1);
 }
@@ -240,7 +240,7 @@ fn the_next_epoch_follows_any_stored_token() {
 }
 
 #[test]
-fn a_holder_keeps_the_lease_until_it_lets_go_or_is_declared_dead() {
+fn a_holder_keeps_the_hold_until_it_lets_go_or_is_declared_dead() {
     let mut w = World::new(&[(10, 0), (20, 1)]);
     w.rounds(3);
     assert_eq!(w.holders(), vec![(10, token(1))]);
@@ -284,10 +284,10 @@ fn a_holder_cut_off_from_the_voters_stops_after_its_rounds() {
 
 #[test]
 fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
-    let mut v = LeaseVoter::new();
+    let mut v = HoldVoter::new();
     assert!(matches!(
         v.handle(10, &grant(1, 1)),
-        LeaseReply::Granted { .. }
+        HoldReply::Granted { .. }
     ));
     assert_eq!(
         refusal(&v.handle(20, &grant(2, 2))),
@@ -304,20 +304,20 @@ fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
     w.lifetime(10, 2);
     assert!(matches!(
         w.handle(20, &grant(2, 2)),
-        LeaseReply::Granted { .. }
+        HoldReply::Granted { .. }
     ));
     // Declared dead: the same. A token not newer is still refused.
     v.verdict(10, Verdict::Dead);
     assert_eq!(refusal(&v.handle(20, &grant(2, 1))), Some(Refusal::Stale));
     assert!(matches!(
         v.handle(20, &grant(2, 2)),
-        LeaseReply::Granted { .. }
+        HoldReply::Granted { .. }
     ));
     let d = v.durable();
     assert_eq!(d.highest, token(2));
     assert_eq!(d.holder.map(|h| h.worker), Some(20));
     // The old holder can no longer confirm or release.
-    let confirm = LeaseRequest::Confirm {
+    let confirm = HoldRequest::Confirm {
         round: r(3),
         token: token(1),
         version: 0,
@@ -332,17 +332,17 @@ fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
     // The holder itself may ask again, for a newer epoch.
     assert!(matches!(
         v.handle(20, &grant(5, 3)),
-        LeaseReply::Granted { .. }
+        HoldReply::Granted { .. }
     ));
 }
 
 #[test]
 fn a_vote_changes_nothing_until_it_is_stored() {
-    let mut v = LeaseVoter::new();
+    let mut v = HoldVoter::new();
     let before = v.clone();
     let vote = v.vote(10, &grant(1, 1));
     assert_eq!(v, before, "deciding changed the voter");
-    assert!(matches!(vote.reply, LeaseReply::Granted { .. }));
+    assert!(matches!(vote.reply, HoldReply::Granted { .. }));
     let stored = vote.store.expect("a grant is stored");
     // The write failed: the voter keeps its old state, and a copy of the
     // request is decided from it, needing the same write again.
@@ -357,16 +357,16 @@ fn a_vote_changes_nothing_until_it_is_stored() {
     );
     // A copy of the grant now changes nothing: it needs no write.
     let again = v.vote(10, &grant(1, 1));
-    assert!(matches!(again.reply, LeaseReply::Granted { .. }));
+    assert!(matches!(again.reply, HoldReply::Granted { .. }));
     assert_eq!(again.store, None);
 }
 
 #[test]
 fn a_pre_vote_records_nothing() {
-    let mut v = LeaseVoter::new();
+    let mut v = HoldVoter::new();
     v.handle(
         10,
-        &LeaseRequest::Grant {
+        &HoldRequest::Grant {
             round: r(1),
             token: token(4),
             version: 3,
@@ -375,20 +375,20 @@ fn a_pre_vote_records_nothing() {
     for (from, version) in [(10, 3), (20, 3), (20, 1), (20, 9)] {
         let vote = v.vote(
             from,
-            &LeaseRequest::PreVote {
+            &HoldRequest::PreVote {
                 round: r(9),
                 version,
             },
         );
         assert_eq!(vote.store, None);
-        assert!(matches!(vote.reply, LeaseReply::PreVote { highest, .. } if highest == token(4)));
+        assert!(matches!(vote.reply, HoldReply::PreVote { highest, .. } if highest == token(4)));
     }
     // And the answers say what a grant would get.
-    let answer = |v: &LeaseVoter, from| {
+    let answer = |v: &HoldVoter, from| {
         refusal(
             &v.vote(
                 from,
-                &LeaseRequest::PreVote {
+                &HoldRequest::PreVote {
                     round: r(9),
                     version: 3,
                 },
@@ -404,24 +404,24 @@ fn a_pre_vote_records_nothing() {
 
 #[test]
 fn a_restarted_voter_goes_on_at_once() {
-    let mut v = LeaseVoter::new();
+    let mut v = HoldVoter::new();
     v.handle(10, &grant(1, 1));
     v.handle(
         10,
-        &LeaseRequest::Release {
+        &HoldRequest::Release {
             round: r(2),
             token: token(1),
             successor: None,
         },
     );
     // The process restarts with only the durable state, and grants at once.
-    let mut v = LeaseVoter::from_durable(v.durable());
+    let mut v = HoldVoter::from_durable(v.durable());
     assert!(matches!(
         v.handle(20, &grant(3, 2)),
-        LeaseReply::Granted { .. }
+        HoldReply::Granted { .. }
     ));
     // Without a verdict, the holder of record is still alive to it.
-    let mut v = LeaseVoter::from_durable(v.durable());
+    let mut v = HoldVoter::from_durable(v.durable());
     assert_eq!(
         refusal(&v.handle(30, &grant(4, 3))),
         Some(Refusal::Held { holder: 20 })
@@ -436,7 +436,7 @@ fn a_voter_without_state_answers_recovering() {
     );
     assert!(matches!(
         recovering(&grant(1, 1)),
-        LeaseReply::Refused {
+        HoldReply::Refused {
             refusal: Refusal::Recovering,
             highest,
             ..
@@ -446,10 +446,10 @@ fn a_voter_without_state_answers_recovering() {
 
 #[test]
 fn a_voter_refuses_a_candidate_whose_state_is_behind() {
-    let mut v = LeaseVoter::new();
+    let mut v = HoldVoter::new();
     v.handle(
         10,
-        &LeaseRequest::Grant {
+        &HoldRequest::Grant {
             round: r(1),
             token: token(1),
             version: 5,
@@ -457,7 +457,7 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
     );
     v.handle(
         10,
-        &LeaseRequest::Release {
+        &HoldRequest::Release {
             round: r(2),
             token: token(1),
             successor: None,
@@ -465,7 +465,7 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
     );
     assert_eq!(v.durable().version, 5);
     let behind = Some(Refusal::Behind { version: 5 });
-    let ask = |version| LeaseRequest::Grant {
+    let ask = |version| HoldRequest::Grant {
         round: r(3),
         token: token(2),
         version,
@@ -473,7 +473,7 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
     assert_eq!(
         refusal(&v.handle(
             20,
-            &LeaseRequest::PreVote {
+            &HoldRequest::PreVote {
                 round: r(3),
                 version: 4
             }
@@ -487,7 +487,7 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
         refusal(&v.handle(20, &ask(5))),
         Some(Refusal::Behind { version: 8 })
     );
-    assert!(matches!(v.handle(20, &ask(8)), LeaseReply::Granted { .. }));
+    assert!(matches!(v.handle(20, &ask(8)), HoldReply::Granted { .. }));
 }
 
 #[test]
@@ -550,14 +550,14 @@ fn a_planned_handover_has_no_gap() {
     let events = w.take_events();
     assert!(events.contains(&(
         10,
-        LeaseEvent::Stopped {
+        HoldEvent::Stopped {
             token: old,
             reason: StopReason::HandingOver { successor: 30 }
         }
     )));
     assert!(events.contains(&(
         10,
-        LeaseEvent::HandedOver {
+        HoldEvent::HandedOver {
             token: old,
             successor: 30
         }
@@ -569,7 +569,7 @@ fn a_planned_handover_has_no_gap() {
     // until the successor is declared dead.
     v.handle(
         10,
-        &LeaseRequest::Release {
+        &HoldRequest::Release {
             round: r(50),
             token: old,
             successor: Some(30),
@@ -596,14 +596,14 @@ fn a_reservation_nudges_its_successor() {
     assert_eq!(w.voters[&1].durable().reserved, Some(30));
     w.cands.remove(&10);
     w.cands
-        .insert(30, LeaseCandidate::new(30, 1, config(), 1_000));
+        .insert(30, HoldCandidate::new(30, 1, config(), 1_000));
     // 20 asks, is refused for 30, and tells 30 to ask now. (30 then yields
     // to 20, which ranks earlier; that is another rule.)
     w.take_events();
     w.rounds(12);
     assert!(w.take_events().contains(&(
         30,
-        LeaseEvent::Acquired {
+        HoldEvent::Acquired {
             token: next_token(old)
         }
     )));
@@ -615,14 +615,14 @@ fn a_holder_yields_to_an_earlier_candidate_that_is_back() {
     w.rounds(6);
     assert_eq!(w.holders()[0].0, 20);
     // The preferred member comes back.
-    w.cands.insert(10, LeaseCandidate::new(10, 1, config(), 0));
+    w.cands.insert(10, HoldCandidate::new(10, 1, config(), 0));
     w.take_events();
     w.rounds(4);
     let events = w.take_events();
     assert!(events.iter().any(|(id, e)| *id == 20
         && matches!(
             e,
-            LeaseEvent::Stopped {
+            HoldEvent::Stopped {
                 reason: StopReason::HandingOver { successor: 10 },
                 ..
             }
@@ -630,7 +630,7 @@ fn a_holder_yields_to_an_earlier_candidate_that_is_back() {
     assert_eq!(w.holders()[0].0, 10);
     // A later candidate coming back does not take it.
     w.cands.remove(&30);
-    w.cands.insert(30, LeaseCandidate::new(30, 2, config(), 2));
+    w.cands.insert(30, HoldCandidate::new(30, 2, config(), 2));
     w.rounds(100);
     assert_eq!(w.holders()[0].0, 10);
 }
@@ -646,10 +646,10 @@ fn a_rival_that_never_won_does_not_stop_the_holder() {
     let v3 = w.voters.get_mut(&3).unwrap();
     assert!(matches!(
         v3.handle(11, &grant(1, t.epoch + 1)),
-        LeaseReply::Granted { .. }
+        HoldReply::Granted { .. }
     ));
     // Voter 3 refuses every confirm now, with a newer token than the
-    // holder's; voters 1 and 2 confirm, and the holder keeps the lease.
+    // holder's; voters 1 and 2 confirm, and the holder keeps the hold.
     w.down.clear();
     w.take_events();
     w.rounds(100);
@@ -658,13 +658,13 @@ fn a_rival_that_never_won_does_not_stop_the_holder() {
     assert!(
         !events
             .iter()
-            .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. })),
+            .any(|(_, e)| matches!(e, HoldEvent::Stopped { .. })),
         "{events:?}"
     );
     assert!(
         events
             .iter()
-            .any(|(_, e)| matches!(e, LeaseEvent::Confirmed { .. }))
+            .any(|(_, e)| matches!(e, HoldEvent::Confirmed { .. }))
     );
     // Once a majority refuses, the holder stops at once.
     w.down.insert(1);
@@ -722,7 +722,7 @@ fn a_holder_ignores_a_refusal_of_its_own_older_confirm() {
     let c = w.cands.get_mut(&10).unwrap();
     assert_eq!(
         c.handle(2, reply),
-        vec![Output::Event(LeaseEvent::Confirmed { token: t })]
+        vec![Output::Event(HoldEvent::Confirmed { token: t })]
     );
 
     // A voter that knows a newer version than the holder's own stops it at
@@ -736,7 +736,7 @@ fn a_holder_ignores_a_refusal_of_its_own_older_confirm() {
     let out = c.handle(3, reply);
     assert_eq!(
         out[0],
-        Output::Event(LeaseEvent::Stopped {
+        Output::Event(HoldEvent::Stopped {
             token: t,
             reason: StopReason::Behind
         })
@@ -764,9 +764,9 @@ fn a_voter_that_missed_the_grant_takes_the_confirm_as_the_grant() {
     assert!(w.stopped().is_empty());
 
     // A confirm is not a grant where the voter's own check fails.
-    let mut v = LeaseVoter::new();
+    let mut v = HoldVoter::new();
     v.handle(20, &grant(1, 1));
-    let confirm = LeaseRequest::Confirm {
+    let confirm = HoldRequest::Confirm {
         round: r(2),
         token: token(2),
         version: 0,
@@ -776,32 +776,29 @@ fn a_voter_that_missed_the_grant_takes_the_confirm_as_the_grant() {
         Some(Refusal::Held { holder: 20 })
     );
     v.verdict(20, Verdict::Dead);
-    assert!(matches!(v.handle(10, &confirm), LeaseReply::Granted { .. }));
+    assert!(matches!(v.handle(10, &confirm), HoldReply::Granted { .. }));
 }
 
 #[test]
 fn a_release_takes_a_token_before_a_late_grant_can() {
     // A candidate's grant round failed and it released its token to every
     // voter; at voter 1 the release overtakes the grant.
-    let mut v = LeaseVoter::new();
-    let release = LeaseRequest::Release {
+    let mut v = HoldVoter::new();
+    let release = HoldRequest::Release {
         round: r(2),
         token: token(5),
         successor: None,
     };
-    assert!(matches!(
-        v.handle(10, &release),
-        LeaseReply::Released { .. }
-    ));
+    assert!(matches!(v.handle(10, &release), HoldReply::Released { .. }));
     assert_eq!(v.durable().highest, token(5));
     assert_eq!(v.holding(), None);
     assert_eq!(
         refusal(&v.handle(10, &grant(1, 5))),
         Some(Refusal::Superseded)
     );
-    // Where another member holds the lease, a release of a token the voter
+    // Where another member has the hold, a release of a token the voter
     // never granted changes nothing: no grant of it could come.
-    let mut v = LeaseVoter::new();
+    let mut v = HoldVoter::new();
     v.handle(20, &grant(1, 1));
     assert_eq!(refusal(&v.handle(10, &release)), Some(Refusal::Superseded));
     assert_eq!(v.holding().map(|h| h.worker), Some(20));
@@ -809,8 +806,8 @@ fn a_release_takes_a_token_before_a_late_grant_can() {
 
 #[test]
 fn a_reservation_binds_the_next_epoch_only() {
-    // The voter released epoch 7 and reserved the lease for 102.
-    let v = LeaseVoter::from_durable(VoterDurable {
+    // The voter released epoch 7 and reserved the hold for 102.
+    let v = HoldVoter::from_durable(VoterDurable {
         highest: token(7),
         holder: Some(Holder {
             worker: 30,
@@ -820,7 +817,7 @@ fn a_reservation_binds_the_next_epoch_only() {
         reserved: Some(102),
         version: 0,
     });
-    let ask = |epoch| LeaseRequest::Grant {
+    let ask = |epoch| HoldRequest::Grant {
         round: r(1),
         token: token(epoch),
         version: 0,
@@ -833,7 +830,7 @@ fn a_reservation_binds_the_next_epoch_only() {
     // over, and 101 may take epoch 9.
     assert!(matches!(
         v.vote(101, &ask(9)).reply,
-        LeaseReply::Granted { .. }
+        HoldReply::Granted { .. }
     ));
 }
 
@@ -845,7 +842,7 @@ fn reservations_left_from_two_handovers_do_not_block_each_other() {
     let mut w = World::new(&[(101, 0), (102, 1)]);
     w.voters.insert(
         1,
-        LeaseVoter::from_durable(VoterDurable {
+        HoldVoter::from_durable(VoterDurable {
             highest: token(8),
             holder: Some(Holder {
                 worker: 102,
@@ -858,7 +855,7 @@ fn reservations_left_from_two_handovers_do_not_block_each_other() {
     );
     w.voters.insert(
         3,
-        LeaseVoter::from_durable(VoterDurable {
+        HoldVoter::from_durable(VoterDurable {
             highest: token(7),
             holder: Some(Holder {
                 worker: 30,
@@ -882,7 +879,7 @@ fn a_voter_with_a_newer_version_ends_the_attempt() {
     let mut w = World::new(&[(10, 0)]);
     w.voters.insert(
         1,
-        LeaseVoter::from_durable(VoterDurable {
+        HoldVoter::from_durable(VoterDurable {
             version: 5,
             ..VoterDurable::default()
         }),
@@ -891,13 +888,13 @@ fn a_voter_with_a_newer_version_ends_the_attempt() {
     assert!(
         !w.take_events()
             .iter()
-            .any(|(_, e)| matches!(e, LeaseEvent::Acquired { .. })),
+            .any(|(_, e)| matches!(e, HoldEvent::Acquired { .. })),
         "acquired under a version a voter showed behind"
     );
     for v in w.voters.values() {
         assert_eq!(v.holding(), None);
     }
-    // Once the candidate's version catches up, it is granted the lease.
+    // Once the candidate's version catches up, it is granted the hold.
     w.cands.get_mut(&10).unwrap().set_version(5);
     w.rounds(40);
     assert_eq!(w.holders().len(), 1);
@@ -906,11 +903,11 @@ fn a_voter_with_a_newer_version_ends_the_attempt() {
 #[test]
 fn an_abandoned_attempt_leaves_no_grant_behind() {
     // 10 asks for a grant; voters 1 and 2 grant it, but before their
-    // replies arrive, 10 no longer wants the lease.
-    let mut c = LeaseCandidate::new(10, 1, config(), 0);
-    let mut voters: BTreeMap<WorkerId, LeaseVoter> = [1, 2, 3]
+    // replies arrive, 10 no longer wants the hold.
+    let mut c = HoldCandidate::new(10, 1, config(), 0);
+    let mut voters: BTreeMap<WorkerId, HoldVoter> = [1, 2, 3]
         .into_iter()
-        .map(|v| (v, LeaseVoter::new()))
+        .map(|v| (v, HoldVoter::new()))
         .collect();
     let mut out = c.tick();
     while !c.is_attempting() || out.is_empty() {
@@ -922,7 +919,7 @@ fn an_abandoned_attempt_leaves_no_grant_behind() {
             let reply = voters.get_mut(&v).unwrap().handle(10, &req);
             let next = c.handle(v, reply);
             for n in next {
-                if let Output::Request(v, req @ LeaseRequest::Grant { .. }) = n
+                if let Output::Request(v, req @ HoldRequest::Grant { .. }) = n
                     && v != 3
                 {
                     voters.get_mut(&v).unwrap().handle(10, &req);
@@ -935,7 +932,7 @@ fn an_abandoned_attempt_leaves_no_grant_behind() {
     assert!(c.is_releasing() && !c.is_attempting());
     for o in release {
         if let Output::Request(v, req) = o {
-            assert!(matches!(req, LeaseRequest::Release { token: t, .. } if t == token(1)));
+            assert!(matches!(req, HoldRequest::Release { token: t, .. } if t == token(1)));
             voters.get_mut(&v).unwrap().handle(10, &req);
         }
     }
@@ -946,7 +943,7 @@ fn an_abandoned_attempt_leaves_no_grant_behind() {
         assert_eq!(v.durable().highest, token(1));
     }
     // An idle or holding candidate has nothing to abandon.
-    let mut idle = LeaseCandidate::new(20, 1, config(), 0);
+    let mut idle = HoldCandidate::new(20, 1, config(), 0);
     assert!(idle.abandon().is_empty());
 }
 
@@ -955,13 +952,13 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
     // 20's grant round reached voters 2 and 3 but no reply came back; it
     // gave the round up, and its releases were lost too.
     let mut w = World::new(&[(10, 0)]);
-    let mut c20 = LeaseCandidate::new(20, 1, config(), 1);
+    let mut c20 = HoldCandidate::new(20, 1, config(), 1);
     let out = c20.handle_peer(30, PeerMessage::TakeOver { token: token(0) });
     for o in out {
         if let Output::Request(v, req) = o {
             let reply = w.voters.get_mut(&v).unwrap().handle(20, &req);
             for o in c20.handle(v, reply) {
-                if let Output::Request(v, req @ LeaseRequest::Grant { .. }) = o
+                if let Output::Request(v, req @ HoldRequest::Grant { .. }) = o
                     && v != 1
                 {
                     w.voters.get_mut(&v).unwrap().handle(20, &req);
@@ -993,12 +990,12 @@ fn a_minority_of_voters_is_not_enough() {
 
 #[test]
 fn a_candidate_ignores_foreign_and_repeated_replies() {
-    let mut c = LeaseCandidate::new(10, 1, config(), 0);
+    let mut c = HoldCandidate::new(10, 1, config(), 0);
     let out = c.tick();
-    let Output::Request(_, LeaseRequest::PreVote { round, .. }) = out[0] else {
+    let Output::Request(_, HoldRequest::PreVote { round, .. }) = out[0] else {
         panic!()
     };
-    let yes = |round| LeaseReply::PreVote {
+    let yes = |round| HoldReply::PreVote {
         round,
         refusal: None,
         highest: Stamp::default(),
@@ -1023,11 +1020,11 @@ fn a_candidate_ignores_foreign_and_repeated_replies() {
 
 #[test]
 fn unanswered_requests_are_resent() {
-    let mut c = LeaseCandidate::new(10, 1, config(), 0);
+    let mut c = HoldCandidate::new(10, 1, config(), 0);
     assert_eq!(c.tick().len(), 3);
     assert!(c.tick().is_empty());
     let again = c.tick();
-    let LeaseRequest::PreVote { round, .. } = (match &again[..] {
+    let HoldRequest::PreVote { round, .. } = (match &again[..] {
         [
             Output::Request(1, r),
             Output::Request(2, _),
@@ -1039,7 +1036,7 @@ fn unanswered_requests_are_resent() {
     };
     c.handle(
         2,
-        LeaseReply::PreVote {
+        HoldReply::PreVote {
             round,
             refusal: None,
             highest: Stamp::default(),
@@ -1072,7 +1069,7 @@ fn a_newer_epoch_from_elsewhere_stops_the_holder() {
     let out = c.observe(token(2));
     assert_eq!(
         out[0],
-        Output::Event(LeaseEvent::Stopped {
+        Output::Event(HoldEvent::Stopped {
             token: token(1),
             reason: StopReason::Superseded
         })
@@ -1098,10 +1095,10 @@ fn a_confirm_asked_for_is_a_round_of_its_own() {
     w.run(10, second);
     assert_eq!(
         w.take_events(),
-        vec![(10, LeaseEvent::Confirmed { token: token(1) })]
+        vec![(10, HoldEvent::Confirmed { token: token(1) })]
     );
     // Not holding: nothing.
-    assert!(LeaseCandidate::new(5, 1, config(), 0).confirm().is_empty());
+    assert!(HoldCandidate::new(5, 1, config(), 0).confirm().is_empty());
 }
 
 #[test]
@@ -1214,12 +1211,12 @@ mod voter_properties {
         /// grants one token twice, never lowers its token or version,
         /// changes nothing on a pre-vote or before it stores, and grants
         /// over a holder that has not let go only once that holder's
-        /// lifetime is over or the lease is reserved for the asker.
+        /// lifetime is over or the hold is reserved for the asker.
         #[test]
         fn a_voter_grants_each_epoch_once_and_never_over_a_live_holder(
             steps in prop::collection::vec(step(), 1..200)
         ) {
-            let mut v = LeaseVoter::new();
+            let mut v = HoldVoter::new();
             // The model: the tokens granted, and the members declared dead
             // or known to run another lifetime.
             let mut granted: BTreeSet<Stamp> = BTreeSet::new();
@@ -1243,23 +1240,23 @@ mod voter_properties {
                         continue;
                     }
                     Step::Restart => {
-                        v = LeaseVoter::from_durable(v.durable());
+                        v = HoldVoter::from_durable(v.durable());
                         dead.clear();
                         lifetimes.clear();
                         continue;
                     }
-                    Step::PreVote { version, .. } => LeaseRequest::PreVote { round: r(1), version },
-                    Step::Grant { inc, epoch, version, .. } => LeaseRequest::Grant {
+                    Step::PreVote { version, .. } => HoldRequest::PreVote { round: r(1), version },
+                    Step::Grant { inc, epoch, version, .. } => HoldRequest::Grant {
                         round: RoundId { incarnation: inc, seq: 1 },
                         token: token(epoch),
                         version,
                     },
-                    Step::Confirm { inc, epoch, version, .. } => LeaseRequest::Confirm {
+                    Step::Confirm { inc, epoch, version, .. } => HoldRequest::Confirm {
                         round: RoundId { incarnation: inc, seq: 1 },
                         token: token(epoch),
                         version,
                     },
-                    Step::Release { inc, epoch, successor, .. } => LeaseRequest::Release {
+                    Step::Release { inc, epoch, successor, .. } => HoldRequest::Release {
                         round: RoundId { incarnation: inc, seq: 1 },
                         token: token(epoch),
                         successor,
@@ -1274,7 +1271,7 @@ mod voter_properties {
                 };
                 let vote = v.vote(from, &request);
                 prop_assert_eq!(&v, &before, "deciding changed the voter");
-                if matches!(request, LeaseRequest::PreVote { .. }) {
+                if matches!(request, HoldRequest::PreVote { .. }) {
                     prop_assert_eq!(vote.store, None);
                 }
                 let d = before.durable();
@@ -1282,7 +1279,7 @@ mod voter_properties {
                     prop_assert!(stored.highest >= d.highest);
                     prop_assert!(stored.version >= d.version);
                     if stored.highest > d.highest
-                        && matches!(vote.reply, LeaseReply::Granted { .. })
+                        && matches!(vote.reply, HoldReply::Granted { .. })
                     {
                         // A new grant: never a token granted before, and
                         // over a holder only if it let go or is gone.
@@ -1304,7 +1301,7 @@ mod voter_properties {
                     }
                     v.stored(stored);
                 }
-                if let LeaseReply::Granted { token: t, .. } = vote.reply {
+                if let HoldReply::Granted { token: t, .. } = vote.reply {
                     let d = v.durable();
                     prop_assert_eq!(d.highest, t);
                     prop_assert_eq!(d.holder.map(|h| h.worker), Some(from));

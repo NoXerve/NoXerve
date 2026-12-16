@@ -5,9 +5,9 @@ it never blocks the event loop. The protocol and its rules are the same.
 
 >>> async def main():                                            # doctest: +SKIP
 ...     c = await AsyncClient.connect_unix("/run/app/worker.sock")
-...     async with await c.lease("scheduler") as lease:
-...         while await lease.held():
-...             await do_work(lease.token)
+...     async with await c.hold("scheduler") as hold:
+...         while await hold.held():
+...             await do_work(hold.token)
 """
 
 from __future__ import annotations
@@ -15,40 +15,40 @@ from __future__ import annotations
 import asyncio
 import os
 
-from .client import Client, Holder, Lease, LeaseEvent, Watch
+from .client import Client, Holder, Hold, HoldEvent, Watch
 from .fence import Token
 
 
-class AsyncLease:
-    """A :class:`noxerve.Lease`, with methods to await."""
+class AsyncHold:
+    """A :class:`noxerve.Hold`, with methods to await."""
 
-    def __init__(self, lease: Lease):
-        self.lease = lease
+    def __init__(self, hold: Hold):
+        self.hold = hold
 
     @property
     def token(self) -> Token | None:
-        return self.lease.token
+        return self.hold.token
 
     async def held(self, refresh: bool = True) -> bool:
-        return await asyncio.to_thread(self.lease.held, refresh)
+        return await asyncio.to_thread(self.hold.held, refresh)
 
     async def confirm(self) -> bool:
-        return await asyncio.to_thread(self.lease.confirm)
+        return await asyncio.to_thread(self.hold.confirm)
 
     async def release(self) -> bool:
-        return await asyncio.to_thread(self.lease.release)
+        return await asyncio.to_thread(self.hold.release)
 
     async def handover(self, worker: int) -> None:
-        await asyncio.to_thread(self.lease.handover, worker)
+        await asyncio.to_thread(self.hold.handover, worker)
 
     async def watch(self) -> AsyncWatch:
-        return AsyncWatch(await asyncio.to_thread(self.lease.watch))
+        return AsyncWatch(await asyncio.to_thread(self.hold.watch))
 
-    async def __aenter__(self) -> AsyncLease:
+    async def __aenter__(self) -> AsyncHold:
         return self
 
     async def __aexit__(self, *exc) -> None:
-        await asyncio.to_thread(self.lease.__exit__, *exc)
+        await asyncio.to_thread(self.hold.__exit__, *exc)
 
 
 class AsyncWatch:
@@ -57,13 +57,13 @@ class AsyncWatch:
     def __init__(self, watch: Watch):
         self.watch = watch
 
-    async def next(self, timeout: float | None = None) -> LeaseEvent:
+    async def next(self, timeout: float | None = None) -> HoldEvent:
         return await asyncio.to_thread(self.watch.next, timeout)
 
     def __aiter__(self) -> AsyncWatch:
         return self
 
-    async def __anext__(self) -> LeaseEvent:
+    async def __anext__(self) -> HoldEvent:
         from .errors import ConnectionClosed
 
         try:
@@ -97,8 +97,8 @@ class AsyncClient:
     async def functions(self) -> list[str]:
         return await asyncio.to_thread(self.client.functions)
 
-    async def lease(self, name: str, wait: float | None = None) -> AsyncLease:
-        return AsyncLease(await asyncio.to_thread(self.client.lease, name, wait))
+    async def hold(self, name: str, wait: float | None = None) -> AsyncHold:
+        return AsyncHold(await asyncio.to_thread(self.client.hold, name, wait))
 
     async def holder(self, name: str) -> Holder | None:
         return await asyncio.to_thread(self.client.holder, name)

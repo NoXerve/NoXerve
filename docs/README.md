@@ -8,7 +8,7 @@
 | [placement.md](placement.md) | Computed placement, gossip membership, node profiles, needs, weights and sites |
 | [replication.md](replication.md) | State kinds (map, register, later counter, set, lock, queue), stamps and quorums |
 | [foundations.md](foundations.md) | The runtime primitives the protocol and the runtime library are built from, each with its laws and the tests that check them: merge, reduction, stamp order, quorum system, placement, fan-out tree, scoped composition, effect keys; when coordination is needed; composition and cost laws |
-| [primitives.md](primitives.md) | The service primitives services are written with, and the laws each asks for: call, stream, event, peer call, scope, gather, reduce and scan, shared state, choice, lease, lock and queue, fenced effects, workers. Patterns composed from them: pool, room, scatter-gather, pipeline |
+| [primitives.md](primitives.md) | The service primitives services are written with, and the laws each asks for: call, stream, event, peer call, scope, gather, reduce and scan, shared state, choice, hold, lock and queue, fenced effects, workers. Patterns composed from them: pool, room, scatter-gather, pipeline |
 | [platform.md](platform.md) | What the runtime library needs from a node, link drivers, how NoXerve ships |
 | [datatype.md](datatype.md) | Callable values across nodes and languages |
 | [contract.md](contract.md) | The contract between a service and the runtime library: definitions, the service rules as assumptions, safety and liveness guarantees, what is not guaranteed |

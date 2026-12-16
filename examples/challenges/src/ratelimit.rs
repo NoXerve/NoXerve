@@ -8,7 +8,7 @@
 //! nothing fails, they admit close to `L`.
 //!
 //! **Solution.** A period is a number, not a span of time: a new period
-//! starts when a program advances it, for example the holder of a lease on
+//! starts when a program advances it, for example the holder of a hold on
 //! its own clock. Its budget is a `register` holding the tokens left; a
 //! worker takes a chunk of tokens by compare-and-set and admits requests
 //! from its chunk without asking anyone. A crashed worker's unused tokens

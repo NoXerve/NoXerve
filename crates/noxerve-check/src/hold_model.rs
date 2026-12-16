@@ -1,5 +1,5 @@
-//! A Stateright model of the lease over the real [`LeaseVoter`] and
-//! [`LeaseCandidate`].
+//! A Stateright model of the hold over the real [`HoldVoter`] and
+//! [`HoldCandidate`].
 //!
 //! # What is modelled
 //!
@@ -9,7 +9,7 @@
 //!   [`SinkFence`].
 //! - **Rounds.** The model advances in rounds. In each round, the messages
 //!   in flight are handled one at a time in a fixed order, then every
-//!   candidate takes one round ([`LeaseCandidate::tick`]), in order. No
+//!   candidate takes one round ([`HoldCandidate::tick`]), in order. No
 //!   member sees the model's round count; a candidate counts only its own.
 //! - **Network.** Each message, when its turn comes, is delivered, or
 //!   postponed to a later round, or lost, or delivered with a copy left in
@@ -22,15 +22,15 @@
 //!   verdicts are faults: a voter told that a live holder of record is dead
 //!   (an accusation), and a holder told that it is suspected.
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
-//!   [`VoterDurable`], and come back through [`LeaseVoter::from_durable`]; a
+//!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
 //! - **Faults.** Every loss, postponement, duplicate, stall, wrong verdict
-//!   and crash counts against one budget, [`LeaseModel::faults`]: the model
+//!   and crash counts against one budget, [`HoldModel::faults`]: the model
 //!   explores every placement of up to that many faults, of any kind, at
 //!   any point (at most one of them a crash). Without faults, a run has one
 //!   schedule.
 //! - **Calm.** Faults are allowed until some round, at the latest
-//!   [`LeaseModel::calm_by`]; the `Calm` action ends them. Crashed voters
+//!   [`HoldModel::calm_by`]; the `Calm` action ends them. Crashed voters
 //!   come back, every voter learns the truth about every candidate (alive,
 //!   in its current incarnation), and from then on nothing is lost,
 //!   postponed, duplicated, stalled, crashed or wrongly judged: every
@@ -45,7 +45,7 @@
 //! - always: a tenure's epoch is newer than that of every tenure that began
 //!   before its holder started the attempt;
 //! - always: the sink never takes a token older than one it took before;
-//! - leads to: once calm, some candidate holds the lease;
+//! - leads to: once calm, some candidate has the hold;
 //! - leads to: once calm, no holder is superseded unless a voter declared
 //!   it dead before calm and its epoch was granted before calm too, and
 //!   none that acquired or confirmed while calm stops for want of a
@@ -61,9 +61,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
-use noxerve_replication::lease::{
-    LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter, Output,
-    PeerMessage, SinkFence, StopReason, Verdict, VoterDurable,
+use noxerve_replication::hold::{
+    HoldCandidate, HoldConfig, HoldEvent, HoldReply, HoldRequest, HoldVoter, Output, PeerMessage,
+    SinkFence, StopReason, Verdict, VoterDurable,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -72,7 +72,7 @@ use crate::{Mutant, answer};
 /// The member that takes the holders' effects.
 pub const SINK: WorkerId = 0;
 
-/// Rounds enough to acquire the lease from any state once calm: a release
+/// Rounds enough to acquire the hold from any state once calm: a release
 /// under way runs out, the wait after it, and an attempt that a stray grant
 /// holds up, with the wait after that.
 const ACQUIRE: u64 = 10;
@@ -81,9 +81,9 @@ const ACQUIRE: u64 = 10;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Msg {
     /// From a candidate to a voter.
-    Request(LeaseRequest),
+    Request(HoldRequest),
     /// From a voter to a candidate.
-    Reply(LeaseReply),
+    Reply(HoldReply),
     /// Between candidates.
     Peer(PeerMessage),
     /// An effect of the holder of this token, to the sink.
@@ -161,7 +161,7 @@ impl Net {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Voter {
-    Up(LeaseVoter),
+    Up(HoldVoter),
     Down(VoterDurable),
 }
 
@@ -177,10 +177,10 @@ impl Voter {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CandidateNode {
     incarnation: u64,
-    candidate: LeaseCandidate,
+    candidate: HoldCandidate,
     /// It has taken (or skipped) its round in this model round.
     ticked: bool,
-    /// Acquired or confirmed the lease while calm, and has not stopped
+    /// Acquired or confirmed the hold while calm, and has not stopped
     /// since.
     fresh: bool,
     /// A voter declared it dead, before calm. A verdict names a worker,
@@ -218,7 +218,7 @@ pub struct World {
     pub regressed: bool,
     /// The sink took a token older than one it took before.
     pub sink_regressed: bool,
-    /// While calm, a holder lost the lease without giving it up or being
+    /// While calm, a holder lost the hold without giving it up or being
     /// declared dead.
     pub lost: bool,
     /// The newest token any voter had granted when calm began: a newer one
@@ -257,11 +257,11 @@ pub enum Action {
     Restart(WorkerId),
 }
 
-/// The lease model: the configuration, the bounds and the fault budget.
+/// The hold model: the configuration, the bounds and the fault budget.
 #[derive(Clone, Debug)]
-pub struct LeaseModel {
-    /// The lease's voters and round counts.
-    pub config: LeaseConfig,
+pub struct HoldModel {
+    /// The hold's voters and round counts.
+    pub config: HoldConfig,
     /// The candidates, best rank first.
     pub candidates: Vec<WorkerId>,
     /// Faults end at this round at the latest.
@@ -277,7 +277,7 @@ pub struct LeaseModel {
     pub liveness: bool,
 }
 
-impl LeaseModel {
+impl HoldModel {
     /// Three voters and two candidates; a rank waits one round per place
     /// and a failed attempt two more, requests go out again every round
     /// and are given up after three, the holder confirms every two rounds
@@ -285,10 +285,10 @@ impl LeaseModel {
     /// `calm_by` rounds, at most `faults` of them; a run of `calm_by + 14`
     /// rounds.
     pub fn new(calm_by: u64, faults: u8) -> Self {
-        let config = LeaseConfig::new([1, 2, 3])
+        let config = HoldConfig::new([1, 2, 3])
             .map(|c| c.with_step(1).with_retry(2).with_resend(1).with_attempt(3))
             .and_then(|c| c.with_confirm(2, 6))
-            .expect("valid lease rounds");
+            .expect("valid hold rounds");
         Self {
             config,
             candidates: vec![10, 11],
@@ -316,7 +316,7 @@ impl LeaseModel {
     fn new_candidate(&self, i: usize, incarnation: u64) -> CandidateNode {
         CandidateNode {
             incarnation,
-            candidate: LeaseCandidate::new(
+            candidate: HoldCandidate::new(
                 self.candidates[i],
                 incarnation,
                 self.config.clone(),
@@ -331,7 +331,7 @@ impl LeaseModel {
         }
     }
 
-    /// The candidates that hold the lease in their own eyes, with their
+    /// The candidates that have the hold in their own eyes, with their
     /// tokens.
     pub fn holders(&self, w: &World) -> Vec<(WorkerId, Stamp)> {
         w.candidates
@@ -404,7 +404,7 @@ impl LeaseModel {
                     to,
                     msg: Msg::Peer(m),
                 }),
-                Output::Event(LeaseEvent::Acquired { token }) => {
+                Output::Event(HoldEvent::Acquired { token }) => {
                     let c = &mut w.candidates[i];
                     if c.floor.is_some_and(|f| token <= f) {
                         w.regressed = true;
@@ -421,10 +421,10 @@ impl LeaseModel {
                         c.accused = false;
                     }
                 }
-                Output::Event(LeaseEvent::Confirmed { .. }) => {
+                Output::Event(HoldEvent::Confirmed { .. }) => {
                     w.candidates[i].fresh |= w.calm;
                 }
-                Output::Event(LeaseEvent::Stopped { reason, .. }) => {
+                Output::Event(HoldEvent::Stopped { reason, .. }) => {
                     let c = &mut w.candidates[i];
                     let fresh = std::mem::take(&mut c.fresh);
                     let lost = match reason {
@@ -436,7 +436,7 @@ impl LeaseModel {
                     };
                     w.lost |= w.calm && lost;
                 }
-                Output::Event(LeaseEvent::HandedOver { .. } | LeaseEvent::Released { .. }) => {}
+                Output::Event(HoldEvent::HandedOver { .. } | HoldEvent::Released { .. }) => {}
             }
         }
         let c = &mut w.candidates[i];
@@ -509,7 +509,7 @@ impl LeaseModel {
     }
 }
 
-impl Model for LeaseModel {
+impl Model for HoldModel {
     type State = World;
     type Action = Action;
 
@@ -520,7 +520,7 @@ impl Model for LeaseModel {
             voters: self
                 .voters()
                 .iter()
-                .map(|_| Voter::Up(LeaseVoter::new()))
+                .map(|_| Voter::Up(HoldVoter::new()))
                 .collect(),
             candidates: (0..self.candidates.len())
                 .map(|i| self.new_candidate(i, 1))
@@ -616,7 +616,7 @@ impl Model for LeaseModel {
                 // knows every candidate alive, in its current lifetime.
                 for voter in &mut w.voters {
                     if let Voter::Down(d) = voter {
-                        *voter = Voter::Up(LeaseVoter::from_durable(*d));
+                        *voter = Voter::Up(HoldVoter::from_durable(*d));
                     }
                     let Voter::Up(voter) = voter else {
                         unreachable!()
@@ -699,7 +699,7 @@ impl Model for LeaseModel {
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
-                w.voters[v] = Voter::Up(LeaseVoter::from_durable(d));
+                w.voters[v] = Voter::Up(HoldVoter::from_durable(d));
             }
         }
         Some(w)
@@ -719,7 +719,7 @@ impl Model for LeaseModel {
         if self.liveness {
             properties.extend([
                 // From any calm moment that leaves rounds to acquire the
-                // lease: a holder may stop, but another follows.
+                // hold: a holder may stop, but another follows.
                 Property::leads_to(
                     "once calm, some candidate holds",
                     |m: &Self, w: &World| w.calm && w.round + ACQUIRE <= m.horizon,

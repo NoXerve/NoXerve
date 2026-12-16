@@ -1,4 +1,4 @@
-//! A lease voter at its desk: it decides, stores, and only then answers.
+//! A hold voter at its desk: it decides, stores, and only then answers.
 //!
 //! The decisions are taken one at a time, in the order they reach the desk,
 //! so that two requests are never decided from the same state when the
@@ -11,12 +11,12 @@
 use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
-use noxerve_replication::lease::{
-    Holder, LeaseReply, LeaseRequest, LeaseVoter, Verdict, VoterDurable, recovering,
+use noxerve_replication::hold::{
+    HoldReply, HoldRequest, HoldVoter, Holder, Verdict, VoterDurable, recovering,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::lease::Token;
+use crate::hold::Token;
 use crate::wire;
 
 /// Where a voter's durable state goes.
@@ -31,7 +31,7 @@ pub(crate) struct FileStore(pub(crate) std::path::PathBuf);
 
 impl VoterStore for FileStore {
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
-        crate::lease::write_atomic(&self.0, bytes)
+        crate::hold::write_atomic(&self.0, bytes)
     }
 }
 
@@ -67,7 +67,7 @@ impl Stored {
     }
 
     /// The voter's state. A record without `released` names no holder the
-    /// voter keeps the lease for: its holder counts as released, and the
+    /// voter keeps the hold for: its holder counts as released, and the
     /// next grant takes the epoch after `highest`.
     pub(crate) fn durable(&self) -> VoterDurable {
         VoterDurable {
@@ -92,7 +92,7 @@ pub(crate) enum Decision {
     /// The answer, stored first if it changed anything; with the voter
     /// set the voter pinned with this decision, if it did.
     Reply {
-        reply: LeaseReply,
+        reply: HoldReply,
         pinned: Option<Vec<WorkerId>>,
     },
     /// The request named a voter set other than the pinned one.
@@ -102,11 +102,11 @@ pub(crate) enum Decision {
 }
 
 struct DeskState {
-    voter: LeaseVoter,
+    voter: HoldVoter,
     pinned: Option<Vec<WorkerId>>,
 }
 
-/// One worker's voter of one lease.
+/// One worker's voter of one hold.
 pub(crate) struct Desk {
     me: WorkerId,
     /// `None` without durable storage: the voter answers `recovering`.
@@ -130,7 +130,7 @@ impl Desk {
             me,
             store,
             state: Mutex::new(DeskState {
-                voter: LeaseVoter::from_durable(durable),
+                voter: HoldVoter::from_durable(durable),
                 pinned,
             }),
             turn: tokio::sync::Mutex::new(()),
@@ -167,7 +167,7 @@ impl Desk {
         &self,
         from: WorkerId,
         voters: &[WorkerId],
-        request: &LeaseRequest,
+        request: &HoldRequest,
     ) -> Decision {
         let Some(store) = &self.store else {
             return Decision::Reply {
@@ -212,12 +212,12 @@ impl Desk {
 mod tests {
     use std::sync::mpsc;
 
-    use noxerve_replication::lease::{Refusal, RoundId};
+    use noxerve_replication::hold::{Refusal, RoundId};
 
     use super::*;
 
-    fn grant(from_incarnation: u64, epoch: u64) -> LeaseRequest {
-        LeaseRequest::Grant {
+    fn grant(from_incarnation: u64, epoch: u64) -> HoldRequest {
+        HoldRequest::Grant {
             round: RoundId {
                 incarnation: from_incarnation,
                 seq: 1,
@@ -308,7 +308,7 @@ mod tests {
         let Decision::Reply { reply, pinned } = first.await.unwrap() else {
             panic!("the first grant is answered")
         };
-        assert!(matches!(reply, LeaseReply::Granted { .. }));
+        assert!(matches!(reply, HoldReply::Granted { .. }));
         assert_eq!(pinned, Some(vec![7]));
         // Decided from the stored state: no second grant of epoch 1.
         let Decision::Reply { reply, .. } = second.await.unwrap() else {
@@ -316,7 +316,7 @@ mod tests {
         };
         assert!(matches!(
             reply,
-            LeaseReply::Refused {
+            HoldReply::Refused {
                 refusal: Refusal::Held { holder: 10 },
                 ..
             }
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(pinned, None);
         assert!(matches!(
             reply,
-            LeaseReply::Refused {
+            HoldReply::Refused {
                 refusal: Refusal::Recovering,
                 ..
             }
@@ -388,8 +388,8 @@ mod tests {
         );
         assert!(d.released);
         assert_eq!(d.version, 4);
-        let mut voter = LeaseVoter::from_durable(d);
-        let next = noxerve_replication::lease::next_token(d.highest);
+        let mut voter = HoldVoter::from_durable(d);
+        let next = noxerve_replication::hold::next_token(d.highest);
         assert_eq!(
             next,
             Token {
@@ -399,7 +399,7 @@ mod tests {
         );
         let reply = voter.handle(
             20,
-            &LeaseRequest::Grant {
+            &HoldRequest::Grant {
                 round: RoundId {
                     incarnation: 1,
                     seq: 1,
@@ -408,7 +408,7 @@ mod tests {
                 version: 4,
             },
         );
-        assert!(matches!(reply, LeaseReply::Granted { token, .. } if token == next));
+        assert!(matches!(reply, HoldReply::Granted { token, .. } if token == next));
         // Once stored again, the record keeps everything.
         let again = Stored::new(7, voter.durable(), stored.voters.clone());
         let bytes = wire::to_cbor(&again);
