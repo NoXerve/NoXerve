@@ -1,5 +1,5 @@
 {
-  "about": "Peer keys, frames and links (docs/protocol.md, sections 2 to 4). Bytes are hex. A peer key's `seed` is the 32-byte Ed25519 secret key of RFC 8032; `pkcs8_v1_prefix` followed by the seed is its PKCS#8 v1 DER form. The Unix handshake uses `connecting` and `accepting` keys and fixed challenges; Ed25519 signatures are deterministic, so every message is fixed.",
+  "about": "Peer keys, frames and links (docs/protocol.md, sections 2 to 4). Bytes are hex. A peer key's `seed` is the 32-byte Ed25519 secret key of RFC 8032; `pkcs8_v1_prefix` followed by the seed is its PKCS#8 v1 DER form. The Unix handshake uses `connecting` and `accepting` keys and fixed challenges; Ed25519 signatures are deterministic, so every message is fixed. `relay` is the end-to-end session of a relayed link (section 4.4).",
   "frames": {
     "cases": [
       {
@@ -124,6 +124,17 @@
     "server_name": "noxerve.invalid",
     "signature_scheme": "ed25519 (0x0807)",
     "stream_header": "4e584c31",
+    "tls_version": "TLS 1.3"
+  },
+  "relay": {
+    "alpn": "6e6f78657276652d72656c61792f31",
+    "alpn_text": "noxerve-relay/1",
+    "client": "the end that opened the relayed stream",
+    "max_chunk": 65536,
+    "server_name": "noxerve.invalid",
+    "session_tickets": 0,
+    "signature_scheme": "ed25519 (0x0807)",
+    "stream_header": "4e585231",
     "tls_version": "TLS 1.3"
   },
   "unix": {

@@ -19,6 +19,12 @@
 //!
 //! A frame is one message of at most [`LinkProperties::max_frame_size`]
 //! bytes. A connection delivers frames whole, in order, or not at all.
+//!
+//! Two workers that cannot open a link to each other talk through a member
+//! that links to both: a **relayed link**. The bytes the member passes on
+//! are a [`Carrier`]; [`RelaySession`] runs TLS 1.3 between the two ends
+//! over it and gives a [`Connection`] like any other, which the member in
+//! between can neither read nor change.
 
 // Only the shared-memory region (`shm::region`) allows `unsafe` code.
 #![deny(unsafe_code)]
@@ -27,6 +33,7 @@ mod addr;
 mod frame;
 mod peer;
 mod quic;
+mod relay;
 #[cfg(unix)]
 mod shm;
 #[cfg(unix)]
@@ -40,6 +47,7 @@ use bytes::Bytes;
 pub use addr::LinkAddr;
 pub use peer::{KeyError, PeerId, PeerKey};
 pub use quic::QuicLink;
+pub use relay::{Carrier, MAX_CHUNK, RELAY_ALPN, RELAY_HEADER, RelaySession};
 #[cfg(unix)]
 pub use shm::ShmLink;
 #[cfg(unix)]
