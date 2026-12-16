@@ -9,6 +9,15 @@ Write a service once, in any language. Ship it as one self-contained package. It
 <p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b><br/>
 <sub><a href="docs/concepts.md#what-the-properties-mean">What each property guarantees, and when</a></sub></p>
 
+<p align="center">
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"/></a>
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/fuzz.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/fuzz.yml/badge.svg?branch=master" alt="Fuzz"/></a>
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/protocol.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/protocol.yml/badge.svg?branch=master" alt="Protocol checks"/></a>
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml?query=branch%3Amaster+event%3Apush"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FNoXerve%2FNoXerve%2Fbadge-data%2Fcoverage.json" alt="Coverage"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.97-blue?logo=rust" alt="Minimum supported Rust: 1.97"/></a>
+</p>
+
 ---
 
 > **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its deployment by name and calls the deployment's service manager. Zero time is being finished: leases, membership and blob collection still read local timers, and move to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).

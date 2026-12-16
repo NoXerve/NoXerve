@@ -3,6 +3,7 @@ name = "noxerve-check"
 description = "Protocol checks for NoXerve: a Stateright model of the lease and a seeded simulation bus, both over the real state machines"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
