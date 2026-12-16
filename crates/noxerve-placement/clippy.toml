@@ -1,0 +1,18 @@
+# This crate holds sans-IO state machines on the zero-time rule: time never
+# decides anything, and randomness comes from a seed the caller gives. The
+# caller's driver turns its own clock into ticks that carry no value.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "count ticks or messages; the driver owns the clock" },
+    { path = "std::time::Instant::elapsed", reason = "count ticks or messages; the driver owns the clock" },
+    { path = "std::time::SystemTime::now", reason = "count ticks or messages; the driver owns the clock" },
+    { path = "std::time::SystemTime::elapsed", reason = "count ticks or messages; the driver owns the clock" },
+    { path = "std::thread::sleep", reason = "a state machine never waits; it returns" },
+    { path = "std::collections::hash_map::RandomState::new", reason = "OS randomness; use the seeded generator" },
+]
+disallowed-types = [
+    { path = "std::time::Instant", reason = "count ticks or messages; the driver owns the clock" },
+    { path = "std::time::SystemTime", reason = "count ticks or messages; the driver owns the clock" },
+    { path = "std::collections::HashMap", reason = "iteration order comes from OS randomness; use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "iteration order comes from OS randomness; use BTreeSet" },
+    { path = "std::collections::hash_map::RandomState", reason = "OS randomness; use the seeded generator" },
+]

@@ -13,6 +13,9 @@
 //!   from the view 17.6 s later (the detection time measured by the
 //!   membership simulator at 1,000 members).
 //!
+//! - each member's driver ticks its relay every 25 ms, at a phase of its
+//!   own, while the relay has anything to do.
+//!
 //! The same broadcast is sent along the tree (fan-out 8) and as direct sends
 //! from the sender (a fan-out of 999, so the sender's children are all the
 //! other members), with the same repair in both cases.
@@ -23,7 +26,6 @@ use noxerve_placement::{ClusterSalt, View, WorkerId};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use std::time::Duration;
 
 const MEMBERS: usize = 1000;
 const SENDER: WorkerId = 0;
@@ -33,6 +35,7 @@ const LATENCY_US: (u64, u64) = (1_000, 20_000);
 const CRASH_WINDOW_US: u64 = 40_000;
 const DETECTION_US: u64 = 17_600_000;
 const LIMIT_US: u64 = 120_000_000;
+const TICK_US: u64 = 25_000;
 
 struct Rng(u64);
 
@@ -111,6 +114,8 @@ struct Sim {
     alive: Vec<bool>,
     uplink_free: Vec<u64>,
     tick_at: Vec<Option<u64>>,
+    /// Each member's tick phase.
+    phase: Vec<u64>,
     delivered_at: Vec<Option<u64>>,
     rng: Rng,
     loss: f64,
@@ -170,17 +175,18 @@ impl Sim {
                 }
             }
         }
-        if let Some(due) = self.relays[i].next_deadline() {
-            let due = (due.as_micros() as u64).max(self.now);
-            if self.tick_at[i].is_none_or(|t| due < t) {
-                self.tick_at[i] = Some(due);
-                self.push(due, Event::Tick(who));
-            }
+        // The driver's loop ticks the relay while it has work, at the
+        // member's own phase.
+        if !self.relays[i].is_idle() && self.tick_at[i].is_none() {
+            let phase = self.phase[i];
+            let next = if self.now < phase {
+                phase
+            } else {
+                phase + ((self.now - phase) / TICK_US + 1) * TICK_US
+            };
+            self.tick_at[i] = Some(next);
+            self.push(next, Event::Tick(who));
         }
-    }
-
-    fn now(&self) -> Duration {
-        Duration::from_micros(self.now)
     }
 }
 
@@ -203,12 +209,14 @@ fn run(seed: u64, fanout: usize, loss: f64, crash_fraction: f64) -> Report {
         alive: vec![true; MEMBERS],
         uplink_free: vec![0; MEMBERS],
         tick_at: vec![None; MEMBERS],
+        phase: Vec::new(),
         delivered_at: vec![None; MEMBERS],
         rng: Rng(seed),
         loss,
         report: Report::default(),
     };
 
+    sim.phase = (0..MEMBERS).map(|_| sim.rng.below(TICK_US)).collect();
     // Pick the members that crash, never the sender.
     let crashes = (MEMBERS as f64 * crash_fraction).round() as usize;
     let mut victims: Vec<WorkerId> = Vec::new();
@@ -229,8 +237,7 @@ fn run(seed: u64, fanout: usize, loss: f64, crash_fraction: f64) -> Report {
     }
 
     let payload: Payload = Arc::from(&b"payload"[..]);
-    let now = sim.now();
-    let (_, out) = sim.relays[SENDER as usize].broadcast(now, payload);
+    let (_, out) = sim.relays[SENDER as usize].broadcast(payload);
     sim.handle(SENDER, out);
 
     while let Some(Reverse(Scheduled { at, event, .. })) = sim.queue.pop() {
@@ -248,8 +255,7 @@ fn run(seed: u64, fanout: usize, loss: f64, crash_fraction: f64) -> Report {
                 {
                     sim.report.duplicates += 1;
                 }
-                let now = sim.now();
-                let out = sim.relays[to as usize].receive(now, from, message);
+                let out = sim.relays[to as usize].receive(from, message);
                 sim.handle(to, out);
             }
             Event::Tick(who) => {
@@ -258,16 +264,14 @@ fn run(seed: u64, fanout: usize, loss: f64, crash_fraction: f64) -> Report {
                     continue;
                 }
                 sim.tick_at[i] = None;
-                let now = sim.now();
-                let out = sim.relays[i].tick(now);
+                let out = sim.relays[i].tick();
                 sim.handle(who, out);
             }
             Event::Crash(who) => sim.alive[who as usize] = false,
             Event::View(plan) => {
                 for w in 0..MEMBERS {
                     if sim.alive[w] {
-                        let now = sim.now();
-                        let out = sim.relays[w].set_view(now, plan.clone());
+                        let out = sim.relays[w].set_view(plan.clone());
                         sim.handle(w as WorkerId, out);
                     }
                 }
