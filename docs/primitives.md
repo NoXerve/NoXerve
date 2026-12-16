@@ -113,11 +113,11 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 ### Event
 
 - **Use it when:** a worker announces something and does not wait for anyone: a change, a tick, a membership update.
-- **Limits:** no result; delivery is best effort. A subscriber that must not miss a change reads [shared state](#shared-state) instead.
+- **Limits:** no result; delivery is best effort. A subscriber that must not miss a change watches [shared state](#shared-state) instead.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** deliver along a [fan-out tree](foundations.md#r6-fan-out-tree), in any order across senders.
-- **Rules it enforces:** S6: nothing that must survive a lost worker travels only in an event. Subscriptions to changes of shared state are threshold reads, so their answers never go back.
-- **Built from:** [fan-out tree](foundations.md#r6-fan-out-tree), [merge](foundations.md#r1-merge) (threshold reads).
+- **Rules it enforces:** S6: nothing that must survive a lost worker travels only in an event. A subscription to changes of shared state is not an event but a watch: a stream over shared state, with a cursor and resume.
+- **Built from:** [fan-out tree](foundations.md#r6-fan-out-tree).
 - **Today:** the runtime library reports membership events (joined, updated, left, view changed) to the program that embeds it. Events of a service are planned: an export that a host calls, or a callback that a native worker registers; events from one sender arrive in order.
 - **Terms:** *event*, *subscription*.
 
@@ -198,8 +198,9 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
   | `lock`, `queue` | 4: leaderless consensus | see [lock and queue](#lock-and-queue-planned) | planned |
 
   See [replication.md](replication.md) for how each kind works.
-- **Typed, labelled, observable (planned):** a state declaration can name a WIT record type as its schema and a validator function that runs before each write commits; each record can carry an access label, checked against the caller's credential on every read; and members can subscribe to changes as events. The runtime library checks types and labels, never what records mean.
-- **Terms:** *state kind*, *replica*, *stamp* (an epoch and a sequence number that fence old writers).
+- **Watch:** `watch(prefix, cursor)` on a `map` is a stream of the changes to the keys under a prefix: a read-only replica of that part of the map, kept by the watcher and served by a replica the runtime library picks. Delivery is at least once and applied idempotently, so a change is reported once, a removal always arrives as `Removed`, and intermediate values may be coalesced away. Batches marked `synced` mean the watch holds everything its serving replica held. The cursor names writes, not a replica, so the watch resumes from any replica, or from a stored cursor, without loss. The cursor never goes back; the values it reports may be overwritten or removed. A `log` watch, built as a state machine, reports each writer's entries in sequence and a `Reset` with the snapshot when its cursor falls below a compaction cut. A watch is part of this service primitive, built from the runtime primitives [merge](foundations.md#r1-merge) (optimal deltas and the inflation filter) and [placement](foundations.md#r5-placement). Today in the runtime library (`Store::watch`); watches for hosted components, of a `register`, and with handlers that receive net changes are planned. See [replication.md](replication.md#watching-state).
+- **Typed, labelled (planned):** a state declaration can name a WIT record type as its schema and a validator function that runs before each write commits; and each record can carry an access label, checked against the caller's credential on every read. The runtime library checks types and labels, never what records mean.
+- **Terms:** *state kind*, *replica*, *stamp* (an epoch and a sequence number that fence old writers), *watch*, *cursor*.
 
 ## Choosing and acting alone
 

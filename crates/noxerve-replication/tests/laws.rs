@@ -2,7 +2,9 @@
 //! test per law, named after the law, with the law stated in its doc
 //! comment.
 //!
-//! - R1 merge: `map`, `log` and `blob` state are join-semilattices.
+//! - R1 merge: `map`, `log` and `blob` state are join-semilattices; `map`
+//!   and `log` have optimal deltas, and merge reports exactly the entries
+//!   that inflated the state.
 //! - R2 reduction: no monoid or homomorphism helpers exist yet; the map's
 //!   digest fold (XOR of entry hashes per bucket) is tested as one.
 //! - R3 stamp order: stamps, tags and hybrid logical clocks, and
@@ -392,6 +394,185 @@ proptest! {
         }
         prop_assert_eq!(caught_up, log_join(&peer, &a));
         prop_assert!(log_le(&log_from(&delta), &a));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R1 merge: optimal deltas and the inflation filter
+// ---------------------------------------------------------------------------
+//
+// The join-irreducible parts of a map are single entries, and those of a
+// log single entries at a (writer, sequence) position. The optimal delta
+// Δ(a, b) is the set of a's irreducible parts that b does not already hold
+// or beat. Merge returns exactly the parts that strictly inflated the state.
+
+/// The entries of `m` whose index is set in `mask`, as a map.
+fn map_subset(m: &Map, mask: &[bool]) -> Map {
+    let entries: Vec<(Vec<u8>, map::Entry)> = m
+        .to_delta()
+        .entries()
+        .zip(mask.iter().chain(std::iter::repeat(&false)))
+        .filter(|(_, keep)| **keep)
+        .map(|((k, e), _)| (k.to_vec(), e.clone()))
+        .collect();
+    map_from(entries)
+}
+
+/// The entries of `l` whose index is set in `mask`, as a log.
+fn log_subset(l: &Log, mask: &[bool]) -> Log {
+    let entries: Vec<log::Entry> = held(l)
+        .into_iter()
+        .zip(mask.iter().chain(std::iter::repeat(&false)))
+        .filter(|(_, keep)| **keep)
+        .map(|(e, _)| e)
+        .collect();
+    log_from(&entries)
+}
+
+/// Every entry in the fold comes after every earlier entry of its writer.
+fn folds_without_gaps(l: &Log) -> bool {
+    l.fold()
+        .iter()
+        .all(|e| (1..e.seq).all(|s| l.entry(e.writer, s).is_some()))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(CASES))]
+
+    /// R1 (map): the optimal delta brings the base up: Δ(a, b) ⊔ b = a ⊔ b;
+    /// it is part of a: Δ(a, b) ≤ a; and Δ(a, a) = ⊥.
+    #[test]
+    fn map_optimal_delta_joined_with_its_base_is_the_join(a in a_map(), b in a_map()) {
+        let d = a.delta(&b);
+        prop_assert_eq!(map_join(&b, &map_of_delta(&d)), map_join(&a, &b));
+        prop_assert!(map_le(&map_of_delta(&d), &a));
+        prop_assert!(a.delta(&a).is_empty());
+        prop_assert!(Map::new().delta(&b).is_empty());
+    }
+
+    /// R1 (map): the optimal delta is minimal: dropping any of its entries
+    /// no longer brings the base up, and every c with c ⊔ b = a ⊔ b is at
+    /// least Δ(a, b).
+    #[test]
+    fn map_optimal_delta_is_minimal(
+        a in a_map(),
+        b in a_map(),
+        mask in prop::collection::vec(any::<bool>(), 0..24),
+    ) {
+        let d = a.delta(&b);
+        let target = map_join(&a, &b);
+        for (k, _) in d.entries() {
+            let mut fewer = Delta::default();
+            for (k2, e) in d.entries().filter(|(k2, _)| *k2 != k) {
+                fewer.insert(k2.to_vec(), e.clone());
+            }
+            prop_assert_ne!(map_join(&b, &map_of_delta(&fewer)), target.clone());
+        }
+        for c in [map_subset(&target, &mask), map_subset(&a, &mask), a.clone(), target.clone()] {
+            if map_join(&c, &b) == target {
+                prop_assert!(map_le(&map_of_delta(&d), &c));
+            }
+        }
+    }
+
+    /// R1 (map): merge reports exactly the inflated entries: merging δ into
+    /// s returns Δ(δ, s), and a duplicate delivery returns nothing.
+    #[test]
+    fn map_merge_reports_exactly_the_inflated_entries(s in a_map(), d in a_map()) {
+        let mut m = s.clone();
+        let changed = m.merge(&d.to_delta());
+        prop_assert_eq!(&changed, &d.delta(&s));
+        prop_assert_eq!(m.clone(), map_join(&s, &d));
+        prop_assert!(m.merge(&d.to_delta()).is_empty());
+        prop_assert!(m.merge(&changed).is_empty());
+    }
+
+    /// R1 (map): a map delta needs no base: merged into any state s, before
+    /// or after its base b, it gives the same state: (s ⊔ Δ(a, b)) ⊔ b =
+    /// (s ⊔ b) ⊔ Δ(a, b) = s ⊔ a ⊔ b.
+    #[test]
+    fn map_delta_needs_no_base(a in a_map(), b in a_map(), s in a_map()) {
+        let d = map_of_delta(&a.delta(&b));
+        let first = map_join(&map_join(&s, &d), &b);
+        let after = map_join(&map_join(&s, &b), &d);
+        prop_assert_eq!(&first, &after);
+        prop_assert_eq!(first, map_join(&map_join(&s, &a), &b));
+    }
+
+    /// R1 (log): the optimal delta brings the base up: Δ(a, b) ⊔ b = a ⊔ b;
+    /// it is part of a; and Δ(a, a) = ⊥.
+    #[test]
+    fn log_optimal_delta_joined_with_its_base_is_the_join(a in a_log(), b in a_log()) {
+        let d = a.delta(&b);
+        let mut up = b.clone();
+        up.merge(&d);
+        prop_assert_eq!(up, log_join(&a, &b));
+        prop_assert!(log_le(&log_from(&d), &a));
+        prop_assert!(a.delta(&a).is_empty());
+        prop_assert!(Log::new().delta(&b).is_empty());
+    }
+
+    /// R1 (log): the optimal delta is minimal: dropping any of its entries
+    /// no longer brings the base up, and every c with c ⊔ b = a ⊔ b is at
+    /// least Δ(a, b).
+    #[test]
+    fn log_optimal_delta_is_minimal(
+        a in a_log(),
+        b in a_log(),
+        mask in prop::collection::vec(any::<bool>(), 0..24),
+    ) {
+        let d = a.delta(&b);
+        let target = log_join(&a, &b);
+        for i in 0..d.len() {
+            let mut fewer = d.clone();
+            fewer.remove(i);
+            let mut up = b.clone();
+            up.merge(&fewer);
+            prop_assert_ne!(up, target.clone());
+        }
+        for c in [log_subset(&target, &mask), log_subset(&a, &mask), a.clone(), target.clone()] {
+            if log_join(&c, &b) == target {
+                prop_assert!(log_le(&log_from(&d), &c));
+            }
+        }
+    }
+
+    /// R1 (log): merge reports exactly the inflated entries: merging δ into
+    /// s returns Δ(δ, s), and a duplicate delivery returns nothing.
+    #[test]
+    fn log_merge_reports_exactly_the_inflated_entries(s in a_log(), d in a_log()) {
+        let mut l = s.clone();
+        let mut changed = l.merge(&held(&d));
+        let mut expect = d.delta(&s);
+        changed.sort_by_key(|e| (e.writer, e.seq));
+        expect.sort_by_key(|e| (e.writer, e.seq));
+        prop_assert_eq!(&changed, &expect);
+        prop_assert_eq!(l.clone(), log_join(&s, &d));
+        prop_assert!(l.merge(&held(&d)).is_empty());
+        prop_assert!(l.merge(&changed).is_empty());
+    }
+
+    /// R1 (log): a log delta is folded only on its base: merged into any
+    /// state, no entry is folded before every earlier entry of its writer
+    /// is held; merged into a state s that holds its base b, it folds as
+    /// s ⊔ a does.
+    #[test]
+    fn log_delta_is_folded_only_on_its_base(
+        a in honest_entries(),
+        b in honest_entries(),
+        s in honest_entries(),
+    ) {
+        let (a, b, s) = (log_from(&a), log_from(&b), log_from(&s));
+        let d = a.delta(&b);
+        let mut any = s.clone();
+        any.merge(&d);
+        prop_assert!(folds_without_gaps(&any));
+        let on_base = log_join(&s, &b);
+        let mut up = on_base.clone();
+        up.merge(&d);
+        prop_assert!(folds_without_gaps(&up));
+        let whole = log_join(&on_base, &a);
+        prop_assert_eq!(up.fold(), whole.fold());
     }
 }
 

@@ -110,7 +110,7 @@ let worker = Worker::builder("org.example.greeter")
 | `call_any(function, ...)` | calls one member, this one included, chosen by load |
 | `broadcast(function, ...)` | calls every other member at once |
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
-| `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`; a register also has `compare_and_set` |
+| `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`, and streams the changes to the keys under a prefix with `watch(prefix, cursor)`, served by a replica the runtime library picks and resumed from any replica; a register also has `compare_and_set` |
 | `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
 | `blob(name)` | opens a declared `blob` object, then `put` or `put_reader` (streamed in chunks), `get` (a reader that fetches missing chunks from the replicas), `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`; see [replication.md](replication.md#running-blobs-between-workers) |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member (its addresses, detail, node and health), placement |

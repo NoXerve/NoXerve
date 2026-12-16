@@ -86,6 +86,7 @@ use crate::lend::Lending;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
+use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, Frame, Join, RefusedReason, Stored};
 
 /// Facts about a worker for people and programs, such as its name. The
@@ -1655,6 +1656,35 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Watches the keys of a `map` that start with `prefix` (all of them,
+    /// with an empty prefix): a stream of their changes, from the start or
+    /// from where `from`, a [`Cursor`] of an earlier watch, left off.
+    ///
+    /// The watch is a read-only copy of those keys, kept on this worker and
+    /// served by a replica that the runtime library picks and moves when it
+    /// is gone. Delivery is at least once and applied idempotently: a
+    /// batch holds only what changed the copy, so a change is never
+    /// reported twice, a removal comes as [`Change::Removed`], and a
+    /// value overwritten before it was delivered may never be seen. The
+    /// cursor never goes back; the values it reports may be overwritten or
+    /// removed. A `register` cannot be watched yet: it fails with
+    /// `invalid`, and so does a cursor of another map or prefix.
+    ///
+    /// [`Change::Removed`]: crate::watch::Change::Removed
+    pub fn watch(&self, prefix: &[u8], from: Option<Cursor>) -> Result<Watch, Failure> {
+        let mesh = self.worker.mesh();
+        if mesh.state.kind(&self.name) != Some(StateKind::Map) {
+            return Err(Failure::new(
+                FailureKind::Invalid,
+                format!("[state.{}] is not a map; only a map is watched", self.name),
+            ));
+        }
+        let view = crate::watch::view_of(&self.name, prefix, from)?;
+        Ok(Watch::start(mesh, &self.name, view))
+    }
+}
+
 /// What [`Store::compare_and_set`] did.
 #[derive(Debug)]
 pub enum Swap {
@@ -1667,7 +1697,7 @@ pub enum Swap {
 
 /// A stored value as a reply: callables come back by name, and are invoked
 /// through their owner.
-fn reply_of(stored: Stored) -> Result<Reply, Failure> {
+pub(crate) fn reply_of(stored: Stored) -> Result<Reply, Failure> {
     let handles: Vec<Handle> = stored
         .callables
         .iter()

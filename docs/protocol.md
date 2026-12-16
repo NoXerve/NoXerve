@@ -969,6 +969,9 @@ k = min([workers] replicas, number of members in the view)
 | `{"map-repair": {...}}` | `delta`: entries in the buckets that differ; `digest`: the answerer's digest | `map-delta` with what the answerer lacks, or nothing |
 | `{"map-get": {...}}` | `id`, `key` | `map-got` |
 | `{"map-got": {...}}` | `id`, `entry`: the entry, tombstones included, or null | none |
+| `{"watch-open": {...}}` | `id`: the watch, among the sender's; `prefix` (bytes); `digest`: the digest of the watcher's copy of the keys under `prefix` | `watch-batch` with `synced` true |
+| `{"watch-batch": {...}}` | `id`; `entries`; `synced`: a boolean | none |
+| `{"watch-close": {...}}` | `id` | none |
 | `{"register-request": {...}}` | `key`, `request` | `register-reply`, or nothing (below) |
 | `{"register-reply": {...}}` | `key`, `reply` | none |
 
@@ -983,6 +986,10 @@ BLAKE3-derive-key("noxerve 2026 map entry",
 ```
 
 A worker applies a write to its own copy and sends the delta to the other workers of the key's replica set. Every worker keeps a copy of each declared map; a worker outside a key's replica set reads the key with `map-get` from the replica set, merges the first answer, and falls back to its own copy if none comes within a second. Every 2 seconds, each worker sends the digest of each map to one member chosen at random, so that every copy converges, also after lost deltas and when workers join.
+
+**Map watches.** A watch is identified by the watcher's worker id and its `id`. A worker that receives `watch-open` serves the watch: it answers with the entries of its copy of the map whose keys start with `prefix`, in every bucket where the digest of those entries (computed as above, over them alone) differs from `digest`, with `synced` true. Then, until the watch is closed or expires, whenever an entry under `prefix` strictly changes its copy (a write, a `map-delta`, `map-repair` or `map-got` it merges), it sends that entry to the watcher in a `watch-batch` with `synced` false. A worker MAY drop a watch whose `watch-open` it has not received for 10 seconds. The watcher merges every entry it receives into its own copy, as a replica does, and reports to its program only the entries that changed that copy: a value as a put, a tombstone over a value as a removal. It sends `watch-open` with its digest every second to the worker that serves it, and moves to another when that worker leaves the view or has not answered for 3 seconds.
+
+The watcher's worker chooses the serving worker by placing `prefix` as a key of the map: itself if it is one of the `k` workers placed first, else the first of those it has not left for not answering, else the first such member of the whole ranking. A **cursor** is the CBOR map of `name`, `prefix` and `entries`, the watcher's copy, in the form of entries above; any worker serves it, by its digest.
 
 **Register.** Each key is a register (ABD, section 7 and [replication.md](replication.md#register-leaderless-quorum)) kept by its replica set, with majority quorums. `request` and `reply` carry the messages of the register's state machines:
 

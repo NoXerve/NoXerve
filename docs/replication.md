@@ -66,6 +66,8 @@ A `map` is a delta-state CRDT (conflict-free replicated data type). Any replica 
 
 **Deltas.** A local `put` or `remove` returns a **delta**: a small map with only the changed entry, which the runtime library sends to the other replicas of the set. A delta that is lost is repaired by anti-entropy.
 
+**Optimal deltas.** A map is the join of its entries, and a single entry is the join of nothing smaller, so entries are the units a delta is made of. The optimal delta Δ(a, b) is the set of entries of `a` that `b` lacks or holds with a smaller tag: merged into `b` it gives `a ⊔ b`, and every delta that does so holds at least those entries. Merging a delta returns exactly the entries that changed the replica, so a delta delivered twice returns nothing the second time, and only real changes are passed on to [watches](#watching-state). Entries are independent, so a map delta can be merged into any state, before or after anything else.
+
 **Anti-entropy.** A replica's keys are split into 64 buckets by a hash of the key. A replica's **digest** holds one 128-bit value per bucket: the XOR of the BLAKE3 hashes of the bucket's entries (key, tag and value), kept up to date on every change. Two replicas exchange digests and send each other the entries of the buckets that differ:
 
 ```mermaid
@@ -99,6 +101,8 @@ A `log` is one append-only log per writer. A worker appends only to its own log,
 **Anti-entropy.** A replica's **high-water mark** for a writer is the largest sequence number up to which it holds every entry of that writer. Its digest is the list of its marks, one per writer. Two replicas exchange digests and send each other the entries above the other's marks, as `map` replicas do with buckets.
 
 **The fold.** A reader takes each writer's entries up to its high-water mark and merges them by (time, writer, sequence). The order depends only on which entries are held, never on the order they arrived in, so every replica with the same digest folds the same sequence. A writer's times grow with its sequence numbers, so the fold keeps each writer's own order. An entry appended after its writer received another entry has a larger time, so the fold also keeps that order. Entries beyond a gap are kept but not folded until the gap is filled, so a reader never sees a writer's entry without the ones before it.
+
+**Optimal deltas.** Entries, one per (writer, sequence number), are the units a log delta is made of. The optimal delta Δ(a, b) is the set of entries of `a` that `b` lacks, and merging entries returns exactly those that changed the replica. Unlike a map delta, a log delta has a base: an entry is folded only once every earlier entry of its writer is held, so entries that arrive before the state they follow wait past the gap.
 
 **Writers.** A writer must not reuse a sequence number: its own log must survive a restart, or the writer must come back under a new id.
 
@@ -271,6 +275,50 @@ sequenceDiagram
 
 Between workers, in one process (`crates/noxerve-runtime/tests/blob.rs`): three workers with data directories, one writes a 5 MiB blob, another reads it, the writer stops, and the third reads it from the replica set; a worker that joins after the write is pinned and pulls the blob without reading it; a chunk damaged on a replica's disk is found by its hash when it is read, fetched again from the writer and stored again; a blob pinned by a second holder stays when the writer unpins it, an unpinned blob is removed everywhere after the grace period, and a chunk it shares with a kept blob stays; a worker restarted with its data directory still holds its pinned blobs and gives an unpinned one a new grace period. A unit test sends a blob through a relay, and another checks that a frame waits behind at most a few pieces of a large item.
 
+## Watching state
+
+Code: [`watch`](../crates/noxerve-replication/src/watch.rs) (what a replica serves and how a watcher applies it), [`crates/noxerve-runtime/src/watch.rs`](../crates/noxerve-runtime/src/watch.rs) (watches of a `map` between workers).
+
+A **watch** is a stream of the changes to part of a state object. It is a read-only replica of a **projection** of the state: for a `map`, the entries whose keys start with a prefix (all of them, with an empty prefix). The watcher keeps its own copy of the projection and a **cursor**, asks a replica of the state to serve it, and merges what the replica sends into its copy. A service declares what it watches and from which cursor; the runtime library picks the replica that serves it.
+
+**What travels is a lattice delta.** A replica sends a watcher entries of the state itself, never counts or operations, so repeating, losing, batching or reordering them cannot corrupt the watcher's copy. The watcher reports a change only when an entry strictly changes its copy: an entry it already holds, or one that loses to what it holds, is absorbed and reported as nothing. This is the same rule replicas use among themselves: **merge reports exactly what inflated the state** (runtime primitive [R1](foundations.md#r1-merge)). The watch itself is a service primitive ([primitives.md](primitives.md#shared-state)).
+
+**Delivery is at least once, applied idempotently.** A replica answers the watcher's cursor with what the watcher lacks above it, marked **synced**: once it is applied, the watcher holds everything the replica held of the projection when it answered. Synced never means every replica's writes, which no replica can know without asking every other. After that, the replica passes on every entry that strictly changes its own copy, as it changes. The watcher sends its cursor again every second, which keeps the watch served and repairs anything lost.
+
+**The cursor names writes, never a replica's offsets**, so any replica can serve it: one rebuilt from anti-entropy, or another one after the serving replica stopped. The cursor never goes back; the values it reports may be overwritten or removed.
+
+**Coalescing.** A watcher sees the latest value of each key at each batch, not every value the key ever held. A key written and removed between two batches may yield nothing. A service that needs every version watches a `log`, where nothing coalesces.
+
+```mermaid
+sequenceDiagram
+    participant W as Watcher (its copy, its cursor)
+    participant R as Serving replica
+    participant O as Another replica
+    W->>R: Open(cursor)
+    R-->>W: Batch(what the cursor lacks, synced)
+    Note over R: a write or a merge changes R's copy
+    R-->>W: Batch(the entries that changed it)
+    Note over W: merges; reports only what changed its copy
+    Note over R: R stops
+    W->>O: Open(cursor)
+    O-->>W: Batch(what the cursor lacks, synced)
+```
+
+| Kind | Projection | Cursor | Changes reported | Removals | Below a compaction cut | Status |
+|---|---|---|---|---|---|---|
+| `map` | the keys under a prefix | the watcher's copy of the projection, sent as its digest | `Put(key, value)` for a new or newer value | `Removed(key)`, always, because tombstones are kept | no cut: tombstones are kept for good | run by the runtime library |
+| `log` | the whole log | per writer, the high-water mark of what the watcher has seen, and the cut of its last reset | `Appended(entry)`, each writer's entries in sequence, never past a gap | none: a log only grows | `Reset(snapshot)`, then every entry above the cut | built as a state machine |
+| `register` | one key | the register's tag | the new value | as a value | none | planned |
+| `lease` | the lease | the token | `Held`, `Lost`, `Holder` | none | none | `watch()` on a lease |
+
+**`map`.** The cursor is the watcher's copy of the projection, removals included. To resume, the watcher sends the digest of its copy ([`map`](#map-coordination-free)), and the replica answers with the entries of the buckets where its projection differs. That needs nothing remembered about the watcher and works whatever was lost before, so any replica can serve it at any time. A removal reaches the watcher as a tombstone and is reported as `Removed` if the watcher held a value for the key: deletes are events, never silence. A new watch starts from the empty copy, so its first batch reports every key present.
+
+**`log`.** The cursor is a log digest: per writer, the largest sequence number up to which the watcher has seen every entry. A replica answers with the entries above it. The watcher reports each writer's entries in sequence and keeps an entry that arrives past a gap until the gap is filled, as a replica does. A cursor below the replica's compaction cut gets a **reset**: the snapshot, which replaces everything the watcher has seen, then every entry above the cut, so the watcher's state stays the fold of the whole log. A replica that is behind the watcher for some writer and past its cursor's cut declines to serve it, because its reset would move the cursor back; the watcher asks another replica. Each answer also carries the marks of the replica's cut as **stable**: every replica of the set held the entries up to them when the cut was chosen.
+
+**Which replica serves a `map` watch.** The runtime library places the prefix like a key of the map. The watcher's own worker serves it if it is in that replica set, and otherwise the first live worker of the set does. A watcher moves to the next worker when its serving worker leaves the view or does not answer for 3 seconds. A replica drops a watch that its watcher has not refreshed for 10 seconds. Every worker keeps a copy of each declared map, so the serving worker's copy holds every key, and a key written on another replica set reaches it by delta or by anti-entropy.
+
+**How watches are tested.** Law tests check the optimal deltas and the inflation filter ([foundations.md](foundations.md#r1-merge)). Unit tests check that a watcher reports puts, overwrites and removals once, absorbs a repeated batch, and holds log entries past a gap. Property tests (proptest, 256 cases each) run 2 or 3 replicas through random writes, deliveries reordered, lost and duplicated, anti-entropy, and a watcher that moves between replicas while its batches are lost, repeated and reordered; for the `log` also compaction rounds. After the network heals, the watcher's copy must equal every replica's projection, and the changes it reported must add up to it: for a `map`, its puts and removals give exactly the present keys; for a `log`, each writer's entries arrive in sequence and fold to the replicas' state. A deterministic run checks that compaction happened and that resets were sent; unit tests check that a watcher below the cut gets the snapshot and the entries above it, and that a replica behind the watcher declines. In the runtime library, three workers run a watch on one worker served by another, see puts and removals made on the other two, keep every key's final value when the serving worker stops, and resume from a stored cursor on another worker with only what came after it.
+
 ## `register`: leaderless quorum
 
 Code: [`register`](../crates/noxerve-replication/src/register.rs).
@@ -439,6 +487,14 @@ These are the messages the state machines exchange today. They are provisional: 
 | `Digest` | the sender's digest | `Repair`, or none if the digests are equal |
 | `Repair` | the entries in differing buckets, and the answerer's digest | `Delta` with what the answerer lacks, or none |
 
+`map` watches, between a watcher and the replica that serves it ([protocol.md, section 9.5](protocol.md#95-replicated-state)):
+
+| Message | Carries | Answer |
+|---|---|---|
+| `WatchOpen` | the watch's id, the prefix, the digest of the watcher's copy | `WatchBatch`, synced |
+| `WatchBatch` | the watch's id, entries, whether it answers a `WatchOpen` | none |
+| `WatchClose` | the watch's id | none |
+
 `register`, from a client operation to a replica (`Request`) and back (`Reply`):
 
 | Request | Carries | Reply |
@@ -508,7 +564,7 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 - **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
 - **`lease`:** unit tests for every rule above. A property test sends a voter random pre-votes, grants, renewals and releases, with restarts and waits in between, and checks that it never promises the lease to a member while its promise to another is live, never lowers its token or version, and changes nothing on a pre-vote. A deterministic simulation runs 3 or 5 voters and 2 or 4 candidates for 120 simulated seconds per run (60 seeded runs) with a lease of 1 s and a margin of 50 ms: 10% message loss, 3% duplication, per-link delays of 0.2 to 5 ms or, on 30% of links, 20 to 150 ms, 3% of messages delayed up to 400 ms, members and links cut off for 0.3 to 3 s, crashes about every 15 s per member with 1 ms to 3 s of downtime, clock rates within ±2% of real time that change at every restart, and holders that hand over or release at random. The checker works in real time, which no member can read: no two tenures may overlap, tokens must grow from tenure to tenure, and every moment a candidate says it holds the lease must fall in its tenure. The same simulation with a margin too small for the drift (0.5% against ±8%) finds overlaps.
 - **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; a release lets the next contender in sooner than an expiry; a handover reaches the named worker within milliseconds; a holder whose worker stops is replaced once the voters' promises run out. Workers restarted with their data directories keep their pinned set, refuse grants for one lease period, then grant a token newer than any before; workers without one refuse as restarting. `examples/lease` runs three processes, kills the holder, and checks from the times they print that a new holder appears within the lease plus 3 s, under a larger token, with no overlap.
-- **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, hybrid logical clocks grow strictly, and `freshest` is invariant under permutation; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
+- **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; for `map` and `log`, the optimal delta brings its base up to the join, is minimal, and is empty between equal states, merge returns exactly the entries that inflated the state so that a duplicate delivery returns nothing, a `map` delta needs no base, and a `log` entry is folded only on its base; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, hybrid logical clocks grow strictly, and `freshest` is invariant under permutation; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients doing reads, writes and compare-and-sets, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers with compare-and-set (a Wing and Gong search), where an operation that failed may or may not have taken effect. With a majority down, no operation completes. `spec/vectors/register.json` fixes a replica's answers.
 
 ## Planned
@@ -516,6 +572,7 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 - **Running `log` in the runtime library:** carrying its messages between workers, compaction rounds, and storing each writer's log and clock.
 - **`blob` in the WIT:** a resource with streams for writes and reads, for hosted components.
 - **Moving a blob whose holders' workers are all gone:** such a blob stays on the replicas that pinned it, and reads find it there and on the next workers in the ranking; nothing pins it on workers that join its replica set later.
+- **Watches, next steps:** per-writer dots `(writer, sequence)` on every `map` write and a causal context (a version vector plus the dots past its gaps) carried in deltas and anti-entropy, so that a `map` cursor becomes a version vector and a resume sends exactly the entries the cursor lacks; `Stable` for a `map`, over a replica set agreed in a quorum register, which also allows dropping tombstones once every replica holds them, with a reset for a watcher below that horizon; `log` and `register` watches between workers; a retention mark that a `log` watcher holds on its serving replica with a lease-bounded lifetime, taken by the compaction holder as one more lower bound for the cut; watches of derived views, for a feed over the whole of a large map; handlers that receive net changes (a value replaced comes as the old value out and the new one in), and watches in the WIT and the SDK.
 - **Moving a lease's voter set:** today the set stays pinned while workers come and go. Moving it safely needs the old set's majority to hand over to the new one, for example through the holder, which already acts alone.
 - **`log` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
 - **Compaction without every replica:** today a compaction round waits for every replica of the log, so one unreachable replica pauses compaction (never appends).
