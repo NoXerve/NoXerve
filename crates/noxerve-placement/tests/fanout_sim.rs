@@ -10,9 +10,8 @@
 //!   for 1 µs;
 //! - 5% of the members crash at random times during the first 40 ms of the
 //!   broadcast, while the first copies are in flight. Membership removes them
-//!   from the view 17.6 s later (the detection time measured by the
-//!   membership simulator at 1,000 members).
-//!
+//!   from the view 11.2 s later (the detection time measured by the
+//!   membership simulator at 1,000 members, 11.2 rounds of 1 s);
 //! - each member's driver ticks its relay every 25 ms, at a phase of its
 //!   own, while the relay has anything to do.
 //!
@@ -33,7 +32,7 @@ const DATA_TX_US: u64 = 524;
 const CONTROL_TX_US: u64 = 1;
 const LATENCY_US: (u64, u64) = (1_000, 20_000);
 const CRASH_WINDOW_US: u64 = 40_000;
-const DETECTION_US: u64 = 17_600_000;
+const DETECTION_US: u64 = 11_200_000;
 const LIMIT_US: u64 = 120_000_000;
 const TICK_US: u64 = 25_000;
 

@@ -1,10 +1,8 @@
 //! Delivery and repair for broadcasts, as a sans-IO state machine.
 //!
 //! A [`Relay`] runs in every member. It pushes each message down the
-//! message's [broadcast tree](super), and repairs what the tree loses, in
-//! the style of Bimodal Multicast (Birman et al., 1999) and Plumtree
-//! (Leitão, Pereira and Rodrigues, 2007): the tree is the fast path, gossip
-//! is the safety net.
+//! message's [broadcast tree](super), and repairs what the tree loses:
+//! the tree is the fast path, gossip is the safety net.
 //!
 //! - **Push.** The sender numbers its messages `1, 2, 3...` and sends each to
 //!   its children in the tree for `(sender, seq)`; the sequence number is the

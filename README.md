@@ -285,7 +285,7 @@ event: failed 9076053794273897316
 event: 2 worker(s) in view
 ```
 
-A killed worker leaves every view within a bound that grows with the logarithm of the group's size, at most 10 seconds for three workers, and the others keep serving. The end-to-end test in [`examples/host-wasm/tests`](examples/host-wasm/tests/three_hosts.rs) drives the same three processes through the client library: every worker sees three peers, a session opened on one worker records a visitor that another reads from the replicated map, a call with a key runs on the worker placement picks, and a callable lent by one worker is invoked through another.
+A killed worker leaves every view within a number of membership rounds that grows with the logarithm of the group's size, at most 12 rounds (12 seconds at the default pace) for three workers, and the others keep serving. The end-to-end test in [`examples/host-wasm/tests`](examples/host-wasm/tests/three_hosts.rs) drives the same three processes through the client library: every worker sees three peers, a session opened on one worker records a visitor that another reads from the replicated map, a call with a key runs on the worker placement picks, and a callable lent by one worker is invoked through another.
 
 `cargo noxerve place` shows which workers placement picks for a key, here the two that hold the key `bob` among the three workers above:
 
