@@ -40,6 +40,8 @@ A **node** is a machine. A **worker** is one running instance of a service, in i
 
 A worker's peer key is an Ed25519 key pair (RFC 8032). Each worker process MUST have its own peer key. The public key is the 32-byte encoding of RFC 8032, section 5.1.5.
 
+A verifier MUST verify the Ed25519 signatures that this specification has it check itself, by peer keys and by the keys of section 8, by these **strict rules**: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation. A key of small order belongs to no one: with `R` of small order and `S = 0`, the check of RFC 8032 accepts a signature by it for about one message in four, so without these rules anyone could complete a handshake under such a key (vector `net.json`, `unix.small_order_key`). A key that a worker generates is never of small order.
+
 Storing the key is local to a node and not part of the protocol. The reference implementation stores it as a PKCS#8 document (RFC 5958, RFC 8410) in PEM form with the label `PRIVATE KEY`, with file permissions `0600` on Unix; it reads PKCS#8 v1 and v2, PEM or DER.
 
 ### 2.2 Peer ID
@@ -133,7 +135,7 @@ The certificate MUST be self-signed with the worker's peer key:
 
 1. `subjectPublicKeyInfo.algorithm` is id-Ed25519 (OID 1.3.101.112, RFC 8410), and the subject public key is the worker's 32-byte Ed25519 public key;
 2. `signatureAlgorithm` is id-Ed25519;
-3. `signatureValue` is a valid Ed25519 signature over the DER bytes of `tbsCertificate`, made with that same key.
+3. `signatureValue` is a valid Ed25519 signature over the DER bytes of `tbsCertificate`, made with that same key, under the strict rules of section 2.1, which refuse a key of small order.
 
 A verifier MUST check these three conditions, MUST refuse a certificate whose DER encoding has trailing bytes, and MUST NOT check anything else in the certificate: names, validity dates, extensions and key usage are ignored, and there is no certificate authority. The peer's ID is then `BLAKE3(subject public key)` (section 2.2). TLS 1.3's `CertificateVerify` proves that the peer holds the private key.
 
@@ -252,13 +254,13 @@ Each challenge MUST be 32 bytes from a cryptographically secure random source, f
 The connecting side, after reading message 2:
 
 1. MUST check that the header is `"NXU1"`;
-2. MUST verify `sig_A` over `T_A` with `A_pub`;
+2. MUST verify `sig_A` over `T_A` with `A_pub`, by the strict rules of section 2.1;
 3. derives the accepting side's peer ID `BLAKE3(A_pub)`; if it named an expected peer ID, the two MUST be equal;
 4. asks its admission hook about that peer ID.
 
 If any step fails, it MUST close the socket without sending message 3. Otherwise it sends message 3 and reads message 4. A status of `0x00` establishes the connection; `0x01` means it was not admitted; any other value is a protocol error. In both error cases it MUST close the socket.
 
-The accepting side, after reading message 1, MUST check the header and close the socket if it is not `"NXU1"`. After reading message 3, it MUST verify `sig_C` over `T_C` with `C_pub` and close the socket without sending message 4 if the signature is invalid. It then derives `BLAKE3(C_pub)`, asks its admission hook, and sends `0x00` (the connection is established) or `0x01` (followed by closing the socket).
+The accepting side, after reading message 1, MUST check the header and close the socket if it is not `"NXU1"`. After reading message 3, it MUST verify `sig_C` over `T_C` with `C_pub`, by the strict rules of section 2.1, and close the socket without sending message 4 if the signature is invalid. It then derives `BLAKE3(C_pub)`, asks its admission hook, and sends `0x00` (the connection is established) or `0x01` (followed by closing the socket).
 
 The whole handshake MUST complete within a timeout; the reference implementation uses 10 seconds on both sides.
 
@@ -829,7 +831,7 @@ L_S = "noxerve package v1: signature"    (29 bytes)
 
 The label keeps a package signature from being taken for any other signature by the same key, such as a transcript of section 4.3.2 signed with a peer key.
 
-A verifier MUST verify Ed25519 signatures of this section and of section 8.9 by these strict rules: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation.
+A verifier MUST verify Ed25519 signatures of this section and of section 8.9 by the strict rules of section 2.1.
 
 **Why the digest is signed.** The signature covers the digest of the tar stream, not the compressed file, so it holds for every compression of the same contents and every implementation can check it from section 8.2 alone. The signature file names the publisher's whole public key, so a verifier looks the key up instead of trying candidates, and two keys never share a name.
 

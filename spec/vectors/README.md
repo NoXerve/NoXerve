@@ -4,7 +4,7 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 
 | File | Specification | Covers |
 |---|---|---|
-| [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes, stream limits), the parameters of a relayed link's end-to-end session (ALPN, stream header, chunk size), the Unix-socket handshake byte by byte with fixed keys and challenges, link addresses |
+| [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes, stream limits), the parameters of a relayed link's end-to-end session (ALPN, stream header, chunk size), the Unix-socket handshake byte by byte with fixed keys and challenges, a message 2 under a key of small order that a verifier must refuse, link addresses |
 | [`datatype.json`](datatype.json) | section 5 | NoxDataType payloads: every kind, nested and repeated callables, map key order, float widths; decoding of non-canonical and invalid inputs; dangling callable indices |
 | [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
 | [`fencing.json`](fencing.json) | section 7 | stamp order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
