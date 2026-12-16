@@ -85,6 +85,10 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **State.** A replicated object a service declares (under `[state.<name>]` in a manifest, or with the runtime library's builder) and opens by name. Its `kind` (`map`, `register`, `log`, `lease`, later `blob`, `counter`, `set`, `queue`) picks the weakest coordination that is correct for it. Values may contain callables. See [replication.md](replication.md).
 
+**Watch.** A stream of the changes to part of a state object, such as the keys of a `map` under a prefix. A watch is a read-only replica of that part: it keeps its own copy, a replica of the state chosen by the runtime library serves it, and it reports only what changed its copy, so a change delivered twice is reported once. Removals arrive as events. See [replication.md](replication.md#watching-state).
+
+**Cursor.** Where a watch resumes. It names writes, never a position on one replica, so any replica can serve it, and a program may store it and resume after a restart. A cursor never goes back; the values a watch reports may be overwritten or removed.
+
 **Coordination ladder.** The four forms of agreement, weakest first: computed, coordination-free (CRDTs), leaderless quorum, leaderless consensus. The protocol always uses the weakest that is correct. See [zero-center.md](zero-center.md).
 
 **Fencing token.** A stamp carried by every lease and lock, larger for every grant. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
