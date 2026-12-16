@@ -53,6 +53,7 @@ Addresses name their link explicitly. The program gives the runtime library link
 
 ```rust
 Worker::builder("org.example.greeter")
+    .admit(admit)
     .listen("quic://[::]:43100")
     .advertise("quic://[2001:db8::11]:43100")
     .listen("unix:///run/greeter.sock")
@@ -67,6 +68,7 @@ Two members of a group do not always share a link: one is behind a NAT, one is a
 
 - **What it needs from the links.** Nothing more than frames to a neighbour. A relay passes the bytes of a stream from one of its links to another; each hop may be a different driver: today QUIC or a Unix socket, and later, for example, a serial line from the relay to a device.
 - **End to end.** The two ends run TLS 1.3 inside the stream, with the same self-signed Ed25519 certificates and peer checks as the QUIC link, so the result is encrypted and authenticated end to end whatever the hops provide. The relays see ciphertext and the routing fields only. Admission stays with the two ends.
+- **Bounded buffers.** On each hop, the receiver of a stream's bytes grants the sender credit, a window at a time. A relay holds at most a window for each direction of each stream it passes on, and accepts a stream only while both windows fit in its total (128 KiB and 64 MiB by default, `WorkerBuilder::relay_limits`). A fast sender behind a slow hop waits for credit; a sender that ignores its credit loses the stream.
 - **Choosing a relay.** Each member lists in its membership metadata up to three members that hold a direct link to it. A member that cannot link to another ranks candidate relays by a rendezvous score keyed by the destination, the listed ones first, and tries them in that order. At most two relays sit on a path.
 - **Invisible to services.** A service names a function, a key or a member of its group, never a path. Calls, callables, sessions, state and membership use a relayed link as they use a direct one.
 
@@ -96,10 +98,10 @@ The frames and rules are in [protocol.md](protocol.md), sections 4.4 and 9.8.
 - A **`Link`** is a driver. It declares its `LinkProperties` (the table above), can `listen(addr)`, and can `connect(addr, expected_peer)`.
 - A **`Listener`** `accept()`s connections. Handshakes run in the background, so a slow or failing peer does not hold up others.
 - A **`Connection`** carries frames both ways: `send(frame)`, `recv()` (which returns nothing once the peer has closed), `peer_id()` and `close()`. Frames arrive whole and in order. A frame above the link's maximum is refused: by the sender before anything is sent, and by the receiver before it reads the frame, after which the connection is unusable. The default maximum is 1 MiB.
-- A **`RelaySession`** runs the session of a relayed link over a **`Carrier`**, anything that delivers chunks of bytes in order (the runtime library's relayed streams), and gives a `Connection` like any driver's: reliable, ordered, encrypted and authenticated end to end.
+- A **`RelaySession`** runs the session of a relayed link over a **`Carrier`**, anything that delivers chunks of bytes in order (the runtime library's relayed streams), and gives a `Connection` like any driver's: reliable, ordered, encrypted and authenticated end to end. A carrier with flow control holds back what it may not pass on yet, and the session waits for it (`ready`) before each frame.
 - A **`LinkAddr`** is a link-qualified address: `quic://host:port` (IPv6 in brackets, as in `quic://[::1]:43100`), `unix:///absolute/path` or `shm:///absolute/path`.
 
-Every connection is authenticated, whatever the driver: `peer_id()` is the ID the other side proved it holds the peer key for. With `expected_peer`, `connect` fails unless the peer has that ID. After a peer is authenticated, in either direction, the driver asks an **admission hook** whether to accept it. Today the hook admits every authenticated peer; admission credentials and the membership view will plug in there.
+Every connection is authenticated, whatever the driver: `peer_id()` is the ID the other side proved it holds the peer key for. Only once the peer has proved its key, in either direction, does the driver look at its ID: with `expected_peer`, `connect` fails unless the peer has that ID, and the driver asks an **admission hook** whether to accept it. The hook is a filter on peer IDs; the runtime library leaves it open and decides on the hello that follows, with the program's admission decision, which every worker must have.
 
 ### Peer keys and peer IDs
 
@@ -109,15 +111,15 @@ A worker's peer key is an Ed25519 key pair. Its peer ID is the BLAKE3 hash of th
 
 The QUIC driver uses quinn and rustls, with TLS 1.3 only. Each side presents a self-signed certificate made from its peer key. There is no certificate authority: both sides' verifiers accept any well-formed, self-signed Ed25519 certificate, check its signature, and derive the peer ID from its public key, so the certificate only carries the key. TLS 1.3 proves that the peer holds the private key, and gives forward secrecy and authenticated encryption. This is mutual TLS with the peer ID pinned when the caller names one.
 
-A connection uses one bidirectional QUIC stream. Each side first writes a 4-byte stream header; then every frame is a 4-byte big-endian length followed by the frame. The connecting side waits for the accepting side's header, so `connect` returns only once the accepting side has authenticated and admitted it.
+A connection uses one bidirectional QUIC stream, and the transport parameters allow no other: the accepting side lets the connecting side open that one stream, and neither side may open a unidirectional one. Each side first writes a 4-byte stream header; then every frame is a 4-byte big-endian length followed by the frame. The connecting side waits for the accepting side's header, so `connect` returns only once the accepting side has authenticated and admitted it. A side that refuses its peer closes the connection with application error code 2.
 
 ```mermaid
 sequenceDiagram
     participant C as connecting worker
     participant A as accepting worker
-    C->>A: QUIC + TLS 1.3 handshake, both present self-signed Ed25519 certificates
-    Note over C: checks A's certificate, derives A's peer ID,<br/>compares it with the expected peer, asks admission
-    Note over A: checks C's certificate, derives C's peer ID,<br/>asks admission
+    C->>A: QUIC + TLS 1.3 handshake, both present self-signed Ed25519 certificates and prove their keys
+    Note over C: once the handshake has completed: derives A's peer ID,<br/>compares it with the expected peer, asks admission
+    Note over A: once the handshake has completed: derives C's peer ID,<br/>asks admission
     C->>A: opens the frame stream, writes the stream header
     A->>C: writes the stream header
     Note over C,A: connected: length-prefixed frames both ways

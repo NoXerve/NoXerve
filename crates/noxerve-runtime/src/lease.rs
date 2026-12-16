@@ -11,6 +11,7 @@
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let worker = Worker::builder("org.example.jobs")
+//!     .admit_any() // for a closed network; see WorkerBuilder::admit
 //!     .key_file("jobs.key")
 //!     .data_dir("jobs-data")
 //!     .lease("scheduler")

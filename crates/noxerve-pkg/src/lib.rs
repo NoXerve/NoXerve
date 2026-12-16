@@ -20,8 +20,10 @@
 #![forbid(unsafe_code)]
 
 pub mod component;
+pub mod describe;
 
 pub use component::Interfaces as ComponentInterfaces;
+pub use describe::Description;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +36,8 @@ pub const MANIFEST: &str = "manifest.toml";
 pub const EXTENSION: &str = ".nox";
 /// The WIT world services are built against.
 pub const DEFAULT_WORLD: &str = "noxerve:platform/service-worker@0.1.0";
+/// The WIT world kernel-mode services are built against.
+pub const KERNEL_WORLD: &str = "noxerve:platform/kernel-worker@0.1.0";
 
 /// `manifest.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -82,12 +86,48 @@ pub struct Service {
     #[serde(default)]
     pub description: String,
     /// The WIT world the component implements: usually the service's own
-    /// world, which includes `noxerve:platform/service-worker`.
+    /// world, which includes `noxerve:platform/service-worker`, or
+    /// `noxerve:platform/kernel-worker` in kernel mode.
     #[serde(default = "default_world")]
     pub world: String,
     /// Path of the component inside the package.
     #[serde(default = "default_component")]
     pub component: String,
+    /// The mode the service asks to run in. Only a kernel-mode service may
+    /// import the kernel interfaces, and only once its host grants it
+    /// kernel mode; the package asks, it never grants.
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+/// `[service] mode`: which platform interfaces a hosted service may import.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// The user world, `noxerve:platform/service-worker`: the service's own
+    /// group, state and interfaces, and the interfaces it imports.
+    #[default]
+    User,
+    /// The kernel world, `noxerve:platform/kernel-worker`: the user world
+    /// plus the kernel interfaces, which reach across services. Its host
+    /// links them only when the host program grants kernel mode.
+    Kernel,
+}
+
+impl Mode {
+    /// The mode's name in the manifest: `user` or `kernel`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::User => "user",
+            Mode::Kernel => "kernel",
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 fn default_world() -> String {
@@ -329,14 +369,10 @@ pub struct Capabilities {
     /// Outbound network destinations outside NoXerve (`host:port`).
     #[serde(default)]
     pub network: Vec<String>,
-    /// Privileged: spawn host processes (needed by a NoxCommand-style shell
-    /// service). Requires operator approval at install time.
+    /// Privileged: start processes on the node. Requires operator approval
+    /// at install time.
     #[serde(default)]
     pub process: bool,
-    /// Privileged: administer services (install, start and stop services,
-    /// describe and call any service). Needed by NoxShell.
-    #[serde(default)]
-    pub admin: bool,
 }
 
 /// `[workers]`.
@@ -627,6 +663,8 @@ fn safe_relative(path: &str) -> Result<(), Error> {
 /// What [`inspect`] finds in a package.
 #[derive(Clone, Debug)]
 pub struct Inspection {
+    /// What the service exports, with its types and laws.
+    pub description: Description,
     /// The parsed manifest.
     pub manifest: Manifest,
     /// Every file in the archive, sorted.
@@ -727,7 +765,9 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
         .ok_or_else(|| Error::MissingComponent(manifest.service.component.clone()))?;
     let interfaces = ComponentInterfaces::of_component(component)?;
     interfaces.check(&manifest)?;
+    let description = Description::of_component(component, &manifest, &digest)?;
     Ok(Inspection {
+        description,
         manifest,
         files,
         digest,
@@ -739,17 +779,34 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
 pub fn unpack(package: &Path, dest: &Path) -> Result<Inspection, Error> {
     let inspection = inspect(package)?;
     let bytes = std::fs::read(package)?;
-    let mut archive = tar::Archive::new(zstd::Decoder::new(bytes.as_slice())?);
+    unpack_tar(zstd::Decoder::new(bytes.as_slice())?, dest)?;
+    Ok(inspection)
+}
+
+/// Unpacks the tar stream of a package (section 8.2 of the protocol) into
+/// `dest`. It writes files and folders only, inside `dest`: it refuses an
+/// entry whose path escapes `dest`, and a link, device or any other kind of
+/// entry, which a package never holds. [`unpack`] checks the package first,
+/// then calls this.
+pub fn unpack_tar(tar: impl std::io::Read, dest: &Path) -> Result<(), Error> {
+    let mut archive = tar::Archive::new(tar);
     std::fs::create_dir_all(dest)?;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(Error::UnsafePath(format!(
+                "{}: a {kind:?} entry, where a package holds only files",
+                entry.path()?.to_string_lossy()
+            )));
+        }
         if !entry.unpack_in(dest)? {
             return Err(Error::UnsafePath(
                 entry.path()?.to_string_lossy().into_owned(),
             ));
         }
     }
-    Ok(inspection)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -818,6 +875,53 @@ world service-using-other {
 world bare {
     export greet;
 }
+
+world kernel-service {
+    include noxerve:platform/kernel-worker@0.1.0;
+    export greet;
+}
+
+/// Shapes, colors and sessions.
+interface rich {
+    use noxerve:platform/types@0.1.0.{callable};
+
+    /// Who answered.
+    record info {
+        worker: u64,
+        peers: list<u64>,
+        note: option<string>,
+    }
+
+    variant shape {
+        none,
+        circle(f64),
+        named(string),
+    }
+
+    enum color { red, green }
+
+    flags perms { read, write }
+
+    type id = u32;
+
+    /// Says who answered.
+    whoami: func() -> info;
+    paint: func(c: color, p: perms, s: shape) -> result<tuple<u8, s64>, string>;
+    greeter: func(id: id) -> callable;
+    take: func(cb: callable, data: list<u8>) -> result<_, string>;
+
+    resource session {
+        constructor(name: string);
+        greet: func() -> string;
+        merge: static func(a: borrow<session>, b: session) -> session;
+    }
+    open: func(name: string) -> result<session, string>;
+}
+
+world rich-service {
+    include noxerve:platform/service-worker@0.1.0;
+    export rich;
+}
 "#;
 
     /// Builds a component for one of the worlds in `TEST_WIT`, against the
@@ -865,7 +969,8 @@ world bare {
         let m = Manifest::parse(MANIFEST_TEXT).unwrap();
         assert_eq!(m.service.component, "service.wasm");
         assert_eq!(m.limits.memory_mb, 64);
-        assert!(!m.capabilities.process && !m.capabilities.admin);
+        assert!(!m.capabilities.process);
+        assert_eq!(m.service.mode, Mode::User);
         assert_eq!(m.state["greetings"].kind, StateKind::Counter);
         assert_eq!(m.state["rooms"].key.as_deref(), Some("room-id"));
         assert_eq!(m.storage.data, Some(Space { size_mb: 16 }));
@@ -1043,6 +1148,280 @@ world bare {
     }
 
     #[test]
+    fn only_kernel_mode_imports_kernel_interfaces() {
+        let out = tempfile::tempdir().unwrap();
+        let i = ComponentInterfaces::of_component(&component("kernel-service")).unwrap();
+        for k in component::KERNEL_IMPORTS {
+            assert!(
+                i.imports.contains(&format!("noxerve:platform/{k}@0.1.0")),
+                "{k} in {:?}",
+                i.imports
+            );
+        }
+
+        // In user mode, the default, packing refuses it and names each
+        // kernel interface.
+        let err = pack(source(MANIFEST_TEXT, "kernel-service").path(), out.path()).unwrap_err();
+        for k in component::KERNEL_IMPORTS {
+            assert!(
+                err.to_string().contains(&format!(
+                    "imports `noxerve:platform/{k}@0.1.0`, a kernel interface, without kernel mode"
+                )),
+                "{err}"
+            );
+        }
+
+        // Declared, it packs, and reads back in kernel mode.
+        let kernel = MANIFEST_TEXT.replace(
+            "world = \"test:hello/service@0.1.0\"",
+            "world = \"test:hello/kernel-service@0.1.0\"\nmode = \"kernel\"",
+        );
+        let pkg = pack(source(&kernel, "kernel-service").path(), out.path()).unwrap();
+        let info = inspect(&pkg).unwrap();
+        assert_eq!(info.manifest.service.mode, Mode::Kernel);
+        assert_eq!(info.description.mode, Some(Mode::Kernel));
+
+        // A user-mode component may still run in a kernel-mode package.
+        pack(source(&kernel, "service").path(), out.path()).unwrap();
+
+        // A package whose manifest was changed after packing is refused
+        // when read, so a host never installs it.
+        let tampered = out.path().join("tampered.nox");
+        write_package(
+            &tampered,
+            &[
+                (MANIFEST, MANIFEST_TEXT.as_bytes().to_vec()),
+                ("service.wasm", component("kernel-service")),
+            ],
+        );
+        let err = inspect(&tampered).unwrap_err();
+        assert!(err.to_string().contains("a kernel interface"), "{err}");
+        let dest = tempfile::tempdir().unwrap();
+        assert!(unpack(&tampered, dest.path()).is_err());
+    }
+
+    #[test]
+    fn modes_parse() {
+        let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n";
+        assert_eq!(Manifest::parse(base).unwrap().service.mode, Mode::User);
+        for (text, mode) in [("user", Mode::User), ("kernel", Mode::Kernel)] {
+            let m = Manifest::parse(&format!("{base}mode = \"{text}\"\n")).unwrap();
+            assert_eq!(m.service.mode, mode);
+            assert_eq!(mode.as_str(), text);
+        }
+        assert!(Manifest::parse(&format!("{base}mode = \"root\"\n")).is_err());
+        // Kernel mode is a mode, not a capability.
+        assert!(Manifest::parse(&format!("{base}[capabilities]\nadmin = true\n")).is_err());
+    }
+
+    /// The kernel interfaces are exactly what the kernel world imports
+    /// beyond the user world, and the user imports what the user world
+    /// imports.
+    #[test]
+    fn kernel_interfaces_match_the_wit() {
+        let mut resolve = wit_parser::Resolve::default();
+        let (pkg, _) = resolve
+            .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
+            .unwrap();
+        let imports = |world: &str| -> std::collections::BTreeSet<String> {
+            let w = resolve.select_world(&[pkg], Some(world)).unwrap();
+            resolve.worlds[w]
+                .imports
+                .values()
+                .filter_map(|item| match item {
+                    wit_parser::WorldItem::Interface { id, .. } => resolve.id_of(*id),
+                    _ => None,
+                })
+                .map(|n| component::platform_interface(&n).unwrap().to_string())
+                .collect()
+        };
+        let user = imports("service-worker");
+        let kernel = imports("kernel-worker");
+        let expected_user: std::collections::BTreeSet<String> = component::USER_IMPORTS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(user, expected_user);
+        let only_kernel: std::collections::BTreeSet<String> =
+            kernel.difference(&user).cloned().collect();
+        let expected_kernel: std::collections::BTreeSet<String> = component::KERNEL_IMPORTS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(only_kernel, expected_kernel);
+        assert!(component::is_kernel_interface(
+            "noxerve:platform/dynamic@0.1.0"
+        ));
+        assert!(!component::is_kernel_interface(
+            "noxerve:platform/peer@0.1.0"
+        ));
+        assert!(!component::is_kernel_interface("example:x/dynamic@0.1.0"));
+    }
+
+    #[test]
+    fn describes_a_component() {
+        use describe::{Ty, TypeKind};
+        let manifest = Manifest::parse(
+            "[service]\nid = \"org.example.rich\"\nname = \"Rich\"\nversion = \"2.0.0\"\n\
+             [interfaces]\nexports = [\"test:hello/rich@0.1.0\"]\n[laws]\n\
+             \"test:hello/rich@0.1.0#whoami\" = \"read-only\"\n\
+             \"test:hello/rich@0.1.0#take\" = { law = \"once\", effect-key = \"data\" }\n",
+        )
+        .unwrap();
+        let d = Description::of_component(&component("rich-service"), &manifest, "abc").unwrap();
+        assert_eq!(
+            (d.service.as_str(), d.version.as_str(), d.digest.as_str()),
+            ("org.example.rich", "2.0.0", "abc")
+        );
+        assert_eq!(d.mode, Some(Mode::User));
+        assert_eq!(d.interfaces.len(), 1, "the platform is left out");
+        let rich = &d.interfaces[0];
+        assert_eq!(rich.name, "test:hello/rich@0.1.0");
+        assert_eq!(rich.short_name(), "rich");
+        // Doc comments travel only in components that embed them.
+        assert!(rich.wit.contains("interface rich {"), "{}", rich.wit);
+        assert!(rich.wit.contains("record info {"), "{}", rich.wit);
+
+        let (_, whoami) = d.function("rich.whoami").unwrap();
+        assert_eq!(whoami.law, Some(Law::ReadOnly));
+        assert_eq!(whoami.params, Some(vec![]));
+        let info = "test:hello/rich@0.1.0#info";
+        assert_eq!(whoami.result, Some(Ty::Named(info.into())));
+        assert_eq!(
+            d.types[info].kind,
+            TypeKind::Record(vec![
+                ("worker".into(), Ty::U64),
+                ("peers".into(), Ty::List(Box::new(Ty::U64))),
+                ("note".into(), Ty::Option(Box::new(Ty::String))),
+            ])
+        );
+
+        // By the interface's full name too.
+        let (_, paint) = d.function("test:hello/rich@0.1.0.paint").unwrap();
+        assert_eq!(paint.law, None);
+        let params = paint.params.as_ref().unwrap();
+        assert_eq!(
+            params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["c", "p", "s"]
+        );
+        assert_eq!(
+            d.types["test:hello/rich@0.1.0#color"].kind,
+            TypeKind::Enum(vec!["red".into(), "green".into()])
+        );
+        assert_eq!(
+            d.types["test:hello/rich@0.1.0#perms"].kind,
+            TypeKind::Flags(vec!["read".into(), "write".into()])
+        );
+        assert_eq!(
+            d.types["test:hello/rich@0.1.0#shape"].kind,
+            TypeKind::Variant(vec![
+                ("none".into(), None),
+                ("circle".into(), Some(Ty::F64)),
+                ("named".into(), Some(Ty::String)),
+            ])
+        );
+        assert_eq!(
+            paint.result,
+            Some(Ty::Result(
+                Some(Box::new(Ty::Tuple(vec![Ty::U8, Ty::S64]))),
+                Some(Box::new(Ty::String))
+            ))
+        );
+
+        // The platform's callable is its own kind; an alias is kept.
+        let (_, greeter) = d.function("rich.greeter").unwrap();
+        assert_eq!(greeter.result, Some(Ty::Callable));
+        assert_eq!(
+            greeter.params.as_ref().unwrap()[0].ty,
+            Ty::Named("test:hello/rich@0.1.0#id".into())
+        );
+        assert_eq!(
+            d.types["test:hello/rich@0.1.0#id"].kind,
+            TypeKind::Alias(Ty::U32)
+        );
+        let (_, take) = d.function("rich.take").unwrap();
+        assert_eq!(take.law, Some(Law::Once));
+        assert_eq!(take.effect_key.as_deref(), Some("data"));
+        assert_eq!(take.params.as_ref().unwrap()[0].ty, Ty::Callable);
+        assert_eq!(
+            take.result,
+            Some(Ty::Result(None, Some(Box::new(Ty::String))))
+        );
+
+        // Resources: the type, and its functions by their Component Model
+        // names.
+        let session = "test:hello/rich@0.1.0#session";
+        assert_eq!(d.types[session].kind, TypeKind::Resource);
+        let (_, ctor) = d.function("rich.[constructor]session").unwrap();
+        assert_eq!(ctor.result, Some(Ty::Own(session.into())));
+        let (_, greet) = d.function("rich.[method]session.greet").unwrap();
+        assert_eq!(
+            greet.params.as_ref().unwrap()[0].ty,
+            Ty::Borrow(session.into())
+        );
+        let (_, merge) = d.function("rich.[static]session.merge").unwrap();
+        assert_eq!(
+            merge
+                .params
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.ty.clone())
+                .collect::<Vec<_>>(),
+            [Ty::Borrow(session.into()), Ty::Own(session.into())]
+        );
+        let (_, open) = d.function("rich.open").unwrap();
+        assert_eq!(
+            open.result,
+            Some(Ty::Result(
+                Some(Box::new(Ty::Own(session.into()))),
+                Some(Box::new(Ty::String))
+            ))
+        );
+        assert!(d.function("rich.nope").is_none());
+        assert!(d.function("other.whoami").is_none());
+
+        // The value form reads back as the same description.
+        let value = d.to_value();
+        assert_eq!(Description::from_value(&value).unwrap(), d);
+        // And survives the NoxDataType encoding.
+        let payload = noxerve_datatype::Payload::<()>::encode(&value, vec![]).unwrap();
+        assert_eq!(payload.decode().unwrap(), value);
+    }
+
+    #[test]
+    fn describes_a_program_s_functions() {
+        let d = Description::of_functions(
+            "org.example.program",
+            "d1",
+            &[
+                ("manage.status".into(), Law::ReadOnly),
+                ("manage.rollback".into(), Law::Once),
+                ("ping".into(), Law::Idempotent),
+            ],
+        );
+        assert_eq!(d.mode, None);
+        let (_, status) = d.function("manage.status").unwrap();
+        assert_eq!((status.law, &status.params), (Some(Law::ReadOnly), &None));
+        assert_eq!(Description::from_value(&d.to_value()).unwrap(), d);
+        assert!(Description::from_value(&noxerve_datatype::Value::Null).is_err());
+    }
+
+    /// Writes a package without checking it, as a tampered one would be.
+    fn write_package(path: &Path, files: &[(&str, Vec<u8>)]) {
+        let encoder = zstd::Encoder::new(std::fs::File::create(path).unwrap(), 3).unwrap();
+        let mut tar = tar::Builder::new(encoder);
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, data.as_slice()).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
     fn pack_inspect_unpack_roundtrip() {
         let src = source(MANIFEST_TEXT, "service");
         let out = tempfile::tempdir().unwrap();
@@ -1064,6 +1443,51 @@ world bare {
             std::fs::read(dest.path().join("assets/img/logo.txt")).unwrap(),
             b"logo"
         );
+    }
+
+    #[test]
+    fn unpacking_writes_files_and_folders_only() {
+        fn tar_with(kind: tar::EntryType, path: &str, link: &str) -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+            if !link.is_empty() {
+                header.set_link_name(link).unwrap();
+            }
+            // By hand, since the builder refuses to write `..`.
+            header.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+            builder.into_inner().unwrap()
+        }
+        let base = tempfile::tempdir().unwrap();
+        let dest = base.path().join("dest");
+        for (kind, path, link) in [
+            (tar::EntryType::Symlink, "up", ".."),
+            (tar::EntryType::Symlink, "inside", "manifest.toml"),
+            (tar::EntryType::Link, "hard", "manifest.toml"),
+            (tar::EntryType::Fifo, "fifo", ""),
+            (tar::EntryType::Char, "tty", ""),
+        ] {
+            let err = unpack_tar(&tar_with(kind, path, link)[..], &dest).unwrap_err();
+            assert!(matches!(err, Error::UnsafePath(_)), "{kind:?}: {err}");
+            assert!(std::fs::symlink_metadata(dest.join(path)).is_err());
+        }
+        unpack_tar(
+            &tar_with(tar::EntryType::Directory, "assets", "")[..],
+            &dest,
+        )
+        .unwrap();
+        unpack_tar(
+            &tar_with(tar::EntryType::Regular, "assets/a", "")[..],
+            &dest,
+        )
+        .unwrap();
+        assert!(dest.join("assets/a").is_file());
+        let err = unpack_tar(&tar_with(tar::EntryType::Regular, "../a", "")[..], &dest);
+        assert!(err.is_err() && !base.path().join("a").exists());
     }
 
     #[test]

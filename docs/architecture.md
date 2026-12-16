@@ -97,7 +97,7 @@ let worker = Worker::builder("org.example.greeter")
 | an advertised address | the address the other workers dial, when it differs from the first listen address: a socket bound to `0.0.0.0` or `[::]`, a NAT, a published port |
 | join addresses | members to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
-| an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |
+| an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link; required, and `admit_any` admits every peer for tests and closed networks |
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
 | native functions, or a WebAssembly component | what answers calls |
 | declared state | `map`, `register` and `blob` objects, and leases; a component's manifest declares the objects |
@@ -168,7 +168,7 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 For a per-node service, the host that starts a worker names the node it runs on (`node(name)` on the worker builder), and the runtime library announces it to the group; a hosted per-node component does not start without it. Service code never names a node. A client asks any worker for the group's `members`, each with its node, its addresses and its health, and connects to the one on its own node (`on_node(name)` does the same inside the group). For work tied to a key, a client calls any worker with the key, and placement picks the worker as for any service. Which nodes get a worker is the host's part: one on every node whose profile meets `[needs]` (`Needs::met_by` in `noxerve-placement`).
 - **A single instance**: `[workers] max = 1` with a `lease`. The runtime library places it and moves it when its node fails.
 
-### Kernel mode and user mode (planned)
+### Kernel mode and user mode
 
 Hosted services run in one of two modes. As in Linux, where some processes run in kernel mode, some hosted services run in **kernel mode**:
 
@@ -177,15 +177,16 @@ Hosted services run in one of two modes. As in Linux, where some processes run i
 
 Who does what:
 
-- **The protocol** defines the kernel interfaces as standard WIT interfaces, in a `kernel-worker` world next to the `service-worker` world.
-- **The runtime library** provides the mechanism: its linker offers the kernel interfaces only to components that its host marks as kernel mode. A component that imports one without it does not start.
-- **The host**, typically a service manager's daemon, decides which services it marks as kernel mode, for example those that root granted it in the deployment.
+- **The package** asks: its manifest declares `[service] mode = "kernel"`. A package that imports a kernel interface without it does not pack or install.
+- **The protocol** defines the kernel interfaces as standard WIT interfaces, in a `kernel-worker` world next to the `service-worker` world ([protocol.md, sections 8.5, 9.9 and 9.10](protocol.md#85-the-component)).
+- **The runtime library** provides the mechanism: it links the kernel world only into a component whose host program granted it kernel mode (`Wasm::kernel`), and whose manifest declares it. Without both the component does not start.
+- **The host**, typically a service manager's daemon, decides which services it grants kernel mode, for example those that root granted it in the deployment. The grant also says where the deployment's services are: the service manager's addresses, or a list the host keeps.
 
 Kernel mode is a mode of a hosted service, not a user: the root user (planned, see [concepts.md](concepts.md)) is who may grant it, just as in Linux, where processes run by root still run in user mode. A native worker is not sandboxed at all: it has whatever its operating-system process has, and kernel mode does not apply to it.
 
 <p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node running three worker processes: two in user mode and a system service in kernel mode. The host that runs them links the kernel interfaces only into the kernel-mode service's component."/></p>
 
-Some mechanisms are **reserved for kernel mode**, so that these services can do their job more efficiently. User-mode services never get them:
+Some mechanisms are **reserved for kernel mode** (planned), so that these services can do their job more efficiently. User-mode services never get them:
 
 - **Direct access to the runtime library.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
 - **Zero-copy local data.** They can share memory regions with their host and with other worker processes on the same node, for example to hand a file or a frame to another service without copying it.
@@ -196,7 +197,7 @@ Kernel mode is a set of granted interfaces, not a place. A kernel-mode service i
 
 Kernel mode and user mode decide which platform interfaces a host links into a service. They are separate from the two tiers of building block: a kernel interface such as `process` or `exec` is a service primitive (see [primitives.md](primitives.md)) that only kernel-mode services may import.
 
-NoXerve's platform interfaces (WIT package `noxerve:platform`) come in two worlds. Every hosted service gets the user world; its host links the kernel world only into the few services it marks as kernel mode. A user-world interface reaches only the service's own interfaces, workers, group and state. A kernel-world interface reaches across services or into the platform.
+NoXerve's platform interfaces (WIT package `noxerve:platform`) come in two worlds. Every hosted service gets the user world; its host links the kernel world only into the few services it grants kernel mode. A user-world interface reaches only the service's own interfaces, workers, group and state. A kernel-world interface reaches across services or into the platform.
 
 #### User world: `service-worker`
 
@@ -222,9 +223,9 @@ The user world plus:
 
 | Interface | Allows | Used by | Status |
 |---|---|---|---|
-| `dynamic` | `describe`, `call` and `session` on any service by name, on behalf of a user | shells, gateways, AI tools | in the WIT; moves from the user world to the kernel world |
+| `dynamic` | `services`, `describe`, `call` and `session` on any service of the deployment by name, with NoxDataType values; the callee's law decides whether a call is sent again | shells, gateways, AI tools | built |
+| `manage` | `status`, `start`, `stop`, `apply`, `rollback` and `logs`: the contract that the deployment's service manager implements and kernel-mode services call | shells, AI tools | built (the contract; NoXerve implements no service manager) |
 | `process` | starting, stopping and watching any worker process on its node | a service manager | planned |
-| `manage` | changing the desired state, installing packages, generations | a service manager | planned |
 | `introspect` | any service's view, the routing table, link statistics; sending frames on a link directly | monitoring, debugging, a service manager | planned |
 | `shm` | mapping zero-copy memory regions with other worker processes on its node | file and data services | planned |
 | `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
@@ -235,12 +236,13 @@ The user world plus:
 
 A WebAssembly component lists its imports in its binary, so the boundary is checked before anything runs, at no cost per call:
 
-1. `cargo noxerve pack` and the runtime library's `PackageStore::install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. A service manager refuses it unless root granted kernel mode.
-2. The runtime library's linker links kernel interfaces only into components that their host marks as kernel mode. Anywhere else those imports cannot be satisfied, so the component does not start.
+1. `cargo noxerve pack` and the runtime library's `PackageStore::install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode.
+2. Before a component starts, the runtime library checks its manifest against its host program's grant: a component that declares kernel mode without the grant, or is granted kernel mode it does not declare, does not start.
+3. The runtime library keeps two linkers. Only the kernel linker defines the kernel interfaces, and only a granted component is linked with it. Anywhere else those imports cannot be satisfied, so the component does not start.
 
-Both steps are planned. The protocol defines the interfaces, the runtime library provides the mechanism, and the host (a service manager's daemon) decides which services it marks.
+The protocol defines the interfaces, the runtime library provides the mechanism, and the host (a service manager's daemon) decides which services it grants kernel mode.
 
-No kernel interface adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `manage` and `privilege` change the deployment only through quorum-replicated state, so no single worker holds that power alone.
+No kernel interface adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `dynamic` calls go straight to the workers of the service called, chosen by the runtime library. `manage` reaches the deployment's service manager, which changes the deployment only through its own quorum-replicated state, and `privilege` will do the same, so no single worker holds that power alone.
 
 ### Starting services: the service manager's job
 
@@ -251,7 +253,7 @@ NoXerve has no boot, because nothing of NoXerve runs by itself. What runs on a n
 3. **The daemon hosts the workers** it places on its node: it installs their packages and runs each worker in a worker process of its own, which it starts (for example, its own program started again for that one worker). It decides which services run in kernel mode.
 4. **People** use the service manager's command (NoxSystem's `noxsys`) and a shell (NoxShell's `noxshell`), which are clients.
 
-NoXerve defines the parts every service manager needs (planned): the kernel interfaces (`process`, `manage`), the deployment files (`deployment.toml`, `deployment.lock` and generations; see [packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)), so that shells, AI tools and other services work with any service manager. A service manager is never in the path of calls: workers call each other directly, so while it restarts on a node every worker there keeps serving, and only control actions wait. It has no master copy: its workers are placed by placement, and its deployment state is replicated state fenced by epochs.
+NoXerve defines the parts every service manager needs: the service management contract (`manage`, which a service manager implements), and, planned, the `process` interface, the deployment files (`deployment.toml`, `deployment.lock` and generations; see [packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)), so that shells, AI tools and other services work with any service manager. A service manager is never in the path of calls: workers call each other directly, so while it restarts on a node every worker there keeps serving, and only control actions wait. It has no master copy: its workers are placed by placement, and its deployment state is replicated state fenced by epochs.
 
 ### What a service declares, and what the runtime library decides
 
@@ -313,7 +315,7 @@ The runtime library:
 - keeps the NoxDataType import and export tables, so a callable created by one worker can be invoked from any other worker;
 - computes placement and takes part in gossip membership with the other members;
 - replicates the declared state its worker holds;
-- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, peer calls, replicated state, dynamic calls, logging).
+- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, peer calls, replicated state, logging, and in kernel mode dynamic calls and the service management contract).
 
 ## The WIT boundary
 
@@ -327,7 +329,6 @@ A hosted service has two contracts, both in WIT:
 | `group` | `my-id` (this worker's id), `peers`, `place` |
 | `peer` | `call` one member, `broadcast` to all, by `interface.function` |
 | `state` | `store`: the replicated objects declared under `[state.<name>]` |
-| `dynamic` | `describe`, `call` and `session` by name with NoxDataType values, for shells and gateways |
 | `log` | structured logging |
 | `types` | `payload`, `callable`, `error` |
 
@@ -346,6 +347,8 @@ world service {
 }
 ```
 
+A kernel-mode service includes `noxerve:platform/kernel-worker@0.1.0` instead, which adds `dynamic` and `manage` (see [kernel mode](#kernel-mode-and-user-mode)).
+
 Because the contracts are WIT, a service can be written in any language with Component Model tooling, and a client in another language calls it with compile-time-checked types. The host does not know or care which language either uses. A component carries the WIT of everything it imports and exports, so `cargo noxerve inspect` reads it back, and `cargo noxerve pack` refuses a component that exports or imports anything the manifest does not declare.
 
 ## Everything is declared
@@ -358,7 +361,8 @@ A hosted service states what it is and what it needs in its manifest, and its ho
 | `[state.<name>]` | replicated objects and their kinds |
 | `[needs]` | what a node must offer to run its workers (features, amounts) |
 | `[storage]` | the fixed file spaces it may use |
-| `[capabilities]` | outside network, processes, administration |
+| `[service]` | its id, version and world, and `mode`: `kernel` asks its host for kernel mode |
+| `[capabilities]` | outside network, processes |
 
 Installing is planned to be declarative too: a deployment file pinned by hash, which a service manager's daemons converge on. See [packages.md](packages.md).
 

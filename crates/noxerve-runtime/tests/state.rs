@@ -9,8 +9,11 @@ async fn pair(
     service: &str,
     build: impl Fn(noxerve_runtime::WorkerBuilder) -> noxerve_runtime::WorkerBuilder,
 ) -> (Worker, Worker) {
-    let a = build(Worker::builder(service)).start().await.unwrap();
-    let b = build(Worker::builder(service))
+    let a = build(Worker::builder(service).admit_any())
+        .start()
+        .await
+        .unwrap();
+    let b = build(Worker::builder(service).admit_any())
         .join(a.addrs()[0].clone())
         .start()
         .await
@@ -148,6 +151,7 @@ async fn a_register_survives_a_restart_of_every_worker_with_its_data() {
     let start = |i: usize, join: Option<String>| {
         let d = dir.path().join(format!("w{i}"));
         let mut b = Worker::builder(service)
+            .admit_any()
             .key_file(d.join("key"))
             .data_dir(d.join("data"))
             .register("deploy");

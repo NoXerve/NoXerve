@@ -11,6 +11,7 @@ use noxerve_runtime::{Cursor, FailureKind, Value, Watch, Worker};
 async fn group(n: usize) -> Vec<Worker> {
     let build = || {
         Worker::builder("org.example.watch")
+            .admit_any()
             .map("rooms")
             .register("one")
             .replicas(2)

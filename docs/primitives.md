@@ -7,7 +7,7 @@ This document is for service developers. The workers of a service cooperate thro
 - **Service primitives** are what the SDK and the platform interfaces (`noxerve:platform`) give a service. Each is built only from the runtime primitives in [foundations.md](foundations.md), asks the service for the laws it relies on, and refuses code that would break a [service rule](contract.md#the-contract).
 - **Patterns** are compositions of service primitives. They add no mechanism. The SDK offers common ones, and a service that needs something else composes its own from the same service primitives.
 
-None of them has a center. Where a service primitive needs agreement, it uses the weakest rung of the [coordination ladder](zero-center.md#the-coordination-ladder) that is correct. Which platform interfaces a hosted service may import, in user mode or kernel mode, is a separate matter, described in [architecture.md](architecture.md#kernel-mode-and-user-mode-planned).
+None of them has a center. Where a service primitive needs agreement, it uses the weakest rung of the [coordination ladder](zero-center.md#the-coordination-ladder) that is correct. Which platform interfaces a hosted service may import, in user mode or kernel mode, is a separate matter, described in [architecture.md](architecture.md#kernel-mode-and-user-mode).
 
 Every service primitive and pattern is described the same way:
 

@@ -83,6 +83,7 @@ use crate::callables::{CallableRef, Handle, Route};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::lease::{Lease, LeaseOptions, LeaseRt};
 use crate::lend::Lending;
+use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
@@ -486,6 +487,8 @@ pub struct Wasm {
     digest: String,
     root: PathBuf,
     assets: Option<PathBuf>,
+    description: noxerve_pkg::Description,
+    kernel: Option<crate::kernel::Kernel>,
 }
 
 impl Wasm {
@@ -499,13 +502,18 @@ impl Wasm {
         digest: impl Into<String>,
         root: impl Into<PathBuf>,
     ) -> Result<Self, WorkerError> {
+        let digest = digest.into();
+        let description = noxerve_pkg::Description::of_component(wasm, &manifest, &digest)
+            .map_err(|e| WorkerError::Invalid(format!("the component: {e}")))?;
         Ok(Wasm {
             component: host.compile(wasm)?,
             host,
             manifest,
-            digest: digest.into(),
+            digest,
             root: root.into(),
             assets: None,
+            description,
+            kernel: None,
         })
     }
 
@@ -530,6 +538,24 @@ impl Wasm {
     /// The manifest.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Grants the component kernel mode: the runtime library links the
+    /// kernel world, `noxerve:platform/kernel-worker`, into it, with
+    /// `kernel` saying where the deployment's services are (see
+    /// [`crate::kernel`]). The host program decides, for example because
+    /// root granted the service kernel mode in the deployment; a package
+    /// only asks, with `[service] mode = "kernel"`. A component whose
+    /// manifest does not declare kernel mode does not start with the
+    /// grant, and one that declares it does not start without it.
+    pub fn kernel(mut self, kernel: crate::kernel::Kernel) -> Self {
+        self.kernel = Some(kernel);
+        self
+    }
+
+    /// What the component exports, with its types and laws.
+    pub fn description(&self) -> &noxerve_pkg::Description {
+        &self.description
     }
 }
 
@@ -559,6 +585,7 @@ pub struct WorkerBuilder {
     lend: Vec<String>,
     data_dir: Option<PathBuf>,
     admit: Option<Admit>,
+    relay_limits: RelayLimits,
     on_event: Option<OnEvent>,
     handler: Option<Handler>,
 }
@@ -731,13 +758,32 @@ impl WorkerBuilder {
 
     /// Decides which peers may talk to this worker, from what they present.
     /// It runs on every link, for workers and clients alike, when the
-    /// peer's hello arrives. Without it, every peer is admitted.
+    /// peer's hello arrives, after the link has proved the peer's ID.
+    ///
+    /// A worker needs an admission decision: [`start`](Self::start) fails
+    /// without this or [`admit_any`](Self::admit_any).
     ///
     /// Every member decides for itself, so the members of a group should
     /// decide alike: a member that refuses a peer that others admit cannot
     /// reach it, and its failure detector will report the peer as failed.
     pub fn admit(mut self, f: impl Fn(&Presented<'_>) -> Decision + Send + Sync + 'static) -> Self {
         self.admit = Some(Arc::new(f));
+        self
+    }
+
+    /// Admits every peer that proves a peer key, whatever it presents:
+    /// any process that can reach a listen address can join the group and
+    /// call its functions. Only for tests, examples, and closed networks
+    /// where reaching the worker is the permission. Anywhere else, decide
+    /// with [`admit`](Self::admit).
+    pub fn admit_any(self) -> Self {
+        self.admit(|_| Decision::Allow)
+    }
+
+    /// What the worker buffers for relayed streams: a window per direction
+    /// of each stream it passes on, and a total. See [`RelayLimits`].
+    pub fn relay_limits(mut self, limits: RelayLimits) -> Self {
+        self.relay_limits = limits;
         self
     }
 
@@ -805,6 +851,14 @@ impl WorkerBuilder {
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
+        self.relay_limits.check().map_err(WorkerError::Invalid)?;
+        let Some(admit) = self.admit.take() else {
+            return Err(WorkerError::Invalid(
+                "a worker needs an admission decision: give WorkerBuilder::admit, \
+                 or WorkerBuilder::admit_any for tests and closed networks"
+                    .into(),
+            ));
+        };
         for name in &self.lend {
             if !self.leases.contains_key(name) {
                 return Err(WorkerError::Invalid(format!(
@@ -936,7 +990,8 @@ impl WorkerBuilder {
                 .iter()
                 .map(|n| (crate::wire::META_NODE.to_string(), n.clone()))
                 .collect(),
-            admit: self.admit.take(),
+            admit,
+            relay_limits: self.relay_limits,
             events: events.clone(),
             incarnation,
         });
@@ -962,15 +1017,16 @@ impl WorkerBuilder {
         let worker = Worker { inner };
         let task = match handler {
             Handler::Native(functions) => {
-                mesh.set_functions(
-                    functions.map.keys().cloned().collect(),
-                    functions
-                        .map
-                        .iter()
-                        .map(|(name, (law, _))| (name.clone(), *law))
-                        .collect(),
-                    Vec::new(),
+                let laws: Vec<(String, Law)> = functions
+                    .map
+                    .iter()
+                    .map(|(name, (law, _))| (name.clone(), *law))
+                    .collect();
+                mesh.set_description(
+                    noxerve_pkg::Description::of_functions(&self.service, &self.digest, &laws)
+                        .to_value(),
                 );
+                mesh.set_functions(functions.map.keys().cloned().collect(), laws, Vec::new());
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
             Handler::Wasm(w) => {
@@ -979,8 +1035,10 @@ impl WorkerBuilder {
                     inbox,
                     root: w.root.clone(),
                     assets: w.assets.clone(),
+                    kernel: w.kernel.clone(),
                 };
                 let w = *w;
+                mesh.set_description(w.description.to_value());
                 let mut hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
                 hosted.start().await?.map_err(|e| {
                     WorkerError::Invalid(format!("the component did not start: {e:?}"))
@@ -1188,6 +1246,7 @@ impl Worker {
             lend: Vec::new(),
             data_dir: None,
             admit: None,
+            relay_limits: RelayLimits::default(),
             on_event: None,
             handler: None,
         }

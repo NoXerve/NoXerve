@@ -84,6 +84,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .voters(args.voters)
         .wait(Duration::from_secs(3_600));
     let mut builder = Worker::builder(SERVICE)
+        // Every peer that reaches the listen address is admitted. That fits
+        // an example on loopback only; a deployment decides with `admit`.
+        .admit_any()
         .key_file(args.data.join("worker.key"))
         .data_dir(&args.data)
         .listen(&args.listen)

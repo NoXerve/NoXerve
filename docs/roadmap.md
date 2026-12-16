@@ -16,13 +16,14 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 - [x] Hosting a WebAssembly component in the runtime library (wasmtime, component model, `service-worker` world): typed and dynamic calls, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
+- [x] Fuzzing (`fuzz/`, cargo-fuzz): frames between workers, NoxDataType payloads, membership messages, both sides of the Unix-link handshake, manifests, unpacking a package's tar stream, and caller credentials; corpora seeded from `spec/vectors`; every target each night in CI
 
 ## M1: the runtime library
 
 A program embeds the runtime library to become a worker of a service, or a client of one.
 
 - [x] The embeddable worker API (`Worker::builder`): peer key, service id, listen and join addresses, native Rust functions or a hosted component, declared state, `call`, `call_key`, `broadcast`, `callable` and `invoke`, `map`, `register`, `lease` and `blob`, a data directory, `peers`, `place`, `update`, `shutdown`
-- [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown)
+- [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown); a worker does not start without a decision, and `admit_any` admits every peer only when the program says so
 - [x] Joining through any member: addresses tried in random order, the answer carries the worker id, the member's view and the group's placement seed
 - [x] Events for the program: joined, updated, left or failed, view changed
 - [x] An advertised member address next to the listen addresses, for workers bound to `0.0.0.0` or `[::]`, behind a NAT or on a published port
@@ -35,9 +36,11 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Callable import and export tables between worker processes (proxying); release counting so that a release never overtakes a new loan
 - [x] Examples that pair: `examples/pair` (native, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
 - [ ] Grant declared `[capabilities]` (today no hosted component gets sockets, even with `network` declared)
-- [ ] Sessions held by other workers (today a session is returned only to a client connected directly to its worker), and sessions for native workers
-- [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `cargo noxerve pack` and the runtime library's linker enforce the boundary, and the host marks which components run in kernel mode
-- [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
+- [ ] Sessions passed on to other workers (today a session is returned only to the peer whose connection opened it, a client or a kernel-mode service), and sessions for native workers
+- [x] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus the kernel interfaces `dynamic` and `manage`); `[service] mode = "kernel"` in the manifest asks for kernel mode; `cargo noxerve pack` and `PackageStore::install` refuse a kernel import without it; the host program grants kernel mode (`Wasm::kernel`), and the runtime library links the kernel world only into granted components that declare it
+- [x] The `dynamic` interface: list the deployment's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
+- [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which a deployment's service manager implements and kernel-mode services call; tested against a test double
+- [ ] Caller credentials on `dynamic` and `manage` calls, on behalf of the user a shell or AI tool acts for
 - [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
 - [ ] Caller credentials on every call: the runtime library carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
 - [ ] Issued admission credentials (signed by an existing member) as an option next to the program's own decision
@@ -45,12 +48,15 @@ A program embeds the runtime library to become a worker of a service, or a clien
 ## M2: many nodes
 
 - [x] QUIC link driver with mutual TLS 1.3, and a Unix-socket link driver (`noxerve-net`)
+- [x] Peer checks after proof: the expected peer ID and the admission hook run only once the handshake has verified the peer's key, on the QUIC link and in the session of a relayed link; a refused QUIC peer gets application error code 2; tested with peers that present a certificate they cannot sign for
+- [x] One QUIC stream per link, enforced by the transport parameters: the connecting side may open one bidirectional stream, the accepting side none, and neither a unidirectional one
 - [x] Gossip membership (SWIM style, `noxerve-membership`): probing, suspicion with Lifeguard timeouts, join through any peer, views with epoch and digest; simulated at 1,000 members
 - [x] Membership on heterogeneous nodes and networks: Lifeguard's local health awareness with nacks, site-aware probing with per-site learned timeouts; simulated with slow members and three distant, lossy sites
 - [x] Membership run over links by the runtime library: a timer driving the protocol, only admitted workers of the same service and package in one group, `peers` and `place` (`group.peers` and `group.place` for a component) on the live view
 - [x] Routing calls and callables between nodes over QUIC (proxying; no third-party handoff)
 - [x] Load-aware routing, decided by each caller with no balancer: rendezvous hashing with bounded loads for calls with a key (the first in rank unless it is overloaded), the power of two choices over a peak-EWMA cost for calls that any worker may answer (the `any` flag of the call frame, `Worker::call_any`, `peer.call-any`), `peer.call-key` for components; law-tested, and measured in `noxerve-sim` with a hot key and a slow worker
 - [x] Relayed links: members that cannot link directly reach each other through one or two members that link to both, with TLS 1.3 end to end inside the relayed stream, admission at the ends, relays ranked by rendezvous score keyed by the destination after a small `via` hint in membership, a hop limit, caps on relayed streams, and failover to the next relay for calls whose law allows a repeat; tested with refused direct links, a killed relay, a relay that changes bytes and the hop limit
+- [x] Flow control on relayed streams: credit per stream on each hop (`relay-credit`), a window per direction of each stream a relay passes on and a total for all of them, reserved when the relay accepts a stream (`WorkerBuilder::relay_limits`; 128 KiB and 64 MiB by default); tested with large calls through a relay with a small window, a sender that ignores its credit, and the reservations
 - [ ] Load reported by members in membership, so that a caller also sees the load other callers put on a worker
 - [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
 - [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)

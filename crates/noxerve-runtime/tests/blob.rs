@@ -30,6 +30,7 @@ fn data(len: usize, seed: u64) -> Vec<u8> {
 /// Starts worker `i` under `dir`, with its own key and data directory.
 async fn worker(dir: &Path, i: usize, join: Option<&str>, opts: &BlobOptions) -> Worker {
     let mut b = Worker::builder(SERVICE)
+        .admit_any()
         .key_file(dir.join(format!("{i}.key")))
         .data_dir(dir.join(format!("{i}")))
         .blob_with(FILES, opts.clone());
@@ -137,6 +138,7 @@ async fn a_blob_written_on_one_worker_is_read_on_the_others_and_outlives_its_wri
     // An id nobody holds is not found.
     let nobody = BlobOptions::new().wait(Duration::from_millis(300));
     let lone = Worker::builder("org.example.lone")
+        .admit_any()
         .blob_with(FILES, nobody)
         .start()
         .await
@@ -288,6 +290,7 @@ async fn blobs_and_pins_survive_a_restart_with_the_data_directory() {
 
     // Without a data directory nothing survives.
     let w = Worker::builder(SERVICE)
+        .admit_any()
         .key_file(dir.path().join("0.key"))
         .blob_with(FILES, opts.clone())
         .start()

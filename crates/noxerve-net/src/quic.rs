@@ -6,9 +6,14 @@
 //! (Ed25519). There is no certificate authority: the custom verifiers on both
 //! sides accept any well-formed, self-signed Ed25519 certificate, check its
 //! signature, and derive the peer ID from its public key. TLS 1.3 itself then
-//! proves that the peer holds the private key (`CertificateVerify`). When the
-//! caller names an expected peer, any other peer ID fails the handshake;
-//! every authenticated peer then goes through the [`Admission`] hook.
+//! proves that the peer holds the private key (`CertificateVerify`).
+//!
+//! Only once the handshake has completed, and so the proof has been checked,
+//! does a side look at who the peer is: the connecting side compares the
+//! peer ID with the one it expects, if it names one, and each side asks the
+//! [`Admission`] hook. A side that refuses the peer closes the connection
+//! with application error code 2 before any frame. A hook never sees a peer
+//! ID that was not proven.
 //!
 //! The certificate's names and validity dates are ignored: the public key
 //! is what names the peer, and the certificate is only how TLS carries it.
@@ -20,9 +25,13 @@
 //! (the connecting side waits for the accepting side's header before
 //! `connect` returns, so it also learns whether it was admitted). After that,
 //! each frame is a 4-byte big-endian length and the frame's bytes. One
-//! stream keeps frames reliable and ordered. Several streams per connection,
-//! for traffic that should not wait behind other traffic, can come later
-//! without changing [`Connection`].
+//! stream keeps frames reliable and ordered.
+//!
+//! The transport parameters allow nothing else: the accepting side lets the
+//! connecting side open one bidirectional stream, the connecting side lets
+//! the accepting side open none, and neither allows unidirectional streams.
+//! A relayed link needs no stream of its own: its bytes travel as frames on
+//! this stream.
 //!
 //! [`Admission`]: crate::Admission
 
@@ -62,9 +71,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// QUIC application error codes.
 const CLOSE_NORMAL: u32 = 0;
 const CLOSE_PROTOCOL: u32 = 1;
-
-/// Where a verifier records why it refused a peer.
-pub(crate) type Rejection = Arc<Mutex<Option<LinkError>>>;
+const CLOSE_REFUSED: u32 = 2;
 
 /// The QUIC link driver.
 ///
@@ -77,7 +84,11 @@ pub struct QuicLink {
     key: PrivatePkcs8KeyDer<'static>,
     admission: SharedAdmission,
     max_frame_size: usize,
-    transport: Arc<TransportConfig>,
+    /// The accepting side's transport: one bidirectional stream, opened by
+    /// the peer.
+    server_transport: Arc<TransportConfig>,
+    /// The connecting side's transport: no stream opened by the peer.
+    client_transport: Arc<TransportConfig>,
     /// Client endpoints, IPv4 then IPv6, created on first use.
     clients: Mutex<[Option<Endpoint>; 2]>,
 }
@@ -97,10 +108,14 @@ impl QuicLink {
     /// [`DEFAULT_MAX_FRAME_SIZE`].
     pub fn new(key: &PeerKey) -> Result<Self, LinkError> {
         let (cert, key_der) = certificate(key)?;
-        let mut transport = TransportConfig::default();
-        transport
-            .keep_alive_interval(Some(Duration::from_secs(10)))
-            .max_concurrent_uni_streams(VarInt::from_u32(0));
+        let transport = |bidi: u32| {
+            let mut transport = TransportConfig::default();
+            transport
+                .keep_alive_interval(Some(Duration::from_secs(10)))
+                .max_concurrent_bidi_streams(VarInt::from_u32(bidi))
+                .max_concurrent_uni_streams(VarInt::from_u32(0));
+            Arc::new(transport)
+        };
 
         Ok(QuicLink {
             peer: key.peer_id(),
@@ -108,7 +123,8 @@ impl QuicLink {
             key: key_der,
             admission: Arc::new(AdmitAll),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
-            transport: Arc::new(transport),
+            server_transport: transport(1),
+            client_transport: transport(0),
             clients: Mutex::new([None, None]),
         })
     }
@@ -133,10 +149,7 @@ impl QuicLink {
     fn server_config(&self) -> Result<quinn::ServerConfig, LinkError> {
         let provider = provider();
         let verifier = Arc::new(ClientVerifier {
-            expected: None,
-            admission: self.admission.clone(),
             algorithms: provider.signature_verification_algorithms,
-            rejection: Arc::new(Mutex::new(None)),
         });
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -151,21 +164,14 @@ impl QuicLink {
         let crypto =
             QuicServerConfig::try_from(tls).map_err(|e| LinkError::Handshake(e.to_string()))?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        config.transport_config(self.transport.clone());
+        config.transport_config(self.server_transport.clone());
         Ok(config)
     }
 
-    fn client_config(
-        &self,
-        expected: Option<PeerId>,
-    ) -> Result<(quinn::ClientConfig, Rejection), LinkError> {
+    fn client_config(&self) -> Result<quinn::ClientConfig, LinkError> {
         let provider = provider();
-        let rejection = Arc::new(Mutex::new(None));
         let verifier = Arc::new(ServerVerifier {
-            expected,
-            admission: self.admission.clone(),
             algorithms: provider.signature_verification_algorithms,
-            rejection: rejection.clone(),
         });
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -182,8 +188,8 @@ impl QuicLink {
         let crypto =
             QuicClientConfig::try_from(tls).map_err(|e| LinkError::Handshake(e.to_string()))?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-        config.transport_config(self.transport.clone());
-        Ok((config, rejection))
+        config.transport_config(self.client_transport.clone());
+        Ok(config)
     }
 
     fn client_endpoint(&self, ipv6: bool) -> Result<Endpoint, LinkError> {
@@ -251,7 +257,12 @@ impl Link for QuicLink {
         let endpoint = Endpoint::server(self.server_config()?, bind)?;
         let local = endpoint.local_addr()?;
         let (tx, rx) = mpsc::channel(16);
-        let task = tokio::spawn(accept_loop(endpoint.clone(), tx, self.max_frame_size));
+        let task = tokio::spawn(accept_loop(
+            endpoint.clone(),
+            tx,
+            self.admission.clone(),
+            self.max_frame_size,
+        ));
         Ok(Box::new(QuicListener {
             endpoint,
             local,
@@ -267,29 +278,45 @@ impl Link for QuicLink {
     ) -> Result<Box<dyn Connection>, LinkError> {
         let target = self.resolve(addr).await?;
         let endpoint = self.client_endpoint(target.is_ipv6())?;
-        let (config, rejection) = self.client_config(expected_peer)?;
+        let config = self.client_config()?;
         let max = self.max_frame_size;
+        let me = self.peer;
         let attempt = async {
             let conn = endpoint
                 .connect_with(config, target, SERVER_NAME)
                 .map_err(|e| LinkError::Handshake(e.to_string()))?
                 .await
                 .map_err(handshake_error)?;
+            // The handshake is complete: the peer proved its key. Only now
+            // is its peer ID compared and admitted.
             let peer = peer_of_connection(&conn)?;
-            let (mut send, mut recv) = conn.open_bi().await.map_err(handshake_error)?;
-            send.write_all(&STREAM_HEADER)
-                .await
-                .map_err(|e| LinkError::Handshake(e.to_string()))?;
-            read_header(&mut recv).await?;
-            Ok::<_, LinkError>(QuicConnection::new(conn, peer, send, recv, max))
+            if let Err(refusal) = check_peer(peer, expected_peer, &*self.admission) {
+                conn.close(VarInt::from_u32(CLOSE_REFUSED), b"not admitted");
+                return Err(refusal);
+            }
+            let header = async {
+                let (mut send, mut recv) = conn.open_bi().await.map_err(handshake_error)?;
+                send.write_all(&STREAM_HEADER)
+                    .await
+                    .map_err(|e| LinkError::Handshake(e.to_string()))?;
+                read_header(&mut recv).await?;
+                Ok::<_, LinkError>((send, recv))
+            };
+            match header.await {
+                Ok((send, recv)) => Ok(QuicConnection::new(conn, peer, send, recv, max)),
+                Err(e) => Err(match conn.close_reason() {
+                    Some(ConnectionError::ApplicationClosed(close))
+                        if close.error_code == VarInt::from_u32(CLOSE_REFUSED) =>
+                    {
+                        LinkError::NotAdmitted(me)
+                    }
+                    _ => e,
+                }),
+            }
         };
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
             Ok(Ok(conn)) => Ok(Box::new(conn)),
-            Ok(Err(e)) => Err(rejection
-                .lock()
-                .expect("rejection lock")
-                .take()
-                .unwrap_or(e)),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(LinkError::Handshake("timed out".into())),
         }
     }
@@ -298,14 +325,21 @@ impl Link for QuicLink {
 async fn accept_loop(
     endpoint: Endpoint,
     tx: mpsc::Sender<Box<dyn Connection>>,
+    admission: SharedAdmission,
     max_frame_size: usize,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         let tx = tx.clone();
+        let admission = admission.clone();
         tokio::spawn(async move {
             let attempt = async {
                 let conn = incoming.await.map_err(handshake_error)?;
+                // The handshake is complete: the peer proved its key.
                 let peer = peer_of_connection(&conn)?;
+                if let Err(refusal) = check_peer(peer, None, &*admission) {
+                    conn.close(VarInt::from_u32(CLOSE_REFUSED), b"not admitted");
+                    return Err(refusal);
+                }
                 let (mut send, mut recv) = conn.accept_bi().await.map_err(handshake_error)?;
                 read_header(&mut recv).await?;
                 send.write_all(&STREAM_HEADER)
@@ -516,8 +550,19 @@ pub(crate) fn peer_of_certificate(cert: &CertificateDer<'_>) -> Result<PeerId, r
     Ok(PeerId::from_public_key(&public_key))
 }
 
-fn rejected() -> rustls::Error {
-    rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+/// Checks an authenticated peer, once the handshake has proved its key:
+/// against the peer the caller expects, if it names one, then with the
+/// admission hook.
+pub(crate) fn check_peer(
+    actual: PeerId,
+    expected: Option<PeerId>,
+    admission: &dyn Admission,
+) -> Result<(), LinkError> {
+    match expected {
+        Some(expected) if expected != actual => Err(LinkError::PeerMismatch { expected, actual }),
+        _ if !admission.admit(&actual) => Err(LinkError::NotAdmitted(actual)),
+        _ => Ok(()),
+    }
 }
 
 fn verify_signature(
@@ -534,20 +579,16 @@ fn verify_signature(
     rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms)
 }
 
-/// Verifies the accepting side's certificate, on the connecting side.
+/// Verifies the accepting side's certificate, on the connecting side: its
+/// form and self-signature only. Who the peer is is checked after the
+/// handshake ([`check_peer`]).
 pub(crate) struct ServerVerifier {
-    pub(crate) expected: Option<PeerId>,
-    pub(crate) admission: SharedAdmission,
     pub(crate) algorithms: WebPkiSupportedAlgorithms,
-    /// Why the peer was refused, for a precise error from `connect`.
-    pub(crate) rejection: Rejection,
 }
 
 impl std::fmt::Debug for ServerVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerVerifier")
-            .field("expected", &self.expected)
-            .finish_non_exhaustive()
+        f.debug_struct("ServerVerifier").finish_non_exhaustive()
     }
 }
 
@@ -560,21 +601,8 @@ impl ServerCertVerifier for ServerVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let actual = peer_of_certificate(end_entity)?;
-        let refusal = match self.expected {
-            Some(expected) if expected != actual => {
-                Some(LinkError::PeerMismatch { expected, actual })
-            }
-            _ if !self.admission.admit(&actual) => Some(LinkError::NotAdmitted(actual)),
-            _ => None,
-        };
-        match refusal {
-            Some(refusal) => {
-                *self.rejection.lock().expect("rejection lock") = Some(refusal);
-                Err(rejected())
-            }
-            None => Ok(ServerCertVerified::assertion()),
-        }
+        peer_of_certificate(end_entity)?;
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -602,14 +630,11 @@ impl ServerCertVerifier for ServerVerifier {
     }
 }
 
-/// Verifies the connecting side's certificate, on the accepting side.
+/// Verifies the connecting side's certificate, on the accepting side: its
+/// form and self-signature only. Who the peer is is checked after the
+/// handshake ([`check_peer`]).
 pub(crate) struct ClientVerifier {
-    /// The peer the accepting side expects, if it expects one.
-    pub(crate) expected: Option<PeerId>,
-    pub(crate) admission: SharedAdmission,
     pub(crate) algorithms: WebPkiSupportedAlgorithms,
-    /// Why the peer was refused, for a precise error.
-    pub(crate) rejection: Rejection,
 }
 
 impl std::fmt::Debug for ClientVerifier {
@@ -629,21 +654,8 @@ impl ClientCertVerifier for ClientVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let actual = peer_of_certificate(end_entity)?;
-        let refusal = match self.expected {
-            Some(expected) if expected != actual => {
-                Some(LinkError::PeerMismatch { expected, actual })
-            }
-            _ if !self.admission.admit(&actual) => Some(LinkError::NotAdmitted(actual)),
-            _ => None,
-        };
-        match refusal {
-            Some(refusal) => {
-                *self.rejection.lock().expect("rejection lock") = Some(refusal);
-                Err(rejected())
-            }
-            None => Ok(ClientCertVerified::assertion()),
-        }
+        peer_of_certificate(end_entity)?;
+        Ok(ClientCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -674,6 +686,195 @@ impl ClientCertVerifier for ClientVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::client::ResolvesClientCert;
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+
+    /// Whether `future` completes at once.
+    fn ready<F: std::future::Future>(future: F) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::pin!(future).poll(&mut cx).is_ready()
+    }
+
+    /// An admission hook that records every peer it is asked about.
+    fn recording() -> (Arc<Mutex<Vec<PeerId>>>, impl Admission) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        (asked, move |peer: &PeerId| {
+            log.lock().unwrap().push(*peer);
+            true
+        })
+    }
+
+    /// `owner`'s certificate, with `signer`'s key to sign the handshake:
+    /// a peer that claims `owner`'s peer ID without holding its key.
+    fn forged(owner: &PeerKey, signer: &PeerKey) -> Arc<CertifiedKey> {
+        let (cert, _) = certificate(owner).unwrap();
+        let (_, key) = certificate(signer).unwrap();
+        let key = provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(key))
+            .unwrap();
+        Arc::new(CertifiedKey::new(vec![cert], key))
+    }
+
+    #[derive(Debug)]
+    struct Forged(Arc<CertifiedKey>);
+
+    impl ResolvesClientCert for Forged {
+        fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    impl ResolvesServerCert for Forged {
+        fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn loopback() -> LinkAddr {
+        "quic://127.0.0.1:0".parse().unwrap()
+    }
+
+    fn socket(addr: &LinkAddr) -> SocketAddr {
+        let LinkAddr::Quic { port, .. } = addr else {
+            panic!("not a QUIC address");
+        };
+        SocketAddr::from(([127, 0, 0, 1], *port))
+    }
+
+    #[tokio::test]
+    async fn the_accepting_side_asks_admission_only_about_proven_peers() {
+        let (asked, admission) = recording();
+        let accepting = QuicLink::new(&PeerKey::generate().unwrap())
+            .unwrap()
+            .with_admission(admission);
+        let listener = accepting.listen(&loopback()).await.unwrap();
+
+        // A client that presents a victim's certificate but cannot sign
+        // for it: the handshake fails, and the hook never hears of it.
+        let victim = PeerKey::generate().unwrap();
+        let impostor = PeerKey::generate().unwrap();
+        let provider = provider();
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ServerVerifier {
+                algorithms: provider.signature_verification_algorithms,
+            }))
+            .with_client_cert_resolver(Arc::new(Forged(forged(&victim, &impostor))));
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn = endpoint
+            .connect_with(config, socket(&listener.local_addr()), SERVER_NAME)
+            .unwrap()
+            .await;
+        if let Ok(conn) = conn {
+            // The client finished first; the accepting side refuses the
+            // proof and closes the connection.
+            let closed = conn.closed().await;
+            assert!(
+                !matches!(closed, ConnectionError::LocallyClosed),
+                "{closed:?}"
+            );
+        }
+        assert!(asked.lock().unwrap().is_empty(), "the hook saw {asked:?}");
+
+        // A peer that proves its key is asked about, once.
+        let honest = PeerKey::generate().unwrap();
+        let conn = QuicLink::new(&honest)
+            .unwrap()
+            .connect(&listener.local_addr(), None)
+            .await
+            .unwrap();
+        assert_eq!(listener.accept().await.unwrap().peer_id(), honest.peer_id());
+        assert_eq!(*asked.lock().unwrap(), vec![honest.peer_id()]);
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_connecting_side_checks_only_proven_peers() {
+        // A server that presents a victim's certificate but cannot sign for
+        // it.
+        let victim = PeerKey::generate().unwrap();
+        let impostor = PeerKey::generate().unwrap();
+        let provider = provider();
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(ClientVerifier {
+                algorithms: provider.signature_verification_algorithms,
+            }))
+            .with_cert_resolver(Arc::new(Forged(forged(&victim, &impostor))));
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let config =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let server = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = LinkAddr::quic(server.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let _ = incoming.await;
+            }
+        });
+
+        let (asked, admission) = recording();
+        let connecting = QuicLink::new(&PeerKey::generate().unwrap())
+            .unwrap()
+            .with_admission(admission);
+        let refused = connecting.connect(&addr, Some(victim.peer_id())).await;
+        assert!(refused.is_err(), "a forged proof was accepted");
+        let refused = connecting.connect(&addr, None).await;
+        assert!(refused.is_err(), "a forged proof was accepted");
+        assert!(asked.lock().unwrap().is_empty(), "the hook saw {asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_peer_learns_it_was_not_admitted() {
+        let accepting = QuicLink::new(&PeerKey::generate().unwrap())
+            .unwrap()
+            .with_admission(|_: &PeerId| false);
+        let listener = accepting.listen(&loopback()).await.unwrap();
+        let key = PeerKey::generate().unwrap();
+        let refused = QuicLink::new(&key)
+            .unwrap()
+            .connect(&listener.local_addr(), None)
+            .await;
+        assert!(
+            matches!(refused, Err(LinkError::NotAdmitted(p)) if p == key.peer_id()),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn neither_side_may_open_another_stream() {
+        let a = QuicLink::new(&PeerKey::generate().unwrap()).unwrap();
+        let b = QuicLink::new(&PeerKey::generate().unwrap()).unwrap();
+        let server =
+            Endpoint::server(b.server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let target = server.local_addr().unwrap();
+        let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let connecting = client
+            .connect_with(a.client_config().unwrap(), target, SERVER_NAME)
+            .unwrap();
+        let (c, accepted) =
+            tokio::join!(connecting, async { server.accept().await.unwrap().await });
+        let (c, s) = (c.unwrap(), accepted.unwrap());
+        // The connecting side opens the link's stream, and no other.
+        let stream = c.open_bi().await.unwrap();
+        assert!(!ready(c.open_bi()), "a second stream was allowed");
+        assert!(!ready(c.open_uni()), "a unidirectional stream was allowed");
+        // The accepting side opens none.
+        assert!(!ready(s.open_bi()), "the accepting side opened a stream");
+        assert!(!ready(s.open_uni()), "the accepting side opened a stream");
+        drop(stream);
+    }
 
     #[test]
     fn certificate_yields_the_peer_id() {

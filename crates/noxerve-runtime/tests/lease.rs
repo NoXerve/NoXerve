@@ -6,6 +6,12 @@
 //! A recorder polls every worker's `held()` in turn, in one task, so its
 //! records are in real-time order: the tokens it sees must never go down,
 //! and each token must belong to one worker.
+//!
+//! A release and a handover are checked by what the voters decide, not by
+//! how long they take: the unit tests of `noxerve-replication`'s lease time
+//! them on a simulated clock. Here a wall clock would time the machine
+//! too, and a runner that stalls for a second (a slow disk flush under a
+//! voter's durable write, say) is no fault of the lease.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -39,6 +45,7 @@ async fn worker(
     durable: bool,
 ) -> Worker {
     let mut b = Worker::builder(SERVICE)
+        .admit_any()
         .key_file(dir.join(format!("{i}.key")))
         .lease_with(LEASE, opts.clone());
     if durable {
@@ -95,6 +102,15 @@ impl Recorder {
             }
         });
         Recorder { seen, task }
+    }
+
+    /// Whether the recorder has seen a worker hold `token`.
+    fn saw(&self, token: Token) -> bool {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(_, t, _)| t == token)
     }
 
     /// Checks the records: tokens never go down, and each belongs to one
@@ -217,31 +233,26 @@ async fn one_holder_at_a_time(n: usize) {
     })
     .await;
 
-    // A release lets the next contender take it, sooner than an expiry.
-    let next = {
-        let lease = leases[b].clone();
-        tokio::spawn(async move { lease.acquire().await })
-    };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A release lets another worker take the lease without waiting for
+    // it to expire: the voters refuse an attempt while they keep their
+    // promise to the holder, and grant the next one once it released.
+    assert_eq!(
+        leases[b].try_acquire().await,
+        Err(LeaseError::Refused(Refusal::Held { holder: ids[a] }))
+    );
     assert!(leases[b].held().is_none());
-    let released = Instant::now();
     leases[a].release().await.unwrap();
     assert!(leases[a].held().is_none());
-    let second = next.await.unwrap().unwrap();
-    assert!(
-        released.elapsed() < Duration::from_millis(1_000),
-        "took {:?} after the release",
-        released.elapsed()
-    );
+    let second = leases[b].try_acquire().await.unwrap();
     assert!(second > first);
     tokens.push(second);
-    // Long enough for the recorder to see the tenure.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until("the recorder sees the second tenure", || {
+        recorder.saw(second)
+    })
+    .await;
 
-    // A handover reaches the named worker at once, which was not
-    // contending.
+    // A handover reaches the named worker, which was not contending.
     let mut news = leases[c].watch();
-    let handed = Instant::now();
     leases[b].handover(ids[c]).await.unwrap();
     let third = loop {
         match tokio::time::timeout(Duration::from_secs(5), news.recv()).await {
@@ -250,15 +261,11 @@ async fn one_holder_at_a_time(n: usize) {
             other => panic!("no Held event: {other:?}"),
         }
     };
-    assert!(
-        handed.elapsed() < Duration::from_millis(300),
-        "the handover took {:?}",
-        handed.elapsed()
-    );
     assert!(third > second);
     assert_eq!(leases[c].held(), Some(third));
     assert!(leases[b].held().is_none());
     tokens.push(third);
+    until("the recorder sees the third tenure", || recorder.saw(third)).await;
 
     // The holder's worker stops without a word; another takes the lease
     // once the voters' promises run out.
@@ -279,7 +286,10 @@ async fn one_holder_at_a_time(n: usize) {
     // renewal interval), and well within lease + retry + ranks.
     assert!(took >= Duration::from_millis(550), "took {took:?}");
     assert!(took < Duration::from_millis(3_000), "took {took:?}");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until("the recorder sees the fourth tenure", || {
+        recorder.saw(fourth)
+    })
+    .await;
 
     let tenures = recorder.check();
     assert!(tenures.len() >= tokens.len(), "{tenures:?}");

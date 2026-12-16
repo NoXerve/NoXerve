@@ -10,7 +10,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use noxerve_pkg::{Manifest, inspect, pack};
+use noxerve_datatype::json::{from_json, to_json};
+use noxerve_pkg::{Description, Manifest, inspect, pack};
 use serde_json::{Value as Json, json};
 
 fn vectors_path() -> PathBuf {
@@ -84,6 +85,28 @@ fn package_matches() {
         .map(|e| e.as_str().unwrap())
         .collect();
     assert_eq!(info.files, entries);
+
+    // The service's description (section 9.9), as a value and its bytes.
+    let d = &p["description"];
+    let value = info.description.to_value();
+    assert_eq!(value, from_json(&d["value"]).unwrap());
+    let data = noxerve_datatype::Payload::<()>::encode(&value, vec![])
+        .unwrap()
+        .data;
+    assert_eq!(hex(&data), d["data"].as_str().unwrap());
+    assert_eq!(Description::from_value(&value).unwrap(), info.description);
+}
+
+#[test]
+fn refused_packages_are_refused() {
+    for case in load()["refused"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let src = source(&case["files"]);
+        let out = tempfile::tempdir().unwrap();
+        let err = pack(src.path(), out.path()).expect_err(name).to_string();
+        let why = case["error"].as_str().unwrap();
+        assert!(err.contains(why), "{name}: {err}");
+    }
 }
 
 #[test]
@@ -101,8 +124,9 @@ fn manifests_match() {
     }
 }
 
-/// A component for `world` in the platform WIT plus a tiny service package.
-fn component() -> Vec<u8> {
+/// A component for `world` of a tiny service package, against the
+/// platform WIT.
+fn component(world: &str) -> Vec<u8> {
     const WIT: &str = r#"
 package example:tiny@0.1.0;
 
@@ -114,13 +138,18 @@ world service {
     include noxerve:platform/service-worker@0.1.0;
     export echo;
 }
+
+world kernel-service {
+    include noxerve:platform/kernel-worker@0.1.0;
+    export echo;
+}
 "#;
     let mut resolve = wit_parser::Resolve::default();
     resolve
         .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
         .unwrap();
     let pkg = resolve.push_str("tiny.wit", WIT).unwrap();
-    let world = resolve.select_world(&[pkg], Some("service")).unwrap();
+    let world = resolve.select_world(&[pkg], Some(world)).unwrap();
     let mut module = wit_component::dummy_module(
         &resolve,
         world,
@@ -161,7 +190,7 @@ exports = ["example:tiny/echo@0.1.0"]
 "#;
     let files: Vec<(&str, Vec<u8>)> = vec![
         ("manifest.toml", manifest.as_bytes().to_vec()),
-        ("service.wasm", component()),
+        ("service.wasm", component("service")),
         ("assets/b.txt", b"second\n".to_vec()),
         ("assets/a/z.txt", b"first\n".to_vec()),
         ("assets/empty", Vec::new()),
@@ -176,6 +205,49 @@ exports = ["example:tiny/echo@0.1.0"]
     let package = pack(src.path(), out.path()).unwrap();
     let tar = decompress(&package);
     let info = inspect(&package).unwrap();
+    let description = info.description.to_value();
+    let description_data = noxerve_datatype::Payload::<()>::encode(&description, vec![])
+        .unwrap()
+        .data;
+
+    // Packages a packer refuses, and why.
+    let kernel_manifest = manifest.replace(
+        "world = \"example:tiny/service@0.1.0\"",
+        "world = \"example:tiny/kernel-service@0.1.0\"",
+    );
+    let refused: Vec<Json> = [
+        (
+            "a kernel interface without kernel mode",
+            kernel_manifest.clone(),
+            component("kernel-service"),
+            "imports `noxerve:platform/dynamic@0.1.0`, a kernel interface, without kernel mode",
+        ),
+        (
+            "a function without a law",
+            manifest.replace("\"example:tiny/echo@0.1.0#echo\" = \"read-only\"\n", ""),
+            component("service"),
+            "exports `example:tiny/echo@0.1.0#echo` without a law",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, manifest, wasm, error)| {
+        let files = json!([
+            { "path": "manifest.toml", "content": hex(manifest.as_bytes()) },
+            { "path": "service.wasm", "content": hex(&wasm) },
+        ]);
+        json!({ "name": name, "files": files, "error": error })
+    })
+    .collect();
+    // The first one packs once kernel mode is declared.
+    let declared = kernel_manifest.replace(
+        "version = \"0.1.0\"\n",
+        "version = \"0.1.0\"\nmode = \"kernel\"\n",
+    );
+    let kernel_src = source(&json!([
+        { "path": "manifest.toml", "content": hex(declared.as_bytes()) },
+        { "path": "service.wasm", "content": hex(&component("kernel-service")) },
+    ]));
+    pack(kernel_src.path(), out.path()).expect("kernel mode declared");
 
     let base = "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n";
     let api = "[interfaces]\nexports = [\"example:x/api@1.0.0\"]\n[laws]\n";
@@ -189,13 +261,20 @@ exports = ["example:tiny/echo@0.1.0"]
                  [state.visitors]\nkind = \"map\"\nkey = \"room-id\"\n[state.config]\nkind = \"register\"\n\
                  [needs]\nfeatures = [\"gpu\"]\nat-least = {{ ram-mb = 4096 }}\n\
                  [storage]\ndata = {{ size-mb = 256 }}\ncache = {{ size-mb = 512 }}\n\
-                 [capabilities]\nnetwork = [\"api.example.com:443\"]\nprocess = true\nadmin = false\n\
+                 [capabilities]\nnetwork = [\"api.example.com:443\"]\nprocess = true\n\
                  [workers]\nmin = 2\nmax = 8\nreplicas = 5\n[limits]\nmemory-mb = 128\n\
                  [laws]\n\"example:x/api@1.0.0#get\" = \"read-only\"\n\
                  \"example:x/api@1.0.0#put\" = \"idempotent\"\n\
                  \"example:x/api@1.0.0#charge\" = {{ law = \"once\", effect-key = \"order-id\" }}\n\
                  \"example:x/api@1.0.0#[method]session.send\" = {{ law = \"once\" }}\n"
             ),
+        ),
+        ("kernel mode", format!("{base}mode = \"kernel\"\n")),
+        ("user mode", format!("{base}mode = \"user\"\n")),
+        ("unknown mode", format!("{base}mode = \"root\"\n")),
+        (
+            "administration is not a capability",
+            format!("{base}[capabilities]\nadmin = true\n"),
         ),
         ("unknown key", format!("{base}bogus = 1\n")),
         ("unknown table", format!("{base}[network]\nx = 1\n")),
@@ -312,7 +391,7 @@ exports = ["example:tiny/echo@0.1.0"]
         .collect();
 
     let out = json!({
-        "about": "Packages (docs/protocol.md, section 8). Packing `files` (paths and hex contents) gives an uncompressed tar stream of `tar_size` bytes whose BLAKE3 hash is `tar_blake3`, and a .nox file whose BLAKE3 hash is `digest`. The tar stream is fixed by the specification; `digest` also depends on the zstd encoder (`zstd_library`). `manifests`: a case with `parsed` is valid and shows every field after defaults; a case without it is refused.",
+        "about": "Packages (docs/protocol.md, section 8). Packing `files` (paths and hex contents) gives an uncompressed tar stream of `tar_size` bytes whose BLAKE3 hash is `tar_blake3`, and a .nox file whose BLAKE3 hash is `digest`. The tar stream is fixed by the specification; `digest` also depends on the zstd encoder (`zstd_library`). `description` is the package's service description (section 9.9): its value in JSON and its NoxDataType bytes. `refused`: packages a packer refuses (section 8.5), with text the refusal contains. `manifests`: a case with `parsed` is valid and shows every field after defaults; a case without it is refused.",
         "package": {
             "files": files_json,
             "file_name": package.file_name().unwrap().to_str().unwrap(),
@@ -323,7 +402,9 @@ exports = ["example:tiny/echo@0.1.0"]
             "zstd_level": 19,
             "zstd_library": "zstd 1.6.0 (zstd-sys 2.2.0+zstd.1.6.0)",
             "digest": info.digest,
+            "description": { "value": to_json(&description), "data": hex(&description_data) },
         },
+        "refused": refused,
         "manifests": manifests,
     });
     std::fs::write(

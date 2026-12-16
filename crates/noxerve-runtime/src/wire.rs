@@ -27,9 +27,10 @@
 //! | [`Frame::LocalLeaseReply`] | the answer to a [`Frame::LocalLease`] |
 //! | [`Frame::LocalLeaseEvent`] | news of a lent lease, for a client that watches it |
 //! | [`Frame::RelayOpen`] | opens a relayed stream to a member the sender has no link to |
-//! | [`Frame::RelayOpened`] | the next hop's yes to a [`Frame::RelayOpen`] |
+//! | [`Frame::RelayOpened`] | the next hop's yes to a [`Frame::RelayOpen`], with the first credit for the stream's bytes |
 //! | [`Frame::RelayRefused`] | the next hop's no to a [`Frame::RelayOpen`], with the reason |
 //! | [`Frame::RelayData`] | bytes of a relayed stream: the end-to-end session's ciphertext |
+//! | [`Frame::RelayCredit`] | lets the receiver send more bytes of a relayed stream |
 //! | [`Frame::RelayClose`] | ends a relayed stream |
 //!
 //! Callables travel as [`Desc`]riptors, in a table next to the value, as in
@@ -54,6 +55,14 @@ pub const FUNCTIONS: &str = "functions";
 /// The request name that lists the members of a worker's view, with the
 /// node each runs on and its addresses.
 pub const MEMBERS: &str = "members";
+
+/// The request name that asks a worker for its service's description: what
+/// it exports, with types and laws (protocol.md, section 9.9).
+pub const DESCRIBE: &str = "describe";
+
+/// The request name that closes one session the caller holds on the
+/// worker, given as its only argument, `session:<n>`.
+pub const DROP_SESSION: &str = "drop-session";
 
 /// One frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,11 +104,13 @@ pub enum Frame {
     /// ends it if it is `to`.
     RelayOpen(RelayOpen),
     /// The stream is open from here to its end.
-    RelayOpened(RelayStream),
+    RelayOpened(RelayOpened),
     /// The stream could not be opened.
     RelayRefused(RelayRefused),
     /// Bytes of a relayed stream.
     RelayData(RelayData),
+    /// More bytes of a relayed stream that the receiver may send.
+    RelayCredit(RelayCredit),
     /// Ends a relayed stream.
     RelayClose(RelayClose),
 }
@@ -1193,12 +1204,15 @@ pub struct RelayOpen {
     pub deadline_ms: u64,
 }
 
-/// Names a relayed stream on a connection.
+/// The answer to a [`RelayOpen`]: the stream is open from here to its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct RelayStream {
+pub struct RelayOpened {
     /// The id its opener chose.
     pub stream: u64,
+    /// How many bytes of `data` the opener may send on the stream before
+    /// the answerer grants more with [`RelayCredit`].
+    pub credit: u64,
 }
 
 /// Why a relayed stream was not opened.
@@ -1257,6 +1271,23 @@ pub struct RelayData {
     /// The bytes.
     #[serde(with = "plain_bytes")]
     pub data: Vec<u8>,
+}
+
+/// Lets the receiver send `bytes` more bytes of `data` on a relayed
+/// stream, on top of what it was granted before. Each side grants the
+/// other on each connection a stream crosses; a sender never has more
+/// bytes out than the receiver granted, and a receiver that gets more
+/// closes the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RelayCredit {
+    /// As in [`RelayData::stream`].
+    pub stream: u64,
+    /// As in [`RelayData::opener`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub opener: bool,
+    /// How many more bytes.
+    pub bytes: u64,
 }
 
 /// Ends a relayed stream. A relay passes it on to the other side.
@@ -1701,8 +1732,14 @@ mod tests {
                 ),
             ),
             (
-                Frame::RelayOpened(RelayStream { stream: 1 }),
-                map("relay-opened", vec![("stream", 1.into())]),
+                Frame::RelayOpened(RelayOpened {
+                    stream: 1,
+                    credit: 131072,
+                }),
+                map(
+                    "relay-opened",
+                    vec![("stream", 1.into()), ("credit", 131072.into())],
+                ),
             ),
             (
                 Frame::RelayRefused(RelayRefused {
@@ -1743,6 +1780,17 @@ mod tests {
                 map(
                     "relay-data",
                     vec![("stream", 4.into()), ("data", bytes(&[]))],
+                ),
+            ),
+            (
+                Frame::RelayCredit(RelayCredit {
+                    stream: 1,
+                    opener: false,
+                    bytes: 65536,
+                }),
+                map(
+                    "relay-credit",
+                    vec![("stream", 1.into()), ("bytes", 65536.into())],
                 ),
             ),
             (

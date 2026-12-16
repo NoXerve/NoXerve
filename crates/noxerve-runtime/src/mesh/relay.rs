@@ -33,8 +33,23 @@
 //! members of its view, at most [`MAX_STREAMS`] streams at once and
 //! [`MAX_STREAMS_PER_LINK`] from one link. Relay frames travel on direct
 //! links only.
+//!
+//! **Flow control.** On each connection a stream crosses, the side that
+//! receives its bytes grants the sender credit ([`Frame::RelayCredit`], and
+//! the first grant in [`Frame::RelayOpened`]); the sender never has more
+//! bytes out than it was granted, and a receiver closes a stream whose
+//! sender sends more. A relay grants, for each direction of each stream it
+//! passes on, only what its [`RelayLimits::window`] leaves after the bytes
+//! of that direction it already holds: granted and not yet received,
+//! waiting for the next hop's credit, or queued on the next hop's link and
+//! not yet written. It reserves those two windows when it accepts a stream,
+//! and refuses a stream with `busy` when the reservation would pass
+//! [`RelayLimits::total`]. So a relay never holds more than a window per
+//! direction and the total in all, and a fast sender behind a slow hop
+//! waits for credit instead of filling the relay's memory. Every stream has
+//! windows of its own, so one stream never waits for another's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
 
@@ -43,7 +58,8 @@ use noxerve_net::{Carrier, RelaySession};
 
 use super::*;
 use crate::wire::{
-    META_PEER, META_VIA, RelayClose, RelayData, RelayOpen, RelayRefusal, RelayRefused, RelayStream,
+    META_PEER, META_VIA, RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal,
+    RelayRefused,
 };
 
 /// How many relays a stream may pass through, by default.
@@ -72,6 +88,70 @@ pub(crate) const MAX_STREAMS: usize = 256;
 /// How many of those may come from one link.
 pub(crate) const MAX_STREAMS_PER_LINK: usize = 32;
 
+/// The smallest window a worker accepts in [`RelayLimits`].
+const MIN_WINDOW: usize = 1 << 10;
+
+/// What a worker buffers for relayed streams, in bytes.
+///
+/// For each direction of each stream it passes on, a relay holds at most
+/// `window` bytes, and it accepts a stream only while its two windows fit
+/// in `total` next to the streams it passes on already. An end of a
+/// relayed link holds at most `window` bytes it received and has not read.
+/// By default, a window of 128 KiB and 64 MiB in all: room for every one
+/// of the [`MAX_STREAMS`] streams a worker passes on at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayLimits {
+    pub(crate) window: usize,
+    pub(crate) total: usize,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        RelayLimits {
+            window: 128 << 10,
+            total: 64 << 20,
+        }
+    }
+}
+
+impl RelayLimits {
+    /// The default limits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The most bytes of one direction of one stream that a relay holds,
+    /// and that an end holds unread: 1 KiB at least. A stream moves at
+    /// most a window per round trip of each hop.
+    pub fn window(mut self, bytes: usize) -> Self {
+        self.window = bytes;
+        self
+    }
+
+    /// The most bytes a relay holds for all the streams it passes on: at
+    /// least two windows, for one stream.
+    pub fn total(mut self, bytes: usize) -> Self {
+        self.total = bytes;
+        self
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.window < MIN_WINDOW {
+            return Err(format!(
+                "a relay window of {} bytes is below the minimum of {MIN_WINDOW}",
+                self.window
+            ));
+        }
+        if self.total < 2 * self.window {
+            return Err(format!(
+                "a relay total of {} bytes does not hold the two windows of one stream",
+                self.total
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// How a relayed link runs: over the direct link to `via`, opened by this
 /// worker or by the other end.
 #[derive(Clone, Copy, Debug)]
@@ -90,25 +170,116 @@ type Refusal = (RelayRefusal, String);
 /// What this worker does with a stream's bytes.
 enum Entry {
     /// It ends the stream: the bytes go to the end-to-end session.
-    End(mpsc::UnboundedSender<Bytes>),
+    End {
+        tx: mpsc::UnboundedSender<Bytes>,
+        end: Arc<EndShared>,
+    },
     /// It passes the stream on: the bytes go to this other stream.
     Bridge { link: Arc<Link>, key: Key },
 }
 
-#[derive(Default)]
+/// What [`Streams::remove`] took out.
+enum Removed {
+    Nothing,
+    /// The end of a stream, to tell its session.
+    End(Arc<EndShared>),
+    /// The other half of a stream this worker passed on, to close.
+    Bridge(Arc<Link>, Key),
+}
+
+/// The flow of bytes on one stream this worker passes on, on one of the
+/// connections it crosses: the bytes that arrive there, and the bytes that
+/// leave there.
+struct Flow {
+    /// The connection.
+    link: Arc<Link>,
+    /// Credit this worker gave the peer, not used yet.
+    granted: usize,
+    /// Credit the peer gave this worker, not used yet.
+    credit: usize,
+    /// Bytes that came in on the other half and wait for credit here.
+    queue: VecDeque<Bytes>,
+    queued: usize,
+    /// Bytes queued on the link and not yet written to the connection.
+    unwritten: usize,
+}
+
+impl Flow {
+    fn new(link: Arc<Link>, granted: usize, credit: usize) -> Self {
+        Flow {
+            link,
+            granted,
+            credit,
+            queue: VecDeque::new(),
+            queued: 0,
+            unwritten: 0,
+        }
+    }
+}
+
 struct Streams {
     entries: HashMap<Key, Entry>,
-    /// Streams this worker opened and waits to hear about.
-    opening: HashMap<Key, oneshot::Sender<Result<(), Refusal>>>,
+    /// The flows of the streams this worker passes on, by stream.
+    flows: HashMap<Key, Flow>,
+    /// Streams this worker opened and waits to hear about, and the credit
+    /// the answer grants.
+    opening: HashMap<Key, oneshot::Sender<Result<usize, Refusal>>>,
     /// Streams passed on, and reserved for opens in progress.
     bridges: usize,
     /// The same, by the link the stream came in on.
     per_link: HashMap<u64, usize>,
+    /// The bytes reserved for the windows of those streams.
+    reserved: usize,
+    limits: RelayLimits,
+    /// The most bytes one direction of one stream held at once, and the
+    /// most this worker reserved (tests only).
+    #[cfg(test)]
+    high: (usize, usize),
 }
 
 impl Streams {
+    fn new(limits: RelayLimits) -> Self {
+        Streams {
+            entries: HashMap::new(),
+            flows: HashMap::new(),
+            opening: HashMap::new(),
+            bridges: 0,
+            per_link: HashMap::new(),
+            reserved: 0,
+            limits,
+            #[cfg(test)]
+            high: (0, 0),
+        }
+    }
+
+    /// What one stream reserves: a window each way.
+    fn reservation(&self) -> usize {
+        2 * self.limits.window
+    }
+
+    /// Reserves room for a stream that came in on link `incoming`, or
+    /// says why there is none.
+    fn reserve(&mut self, incoming: u64) -> Result<(), String> {
+        let here = self.per_link.get(&incoming).copied().unwrap_or(0);
+        if self.bridges >= MAX_STREAMS || here >= MAX_STREAMS_PER_LINK {
+            return Err("this worker relays as many streams as it allows".into());
+        }
+        if self.reserved + self.reservation() > self.limits.total {
+            return Err("this worker holds as many bytes for relayed streams as it allows".into());
+        }
+        self.bridges += 1;
+        *self.per_link.entry(incoming).or_default() += 1;
+        self.reserved += self.reservation();
+        #[cfg(test)]
+        {
+            self.high.1 = self.high.1.max(self.reserved);
+        }
+        Ok(())
+    }
+
     fn release(&mut self, incoming: u64) {
         self.bridges = self.bridges.saturating_sub(1);
+        self.reserved = self.reserved.saturating_sub(self.reservation());
         if let Some(n) = self.per_link.get_mut(&incoming) {
             *n -= 1;
             if *n == 0 {
@@ -118,16 +289,37 @@ impl Streams {
     }
 
     /// Removes the stream `key`, and its other half if this worker passes
-    /// it on: returns that half, to close.
-    fn remove(&mut self, key: Key) -> Option<(Arc<Link>, Key)> {
-        match self.entries.remove(&key)? {
-            Entry::End(_) => None,
-            Entry::Bridge { link, key: other } => {
+    /// it on.
+    fn remove(&mut self, key: Key) -> Removed {
+        match self.entries.remove(&key) {
+            None => Removed::Nothing,
+            Some(Entry::End { end, .. }) => Removed::End(end),
+            Some(Entry::Bridge { link, key: other }) => {
                 self.entries.remove(&other);
+                self.flows.remove(&key);
+                self.flows.remove(&other);
                 let incoming = if key.2 { other.0 } else { key.0 };
                 self.release(incoming);
-                Some((link, other))
+                Removed::Bridge(link, other)
             }
+        }
+    }
+
+    /// The bytes of the direction that leaves on `out` that this worker
+    /// holds, and the stream they come in on.
+    fn held(&self, out: Key) -> Option<(usize, Key)> {
+        let Some(Entry::Bridge { key: inn, .. }) = self.entries.get(&out) else {
+            return None;
+        };
+        let leaving = self.flows.get(&out)?;
+        let coming = self.flows.get(inn)?;
+        Some((coming.granted + leaving.queued + leaving.unwritten, *inn))
+    }
+
+    #[cfg(test)]
+    fn note(&mut self, out: Key) {
+        if let Some((held, _)) = self.held(out) {
+            self.high.0 = self.high.0.max(held);
         }
     }
 }
@@ -136,6 +328,7 @@ impl Streams {
 pub(crate) struct Relays {
     next_stream: AtomicU64,
     streams: Mutex<Streams>,
+    limits: RelayLimits,
     /// One relayed open at a time per destination.
     gates: Mutex<HashMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
     /// When a direct link to a member last failed.
@@ -148,13 +341,18 @@ pub(crate) struct Relays {
     /// the ends notice.
     #[cfg(test)]
     tamper: AtomicBool,
+    /// Whether this worker, as an end, sends without waiting for credit,
+    /// to test that relays refuse it.
+    #[cfg(test)]
+    greedy: Arc<AtomicBool>,
 }
 
 impl Relays {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(limits: RelayLimits) -> Self {
         Relays {
             next_stream: AtomicU64::new(0),
-            streams: Mutex::new(Streams::default()),
+            streams: Mutex::new(Streams::new(limits)),
+            limits,
             gates: Mutex::new(HashMap::new()),
             direct_failed: Mutex::new(HashMap::new()),
             via: Mutex::new((String::new(), None)),
@@ -162,6 +360,8 @@ impl Relays {
             hop_limit: AtomicU8::new(HOP_LIMIT),
             #[cfg(test)]
             tamper: AtomicBool::new(false),
+            #[cfg(test)]
+            greedy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -198,6 +398,13 @@ impl Relays {
     #[cfg(test)]
     pub(crate) fn set_tamper(&self, on: bool) {
         self.tamper.store(on, Ordering::Relaxed);
+    }
+
+    /// Makes this worker, as an end, send without waiting for credit
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_greedy(&self, on: bool) {
+        self.greedy.store(on, Ordering::Relaxed);
     }
 }
 
@@ -462,14 +669,19 @@ impl Mesh {
                     }
                     Err(_) => break,
                 };
-            let key = match self.open_stream(&first, &peer, &me, hops, deadline).await {
-                Ok(key) => key,
+            let (key, credit) = match self.open_stream(&first, &peer, &me, hops, deadline).await {
+                Ok(opened) => opened,
                 Err(refusal) => {
                     answered = Some(refusal_failure(refusal, relay));
                     continue;
                 }
             };
-            let carrier = self.stream_end(&first, key);
+            let carrier = self.stream_end(&first, key, credit);
+            let _ = first.post(&Frame::RelayCredit(RelayCredit {
+                stream: key.1,
+                opener: key.2,
+                bytes: self.relays.limits.window as u64,
+            }));
             match session.connect(Box::new(carrier), peer).await {
                 Ok(conn) => {
                     let hop = Hop {
@@ -522,25 +734,48 @@ impl Mesh {
         }
     }
 
-    /// Registers this worker as the end of stream `key` on `link`.
-    fn stream_end(self: &Arc<Self>, link: &Arc<Link>, key: Key) -> StreamEnd {
+    /// Registers this worker as the end of stream `key` on `link`, with
+    /// `credit` from the peer. It grants the peer a window, which the
+    /// caller announces.
+    fn stream_end(self: &Arc<Self>, link: &Arc<Link>, key: Key, credit: usize) -> StreamEnd {
         let (tx, rx) = mpsc::unbounded_channel();
+        let window = self.relays.limits.window;
+        let end = Arc::new(EndShared {
+            link: link.clone(),
+            key,
+            window,
+            flow: Mutex::new(EndFlow {
+                granted: window,
+                unread: 0,
+                credit,
+                outbox: VecDeque::new(),
+                closed: false,
+            }),
+            drained: Notify::new(),
+            #[cfg(test)]
+            greedy: self.relays.greedy.clone(),
+        });
         self.relays
             .streams
             .lock()
             .expect("streams lock")
             .entries
-            .insert(key, Entry::End(tx));
+            .insert(
+                key,
+                Entry::End {
+                    tx,
+                    end: end.clone(),
+                },
+            );
         StreamEnd {
             mesh: Arc::downgrade(self),
-            link: link.clone(),
-            key,
+            end,
             rx: tokio::sync::Mutex::new(rx),
-            done: AtomicBool::new(false),
         }
     }
 
-    /// Opens a stream towards `to` on `link` and waits for the answer.
+    /// Opens a stream towards `to` on `link` and waits for the answer: the
+    /// stream, and the credit the next hop granted.
     async fn open_stream(
         &self,
         link: &Arc<Link>,
@@ -548,7 +783,7 @@ impl Mesh {
         from: &PeerId,
         hops: u8,
         deadline: Instant,
-    ) -> Result<Key, Refusal> {
+    ) -> Result<(Key, usize), Refusal> {
         let stream = self.relays.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         let key = (link.id, stream, true);
         let (tx, rx) = oneshot::channel();
@@ -586,7 +821,7 @@ impl Mesh {
             .expect("streams lock")
             .opening
             .remove(&key);
-        answer.map(|()| key)
+        answer.map(|credit| (key, credit))
     }
 
     /// Handles a relay frame that arrived on `link`.
@@ -601,8 +836,9 @@ impl Mesh {
                 let link = link.clone();
                 tokio::spawn(async move { mesh.relay_open(link, open).await });
             }
-            Frame::RelayOpened(RelayStream { stream }) => {
-                self.answer_open((link.id, stream, true), Ok(()));
+            Frame::RelayOpened(RelayOpened { stream, credit }) => {
+                let credit = usize::try_from(credit).unwrap_or(usize::MAX);
+                self.answer_open((link.id, stream, true), Ok(credit));
             }
             Frame::RelayRefused(RelayRefused {
                 stream,
@@ -616,6 +852,14 @@ impl Mesh {
                 opener,
                 data,
             }) => self.relay_data((link.id, stream, !opener), data),
+            Frame::RelayCredit(RelayCredit {
+                stream,
+                opener,
+                bytes,
+            }) => {
+                let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+                self.relay_credit((link.id, stream, !opener), bytes);
+            }
             Frame::RelayClose(RelayClose { stream, opener }) => {
                 self.close_stream((link.id, stream, !opener));
             }
@@ -623,7 +867,7 @@ impl Mesh {
         }
     }
 
-    fn answer_open(&self, key: Key, answer: Result<(), Refusal>) {
+    fn answer_open(&self, key: Key, answer: Result<usize, Refusal>) {
         let waiter = self
             .relays
             .streams
@@ -636,19 +880,31 @@ impl Mesh {
         }
     }
 
-    /// Bytes of stream `key`: to the session, or on to the other stream.
-    fn relay_data(&self, key: Key, data: Vec<u8>) {
-        let target = {
-            let streams = self.relays.streams.lock().expect("streams lock");
-            match streams.entries.get(&key) {
-                None => return,
-                Some(Entry::End(tx)) => {
-                    let _ = tx.send(Bytes::from(data));
-                    return;
+    /// Bytes of stream `key`: to the session, or on to the other stream,
+    /// within the credit this worker granted.
+    fn relay_data(self: &Arc<Self>, key: Key, data: Vec<u8>) {
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        let other = match streams.entries.get(&key) {
+            None => return,
+            Some(Entry::End { tx, end }) => {
+                let (tx, end) = (tx.clone(), end.clone());
+                drop(streams);
+                if end.arrive(&tx, data).is_err() {
+                    self.abort_stream(key);
                 }
-                Some(Entry::Bridge { link, key }) => (link.clone(), *key),
+                return;
             }
+            Some(Entry::Bridge { key: other, .. }) => *other,
         };
+        let Some(coming) = streams.flows.get_mut(&key) else {
+            return;
+        };
+        if data.len() > coming.granted {
+            // More than this worker granted: the sender broke the rules.
+            drop(streams);
+            return self.abort_stream(key);
+        }
+        coming.granted -= data.len();
         #[cfg(test)]
         let data = {
             let mut data = data;
@@ -659,37 +915,136 @@ impl Mesh {
             }
             data
         };
-        let (link, other) = target;
-        let sent = link.post(&Frame::RelayData(RelayData {
-            stream: other.1,
-            opener: other.2,
-            data,
-        }));
-        if sent.is_err() {
-            self.close_stream(key);
+        if data.is_empty() {
+            return;
         }
+        let Some(leaving) = streams.flows.get_mut(&other) else {
+            return;
+        };
+        leaving.queued += data.len();
+        leaving.queue.push_back(Bytes::from(data));
+        #[cfg(test)]
+        streams.note(other);
+        if !self.pump(&mut streams, other) {
+            drop(streams);
+            self.abort_stream(key);
+        }
+    }
+
+    /// Credit for stream `key`: more bytes may leave on it.
+    fn relay_credit(self: &Arc<Self>, key: Key, bytes: usize) {
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        match streams.entries.get(&key) {
+            None => {}
+            Some(Entry::End { end, .. }) => {
+                let end = end.clone();
+                drop(streams);
+                if end.add_credit(bytes).is_err() {
+                    self.abort_stream(key);
+                }
+            }
+            Some(Entry::Bridge { .. }) => {
+                if let Some(flow) = streams.flows.get_mut(&key) {
+                    flow.credit = flow.credit.saturating_add(bytes);
+                }
+                if !self.pump(&mut streams, key) {
+                    drop(streams);
+                    self.abort_stream(key);
+                }
+            }
+        }
+    }
+
+    /// Passes on, on stream `key`, as many of the bytes waiting there as
+    /// its credit allows. False if the link is closed.
+    fn pump(self: &Arc<Self>, streams: &mut Streams, key: Key) -> bool {
+        let Some(flow) = streams.flows.get_mut(&key) else {
+            return true;
+        };
+        while flow.credit > 0
+            && let Some(front) = flow.queue.front_mut()
+        {
+            let n = front.len().min(flow.credit);
+            let piece = front.split_to(n);
+            if front.is_empty() {
+                flow.queue.pop_front();
+            }
+            flow.credit -= n;
+            flow.queued -= n;
+            flow.unwritten += n;
+            let mesh = Arc::downgrade(self);
+            let written: Written = Box::new(move || {
+                if let Some(mesh) = mesh.upgrade() {
+                    mesh.relay_written(key, n);
+                }
+            });
+            let frame = Frame::RelayData(RelayData {
+                stream: key.1,
+                opener: key.2,
+                data: piece.to_vec(),
+            });
+            if flow.link.post_then(&frame, Some(written)).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `n` bytes that left on stream `key` were written: the sender on the
+    /// other half may send that many more, once they add up to half a
+    /// window.
+    fn relay_written(&self, key: Key, n: usize) {
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        let Some(flow) = streams.flows.get_mut(&key) else {
+            return;
+        };
+        flow.unwritten = flow.unwritten.saturating_sub(n);
+        let window = streams.limits.window;
+        let Some((held, inn)) = streams.held(key) else {
+            return;
+        };
+        let more = window.saturating_sub(held);
+        if more == 0 || more < window / 2 {
+            return;
+        }
+        let Some(coming) = streams.flows.get_mut(&inn) else {
+            return;
+        };
+        coming.granted += more;
+        let _ = coming.link.post(&Frame::RelayCredit(RelayCredit {
+            stream: inn.1,
+            opener: inn.2,
+            bytes: more as u64,
+        }));
+    }
+
+    /// Stream `key` broke the rules: close it on both sides.
+    fn abort_stream(&self, key: Key) {
+        let link = self.links.lock().expect("links lock").get(&key.0).cloned();
+        if let Some(link) = link {
+            let _ = link.post(&Frame::RelayClose(RelayClose {
+                stream: key.1,
+                opener: key.2,
+            }));
+        }
+        self.close_stream(key);
     }
 
     /// Stream `key` ended: forget it, and close its other half.
     fn close_stream(&self, key: Key) {
-        let other = self
+        let removed = self
             .relays
             .streams
             .lock()
             .expect("streams lock")
             .remove(key);
-        if let Some((link, other)) = other {
-            let _ = link.post(&Frame::RelayClose(RelayClose {
-                stream: other.1,
-                opener: other.2,
-            }));
-        }
+        finish_removed(removed);
     }
 
     /// Link `id` closed: every stream on it ends, and the streams it was
     /// joined to close.
     pub(super) fn relay_closed(&self, id: u64) {
-        let others = {
+        let removed = {
             let mut streams = self.relays.streams.lock().expect("streams lock");
             streams.opening.retain(|key, _| key.0 != id);
             let keys: Vec<Key> = streams
@@ -699,14 +1054,11 @@ impl Mesh {
                 .copied()
                 .collect();
             keys.into_iter()
-                .filter_map(|key| streams.remove(key))
+                .map(|key| streams.remove(key))
                 .collect::<Vec<_>>()
         };
-        for (link, other) in others {
-            let _ = link.post(&Frame::RelayClose(RelayClose {
-                stream: other.1,
-                opener: other.2,
-            }));
+        for removed in removed {
+            finish_removed(removed);
         }
     }
 
@@ -756,8 +1108,11 @@ impl Mesh {
                 Ok(session) => session,
                 Err(f) => return refuse(RelayRefusal::Unreachable, f.message),
             };
-            let carrier = self.stream_end(&link, key);
-            let _ = link.post(&Frame::RelayOpened(RelayStream { stream }));
+            let carrier = self.stream_end(&link, key, 0);
+            let _ = link.post(&Frame::RelayOpened(RelayOpened {
+                stream,
+                credit: self.relays.limits.window as u64,
+            }));
             if let Ok(conn) = session.accept(Box::new(carrier), Some(from)).await {
                 let hop = Hop {
                     via: link.worker,
@@ -781,17 +1136,14 @@ impl Mesh {
                 format!("no worker {to_worker} in the view"),
             );
         }
-        {
-            let mut streams = self.relays.streams.lock().expect("streams lock");
-            let here = streams.per_link.get(&link.id).copied().unwrap_or(0);
-            if streams.bridges >= MAX_STREAMS || here >= MAX_STREAMS_PER_LINK {
-                return refuse(
-                    RelayRefusal::Busy,
-                    "this worker relays as many streams as it allows".into(),
-                );
-            }
-            streams.bridges += 1;
-            *streams.per_link.entry(link.id).or_default() += 1;
+        let reserved = self
+            .relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .reserve(link.id);
+        if let Err(why) = reserved {
+            return refuse(RelayRefusal::Busy, why);
         }
         let wait = Duration::from_millis(open.deadline_ms).min(OPEN_TIMEOUT);
         let deadline = Instant::now() + wait;
@@ -806,7 +1158,7 @@ impl Mesh {
         match tokio::time::timeout_at(deadline.into(), self.direct_link(to_worker)).await {
             Ok(Ok(next)) if next.peer == to => {
                 match self.open_stream(&next, &to, &from, hops, deadline).await {
-                    Ok(next_key) => opened = Some((next, next_key)),
+                    Ok((next_key, credit)) => opened = Some((next, next_key, credit)),
                     Err(refusal) => last = refusal,
                 }
             }
@@ -827,8 +1179,8 @@ impl Mesh {
                     continue;
                 };
                 match self.open_stream(&next, &to, &from, hops, deadline).await {
-                    Ok(next_key) => {
-                        opened = Some((next, next_key));
+                    Ok((next_key, credit)) => {
+                        opened = Some((next, next_key, credit));
                         break;
                     }
                     Err(refusal) => last = refusal,
@@ -837,7 +1189,10 @@ impl Mesh {
         }
         let mut streams = self.relays.streams.lock().expect("streams lock");
         match opened {
-            Some((next, next_key)) if !link.is_closed() && !next.is_closed() => {
+            Some((next, next_key, credit)) if !link.is_closed() && !next.is_closed() => {
+                // A window each way, reserved above: the previous hop may
+                // send a window towards `to`, the next hop one back.
+                let window = streams.limits.window;
                 streams.entries.insert(
                     key,
                     Entry::Bridge {
@@ -852,13 +1207,26 @@ impl Mesh {
                         key,
                     },
                 );
-                drop(streams);
-                let _ = link.post(&Frame::RelayOpened(RelayStream { stream }));
+                streams
+                    .flows
+                    .insert(key, Flow::new(link.clone(), window, 0));
+                streams
+                    .flows
+                    .insert(next_key, Flow::new(next.clone(), window, credit));
+                let _ = link.post(&Frame::RelayOpened(RelayOpened {
+                    stream,
+                    credit: window as u64,
+                }));
+                let _ = next.post(&Frame::RelayCredit(RelayCredit {
+                    stream: next_key.1,
+                    opener: next_key.2,
+                    bytes: window as u64,
+                }));
             }
             other => {
                 streams.release(link.id);
                 drop(streams);
-                if let Some((next, next_key)) = other {
+                if let Some((next, next_key, _)) = other {
                     let _ = next.post(&Frame::RelayClose(RelayClose {
                         stream: next_key.1,
                         opener: true,
@@ -908,31 +1276,151 @@ impl Mesh {
     }
 }
 
+/// Tells whatever `remove` took out that its stream ended.
+fn finish_removed(removed: Removed) {
+    match removed {
+        Removed::Nothing => {}
+        Removed::End(end) => end.close(),
+        Removed::Bridge(link, other) => {
+            let _ = link.post(&Frame::RelayClose(RelayClose {
+                stream: other.1,
+                opener: other.2,
+            }));
+        }
+    }
+}
+
+/// The flow of bytes at this worker's end of a relayed stream.
+struct EndFlow {
+    /// Credit this worker gave the peer, not used yet.
+    granted: usize,
+    /// Bytes received that the session has not read.
+    unread: usize,
+    /// Credit the peer gave this worker, not used yet.
+    credit: usize,
+    /// The session's bytes that wait for credit.
+    outbox: VecDeque<Bytes>,
+    /// The stream ended.
+    closed: bool,
+}
+
+/// This worker's end of a relayed stream, as the mesh and the session's
+/// carrier share it.
+struct EndShared {
+    link: Arc<Link>,
+    key: Key,
+    window: usize,
+    flow: Mutex<EndFlow>,
+    /// Woken when the outbox empties or the stream ends.
+    drained: Notify,
+    /// Sends without waiting for credit (tests only).
+    #[cfg(test)]
+    greedy: Arc<AtomicBool>,
+}
+
+impl EndShared {
+    /// Bytes from the peer, within the credit this worker granted.
+    fn arrive(&self, tx: &mpsc::UnboundedSender<Bytes>, data: Vec<u8>) -> Result<(), ()> {
+        let mut flow = self.flow.lock().expect("flow lock");
+        if data.len() > flow.granted {
+            return Err(());
+        }
+        flow.granted -= data.len();
+        flow.unread += data.len();
+        let _ = tx.send(Bytes::from(data));
+        Ok(())
+    }
+
+    /// The session read `n` bytes: grant them again, once they add up to
+    /// half a window.
+    fn read(&self, n: usize) {
+        let mut flow = self.flow.lock().expect("flow lock");
+        flow.unread = flow.unread.saturating_sub(n);
+        let more = self.window.saturating_sub(flow.granted + flow.unread);
+        if flow.closed || more == 0 || more < self.window / 2 {
+            return;
+        }
+        flow.granted += more;
+        let _ = self.link.post(&Frame::RelayCredit(RelayCredit {
+            stream: self.key.1,
+            opener: self.key.2,
+            bytes: more as u64,
+        }));
+    }
+
+    fn add_credit(&self, bytes: usize) -> Result<(), ()> {
+        let mut flow = self.flow.lock().expect("flow lock");
+        flow.credit = flow.credit.saturating_add(bytes);
+        self.pump(&mut flow)
+    }
+
+    /// Sends as much of the outbox as the credit allows.
+    fn pump(&self, flow: &mut EndFlow) -> Result<(), ()> {
+        #[cfg(test)]
+        if self.greedy.load(Ordering::Relaxed) {
+            flow.credit = usize::MAX;
+        }
+        while flow.credit > 0
+            && let Some(front) = flow.outbox.front_mut()
+        {
+            let n = front.len().min(flow.credit);
+            let piece = front.split_to(n);
+            if front.is_empty() {
+                flow.outbox.pop_front();
+            }
+            flow.credit -= n;
+            let frame = Frame::RelayData(RelayData {
+                stream: self.key.1,
+                opener: self.key.2,
+                data: piece.to_vec(),
+            });
+            if self.link.post(&frame).is_err() {
+                flow.closed = true;
+                self.drained.notify_waiters();
+                return Err(());
+            }
+        }
+        if flow.outbox.is_empty() {
+            self.drained.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// The stream ended.
+    fn close(&self) {
+        self.flow.lock().expect("flow lock").closed = true;
+        self.drained.notify_waiters();
+    }
+}
+
 /// This worker's end of a relayed stream, as the session's carrier.
 struct StreamEnd {
     mesh: Weak<Mesh>,
-    link: Arc<Link>,
-    key: Key,
+    end: Arc<EndShared>,
     rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
-    done: AtomicBool,
 }
 
 impl StreamEnd {
     fn finish(&self) {
-        if self.done.swap(true, Ordering::Relaxed) {
-            return;
+        {
+            let mut flow = self.end.flow.lock().expect("flow lock");
+            if flow.closed {
+                return;
+            }
+            flow.closed = true;
         }
+        self.end.drained.notify_waiters();
         if let Some(mesh) = self.mesh.upgrade() {
             mesh.relays
                 .streams
                 .lock()
                 .expect("streams lock")
                 .entries
-                .remove(&self.key);
+                .remove(&self.end.key);
         }
-        let _ = self.link.post(&Frame::RelayClose(RelayClose {
-            stream: self.key.1,
-            opener: self.key.2,
+        let _ = self.end.link.post(&Frame::RelayClose(RelayClose {
+            stream: self.end.key.1,
+            opener: self.end.key.2,
         }));
     }
 }
@@ -940,20 +1428,33 @@ impl StreamEnd {
 #[async_trait]
 impl Carrier for StreamEnd {
     fn send(&self, chunk: Bytes) -> Result<(), LinkError> {
-        if self.done.load(Ordering::Relaxed) {
+        let mut flow = self.end.flow.lock().expect("flow lock");
+        if flow.closed {
             return Err(LinkError::Closed);
         }
-        self.link
-            .post(&Frame::RelayData(RelayData {
-                stream: self.key.1,
-                opener: self.key.2,
-                data: chunk.to_vec(),
-            }))
-            .map_err(|_| LinkError::Closed)
+        flow.outbox.push_back(chunk);
+        self.end.pump(&mut flow).map_err(|()| LinkError::Closed)
+    }
+
+    async fn ready(&self) {
+        loop {
+            let drained = self.end.drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            {
+                let flow = self.end.flow.lock().expect("flow lock");
+                if flow.closed || flow.outbox.is_empty() {
+                    return;
+                }
+            }
+            drained.await;
+        }
     }
 
     async fn recv(&self) -> Option<Bytes> {
-        self.rx.lock().await.recv().await
+        let chunk = self.rx.lock().await.recv().await?;
+        self.end.read(chunk.len());
+        Some(chunk)
     }
 
     fn close(&self) {
@@ -987,6 +1488,9 @@ mod tests {
         Functions::new()
             .add_with("t.whoami", Law::ReadOnly, |req| async move {
                 Ok(Reply::new(Value::Int(req.worker.id() as i64)))
+            })
+            .add_with("t.echo", Law::ReadOnly, |req| async move {
+                Ok(Reply::new(req.arg(0)?.clone()))
             })
             .add("t.charge", move |_req| {
                 let counts = c1.clone();
@@ -1031,9 +1535,15 @@ mod tests {
     }
 
     async fn start(key: PeerKey, join: Option<&Worker>) -> Member {
+        start_with(key, join, RelayLimits::default()).await
+    }
+
+    async fn start_with(key: PeerKey, join: Option<&Worker>, limits: RelayLimits) -> Member {
         let counts = Arc::new(Counts::default());
         let mut builder = Worker::builder("org.test.relay")
+            .admit_any()
             .key(key)
+            .relay_limits(limits)
             .functions(functions(counts.clone()));
         if let Some(other) = join {
             builder = builder.join(other.addrs()[0].clone());
@@ -1153,7 +1663,7 @@ mod tests {
             .chunk_size(256 << 10)
             .timeout(Duration::from_millis(500));
         let start = async |key: PeerKey, join: Option<&Worker>, blobs: bool| {
-            let mut builder = Worker::builder("org.test.relay").key(key);
+            let mut builder = Worker::builder("org.test.relay").admit_any().key(key);
             if blobs {
                 builder = builder.blob_with("files", opts.clone());
             }
@@ -1399,6 +1909,134 @@ mod tests {
 
         for m in [c, d, b, a] {
             m.worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_holds_no_more_than_its_window() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        // B relays with a small window: what A and C send each other in
+        // large calls passes through it a few KiB at a time.
+        let window = 4 << 10;
+        let limits = RelayLimits::new().window(window).total(64 * window);
+        let a = start(ka, None).await;
+        let b = start_with(kb, Some(&a.worker), limits).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+        until("a reaches c", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+
+        let big = Value::Bytes((0..200_000).map(|i| (i % 251) as u8).collect());
+        let calls = (0..4).map(|_| {
+            let worker = a.worker.clone();
+            let to = c.worker.id();
+            let big = big.clone();
+            tokio::spawn(async move { worker.call(to, "t.echo", vec![big], vec![]).await })
+        });
+        for call in calls.collect::<Vec<_>>() {
+            assert_eq!(call.await.unwrap().unwrap().value, big);
+        }
+        assert!(pooled(&a, &c).unwrap().relayed);
+        let (held, reserved) = b.worker.mesh().relays.streams.lock().unwrap().high;
+        assert!(held > 0, "b held no bytes");
+        assert!(held <= window, "b held {held} bytes of one direction");
+        assert!(reserved <= 64 * window, "b reserved {reserved} bytes");
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_closes_a_stream_whose_sender_ignores_credit() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let window = 4 << 10;
+        let limits = RelayLimits::new().window(window).total(64 * window);
+        let a = start(ka, None).await;
+        let b = start_with(kb, Some(&a.worker), limits).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+        until("a reaches c", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+
+        // A sends a large call without waiting for B's credit: B closes
+        // the stream rather than hold the bytes, and the call fails.
+        let big = Value::Bytes(vec![7; 64 << 10]);
+        a.worker.mesh().relays.set_greedy(true);
+        let got = a
+            .worker
+            .call(c.worker.id(), "t.echo", vec![big.clone()], vec![])
+            .await;
+        assert!(got.is_err(), "{got:?}");
+        let (held, _) = b.worker.mesh().relays.streams.lock().unwrap().high;
+        assert!(held <= window, "b held {held} bytes of one direction");
+
+        // Within the credit, the same call goes through.
+        a.worker.mesh().relays.set_greedy(false);
+        until("a reaches c again", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+        let got = a
+            .worker
+            .call(c.worker.id(), "t.echo", vec![big.clone()], vec![])
+            .await;
+        assert_eq!(got.unwrap().value, big);
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn a_relay_reserves_two_windows_per_stream_within_its_total() {
+        let limits = RelayLimits::new().window(4 << 10).total(20 << 10);
+        let mut streams = Streams::new(limits);
+        // 20 KiB holds two streams of two 4 KiB windows, not three.
+        assert!(streams.reserve(1).is_ok());
+        assert!(streams.reserve(2).is_ok());
+        let busy = streams.reserve(3).unwrap_err();
+        assert!(busy.contains("bytes"), "{busy}");
+        streams.release(1);
+        assert!(streams.reserve(3).is_ok());
+        assert_eq!(streams.reserved, 16 << 10);
+
+        // The stream count caps as well, per link and in all.
+        let mut streams = Streams::new(RelayLimits::new().window(1 << 10).total(1 << 30));
+        for _ in 0..MAX_STREAMS_PER_LINK {
+            streams.reserve(7).unwrap();
+        }
+        assert!(streams.reserve(7).is_err());
+        for link in 0..(MAX_STREAMS - MAX_STREAMS_PER_LINK) as u64 {
+            streams.reserve(100 + link).unwrap();
+        }
+        assert!(streams.reserve(8).is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_limits_are_checked_at_start() {
+        for limits in [
+            RelayLimits::new().window(100),
+            RelayLimits::new().window(64 << 10).total(64 << 10),
+        ] {
+            let refused = Worker::builder("org.test.relay")
+                .admit_any()
+                .relay_limits(limits)
+                .start()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refused, crate::WorkerError::Invalid(why) if why.contains("relay")),
+                "{refused}"
+            );
         }
     }
 

@@ -13,6 +13,10 @@ authors.workspace = true
 unsafe_code = "deny"
 missing_docs = "warn"
 
+[features]
+# Exposes the Unix-socket handshake for the fuzz targets in fuzz/.
+fuzzing = []
+
 [dependencies]
 noxerve-placement.workspace = true
 async-trait = "0.1"
