@@ -1,5 +1,24 @@
 {
-  "rust": "none yet",
+  "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "instructions": {
+    "bounded_loads.n_1000": 18427,
+    "datatype_decode.record": 273715,
+    "datatype_encode.record": 88044,
+    "fanout_tree.n_1000": 746214,
+    "frame_decode.call": 273969,
+    "frame_decode.reply": 10476,
+    "frame_encode.call": 86942,
+    "frame_encode.reply": 3758,
+    "map_delta.entries_10000": 19225029,
+    "map_delta_since.entries_10000": 34338944,
+    "map_merge.entries_10000": 25975467,
+    "place_3.n_100": 158477,
+    "place_3.n_1000": 1746183,
+    "place_3.n_10000": 19196347,
+    "place_on_3.n_1000": 3322676,
+    "rank_all.n_1000": 1756153,
+    "register_compare_and_set.three_replicas": 8351,
+    "register_read.three_replicas": 4173,
+    "register_write.three_replicas": 7673
   }
 }

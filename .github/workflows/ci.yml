@@ -280,7 +280,7 @@ jobs:
         run: cargo bench --locked -p noxerve-bench --features instructions --bench instructions -- --save-summary=json
       - name: Compare with the baseline
         run: >
-          cargo run --locked -q -p noxerve-bench --bin bench-compare --
+          cargo run --release --locked -q -p noxerve-bench --bin bench-compare --
           --summaries target/gungraun --baseline crates/noxerve-bench/baseline.json
           --threshold 5 --markdown "$GITHUB_STEP_SUMMARY"
           --write bench-baseline.json --rust "$(rustc --version)"

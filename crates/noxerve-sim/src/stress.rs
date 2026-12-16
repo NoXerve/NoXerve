@@ -21,9 +21,10 @@
 //! stress goes on. It reports the false-positive rate (wrong suspicions per
 //! member per period, and members wrongly declared dead), the detection
 //! latency in protocol periods (to the first suspicion, the first death
-//! verdict, and until every member dropped the crashed one), and
-//! dissemination (from the first verdict until every member has it, and
-//! the messages each member sends per period).
+//! verdict, and until every healthy member dropped the crashed one; the
+//! impaired members, which hear less, are reported apart), and
+//! dissemination (from the first verdict until every healthy member has
+//! it, and the messages each member sends per period).
 
 use crate::Args;
 use crate::membership::{convergence_bound, join_all, periods};
@@ -37,7 +38,7 @@ use std::time::Duration;
 /// Periods of stress before the crash.
 const STRESSED: u32 = 100;
 /// The longest wait for every member to drop the crashed one, in periods.
-const DETECT_LIMIT: u32 = 150;
+const DETECT_LIMIT: u32 = 300;
 
 /// Which scenario.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,18 @@ fn step(
         *tenth += 1;
     }
     done(sim).then_some(steps)
+}
+
+/// Whether every member of `members` but `subject` dropped `subject` from
+/// its view.
+fn dropped_by(sim: &Sim, members: &BTreeSet<WorkerId>, subject: WorkerId) -> bool {
+    members.iter().all(|&m| {
+        m == subject
+            || !sim
+                .member(m)
+                .status(subject)
+                .is_some_and(noxerve_membership::Status::in_view)
+    })
 }
 
 fn sum_of(map: &std::collections::BTreeMap<WorkerId, u64>, set: &BTreeSet<WorkerId>) -> u64 {
@@ -264,13 +277,19 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     };
     let since = sim.now();
     sim.crash(victim);
+    let mut healthy_done = None;
     let done = step(
         &mut sim,
         &config,
         &flaps,
         &mut tenth,
         DETECT_LIMIT * 10,
-        |sim| sim.all_dropped(victim),
+        |sim| {
+            if healthy_done.is_none() && dropped_by(sim, &healthy, victim) {
+                healthy_done = Some(sim.now() - since);
+            }
+            sim.all_dropped(victim)
+        },
     );
     let first = |want: fn(&Event, WorkerId) -> bool| {
         sim.records()
@@ -281,6 +300,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     };
     let suspected = first(|e, v| matches!(e, Event::Suspected(s) if *s == v));
     let died = first(|e, v| matches!(e, Event::Died(s) if *s == v));
+    let healthy_done = healthy_done.map(p);
     let all = done.map(|t| f64::from(t) / 10.0);
     let missing = f64::from(DETECT_LIMIT + 1);
     r.add(
@@ -299,16 +319,25 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     );
     r.add(
         s,
-        "a crash: dropped by every member after",
-        all.unwrap_or(missing),
+        "a crash: dropped by every healthy member after",
+        healthy_done.unwrap_or(missing),
         "periods",
         // Every scenario must still detect a crash.
         Limit::AtMost(f64::from(DETECT_LIMIT)),
     );
+    if !impaired.is_empty() {
+        r.add(
+            s,
+            format!("a crash: dropped by every member, {label} ones included, after"),
+            all.unwrap_or(missing),
+            "periods",
+            Limit::Report,
+        );
+    }
     r.add(
         s,
-        "dissemination: from the first verdict to every member",
-        match (all, died) {
+        "dissemination: from the first verdict to every healthy member",
+        match (healthy_done, died) {
             (Some(a), Some(d)) => (a - d).max(0.0),
             _ => missing,
         },

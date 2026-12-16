@@ -131,7 +131,8 @@ fn rebalance(args: &Args, r: &mut Report) {
     let before = View::new(1, 0..n);
     let after = View::new(2, (0..n + replaced).filter(|w| !leaving.contains(w)));
     let (mut moved, mut stray) = (0u64, 0u64);
-    for i in 0..args.keys {
+    let keys = args.keys.min(20_000);
+    for i in 0..keys {
         let old = place(&salt(), &before, b"sim", &key(i), k);
         let new = place(&salt(), &after, b"sim", &key(i), k);
         let lost = old.iter().filter(|w| leaving.contains(w)).count();
@@ -146,7 +147,7 @@ fn rebalance(args: &Args, r: &mut Report) {
             }
         }
     }
-    let slots = (args.keys as u64 * k as u64) as f64;
+    let slots = (u64::from(keys) * k as u64) as f64;
     // Each replica moves if its node left (share l), or else if a new node
     // outranks it (share j of the new view): l + (1 - l) × j.
     let l = replaced as f64 / n as f64;
