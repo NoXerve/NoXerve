@@ -30,6 +30,7 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | `blob` | 2: coordination-free | immutable and addressed by content, so replicas only differ in what they hold | `n − 1` (one replica that holds it) | built (store state machine), run by the runtime library |
 | `register` | 3: leaderless quorum (compare-and-set: 4) | linearizable reads, writes and compare-and-sets | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
 | `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
+| epoch counter | 3: leaderless quorum (compare-and-set: 4) | a monotone counter; increments unique and ordered in real time | `⌊(n − 1) / 2⌋` | built (replica, operation and recovery state machines); a runtime primitive, used by the runtime library for each `register` key |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
 | `set` | 2: coordination-free | converges (add and remove both kept correctly) | `n − 1` | planned |
 | `lock` | 4: leaderless consensus | mutual exclusion with fencing tokens | `⌊(n − 1) / 2⌋` | planned |
@@ -60,7 +61,7 @@ Code: [`map`](../crates/noxerve-replication/src/map.rs), [`hlc`](../crates/noxer
 
 A `map` is a delta-state CRDT (conflict-free replicated data type). Any replica accepts a write at once and never waits for another.
 
-**Tags.** Every entry carries a tag: the writer's hybrid logical clock (HLC) timestamp, then the writer's `WorkerId`. An HLC timestamp is a pair (physical, logical): the largest physical time the worker has seen, and a counter for events with the same physical time. It never goes backwards, stays close to physical time, and every timestamp a worker issues after merging an entry is larger than that entry's. So a write made after seeing a value always replaces it, even if the writer's physical clock is behind. The caller passes the physical time into each write; convergence never depends on it being accurate, it only decides which of two concurrent writes looks newer.
+**Tags.** Every entry carries a tag (counter, writer, incarnation): the writer's Lamport counter, its `WorkerId`, and its incarnation, which names the start of its process ([protocol.md, section 2.5](protocol.md#25-incarnation)). The counter rises by one at each write and takes in the counter of every entry the replica merges, so it never goes backwards, and every tag a worker issues after merging an entry is larger than that entry's: a write made after seeing a value always replaces it. Of two writes that did not see each other, the one with the larger counter wins, then the larger writer; no wall clock is read, so no clock skew can make an older write win over one that saw it. The incarnation keeps the tags of a writer that restarted with nothing apart from the tags of its earlier starts.
 
 **Merge.** For each key, the entry with the larger tag wins. Two entries with the same tag come from the same write and are equal; should they ever differ, the larger value wins, so merge stays a total, deterministic rule. Merge is commutative, associative and idempotent, so replicas that have received the same writes hold the same map, whatever the order, duplication or batching of delivery.
 
@@ -94,7 +95,7 @@ If the digests are equal, B does not answer. A digest needs nothing remembered a
 
 Code: [`log`](../crates/noxerve-replication/src/log.rs).
 
-A `log` is one append-only log per writer. A worker appends only to its own log, so writers never contend and an append never waits for anyone. Each entry carries its writer, a sequence number (1, 2, 3 and so on, per writer), the writer's HLC timestamp and opaque payload bytes.
+A `log` is one append-only log per writer. A worker appends only to its own log, so writers never contend and an append never waits for anyone. Each entry carries its writer, a sequence number (1, 2, 3 and so on, per writer), the writer's Lamport counter and opaque payload bytes.
 
 **Deltas.** An append returns a delta holding the new entry, which the runtime library sends to the other replicas. A replica that receives an entry past a gap in a writer's log asks the sender for the missing entries with a `Pull`.
 
@@ -326,7 +327,7 @@ Code: [`register`](../crates/noxerve-replication/src/register.rs).
 
 A `register` is a multi-writer atomic register following the ABD algorithm. There is no leader; any worker can read or write.
 
-**Tags.** A register value carries a tag (epoch, sequence, writer, boot, op): a `Stamp`, the writer's `WorkerId`, the writer's boot and the number of the operation that made the tag. The boot is a random 64-bit number the writer draws each time its process starts, and the writer numbers its operations within a boot, so a tag names one write. A writer that restarts with no memory of the tags it used, and asks a quorum that missed its last store, may pick the same stamp again, but never the same tag; nor do two operations of one writer that run at the same time. No data directory is needed for this. Request ids carry the same boot and operation number, so a reply that answers a writer's earlier lifetime never counts for an operation of this one. Tags are ordered in that order: the writer, boot and operation only break ties between equal stamps. A replica keeps the value with the largest tag. A store of the tag it already holds changes nothing, since that tag names the write it holds and so carries the same value. The diagrams below show a tag as its stamp and its writer.
+**Tags.** A register value carries a tag (epoch, sequence, writer, incarnation, op): a `Stamp`, the writer's `WorkerId`, the writer's incarnation and the number of the operation that made the tag. The incarnation names one start of the writer's process ([protocol.md, section 2.5](protocol.md#25-incarnation)), and the writer numbers its operations within it, so a tag names one write. A writer that restarts with no memory of the tags it used, and asks a quorum that missed its last store, may pick the same stamp again, but never the same tag; nor do two operations of one writer that run at the same time. No data directory is needed for this. Request ids carry the same incarnation and operation number, so a reply that answers a writer's earlier lifetime never counts for an operation of this one. Tags are ordered in that order: the writer, incarnation and operation only break ties between equal stamps. A replica keeps the value with the largest tag. A store of the tag it already holds changes nothing, since that tag names the write it holds and so carries the same value. The diagrams below show a tag as its stamp and its writer.
 
 **Write.** Ask a read quorum for their tags, then store the value on a write quorum with a tag larger than all of them.
 
@@ -354,7 +355,7 @@ sequenceDiagram
 
 **Quorums.** Sizes come from `Quorum`: majorities by default, or any sizes with `2w > n` and `r + w > n`. A `Config` holds the replica set and its quorum, and refuses a quorum sized for a different `n`.
 
-**Epochs and fencing.** Every request carries the client's epoch: the epoch of the membership view it used to find the replica set. A replica remembers the largest epoch it has seen and answers a request with an older one with `Fenced`. The client adopts the newer epoch and repeats the current phase in it. A query phase starts over. A store phase keeps its tag, because some replicas may already hold the value, and storing it under a second tag could make it reappear after a newer write. A tag carries the epoch in which it was made, so a tag made in a later epoch is larger than every tag made in an earlier one.
+**Epochs and fencing.** Every request carries the client's epoch for the key: a number of the key's [epoch counter](#epoch-counter-leaderless-quorum), which every worker shares. A client that finds the key's replica set changed since its last operation on the key increments the counter on the new set first, and replicas raise their epoch to their counter's; otherwise it carries the largest number it knows for the key. A replica remembers the largest epoch it has seen and answers a request with an older one with `Fenced`. The client adopts the newer epoch and repeats the current phase in it. A query phase starts over. A store phase keeps its tag, because some replicas may already hold the value, and storing it under a second tag could make it reappear after a newer write. A tag carries the epoch in which it was made, so a tag made in a later epoch is larger than every tag made in an earlier one.
 
 **Lost messages.** An operation never gives up on its own. When replies are overdue, the runtime library calls `resend`, which sends the current phase again to the replicas that have not answered. Replicas handle repeated requests the same way every time. A call's deadline, and failing it with `unavailable`, belong to the runtime library.
 
@@ -386,7 +387,39 @@ sequenceDiagram
 
 A promise keeps any write that the compare-and-set did not see from completing under it. ABD writes pick their tags above the promises their query reported, so only a compare-and-set that runs at the same time refuses them. An operation that a replica refuses goes on as a round of Paxos with a larger ballot: a read stores back the value it finds under its ballot, a write stores its value. One case ends it instead: the operation stored its own value before, and the round finds a newer value that is not its own. Its first store may have been read and then overwritten, so storing again could make it take effect twice; it fails with `failed`, having taken effect or not. Without compare-and-sets on a register, no replica promises anything and reads and writes are plain ABD.
 
-**Durable replicas.** A worker with a data directory stores each register replica's epoch, promise, tag and value there before it sends a reply that follows from a change: a temporary file, synced, renamed over the old one, then the directory synced, as a lease voter does. A worker that restarts with the same peer key and data directory reads its replicas back, so a register keeps its value when every worker of the group restarts. A worker without one keeps its replicas in memory; a replica that restarts empty under the same worker id can then answer a read with an older value, so a service whose registers matter gives its workers data directories.
+**Durable replicas.** A worker with a data directory stores each register replica's epoch, promise, tag and value, and its key's epoch counter replica, there before it sends a reply that follows from a change: a temporary file, synced, renamed over the old one, then the directory synced, as a lease voter does. A worker that restarts with the same peer key and data directory reads its replicas back, so a register keeps its value when every worker of the group restarts. A worker without one keeps its replicas in memory; a replica that restarts empty under the same worker id can then answer a read with an older value, so a service whose registers matter gives its workers data directories.
+
+## Epoch counter: leaderless quorum
+
+Code: [`epoch`](../crates/noxerve-replication/src/epoch.rs). An epoch counter is a runtime primitive ([foundations.md, R10](foundations.md#r10-epoch-counter)); services do not declare one.
+
+An epoch counter is a monotone counter whose values are epochs `(number, maker, incarnation)`: the maker is the worker that made the epoch, the incarnation names the maker's start. It is a register whose value is its own tag, run with the register's machinery:
+
+- **`read`** asks a read quorum for the largest epoch it holds, and stores it back on a write quorum unless a write quorum already reported it.
+- **`increment`** asks a read quorum for its epochs and promises, and stores `(n + 1, me, my incarnation)` on a write quorum, where `n` is the largest number reported.
+- **`advance_if(expected)`** is a compare-and-set: a round of single-value Paxos with epochs as ballots. It moves the counter to a new epoch of the caller if the counter holds `expected`, and otherwise reports the epoch it found.
+
+A worker runs one increment or compare-and-set of a counter at a time, so its next one reads its last one and an epoch is never made twice. Increments that complete one after another return growing epochs, and a read sees every increment that completed before it started. Only a side of a partition with a quorum completes anything.
+
+```mermaid
+sequenceDiagram
+    participant C as client 10
+    participant R1 as replica 1
+    participant R2 as replica 2
+    participant R3 as replica 3
+    C->>R1: query
+    C->>R2: query
+    R1-->>C: max (4, 20, 1)
+    R2-->>C: max (3, 30, 2)
+    Note over C: makes (5, 10, its incarnation)
+    C->>R1: store (5, 10, 7)
+    C->>R3: store (5, 10, 7)
+    R1-->>C: stored
+    R3-->>C: stored
+    Note over C: increment returns (5, 10, 7)
+```
+
+**Replicas that lose their state.** A replica stores its epoch, its promise and the recoveries it recorded before the reply that follows from a change. One that restarts with them goes on at once. One that lost them answers `recovering` until it has read enough other replicas that every quorum includes one of them (with majorities, a majority of the whole set), and takes the largest epoch and promise among them. Each replica it reads records the incarnation it recovered in, and every reply names the replica's incarnation and the recoveries it recorded. An operation drops an answer from an incarnation older than a recovery it learns of: that answer may have counted for a store the recovery did not see. So an epoch stored on a quorum stays on a quorum as long as fewer than a quorum of replicas lose their state at once. In the runtime library, a worker with a data directory never loses its counters; a worker without one recovers each counter replica before it answers for it if the join answer listed it as a member already, and otherwise starts at zero.
 
 ## `lease`: leaderless quorum
 
@@ -434,7 +467,7 @@ sequenceDiagram
 
 Code: [`lease`](../crates/noxerve-runtime/src/lease.rs) in the runtime library.
 
-A program declares a lease with `Worker::builder(..).lease(name)`, or `lease_with(name, options)` to set the lease length, the margin, the step and the number of voters, and opens it with `worker.lease(name)`. Every worker of the service declares it with the same options. Each worker runs a voter, and a candidate while it contends. The runtime library carries their messages as `lease` frames ([protocol.md, section 9.5](protocol.md#95-replicated-state)) and drives their timers from a monotonic clock; every start of a worker has a new boot id.
+A program declares a lease with `Worker::builder(..).lease(name)`, or `lease_with(name, options)` to set the lease length, the margin, the step and the number of voters, and opens it with `worker.lease(name)`. Every worker of the service declares it with the same options. Each worker runs a voter, and a candidate while it contends. The runtime library carries their messages as `lease` frames ([protocol.md, section 9.5](protocol.md#95-replicated-state)) and drives their timers from a monotonic clock; every start of a worker has a new incarnation, which is the boot id of its clock readings.
 
 ```rust
 let worker = Worker::builder("org.example.jobs")
@@ -506,6 +539,15 @@ These are the messages the state machines exchange today. They are provisional: 
 
 `Fenced` carries the replica's epoch. A request id is the client's operation number and attempt; replies to other requests, to an earlier phase or from replicas outside the set are ignored.
 
+Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering replica to a replica and back; every reply also carries the replica's incarnation and the recoveries it recorded ([protocol.md, section 7.8](protocol.md#78-epochs-version-0-provisional)):
+
+| Request | Carries | Answer |
+|---|---|---|
+| `Query` | request id | `Query` with the epoch held and the promise, or `Recovering` |
+| `Recover` | request id, with the recovering replica's incarnation | the same, after recording the recovery |
+| `Prepare` | request id, ballot | `Promise` with the epoch held, `Rejected`, or `Recovering` |
+| `Store` | request id, epoch, ballot | `Stored`, `Rejected`, or `Recovering` |
+
 `log` (`LogMessage`), between any two replicas:
 
 | Message | Carries | Answer |
@@ -529,7 +571,7 @@ These are the messages the state machines exchange today. They are provisional: 
 | `Back` | rank, state version | the holder hands the lease over if the sender ranks earlier and is not behind |
 | `TakeOver` | the former holder's token | the successor asks for the lease at once |
 
-A round is the candidate's boot id and a counter, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Restarting`, `Behind`, `Held`, `Reserved`, `Stale` and `Superseded`.
+A round is the candidate's incarnation and a counter that candidates of one start number on, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Restarting`, `Behind`, `Held`, `Reserved`, `Stale` and `Superseded`.
 
 ## Building blocks
 
@@ -566,8 +608,9 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 - **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
 - **`lease`:** unit tests for every rule above. A property test sends a voter random pre-votes, grants, renewals and releases, with restarts and waits in between, and checks that it never promises the lease to a member while its promise to another is live, never lowers its token or version, and changes nothing on a pre-vote. A deterministic simulation runs 3 or 5 voters and 2 or 4 candidates for 120 simulated seconds per run (60 seeded runs) with a lease of 1 s and a margin of 50 ms: 10% message loss, 3% duplication, per-link delays of 0.2 to 5 ms or, on 30% of links, 20 to 150 ms, 3% of messages delayed up to 400 ms, members and links cut off for 0.3 to 3 s, crashes about every 15 s per member with 1 ms to 3 s of downtime, clock rates within ±2% of real time that change at every restart, and holders that hand over or release at random. The checker works in real time, which no member can read: no two tenures may overlap, tokens must grow from tenure to tenure, and every moment a candidate says it holds the lease must fall in its tenure. The same simulation with a margin too small for the drift (0.5% against ±8%) finds overlaps. The lease is also model checked, and runs with `register` on a seeded simulation bus that requires progress once a majority heals (see [foundations.md](foundations.md#how-the-laws-are-tested)).
 - **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; an attempt the voters refuse while the holder keeps the lease succeeds as soon as the holder releases it, without waiting for an expiry; a handover gives the lease to the named worker, which was not contending; a holder whose worker stops is replaced once the voters' promises run out. Workers restarted with their data directories keep their pinned set, refuse grants for one lease period, then grant a token newer than any before; workers without one refuse as restarting. `examples/lease` runs three processes, kills the holder, and checks from the times they print that a new holder appears within the lease plus 3 s, under a larger token, with no overlap.
-- **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; for `map` and `log`, the optimal delta brings its base up to the join, is minimal, and is empty between equal states, merge returns exactly the entries that inflated the state so that a duplicate delivery returns nothing, a `map` delta needs no base, and a `log` entry is folded only on its base; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, hybrid logical clocks grow strictly, and `freshest` is invariant under permutation; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
+- **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; for `map` and `log`, the optimal delta brings its base up to the join, is minimal, and is empty between equal states, merge returns exactly the entries that inflated the state so that a duplicate delivery returns nothing, a `map` delta needs no base, and a `log` entry is folded only on its base; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, Lamport clocks grow strictly, `map` tags are unique per writer and incarnation and causally later writes win, and `freshest` is invariant under permutation; the epoch counter's six laws hold over seeded runs with loss, duplication, restarts that keep or lose state, and partitions; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients doing reads, writes and compare-and-sets, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers with compare-and-set (a Wing and Gong search), where an operation that failed may or may not have taken effect. With a majority down, no operation completes. `spec/vectors/register.json` fixes a replica's answers.
+- **Epoch counter:** a Stateright model in `noxerve-check` explores every order of the requests of three replicas and two clients, with lost requests and replies, duplicates, restarts, and a replica that loses its state and recovers, and checks the counter's laws on every history; it finds both planted bugs, an answer lost in a recovery that still counts and a replica that answers from nothing. The simulation bus runs counters next to leases and registers. `spec/vectors/epoch.json` fixes a replica's answers.
 
 ## Planned
 
@@ -586,4 +629,4 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 - **Finer digests for large maps:** a tree of buckets, so a sync sends only the entries that differ.
 - **The protocol specification,** which fixes the messages above.
 
-References: Gifford's weighted voting (1979), leases (Gray and Cheriton, 1989), pre-vote (Ongaro, 2014), ABD (Attiya, Bar-Noy and Dolev, 1995), linearizability checking (Wing and Gong, 1993; Lowe, 2017), CRDTs (Shapiro et al., 2011), delta-state CRDTs (Almeida, Shoker and Baquero, 2018), hybrid logical clocks (Kulkarni et al., 2014), Dynamo anti-entropy (2007), EPaxos (2013), CASPaxos (2018), fencing tokens (Kleppmann, 2016).
+References: Gifford's weighted voting (1979), leases (Gray and Cheriton, 1989), pre-vote (Ongaro, 2014), ABD (Attiya, Bar-Noy and Dolev, 1995), linearizability checking (Wing and Gong, 1993; Lowe, 2017), CRDTs (Shapiro et al., 2011), delta-state CRDTs (Almeida, Shoker and Baquero, 2018), Dynamo anti-entropy (2007), EPaxos (2013), CASPaxos (2018), fencing tokens (Kleppmann, 2016).

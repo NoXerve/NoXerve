@@ -23,7 +23,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Zero center.** No member, process or address is special: there is no master, coordinator, registry, leader or name service. Any member can start a group and any member can admit others. A worker joins through the addresses it is given, so it is given several.
 
-**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. Leases, membership and blob collection still read local timers; moving them to counters is under way ([roadmap](roadmap.md)).
+**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, and a worker's starts are told apart by its incarnation, not by a clock. Leases, membership and blob collection still read local timers; moving them to counters is under way ([roadmap](roadmap.md)).
 
 **No planned downtime.** Installing, updating, restarting and scaling a service never stop it from serving. Unplanned failures are survived up to the limits in [updates.md](updates.md#the-goal): coordination-free state needs one live worker, quorum state a majority.
 
@@ -110,6 +110,12 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Coordination ladder.** The four forms of agreement, weakest first: computed, coordination-free (CRDTs), leaderless quorum, leaderless consensus. The protocol always uses the weakest that is correct. See [zero-center.md](zero-center.md).
 
+**Incarnation.** A number that names one start of a worker's process: one more than the last start's, kept in the data directory, or drawn at random without one. Tags, request ids and lease rounds carry it, so nothing a worker sent before a restart is taken for something it sends after. It is not the incarnation that gossip membership uses to refute suspicion. See [protocol.md](protocol.md#25-incarnation).
+
+**Lamport counter.** A worker's counter for the writes it makes: one more at each write, and never below the largest counter it has merged. A `map` entry's tag is (counter, writer, incarnation), so a write made after seeing another always wins over it, whatever the clocks say.
+
+**Epoch counter.** A counter kept by a quorum of replicas, whose values are epochs (number, maker, incarnation): it can be read, incremented and advanced by compare-and-set, increments are unique and ordered in real time, and a replica that lost its state recovers before it answers. Each `register` key has one, and its number fences the key's operations. A runtime primitive, [R10](foundations.md#r10-epoch-counter).
+
 **Fencing token.** A stamp carried by every lease and lock, larger for every grant. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
 
 ## Permissions
@@ -122,7 +128,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Building blocks
 
-**Runtime primitive.** An algebraic object that the protocol and the runtime library are built from, stated with its laws, each law checked by a property test: merge, reduction, stamp order, quorum system, placement, fan-out tree, scoped composition, effect keys, and later agreed sequence. Runtime primitives are for implementers of the protocol and the runtime library; services never use them directly. See [foundations.md](foundations.md).
+**Runtime primitive.** An algebraic object that the protocol and the runtime library are built from, stated with its laws, each law checked by a property test: merge, reduction, stamp order, quorum system, placement, fan-out tree, scoped composition, effect keys, epoch counter, and later agreed sequence. Runtime primitives are for implementers of the protocol and the runtime library; services never use them directly. See [foundations.md](foundations.md).
 
 **Service primitive.** A building block that the SDK and the platform interfaces give services: call, stream, event, peer call, scope, gather, reduce and scan, shared state, choice, lease, lock and queue, fenced effects, workers. Each is built only from runtime primitives, asks the service for the laws it relies on, and refuses code that would break a service rule. Kernel interfaces such as `process` are service primitives that only kernel-mode services may import. See [primitives.md](primitives.md).
 

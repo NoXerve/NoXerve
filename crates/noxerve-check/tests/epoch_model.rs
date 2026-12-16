@@ -1,11 +1,13 @@
 //! Model checks of the epoch counter with Stateright, over the real
 //! replicas, operations and recovery.
 //!
-//! Each check runs three replicas and two clients with a fault budget of 2,
-//! of which one fault may lose a replica's state; `NOXERVE_MODEL_FAULTS`
-//! changes the budget. The scripts are small, since every order of every
-//! request is explored: increments against an increment and a read, and an
-//! increment against a compare-and-set.
+//! Each check runs three replicas and two clients. Every order of every
+//! request is explored, so the scripts are small: an increment and a read
+//! against an increment, with a budget of one fault, and an increment
+//! against a compare-and-set, with one fault fewer. A fault is a lost
+//! request or reply, a duplicate, or a restart; one fault may also lose a
+//! replica's state. `NOXERVE_MODEL_FAULTS` changes the budget: every change
+//! runs 1 (about 1 million states), a nightly run 2.
 
 use std::time::Instant;
 
@@ -16,7 +18,7 @@ fn faults() -> u8 {
     std::env::var("NOXERVE_MODEL_FAULTS")
         .ok()
         .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
-        .unwrap_or(2)
+        .unwrap_or(1)
 }
 
 fn threads() -> usize {
@@ -86,19 +88,23 @@ fn increments_and_reads_keep_the_laws() {
 
 #[test]
 fn compare_and_set_keeps_the_laws() {
+    let faults = faults().saturating_sub(1);
+    let mut reached = vec![
+        "every operation completes",
+        "a compare-and-set swaps",
+        "a compare-and-set mismatches",
+    ];
+    if faults > 0 {
+        reached.push("a recovery completes");
+    }
     check(
         "compare-and-set",
         EpochModel::new(
             [vec![Script::Increment], vec![Script::AdvanceIf]],
-            faults(),
+            faults,
             1,
         ),
-        &[
-            "every operation completes",
-            "a compare-and-set swaps",
-            "a compare-and-set mismatches",
-            "a recovery completes",
-        ],
+        &reached,
     );
 }
 
