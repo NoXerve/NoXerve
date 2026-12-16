@@ -119,7 +119,7 @@ async fn two_processes_pair() {
     let started = Instant::now();
     let mut ada = Running::start(&["--name", "ada", "--secret", SECRET]);
 
-    // A wrong secret: the member refuses, and the process exits with why.
+    // A wrong secret: the worker refuses, and the process exits with why.
     let eve = Command::new(PAIR)
         .args(["--name", "eve", "--secret", "guess", "--join", &ada.addr])
         .stdin(Stdio::null())

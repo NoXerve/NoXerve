@@ -23,8 +23,8 @@
 //! | `fanout` | broadcast tree depth and spread, and delivery under loss and crashes |
 //! | `relays` | the choice of relays for members others cannot reach |
 //! | `membership` | joins, a crash and loss, over `--members` |
-//! | `partition` | two halves, and one member alone, cut off until declared dead, then healed into one view |
-//! | `heterogeneous` | slow members, three distant sites, a whole site failing |
+//! | `partition` | two halves, and one worker alone, cut off until declared dead, then healed into one view |
+//! | `heterogeneous` | slow members, three distant clusters, a whole cluster failing |
 //! | `stress-starved`, `stress-lossy`, `stress-slowed` | the failure detector under starved observers, lossy and flapping links, and a uniformly slowed cluster (`stress` runs all three) |
 
 mod balance;
@@ -38,7 +38,7 @@ mod routing;
 mod stress;
 
 use clap::Parser;
-use noxerve_placement::ClusterSalt;
+use noxerve_placement::GroupSalt;
 use report::{Report, text};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -142,7 +142,7 @@ impl Args {
 
     fn title(&self) -> String {
         format!(
-            "Scale checks: {} nodes, {} keys, {} replicas, {} members, seed {}",
+            "Scale checks: {} nodes, {} keys, {} replicas, {} workers, seed {}",
             self.nodes,
             self.keys,
             self.replicas,
@@ -154,7 +154,7 @@ impl Args {
     fn json_header(&self) -> String {
         let groups: Vec<String> = self.groups().iter().map(|g| text(g)).collect();
         format!(
-            "\"nodes\":{},\"members\":{},\"keys\":{},\"replicas\":{},\"seed\":{},\"groups\":[{}]",
+            "\"nodes\":{},\"workers\":{},\"keys\":{},\"replicas\":{},\"seed\":{},\"groups\":[{}]",
             self.nodes,
             self.members(),
             self.keys,
@@ -165,8 +165,8 @@ impl Args {
     }
 }
 
-pub(crate) fn salt() -> ClusterSalt {
-    ClusterSalt::derive(b"noxerve-sim")
+pub(crate) fn salt() -> GroupSalt {
+    GroupSalt::derive(b"noxerve-sim")
 }
 
 pub(crate) fn key(i: u32) -> [u8; 4] {
@@ -219,7 +219,7 @@ fn run(args: &Args) -> Report {
 fn main() {
     let args = Args::parse();
     assert!(args.nodes >= 10, "use at least 10 nodes");
-    assert!(args.members() >= 10, "use at least 10 members");
+    assert!(args.members() >= 10, "use at least 10 workers");
     let report = run(&args);
 
     let md = report.markdown(&args.title());

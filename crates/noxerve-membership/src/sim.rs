@@ -13,7 +13,7 @@
 //! every message that arrived before a tick ahead of the tick. Virtual time
 //! exists only in the simulator: the state machines never see it.
 //!
-//! Members can be placed in sites, with a separate latency between sites,
+//! Members can be placed in clusters, with a separate latency between clusters,
 //! and individual members can be slowed down: they take longer to handle
 //! each message and stall from time to time (see [`Slowness`]), run their
 //! loop at a slower pace ([`Sim::set_pace`]), or pause ([`Sim::pause`]). A
@@ -23,7 +23,7 @@
 //! that later heals.
 
 use crate::{
-    Config, Event, Membership, Message, Meta, Outgoing, Rng, SITE_KEY, Status, decode, encode,
+    CLUSTER_KEY, Config, Event, Membership, Message, Meta, Outgoing, Rng, Status, decode, encode,
 };
 use noxerve_placement::WorkerId;
 use std::cmp::Reverse;
@@ -38,11 +38,11 @@ pub struct NetConfig {
     /// The longest one-way latency. Each message gets a uniform random
     /// latency in between, so messages can overtake each other.
     pub latency_max: Duration,
-    /// The shortest one-way latency between members of different sites
-    /// (both with a site).
-    pub site_latency_min: Duration,
-    /// The longest one-way latency between members of different sites.
-    pub site_latency_max: Duration,
+    /// The shortest one-way latency between members of different clusters
+    /// (both with a cluster).
+    pub cluster_latency_min: Duration,
+    /// The longest one-way latency between members of different clusters.
+    pub cluster_latency_max: Duration,
     /// The probability that a message is lost, from 0 to 1.
     pub loss: f64,
     /// How long a member takes to handle one message. Messages wait in
@@ -59,14 +59,14 @@ pub struct NetConfig {
 }
 
 impl Default for NetConfig {
-    /// 1 to 10 ms latency, the same between sites, no loss, no handling
+    /// 1 to 10 ms latency, the same between clusters, no loss, no handling
     /// time, messages encoded, one round per second.
     fn default() -> Self {
         Self {
             latency_min: Duration::from_millis(1),
             latency_max: Duration::from_millis(10),
-            site_latency_min: Duration::from_millis(1),
-            site_latency_max: Duration::from_millis(10),
+            cluster_latency_min: Duration::from_millis(1),
+            cluster_latency_max: Duration::from_millis(10),
             loss: 0.0,
             handling: Duration::ZERO,
             encode: true,
@@ -158,8 +158,8 @@ pub struct Stats {
     pub false_suspicions_of_slow: u64,
     /// The part of `false_deaths` about slowed-down members.
     pub false_deaths_of_slow: u64,
-    /// Messages sent between members of different sites.
-    pub cross_site_messages: u64,
+    /// Messages sent between members of different clusters.
+    pub cross_cluster_messages: u64,
     /// `false_suspicions`, by suspected member.
     pub false_suspicions_of: BTreeMap<WorkerId, u64>,
     /// `false_deaths`, by member declared dead.
@@ -191,7 +191,7 @@ struct Node {
     round: Duration,
     /// Paused until then: it handles nothing and does not tick.
     paused_until: Duration,
-    site: Option<String>,
+    cluster: Option<String>,
     slow: Option<Slow>,
     /// The share of the messages sent to it that are lost on the way in.
     ingress_loss: f64,
@@ -298,15 +298,15 @@ impl Sim {
         self.add_with(id, config, Meta::new());
     }
 
-    /// Adds worker `id` on a node at `site`, not started yet.
-    pub fn add_in_site(&mut self, id: WorkerId, config: Config, site: &str) {
-        let meta = [(SITE_KEY.to_string(), site.to_string())].into();
+    /// Adds worker `id` on a node at `cluster`, not started yet.
+    pub fn add_in_cluster(&mut self, id: WorkerId, config: Config, cluster: &str) {
+        let meta = [(CLUSTER_KEY.to_string(), cluster.to_string())].into();
         self.add_with(id, config, meta);
     }
 
     fn add_with(&mut self, id: WorkerId, config: Config, meta: Meta) {
         let seed = self.rng.next_u64();
-        let site = meta.get(SITE_KEY).cloned();
+        let cluster = meta.get(CLUSTER_KEY).cloned();
         let m = Membership::new(id, Self::addr(id), meta, config, seed);
         self.by_addr.insert(m.addr().to_string(), id);
         let round = self.net.round;
@@ -322,7 +322,7 @@ impl Sim {
                 tick_at: None,
                 round,
                 paused_until: Duration::ZERO,
-                site,
+                cluster,
                 slow: None,
                 ingress_loss: 0.0,
                 free_at: Duration::ZERO,
@@ -375,9 +375,9 @@ impl Sim {
         self.nodes.get(&id).is_some_and(|n| n.slow.is_some())
     }
 
-    /// The site of worker `id`'s node.
-    pub fn site(&self, id: WorkerId) -> Option<&str> {
-        self.nodes.get(&id).and_then(|n| n.site.as_deref())
+    /// The cluster of worker `id`'s node.
+    pub fn cluster(&self, id: WorkerId) -> Option<&str> {
+        self.nodes.get(&id).and_then(|n| n.cluster.as_deref())
     }
 
     /// Starts worker `id` and joins it through `seeds` (none: it starts a
@@ -527,17 +527,17 @@ impl Sim {
         })
     }
 
-    /// How long after `since` the last member of `victim`'s site, and the
-    /// last member of the other sites, dropped `victim` from its view (by a
+    /// How long after `since` the last member of `victim`'s cluster, and the
+    /// last member of the other clusters, dropped `victim` from its view (by a
     /// death verdict or a departure), from the records. Zero for a group
     /// with no such record.
     pub fn drop_times(&self, victim: WorkerId, since: Duration) -> (Duration, Duration) {
-        let site = self.site(victim);
+        let cluster = self.cluster(victim);
         let (mut inside, mut across) = (Duration::ZERO, Duration::ZERO);
         for r in &self.records {
             if r.at >= since && matches!(r.event, Event::Died(v) | Event::Left(v) if v == victim) {
                 let t = r.at - since;
-                if self.site(r.observer) == site {
+                if self.cluster(r.observer) == cluster {
                     inside = inside.max(t);
                 } else {
                     across = across.max(t);
@@ -719,17 +719,17 @@ impl Sim {
         let ingress = self.nodes.get(&to).map_or(0.0, |n| n.ingress_loss);
         let lost = lost || self.rng.chance(ingress);
         let cut = self.nodes.get(&to).is_some_and(|n| n.side != side);
-        let sites = (self.site(from), self.site(to));
-        let cross = matches!(sites, (Some(a), Some(b)) if a != b);
+        let clusters = (self.cluster(from), self.cluster(to));
+        let cross = matches!(clusters, (Some(a), Some(b)) if a != b);
         if cross {
-            self.stats.cross_site_messages += 1;
+            self.stats.cross_cluster_messages += 1;
         }
         if lost || isolated || cut {
             self.stats.dropped += 1;
             return;
         }
         let (min, max) = if cross {
-            (self.net.site_latency_min, self.net.site_latency_max)
+            (self.net.cluster_latency_min, self.net.cluster_latency_max)
         } else {
             (self.net.latency_min, self.net.latency_max)
         };

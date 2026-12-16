@@ -2,7 +2,7 @@
 //! runs offline, with public keys only.
 //!
 //! A service that issues credentials (for example an identity service)
-//! signs them with keys in the deployment's **trust set**. Every worker of
+//! signs them with keys in the root cluster's **trust set**. Every worker of
 //! every service checks a caller's credential locally, with no call to the
 //! issuer. Any holder can derive a weaker credential from its own, offline.
 //! The format and the check are specified in `docs/protocol.md`, section 14.

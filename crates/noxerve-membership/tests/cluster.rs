@@ -230,20 +230,27 @@ fn a_run_is_repeatable() {
 }
 
 // Heterogeneous nodes and networks. Each scenario runs with the defaults
-// (local health awareness, site awareness, learned rounds) and with
+// (local health awareness, cluster awareness, learned rounds) and with
 // `Config::uniform()`, which turns all three off.
 
 const SITES: [&str; 3] = ["a", "b", "c"];
 
 /// Grows a cluster of `n` like `grow`, on network `net`, with every member
-/// in one of `sites` (round robin by ID; none if empty), then sets `loss`.
-fn grow_with(seed: u64, n: u64, net: NetConfig, config: &Config, sites: &[&str], loss: f64) -> Sim {
+/// in one of `clusters` (round robin by ID; none if empty), then sets `loss`.
+fn grow_with(
+    seed: u64,
+    n: u64,
+    net: NetConfig,
+    config: &Config,
+    clusters: &[&str],
+    loss: f64,
+) -> Sim {
     let mut sim = Sim::new(seed, net);
     for id in 0..n {
-        if sites.is_empty() {
+        if clusters.is_empty() {
             sim.add(id, config.clone());
         } else {
-            sim.add_in_site(id, config.clone(), sites[id as usize % sites.len()]);
+            sim.add_in_cluster(id, config.clone(), clusters[id as usize % clusters.len()]);
         }
     }
     sim.start(0, vec![]);
@@ -258,13 +265,13 @@ fn grow_with(seed: u64, n: u64, net: NetConfig, config: &Config, sites: &[&str],
     sim
 }
 
-/// Three sites: 1 ms inside a site, 80 to 150 ms between sites.
-fn three_sites() -> NetConfig {
+/// Three clusters: 1 ms inside a cluster, 80 to 150 ms between clusters.
+fn three_clusters() -> NetConfig {
     NetConfig {
         latency_min: secs(0.001),
         latency_max: secs(0.001),
-        site_latency_min: secs(0.080),
-        site_latency_max: secs(0.150),
+        cluster_latency_min: secs(0.080),
+        cluster_latency_max: secs(0.150),
         ..NetConfig::default()
     }
 }
@@ -295,7 +302,7 @@ struct Steady {
     false_suspicions_of_slow: u64,
     false_deaths: u64,
     messages_per_member_period: f64,
-    cross_site_share: f64,
+    cross_cluster_share: f64,
 }
 
 fn steady(sim: &mut Sim, periods: u32) -> Steady {
@@ -311,13 +318,13 @@ fn steady(sim: &mut Sim, periods: u32) -> Steady {
         false_suspicions_of_slow: of_slow,
         false_deaths: after.false_deaths - before.false_deaths,
         messages_per_member_period: messages as f64 / n / periods as f64,
-        cross_site_share: (after.cross_site_messages - before.cross_site_messages) as f64
+        cross_cluster_share: (after.cross_cluster_messages - before.cross_cluster_messages) as f64
             / messages as f64,
     }
 }
 
 /// Crashes `victim` and returns how long until every running member of its
-/// site, and every running member of the other sites, dropped it.
+/// cluster, and every running member of the other clusters, dropped it.
 fn detect(sim: &mut Sim, victim: WorkerId, limit: Duration) -> Option<(Duration, Duration)> {
     let t0 = sim.now();
     sim.crash(victim);
@@ -325,23 +332,23 @@ fn detect(sim: &mut Sim, victim: WorkerId, limit: Duration) -> Option<(Duration,
     Some(sim.drop_times(victim, t0))
 }
 
-/// The share of probes that cross sites, by default.
+/// The share of probes that cross clusters, by default.
 fn share() -> f64 {
-    Config::default().cross_site_share
+    Config::default().cross_cluster_share
 }
 
-/// A crash in one site: the bound above, plus `ceil(1 / share)` rounds
-/// for the verdict to cross to the other sites (each member of the site
-/// sends that share of its probes, which carry gossip, to other sites).
-fn site_detection_bound(n: usize) -> Duration {
+/// A crash in one cluster: the bound above, plus `ceil(1 / share)` rounds
+/// for the verdict to cross to the other clusters (each member of the cluster
+/// sends that share of its probes, which carry gossip, to other clusters).
+fn cluster_detection_bound(n: usize) -> Duration {
     detection_bound(n) + rounds((1.0 / share()).ceil())
 }
 
-/// A whole site of `l` members fails. Each of them is probed from outside
+/// A whole cluster of `l` members fails. Each of them is probed from outside
 /// about `share` times per round, so all of them are probed at least once
 /// within `(ln l + 5) / share` rounds with probability above 99%; then the
 /// single-crash bound applies.
-fn site_failure_bound(n: usize, l: usize) -> Duration {
+fn cluster_failure_bound(n: usize, l: usize) -> Duration {
     rounds(((l as f64).ln() + 5.0) / share()) + detection_bound(n)
 }
 
@@ -388,19 +395,19 @@ fn slow_members_do_not_accuse_healthy_ones() {
 }
 
 #[test]
-fn three_sites_probe_mostly_inside_and_detect_within_the_bound() {
+fn three_clusters_probe_mostly_inside_and_detect_within_the_bound() {
     let n = 51;
     for seed in SEEDS {
         for (aware, config) in [(true, Config::default()), (false, Config::uniform())] {
-            let mut sim = grow_with(seed, n, three_sites(), &config, &SITES, 0.02);
+            let mut sim = grow_with(seed, n, three_clusters(), &config, &SITES, 0.02);
             let s = steady(&mut sim, 300);
-            let bound = site_detection_bound(n as usize);
+            let bound = cluster_detection_bound(n as usize);
             let (inside, across) = detect(&mut sim, seed * 7 % n, bound)
                 .unwrap_or_else(|| panic!("seed {seed}: crash not detected within {bound:?}"));
             eprintln!(
-                "seed {seed}, site awareness {}: {:.0}% of messages cross sites, {} false suspicions, {} false deaths, {:.2} messages per member per round; crash detected inside its site in {:.1} rounds, across sites in {:.1} rounds",
+                "seed {seed}, cluster awareness {}: {:.0}% of messages cross clusters, {} false suspicions, {} false deaths, {:.2} messages per member per round; crash detected inside its site in {:.1} rounds, across clusters in {:.1} rounds",
                 if aware { "on" } else { "off" },
-                s.cross_site_share * 100.0,
+                s.cross_cluster_share * 100.0,
                 s.false_suspicions_of_healthy,
                 s.false_deaths,
                 s.messages_per_member_period,
@@ -411,12 +418,12 @@ fn three_sites_probe_mostly_inside_and_detect_within_the_bound() {
             assert!(s.messages_per_member_period <= 3.0);
             if aware {
                 assert!(
-                    s.cross_site_share <= 0.3,
+                    s.cross_cluster_share <= 0.3,
                     "seed {seed}: {}",
-                    s.cross_site_share
+                    s.cross_cluster_share
                 );
                 assert!(s.false_suspicions_of_healthy <= 3, "seed {seed}");
-                // Member 0 is in site a: acks from every site come back
+                // Member 0 is in cluster a: acks from every cluster come back
                 // within the round, so it waits one round for each.
                 let m = sim.member(0);
                 let health = m.local_health();
@@ -428,23 +435,23 @@ fn three_sites_probe_mostly_inside_and_detect_within_the_bound() {
 }
 
 #[test]
-fn a_whole_site_failure_is_detected_within_the_bound() {
+fn a_whole_cluster_failure_is_detected_within_the_bound() {
     let n = 51;
-    let site_b: Vec<WorkerId> = (0..n).filter(|id| id % 3 == 1).collect();
-    let bound = site_failure_bound(n as usize, site_b.len());
+    let cluster_b: Vec<WorkerId> = (0..n).filter(|id| id % 3 == 1).collect();
+    let bound = cluster_failure_bound(n as usize, cluster_b.len());
     for seed in SEEDS {
         for (aware, config) in [(true, Config::default()), (false, Config::uniform())] {
-            let mut sim = grow_with(seed, n, three_sites(), &config, &SITES, 0.02);
-            for &id in &site_b {
+            let mut sim = grow_with(seed, n, three_clusters(), &config, &SITES, 0.02);
+            for &id in &cluster_b {
                 sim.crash(id);
             }
             let took = sim
                 .run_until_true(bound, secs(0.1), |s| {
-                    site_b.iter().all(|&v| s.all_dropped(v))
+                    cluster_b.iter().all(|&v| s.all_dropped(v))
                 })
-                .unwrap_or_else(|| panic!("seed {seed}: site b not dropped within {bound:?}"));
+                .unwrap_or_else(|| panic!("seed {seed}: cluster b not dropped within {bound:?}"));
             eprintln!(
-                "seed {seed}, site awareness {}: all of site b dropped by everyone in {:.1} rounds (bound {:.1})",
+                "seed {seed}, cluster awareness {}: all of cluster b dropped by everyone in {:.1} rounds (bound {:.1})",
                 if aware { "on" } else { "off" },
                 in_rounds(took),
                 in_rounds(bound),
@@ -456,29 +463,29 @@ fn a_whole_site_failure_is_detected_within_the_bound() {
 }
 
 #[test]
-fn slow_members_on_three_lossy_sites() {
+fn slow_members_on_three_lossy_clusters() {
     let n = 51;
     let (mut with, mut without) = (0, 0);
     for seed in SEEDS {
         for (on, config) in [(true, Config::default()), (false, Config::uniform())] {
             let net = NetConfig {
                 handling: secs(0.0002),
-                ..three_sites()
+                ..three_clusters()
             };
             let mut sim = grow_with(seed, n, net, &config, &SITES, 0.05);
             slow_down_some(&mut sim, n, seed);
             let s = steady(&mut sim, 300);
-            let bound = site_detection_bound(n as usize);
+            let bound = cluster_detection_bound(n as usize);
             let (inside, across) = detect(&mut sim, seed * 7 % n, bound)
                 .unwrap_or_else(|| panic!("seed {seed}: crash not detected within {bound:?}"));
             eprintln!(
-                "seed {seed}, features {}: {} false suspicions of healthy members, {} of slow ones, {} false deaths, {:.2} messages per member per round, {:.0}% across sites; crash detected inside its site in {:.1} rounds, across sites in {:.1} rounds",
+                "seed {seed}, features {}: {} false suspicions of healthy members, {} of slow ones, {} false deaths, {:.2} messages per member per round, {:.0}% across clusters; crash detected inside its site in {:.1} rounds, across clusters in {:.1} rounds",
                 if on { "on" } else { "off" },
                 s.false_suspicions_of_healthy,
                 s.false_suspicions_of_slow,
                 s.false_deaths,
                 s.messages_per_member_period,
-                s.cross_site_share * 100.0,
+                s.cross_cluster_share * 100.0,
                 in_rounds(inside),
                 in_rounds(across),
             );

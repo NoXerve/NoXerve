@@ -16,7 +16,8 @@
 //!
 //! [`SplitLimiter`] shows the alternative without coordination, each worker
 //! admitting `L / n` for the `n` workers in its view: during a partition
-//! each side sees fewer workers, and together they admit more than `L`.
+//! the side that drops the others sees fewer workers, and together the
+//! sides admit more than `L`.
 
 use std::sync::Mutex;
 

@@ -34,7 +34,7 @@ pub fn convergence_bound(n: u64) -> u32 {
     (20.0 * (n as f64).log10().max(1.0)).ceil() as u32
 }
 
-/// Starts `n` members (ids `0..n`, `site(id)` for the site of each, if
+/// Starts `n` members (ids `0..n`, `cluster(id)` for the cluster of each, if
 /// any), each joining through a random member already in, one every 20 ms,
 /// and runs until every view holds every member. Returns the simulator and
 /// how long that took after the last join, `None` past `limit` rounds.
@@ -43,14 +43,14 @@ pub fn join_all(
     n: u64,
     config: &Config,
     net: NetConfig,
-    site: impl Fn(u64) -> Option<&'static str>,
+    cluster: impl Fn(u64) -> Option<&'static str>,
     limit: u32,
 ) -> (Sim, Option<Duration>) {
     let period = round();
     let mut sim = Sim::new(seed, net);
     for id in 0..n {
-        match site(id) {
-            Some(s) => sim.add_in_site(id, config.clone(), s),
+        match cluster(id) {
+            Some(s) => sim.add_in_cluster(id, config.clone(), s),
             None => sim.add(id, config.clone()),
         }
     }
@@ -96,14 +96,14 @@ pub fn membership(args: &Args, r: &mut Report) {
     let per_member = |now: u64, then: u64| (now - then) as f64 / (n * u64::from(steady)) as f64;
     r.add(
         S,
-        "messages per member per round",
+        "messages per worker per round",
         per_member(sim.stats().messages, before.messages),
         "",
         Limit::AtMost(3.0),
     );
     r.add(
         S,
-        "bytes per member per round, right after the joins",
+        "bytes per worker per round, right after the joins",
         per_member(sim.stats().bytes, before.bytes),
         "B",
         Limit::Report,
@@ -118,7 +118,7 @@ pub fn membership(args: &Args, r: &mut Report) {
     let detected = sim.run_until_true(limit, period / 10, |s| s.all_dropped(victim));
     r.add(
         S,
-        "a crash: dropped by every member after",
+        "a crash: dropped by every worker after",
         p(detected.unwrap_or(limit + period)),
         "rounds",
         Limit::AtMost(bound),
@@ -138,7 +138,7 @@ pub fn membership(args: &Args, r: &mut Report) {
     let left = sim.run_until_true(limit, period / 10, |s| s.all_dropped(leaving));
     r.add(
         S,
-        "a member leaves: dropped by every member after",
+        "a worker leaves: dropped by every worker after",
         p(left.unwrap_or(limit + period)),
         "rounds",
         Limit::AtMost(bound),
@@ -153,14 +153,14 @@ pub fn membership(args: &Args, r: &mut Report) {
     let after = sim.stats();
     r.add(
         S,
-        format!("10% loss, {lossy} rounds: members wrongly declared dead"),
+        format!("10% loss, {lossy} rounds: workers wrongly declared dead"),
         (after.false_deaths - before.false_deaths) as f64,
         "",
         Limit::AtMost(0.0),
     );
     r.add(
         S,
-        "10% loss: wrong suspicions per member per round",
+        "10% loss: wrong suspicions per worker per round",
         (after.false_suspicions - before.false_suspicions) as f64
             / (live * u64::from(lossy)) as f64,
         "",
@@ -168,7 +168,7 @@ pub fn membership(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "10% loss: messages per member per round",
+        "10% loss: messages per worker per round",
         (after.messages - before.messages) as f64 / (live * u64::from(lossy)) as f64,
         "",
         // A lost ping or ack costs up to 12 more messages (ping-req, the
@@ -184,18 +184,18 @@ struct Hetero {
     slow_suspicions: f64,
     false_deaths: u64,
     messages: f64,
-    cross_site: f64,
+    cross_cluster: f64,
     inside: Option<Duration>,
     across: Option<Duration>,
-    site_detected: Option<Duration>,
-    site_failure: Option<Duration>,
+    cluster_detected: Option<Duration>,
+    cluster_failure: Option<Duration>,
 }
 
 /// One run of the heterogeneous scenario with `config`: `n` members in
-/// three sites (1 ms inside a site, 80 to 150 ms between sites), one member
+/// three clusters (1 ms inside a cluster, 80 to 150 ms between clusters), one member
 /// in eight slow (5 to 10 times the handling time, and a stall of 0.5 to
 /// 2.5 rounds about every 10 rounds), 5% of messages lost once the views
-/// converged. Then one healthy member crashes, and finally a whole site.
+/// converged. Then one healthy member crashes, and finally a whole cluster.
 fn hetero_run(args: &Args, config: &Config) -> Hetero {
     const SITES: [&str; 3] = ["a", "b", "c"];
     let n = args.members();
@@ -203,8 +203,8 @@ fn hetero_run(args: &Args, config: &Config) -> Hetero {
     let net = NetConfig {
         latency_min: Duration::from_millis(1),
         latency_max: Duration::from_millis(1),
-        site_latency_min: Duration::from_millis(80),
-        site_latency_max: Duration::from_millis(150),
+        cluster_latency_min: Duration::from_millis(80),
+        cluster_latency_max: Duration::from_millis(150),
         handling: Duration::from_micros(200),
         // The membership scenario measures bytes; this one skips the
         // encoding, which takes most of the simulation's time.
@@ -245,7 +245,7 @@ fn hetero_run(args: &Args, config: &Config) -> Hetero {
     );
     let messages = after.messages - before.messages;
 
-    // A healthy member of site a crashes.
+    // A healthy member of cluster a crashes.
     let victim = loop {
         let id = 3 * rng.below(n / 3);
         if !sim.is_slow(id) {
@@ -257,24 +257,24 @@ fn hetero_run(args: &Args, config: &Config) -> Hetero {
     let detected = sim.run_until_true(period * 120, period / 10, |s| s.all_dropped(victim));
     let (inside, across) = sim.drop_times(victim, since);
 
-    // Then all of site b.
-    let site_b: Vec<_> = (0..n).filter(|id| id % 3 == 1).collect();
-    for &id in &site_b {
+    // Then all of cluster b.
+    let cluster_b: Vec<_> = (0..n).filter(|id| id % 3 == 1).collect();
+    for &id in &cluster_b {
         sim.crash(id);
     }
     let since = sim.now();
-    let site_failure = sim.run_until_true(period * 300, period / 2, |s| {
-        site_b.iter().all(|&v| s.all_dropped(v))
+    let cluster_failure = sim.run_until_true(period * 300, period / 2, |s| {
+        cluster_b.iter().all(|&v| s.all_dropped(v))
     });
-    // When every member of the site had been declared dead by someone.
-    let site_detected = site_failure.and_then(|_| {
+    // When every member of the cluster had been declared dead by someone.
+    let cluster_detected = cluster_failure.and_then(|_| {
         let mut first = std::collections::BTreeMap::new();
         for r in sim.records().iter().filter(|r| r.at >= since) {
             if let noxerve_membership::Event::Died(v) = r.event {
                 first.entry(v).or_insert(r.at - since);
             }
         }
-        let all = site_b.iter().all(|v| first.contains_key(v));
+        let all = cluster_b.iter().all(|v| first.contains_key(v));
         all.then(|| first.values().copied().max().unwrap_or_default())
     });
     Hetero {
@@ -283,17 +283,17 @@ fn hetero_run(args: &Args, config: &Config) -> Hetero {
         slow_suspicions,
         false_deaths: sim.stats().false_deaths,
         messages: messages as f64 / (n * u64::from(steady)) as f64,
-        cross_site: (after.cross_site_messages - before.cross_site_messages) as f64
+        cross_cluster: (after.cross_cluster_messages - before.cross_cluster_messages) as f64
             / messages as f64,
         inside: detected.map(|_| inside),
         across: detected.map(|_| across),
-        site_detected,
-        site_failure,
+        cluster_detected,
+        cluster_failure,
     }
 }
 
 /// Membership on heterogeneous nodes and networks (see `hetero_run`), with
-/// the defaults (local health awareness, site-aware probing, learned
+/// the defaults (local health awareness, cluster-aware probing, learned
 /// rounds) and with all three off. The limits apply to the defaults; the
 /// run without them is reported for comparison.
 pub fn heterogeneous(args: &Args, r: &mut Report) {
@@ -307,18 +307,18 @@ pub fn heterogeneous(args: &Args, r: &mut Report) {
     let p = |d: Option<Duration>, limit: Duration| rounds(d.unwrap_or(limit + period));
 
     // Bounds, in rounds: the single-crash bound of the membership scenario,
-    // plus ceil(1 / share) rounds for the verdict to cross sites. For a
-    // whole site of l members: (ln l + 5) / share rounds until all of them
+    // plus ceil(1 / share) rounds for the verdict to cross clusters. For a
+    // whole cluster of l members: (ln l + 5) / share rounds until all of them
     // were probed from outside, plus the single-crash bound, until each of
     // them is declared dead by someone. Every suspect's observers give
     // their verdicts on their own and pass them on, so the last verdicts
     // reach everyone within the spread of a single crash, 4 × ceil(log10 n)
     // rounds, after that.
-    let share = config.cross_site_share;
+    let share = config.cross_cluster_share;
     let crash_bound = crash_bound(&config, n);
     let cross_bound = crash_bound + (1.0 / share).ceil();
-    let site_bound = ((n as f64 / 3.0).ln() + 5.0) / share + crash_bound;
-    let site_all_bound = site_bound + 4.0 * (n as f64).log10().ceil();
+    let cluster_bound = ((n as f64 / 3.0).ln() + 5.0) / share + crash_bound;
+    let cluster_all_bound = cluster_bound + 4.0 * (n as f64).log10().ceil();
     let converge_limit = period * convergence_bound(n) * 2;
     let in_rounds = |b: f64| period.mul_f64(b);
 
@@ -333,66 +333,66 @@ pub fn heterogeneous(args: &Args, r: &mut Report) {
         );
         r.add(
             s,
-            "wrong suspicions of healthy members per member per round",
+            "wrong suspicions of healthy workers per worker per round",
             h.healthy_suspicions,
             "",
             limited(Limit::AtMost(0.003)),
         );
         r.add(
             s,
-            "wrong suspicions of slow members per member per round",
+            "wrong suspicions of slow workers per worker per round",
             h.slow_suspicions,
             "",
             Limit::Report,
         );
         r.add(
             s,
-            "members wrongly declared dead",
+            "workers wrongly declared dead",
             h.false_deaths as f64,
             "",
             limited(Limit::AtMost(0.0)),
         );
         r.add(
             s,
-            "messages per member per round",
+            "messages per worker per round",
             h.messages,
             "",
             limited(Limit::AtMost(4.0)),
         );
         r.add(
             s,
-            "share of messages between sites",
-            h.cross_site,
+            "share of messages between clusters",
+            h.cross_cluster,
             "",
             limited(Limit::AtMost(share + 0.05)),
         );
         r.add(
             s,
-            "a crash: dropped by every member of its site after",
+            "a crash: dropped by every worker of its cluster after",
             p(h.inside, in_rounds(cross_bound)),
             "rounds",
             limited(Limit::AtMost(crash_bound)),
         );
         r.add(
             s,
-            "a crash: dropped by every member of the other sites after",
+            "a crash: dropped by every worker of the other clusters after",
             p(h.across, in_rounds(cross_bound)),
             "rounds",
             limited(Limit::AtMost(cross_bound)),
         );
         r.add(
             s,
-            "a whole site fails: each of its members declared dead after",
-            p(h.site_detected, period * 300),
+            "a whole cluster fails: each of its workers declared dead after",
+            p(h.cluster_detected, period * 300),
             "rounds",
-            limited(Limit::AtMost(site_bound)),
+            limited(Limit::AtMost(cluster_bound)),
         );
         r.add(
             s,
-            "a whole site fails: all of it dropped by everyone after",
-            p(h.site_failure, period * 300),
+            "a whole cluster fails: all of it dropped by everyone after",
+            p(h.cluster_failure, period * 300),
             "rounds",
-            limited(Limit::AtMost(site_all_bound)),
+            limited(Limit::AtMost(cluster_all_bound)),
         );
     }
 }

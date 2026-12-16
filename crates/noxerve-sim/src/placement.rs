@@ -181,13 +181,13 @@ fn weights_and_needs(args: &Args, r: &mut Report) {
     // Every tenth node is a big GPU node with weight 4.
     let big = Profile {
         weight: 4,
-        site: Some("a".into()),
+        cluster: Some("a".into()),
         features: ["gpu".to_string()].into(),
         amounts: [("ram-mb".to_string(), 64_000)].into(),
     };
     let small = Profile {
         weight: 1,
-        site: Some("b".into()),
+        cluster: Some("b".into()),
         features: BTreeSet::new(),
         amounts: [("ram-mb".to_string(), 4_000)].into(),
     };

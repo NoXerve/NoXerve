@@ -71,7 +71,7 @@ pub fn run(args: &Args, r: &mut Report) {
     r.add(
         S,
         format!(
-            "{} of {n} members reachable only through relays: pairs that need one",
+            "{} of {n} workers reachable only through relays: pairs that need one",
             hidden.len()
         ),
         pairs as f64,
@@ -87,21 +87,21 @@ pub fn run(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "members that rank another first relay than the rest",
+        "workers that rank another first relay than the rest",
         disagreements as f64,
         "",
         Limit::AtMost(0.0),
     );
     r.add(
         S,
-        "hidden members per relaying member: busiest",
+        "hidden workers per relaying worker: busiest",
         busiest.1 as f64,
         "",
         Limit::Report,
     );
     r.add(
         S,
-        "hidden members per relaying member: mean",
+        "hidden workers per relaying worker: mean",
         hidden.len() as f64 / relaying,
         "",
         Limit::Report,
@@ -122,7 +122,7 @@ pub fn run(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "the busiest relay fails: members that disagree on the next relay",
+        "the busiest relay fails: workers that disagree on the next relay",
         after_disagreements as f64,
         "",
         Limit::AtMost(0.0),

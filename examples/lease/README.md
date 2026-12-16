@@ -8,6 +8,6 @@ cargo run -p noxerve-example-lease -- --data lease-bob --join quic://127.0.0.1:4
 cargo run -p noxerve-example-lease -- --data lease-cy --join quic://127.0.0.1:43300
 ```
 
-Once the three are in one view, they pin the voter set and one of them holds the lease. Kill the holder and another one holds it under a larger token, and every worker prints the new holder.
+Once the three are in one view, they pin the voter set and one of them holds the lease. Kill the holder and another one holds it under a larger stamp, and every worker prints the new holder.
 
-The end-to-end test, [`tests/lease.rs`](tests/lease.rs), kills the holder with `SIGKILL` (`TerminateProcess` on Windows) and checks that a new holder appears under a larger token and that no two holders overlap.
+The end-to-end test, [`tests/lease.rs`](tests/lease.rs), kills the holder with `SIGKILL` (`TerminateProcess` on Windows) and checks that a new holder appears under a larger stamp and that no two holders overlap.
