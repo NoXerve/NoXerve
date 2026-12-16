@@ -725,12 +725,38 @@ proptest! {
     /// epoch is newer than every stamp of an earlier one, and so is every
     /// tag that carries it.
     #[test]
-    fn stamp_order_is_consistent_with_epochs(a in any_stamp(), b in any_stamp(), wa in any::<u64>(), wb in any::<u64>()) {
+    fn stamp_order_is_consistent_with_epochs(
+        a in any_stamp(),
+        b in any_stamp(),
+        wa in any::<(u64, u64, u64)>(),
+        wb in any::<(u64, u64, u64)>(),
+    ) {
         if a.epoch < b.epoch {
             prop_assert!(a < b);
-            let (ta, tb) = (register::Tag { stamp: a, writer: wa }, register::Tag { stamp: b, writer: wb });
+            let tag = |stamp, (writer, boot, op)| register::Tag { stamp, writer, boot, op };
+            let (ta, tb) = (tag(a, wa), tag(b, wb));
             prop_assert!(ta < tb);
         }
+    }
+
+    /// R3: register tags are ordered by stamp first; the writer, its boot
+    /// and its operation break ties only between equal stamps, and two
+    /// tags are equal only if all four are.
+    #[test]
+    fn register_tags_order_by_stamp_then_writer_boot_and_op(
+        a in any_stamp(),
+        b in any_stamp(),
+        wa in (0u64..3, 0u64..3, 0u64..3),
+        wb in (0u64..3, 0u64..3, 0u64..3),
+    ) {
+        let tag = |stamp, (writer, boot, op)| register::Tag { stamp, writer, boot, op };
+        let (ta, tb) = (tag(a, wa), tag(b, wb));
+        if a != b {
+            prop_assert_eq!(ta.cmp(&tb), a.cmp(&b));
+        } else {
+            prop_assert_eq!(ta.cmp(&tb), wa.cmp(&wb));
+        }
+        prop_assert_eq!(ta == tb, a == b && wa == wb);
     }
 
     /// R3: a hybrid logical clock grows strictly: under any sequence of
@@ -1025,9 +1051,9 @@ proptest! {
     ) {
         let mut r = RegisterReplica::new();
         let store = |epoch, stamp, writer| Request::Store {
-            id: RequestId { op: writer, attempt: 0 },
+            id: RequestId { op: writer, ..RequestId::default() },
             epoch,
-            tag: register::Tag { stamp, writer },
+            tag: register::Tag { stamp, writer, ..register::Tag::default() },
             value: Some(value_of(writer, stamp)),
         };
         for (e, st, w) in earlier {

@@ -605,10 +605,12 @@ Between candidates:
 1. A candidate MUST wait `r * step` after it starts, and `retry + r * step` after a failed attempt, before it starts an attempt; `retry` is local.
 2. An attempt sends `pre-vote` to every voter. With `q` replies without a refusal, the candidate sends `grant` with a new token to every voter; the round starts at the reading `t0` taken when it sends them. If more than `n - q` voters refuse, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder.
 3. With `q` replies `granted` with its token, the candidate holds the lease until its **deadline** `t0 + lease - margin`, on its own clock. If the deadline has already passed, it does not hold the lease, and it SHOULD send `release` to the voters that granted.
-4. A holder MUST NOT act at or after its deadline, and MUST NOT act under a reading of another boot. It starts a renewal round every `renew_every`; with `q` replies `granted`, the deadline becomes `t1 + lease - margin`, where `t1` is the reading taken when that round started. A refusal of a renewal with `behind`, or with a `highest` newer than its token, MUST make it stop at once. Other refusals come from voters outside the majority that granted the token, and count against the round.
-5. Replies to other rounds, repeated replies and replies from members that are not voters MUST be ignored. Unanswered requests MAY be resent with the same round.
+4. A holder MUST NOT act at or after its deadline, and MUST NOT act under a reading of another boot. It starts a renewal round every `renew_every`; with `q` replies `granted`, the deadline becomes `t1 + lease - margin`, where `t1` is the reading taken when that round started. A refusal of a renewal with `behind` and a version above the holder's own MUST make it stop at once: its state is behind. Every other refusal counts against the round, whatever its `highest`; without `q` replies `granted`, the deadline stays where it is, and the holder stops when it passes.
+5. Replies to other rounds, repeated replies and replies from members that are not voters MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
 6. To release or hand over the lease, the holder MUST stop acting first, then send `release` (with the successor, for a handover) to every voter. With `q` replies `released`, it sends `take-over` to the successor, which starts an attempt at once.
 7. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the lease over to it.
+
+**Why the deadline is enough.** A holder's deadline comes from a round that `q` voters granted. Each of them received the round's request after `t0` (or `t1`), and promises the lease to nobody else for `lease` from then, on its own clock. With clock rates within `ρ`, every such promise ends after the holder's deadline in real time. Any `q` voters include one of them, so no other candidate gathers `q` grants before the holder's deadline has passed, and a holder that cannot renew stops at that deadline. A refusal can only make a holder stop sooner; stopping at once is needed only when the holder's state is behind, never to keep two holders apart. A newer `highest` in a refusal does not show that another candidate holds the lease: a rival's attempt that failed may have left its token at a voter outside the holder's majority.
 
 **Sink fence.** A receiver of a holder's effects keeps the newest token it has seen and the ids of the effects it has taken. It MUST refuse an effect whose token is older than the newest, and an effect whose id it has taken; otherwise it takes the effect and keeps its token if newer. Effect ids SHOULD be derived from the request an effect answers, so that a new holder redoing unanswered work produces the same ids.
 
@@ -1006,20 +1008,24 @@ The watcher's worker chooses the serving worker by placing `prefix` as a key of 
 
 | Message | Fields |
 |---|---|
-| request `{"query": {...}}` | `id` (`op`, `attempt`), `epoch` |
+| request `{"query": {...}}` | `id` (`boot`, `op`, `attempt`), `epoch` |
 | request `{"prepare": {...}}` | `id`, `epoch`, `ballot`: a tag |
-| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`), `value` (bytes or null) |
-| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is `(0, 0, 0)` |
+| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `boot`, `op`), `value` (bytes or null) |
+| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is all zeros |
 | reply `{"promise": {...}}` | `id`, `tag`, `value` |
 | reply `{"rejected": {...}}` | `id`, `above`: a tag |
 | reply `{"stored": {...}}` | `id` |
 | reply `{"fenced": {...}}` | `id`, `epoch` |
 
-A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. Tags are ordered by `epoch`, then `sequence`, then `writer`. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+A client draws `boot`, a random 64-bit number, each time its process starts, and numbers its operations within a boot (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts over after being fenced; so a reply to a request of a client's earlier start never matches one of its present operations.
+
+A tag is a map of five unsigned integers. `epoch` and `sequence` form its stamp (section 7.1); `writer` is the worker id of the client that made it; `boot` and `op` are those of the operation that made it. A tag therefore names one write: a client MUST make every tag with its current `boot` and the operation's `op`, so that two writes never share a tag, also when a client restarts with no memory of the tags it used, or runs operations at the same time. Tags are ordered by `epoch`, then `sequence`, `writer`, `boot` and `op`.
+
+A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
 
 1. `query`: answers with its tag, value and promise.
 2. `prepare`: if `ballot` is above both its promise and its tag, promises it and answers `promise` with its tag and value; otherwise answers `rejected` with the larger of its promise and its tag.
-3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`.
+3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`. A store of the tag it holds changes nothing: that tag names the write it holds, so the value is the same.
 
 A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store` of the new value, or of the value found if it differs from the expected one, under the ballot. An operation whose phase gets `rejected` goes on as such a round, with a ballot above every tag and promise seen, unless that would store its own value a second time after another value came (then it fails with `failed`: it may or may not have taken effect). The vectors in `spec/vectors/register.json` give a replica's answers.
 
@@ -1134,7 +1140,7 @@ The worker is the lease's candidate (section 7.5); the voters see only the worke
 3. In a `held` answer, `r = D - t`, where `D` is the worker's own deadline (section 7.5, candidate rules 3 and 4) and `t` is the worker's reading taken when it builds the answer. The worker answers `"not-held"` once it has passed `D` or stopped holding the lease.
 4. The worker keeps `T = t + r`, the end of the last deadline it told the lessee. If `T` passes without a newer `held` answer, the client has stopped asking: the worker MUST end the lending and release the lease.
 5. When the lessee's connection closes, because the client closed it or because its process ended and the operating system closed the socket, the worker MUST end the lending and release the lease at once.
-6. When the worker loses the lease (its deadline passed, or it stopped under section 7.5, candidate rule 4), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the lease again for that client.
+6. When the worker loses the lease (its deadline passed, or a voter showed its state behind, section 7.5, candidate rule 4), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the lease again for that client.
 7. A lease the worker holds while it lends it to no client, such as one handed over to it while no client waits, it releases, unless a client is waiting; then that client becomes the lessee.
 
 **Client rules.** The client derives its own deadline from the worker's, on its own monotonic clock:

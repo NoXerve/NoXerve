@@ -25,6 +25,9 @@
 //!   clock. With clock rates within `±ρ` of each other's true rate, the
 //!   holder stops before any voter of its majority can vote for someone else
 //!   if `ρ ≤ margin / (2 × lease − margin)` ([`LeaseConfig::max_drift_ppm`]).
+//!   The deadline alone keeps the lease safe. A holder stops before it only
+//!   when a voter knows a newer state version than its own; every other
+//!   refusal of a renewal counts against the round.
 //! - **Voters stay honest.** A voter that restarts (a new [`BootId`] on its
 //!   clock) refuses every grant for one lease period, because it no longer
 //!   knows what it promised. A voter refuses a candidate whose state version
@@ -372,8 +375,9 @@ pub enum PeerMessage {
 pub enum StopReason {
     /// Its deadline passed before a renewal succeeded.
     Expired,
-    /// A voter knows a newer token, or refused the renewal.
-    Superseded,
+    /// A voter knows a newer state version than the holder's own: the
+    /// holder's state is behind.
+    Behind,
     /// It released the lease.
     Released,
     /// It is handing the lease over to `successor`.
@@ -1059,6 +1063,13 @@ impl LeaseCandidate {
         if let LeaseReply::PreVote { highest, .. } | LeaseReply::Refused { highest, .. } = reply {
             self.highest = self.highest.max(highest);
         }
+        if self.answers_older_copy(&reply) {
+            // The voter's version is one this candidate has reached: the
+            // refusal answers an older copy of the request, sent before the
+            // version rose. The voter stays unanswered, so the current copy
+            // is sent to it again.
+            return out;
+        }
         let quorum = self.config.quorum();
         let most_no = self.config.voters.len() - quorum;
         let id = reply.round();
@@ -1096,6 +1107,7 @@ impl LeaseCandidate {
             round.no.insert(from);
         }
         let (yes, no, started) = (round.yes.len(), round.no.len(), round.started);
+        let behind = self.is_behind(&reply);
         match &mut self.state {
             State::PreVote { holder, .. } => {
                 if let LeaseReply::PreVote {
@@ -1148,8 +1160,8 @@ impl LeaseCandidate {
                 ..
             } => {
                 let token = *token;
-                if supersedes(&reply, token) {
-                    out.extend(self.stop(token, StopReason::Superseded, at));
+                if behind {
+                    out.extend(self.stop(token, StopReason::Behind, at));
                 } else if yes >= quorum {
                     *deadline = (*deadline).max(started + self.config.hold());
                     *renew = None;
@@ -1183,6 +1195,41 @@ impl LeaseCandidate {
             State::Idle { .. } => {}
         }
         out
+    }
+
+    /// Whether `reply` refuses with `behind` a version this candidate has
+    /// reached: it answers a copy of a request sent before the candidate's
+    /// version rose, and says nothing about the candidate's state now.
+    fn answers_older_copy(&self, reply: &LeaseReply) -> bool {
+        matches!(
+            reply,
+            LeaseReply::Refused {
+                refusal: Refusal::Behind { version },
+                ..
+            } | LeaseReply::PreVote {
+                refusal: Some(Refusal::Behind { version }),
+                ..
+            } if *version <= self.version
+        )
+    }
+
+    /// Whether a voter's reply to a renewal means the holder must stop at
+    /// once: the voter knows a state version newer than the holder's own,
+    /// so the holder's state is behind. Every other refusal counts against
+    /// the round, and the holder stops at its deadline if no majority
+    /// renews. A newer token in a refusal is no reason to stop: a rival that
+    /// left it at one voter may never have won, and one that won a majority
+    /// did so only after the holder's deadline, since every majority shares
+    /// a voter with the majority that last renewed the holder, and that
+    /// voter's promise outlasts the deadline.
+    fn is_behind(&self, reply: &LeaseReply) -> bool {
+        matches!(
+            reply,
+            LeaseReply::Refused {
+                refusal: Refusal::Behind { version },
+                ..
+            } if *version > self.version
+        )
     }
 
     /// Handles a message from another candidate.
@@ -1245,25 +1292,6 @@ impl LeaseCandidate {
     /// to ask once a majority has reserved it. Does nothing unless holding.
     pub fn hand_over(&mut self, successor: WorkerId, now: Instant) -> Vec<Output> {
         self.give_up(Some(successor), now)
-    }
-}
-
-/// Whether a voter's reply to a renewal of `token` means the holder must
-/// stop at once: the voter voted for a newer token, or the holder's state
-/// is behind. Other refusals come from a voter outside the majority that
-/// granted `token`: it missed the grant and cannot give it now (it
-/// restarted, or keeps an older promise), or it voted for the same token in
-/// a rival's attempt, which cannot have won since a majority gave the token
-/// to this holder. They count against the round, and the holder stops at
-/// its deadline if no majority renews.
-fn supersedes(reply: &LeaseReply, token: Stamp) -> bool {
-    match *reply {
-        LeaseReply::Refused {
-            refusal: Refusal::Behind { .. },
-            ..
-        } => true,
-        LeaseReply::Refused { highest, .. } => highest > token,
-        _ => false,
     }
 }
 
@@ -1999,30 +2027,146 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_stops_when_a_renewal_is_refused() {
+    fn a_rival_that_never_won_does_not_stop_the_holder() {
         let mut w = World::new(&[(10, 0)]);
         w.advance(0, 20);
         let (_, t) = w.holders(20)[0];
-        // Voter 1 voted for a newer token (another candidate's attempt).
-        w.voters.get_mut(&1).unwrap().0 = LeaseVoter::recover(
-            L,
-            VoterDurable {
-                highest: token(1, 9),
-                holder: Some(99),
-                version: 0,
-            },
-            at(0),
-        );
+        // The holder's renewals miss voter 3 for longer than a lease, so its
+        // promise runs out; a rival's attempt then gets voter 3 alone to
+        // vote for a newer token, and fails.
+        w.down.insert(3);
+        w.advance(20, 1_100);
+        let rival = token(t.epoch, t.sequence + 1);
+        let grant = LeaseRequest::Grant {
+            round: r(1),
+            token: rival,
+            version: 0,
+        };
+        let v3 = &mut w.voters.get_mut(&3).unwrap().0;
+        assert!(matches!(
+            v3.handle(11, grant, at(1_100)),
+            LeaseReply::Granted { .. }
+        ));
+        // Voter 3 refuses every renewal now, with a newer token than the
+        // holder's; voters 1 and 2 keep renewing, and the holder keeps the
+        // lease.
+        w.down.clear();
         w.take_events();
-        w.advance(20, 400);
+        w.advance(1_100, 4_000);
+        assert_eq!(w.holders(4_000), vec![(10, t)]);
+        let events = w.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(_, e)| matches!(e, LeaseEvent::Renewed { .. }))
+        );
+        let d = w.voters[&3].0.durable();
+        assert_eq!((d.highest, d.holder), (rival, Some(11)));
+
+        // Once a majority refuses, the holder stops at its deadline, not
+        // before and not after.
+        let deadline = w.cands[&10].deadline().unwrap().at;
+        w.down.insert(2);
+        w.advance(4_000, deadline);
+        assert_eq!(w.holders(deadline - 1), vec![(10, t)]);
+        w.advance(deadline, deadline + 20);
+        assert!(w.holders(deadline).is_empty());
         assert!(w.take_events().contains(&(
             10,
             LeaseEvent::Stopped {
                 token: t,
-                reason: StopReason::Superseded
+                reason: StopReason::Expired
             }
         )));
-        assert!(w.holders(400).is_empty());
+    }
+
+    #[test]
+    fn a_holder_ignores_a_refusal_of_its_own_older_renewal() {
+        let mut w = World::new(&[(10, 0)]);
+        w.cands.get_mut(&10).unwrap().set_version(22);
+        w.advance(0, 20);
+        let (_, t) = w.holders(20)[0];
+        w.take_events();
+        let c = w.cands.get_mut(&10).unwrap();
+        // A renewal round starts with version 22, and the holder's version
+        // rises to 23 before any voter answers; the resend carries 23.
+        let first = c.tick(at(300));
+        assert_eq!(first.len(), 3);
+        c.set_version(23);
+        let resend = c.tick(at(350));
+        assert_eq!(resend.len(), 3);
+        let request = |out: &[Output], to: WorkerId| {
+            out.iter()
+                .find_map(|o| match o {
+                    Output::Request(v, req) if *v == to => Some(req.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // At voter 1 the resend overtakes the first copy, which is then
+        // refused as behind version 23, and that refusal reaches the holder
+        // first.
+        let v1 = &mut w.voters.get_mut(&1).unwrap().0;
+        let granted = v1.handle(10, request(&resend, 1), at(360));
+        let refused = v1.handle(10, request(&first, 1), at(361));
+        assert!(matches!(
+            refused,
+            LeaseReply::Refused {
+                refusal: Refusal::Behind { version: 23 },
+                ..
+            }
+        ));
+        let c = w.cands.get_mut(&10).unwrap();
+        assert!(c.handle(1, refused, at(362)).is_empty());
+        assert_eq!(c.holding(at(362)), Some(t));
+        assert!(c.handle(1, granted, at(363)).is_empty());
+        let v2 = &mut w.voters.get_mut(&2).unwrap().0;
+        let reply = v2.handle(10, request(&resend, 2), at(364));
+        let c = w.cands.get_mut(&10).unwrap();
+        assert!(matches!(
+            c.handle(2, reply, at(365))[..],
+            [Output::Event(LeaseEvent::Renewed { token, .. })] if token == t
+        ));
+
+        // A voter that knows a newer version than the holder's own stops it
+        // at once: the holder's state is behind.
+        let v3 = &mut w.voters.get_mut(&3).unwrap().0;
+        v3.observe_version(24);
+        let reply = v3.handle(10, request(&resend, 3), at(366));
+        let c = w.cands.get_mut(&10).unwrap();
+        let next = c.tick(at(650));
+        assert_eq!(next.len(), 3);
+        let LeaseReply::Refused {
+            refusal, highest, ..
+        } = reply
+        else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(refusal, Refusal::Behind { version: 24 });
+        let round = request(&next, 3).round();
+        let out = c.handle(
+            3,
+            LeaseReply::Refused {
+                round,
+                refusal,
+                highest,
+            },
+            at(651),
+        );
+        assert_eq!(
+            out,
+            vec![Output::Event(LeaseEvent::Stopped {
+                token: t,
+                reason: StopReason::Behind
+            })]
+        );
+        assert_eq!(c.holding(at(651)), None);
     }
 
     #[test]
@@ -2142,24 +2286,6 @@ mod tests {
                 .iter()
                 .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. }))
         );
-
-        // A refusal under a newer token still stops it.
-        let reply = |highest| LeaseReply::Refused {
-            round: r(1),
-            refusal: Refusal::Superseded,
-            highest,
-        };
-        assert!(supersedes(&reply(token(t.epoch, t.sequence + 1)), t));
-        assert!(!supersedes(&reply(t), t));
-        assert!(!supersedes(&reply(token(0, 0)), t));
-        assert!(supersedes(
-            &LeaseReply::Refused {
-                round: r(1),
-                refusal: Refusal::Behind { version: 1 },
-                highest: token(0, 0),
-            },
-            t
-        ));
     }
 
     #[test]

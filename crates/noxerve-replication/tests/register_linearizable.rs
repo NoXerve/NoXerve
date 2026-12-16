@@ -277,7 +277,7 @@ impl Sim {
                 .collect(),
             clients: (0..s.clients)
                 .map(|i| Client {
-                    client: RegisterClient::new(CLIENT_BASE + i as u64, config.clone(), 1),
+                    client: RegisterClient::new(CLIENT_BASE + i as u64, 1, config.clone(), 1),
                     running: None,
                     left: s.ops_per_client,
                     last: None,

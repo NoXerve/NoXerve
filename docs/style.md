@@ -10,7 +10,7 @@ The parts below come in this order. A section with nothing to say yet is left ou
    - the logo, `imgs/NoXerveDark.png` (other repos link the raw file from NoXerve), with `width` only: with both width and height, GitHub paints a grey placeholder behind the transparent logo;
    - no `<h1>`: GitHub already shows the repository's name above the README, and a heading makes the logo look smaller than in the other repositories;
    - the tagline in bold, starting with the repository's name (`NoxSystem: the service manager of NoXerve.`), then one plain sentence;
-   - in NoXerve itself only, the platform's property line (**Fully distributed** · **Zero center** · **Zero time** · **No single point of failure** · **No planned downtime**); services inherit these properties and do not repeat them;
+   - in NoXerve itself only, the platform's property line (**Fully distributed** · **Zero center** · **Zero time** · **No planned downtime**); services inherit these properties and do not repeat them;
 2. `---`
 3. **Status**, as a quote: `> **Status: <planned | in progress | usable | stable>.** <one or two sentences>`, linking the roadmap.
 4. In NoXerve only: `## Declarative services, with placement transparency`. The first design principle, stated before anything else, with its table.

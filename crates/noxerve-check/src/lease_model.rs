@@ -39,8 +39,8 @@
 //! - always: the sink never takes a token older than one it took before;
 //! - leads to: once calm, some candidate holds the lease;
 //! - leads to: once calm, a holder keeps the lease to the end of the run
-//!   unless it gives it up: no holder stops as superseded, and none that
-//!   acquired or renewed while calm stops as expired;
+//!   unless it gives it up: no holder stops on a voter's refusal, and none
+//!   that acquired or renewed while calm stops as expired;
 //! - sometimes: a second tenure begins (the model is not vacuous).
 //!
 //! A holder can only stop at a tick or on a message, and every tenure
@@ -219,12 +219,8 @@ pub struct World {
     pub regressed: bool,
     /// The sink took a token older than one it took before.
     pub sink_regressed: bool,
-    /// While calm, a holder lost the lease without giving it up, and with
-    /// no newer token on any voter.
+    /// While calm, a holder lost the lease without giving it up.
     pub lost: bool,
-    /// While calm, a holder stopped because a voter outside its majority
-    /// voted for a newer token in an attempt that could not win.
-    pub stopped_by_rival: bool,
 }
 
 /// One step of the model.
@@ -420,15 +416,10 @@ impl LeaseModel {
                 Output::Event(LeaseEvent::Renewed { .. }) => {
                     w.candidates[i].fresh |= w.calm;
                 }
-                Output::Event(LeaseEvent::Stopped { token, reason }) => {
+                Output::Event(LeaseEvent::Stopped { reason, .. }) => {
                     let fresh = std::mem::take(&mut w.candidates[i].fresh);
-                    let newer = w.voters.iter().any(|v| match &v.voter {
-                        Voter::Up(voter) => voter.durable().highest > token,
-                        Voter::Down(d) => d.highest > token,
-                    });
                     match reason {
-                        StopReason::Superseded if w.calm && newer => w.stopped_by_rival = true,
-                        StopReason::Superseded if w.calm => w.lost = true,
+                        StopReason::Behind if w.calm => w.lost = true,
                         StopReason::Expired if fresh => w.lost = true,
                         _ => {}
                     }
@@ -541,7 +532,6 @@ impl Model for LeaseModel {
                 regressed: false,
                 sink_regressed: false,
                 lost: false,
-                stopped_by_rival: false,
             })
             .collect()
     }
@@ -684,13 +674,6 @@ impl Model for LeaseModel {
             Property::sometimes("a second tenure", |_, w: &World| {
                 w.newest.is_some_and(|t| t.sequence >= 2)
             }),
-            // An open finding: a holder stops at once when a voter has voted
-            // for a newer token, even one from a rival's attempt that could
-            // not win while the holder's majority keeps renewing it.
-            Property::sometimes(
-                "a failed rival attempt stops a calm holder",
-                |_, w: &World| w.stopped_by_rival,
-            ),
         ];
         if self.liveness {
             properties.extend([
