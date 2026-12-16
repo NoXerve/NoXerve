@@ -242,7 +242,7 @@ pub mod register {
             client: client(config),
             replicas: [1, 2, 3]
                 .into_iter()
-                .map(|r| (r, RegisterReplica::new()))
+                .map(|r| (r, RegisterReplica::new(1)))
                 .collect(),
         };
         write(&mut cluster);
@@ -256,7 +256,10 @@ pub mod register {
         mut out: Outgoing<Vec<u8>>,
     ) -> Outcome<Vec<u8>> {
         while let Some((to, request)) = out.pop() {
-            let reply = replicas.get_mut(&to).expect("a replica").handle(request);
+            let reply = replicas
+                .get_mut(&to)
+                .expect("a replica")
+                .handle(0, &[1, 2, 3], request);
             out.extend(op.handle(to, reply));
         }
         op.outcome().cloned().expect("the operation completed")

@@ -1100,10 +1100,14 @@ impl WorkerBuilder {
             events: events.clone(),
             incarnation,
         });
-        match &self.data_dir {
+        // A member before this start whose register state is gone (no data
+        // directory, or one that holds none) has lost its state.
+        let fresh = match &self.data_dir {
             Some(dir) => mesh.state.open_dir(dir)?,
-            None if listed.contains(&me) => mesh.state.lost_state(),
-            None => {}
+            None => true,
+        };
+        if fresh && listed.contains(&me) {
+            mesh.state.lost_state()?;
         }
         let (stop, stopped) = oneshot::channel();
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());

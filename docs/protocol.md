@@ -555,6 +555,8 @@ A replica set of `n` replicas with write quorum `w` and read quorum `r` is valid
 
 An implementation MUST refuse an invalid configuration. The reference implementation checks rule 1 first and reports `no-majority`, then rule 2 and reports `no-overlap`, then rule 3 and reports `unattainable`. Together the rules imply `n >= 1`, `w >= 1` and `r >= 1`. The usual configuration is the majority, `w = r = floor(n / 2) + 1`; an empty replica set has none, and asking for its majority MUST be refused (`no-replicas`).
 
+Quorums intersect only within one replica set. An object whose replicas must agree (a register key, a lease) therefore **pins** its replica set: its replicas keep the first set they accept and refuse requests for any other, so that all quorums of the object are drawn from one set, whatever views its clients compute from. Section 9.5 gives the rules for registers and leases.
+
 Section 9.5 defines the messages that read and write replicas.
 
 ### 7.5 Leases (version 0, provisional)
@@ -1146,7 +1148,7 @@ A callable always belongs to the worker that created it, and is named by that wo
 
 ### 9.5 Replicated state
 
-A `state` frame carries one message of the declared state object `name` (`[state.<name>]`, section 8.4) between workers of the group. Each key of an object has a **replica set**:
+A `state` frame carries one message of the declared state object `name` (`[state.<name>]`, section 8.4) between workers of the group. Each key of a map has a **replica set** (a register key's set is pinned instead, below):
 
 ```text
 replicas = place(salt, view, service_id || "/state/" || name, key, k)
@@ -1163,7 +1165,7 @@ k = min([workers] replicas, number of workers in the view)
 | `{"watch-open": {...}}` | `id`: the watch, among the sender's; `prefix` (bytes); `digest`: the digest of the watcher's copy of the keys under `prefix` | `watch-batch` with `synced` true |
 | `{"watch-batch": {...}}` | `id`; `entries`; `synced`: a boolean | none |
 | `{"watch-close": {...}}` | `id` | none |
-| `{"register-request": {...}}` | `key`, `request` | `register-reply`, or nothing (below) |
+| `{"register-request": {...}}` | `key`; `set`: the key's replica set as the sender knows it, an array of worker ids in ascending order; `request` | `register-reply`, or nothing (below) |
 | `{"register-reply": {...}}` | `key`, `reply` | none |
 | `{"epoch-request": {...}}` | `key`, `request` | `epoch-reply`, or nothing (below) |
 | `{"epoch-reply": {...}}` | `key`, `reply` | none |
@@ -1189,37 +1191,60 @@ The watcher's worker chooses the serving worker by placing `prefix` as a key of 
 | Message | Fields |
 |---|---|
 | request `{"query": {...}}` | `id` (`incarnation`, `op`, `attempt`), `epoch` |
+| request `{"recover": {...}}` | `id`, whose incarnation is the recovering replica's |
 | request `{"prepare": {...}}` | `id`, `epoch`, `ballot`: a tag |
-| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `incarnation`, `op`), `value` (bytes or null) |
-| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is all zeros |
-| reply `{"promise": {...}}` | `id`, `tag`, `value` |
-| reply `{"rejected": {...}}` | `id`, `above`: a tag |
-| reply `{"stored": {...}}` | `id` |
-| reply `{"fenced": {...}}` | `id`, `epoch` |
+| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `incarnation`, `op`), `value` (bytes or null), `lineage`: an array of tags, absent when empty |
+| reply | a map of `id`; `incarnation`: the replica's; `recovered`: an array of maps of `worker` and `incarnation`, absent when empty; `answer` |
+| answer `{"query": {...}}` | `tag`, `value`, `lineage`; `adopted`: a bool, absent when false; `promised`: a tag, absent when it is all zeros |
+| answer `{"promise": {...}}` | `tag`, `value`, `lineage`, `adopted` |
+| answer `{"rejected": {...}}` | `above`: a tag |
+| answer `{"fenced": {...}}` | `epoch` |
+| answer `{"pinned": {...}}` | `set`: an array of worker ids in ascending order |
+| answer `{"stored": {}}`, `{"recovering": {}}` | |
 
-A client numbers its operations within its incarnation (section 2.5) (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts over after being fenced; so a reply to a request of a client's earlier start never matches one of its present operations.
+A client numbers its operations within its incarnation (section 2.5) (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts a new phase over; so a reply to a request of a client's earlier start, or of an earlier attempt, never matches one of its present operations.
 
 A tag is a map of five unsigned integers. `epoch` and `sequence` form its stamp (section 7.1); `writer` is the worker id of the client that made it; `incarnation` and `op` are those of the operation that made it. A tag therefore names one write: a client MUST make every tag with its current `incarnation` and the operation's `op`, so that two writes never share a tag, also when a client restarts with no memory of the tags it used, or runs operations at the same time. Tags are ordered by `epoch`, then `sequence`, `writer`, `incarnation` and `op`.
 
-A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+A value's **lineage** is the tag under which the value was first stored (its **origin**), then, for a value a round of Paxos made (below), the lineage of the value that round found, newest first, at most 8 tags. A write's lineage is its own tag; a register never written has an empty lineage and the zero tag as its origin; a value stored again keeps its lineage.
 
-1. `query`: answers with its tag, value and promise.
-2. `prepare`: if `ballot` is above both its promise and its tag, promises it and answers `promise` with its tag and value; otherwise answers `rejected` with the larger of its promise and its tag.
-3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`. A store of the tag it holds changes nothing: that tag names the write it holds, so the value is the same.
+**Register replica set.** Each worker keeps its **universe**: the set of every worker it has seen in a view or in a `set`, which only grows. A worker with a data directory MUST store its universe whenever it grows, before it uses it. A register key's replica set is
 
-A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store` of the new value, or of the value found if it differs from the expected one, under the ballot. An operation whose phase gets `rejected` goes on as such a round, with a ballot above every tag and promise seen, unless that would store its own value a second time after another value came (then it fails with `failed`: it may or may not have taken effect). The vectors in `spec/vectors/register.json` give a replica's answers.
+```text
+replicas = sort(place(salt, universe, service_id || "/state/" || name, key, k))
+k = min([workers] replicas, number of workers in the universe)
+```
 
-A worker with a data directory MUST store a replica's epoch, promise, tag and value, and the state of the key's epoch counter replica (below), on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts; a replica that cannot store a change sends no reply. A worker without one keeps its replicas in memory.
+1. A replica keeps a **pin**, empty at first, with its state. Every `register-request` names a `set`.
+2. A replica pinned to a set answers a request that names another set with `pinned` and its pin, and changes nothing.
+3. A replica not pinned yet adds the request's `set` to its universe and computes the key's replica set. If it differs from `set`, the replica answers `pinned` with the set it computed and changes nothing; otherwise it pins `set`, with the change the request makes.
+4. A client sends an operation to, in this order: the set a replica last named for the key in `pinned`; the set its own replica of the key is pinned to; the key's replica set over its universe. On `pinned` it adds the set to its universe and runs the operation again on that set, at most three times.
+
+So every quorum of a key is a majority of one set, and a worker whose view shrank, or a side of a partition, completes an operation only if it reaches a majority of that set. A key's set does not change once pinned. Two sets can be pinned for one key only if the key is first used on both sides of a partition while a worker that joined during it is in the universe of one side alone.
+
+**Replica rules.** A replica keeps its `epoch`, the largest ballot it **promised**, the `tag`, `value` and `lineage` it holds, `adopted` (below), its pin and `recovered`, for each replica that recovered from it, the latest incarnation it recovered in; all start at zero, empty or false, and the value at null. Every reply carries the request's `id`, the replica's incarnation and its `recovered` list. After the pin check, a replica answers `recover` by first setting `recovered[sender]` to at least the request's incarnation, then as `query`. It answers any other request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+
+1. `query`: answers with its tag, value, lineage, `adopted` and promise.
+2. `prepare`: if `ballot` is above its tag and not below its promise, promises it and answers `promise` with its tag, value, lineage and `adopted`; otherwise answers `rejected` with the larger of its promise and its tag. An equal ballot is the same operation's (a tag names one operation): a resent prepare is promised again.
+3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag, value and lineage if the tag is above its own, sets `adopted` to false if the tag is now its own, and answers `stored`. A store of the tag it holds changes nothing else: that tag names the write it holds, so the value is the same.
+
+**Operations.** A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store`, under the ballot, of the new value with the ballot and the found lineage as its lineage, or of the value found, with its lineage, if it differs from the expected one. A write quorum **reported** a tag when a write quorum of answers carry it with `adopted` false; a write-back is skipped when a write quorum reported the tag found and the operation stored nothing before. A client counts at most one answer per replica in each phase, drops an answer from a replica whose incarnation is below one that a reply of the same operation names for that replica in `recovered`, and counts `recovering` as no answer.
+
+An operation whose phase gets `rejected` goes on as a round with a ballot above every tag and promise seen, unless the ballot that refused it belongs to a proposer ranked above it: then it waits for that round. Proposers are ranked by the order placement gives the key's replica set, then by `writer`, `incarnation` and `op`. A waiting operation sends `query` to the set once per tick of its client's loop, and prepares when a read quorum shows a tag at or above the ballot it waits for, or a promise above it of a proposer not ranked above it, or after 3 ticks that showed the round unresolved. When a round of an operation that stored its own value before is promised, the operation decides from the value found, `f`, and its lineage: if `f` is older than every value it stored, or the lineage reaches a tag older than all of them before meeting one, none took effect, and it decides afresh; if the lineage starts with one of its values, it stores that value again; if the lineage meets one further on, it took effect: it stores `f` again under its ballot and returns that it took effect; otherwise it fails with `failed`: it may or may not have taken effect. The vectors in `spec/vectors/register.json` give a replica's answers.
+
+**Storage.** A worker with a data directory MUST store a replica's state above, and the state of the key's epoch counter replica (below), on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts. One decision at a time per key: the replica decides on a copy of its state, stores the copy, and only then puts it in place and sends the reply. A replica that cannot store a change keeps its state as it was and sends no reply. A worker without one keeps its replicas in memory.
+
+**Lost state.** A worker whose worker id the `admitted` answer it joined with lists as a worker, and that has no data directory or one that holds no state of an earlier start, has lost its state. Each of its register and epoch counter replicas starts out recovering: it answers every request with `recovering` until it has sent `recover` to the other replicas of the key's set and received `query` answers from `n + 1 - min(r, w)` of them, other than replicas that answered `recovering` (with majorities, a majority of the whole set). A register replica then takes the tag, value and lineage of the answer with the largest tag, sets `adopted` to true unless that tag is zero, takes the largest promise and epoch, per replica the largest `recovered` incarnation, and the pin of an answer if it has none, stores them, and answers again; a counter replica recovers as section 7.8 says. A worker with a data directory records that it lost its state there, and every replica it makes for a key it first sees later starts out recovering too. Any other worker starts its replicas at zero.
 
 **Register epochs.** Each key also has an epoch counter (section 7.8), kept by the key's replica set with majority quorums and carried by `epoch-request` and `epoch-reply` frames. The epoch a register operation carries is an epoch **number** of that counter:
 
 1. A client keeps, per key, the replica set of its last operation on the key and the largest epoch number it knows for the key, which starts at 0 and takes in every epoch it is fenced with.
-2. When the replica set it computes for a key differs from the one of its last operation on it, the client first increments the key's counter on the new set, and takes the number of the epoch it made.
+2. When the replica set it sends an operation to differs from the one of its last operation on the key, the client first increments the key's counter on that set, and takes the number of the epoch it made.
 3. A replica raises its register's epoch to the number of its counter's `accepted` whenever that changes. So once an increment completes, a write quorum of the new set fences every operation that carries an older number.
 
-A worker without a data directory whose worker id the `admitted` answer it joined with lists as a worker may have answered for counters in an earlier start: its counter replicas start out without their state, and each recovers (section 7.8) before it answers. Any other worker without a data directory starts its counter replicas at zero.
+A worker that lost its state (above) recovers its counter replicas before they answer, as section 7.8 says.
 
-An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds, increment included.
+A client's loop ticks every 300 ms in the reference implementation: an operation sends its current phase again to the replicas that have not answered, and a waiting operation polls. An operation fails with `timeout` after 5 seconds, increment included.
 
 `request` and `reply` of the epoch frames carry the messages of section 7.8. An epoch is a map of `number`, `maker` and `incarnation`; `id` is as above.
 
