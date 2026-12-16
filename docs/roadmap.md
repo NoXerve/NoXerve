@@ -30,6 +30,7 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Callable import and export tables between worker processes; `callables.drop` when the last remote handle is gone
 - [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `pack`, `install` and the runtime's linker enforce the boundary
 - [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
+- [ ] Caller credentials on every call: the runtime checks signature, expiry and permissions locally against the deployment's trust set (issued by whichever identity service the deployment runs)
 - [ ] Client library for activities (Rust first): connect to any worker of a service, call it, hold callables and sessions
 
 ## M2: many nodes
