@@ -151,6 +151,8 @@ struct DurableRegister {
 struct DurableCounter {
     epoch: EpochValue,
     accepted: EpochValue,
+    #[serde(default)]
+    adopted: bool,
     promised: EpochValue,
     #[serde(default)]
     recovered: Vec<Recovered>,
@@ -210,6 +212,7 @@ impl Replicas {
                 let counter = EpochDurable {
                     epoch: epoch_from_wire(d.counter.epoch),
                     accepted: epoch_from_wire(d.counter.accepted),
+                    adopted: d.counter.adopted,
                     promised: epoch_from_wire(d.counter.promised),
                     recovered: d
                         .counter
@@ -640,6 +643,7 @@ impl Replicas {
             counter: DurableCounter {
                 epoch: epoch_to_wire(counter.epoch),
                 accepted: epoch_to_wire(counter.accepted),
+                adopted: counter.adopted,
                 promised: epoch_to_wire(counter.promised),
                 recovered: counter
                     .recovered
@@ -1331,15 +1335,22 @@ pub(crate) fn epoch_reply_to_wire(r: epoch::EpochReply) -> wire::EpochReply {
             A::Query {
                 epoch,
                 accepted,
+                adopted,
                 promised,
             } => EpochAnswer::Query {
                 epoch: epoch_to_wire(epoch),
                 accepted: epoch_to_wire(accepted),
+                adopted,
                 promised: epoch_to_wire(promised),
             },
-            A::Promise { epoch, accepted } => EpochAnswer::Promise {
+            A::Promise {
+                epoch,
+                accepted,
+                adopted,
+            } => EpochAnswer::Promise {
                 epoch: epoch_to_wire(epoch),
                 accepted: epoch_to_wire(accepted),
+                adopted,
             },
             A::Rejected { above } => EpochAnswer::Rejected {
                 above: epoch_to_wire(above),
@@ -1364,15 +1375,22 @@ pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
             EpochAnswer::Query {
                 epoch,
                 accepted,
+                adopted,
                 promised,
             } => A::Query {
                 epoch: epoch_from_wire(epoch),
                 accepted: epoch_from_wire(accepted),
+                adopted,
                 promised: epoch_from_wire(promised),
             },
-            EpochAnswer::Promise { epoch, accepted } => A::Promise {
+            EpochAnswer::Promise {
+                epoch,
+                accepted,
+                adopted,
+            } => A::Promise {
                 epoch: epoch_from_wire(epoch),
                 accepted: epoch_from_wire(accepted),
+                adopted,
             },
             EpochAnswer::Rejected { above } => A::Rejected {
                 above: epoch_from_wire(above),

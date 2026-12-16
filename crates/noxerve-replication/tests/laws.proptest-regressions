@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. They run
+# before any new case. Each is a seed for the strategy of its test as it
+# stood; `epoch.rs` keeps the cases found here as unit tests too.
+#
+# epoch_reads_see_completed_increments: a read counted an epoch a replica
+# adopted in a recovery as held, and returned it while a compare-and-set
+# that had passed it swapped from zero (an_adopted_epoch_does_not_count_as_held).
+cc 690ce7181ce3560aca90ca325db0df8a8383eecee244e94b1570222eb1674f99

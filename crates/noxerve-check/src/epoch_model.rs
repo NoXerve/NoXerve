@@ -3,9 +3,9 @@
 //!
 //! # What is modelled
 //!
-//! - **Actors.** Three replicas and two clients. Each client runs a short
-//!   script of operations ([`Script`]), one at a time; a compare-and-set
-//!   expects the last epoch its client saw. Queries an operation no longer
+//! - **Actors.** Three replicas and two or three clients. Each client runs
+//!   a short script of operations ([`Script`]), one at a time; a
+//!   compare-and-set expects the last epoch its client saw. Queries an operation no longer
 //!   waits for are dropped: they change no replica.
 //! - **Network.** The requests in flight are a set: any of them can be
 //!   handled next, so every order is explored. A replica's reply reaches
@@ -62,6 +62,9 @@ pub enum EpochMutant {
     NoVoid,
     /// A replica that lost its state answers at once, from nothing.
     NoRecovery,
+    /// Replies reach the clients without saying that an epoch was adopted
+    /// in a recovery: an adopted epoch counts as held.
+    CountAdopted,
 }
 
 /// A message in flight.
@@ -201,12 +204,13 @@ pub struct EpochModel {
 }
 
 const REPLICAS: [WorkerId; 3] = [1, 2, 3];
-const CLIENTS: [WorkerId; 2] = [10, 20];
+const CLIENTS: [WorkerId; 3] = [10, 20, 30];
 
 impl EpochModel {
-    /// Two clients running `scripts`, with `faults` faults of which up to
-    /// `amnesia` lose a replica's state.
-    pub fn new(scripts: [Vec<Script>; 2], faults: u8, amnesia: u8) -> Self {
+    /// Two or three clients running `scripts`, with `faults` faults of
+    /// which up to `amnesia` lose a replica's state.
+    pub fn new<const N: usize>(scripts: [Vec<Script>; N], faults: u8, amnesia: u8) -> Self {
+        const { assert!(N >= 1 && N <= CLIENTS.len()) };
         Self {
             faults,
             amnesia,
@@ -287,6 +291,15 @@ impl EpochModel {
                 if self.mutant == EpochMutant::NoVoid && Self::client(e.from).is_some() {
                     reply.recovered.clear();
                 }
+                if self.mutant == EpochMutant::CountAdopted {
+                    match &mut reply.answer {
+                        EpochAnswer::Query { adopted, .. }
+                        | EpochAnswer::Promise { adopted, .. } => {
+                            *adopted = false;
+                        }
+                        _ => {}
+                    }
+                }
                 if !reply_lost {
                     self.deliver(
                         w,
@@ -356,7 +369,7 @@ impl Model for EpochModel {
                     floor: Epoch::ZERO,
                 })
                 .collect(),
-            clients: CLIENTS
+            clients: CLIENTS[..self.scripts.len()]
                 .iter()
                 .map(|&id| ClientNode {
                     client: EpochClient::new(id, 1, Self::config()),

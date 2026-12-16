@@ -1,5 +1,6 @@
 //! Model checks of the epoch counter with Stateright, over the real
-//! replicas, operations and recovery: three replicas and two clients.
+//! replicas, operations and recovery: three replicas and two or three
+//! clients.
 //!
 //! Every order of every request is explored in small runs: an increment
 //! against a read, with a budget of faults (lost requests and replies,
@@ -9,14 +10,16 @@
 //! that budget, and the compare-and-set runs against an increment instead
 //! (about 5 million states each).
 //!
-//! Longer runs, with five operations and three faults, are explored by
-//! random walks: `NOXERVE_MODEL_STATES` states for each (5 million by
+//! Longer runs, with five operations and three faults, and three clients
+//! with two compare-and-sets and three reads, are explored by random walks: `NOXERVE_MODEL_STATES` states for each (5 million by
 //! default; the nightly run takes 300 million).
 
 use std::sync::Mutex;
 use std::time::Instant;
 
-use noxerve_check::epoch_model::{Action, EpochModel, EpochMutant, Script, World};
+use noxerve_check::epoch_model::{Action, EpochModel, EpochMutant, Msg, Script, World};
+use noxerve_placement::WorkerId;
+use noxerve_replication::epoch::EpochRequest;
 use stateright::{Checker, HasDiscoveries, Model, Path, UniformChooser};
 
 /// One exhaustive check at a time: each can take gigabytes.
@@ -176,6 +179,25 @@ fn random_runs_keep_the_laws() {
         ]),
         2,
     );
+    // Two compare-and-sets race while a third client reads, and replicas
+    // lose their state twice: a recovered replica adopts an epoch that a
+    // passed round stored on one replica only.
+    walk(
+        "three clients, compare-and-sets and reads, 3 faults",
+        EpochModel {
+            max_number: 3,
+            ..EpochModel::new(
+                [
+                    vec![Script::AdvanceIf, Script::Read],
+                    vec![Script::AdvanceIf],
+                    vec![Script::Read, Script::Read],
+                ],
+                3,
+                2,
+            )
+        },
+        3,
+    );
 }
 
 /// An increment and a read, one fault that loses a replica's state, and a
@@ -215,4 +237,88 @@ fn an_answer_lost_in_a_recovery_must_not_count() {
 #[test]
 fn a_replica_that_lost_its_state_must_recover_first() {
     finds_a_bug(small(EpochMutant::NoRecovery));
+}
+
+/// Takes the one action of `w` that `pick` chooses.
+fn take(m: &EpochModel, w: &World, pick: impl Fn(&Action) -> bool) -> World {
+    let mut actions = Vec::new();
+    m.actions(w, &mut actions);
+    let action = actions
+        .into_iter()
+        .find(|a| pick(a))
+        .unwrap_or_else(|| panic!("no such action in {}", m.describe(w)));
+    m.next_state(w, action).expect("a next state")
+}
+
+/// Delivers the request of kind `kind` from `from` to `to`.
+fn deliver(
+    from: WorkerId,
+    to: WorkerId,
+    kind: fn(&EpochRequest) -> bool,
+) -> impl Fn(&Action) -> bool {
+    move |a| {
+        matches!(a, Action::Deliver(e)
+            if e.from == from && e.to == to && matches!(&e.msg, Msg::Request(r) if kind(r)))
+    }
+}
+
+/// Runs the history where a replica adopts, in a recovery, an epoch that
+/// a passed round stored on one replica only, and a read then asks that
+/// replica and the one that holds the epoch; returns whether the history
+/// keeps the counter's laws.
+fn adoption_run(mutant: EpochMutant) -> bool {
+    let prepare = |r: &EpochRequest| matches!(r, EpochRequest::Prepare { .. });
+    let store = |r: &EpochRequest| matches!(r, EpochRequest::Store { .. });
+    let recover = |r: &EpochRequest| matches!(r, EpochRequest::Recover { .. });
+    let query = |r: &EpochRequest| matches!(r, EpochRequest::Query { .. });
+    let m = EpochModel {
+        mutant,
+        max_number: 1,
+        ..EpochModel::new(
+            [
+                vec![Script::AdvanceIf],
+                vec![Script::AdvanceIf],
+                vec![Script::Read],
+            ],
+            1,
+            1,
+        )
+    };
+    let mut w = m.init_states().remove(0);
+    let mut go = |pick: &dyn Fn(&Action) -> bool| w = take(&m, &w, pick);
+    // Client 10 swaps from zero: replicas 1 and 2 promise, and only
+    // replica 2 stores (1, 10, 1).
+    go(&|a| *a == Action::Start(10));
+    go(&deliver(10, 1, prepare));
+    go(&deliver(10, 2, prepare));
+    go(&deliver(10, 2, store));
+    // Client 20 swaps from zero under (1, 20, 1): replicas 1 and 3, which
+    // accepted nothing, promise.
+    go(&|a| *a == Action::Start(20));
+    go(&deliver(20, 1, prepare));
+    go(&deliver(20, 3, prepare));
+    // Replica 3 loses its state and recovers from replicas 1 and 2: it
+    // adopts (1, 10, 1), and the promise to client 20.
+    go(&|a| *a == Action::Forget(3));
+    go(&deliver(3, 1, recover));
+    go(&deliver(3, 2, recover));
+    // Client 30 reads from replicas 2 and 3.
+    go(&|a| *a == Action::Start(30));
+    go(&deliver(30, 2, query));
+    go(&deliver(30, 3, query));
+    // Client 20's round stores (1, 20, 1) on replicas 1 and 3, and swaps.
+    go(&deliver(20, 1, store));
+    go(&deliver(20, 3, store));
+    let laws = &m.properties()[0];
+    assert_eq!(laws.name, SAFETY[0]);
+    (laws.condition)(&m, &w)
+}
+
+/// Counting an epoch a replica adopted in a recovery as held breaks the
+/// laws: a read returns an epoch that was never the value. The random
+/// walks over three clients find this bug; this run shows the history.
+#[test]
+fn an_adopted_epoch_must_not_count_as_held() {
+    assert!(adoption_run(EpochMutant::None));
+    assert!(!adoption_run(EpochMutant::CountAdopted));
 }
