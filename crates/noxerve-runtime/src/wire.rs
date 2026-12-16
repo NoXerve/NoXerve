@@ -445,7 +445,7 @@ pub struct MapEntry {
     pub value: Option<Vec<u8>>,
 }
 
-/// A register tag: stamp, then writer.
+/// A register tag: stamp, then writer, the writer's boot and its operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct RegisterTag {
@@ -455,13 +455,20 @@ pub struct RegisterTag {
     pub sequence: u64,
     /// The writer.
     pub writer: WorkerId,
+    /// The writer's boot: a random number drawn at every start.
+    pub boot: u64,
+    /// The writer's operation, numbered within the boot.
+    pub op: u64,
 }
 
-/// A register request id: the operation number and attempt.
+/// A register request id: the client's boot, the operation number and the
+/// attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct RegisterId {
-    /// The operation, numbered by its client.
+    /// The client's boot: a random number drawn at every start.
+    pub boot: u64,
+    /// The operation, numbered by its client within the boot.
     pub op: u64,
     /// Raised each time the operation is fenced and starts over.
     pub attempt: u32,
@@ -1406,12 +1413,18 @@ mod tests {
             message: StateMessage::RegisterRequest {
                 key: vec![],
                 request: RegisterRequest::Store {
-                    id: RegisterId { op: 1, attempt: 0 },
+                    id: RegisterId {
+                        boot: 0x5eed,
+                        op: 1,
+                        attempt: 0,
+                    },
                     epoch: 2,
                     tag: RegisterTag {
                         epoch: 2,
                         sequence: 1,
                         writer: 3,
+                        boot: 0x5eed,
+                        op: 1,
                     },
                     value: Some(vec![1, 2]),
                 },

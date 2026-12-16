@@ -48,7 +48,7 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::lease::{
     BootId, Instant, LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter,
-    Output, PeerMessage, Refusal, SinkFence, StopReason, VoterDurable,
+    Output, PeerMessage, SinkFence, StopReason, VoterDurable,
 };
 use noxerve_replication::register::{
     Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request,
@@ -270,19 +270,6 @@ struct Tenure {
     /// The holder stopped at once on a voter's refusal, not at its
     /// deadline.
     refused: bool,
-    /// What the refusal it stopped on showed, if it was an open finding.
-    cause: Option<Cause>,
-}
-
-/// What a refusal that stops a holder shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cause {
-    /// A voter refused the holder's own older renewal as behind a version
-    /// the holder itself sent later.
-    OwnRenewal,
-    /// A voter reported a newer token: a successor's, or a rival's that
-    /// never won.
-    Newer(Stamp),
 }
 
 impl Tenure {
@@ -342,8 +329,6 @@ pub struct Bus {
     /// with two values.
     tags: BTreeMap<Tag, Option<u64>>,
     tag_reused: Option<Tag>,
-    /// What the reply being handled shows, should the holder stop on it.
-    cause: Option<Cause>,
     errors: Vec<String>,
     report: Report,
 }
@@ -379,7 +364,6 @@ impl Bus {
             started: Vec::new(),
             tags: BTreeMap::new(),
             tag_reused: None,
-            cause: None,
             errors: Vec::new(),
             report: Report {
                 log: log.then(String::new),
@@ -469,12 +453,13 @@ impl Bus {
         let now = self.local(id);
         let (lease, config) = (self.p.lease, self.lease.clone());
         let rank = (id as usize).saturating_sub(101) as u32;
+        let boot = self.nodes[&id].clock.boot;
         let node = self.nodes.get_mut(&id).unwrap();
         node.up = true;
         if Self::is_client(id) {
             node.client = Some(Client {
                 candidate: LeaseCandidate::new(id, config, rank, 1, now),
-                register: RegisterClient::new(id, register.clone(), 1),
+                register: RegisterClient::new(id, boot, register.clone(), 1),
                 op: None,
                 next_op: self.now,
                 next_act: self.now,
@@ -566,7 +551,6 @@ impl Bus {
                     stopped: None,
                     planned: false,
                     refused: false,
-                    cause: None,
                 });
             }
             LeaseEvent::Renewed { token, deadline } => {
@@ -584,8 +568,7 @@ impl Bus {
                         reason,
                         StopReason::Released | StopReason::HandingOver { .. }
                     );
-                    self.tenures[i].refused = reason == StopReason::Superseded;
-                    self.tenures[i].cause = self.cause;
+                    self.tenures[i].refused = reason == StopReason::Behind;
                 }
             }
             LeaseEvent::HandedOver { .. } => {}
@@ -774,24 +757,8 @@ impl Bus {
             }
             Msg::LeaseReply(r) => {
                 let Some(c) = self.client(to) else { return };
-                let cause = match r {
-                    // A planted bug sends refusals of its own.
-                    _ if mutant != Mutant::None => None,
-                    LeaseReply::Refused {
-                        refusal: Refusal::Behind { version },
-                        ..
-                    } if version <= c.candidate.version() => Some(Cause::OwnRenewal),
-                    LeaseReply::Refused {
-                        refusal: Refusal::Behind { .. },
-                        ..
-                    } => None,
-                    LeaseReply::Refused { highest, .. } => Some(Cause::Newer(highest)),
-                    _ => None,
-                };
                 let out = c.candidate.handle(from, r, now);
-                self.cause = cause;
                 self.outputs(to, out);
-                self.cause = None;
                 self.wake_client(to);
             }
             Msg::Peer(m) => {
@@ -962,9 +929,10 @@ impl Bus {
         if let Some(e) = self.errors.first() {
             return Err(e.clone());
         }
+        if let Some(t) = self.tag_reused {
+            return Err(format!("{t:?} was stored with two values"));
+        }
         let end = self.p.faults + self.p.settle;
-        // An open finding, reported only when nothing else fails.
-        let mut known = None;
         let mut tenures: Vec<Tenure> = self
             .tenures
             .iter()
@@ -1036,23 +1004,10 @@ impl Bus {
             // the first two may still run out, but no voter refuses it.
             let settled = healed + 2 * self.p.lease;
             let lost = |t: &&Tenure| t.start >= healed && !t.planned && t.end() < end;
-            let won = |token: Stamp| tenures.iter().any(|x| x.token == token);
-            let finding = |t: &Tenure| match t.cause {
-                Some(Cause::OwnRenewal) => Some("on a refusal of its own older renewal"),
-                Some(Cause::Newer(h)) if !won(h) => Some("on a token from a rival that never won"),
-                _ => None,
-            };
-            if let Some((t, f)) = tenures
-                .iter()
-                .filter(lost)
-                .find_map(|t| Some((t, finding(t)?)))
-            {
-                known.get_or_insert(format!("known: {} stopped at {} {f}", t.holder, t.end()));
-            }
             if let Some(t) = tenures
                 .iter()
                 .filter(lost)
-                .find(|t| (t.refused || t.start >= settled) && finding(t).is_none())
+                .find(|t| t.refused || t.start >= settled)
             {
                 return Err(format!(
                     "liveness: {} lost the lease {:?} at {} after healing at {healed}",
@@ -1077,18 +1032,12 @@ impl Bus {
         let done = self.history.iter().filter(|o| o.ret.is_some()).count();
         self.report.ops = (done, self.history.len());
         if !linearizable::check(&self.history) {
-            let Some(t) = self.tag_reused else {
-                return Err(format!(
-                    "the register history of {} operations is not linearizable",
-                    self.history.len()
-                ));
-            };
-            known.get_or_insert(format!(
-                "known: a restarted writer stored {t:?} again with another value, \
-                 and the register history is not linearizable"
+            return Err(format!(
+                "the register history of {} operations is not linearizable",
+                self.history.len()
             ));
         }
-        known.map_or(Ok(()), Err)
+        Ok(())
     }
 }
 

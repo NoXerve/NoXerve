@@ -93,7 +93,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Chaos tests for services on the deterministic network simulator
 - [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [x] Protocol checks (`noxerve-check`): a Stateright model of the real lease voters and candidates under message faults, crashes and clock drift, and a seeded simulation bus over the lease and `register` with a linearizability check and a liveness phase; on every change and in a nightly sweep (see [foundations.md](foundations.md#how-the-laws-are-tested))
-- [ ] Open findings of the protocol checks: a lease holder stops at once when a voter reports a newer token from a rival that never won, or refuses the holder's own older renewal that arrived after a newer one; a register writer that restarts under the same worker id can store a second value under a tag it already used
+- [x] Rules checked by `noxerve-check`: a lease holder stops before its deadline only when a voter shows its state behind, and ignores a refusal of its own older request; a register tag carries the writer's boot and operation, so a writer keeps its tags apart across restarts without a data directory
 - [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, scopes, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
 ## M5: data and native programs
