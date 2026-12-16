@@ -78,7 +78,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Session handoff, or automatic reconnect in the client library
 - [ ] `cargo nox pack` checks compatibility with the previous version (WIT and state declarations)
 - [ ] Chaos tests for services on the deterministic network simulator
-- [ ] Law tests: one property test per law of each runtime primitive, including the four open questions in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
+- [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, scopes, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
 ## M5: data and native programs

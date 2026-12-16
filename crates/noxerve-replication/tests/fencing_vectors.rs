@@ -5,7 +5,7 @@
 //! here, through a dev-dependency. Regenerate with:
 //!
 //! ```sh
-//! cargo test -p noxerve-placement --test fencing_vectors -- --ignored generate_vectors
+//! cargo test -p noxerve-replication --test fencing_vectors -- --ignored generate_vectors
 //! ```
 
 use std::cmp::Ordering;
@@ -48,18 +48,30 @@ fn quorum_outcome(n: usize, write: usize, read: usize) -> &'static str {
         Ok(_) => "ok",
         Err(Error::NoMajority { .. }) => "no-majority",
         Err(Error::NoOverlap { .. }) => "no-overlap",
+        Err(Error::Unattainable { .. }) => "unattainable",
         Err(e) => panic!("unexpected {e}"),
     }
 }
 
+fn majority_json(n: usize) -> Json {
+    match Quorum::majority(n) {
+        Ok(m) => json!({ "n": n, "result": "ok", "write": m.write(), "read": m.read() }),
+        Err(Error::NoReplicas) => json!({ "n": n, "result": "no-replicas" }),
+        Err(e) => panic!("unexpected {e}"),
+    }
+}
+
+/// The value of a write: a stamp and an owner name one write
+/// (`docs/protocol.md`, section 7.2), so a repeated write has the same value.
+type Write = (u64, Stamp);
+
 /// Runs a sequence of writes on an empty replica: each write's outcome, and
 /// the replica at the end.
-fn run_writes(writes: &[(u64, Stamp)]) -> (Vec<&'static str>, Replica<usize>) {
+fn run_writes(writes: &[(u64, Stamp)]) -> (Vec<&'static str>, Replica<Write>) {
     let mut replica = Replica::default();
     let outcomes = writes
         .iter()
-        .enumerate()
-        .map(|(i, (owner, s))| match replica.apply(*owner, *s, i) {
+        .map(|&(owner, s)| match replica.apply(owner, s, (owner, s)) {
             Ok(()) => "accepted",
             Err(Error::Stale { .. }) => "stale",
             Err(e) => panic!("unexpected {e}"),
@@ -86,9 +98,11 @@ fn quorums_match() {
         assert_eq!(quorum_outcome(n, w, r), case["result"], "{case}");
     }
     for case in vectors["majority"].as_array().unwrap() {
-        let m = Quorum::majority(case["n"].as_u64().unwrap() as usize);
-        assert_eq!(m.write() as u64, case["write"].as_u64().unwrap(), "{case}");
-        assert_eq!(m.read() as u64, case["read"].as_u64().unwrap(), "{case}");
+        assert_eq!(
+            &majority_json(case["n"].as_u64().unwrap() as usize),
+            case,
+            "{case}"
+        );
     }
 }
 
@@ -182,17 +196,14 @@ fn generate_vectors() {
         (0, 1, 1),
         (3, 5, 5),
         (3, 2, 5),
+        (3, 3, 4),
+        (0, 1, 0),
     ];
     let quorum: Vec<Json> = quorum_inputs
         .iter()
         .map(|&(n, w, r)| json!({ "n": n, "write": w, "read": r, "result": quorum_outcome(n, w, r) }))
         .collect();
-    let majority: Vec<Json> = (0..=8)
-        .map(|n| {
-            let m = Quorum::majority(n);
-            json!({ "n": n, "write": m.write(), "read": m.read() })
-        })
-        .collect();
+    let majority: Vec<Json> = (0..=8).map(majority_json).collect();
 
     let sequences: Vec<(&str, Vec<(u64, Stamp)>)> = vec![
         (
@@ -202,6 +213,14 @@ fn generate_vectors() {
         (
             "an equal stamp is refused",
             vec![(1, s(1, 1)), (2, s(1, 1))],
+        ),
+        (
+            "the write held, repeated, is accepted again",
+            vec![(1, s(1, 1)), (1, s(1, 1))],
+        ),
+        (
+            "a repeat after a newer write is stale",
+            vec![(1, s(1, 1)), (2, s(1, 2)), (1, s(1, 1))],
         ),
         (
             "the first write is accepted whatever its stamp",
@@ -247,10 +266,18 @@ fn generate_vectors() {
             vec![reply(Some(1), s(1, 0), true), reply(None, s(9, 9), false)],
         ),
         (
-            "equal stamps: the last reply wins",
+            "equal stamps: the larger owner wins",
             vec![
                 reply(Some(1), s(2, 3), true),
                 reply(Some(2), s(2, 3), true),
+                reply(Some(3), s(1, 0), true),
+            ],
+        ),
+        (
+            "equal stamps: the larger owner wins wherever it is",
+            vec![
+                reply(Some(2), s(2, 3), true),
+                reply(Some(1), s(2, 3), true),
                 reply(Some(3), s(1, 0), true),
             ],
         ),
@@ -279,7 +306,7 @@ fn generate_vectors() {
         .collect();
 
     let out = json!({
-        "about": "Stamps and quorums (docs/protocol.md, section 7). A stamp is [epoch, sequence]. Replica writes start from an empty replica; each outcome is `accepted` or `stale`. `freshest` gives the index of the chosen reply, or null.",
+        "about": "Stamps and quorums (docs/protocol.md, section 7). A stamp is [epoch, sequence]. Quorum results are `ok`, `no-majority`, `no-overlap` or `unattainable`; `majority` is `ok` with its sizes, or `no-replicas`. Replica writes start from an empty replica; each outcome is `accepted` or `stale`. `freshest` gives the index of the chosen reply, or null.",
         "stamp_order": stamp_order,
         "quorum": quorum,
         "majority": majority,

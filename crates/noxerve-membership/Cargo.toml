@@ -15,3 +15,6 @@ ciborium = "0.2"
 noxerve-placement.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

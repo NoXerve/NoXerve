@@ -134,7 +134,7 @@ Code: [`map.rs`](../crates/noxerve-replication/src/map.rs), [`log.rs`](../crates
 
 **Tests today.** `map`: `merge_is_commutative`, `merge_is_associative`, `merge_is_idempotent`, the delta law, and `replicas_converge_under_loss_and_reordering` (proptest). `log`: `replicas_converge_to_one_fold` (proptest). `blob`: a property test against a model and a deterministic simulation (see [replication.md](replication.md#blob-coordination-free)).
 
-**Tests planned.** The identity and growth laws for `map`; the `log` fold independent of the order entries were inserted in; a `blob` store whose chunk set does not depend on the order chunks arrived in; the id of a blob determined by its bytes alone.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): for `map`, `log` and `blob`, merge is associative, commutative and idempotent, the empty state is its identity, it is the least upper bound, and updates are inflationary; a `map` or `log` delta for a peer's digest is that peer's full state; the `log` fold does not depend on insertion order; a `blob` store does not depend on the order chunks arrived in, and a blob's id is determined by its bytes alone. [`membership/tests/laws.rs`](../crates/noxerve-membership/tests/laws.rs): the member list does not depend on the order of updates.
 
 ### R2. Reduction (planned)
 
@@ -177,7 +177,7 @@ Code: [`lib.rs`](../crates/noxerve-replication/src/lib.rs) (`Stamp`, `freshest`)
 
 **Tests today.** `ticks_after_observing_are_larger`, `old_owner_is_fenced_by_epoch`, `read_picks_latest_stamp` (unit tests).
 
-**Tests planned.** HLC growth under any sequence of clock readings (proptest); `freshest` under every reordering of its replies. The second fails today: between equal stamps, the last reply in input order wins ([protocol.md, open question 15](protocol.md#13-open-questions)).
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): stamp order is a strict total order, consistent with epochs; HLC readings grow strictly; `freshest` picks the largest stamp and does not depend on the order of its replies (ties are broken by stamp, then writer, then value).
 
 ### R4. Quorum system
 
@@ -192,7 +192,7 @@ Code: `Quorum` in [`lib.rs`](../crates/noxerve-replication/src/lib.rs), [`regist
 
 **Tests today.** `quorums_must_overlap` (unit); a linearizability check of `register` histories in a deterministic simulation; a property test of a lease voter; a deterministic simulation in which no two lease tenures overlap (see [replication.md](replication.md#how-it-is-tested)).
 
-**Tests planned.** Intersection checked over every pair of subsets for n ≤ 9; attainability. Attainability fails today: `w > n` and `r > n` are accepted, and `majority(0)` gives `w = r = 1` ([protocol.md, open question 16](protocol.md#13-open-questions)).
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): any two quorums intersect, checked over every pair of subsets for n ≤ 9; every quorum can be formed (a configuration with `w > n` or `r > n` is refused, and `majority(0)` is refused); `majority(n)` is the smallest valid quorum.
 
 ### R5. Placement
 
@@ -213,7 +213,7 @@ Code: `place`, `place_on`, `prefer_site` in [`noxerve-placement`](../crates/noxe
 
 **Tests today.** `deterministic_and_distinct`, `removing_a_worker_only_moves_its_keys`, `needs_filter_nodes`, `weights_shift_load_proportionally` (unit tests, the last statistical).
 
-**Tests planned.** The same laws as property tests over random views; independence of the view's order; distinct results from `place_on`. The last fails today: a node identifier that appears twice with different weights can be returned twice ([protocol.md, open question 10](protocol.md#13-open-questions)).
+**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): `place` is a pure function of the view, returns k distinct members and a prefix of the full ranking; removing a member moves only its keys, and adding one moves only the keys it wins; `place_on` does not depend on the order of nodes, respects needs, returns distinct nodes (k of them when k nodes are eligible), and adding a node only inserts it.
 
 ### R6. Fan-out tree
 
@@ -234,7 +234,7 @@ Code: [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs), built as a sans-
 
 **Tests today.** `trees_cover_everyone_once_within_bounds` and `every_member_computes_the_same_tree` (proptest), load tests, and the simulation in [`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs).
 
-**Tests planned.** At-most-once delivery by the relay under duplicated and reordered input (proptest).
+**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): each live member appears exactly once and has at most f children; the depth is at most ⌈log_f n⌉ (with sites, the bound `depth_bound` gives); the tree is deterministic for a view and a message; the relay delivers each message at most once.
 
 #### The tree
 
@@ -329,7 +329,7 @@ The cost of the safety net is control messages: about 11 digests per member per 
 
 **Tests today.** Deadline behaviour, through integration tests only.
 
-**Tests planned.** The deadline law; no child outliving its scope; an error cancelling its siblings; the laws of the four combinators as observational tests; every sequential run of a scope being among its concurrent results.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs) checks a pure model of the deadline law (the meet is `min`, a semilattice) and that no child outlives its scope. Planned, once a scope exists: an error cancelling its siblings; the laws of the four combinators as observational tests; every sequential run of a scope being among its concurrent results.
 
 ### R8. Effect keys
 
@@ -345,7 +345,7 @@ Combined with fencing ([R3](#r3-stamp-order)): a sink refuses a token smaller th
 
 **Tests today.** `the_sink_takes_each_effect_once_and_fences_old_tokens` (unit test).
 
-**Tests planned.** A property test over random sequences of (token, id); a `register` write repeated with the same request returning its first outcome. The second fails today: a replica that already holds a write's stamp answers its retry as stale, so a write that took effect reports a failure ([protocol.md, open question 14](protocol.md#13-open-questions)). The write is idempotent in the state it leaves, but not in what it answers; keying the answer by the request id makes it idempotent in both.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): a `SinkFence` takes each key at most once, refuses stale tokens and is idempotent under duplicate delivery; a `register` write repeated with the same stamp and value is accepted again and answers as it did the first time. A retry after a newer write is still refused as stale ([protocol.md, section 13](protocol.md#13-open-questions)).
 
 ### R9. Agreed sequence (planned)
 
@@ -406,19 +406,12 @@ What they mean for NoXerve:
 
 The tests follow the tiers.
 
-- **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists the tests that exist and those that are planned. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
+- **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists its law tests; they are in `tests/laws.rs` in the replication, placement and membership crates. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
 - **Runtime primitives also get deterministic simulations** under reordering, duplication, loss, crashes and clock drift. They exist today for membership, `register`, `lease`, `blob` and the fan-out tree (see [replication.md](replication.md#how-it-is-tested)).
 - **Service primitives get refusal tests and simulations** (planned): tests that the SDK and `cargo nox pack` refuse code that relies on a law it was not given, and simulations of services under every arrival order of small gathers, duplicated delivery of idempotent calls, a crash at every await point, forced second copies, and deadlines. See [primitives.md](primitives.md#declaring-laws).
 - **The checks are themselves checked** (planned): a combiner declared commutative that is not, and an increment declared idempotent, must each be caught, the first by a law test and the second by a simulation within a fixed number of seeds.
 
-Four behaviours that [protocol.md](protocol.md#13-open-questions) lists as open questions break a law stated here. Each gets a law test that fails today and passes once the behaviour is fixed:
-
-| Open question | Law it breaks | Runtime primitive |
-|---|---|---|
-| 10. Duplicate nodes in `place_on` | results are distinct | [R5. Placement](#r5-placement) |
-| 14. Equal stamps | a repeated request returns its first outcome | [R8. Effect keys](#r8-effect-keys), applied to `register` |
-| 15. Freshest ties | the freshest reply does not depend on the order of replies | [R3. Stamp order](#r3-stamp-order) |
-| 16. Unattainable quorums | every quorum can be formed | [R4. Quorum system](#r4-quorum-system) |
+The law tests found four behaviours that broke a law stated here: duplicate nodes from `place_on` (R5), a repeated `register` write answered as stale (R8), `freshest` depending on the order of replies (R3), and quorums that could not be formed (R4). Each was fixed, and its law test now passes. Changing the code on purpose to break merge commutativity, quorum intersection, minimal disruption in placement or the sink fence's memory makes the matching law tests fail.
 
 ## References
 

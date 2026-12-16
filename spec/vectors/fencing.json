@@ -1,5 +1,5 @@
 {
-  "about": "Stamps and quorums (docs/protocol.md, section 7). A stamp is [epoch, sequence]. Replica writes start from an empty replica; each outcome is `accepted` or `stale`. `freshest` gives the index of the chosen reply, or null.",
+  "about": "Stamps and quorums (docs/protocol.md, section 7). A stamp is [epoch, sequence]. Quorum results are `ok`, `no-majority`, `no-overlap` or `unattainable`; `majority` is `ok` with its sizes, or `no-replicas`. Replica writes start from an empty replica; each outcome is `accepted` or `stale`. `freshest` gives the index of the chosen reply, or null.",
   "freshest": [
     {
       "chosen": 1,
@@ -55,7 +55,7 @@
     },
     {
       "chosen": 1,
-      "name": "equal stamps: the last reply wins",
+      "name": "equal stamps: the larger owner wins",
       "replies": [
         {
           "has_value": true,
@@ -68,6 +68,36 @@
         {
           "has_value": true,
           "owner": 2,
+          "stamp": [
+            2,
+            3
+          ]
+        },
+        {
+          "has_value": true,
+          "owner": 3,
+          "stamp": [
+            1,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "chosen": 0,
+      "name": "equal stamps: the larger owner wins wherever it is",
+      "replies": [
+        {
+          "has_value": true,
+          "owner": 2,
+          "stamp": [
+            2,
+            3
+          ]
+        },
+        {
+          "has_value": true,
+          "owner": 1,
           "stamp": [
             2,
             3
@@ -106,47 +136,54 @@
   "majority": [
     {
       "n": 0,
-      "read": 1,
-      "write": 1
+      "result": "no-replicas"
     },
     {
       "n": 1,
       "read": 1,
+      "result": "ok",
       "write": 1
     },
     {
       "n": 2,
       "read": 2,
+      "result": "ok",
       "write": 2
     },
     {
       "n": 3,
       "read": 2,
+      "result": "ok",
       "write": 2
     },
     {
       "n": 4,
       "read": 3,
+      "result": "ok",
       "write": 3
     },
     {
       "n": 5,
       "read": 3,
+      "result": "ok",
       "write": 3
     },
     {
       "n": 6,
       "read": 4,
+      "result": "ok",
       "write": 4
     },
     {
       "n": 7,
       "read": 4,
+      "result": "ok",
       "write": 4
     },
     {
       "n": 8,
       "read": 5,
+      "result": "ok",
       "write": 5
     }
   ],
@@ -238,20 +275,32 @@
     {
       "n": 0,
       "read": 1,
-      "result": "ok",
+      "result": "unattainable",
       "write": 1
     },
     {
       "n": 3,
       "read": 5,
-      "result": "ok",
+      "result": "unattainable",
       "write": 5
     },
     {
       "n": 3,
       "read": 5,
-      "result": "ok",
+      "result": "unattainable",
       "write": 2
+    },
+    {
+      "n": 3,
+      "read": 4,
+      "result": "unattainable",
+      "write": 3
+    },
+    {
+      "n": 0,
+      "read": 0,
+      "result": "unattainable",
+      "write": 1
     }
   ],
   "replica_writes": [
@@ -320,6 +369,70 @@
       ]
     },
     {
+      "final_owner": 1,
+      "final_stamp": [
+        1,
+        1
+      ],
+      "name": "the write held, repeated, is accepted again",
+      "outcomes": [
+        "accepted",
+        "accepted"
+      ],
+      "writes": [
+        {
+          "owner": 1,
+          "stamp": [
+            1,
+            1
+          ]
+        },
+        {
+          "owner": 1,
+          "stamp": [
+            1,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "final_owner": 2,
+      "final_stamp": [
+        1,
+        2
+      ],
+      "name": "a repeat after a newer write is stale",
+      "outcomes": [
+        "accepted",
+        "accepted",
+        "stale"
+      ],
+      "writes": [
+        {
+          "owner": 1,
+          "stamp": [
+            1,
+            1
+          ]
+        },
+        {
+          "owner": 2,
+          "stamp": [
+            1,
+            2
+          ]
+        },
+        {
+          "owner": 1,
+          "stamp": [
+            1,
+            1
+          ]
+        }
+      ]
+    },
+    {
       "final_owner": 7,
       "final_stamp": [
         0,
@@ -349,7 +462,7 @@
       "outcomes": [
         "accepted",
         "accepted",
-        "stale",
+        "accepted",
         "stale",
         "accepted"
       ],

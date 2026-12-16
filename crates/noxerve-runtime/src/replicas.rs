@@ -213,7 +213,13 @@ impl Replicas {
         key: &[u8],
         write: Option<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>, Failure> {
-        let config = register::Config::majority(self.replica_set(mesh, name, key));
+        let config =
+            register::Config::majority(self.replica_set(mesh, name, key)).map_err(|e| {
+                Failure::new(
+                    FailureKind::Unavailable,
+                    format!("no replicas of [state.{name}]: {e}"),
+                )
+            })?;
         let epoch = mesh.epoch().max(self.epoch.load(Ordering::Relaxed));
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (mut op, out) = match write {
