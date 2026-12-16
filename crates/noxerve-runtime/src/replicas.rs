@@ -438,8 +438,10 @@ fn digest_from_bytes(bytes: &[u8]) -> Digest {
     }
     Digest::from_buckets(
         bytes
-            .chunks_exact(16)
-            .map(|c| u128::from_be_bytes(c.try_into().expect("16 bytes")))
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|c| u128::from_be_bytes(*c))
             .collect(),
     )
 }
