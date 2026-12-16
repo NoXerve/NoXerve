@@ -50,6 +50,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Membership run over links by the runtime library: a timer driving the protocol, only admitted workers of the same service and package in one group, `peers` and `place` (`group.peers` and `group.place` for a component) on the live view
 - [x] Routing calls and callables between nodes over QUIC (proxying; no third-party handoff)
 - [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
+- [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
 - [ ] Placement wired to node profiles and service needs, with the profile stated by the host

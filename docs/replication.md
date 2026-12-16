@@ -80,6 +80,8 @@ If the digests are equal, B does not answer. A digest needs nothing remembered a
 
 **Removals and tombstones.** `remove` writes a **tombstone**: an entry with a tag and no value. It wins over older writes to the key that arrive later, exactly as a value would. Tombstones are kept for good. Dropping one is safe only once no replica can still deliver an older write for that key, and knowing that needs every replica of the set to confirm it has merged the tombstone. That is agreement among all replicas, which a coordination-free map neither has nor may wait for. A tombstone costs its key and its tag; it holds no value.
 
+**Listing keys.** A map lists its present keys that start with a prefix, in ascending byte order, a page at a time: the caller gives a page size and, for every page after the first, the last key of the page before, and learns whether more keys follow. Tombstones are not listed. In the runtime library every worker keeps a copy of each declared map, which anti-entropy brings to every key, so a worker lists from its own copy without asking anyone: a key it wrote is listed at once, a key written elsewhere once anti-entropy brings it, within a few seconds. A listing is a snapshot of that copy for each page, not of the whole map: keys written between two pages appear in a later page if they sort after the cursor.
+
 **Failures.** A `map` keeps working with one live replica, and on every side of a partition: `f = n − 1`. Replicas merge when they can reach each other again. The price is that of two concurrent writes to the same key, only one is kept. Use it for data where that is acceptable: presence, caches, settings, indexes that can be rebuilt.
 
 ## `log`: coordination-free

@@ -172,6 +172,29 @@ impl Replicas {
         }
     }
 
+    /// Up to `limit` keys of the map `name` that start with `prefix`, after
+    /// `after`, from this worker's copy; and whether more follow.
+    pub(crate) fn keys(
+        &self,
+        name: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<Vec<u8>>, bool), Failure> {
+        match self.kind(name) {
+            Some(StateKind::Map) => {
+                let maps = self.maps.lock().expect("maps lock");
+                let map = maps.get(name).ok_or_else(|| undeclared(name))?;
+                Ok(map.map().keys(prefix, after, limit))
+            }
+            Some(_) => Err(Failure::new(
+                FailureKind::Invalid,
+                format!("[state.{name}] is not a map; only a map lists its keys"),
+            )),
+            None => Err(undeclared(name)),
+        }
+    }
+
     /// Asks the replica set for `key` and merges the first answer.
     async fn read_remote(&self, mesh: &Arc<Mesh>, name: &str, key: &[u8], replicas: &[WorkerId]) {
         for &to in replicas {

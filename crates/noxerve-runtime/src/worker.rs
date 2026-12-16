@@ -1396,6 +1396,37 @@ impl Store {
         let mesh = self.worker.mesh();
         mesh.state.put(mesh, &self.name, key.to_vec(), None).await
     }
+
+    /// Lists the keys of a `map` that start with `prefix`, in ascending
+    /// byte order, a page of at most `limit` (at least 1) at a time. Pass
+    /// `None` for the first page and the previous page's
+    /// [`Keys::next`] for the next one.
+    ///
+    /// It lists this worker's copy of the map, which holds every key: a
+    /// key this worker wrote is listed at once, and one written elsewhere
+    /// once anti-entropy brings it, within a few seconds. A `register`
+    /// lists no keys: it fails with `invalid`.
+    pub async fn keys(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Keys, Failure> {
+        let mesh = self.worker.mesh();
+        let (keys, more) = mesh.state.keys(&self.name, prefix, after, limit.max(1))?;
+        let next = if more { keys.last().cloned() } else { None };
+        Ok(Keys { keys, next })
+    }
+}
+
+/// A page of keys, from [`Store::keys`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
+    /// The keys, in ascending byte order.
+    pub keys: Vec<Vec<u8>>,
+    /// Where the next page starts, to pass as `after`; `None` when this is
+    /// the last page.
+    pub next: Option<Vec<u8>>,
 }
 
 /// Runs a native worker's jobs until it stops: each call and invocation in
