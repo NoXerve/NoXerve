@@ -13,7 +13,7 @@
 <path d="M38.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
 <path d="M30,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#fdefc4"/>
 <text x="105.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
-<text x="105.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">3 workers</text>
+<text x="105.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">3 workers on this node</text>
 <path d="M30,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
 <text x="105.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="30.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
@@ -21,7 +21,7 @@
 <path d="M268.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
 <path d="M260,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
 <text x="335.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service Y</text>
-<text x="335.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">2 workers</text>
+<text x="335.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">2 workers on this node</text>
 <path d="M260,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
 <text x="335.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="260.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
@@ -29,13 +29,13 @@
 <path d="M478.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
 <path d="M470,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#fdefc4"/>
 <text x="545.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
-<text x="545.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">2 workers</text>
+<text x="545.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">2 workers on this node</text>
 <path d="M470,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
 <text x="545.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="470.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
 <path d="M680,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#fdefc4"/>
 <text x="755.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service X</text>
-<text x="755.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">1 worker</text>
+<text x="755.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">1 worker on this node</text>
 <path d="M680,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
 <text x="755.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="680.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
@@ -45,7 +45,7 @@
 <path d="M918.75,108 h148.5 v30.5 a5,5 0 0 1 -5,5 h-138.5 a5,5 0 0 1 -5,-5 z" fill="#f8c02c"/>
 <path d="M910,70 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
 <text x="985.0" y="87.0" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="600">Service Y</text>
-<text x="985.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">3 workers</text>
+<text x="985.0" y="104.0" font-size="11" fill="#1f2328" text-anchor="middle">3 workers on this node</text>
 <path d="M910,116 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
 <text x="985.0" y="140.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="910.75" y="64.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
