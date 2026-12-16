@@ -99,6 +99,17 @@ def test_unix_handshake_refuses_a_bad_message_2():
         link.check_accepting_hello(good, conn, bytes(32))
 
 
+def test_unix_handshake_refuses_a_key_of_small_order():
+    # The plain check of RFC 8032 accepts this message 2's signature; the
+    # strict rules of section 2.1 refuse its key of small order.
+    u = NET["unix"]
+    conn = PeerKey.from_seed(h(u["connecting"]["seed"]))
+    c = h(u["connecting"]["challenge"])
+    forged = h(u["small_order_key"]["2_accepting_hello"])
+    with pytest.raises(link.HandshakeError):
+        link.check_accepting_hello(forged, conn, c)
+
+
 def value_from_json(j):
     """The vectors' form: a one-entry object naming the kind."""
     ((kind, v),) = j.items()

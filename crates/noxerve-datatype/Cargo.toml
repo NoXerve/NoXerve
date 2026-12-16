@@ -3,6 +3,7 @@ name = "noxerve-datatype"
 description = "NoxDataType: NoXerve values that can carry remotely callable handles"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

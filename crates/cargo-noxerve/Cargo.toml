@@ -3,6 +3,7 @@ name = "cargo-noxerve"
 description = "Build tools for NoXerve services: cargo noxerve pack, inspect, sign, verify and place"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

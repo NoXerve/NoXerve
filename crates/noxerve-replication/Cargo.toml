@@ -3,6 +3,7 @@ name = "noxerve-replication"
 description = "Replication of NoXerve state objects along the coordination ladder: a CRDT map, per-writer logs with compaction, content-addressed blobs, a leaderless quorum register and a fenced lease"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

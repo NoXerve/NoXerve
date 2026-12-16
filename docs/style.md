@@ -11,6 +11,7 @@ The parts below come in this order. A section with nothing to say yet is left ou
    - no `<h1>`: GitHub already shows the repository's name above the README, and a heading makes the logo look smaller than in the other repositories;
    - the tagline in bold, starting with the repository's name (`NoxSystem: the service manager of NoXerve.`), then one plain sentence;
    - in NoXerve itself only, the platform's property line (**Fully distributed** · **Zero center** · **Zero time** · **No planned downtime**); services inherit these properties and do not repeat them;
+   - the badges, on one line of their own (see [Badges](#badges));
 2. `---`
 3. **Status**, as a quote: `> **Status: <planned | in progress | usable | stable>.** <one or two sentences>`, linking the roadmap.
 4. In NoXerve only: `## Declarative services, with placement transparency`. The first design principle, stated before anything else, with its table.
@@ -22,6 +23,24 @@ The parts below come in this order. A section with nothing to say yet is left ou
 10. `## Quick start`: commands that work today.
 11. `## Documentation`: a link to `docs/README.md` (or to NoXerve's docs when the repository has none) and one bullet per main document.
 12. `## License`: Apache License 2.0, linking `LICENSE`.
+
+### Badges
+
+The badges are one centred paragraph, `<p align="center">`, after the tagline (and in NoXerve the property line) and before `---`. Each is an `<img>` with a real `alt` text inside an `<a>`, one per line of the source. A badge states only what a check behind it keeps true, so a repository shows only the badges that apply to it, always in this order:
+
+| Badge | Image | Links to | Where |
+|---|---|---|---|
+| CI | GitHub's workflow badge, `https://github.com/NoXerve/<repo>/actions/workflows/ci.yml/badge.svg?branch=master` | the workflow's runs on `master` | every repository with a `ci.yml` |
+| Fuzz | the same, for `fuzz.yml` | its runs | NoXerve only |
+| Protocol checks | the same, for `protocol.yml`, the nightly protocol checks | its runs | NoXerve only |
+| Coverage | a shields.io endpoint badge that reads `coverage.json` from the `badge-data` branch | the CI runs, whose coverage job uploads the report | public repositories whose CI measures coverage: NoXerve |
+| License | static shields.io badge `license-Apache--2.0-blue` | `LICENSE` | every repository |
+| MSRV | static shields.io badge `MSRV-<rust-version>-blue` with the Rust logo | `Cargo.toml` | every repository whose CI builds and tests with that release |
+
+- **No outside accounts.** Badges come from GitHub itself or from shields.io, which needs no account. There are no crates.io or docs.rs badges until the crates are published.
+- **Private repositories.** A private repository's workflow badges show to its members only, and shields.io cannot read its files, so it has no coverage badge. Its static badges work for everyone who can read the README.
+- **MSRV.** The version is the `rust-version` of the workspace's `Cargo.toml`, and a CI job builds and tests with exactly that release and fails if the badge names another (NoXerve's `ci.yml`; the `msrv` option of the shared workflow in NoXerve-CI).
+- **Coverage.** CI runs cargo-llvm-cov on Linux on every push to `master`, uploads the lcov and HTML report as an artifact, and replaces the one commit of the orphan `badge-data` branch with a shields.io endpoint file, `coverage.json`. Only that job has write access, and only on `master`.
 
 ## docs/
 

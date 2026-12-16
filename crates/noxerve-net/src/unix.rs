@@ -16,7 +16,10 @@
 //!
 //! Each signature covers a label naming the signer's role, so one side's
 //! signature can never be replayed as the other's, and the fresh challenges
-//! keep an old handshake from being replayed.
+//! keep an old handshake from being replayed. Both sides check signatures
+//! by the strict rules of the protocol (section 2.1), which refuse a public
+//! key of small order: no one holds such a key, yet the plain check of
+//! RFC 8032 accepts a forged signature by it for about one message in four.
 //!
 //! The shared-memory driver runs the same handshake, with its own header,
 //! before it sets up its memory region (see `shm`).

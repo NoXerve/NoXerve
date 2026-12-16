@@ -125,6 +125,30 @@ fn link_addresses_match() {
     }
 }
 
+/// The plain check of RFC 8032, as ring makes it: it refuses neither keys
+/// nor `R` of small order, which the protocol's strict rules do.
+fn plain_verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+        .verify(message, signature)
+        .is_ok()
+}
+
+/// A forged message 2 under a public key of small order (the point of
+/// order 4 encoded as 32 zero bytes), with the signature `R` = that point
+/// and `S = 0`, for a connecting side's key and challenge: the first
+/// accepting challenge `[i; 32]` for which the plain check accepts it.
+fn small_order_hello(header: &[u8], label_a: &[u8], c_challenge: &[u8], c_pub: &[u8]) -> Vec<u8> {
+    let (weak, signature) = ([0u8; 32], [0u8; 64]);
+    (0..=255u8)
+        .map(|i| [i; 32])
+        .find(|a| {
+            let t_a = [label_a, a, c_challenge, &weak, c_pub].concat();
+            plain_verify(&weak, &t_a, &signature)
+        })
+        .map(|a| [header, &weak, &a, &signature].concat())
+        .expect("the plain check accepts about one challenge in four")
+}
+
 /// The Unix handshake messages, rebuilt from the keys and challenges.
 #[test]
 fn unix_handshake_messages_match() {
@@ -156,20 +180,36 @@ fn unix_handshake_messages_match() {
         m["3_connecting_signature"].as_str().unwrap()
     );
     assert_eq!(unhex(m["4_status"].as_str().unwrap()), [0]);
+
+    // The forged message 2 under a key of small order: the plain check of
+    // RFC 8032 accepts its signature, the strict rules of section 2.1 do not.
+    let weak = &unix["small_order_key"];
+    let hello = unhex(weak["2_accepting_hello"].as_str().unwrap());
+    assert_eq!(
+        hello,
+        small_order_hello(&header, &label_a, &c_challenge, &c_pub)
+    );
+    assert_eq!(hex(&hello[4..36]), weak["public_key"].as_str().unwrap());
+    let t_a = [
+        &label_a[..],
+        &hello[36..68],
+        &c_challenge,
+        &hello[4..36],
+        &c_pub,
+    ]
+    .concat();
+    assert!(plain_verify(&hello[4..36], &t_a, &hello[68..]));
 }
 
 #[cfg(unix)]
 mod unix {
     use super::*;
     use noxerve_net::{Connection, Link, LinkError, UnixLink};
-    use ring::signature::{ED25519, UnparsedPublicKey};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
 
     fn verify(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        UnparsedPublicKey::new(&ED25519, public)
-            .verify(message, signature)
-            .is_ok()
+        plain_verify(public, message, signature)
     }
 
     async fn read_n(stream: &mut UnixStream, n: usize) -> Vec<u8> {
@@ -297,6 +337,44 @@ mod unix {
             let conn = conn.unwrap();
             assert_eq!(conn.peer_id(), a_key.peer_id());
             exchange_frames(&mut raw, &*conn, &vectors).await;
+        })
+        .await;
+    }
+
+    /// A hand-written accepting side under a public key of small order,
+    /// whose forged signature the plain check of RFC 8032 accepts for the
+    /// driver's challenge: the driver refuses it, with no expected peer and
+    /// an admission hook that admits everyone (regression: the fuzz target
+    /// unix_handshake completed such a handshake).
+    #[tokio::test]
+    async fn small_order_key_is_refused() {
+        let vectors = load();
+        let unix = &vectors["unix"];
+        let c_key = Arc::new(key_from_seed(unix["connecting"]["seed"].as_str().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sock");
+        let raw_listener = UnixListener::bind(&path).unwrap();
+        let link = UnixLink::new(c_key.clone());
+        let addr = LinkAddr::unix(&path);
+        within(async {
+            let connecting = link.connect(&addr, None);
+            let accepting = async {
+                let (mut raw, _) = raw_listener.accept().await.unwrap();
+                let hello = read_n(&mut raw, 68).await;
+                let label_a = unhex(unix["label_accepting"].as_str().unwrap());
+                let forged = small_order_hello(&hello[..4], &label_a, &hello[36..], &hello[4..36]);
+                raw.write_all(&forged).await.unwrap();
+                // The driver closes without sending message 3.
+                let mut message_3 = [0u8; 64];
+                let read = raw.read(&mut message_3).await.unwrap();
+                assert_eq!(read, 0, "the driver sent message 3");
+            };
+            let (conn, ()) = tokio::join!(connecting, accepting);
+            assert!(
+                matches!(conn, Err(LinkError::Handshake(_))),
+                "{:?}",
+                conn.map(|c| c.peer_id())
+            );
         })
         .await;
     }
@@ -770,6 +848,11 @@ fn generate_vectors() {
                 "2_accepting_hello": hex(&[&header[..], &a_pub, &a_challenge, &a_key.sign(&t_a)].concat()),
                 "3_connecting_signature": hex(&c_key.sign(&t_c)),
                 "4_status": "00",
+            },
+            "small_order_key": {
+                "about": "A message 2 that a connecting side with the `connecting` key and challenge MUST refuse: `A_pub` is a point of small order (order 4, encoded as 32 zero bytes) and `sig_A` is `R` = that point with `S = 0`. The plain check of RFC 8032 accepts this signature over `T_A`; the strict rules of section 2.1 refuse the key.",
+                "public_key": hex(&[0u8; 32]),
+                "2_accepting_hello": hex(&small_order_hello(header, label_a, &c_challenge, &c_pub)),
             },
         },
         "link_addrs": {
