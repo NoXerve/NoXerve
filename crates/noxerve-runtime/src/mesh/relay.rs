@@ -726,20 +726,19 @@ impl Mesh {
             Some(old) if old.relayed && link.relayed && !old.is_closed() => {
                 opener(link) < opener(old)
             }
-            // Otherwise the newest link serves the worker: after a restart
-            // with the same key, the old link leads to a process that is
-            // gone. It closes once it stops answering.
+            // Otherwise the newest link serves the worker.
             _ => true,
         };
         if replace {
             let old = pool.insert(link.worker, link.clone());
             drop(pool);
-            if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, link) && !o.is_closed()) {
-                tokio::spawn(async move {
-                    if !super::answers(&old).await {
-                        old.conn.close().await;
-                    }
-                });
+            // An old link from another start of the worker leads to a
+            // process that is gone, after a restart with the same key: it
+            // closes at once. One from the same start stays open.
+            if let Some(old) = old.filter(|o| {
+                !Arc::ptr_eq(o, link) && !o.is_closed() && o.incarnation() != link.incarnation()
+            }) {
+                tokio::spawn(async move { old.conn.close().await });
             }
         }
     }

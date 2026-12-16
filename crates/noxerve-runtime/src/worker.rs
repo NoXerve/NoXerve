@@ -1236,8 +1236,13 @@ fn member_address(bound: &LinkAddr, advertise: Option<&str>) -> Result<String, W
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Asks the members at `addrs`, in random order, to let this worker join,
-/// until one answers. Returns the address that admitted it, and its
-/// answer.
+/// until one admits it. Returns the address that admitted it, and its
+/// answer. A refusal that every member would give (`denied`: the
+/// admission decision, or another service or package) ends the join; any
+/// other refusal, such as `not-announced` from a member that has left,
+/// leaves the next address to try, as does a member that does not answer
+/// in time (one that is joining itself answers once it is in the group). When none admits it,
+/// the last refusal, or else every address's failure, is the error.
 async fn handshake(
     key: &Arc<PeerKey>,
     addrs: &[String],
@@ -1250,21 +1255,26 @@ async fn handshake(
         order.swap(i, (r.rotate_left(i as u32 * 7) % (i as u64 + 1)) as usize);
     }
     let mut tried = Vec::new();
+    let mut refused = None;
     for addr in order {
         match tokio::time::timeout(JOIN_TIMEOUT, ask(key, addr, &hello)).await {
             Ok(Ok(Ok(admitted))) => return Ok((addr.clone(), admitted)),
             Ok(Ok(Err((reason, message)))) => {
-                return Err(JoinError::Refused {
+                let refusal = JoinError::Refused {
                     addr: addr.clone(),
                     reason,
                     message,
-                });
+                };
+                if reason == RefusedReason::Denied {
+                    return Err(refusal);
+                }
+                refused = Some(refusal);
             }
             Ok(Err(e)) => tried.push((addr.clone(), e)),
             Err(_) => tried.push((addr.clone(), "no answer in time".into())),
         }
     }
-    Err(JoinError::Unreachable { tried })
+    Err(refused.unwrap_or(JoinError::Unreachable { tried }))
 }
 
 type JoinAnswer = Result<Admitted, (RefusedReason, String)>;
@@ -1412,6 +1422,20 @@ impl Worker {
     /// Its view.
     pub fn view(&self) -> View {
         self.mesh().view()
+    }
+
+    /// Whether this worker is cut off: others are in its view, but it has
+    /// heard no fresh heartbeat from any of them for a few of its own
+    /// membership rounds (five by default; protocol.md, section 9.2). A worker cut off alone accuses nobody,
+    /// so it keeps its view, while the others may declare it dead; once
+    /// its links work again, it rejoins them. Placement still computes
+    /// over its view, so work that must not run twice on both sides of a
+    /// partition should check this, or use state that needs a majority.
+    /// It is not the [`health`](Self::health) the worker announces.
+    pub fn is_degraded(&self) -> bool {
+        self.mesh()
+            .with_membership(|m| m.is_degraded())
+            .unwrap_or(false)
     }
 
     /// What the group knows about worker `worker`.
@@ -2012,5 +2036,146 @@ async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Rece
     }
     if let Err(e) = hosted.stop().await {
         events.emit(Event::Fault(e.to_string()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use noxerve_net::Link as _;
+
+    /// A member at a Unix socket under `dir` that refuses every join with
+    /// `reason`, as a member that has just started refuses with
+    /// `not-announced`.
+    async fn refusing(dir: &std::path::Path, reason: RefusedReason) -> String {
+        let addr = format!("unix://{}", dir.join("refusing.s").display());
+        let parsed: LinkAddr = addr.parse().unwrap();
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let listener = noxerve_net::UnixLink::new(key)
+            .listen(&parsed)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Ok(conn) = listener.accept().await {
+                tokio::spawn(async move {
+                    while let Ok(Some(bytes)) = conn.recv().await {
+                        if let Ok(Frame::Join(join)) = wire::decode(&bytes) {
+                            let refused = Frame::Refused(wire::Refused {
+                                id: join.id,
+                                reason,
+                                message: "refused by the test".into(),
+                            });
+                            let _ = conn.send(wire::encode(&refused).unwrap()).await;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn hello(listen: &str) -> wire::Hello {
+        Mesh::hello_from(
+            "org.example.handshake",
+            "",
+            listen,
+            1,
+            &[],
+            &Detail::default(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_refused_by_one_member_tries_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = refusing(dir.path(), RefusedReason::NotAnnounced).await;
+        let founder = Worker::builder("org.example.handshake")
+            .admit_any()
+            .start()
+            .await
+            .unwrap();
+        let at = founder.addrs()[0].clone();
+        let key = Arc::new(PeerKey::generate().unwrap());
+        // The order is random: whichever comes first, the founder admits.
+        for _ in 0..8 {
+            let addrs = [busy.clone(), at.clone()];
+            let (admitted_by, _) = handshake(&key, &addrs, hello("unix:///nowhere"))
+                .await
+                .unwrap();
+            assert_eq!(admitted_by, at);
+        }
+        // Alone, the refusal is the answer.
+        let refused = handshake(&key, std::slice::from_ref(&busy), hello("unix:///nowhere"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                JoinError::Refused {
+                    reason: RefusedReason::NotAnnounced,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        // A denial ends the join, whatever the other addresses would say.
+        let denying = tempfile::tempdir().unwrap();
+        let denied = refusing(denying.path(), RefusedReason::Denied).await;
+        let refused = handshake(
+            &key,
+            std::slice::from_ref(&denied),
+            hello("unix:///nowhere"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                JoinError::Refused {
+                    reason: RefusedReason::Denied,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        founder.shutdown().await;
+    }
+
+    /// Workers started one after another, each joining through the one
+    /// started just before, find each other: a member that is still
+    /// joining answers the next one's join once it is in the group itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chain_of_starting_workers_forms_one_group() {
+        let mut workers = vec![
+            Worker::builder("org.example.chain")
+                .admit_any()
+                .start()
+                .await
+                .unwrap(),
+        ];
+        for _ in 0..4 {
+            let last = workers.last().unwrap().addrs()[0].clone();
+            let w = Worker::builder("org.example.chain")
+                .admit_any()
+                .join(last)
+                .start()
+                .await
+                .unwrap();
+            workers.push(w);
+        }
+        let mut all: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
+        all.sort_unstable();
+        for _ in 0..200 {
+            if workers.iter().all(|w| w.peers() == all) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for w in &workers {
+            assert_eq!(w.peers(), all);
+        }
+        for w in workers {
+            w.shutdown().await;
+        }
     }
 }
