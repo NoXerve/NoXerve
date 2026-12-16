@@ -3,17 +3,17 @@
 //! Each worker is its own process, on its own copy of the runtime. The
 //! runtime hosts the worker's WebAssembly component in wasmtime and
 //! implements the `noxerve:platform` WIT interfaces for it, keeps the
-//! node's package store, and serves calls from clients over the worker's
-//! link.
+//! node's package store, and connects the worker with the other workers of
+//! its service and with clients.
 //!
 //! * [`Settings`]: the node's `settings.toml`;
 //! * [`packages`]: the content-addressed package store;
 //! * [`host`]: hosting one worker in wasmtime;
-//! * [`serve`]: a worker's directory, peer key and link, and serving calls;
-//! * [`call`]: the call protocol between a client and a worker.
-//!
-//! Membership, routing between workers and replication are tracked in
-//! `docs/roadmap.md`.
+//! * [`mesh`]: links, membership, call routing and callable tables;
+//! * [`callables`]: callable handles and the import and export tables;
+//! * [`wire`]: the frames on a link (provisional);
+//! * [`serve`]: a worker's directory, peer key and link, and serving it;
+//! * [`call`]: the client side of a connection to a worker.
 
 #![forbid(unsafe_code)]
 
@@ -23,12 +23,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub mod call;
+pub mod callables;
 pub mod host;
+pub mod mesh;
 pub mod packages;
+mod replicas;
 pub mod serve;
 mod values;
+pub mod wire;
 
 pub use noxerve_datatype as datatype;
+pub use noxerve_membership as membership;
 pub use noxerve_pkg as pkg;
 pub use noxerve_placement as placement;
 pub use noxerve_replication as replication;
@@ -43,8 +48,9 @@ pub struct Settings {
     /// Where the runtime keeps installed packages and worker storage.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
-    /// Peers to contact when joining, as link addresses such as
-    /// `quic://192.168.1.10:43100`. Any member will do; none is special.
+    /// Workers to join through, as link addresses such as
+    /// `quic://192.168.1.10:43100`. Any worker of the service will do; none
+    /// is special. `noxerve run --join` adds to these.
     #[serde(default)]
     pub join: Vec<String>,
     /// Shared deployment seed (hex or any text). Same for every node.

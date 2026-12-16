@@ -1241,6 +1241,7 @@ dependencies = [
  "bytes",
  "ciborium",
  "noxerve-datatype",
+ "noxerve-membership",
  "noxerve-net",
  "noxerve-pkg",
  "noxerve-placement",

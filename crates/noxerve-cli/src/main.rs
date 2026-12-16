@@ -5,13 +5,15 @@ use clap::{Parser, Subcommand};
 use noxerve_datatype::json;
 use noxerve_net::{LinkAddr, PeerId, PeerKey};
 use noxerve_runtime::Settings;
-use noxerve_runtime::call::Client;
-use noxerve_runtime::host::{Host, LocalState, Worker, WorkerConfig};
+use noxerve_runtime::call::{Client, Options, Returned};
+use noxerve_runtime::host::{Host, Worker, WorkerConfig};
+use noxerve_runtime::mesh::{Mesh, MeshConfig};
 use noxerve_runtime::packages::PackageStore;
 use noxerve_runtime::serve::{self, WorkerChoice};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -64,6 +66,12 @@ enum Command {
         /// worker this node already has, or a new one.
         #[arg(short, long)]
         worker: Option<String>,
+        /// Join the service's other workers through the worker at this
+        /// address (any of them will do). Repeat to give several; `join` in
+        /// the settings adds more. Without any, the worker starts a group
+        /// of its own.
+        #[arg(short, long)]
+        join: Vec<String>,
     },
     /// Call a function of a running worker and print the result as JSON.
     Call {
@@ -78,6 +86,21 @@ enum Command {
         /// Only connect to the worker with this peer ID.
         #[arg(long)]
         peer: Option<PeerId>,
+        /// Run the call on the worker that placement picks for this key;
+        /// the worker at the address forwards it if needed.
+        #[arg(short, long)]
+        key: Option<String>,
+        /// The call is safe to repeat: if the worker for the key fails, try
+        /// the next one placement ranks.
+        #[arg(long)]
+        idempotent: bool,
+        /// How long to wait for the result, in seconds.
+        #[arg(long, default_value_t = 10.0)]
+        timeout: f64,
+        /// Invoke the callable that the call returns, with this argument
+        /// (JSON), and print what it returns instead.
+        #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
+        invoke: Option<String>,
         /// List the worker's functions instead.
         #[arg(long, conflicts_with = "function")]
         list: bool,
@@ -134,6 +157,7 @@ fn run(cli: Cli) -> Result<(), Error> {
             service,
             listen,
             worker,
+            join,
         } => {
             let choice = match worker.as_deref() {
                 None => WorkerChoice::Any,
@@ -143,16 +167,30 @@ fn run(cli: Cli) -> Result<(), Error> {
                         .map_err(|_| format!("--worker takes a worker id or `new`, not `{id}`"))?,
                 ),
             };
-            tokio_runtime()?.block_on(run_worker(settings()?, &service, listen, choice))?;
+            let mut settings = settings()?;
+            settings.join.extend(join);
+            tokio_runtime()?.block_on(run_worker(settings, &service, listen, choice))?;
         }
         Command::Call {
             addr,
             function,
             args,
             peer,
+            key,
+            idempotent,
+            timeout,
+            invoke,
             list,
         } => {
-            tokio_runtime()?.block_on(call(&addr, peer, function.filter(|_| !list), &args))?;
+            let options = Options {
+                key: key.map(String::into_bytes),
+                idempotent,
+                deadline: Duration::try_from_secs_f64(timeout)
+                    .map_err(|_| format!("--timeout takes seconds, not {timeout}"))?,
+            };
+            let invoke = invoke.as_deref().map(parse_json).transpose()?;
+            let function = function.filter(|_| !list);
+            tokio_runtime()?.block_on(call(&addr, peer, function, &args, &options, invoke))?;
         }
         Command::Place {
             key,
@@ -241,13 +279,23 @@ async fn run_worker(
 
     let host = Host::new(Some(&data_dir.join("compiled")))?;
     let component = host.compile(&std::fs::read(installed.component())?)?;
-    let config = WorkerConfig {
-        me: home.id,
+    let (mesh, inbox) = Mesh::new(MeshConfig {
+        key: key.clone(),
+        service: manifest.service.id.clone(),
+        digest: installed.digest.clone(),
         salt: settings.salt(),
-        view: noxerve_placement::View::new(0, [home.id]),
+        replicas: manifest.workers.replicas as usize,
+        state: manifest
+            .state
+            .iter()
+            .map(|(name, s)| (name.clone(), s.kind))
+            .collect(),
+    });
+    let config = WorkerConfig {
+        mesh,
+        inbox,
         root: home.dir.clone(),
         assets: installed.assets(),
-        state: LocalState::default(),
     };
     let mut worker = Worker::spawn(&host, &component, manifest.clone(), config).await?;
     let addr = match listen {
@@ -264,8 +312,11 @@ async fn run_worker(
     println!("worker: {}", home.id);
     println!("peer:   {}", key.peer_id());
     println!("listen: {}", listener.local_addr());
+    for addr in &settings.join {
+        println!("join:   {addr}");
+    }
 
-    serve::serve(&mut worker, listener, shutdown()).await?;
+    serve::serve(&mut worker, listener, settings.join.clone(), shutdown()).await?;
     worker.stop().await?;
     println!("stopped");
     Ok(())
@@ -287,17 +338,37 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+fn parse_json(text: &str) -> Result<noxerve_datatype::Value, Error> {
+    let parsed: json::Json = serde_json::from_str(text)
+        .map_err(|e| format!("argument {text:?} is not JSON ({e}); quote text: '\"{text}\"'"))?;
+    Ok(json::from_json(&parsed)?)
+}
+
+/// A result as JSON, with each callable as its name.
+fn printed(returned: &Returned) -> json::Json {
+    json::to_json_with(&returned.value, &mut |i| {
+        let name = returned
+            .callables
+            .get(i.0 as usize)
+            .map_or_else(|| format!("callable:{}", i.0), ToString::to_string);
+        json::Json::String(name)
+    })
+}
+
 /// Calls `function` (or lists the functions, without one) on the worker
-/// at `addr`, and prints the result as JSON.
+/// at `addr`, and prints the result as JSON. With `invoke`, invokes the
+/// callable the result holds and prints its result instead.
 async fn call(
     addr: &LinkAddr,
     peer: Option<PeerId>,
     function: Option<String>,
     args: &[String],
+    options: &Options,
+    invoke: Option<noxerve_datatype::Value>,
 ) -> Result<(), Error> {
     // A client is not a worker: it gets a fresh key for each connection.
     let key = Arc::new(PeerKey::generate()?);
-    let mut client = Client::new(serve::connect(key, addr, peer).await?);
+    let mut client = Client::new(serve::connect(key, addr, peer).await?).await?;
     let Some(function) = function else {
         for name in client.functions().await? {
             println!("{name}");
@@ -307,22 +378,20 @@ async fn call(
     };
     let args = args
         .iter()
-        .map(|text| {
-            let parsed: json::Json = serde_json::from_str(text).map_err(|e| {
-                format!("argument {text:?} is not JSON ({e}); quote text: '\"{text}\"'")
-            })?;
-            Ok(json::from_json(&parsed)?)
-        })
+        .map(|text| parse_json(text))
         .collect::<Result<Vec<_>, Error>>()?;
-    let returned = client.call(&function, args).await?;
-    let printed = json::to_json_with(&returned.value, &mut |i| {
-        let name = returned
-            .callables
-            .get(i.0 as usize)
-            .map_or_else(|| format!("callable:{}", i.0), ToString::to_string);
-        json::Json::String(name)
-    });
-    println!("{printed}");
+    let mut returned = client.call_with(&function, args, &[], options).await?;
+    if let Some(arg) = invoke {
+        let [callable] = returned.callables[..] else {
+            return Err(format!(
+                "--invoke needs a result that holds one callable; it holds {}",
+                returned.callables.len()
+            )
+            .into());
+        };
+        returned = client.invoke(&callable, arg, &[], options.deadline).await?;
+    }
+    println!("{}", printed(&returned));
     client.close().await;
     Ok(())
 }

@@ -8,11 +8,14 @@
 //! * `greeter` returns an untyped *callable*: a function of this worker that
 //!   the caller can keep, pass to other workers or store in replicated state,
 //!   and invoke later. Every invocation is routed back here.
+//! * `seen` reads `visitors`, whichever worker wrote it.
+//! * `relay` gets another worker's greeter with a peer call and invokes it
+//!   from this worker.
 
 use std::cell::Cell;
 
 use exports::example::hello::greet::{Guest, GuestSession, WhoamiInfo};
-use noxerve::{Callable, Error, Payload, State, Value, info, my_id};
+use noxerve::{Callable, Error, Payload, State, Value, WorkerId, info, my_id};
 
 noxerve::service!(Hello);
 
@@ -47,6 +50,27 @@ impl Guest for Hello {
         noxerve::callables::new(|_args| {
             Payload::encode(&Value::Text(format!("hello from worker {}", my_id())))
         })
+    }
+
+    fn seen(name: String) -> Option<WorkerId> {
+        match State::open("visitors").and_then(|v| v.get(&name)) {
+            Ok(Some(Value::Int(worker))) => Some(worker as WorkerId),
+            _ => None,
+        }
+    }
+
+    fn relay(worker: WorkerId) -> Result<String, String> {
+        // A peer call's arguments are a list, one value per parameter.
+        let none = Payload::encode(&Value::List(Vec::new()))?;
+        let reply = noxerve::platform::peer::call(worker, "greet.greeter", none)?;
+        let Some(greeter) = reply.callables.first() else {
+            return Err(format!("worker {worker} returned no callable"));
+        };
+        let greeting = noxerve::callables::call(greeter, Payload::encode(&Value::Null)?)?;
+        match greeting.decode()? {
+            Value::Text(text) => Ok(text),
+            other => Err(format!("not a greeting: {other:?}")),
+        }
     }
 }
 

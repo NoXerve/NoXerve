@@ -138,6 +138,12 @@ impl Digest {
     pub fn buckets(&self) -> &[u128] {
         &self.buckets
     }
+
+    /// A digest from its per-bucket hashes, as a peer sent them. A digest
+    /// of the wrong size differs from every map in every bucket.
+    pub fn from_buckets(buckets: Vec<u128>) -> Self {
+        Self { buckets }
+    }
 }
 
 /// The replicated state of one map: the CRDT itself.
