@@ -2,7 +2,7 @@
 
 NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
 
-Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views and placement) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
+Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views, placement and broadcast trees) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
 
 ## 1. Views: who exists
 
@@ -46,6 +46,12 @@ Placement must stay put when membership changes, never pick the same member twic
 ### Failure handling
 
 If the first member for a key does not answer, a caller tries the next one in the list. For example, if the list is `[4, 3, 8, 6]` and worker 6 fails, callers use 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
+
+### Broadcast trees
+
+The same scores also lay out broadcasts. For a message from a sender, every member ranks the other members by a rendezvous score keyed by the sender and the message, puts the sender first, and reads the ranking as an implicit `f`-ary heap: the member at position `i` forwards to positions `f·i + 1` to `f·i + f`. Every member that holds the view computes the same tree, every member is in it exactly once, no member has more than `f` children, and the depth is about `log_f(n)`. Because the ranking changes with every message, each member forwards for about one message in `f`, and the load spreads evenly.
+
+`FanoutPlan` hashes every member once per view; a tree then costs one keyed hash and a sort per message. With sites (`FanoutPlan::with_sites`), the best-ranked member of each site is its head: the heads form their own small tree under the sender, and each head roots a heap over its site, so a message crosses between sites once per site. The code is in [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs); the guarantees, the repair of lost copies and the measurements are in [primitives.md](primitives.md#group-and-broadcast).
 
 ## 3. Agreement without a coordinator
 
