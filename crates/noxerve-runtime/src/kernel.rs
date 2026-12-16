@@ -28,13 +28,22 @@
 //! # use noxerve_runtime::kernel::Kernel;
 //! # use noxerve_runtime::packages::PackageStore;
 //! # use noxerve_runtime::worker::{Wasm, Worker};
-//! # async fn run(store: PackageStore, host: Arc<Host>) -> Result<(), Box<dyn std::error::Error>> {
+//! # use noxerve_runtime::{Decision, Presented};
+//! # async fn run(
+//! #     store: PackageStore,
+//! #     host: Arc<Host>,
+//! #     admit: impl Fn(&Presented<'_>) -> Decision + Send + Sync + 'static,
+//! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! let installed = store.find("org.noxerve.shell")?;
 //! // Root granted the shell kernel mode in the deployment; this host
 //! // program read that grant, and passes it on.
 //! let wasm = Wasm::installed(host, &installed, "workers/shell")?
 //!     .kernel(Kernel::managed_by(vec!["quic://10.0.0.5:7400".into()]));
-//! let worker = Worker::builder("org.noxerve.shell").wasm(wasm).start().await?;
+//! let worker = Worker::builder("org.noxerve.shell")
+//!     .admit(admit)
+//!     .wasm(wasm)
+//!     .start()
+//!     .await?;
 //! # Ok(()) }
 //! ```
 

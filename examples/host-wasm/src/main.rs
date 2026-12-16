@@ -61,6 +61,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let wasm = Wasm::installed(host, &installed, &home.dir)?;
 
     let mut builder = Worker::builder(&service)
+        // Every peer that reaches the listen address is admitted. That fits
+        // an example on loopback only; a deployment decides with `admit`.
+        .admit_any()
         .key(home.key)
         .listen(&args.listen)
         .on_event(|event| match event {

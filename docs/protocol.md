@@ -121,6 +121,7 @@ The link uses QUIC version 1 (RFC 9000) secured with TLS 1.3 (RFC 9001, RFC 8446
 | TLS server name (SNI) | `"noxerve.invalid"`. Verifiers MUST ignore it. |
 | Signature scheme for `CertificateVerify` | `ed25519` (`0x0807`) only. |
 | Key exchange and cipher suites | Any TLS 1.3 group and suite both sides support. Implementations SHOULD support `x25519` and `TLS_AES_128_GCM_SHA256`. |
+| `initial_max_streams_bidi` | 1 from the accepting side, 0 from the connecting side: the connecting side may open the one bidirectional stream of section 4.2.4, and the accepting side none. |
 | `initial_max_streams_uni` | 0: neither side may open unidirectional streams. |
 | Keep-alive | The reference implementation sends a QUIC PING after 10 seconds without traffic and uses an idle timeout of 30 seconds. These are local choices, not requirements. |
 
@@ -140,9 +141,16 @@ The reference implementation issues a certificate with the subject alternative n
 
 #### 4.2.3 Peer checks and admission
 
-The connecting side MAY name an **expected peer ID**. If it does, and the accepting side's certificate yields another peer ID, the connecting side MUST fail the handshake.
+A side MUST NOT act on the peer ID of the peer's certificate before the TLS handshake has completed, and so before TLS has verified the peer's `CertificateVerify`: until then, the certificate only claims a key. During the handshake a side checks the certificate's form (section 4.2.2) and nothing else.
 
-Each side then asks its **admission hook** whether the authenticated peer may hold a connection. If the hook refuses, the side MUST fail the TLS handshake (the reference implementation aborts it from the certificate verifier, which sends a TLS alert). The reference implementation's hook admits every authenticated peer. Admission by credential is decided after the handshake, on the peer's hello (section 9.7), and so is which peers take part in membership (section 9.1).
+Once the handshake has completed:
+
+1. The connecting side MAY name an **expected peer ID**. If it does, and the peer ID the handshake proved is another, the connecting side MUST close the connection before opening the frame stream.
+2. Each side asks its **admission hook** whether the proven peer may hold a connection. If the hook refuses, the side MUST close the connection before any frame.
+
+A side that refuses its peer this way closes the QUIC connection with application error code 2 (section 4.2.5). A connecting side that sees its connection closed with code 2 before the stream header arrives was not admitted.
+
+The admission hook is a filter on peer IDs, and the reference implementation's admits every proven peer. Admission by credential is decided on the peer's hello (section 9.7), and so is which peers take part in membership (section 9.1).
 
 #### 4.2.4 The frame stream
 
@@ -152,7 +160,7 @@ After the QUIC handshake:
 2. The accepting side accepts that stream, reads 4 bytes and MUST close the connection unless they equal `"NXL1"`. It then writes `"NXL1"` on the stream.
 3. The connecting side reads 4 bytes and MUST close the connection unless they equal `"NXL1"`. The connection is established when it has read them.
 
-From then on, both directions of the stream carry frames as in section 3.1, immediately after the header. Endpoints MUST NOT open further streams in this version; an endpoint MAY ignore streams it did not expect.
+From then on, both directions of the stream carry frames as in section 3.1, immediately after the header. The transport parameters of section 4.2.1 allow no other stream: everything a link carries, relayed streams included (section 9.8), travels as frames on this one.
 
 The QUIC and TLS handshakes plus the stream headers MUST complete within a timeout; the reference implementation uses 10 seconds on both sides and drops a connection that exceeds it.
 
@@ -161,10 +169,10 @@ sequenceDiagram
     participant C as connecting worker
     participant A as accepting worker
     C->>A: QUIC Initial: TLS 1.3 ClientHello, ALPN "noxerve-link/1"
-    A->>C: ServerHello, self-signed Ed25519 certificate, CertificateRequest
-    Note over C: checks the certificate, derives A's peer ID,<br/>compares it with the expected peer, asks admission
+    A->>C: ServerHello, CertificateRequest, self-signed Ed25519 certificate, CertificateVerify, Finished
+    Note over C: checks A's certificate and CertificateVerify, then compares<br/>A's peer ID with the expected peer and asks admission
     C->>A: self-signed Ed25519 certificate, CertificateVerify, Finished
-    Note over A: checks the certificate, derives C's peer ID, asks admission
+    Note over A: checks C's certificate and CertificateVerify, then asks admission
     C->>A: stream 0: "NXL1"
     A->>C: stream 0: "NXL1"
     Note over C,A: frames on stream 0, both ways
@@ -178,6 +186,7 @@ To close normally, a side finishes its sending direction of the stream (FIN) aft
 |---|---|
 | 0 | normal close |
 | 1 | protocol error: a received frame was larger than the receiver's maximum. Reason phrase `"frame too large"`. |
+| 2 | refused: the peer is not the expected one, or the admission hook refused it (section 4.2.3). Reason phrase `"not admitted"`. |
 
 Any other code, a transport error or an idle timeout ends the connection with an error.
 
@@ -294,11 +303,11 @@ The two ends run TLS 1.3 (RFC 8446) over the bytes of the relayed stream:
 | Key exchange and cipher suites | as on the QUIC link (section 4.2.1) |
 | Resumption and early data | none: the accepting end sends no `NewSessionTicket`, and the opening end offers no pre-shared key and no early data. Every session runs a full handshake with fresh ephemeral keys. |
 
-The bytes of the session, TLS records, travel as the `data` of `relay-data` frames (section 9.8), in order, in chunks of at most 65536 bytes. A chunk boundary has no meaning: a record may span chunks.
+The bytes of the session, TLS records, travel as the `data` of `relay-data` frames (section 9.8), in order, in chunks of at most 65536 bytes, and smaller where the credit of section 9.8 asks for it. A chunk boundary has no meaning: a record may span chunks.
 
 #### 4.4.2 Peer checks and admission
 
-The opening end MUST name the accepting end's peer ID as its expected peer, and fail the handshake unless the accepting end's certificate yields it. The accepting end MUST expect the peer ID named as `from` in the stream's `relay-open` frame (section 9.8), and fail the handshake unless the opening end's certificate yields it. Each end then asks its admission hook, as on the QUIC link (section 4.2.3). The program's admission decision follows on the hello, inside the session, as on every link (section 9.7): the relays play no part in it.
+As on the QUIC link (section 4.2.3), an end acts on the peer ID of the other end's certificate only once the TLS handshake has completed, `CertificateVerify` included. Then the opening end MUST close the session unless the proven peer ID is the accepting end's, which it names as its expected peer; the accepting end MUST close the session unless it is the peer ID named as `from` in the stream's `relay-open` frame (section 9.8). Each end then asks its admission hook. An end that refuses the other closes the session without writing the stream header of section 4.4.3. The program's admission decision follows on the hello, inside the session, as on every link (section 9.7): the relays play no part in it.
 
 #### 4.4.3 The frame stream
 
@@ -311,13 +320,15 @@ sequenceDiagram
     participant C as accepting member
     A->>B: relay-open, to C, from A, hops 2
     B->>C: relay-open, to C, from A, hops 1
-    C-->>B: relay-opened
-    B-->>A: relay-opened
+    C-->>B: relay-opened, credit
+    B-->>A: relay-opened, credit
+    A->>B: relay-credit
+    B->>C: relay-credit
     A->>C: (through B) TLS 1.3 ClientHello, ALPN "noxerve-relay/1"
-    C->>A: (through B) ServerHello, certificate, CertificateRequest, Finished
-    Note over A: checks C's certificate against the expected peer C
+    C->>A: (through B) ServerHello, CertificateRequest, certificate, CertificateVerify, Finished
+    Note over A: checks C's proof, then C's peer ID against the expected peer C
     A->>C: (through B) certificate, CertificateVerify, Finished
-    Note over C: checks A's certificate against "from"
+    Note over C: checks A's proof, then A's peer ID against "from"
     A->>C: (through B) "NXR1"
     C->>A: (through B) "NXR1"
     Note over A,C: frames inside the session, hello first; B passes on ciphertext
@@ -1185,7 +1196,7 @@ This section will define the link between two worker processes on the same node 
 {"refused": {"id": 0, "reason": "denied", "message": <why>}}
 ```
 
-and the receiver closes the link after it; a peer that receives `refused` closes the link too, and its open requests on it fail. Each side decides about the other, on every link, so admission is mutual and needs no agreement between members. The reference implementation admits every peer when the program gives no decision.
+and the receiver closes the link after it; a peer that receives `refused` closes the link too, and its open requests on it fail. Each side decides about the other, on every link, so admission is mutual and needs no agreement between members. A worker MUST have an admission decision: the reference implementation does not start a worker whose program gives none. A program that means to admit every peer says so explicitly (`admit_any` in the reference implementation), which fits tests, examples and closed networks where reaching a worker is the permission, and nothing else.
 
 **Local identity.** On a Unix-socket link (section 4.3), the side that accepted the connection asks the operating system who the process at the other end is, when the connection is set up: its effective user id, its effective group id and, where the system reports it, its process id. Linux answers with `SO_PEERCRED`; macOS with `getpeereid` for the user and group and `LOCAL_PEEREPID` for the process. The admission decision sees this identity next to the credential and the detail, and a worker MUST take a local client's identity only from there, never from anything the client sends. A call from that connection carries the identity to the worker's program when the worker runs it itself; a call the worker forwards to another worker does not carry it, since only the operating system of the node can vouch for it. A process id names a process only while it runs, so a worker ties what it grants a local client to the connection, not to the process id. Links of other kinds have no local identity. The reference implementation offers local identity on Linux, macOS and the other systems with Unix sockets; on Windows, which would need named pipes, it has none, and a worker there cannot lend a lease (section 9.5.1).
 
@@ -1224,12 +1235,20 @@ A member that cannot open a link to another member of its group reaches it throu
 | Frame | Fields |
 |---|---|
 | `relay-open` | `stream`: unsigned integer, chosen by the sender, unique among the streams it opened on this connection; `to`: the peer ID of the accepting end (32 bytes); `from`: the peer ID of the opening end (32 bytes); `hops`: unsigned integer, how many more relays the stream may pass through; `deadline-ms`: how long the sender waits for the answer |
-| `relay-opened` | `stream`: the stream is open from here to the accepting end |
+| `relay-opened` | `stream`: the stream is open from here to the accepting end; `credit`: unsigned integer, the first credit for the bytes the receiver sends on the stream |
 | `relay-refused` | `stream`; `reason`; `message`: text for people |
 | `relay-data` | `stream`; `opener`: boolean, default false, whether the sender opened the stream on this connection; `data`: byte string, bytes of the stream |
+| `relay-credit` | `stream`; `opener`, as in `relay-data`; `bytes`: unsigned integer, more credit for the bytes the receiver sends on the stream |
 | `relay-close` | `stream`; `opener`, as in `relay-data` |
 
-Both sides of a connection open streams, so a stream on a connection is named by its `stream` id and by which side opened it: a receiver looks up `relay-data` and `relay-close` by `stream` and the opposite of `opener`. `relay-opened` and `relay-refused` answer the receiver's own `relay-open`.
+Both sides of a connection open streams, so a stream on a connection is named by its `stream` id and by which side opened it: a receiver looks up `relay-data`, `relay-credit` and `relay-close` by `stream` and the opposite of `opener`. `relay-opened` and `relay-refused` answer the receiver's own `relay-open`.
+
+**Credit.** On each connection a stream crosses, each side grants the other **credit**: how many bytes of `data` it may send there. The side that answers `relay-open` grants the first credit for the opener's bytes in `relay-opened`; the opener grants the first credit for the answerer's bytes with a `relay-credit` once it has the answer. Each `relay-credit` adds to what was granted before. A sender MUST NOT send more bytes of `data` on a stream than it has been granted and not yet used, and MAY cut its bytes into `relay-data` frames of any size to fit; a receiver that gets more MUST close the stream, on both sides if it passes it on. A side grants only what it can hold:
+
+- An end grants at most its **window** of bytes it has received and not yet read, and grants again as its session reads them.
+- A relay grants, for each direction of each stream it passes on, at most its window minus the bytes of that direction it holds: granted and not yet received, received and waiting for the next hop's credit, or passed to the next connection and not yet written to it. It grants again as those bytes leave, once they add up to at least half a window. It reserves both windows of a stream when it accepts the stream (step 4 below), so what it holds for every stream it passes on stays within its **total**.
+
+Credit is counted in bytes per stream, so a stream never waits for another stream's credit, and a sender behind a slow hop waits for credit rather than filling the relays' memory. The reference implementation uses a window of 128 KiB and a total of 64 MiB, which the program may change.
 
 | `reason` | When |
 |---|---|
@@ -1254,13 +1273,13 @@ so that every member ranks them alike, without messages. It tries up to three ca
 1. refuses with `denied` unless the sender is an admitted member of its group and `from` names a member of its view;
 2. refuses with `unreachable` while it is leaving its group, and when `to` names no member of its view;
 3. refuses with `hop-limit` if `hops` is 0;
-4. refuses with `busy` when it already passes on its maximum of streams (256 in the reference implementation), or of streams that came in on that connection (32);
+4. refuses with `busy` when it already passes on its maximum of streams (256 in the reference implementation), or of streams that came in on that connection (32), or when the two windows of a new stream would not fit in its total; otherwise it reserves them;
 5. otherwise opens a stream to the member `to` over a direct link, with `hops - 1` and the time left; if it has none, and `hops - 1` is at least 1, it tries its own candidate relays for `to` (as above, without the sender and `from`) instead;
-6. answers `relay-opened` once the next hop did, and then passes every `relay-data` and `relay-close` of either stream on to the other, unchanged; or answers `relay-refused` with the last reason it got.
+6. answers `relay-opened` with its first credit once the next hop did, grants the next hop its first credit, and then passes the bytes of every `relay-data` of either stream on to the other as the other's credit allows, and every `relay-close`; or answers `relay-refused` with the last reason it got.
 
-A stream therefore passes through at most as many relays as the opening end's hop limit. A relay reads only these routing fields: `data` is the TLS session of section 4.4.
+A stream therefore passes through at most as many relays as the opening end's hop limit. A relay reads only these routing fields and the credit: `data` is the TLS session of section 4.4, which a relay passes on unchanged, though not necessarily cut into the same frames.
 
-**At the accepting end.** A member that receives `relay-open` with its own peer ID as `to` refuses with `denied` unless the sender is an admitted member and `from` names a member of its view, and with `unreachable` while it is leaving its group; otherwise it answers `relay-opened` and runs the TLS server of section 4.4 on the stream, expecting `from`.
+**At the accepting end.** A member that receives `relay-open` with its own peer ID as `to` refuses with `denied` unless the sender is an admitted member and `from` names a member of its view, and with `unreachable` while it is leaving its group; otherwise it answers `relay-opened` with its window as credit and runs the TLS server of section 4.4 on the stream, expecting `from`.
 
 **Ends and failures.** When a connection closes, every stream on it ends: a relay sends `relay-close` on the other side of each stream it passed on, and an end's relayed link ends, failing the requests open on it with `unavailable` (section 9.1). Relay frames travel on direct links only; a worker ignores them on a relayed link. A relayed link stays in use until it ends; the next link to that member is tried directly first, once the 30 seconds have passed.
 
@@ -1357,8 +1376,10 @@ Rules:
 
 The threat model is the one in [security.md](security.md): nodes and workers may crash but are not malicious; services are untrusted code; the network is untrusted.
 
-- The QUIC link authenticates both sides by their peer keys and encrypts every frame. Peer IDs are pinned when the connecting side names one; otherwise any peer the admission hook accepts may connect, and in this version that is every peer.
+- The QUIC link authenticates both sides by their peer keys and encrypts every frame. The expected peer ID and the admission hook apply only once TLS has verified the peer's `CertificateVerify` (section 4.2.3), so neither ever acts on a peer ID that was not proven. A peer can open no stream besides the link's own (section 4.2.1).
+- Every worker has an admission decision on the hello of every link (section 9.7); admitting every peer is an explicit choice of the program, never a default.
 - A relayed link (section 4.4) authenticates both ends to each other and encrypts every frame end to end, whatever links its stream crosses: the relays in between see the routing fields of section 9.8, the sizes and timing of the stream, and ciphertext. A relay can delay or drop a stream, which ends the link; a byte it changes fails the receiver's record check and ends it too. Admission stays with the ends. A worker relays only for admitted members of its group, towards members of its view, within a cap on streams.
+- A relay holds at most a window of bytes for each direction of each stream it passes on, and a total for all of them (section 9.8): senders wait for credit, and a sender that sends more than its credit loses the stream. An end likewise holds at most a window it has not read.
 - The Unix-socket link authenticates both sides but does not encrypt. Any process that can reach the socket can attempt a handshake, and a process that can bind the socket path can relay one; both are processes on the node, which the threat model trusts.
 - A local client's identity (section 9.7) comes from the operating system, which the client cannot forge. It is as trustworthy as the node's kernel and its accounts: any process of the same user is the same identity.
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
@@ -1388,42 +1409,39 @@ The points below describe what the code does today where its behaviour looks acc
 
 1. **Frame size negotiation.** `M` is local and not negotiated (section 3.2). A sender with a larger `M` than its peer breaks the connection by sending a frame the peer refuses.
 2. **Unix link errors.** After an oversized frame, the Unix link stops reading but does not shut the socket down or tell the peer (section 4.3.5). A failed signature check closes the socket without a status byte, so the peer cannot tell why. On refusal the connecting side's error names its own peer ID.
-3. **Admission before proof.** On the QUIC link, the admission hook and the expected-peer check run when the certificate arrives, before TLS has verified `CertificateVerify`. A failed proof still fails the handshake, but a hook with side effects sees peer IDs that were never proven.
-4. **Extra QUIC streams.** The accepting side allows the QUIC default of 100 concurrent bidirectional streams and never reads streams after the first, instead of limiting the peer to one.
-5. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
-6. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
-7. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
-8. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
-9. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
-10. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
-11. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
-12. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
-13. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
-14. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
-15. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts link and folder entries within the destination.
-16. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
-17. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
-18. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
-19. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
-20. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
-21. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
-22. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
-23. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
-24. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
-25. **Credentials on calls.** Where a call carries its caller's credential, how a runtime caches the credentials it has checked, and how the caller's subject reaches the service are not specified, and runtimes do not yet check credentials on calls or admission credentials on links (section 14).
-26. **Issuer keys.** The trust set has no versions and no validity periods for keys: a key is trusted or revoked as a whole, so rotating keys is adding the new key, then revoking the old one once its credentials have expired. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
-27. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, and its time bound is local, so a credential near the bounds can pass on one runtime and fail on another.
-28. **Credential clocks.** The skew allowance is local, and a credential has no not-before time: it is valid from the moment it is issued, whatever the checker's clock says.
-29. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
-30. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
-31. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
-32. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
-33. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
-34. **Relay flow control.** A relay passes bytes on as fast as they come, with no limit on what it buffers beyond the links' own; only the number of streams is capped.
-35. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
-36. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
-37. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
-38. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
+1. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
+2. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
+3. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
+4. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
+5. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
+6. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
+7. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
+8. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
+9. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
+10. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
+11. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts folder entries within the destination, and refuses link, device and every other kind of entry.
+12. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
+13. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
+14. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
+15. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
+16. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
+17. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
+18. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
+19. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
+20. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
+21. **Credentials on calls.** Where a call carries its caller's credential, how a runtime caches the credentials it has checked, and how the caller's subject reaches the service are not specified, and runtimes do not yet check credentials on calls or admission credentials on links (section 14).
+22. **Issuer keys.** The trust set has no versions and no validity periods for keys: a key is trusted or revoked as a whole, so rotating keys is adding the new key, then revoking the old one once its credentials have expired. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
+23. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, and its time bound is local, so a credential near the bounds can pass on one runtime and fail on another.
+24. **Credential clocks.** The skew allowance is local, and a credential has no not-before time: it is valid from the moment it is issued, whatever the checker's clock says.
+25. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
+26. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
+27. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
+28. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
+29. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
+30. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
+31. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
+32. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
+33. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
 
 ## 14. Caller credentials (version 0, provisional)
 

@@ -47,7 +47,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -269,8 +269,8 @@ fn transcript(
 }
 
 /// The first message of each side: header, public key, challenge.
-async fn read_hello(
-    stream: &mut UnixStream,
+async fn read_hello<S: AsyncRead + Unpin>(
+    stream: &mut S,
     header: [u8; 4],
 ) -> Result<([u8; 32], [u8; 32]), LinkError> {
     let mut hello = [0u8; 4 + 32 + 32];
@@ -289,8 +289,8 @@ fn hello(header: [u8; 4], key: &[u8; 32], challenge: &[u8; 32]) -> Vec<u8> {
 
 /// The connecting side of the handshake. Returns the authenticated,
 /// admitted peer; the stream then carries whatever the driver sends next.
-pub(crate) async fn handshake_connecting(
-    stream: &mut UnixStream,
+pub(crate) async fn handshake_connecting<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     header: [u8; 4],
     key: &PeerKey,
     expected: Option<PeerId>,
@@ -345,8 +345,8 @@ pub(crate) async fn handshake_connecting(
 
 /// The accepting side of the handshake. Returns the authenticated,
 /// admitted peer; the stream then carries whatever the driver sends next.
-async fn handshake_accepting(
-    stream: &mut UnixStream,
+pub(crate) async fn handshake_accepting<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     header: [u8; 4],
     key: &PeerKey,
     admission: &dyn Admission,

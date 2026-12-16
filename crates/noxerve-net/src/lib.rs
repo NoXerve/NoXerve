@@ -39,6 +39,35 @@ mod shm;
 #[cfg(unix)]
 mod unix;
 
+/// The handshakes of the Unix-socket link over any byte stream, for the
+/// fuzz targets in `fuzz/`. Not part of the API.
+#[cfg(all(unix, feature = "fuzzing"))]
+#[doc(hidden)]
+pub mod fuzzing {
+    use tokio::io::{AsyncRead, AsyncWrite};
+
+    use crate::{Admission, LinkError, PeerId, PeerKey};
+
+    /// The connecting side of the Unix-socket handshake (section 4.3).
+    pub async fn unix_connecting<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        key: &PeerKey,
+        expected: Option<PeerId>,
+        admission: &dyn Admission,
+    ) -> Result<PeerId, LinkError> {
+        crate::unix::handshake_connecting(stream, *b"NXU1", key, expected, admission).await
+    }
+
+    /// The accepting side of the Unix-socket handshake (section 4.3).
+    pub async fn unix_accepting<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        key: &PeerKey,
+        admission: &dyn Admission,
+    ) -> Result<PeerId, LinkError> {
+        crate::unix::handshake_accepting(stream, *b"NXU1", key, admission).await
+    }
+}
+
 use std::sync::Arc;
 
 use async_trait::async_trait;

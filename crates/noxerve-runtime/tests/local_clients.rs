@@ -132,6 +132,7 @@ async fn a_lent_lease_follows_its_client() {
         .length(Duration::from_millis(1_000))
         .margin(Duration::from_millis(100));
     let worker = Worker::builder(SERVICE)
+        .admit_any()
         .listen(socket(dir.path()))
         .listen("quic://127.0.0.1:0")
         .data_dir(dir.path().join("data"))
