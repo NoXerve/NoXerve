@@ -12,13 +12,14 @@ The parts below come in this order. A section with nothing to say yet is left ou
    - the tagline in bold, starting with the repository's name (`NoxSystem: the service manager of NoXerve.`), then one plain sentence. NoXerve's sentence also names the platform's properties (fully distributed, no center, no single point of failure, no planned downtime); services inherit them and do not repeat them;
 2. `---`
 3. **Status**, as a quote: `> **Status: <planned | in progress | usable | stable>.** <one or two sentences>`, linking the roadmap.
-4. `## What it is`: short bullets.
-5. `## How it fits together`: a short paragraph, with one diagram (below) only in NoXerve itself and in services whose workers are placed in a way of their own (for example one per node, or a rolling master group): they draw NoXerve's README graph with their own workers in it. An ordinary service is workers placed by NoXerve, so NoXerve's diagram already shows it; draw nothing.
-6. Sections that only this repository needs, for example a planned manifest.
-7. `## Repository layout`: a `text` block, one line per folder or crate.
-8. `## Quick start`: commands that work today.
-9. `## Documentation`: a link to `docs/README.md` (or to NoXerve's docs when the repository has none) and one bullet per main document.
-10. `## License`: Apache License 2.0, linking `LICENSE`.
+4. In NoXerve only: `## You declare what. NoXerve decides who, where, when and how.` First design principle, stated before anything else, with its table.
+5. `## What it is`: short bullets.
+6. `## How it fits together`: a short paragraph, with one diagram (below) only in NoXerve itself and in services whose workers are placed in a way of their own (for example one per node, or a rolling master group): they draw NoXerve's README graph with their own workers in it. An ordinary service is workers placed by NoXerve, so NoXerve's diagram already shows it; draw nothing.
+7. Sections that only this repository needs, for example a planned manifest.
+8. `## Repository layout`: a `text` block, one line per folder or crate.
+9. `## Quick start`: commands that work today.
+10. `## Documentation`: a link to `docs/README.md` (or to NoXerve's docs when the repository has none) and one bullet per main document.
+11. `## License`: Apache License 2.0, linking `LICENSE`.
 
 ## docs/
 

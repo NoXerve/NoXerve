@@ -10,6 +10,19 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 > **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
 
+## You declare what. NoXerve decides who, where, when and how.
+
+You write a service and declare **what** it is: the interfaces it offers and uses, the state it keeps, what a machine must have to run it (for example a GPU), and how far it may grow. You never name a machine, and you need to know nothing about the machines it will run on.
+
+| You declare | NoXerve's runtime library decides |
+|---|---|
+| the interfaces your service exports and imports | **who** answers each call, and who takes over when that worker fails |
+| the state it keeps, and its kind | **where** each copy lives, and how the copies agree |
+| `[needs]`: features and amounts, never a machine | **which machines** qualify |
+| `[workers] min` and `max` | **how many** workers run, **where**, and **when** to start, stop or move them (planned) |
+
+In return, your service follows a short list of [rules](docs/updates.md#the-rules-every-service-follows): no hidden state, idempotent calls, deadlines, no singletons. As long as it does, the runtime library keeps it running and scales it on any set of machines, however they differ and whatever fails. This is NoXerve's first [design principle](docs/README.md#design-principles).
+
 ## What it is
 
 NoXerve is two things, and nothing that runs by itself:
