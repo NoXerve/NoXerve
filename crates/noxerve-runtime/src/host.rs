@@ -14,7 +14,10 @@ use noxerve_datatype::Value;
 use noxerve_pkg::{Manifest, StateKind, Storage};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
 use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{Component, HasSelf, Instance, Linker, Resource, ResourceTable, Val};
+use wasmtime::component::{
+    Component, Func, HasSelf, Instance, Linker, Resource, ResourceAny, ResourceTable, ResourceType,
+    Val,
+};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -41,14 +44,32 @@ pub use bindings::noxerve::platform::types::Error as CallError;
 /// node's other tasks at every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
+/// How the node answers a worker that calls one of its own callables
+/// through `callable.call`: the error `invalid("own-callable:<local-id>")`.
+///
+/// The node cannot run the call itself, because a component cannot be
+/// entered again while it is running. The worker's SDK recognizes this
+/// answer and runs its own closure directly (see the SDK's
+/// `callables::call`). The node gives it only when the arguments hold no
+/// callables, since those were moved to the node with the call.
+pub const OWN_CALLABLE: &str = "own-callable:";
+
 /// A callable handle: which worker created it, and its id there. This is
 /// all a handle is, wherever it travels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct CallableRef {
     /// The worker that created the callable and answers its calls.
     pub owner: WorkerId,
     /// The id that worker chose for it.
     pub local_id: u64,
+}
+
+impl std::fmt::Display for CallableRef {
+    /// An opaque name for the handle: `callable:<owner>/<local-id>`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "callable:{}/{}", self.owner, self.local_id)
+    }
 }
 
 /// An open `state.store` handle.
@@ -92,6 +113,14 @@ pub enum HostError {
     /// A NoxDataType value could not be encoded or decoded.
     #[error("{0}")]
     Data(#[from] noxerve_datatype::Error),
+    /// Arguments or results do not fit the function's WIT types.
+    #[error("`{function}`: {reason}")]
+    Types {
+        /// The function called.
+        function: String,
+        /// What does not fit.
+        reason: String,
+    },
 }
 
 /// The engine and the platform imports. One per node process.
@@ -112,7 +141,7 @@ impl Host {
         if let Some(dir) = cache_dir {
             std::fs::create_dir_all(dir)?;
             let mut cache = wasmtime::CacheConfig::new();
-            cache.with_directory(dir);
+            cache.with_directory(std::path::absolute(dir)?);
             config.cache(Some(wasmtime::Cache::new(cache)?));
         }
         let engine = Engine::new(&config)?;
@@ -246,11 +275,16 @@ impl types::HostCallable for WorkerState {
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
         let target = *self.table.get(&callable)?;
-        self.take(args)?;
+        let args = self.take(args)?;
         if target.owner == self.me {
-            return Ok(Err(WitError::Invalid(
-                "this callable belongs to the calling worker; call the function directly".into(),
-            )));
+            // The SDK runs its own closure when it sees this answer.
+            return Ok(Err(WitError::Invalid(if args.callables.is_empty() {
+                format!("{OWN_CALLABLE}{}", target.local_id)
+            } else {
+                "this callable belongs to the calling worker, which cannot pass it \
+                 callables through the node; call the function directly"
+                    .into()
+            })));
         }
         Ok(Err(self.not_routed("callable")))
     }
@@ -449,6 +483,17 @@ impl log::Host for WorkerState {
     }
 }
 
+/// A call's result as a NoxDataType value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    /// The result; `Null` for a function without one. Its
+    /// [`Value::Callable`] indices refer to `callables`.
+    pub value: Value,
+    /// The callables the result holds. The caller owns them now, and gives
+    /// each back with [`Worker::release`] when it no longer holds it.
+    pub callables: Vec<CallableRef>,
+}
+
 /// One running worker.
 pub struct Worker {
     store: Store<WorkerState>,
@@ -456,6 +501,9 @@ pub struct Worker {
     bindings: bindings::ServiceWorker,
     component: Component,
     manifest: Manifest,
+    /// How many handles to each of this worker's callables the host took
+    /// with [`Worker::callable`] and has not released, by local id.
+    held: BTreeMap<u64, u32>,
 }
 
 impl Worker {
@@ -499,7 +547,13 @@ impl Worker {
             bindings,
             component: component.clone(),
             manifest,
+            held: BTreeMap::new(),
         })
+    }
+
+    /// This worker's id.
+    pub fn id(&self) -> WorkerId {
+        self.store.data().me
     }
 
     /// The manifest this worker runs under.
@@ -584,6 +638,148 @@ impl Worker {
     /// short name (`greet`) or the full name (`example:hello/greet@0.1.0`)
     /// of one of the interfaces the manifest declares under `[interfaces]`.
     pub async fn call(&mut self, function: &str, args: &[Val]) -> Result<Vec<Val>, HostError> {
+        let func = self.func(function)?;
+        let mut results = vec![Val::Bool(false); func.ty(&self.store).results().len()];
+        func.call_async(&mut self.store, args, &mut results).await?;
+        Ok(results)
+    }
+
+    /// Calls an exported function by name with NoxDataType values, converted
+    /// to and from the function's WIT types: records are maps by field name,
+    /// variants are `"case"` or `{"case": payload}`, results are
+    /// `{"ok": ..}` or `{"err": ..}`, `option` is `Null` or the value.
+    ///
+    /// Callables in the result become [`Value::Callable`] entries of the
+    /// reply. Other handles, such as sessions, cannot be returned this way
+    /// yet: the worker drops them and the call fails with
+    /// [`HostError::Types`].
+    pub async fn call_value(&mut self, function: &str, args: &[Value]) -> Result<Reply, HostError> {
+        let func = self.func(function)?;
+        let mismatch = |reason: String| HostError::Types {
+            function: function.to_string(),
+            reason,
+        };
+        let ty = func.ty(&self.store);
+        if ty.params().len() != args.len() {
+            let names: Vec<_> = ty.params().map(|(name, _)| name).collect();
+            return Err(mismatch(format!(
+                "takes {} argument(s) ({}), got {}",
+                names.len(),
+                names.join(", "),
+                args.len()
+            )));
+        }
+        let params = ty
+            .params()
+            .zip(args)
+            .map(|((name, t), v)| {
+                crate::values::to_val(v, &t).map_err(|e| mismatch(format!("`{name}`: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut results = vec![Val::Bool(false); ty.results().len()];
+        func.call_async(&mut self.store, &params, &mut results)
+            .await?;
+
+        let callable_type = ResourceType::host::<CallableRef>();
+        let mut callables = Vec::new();
+        let mut others: Vec<ResourceAny> = Vec::new();
+        let mut taken: Vec<ResourceAny> = Vec::new();
+        let mut value = Value::Null;
+        let mut failed = None;
+        for result in results {
+            let converted = crate::values::from_val(result, &mut |any| {
+                if any.ty() == callable_type {
+                    taken.push(any);
+                    Ok(Value::Callable(noxerve_datatype::CallableIndex(
+                        (taken.len() - 1) as u32,
+                    )))
+                } else {
+                    others.push(any);
+                    Err(
+                        "returns a handle other than a callable, which cannot leave the \
+                         worker yet"
+                            .into(),
+                    )
+                }
+            });
+            match converted {
+                Ok(v) => value = v,
+                Err(e) => failed = Some(e),
+            }
+        }
+        for any in others {
+            any.resource_drop_async(&mut self.store).await?;
+        }
+        for any in taken {
+            callables.push(self.callable(Val::Resource(any))?);
+        }
+        if let Some(reason) = failed {
+            for c in callables {
+                self.release(c).await?;
+            }
+            return Err(mismatch(reason));
+        }
+        Ok(Reply { value, callables })
+    }
+
+    /// Reads a callable handle that a call returned. The host holds the
+    /// handle from now on; [`Worker::release`] gives it back.
+    pub fn callable(&mut self, value: Val) -> Result<CallableRef, HostError> {
+        let Val::Resource(any) = value else {
+            return Err(HostError::Wasm(wasmtime::format_err!(
+                "not a resource: {value:?}"
+            )));
+        };
+        let handle: Resource<CallableRef> = any.try_into_resource(&mut self.store)?;
+        let callable = self
+            .store
+            .data_mut()
+            .table
+            .delete(handle)
+            .map_err(|e| HostError::Wasm(e.into()))?;
+        if callable.owner == self.id() {
+            *self.held.entry(callable.local_id).or_default() += 1;
+        }
+        Ok(callable)
+    }
+
+    /// Releases a handle that [`Worker::callable`] took. Once the host
+    /// holds no handle to one of this worker's callables, the worker's
+    /// `callables.drop` frees it.
+    ///
+    /// Only the handles the host took are counted. Handles that the worker
+    /// keeps itself, or stores in declared state, are not, so a worker must
+    /// not hand out a callable that it also keeps elsewhere. Counting every
+    /// holder, on every node, comes with the callable tables between
+    /// worker processes (see docs/roadmap.md).
+    pub async fn release(&mut self, callable: CallableRef) -> Result<(), HostError> {
+        if callable.owner != self.id() {
+            return Ok(());
+        }
+        let Some(count) = self.held.get_mut(&callable.local_id) else {
+            return Ok(());
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.held.remove(&callable.local_id);
+            self.bindings
+                .noxerve_platform_callables()
+                .call_drop(&mut self.store, callable.local_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Drops a resource handle (a session, for instance) that a call
+    /// returned, which tells the worker that its holder is gone.
+    pub async fn drop_handle(&mut self, value: Val) -> Result<(), HostError> {
+        if let Val::Resource(any) = value {
+            any.resource_drop_async(&mut self.store).await?;
+        }
+        Ok(())
+    }
+
+    fn func(&mut self, function: &str) -> Result<Func, HostError> {
         let (interface, name) = self
             .resolve(function)
             .ok_or_else(|| HostError::NoSuchFunction(function.into()))?;
@@ -596,37 +792,9 @@ impl Worker {
             .instance
             .get_export_index(&mut self.store, Some(&iface), name)
             .ok_or_else(missing)?;
-        let func = self
-            .instance
+        self.instance
             .get_func(&mut self.store, index)
-            .ok_or_else(missing)?;
-        let mut results = vec![Val::Bool(false); func.ty(&self.store).results().len()];
-        func.call_async(&mut self.store, args, &mut results).await?;
-        Ok(results)
-    }
-
-    /// Reads a callable handle that a call returned.
-    pub fn callable(&mut self, value: Val) -> Result<CallableRef, HostError> {
-        let Val::Resource(any) = value else {
-            return Err(HostError::Wasm(wasmtime::format_err!(
-                "not a resource: {value:?}"
-            )));
-        };
-        let handle: Resource<CallableRef> = any.try_into_resource(&mut self.store)?;
-        self.store
-            .data_mut()
-            .table
-            .delete(handle)
-            .map_err(|e| HostError::Wasm(e.into()))
-    }
-
-    /// Drops a resource handle (a session, for instance) that a call
-    /// returned, which tells the worker that its holder is gone.
-    pub async fn drop_handle(&mut self, value: Val) -> Result<(), HostError> {
-        if let Val::Resource(any) = value {
-            any.resource_drop_async(&mut self.store).await?;
-        }
-        Ok(())
+            .ok_or_else(missing)
     }
 
     fn resolve<'a>(&self, function: &'a str) -> Option<(String, &'a str)> {
@@ -795,6 +963,126 @@ mod tests {
         );
         assert!(w.invoke(99, &Value::Null).await.unwrap().is_err());
 
+        // Released by the host, the callable is freed in the worker.
+        w.release(greeter).await.unwrap();
+        assert!(matches!(
+            w.invoke(greeter.local_id, &Value::Null).await.unwrap(),
+            Err(CallError::NotFound(_))
+        ));
+
         w.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn calls_with_noxdatatype_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = hello(7, LocalState::default(), dir.path()).await;
+        w.start().await.unwrap().unwrap();
+
+        let echo = w
+            .call_value("greet.echo", &[Value::Text("hi".into())])
+            .await
+            .unwrap();
+        assert_eq!(echo.value, Value::Text("hi".into()));
+        assert!(echo.callables.is_empty());
+
+        let whoami = w.call_value("greet.whoami", &[]).await.unwrap();
+        assert_eq!(
+            whoami.value,
+            Value::Map(BTreeMap::from([
+                ("worker".into(), Value::Int(7)),
+                ("peers".into(), Value::List(vec![Value::Int(7)])),
+            ]))
+        );
+
+        // Arguments must fit the WIT types.
+        for args in [vec![], vec![Value::Int(1)]] {
+            assert!(matches!(
+                w.call_value("greet.echo", &args).await,
+                Err(HostError::Types { .. })
+            ));
+        }
+
+        // A callable in the result is a handle the caller holds until it
+        // releases it.
+        let greeter = w.call_value("greet.greeter", &[]).await.unwrap();
+        assert_eq!(
+            greeter.value,
+            Value::Callable(noxerve_datatype::CallableIndex(0))
+        );
+        let [handle] = greeter.callables[..] else {
+            panic!("one callable expected: {greeter:?}");
+        };
+        assert_eq!(handle.owner, 7);
+        assert!(
+            w.invoke(handle.local_id, &Value::Null)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        w.release(handle).await.unwrap();
+        assert!(
+            w.invoke(handle.local_id, &Value::Null)
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        // A session cannot leave the worker this way yet; it is closed.
+        assert!(matches!(
+            w.call_value("greet.[constructor]session", &[Value::Text("ada".into())])
+                .await,
+            Err(HostError::Types { .. })
+        ));
+        w.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn own_callables_are_handed_back_to_the_sdk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = hello(7, LocalState::default(), dir.path()).await;
+        let state = w.store.data_mut();
+        let empty = || WitPayload {
+            data: noxerve_datatype::Payload::<()>::encode(&Value::Null, vec![])
+                .unwrap()
+                .data,
+            callables: vec![],
+        };
+
+        // The worker calls a handle to its own callable 5: the node cannot
+        // enter the worker again, so it tells the SDK to run it.
+        let own = types::HostCallable::new(state, 5).await.unwrap();
+        let answer = types::HostCallable::call(state, own, empty())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&answer, Err(WitError::Invalid(m)) if *m == format!("{OWN_CALLABLE}5")),
+            "{answer:?}"
+        );
+
+        // With callables in the arguments, it refuses: they went to the
+        // node with the call.
+        let own = types::HostCallable::new(state, 5).await.unwrap();
+        let arg = types::HostCallable::new(state, 6).await.unwrap();
+        let mut args = empty();
+        args.callables.push(arg);
+        let answer = types::HostCallable::call(state, own, args).await.unwrap();
+        let Err(WitError::Invalid(message)) = answer else {
+            panic!("refusal expected: {answer:?}");
+        };
+        assert!(!message.starts_with(OWN_CALLABLE), "{message}");
+
+        // Another worker's callable is not routed yet.
+        let theirs = state
+            .table
+            .push(CallableRef {
+                owner: 8,
+                local_id: 5,
+            })
+            .unwrap();
+        let answer = types::HostCallable::call(state, theirs, empty())
+            .await
+            .unwrap();
+        assert!(matches!(answer, Err(WitError::Unavailable(_))));
     }
 }

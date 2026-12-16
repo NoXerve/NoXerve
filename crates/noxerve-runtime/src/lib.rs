@@ -1,14 +1,19 @@
-//! The NoXerve runtime: one process per machine.
+//! The NoXerve runtime: the library inside every worker process.
 //!
-//! A node hosts the workers of any number of services (WebAssembly
-//! components, executed by wasmtime), connects peer-to-peer to the other
-//! nodes of the deployment, and implements the `noxerve:platform` WIT
-//! interfaces for its guests: node information, peer calls, declared state,
-//! dynamic calls, NoxDataType callables, logging.
+//! Each worker is its own process, on its own copy of the runtime. The
+//! runtime hosts the worker's WebAssembly component in wasmtime and
+//! implements the `noxerve:platform` WIT interfaces for it, keeps the
+//! node's package store, and serves calls from clients over the worker's
+//! link.
 //!
-//! **Status: skeleton.** This crate currently defines the runtime's settings
-//! and its state model; the wasmtime host, the transport and the membership
-//! protocol are tracked in `docs/roadmap.md`.
+//! * [`Settings`]: the node's `settings.toml`;
+//! * [`packages`]: the content-addressed package store;
+//! * [`host`]: hosting one worker in wasmtime;
+//! * [`serve`]: a worker's directory, peer key and link, and serving calls;
+//! * [`call`]: the call protocol between a client and a worker.
+//!
+//! Membership, routing between workers and replication are tracked in
+//! `docs/roadmap.md`.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +22,11 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+pub mod call;
 pub mod host;
+pub mod packages;
+pub mod serve;
+mod values;
 
 pub use noxerve_datatype as datatype;
 pub use noxerve_pkg as pkg;
@@ -136,15 +145,19 @@ pub enum Error {
     /// The settings file could not be read or parsed.
     #[error("settings: {0}")]
     Settings(String),
-    /// The feature is designed but not built yet.
-    #[error("not implemented yet: {0} (see docs/roadmap.md)")]
-    NotImplemented(&'static str),
 }
 
 impl Settings {
     /// Parses settings from TOML.
     pub fn parse(text: &str) -> Result<Self, Error> {
         toml::from_str(text).map_err(|e| Error::Settings(e.to_string()))
+    }
+
+    /// The settings of a node that has no settings file: the deployment
+    /// seed `local`, and every other setting at its default. Such a node
+    /// forms a deployment of its own.
+    pub fn local() -> Self {
+        Self::parse("deployment-seed = \"local\"").expect("the local settings parse")
     }
 
     /// The deployment's placement salt.
@@ -186,11 +199,6 @@ impl Runtime {
     pub fn salt(&self) -> &ClusterSalt {
         &self.salt
     }
-
-    /// Starts serving: listen, join peers, host installed services.
-    pub fn run(&mut self) -> Result<(), Error> {
-        Err(Error::NotImplemented("runtime main loop"))
-    }
 }
 
 #[cfg(test)]
@@ -204,6 +212,7 @@ mod tests {
         assert_eq!(s.node.weight, 1);
         let rt = Runtime::new(s, 1);
         assert_eq!(rt.view().members(), &[1]);
+        assert_eq!(Settings::local().deployment_seed, "local");
     }
 
     #[test]

@@ -141,6 +141,7 @@ A callable is a closure of this worker that anyone can hold, pass on, store in r
 | `callables::new(f) -> Callable` | registers `f` and returns a handle to it |
 | `callables::register(f) -> u64` | registers `f` and returns its local id; ids start at 1 and are never reused |
 | `callables::handle(id) -> Callable` | a new handle to an id registered earlier |
+| `callables::call(&callable, args)` | calls a handle, wherever its callable lives; one of this worker's own runs here, directly |
 | `callables::invoke(id, args)` | runs the closure; `service!` connects it to the platform export |
 | `callables::drop(id)` | frees the closure; called when no handle to it remains anywhere |
 
@@ -155,6 +156,8 @@ fn greeter() -> noxerve::Callable {
 ```
 
 A closure may register more callables. A callable lives only as long as the worker that created it.
+
+Call a handle with `callables::call` rather than `callable.call`. A worker may hold a handle to one of its own callables, for instance one read back from state. The node cannot run that call, because a component cannot be entered again while it is running: it answers that the callable is the worker's own, and `callables::call` runs the closure in place. Such a call cannot pass callables in its arguments.
 
 ### Values and payloads
 

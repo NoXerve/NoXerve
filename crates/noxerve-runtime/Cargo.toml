@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-runtime"
-description = "A NoXerve node: one process that hosts one WASM service worker"
+description = "The NoXerve runtime: the library inside every worker process, hosting one WebAssembly worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,8 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+bytes = "1"
+ciborium = "0.2"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 toml = "1.2.3"

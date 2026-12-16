@@ -22,7 +22,8 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 
 Next is networking between workers, starting with the workers on one node.
 
-- [ ] CLI: `noxerve run` starts a worker process (today it parses settings and stops with "not implemented"), `install`, `call`
+- [x] CLI: `install` verifies a package and stores it in the node's content-addressed package store; `run` starts one worker process with its own peer key, listening on a Unix socket or QUIC, until Ctrl-C; `call` calls a worker's functions over that link, with JSON arguments and results (provisional call protocol)
+- [x] Callables: the SDK runs a worker's own callables directly; the worker's `callables.drop` runs when the host releases the last handle it took
 - [ ] Grant declared `[capabilities]` (today no worker gets sockets, even with `network` declared)
 - [ ] Unix-socket link between worker processes on one node
 - [ ] Route typed calls, sessions and peer calls between those worker processes

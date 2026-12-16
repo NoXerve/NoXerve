@@ -14,11 +14,17 @@
 //! The semantics of callables follow object-capability RPC (CapTP,
 //! Cap'n Proto): the runtime keeps import/export tables per peer, routes
 //! calls to the owner, and releases a callable when no holder is left.
+//!
+//! With the `json` feature, the `json` module converts values to and from
+//! JSON, for tools.
 
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[cfg(feature = "json")]
+pub mod json;
 
 /// A position in a [`Payload`]'s callable table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -10,9 +10,14 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Conversion to and from JSON, for tools (the `json` module).
+json = ["dep:serde_json"]
+
 [dependencies]
 ciborium = "0.2"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", optional = true }
 thiserror = "2.0.21"
 
 [dev-dependencies]
