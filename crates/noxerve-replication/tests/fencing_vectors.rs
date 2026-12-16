@@ -48,7 +48,7 @@ fn quorum_outcome(n: usize, write: usize, read: usize) -> &'static str {
         Ok(_) => "ok",
         Err(Error::NoMajority { .. }) => "no-majority",
         Err(Error::NoOverlap { .. }) => "no-overlap",
-        Err(Error::Stale { .. }) => unreachable!(),
+        Err(e) => panic!("unexpected {e}"),
     }
 }
 

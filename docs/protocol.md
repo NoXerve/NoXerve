@@ -609,7 +609,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 | `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
 | `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest; manifest acceptance (section 8) |
 
-The tests in `crates/*/tests/vectors.rs` and `crates/noxerve-placement/tests/fencing_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
+The tests in `crates/*/tests/vectors.rs` and `crates/noxerve-replication/tests/fencing_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
 
 ## 13. Open questions
 

@@ -1215,7 +1215,6 @@ name = "noxerve-placement"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
- "noxerve-replication",
  "serde_json",
 ]
 
@@ -1226,6 +1225,7 @@ dependencies = [
  "blake3",
  "noxerve-placement",
  "proptest",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

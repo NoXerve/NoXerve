@@ -19,7 +19,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `net.json` | `crates/noxerve-net/tests/vectors.rs` |
 | `datatype.json` | `crates/noxerve-datatype/tests/vectors.rs` |
 | `placement.json` | `crates/noxerve-placement/tests/vectors.rs` |
-| `fencing.json` | `crates/noxerve-placement/tests/fencing_vectors.rs` |
+| `fencing.json` | `crates/noxerve-replication/tests/fencing_vectors.rs` |
 | `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |
 
 `cargo test` checks them. To regenerate one file, run its generator, for example:
