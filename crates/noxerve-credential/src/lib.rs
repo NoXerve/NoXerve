@@ -7,6 +7,14 @@
 //! issuer. Any holder can derive a weaker credential from its own, offline.
 //! The format and the check are specified in `docs/protocol.md`, section 14.
 //!
+//! # No clocks
+//!
+//! Nothing in the check reads a clock. A credential belongs to a
+//! **revocation epoch**, a counter that the trust set carries and that only
+//! grows: it is valid until the trust set's epoch passes its own, or until
+//! its id or its issuer key is revoked. A date in a credential is for
+//! people; no check reads it.
+//!
 //! # Choice of format
 //!
 //! The format must be checked offline with public keys only, let any holder
@@ -38,24 +46,24 @@
 //! use noxerve_credential::*;
 //!
 //! let issuer = IssuerKey::from_seed(&[1; 32]);
-//! let now = 1_800_000_000;
-//! let alice = Credential::issue(
-//!     &issuer,
-//!     &Claims::new("alice", now + 8 * 3600).groups(["ops"]),
-//! )?;
-//!
-//! // Alice hands a script a read-only copy, valid for ten minutes.
-//! let script = alice.attenuate(&Restrictions::none().read_only().expires(now + 600))?;
-//!
-//! let checker = Checker::new(
-//!     TrustSet::new([issuer.public_key()]),
+//! // The trust set is at revocation epoch 7; Alice's credential belongs to it.
+//! let mut checker = Checker::new(
+//!     TrustSet::new([issuer.public_key()]).at_epoch(7),
 //!     Policy::new(vec![Rule::group("ops", Action::Call, Target::parse("org.x.kv")?)]),
 //! );
+//! let alice = Credential::issue(&issuer, &Claims::new("alice", 7).groups(["ops"]))?;
+//!
+//! // Alice hands a script a read-only copy.
+//! let script = alice.attenuate(&Restrictions::none().read_only())?;
+//!
 //! let get = Request::call("org.x.kv", "store.get", CallHint::ReadOnly);
 //! let put = Request::call("org.x.kv", "store.put", CallHint::Idempotent);
-//! assert_eq!(checker.check(&script.to_bytes(), &get, now)?.subject, "alice");
-//! assert_eq!(checker.check(&script.to_bytes(), &put, now), Err(Refusal::Action));
-//! assert_eq!(checker.check(&alice.to_bytes(), &put, now + 9 * 3600), Err(Refusal::Expired));
+//! assert_eq!(checker.check(&script.to_bytes(), &get)?.subject, "alice");
+//! assert_eq!(checker.check(&script.to_bytes(), &put), Err(Refusal::Action));
+//!
+//! // Raising the epoch revokes every credential of epoch 7 at once.
+//! checker.trust.epoch = 8;
+//! assert_eq!(checker.check(&alice.to_bytes(), &put), Err(Refusal::Epoch));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -66,10 +74,10 @@ mod credential;
 mod policy;
 mod target;
 
-pub use check::{
-    Allowed, Checker, DEFAULT_SKEW, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet,
+pub use check::{Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet, Verified};
+pub use credential::{
+    Claims, Credential, CredentialId, IssuerKey, Restrictions, SigningKey, key_id, verify_signature,
 };
-pub use credential::{Claims, Credential, CredentialId, IssuerKey, Restrictions, key_id};
 pub use policy::{Action, CallHint, Policy, Principal, Request, Rule};
 pub use target::Target;
 

@@ -130,6 +130,29 @@ interface peer {
     /// Calls every other worker in the current view, all at once, and
     /// collects the replies.
     broadcast: func(function: string, args: payload) -> list<tuple<worker-id, result<payload, error>>>;
+
+    /// Who made a call, as the caller's credential says. The runtime
+    /// library checked the credential against the deployment's trust set
+    /// before the call ran, and that the caller may call the function.
+    record caller-info {
+        /// The subject its issuer named: a user, a machine, an AI agent or
+        /// a worker.
+        subject: string,
+        /// The groups the subject is in, in order.
+        groups: list<string>,
+        /// The credential's id: the signature of its last block.
+        credential-id: list<u8>,
+        /// The public key of the issuer that signed it.
+        issuer: list<u8>,
+    }
+
+    /// The caller of the call this worker is running: `none` for a caller
+    /// without a credential, and in `lifecycle` and invocations of
+    /// callables, which need none. The calls this worker makes while it
+    /// runs the call, to the other workers of its service, and in kernel
+    /// mode to other services, carry the same caller: a service acts as
+    /// the caller, never as itself.
+    caller: func() -> option<caller-info>;
 }
 
 /// Replicated state declared in the manifest under `[state.<name>]`. The

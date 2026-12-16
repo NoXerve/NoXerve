@@ -22,6 +22,13 @@ c.close()
 
 `connect_unix` runs the link's handshake (protocol.md, section 4.3) with a peer key: the one in `key_file`, created there if missing, or `key=PeerKey(...)`, or a new key per connection. With `peer=`, the worker must prove that peer ID. `credential=` and `detail=` go in the hello for the worker's admission decision; it raises `Refused` if the worker does not admit this program.
 
+A call can present a caller credential (protocol.md, section 14), such as one that NoxIdentity issued: pass `call_credential=` to `connect_unix`, or call `client.present(credential)` (`None` to present none). Its bytes cross the connection once; later calls name it by number. The worker checks it before the function runs, and refuses with `CallFailed` of kind `denied`.
+
+```python
+with Client.connect_unix("/run/app/worker.sock", call_credential=token) as c:
+    c.call("org.example.jobs", "jobs.caller")   # the function sees who called
+```
+
 `call(service, function, args)` sends a call (section 9.3) and returns its value. The worker must run `service`. Values are `None`, `bool`, `int`, `float`, `str`, `bytes`, lists, dicts with text keys, and `Callable`s: callables the worker lent to this connection, which `invoke` runs and `release` gives back. `key=` routes the call by placement; `idempotent=True` lets a worker repeat a forwarded call that failed. A failed call raises `CallFailed` with its `kind`: `not-found`, `unavailable`, `denied`, `invalid`, `timeout` or `failed`.
 
 ## Leases

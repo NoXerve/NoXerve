@@ -47,10 +47,12 @@ use noxerve_net::{
 use noxerve_pkg::Law;
 use noxerve_placement::balance::{LoadConfig, Loads, Rng};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
+use noxerve_replication::Incarnation;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
+use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
 use crate::lease::LeaseRt;
 use crate::lend::Lending;
 use crate::replicas::Replicas;
@@ -138,15 +140,21 @@ pub(crate) struct MeshConfig {
     pub announced: BTreeMap<String, String>,
     /// The program's admission decision, asked on every link.
     pub admit: Admit,
+    /// The trust set and policy that credentials are checked against, if
+    /// the program gave them.
+    pub credentials: Option<Credentials>,
     /// What the worker buffers for the relayed streams it passes on.
     pub relay_limits: relay::RelayLimits,
     /// Where events go.
     pub events: Events,
+    /// This start's incarnation (protocol.md, section 2.5).
+    pub incarnation: Incarnation,
 }
 
 /// One worker's networking state. See the module documentation.
 pub(crate) struct Mesh {
     me: WorkerId,
+    incarnation: Incarnation,
     key: Arc<PeerKey>,
     service: String,
     digest: String,
@@ -159,6 +167,9 @@ pub(crate) struct Mesh {
     pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
     admit: Admit,
+    credentials: Option<Credentials>,
+    /// Who may call each function.
+    access: OnceLock<Access>,
     events: Events,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     replicas: usize,
@@ -212,6 +223,7 @@ impl Mesh {
         let (jobs, inbox) = mpsc::unbounded_channel();
         let mesh = Arc::new(Mesh {
             me,
+            incarnation: config.incarnation,
             key: config.key,
             service: config.service,
             digest: config.digest,
@@ -223,6 +235,8 @@ impl Mesh {
             in_flight: Default::default(),
             addrs: Mutex::new(Vec::new()),
             admit: config.admit,
+            credentials: config.credentials,
+            access: OnceLock::new(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
             replicas: config.replicas.max(1),
@@ -246,7 +260,7 @@ impl Mesh {
                 rng: Rng::new(random_u64()),
             }),
             quic: OnceLock::new(),
-            state: Replicas::new(me, config.state),
+            state: Replicas::new(me, config.incarnation, config.state),
             leases: config.leases,
             blobs: config.blobs,
             lending: config.lending,
@@ -315,6 +329,16 @@ impl Mesh {
         let _ = self.pinned.set(pinned.into_iter().collect());
     }
 
+    /// Records who may call each function.
+    pub(crate) fn set_access(&self, access: Access) {
+        let _ = self.access.set(access);
+    }
+
+    /// This worker's peer ID.
+    pub(crate) fn peer_id(&self) -> PeerId {
+        self.key.peer_id()
+    }
+
     /// Records the service's description, a NoxDataType value, for
     /// [`DESCRIBE`] requests.
     pub(crate) fn set_description(&self, description: Value) {
@@ -346,6 +370,7 @@ impl Mesh {
             service: Some(self.service.clone()),
             digest: Some(self.digest.clone()),
             listen: self.listen.get().cloned(),
+            incarnation: Some(self.incarnation),
             credential: self.credential.clone(),
             detail: self.detail.lock().expect("detail lock").clone(),
         }
@@ -357,6 +382,7 @@ impl Mesh {
         service: &str,
         digest: &str,
         listen: &str,
+        incarnation: Incarnation,
         credential: &[u8],
         detail: &Detail,
     ) -> Hello {
@@ -365,6 +391,7 @@ impl Mesh {
             service: Some(service.to_string()),
             digest: Some(digest.to_string()),
             listen: Some(listen.to_string()),
+            incarnation: Some(incarnation),
             credential: credential.to_vec(),
             detail: detail.clone(),
         }
@@ -666,6 +693,8 @@ impl Mesh {
             pending: Mutex::new(HashMap::new()),
             exports: Mutex::new(Exports::default()),
             imports: Mutex::new(Imports::default()),
+            presented: Mutex::default(),
+            sent: Mutex::default(),
             closed: AtomicBool::new(false),
             counts: self.jobs.clone(),
         });
@@ -963,11 +992,27 @@ impl Mesh {
                     },
                     _ => Role::Client,
                 };
+                // The hello's credential, checked as an admission
+                // credential: for the peer's service, or for a client this
+                // worker's, from the peer ID the link proved.
+                let admission = match &self.credentials {
+                    Some(c) if !hello.credential.is_empty() => {
+                        let service = match &role {
+                            Role::Worker { service, .. } => service.as_str(),
+                            Role::Client => self.service.as_str(),
+                        };
+                        let request =
+                            noxerve_credential::Request::admit(service).with_peer(link.peer.0);
+                        Some(c.check(&hello.credential, &request))
+                    }
+                    _ => None,
+                };
                 let decision = (self.admit)(&Presented {
                     peer: link.peer,
                     worker: link.worker,
                     role: &role,
                     credential: &hello.credential,
+                    admission: admission.as_ref(),
                     detail: &hello.detail,
                     local: link.local,
                 });
@@ -1024,7 +1069,21 @@ impl Mesh {
                 self.handle_output(out, Some(link));
                 self.wake.notify_one();
             }
-            Frame::Call(call) => {
+            Frame::Call(mut call) => {
+                // In the order the calls came: a credential presented with
+                // one call may be named by the next.
+                let held = link
+                    .presented
+                    .lock()
+                    .expect("presented lock")
+                    .resolve(call.credential.take(), call.credential_ref);
+                let held = match held {
+                    Ok(h) => h,
+                    Err(f) => {
+                        link.reply(call.id, Err(f));
+                        return;
+                    }
+                };
                 let handles = match link.resolve_all(&call.callables) {
                     Ok(h) => h,
                     Err(f) => {
@@ -1032,10 +1091,16 @@ impl Mesh {
                         return;
                     }
                 };
+                let caller_peer = call
+                    .caller_peer
+                    .take()
+                    .and_then(|p| <[u8; 32]>::try_from(p).ok())
+                    .map(PeerId);
                 let mesh = self.clone();
                 let link = link.clone();
                 tokio::spawn(async move {
                     let deadline = Instant::now() + Duration::from_millis(call.deadline_ms);
+                    let presented = CallCredential { held, caller_peer };
                     let answer = mesh
                         .run_call(
                             &link,
@@ -1044,6 +1109,7 @@ impl Mesh {
                             handles,
                             call.key,
                             call.any,
+                            presented,
                             deadline,
                         )
                         .await;
@@ -1257,6 +1323,7 @@ impl Mesh {
         handles: Vec<Handle>,
         key: Option<Vec<u8>>,
         any: bool,
+        presented: CallCredential,
         deadline: Instant,
     ) -> Answer {
         if function == FUNCTIONS {
@@ -1280,10 +1347,33 @@ impl Mesh {
         }
         // Sessions stay with the clients that open them directly, and so
         // does what the kernel says about a client's process.
-        let from = Origin {
+        let mut from = Origin {
             sessions: (!link.is_member()).then_some(link.id),
             local: link.local.filter(|_| !link.is_member()),
+            caller: None,
         };
+        if function != DROP_SESSION {
+            // Who called, and whether the function may run for it: checked
+            // where the call enters the group, and the credential again
+            // wherever it runs.
+            let from_group = link.is_member();
+            let peer = match presented.caller_peer {
+                Some(p) if from_group => p,
+                _ => link.peer,
+            };
+            from.caller = credentials::admit_call(
+                self.credentials.as_ref(),
+                self.access.get().unwrap_or(&Access::default()),
+                Asked {
+                    service: &self.service,
+                    function: &function,
+                    law: self.law(&function),
+                    held: presented.held,
+                    peer,
+                    from_group,
+                },
+            )?;
+        }
         if function == DROP_SESSION {
             // The worker that holds the caller's sessions closes it.
             return self
@@ -1336,7 +1426,15 @@ impl Mesh {
             let more = i + 1 < tries;
             let these = take_handles(&mut handles, more);
             let answer = self
-                .attempt(target, &function, &args, these, from, deadline, repeat)
+                .attempt(
+                    target,
+                    &function,
+                    &args,
+                    these,
+                    from.clone(),
+                    deadline,
+                    repeat,
+                )
                 .await;
             match answer {
                 Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
@@ -1375,7 +1473,15 @@ impl Mesh {
             let more = i + 1 < tries;
             let these = take_handles(&mut handles, more);
             let answer = self
-                .attempt(target, &function, &args, these, from, deadline, repeat)
+                .attempt(
+                    target,
+                    &function,
+                    &args,
+                    these,
+                    from.clone(),
+                    deadline,
+                    repeat,
+                )
                 .await;
             match answer {
                 Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
@@ -1446,8 +1552,17 @@ impl Mesh {
             self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
                 .await
         } else {
-            self.call_member(target, function, args.to_vec(), handles, deadline, repeat)
-                .await
+            let presenting = from.caller.as_deref().map(Caller::presenting);
+            self.call_member(
+                target,
+                function,
+                args.to_vec(),
+                handles,
+                presenting.as_ref(),
+                deadline,
+                repeat,
+            )
+            .await
         };
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
         let now = self.now();
@@ -1477,6 +1592,7 @@ impl Mesh {
                 handles,
                 sessions: from.sessions,
                 local: from.local,
+                caller: from.caller,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
@@ -1504,13 +1620,15 @@ impl Mesh {
         wait(answer, deadline).await
     }
 
-    /// `peer.call`: calls `function` on worker `target` of this service.
+    /// `peer.call`: calls `function` on worker `target` of this service,
+    /// on behalf of `caller` if the call is made for one.
     pub(crate) async fn peer_call(
         self: &Arc<Self>,
         target: WorkerId,
         function: &str,
         args: Vec<Value>,
         handles: Vec<Handle>,
+        caller: Option<&Caller>,
     ) -> Answer {
         if !self.view().contains(target) {
             return Err(Failure::new(
@@ -1526,8 +1644,17 @@ impl Mesh {
             .begin(target);
         let started = Instant::now();
         let repeat = self.law(function).may_repeat();
+        let presenting = caller.map(Caller::presenting);
         let answer = self
-            .call_member(target, function, args, handles, deadline, repeat)
+            .call_member(
+                target,
+                function,
+                args,
+                handles,
+                presenting.as_ref(),
+                deadline,
+                repeat,
+            )
             .await;
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
         let now = self.now();
@@ -1539,12 +1666,14 @@ impl Mesh {
         answer
     }
 
-    /// Calls `function` on every other worker in the view, all at once.
+    /// Calls `function` on every other worker in the view, all at once, on
+    /// behalf of `caller` if the call is made for one.
     pub(crate) async fn broadcast(
         self: &Arc<Self>,
         function: &str,
         args: Vec<Value>,
         handles: Vec<Handle>,
+        caller: Option<Arc<Caller>>,
     ) -> Vec<(WorkerId, Answer)> {
         let others: Vec<WorkerId> = self
             .view()
@@ -1559,7 +1688,13 @@ impl Mesh {
             let function = function.to_string();
             let args = args.clone();
             let handles: Vec<Handle> = handles.iter().map(Handle::duplicate).collect();
-            calls.spawn(async move { (i, mesh.peer_call(w, &function, args, handles).await) });
+            let caller = caller.clone();
+            calls.spawn(async move {
+                let answer = mesh
+                    .peer_call(w, &function, args, handles, caller.as_deref())
+                    .await;
+                (i, answer)
+            });
         }
         drop(handles);
         let mut answers: Vec<Option<Answer>> = others.iter().map(|_| None).collect();
@@ -1732,13 +1867,22 @@ fn take_handles(handles: &mut Option<Vec<Handle>>, more: bool) -> Vec<Handle> {
 }
 
 /// Where a call that this worker runs came from.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Origin {
     /// The client connection whose sessions the call may use and return.
     pub sessions: Option<u64>,
     /// What the kernel says about the client's process, for a client
     /// connected directly over a Unix socket.
     pub local: Option<LocalPeer>,
+    /// Who made the call, as its credential says.
+    pub caller: Option<Arc<Caller>>,
+}
+
+/// The credential a call frame presented, and the caller another worker
+/// of the group names for it.
+pub(crate) struct CallCredential {
+    held: Option<Arc<Held>>,
+    caller_peer: Option<PeerId>,
 }
 
 async fn wait(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Answer {
@@ -1786,6 +1930,10 @@ pub(crate) struct Link {
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
     pub(crate) exports: Mutex<Exports>,
     pub(crate) imports: Mutex<Imports>,
+    /// The credentials the peer presented on this link, by number.
+    presented: Mutex<credentials::Presented>,
+    /// The numbers this side gave the credentials it presented.
+    sent: Mutex<Sent>,
     closed: AtomicBool,
     counts: Counts,
 }
@@ -1951,7 +2099,12 @@ impl Link {
         }
     }
 
-    async fn request(&self, frame: impl FnOnce(u64) -> Frame, deadline: Instant) -> Answer {
+    async fn request(
+        &self,
+        frame: impl FnOnce(u64) -> Frame,
+        presenting: Option<&Presenting>,
+        deadline: Instant,
+    ) -> Answer {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().expect("pending lock").insert(id, tx);
@@ -1959,7 +2112,7 @@ impl Link {
             self.pending.lock().expect("pending lock").remove(&id);
             return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
         }
-        if let Err(f) = self.post(&frame(id)) {
+        if let Err(f) = self.post_presenting(frame(id), presenting) {
             self.pending.lock().expect("pending lock").remove(&id);
             return Err(f);
         }
@@ -1975,14 +2128,44 @@ impl Link {
         }
     }
 
+    /// Queues a request frame. A call that presents a credential names it
+    /// by its number on this link, with its bytes the first time; the
+    /// number and the frame are settled together, so that the peer reads
+    /// the bytes before any call that names the number alone.
+    fn post_presenting(
+        &self,
+        mut frame: Frame,
+        presenting: Option<&Presenting>,
+    ) -> Result<(), Failure> {
+        let (Frame::Call(call), Some(p)) = (&mut frame, presenting) else {
+            return self.post(&frame);
+        };
+        let mut sent = self.sent.lock().expect("sent lock");
+        let (number, fresh) = sent.assign(&p.bytes);
+        call.credential_ref = Some(number);
+        if fresh {
+            call.credential = Some(p.bytes.to_vec());
+        }
+        if self.is_member() {
+            call.caller_peer = p.peer.map(|peer| peer.0.to_vec());
+        }
+        let posted = self.post(&frame);
+        if posted.is_err() && fresh {
+            sent.forget(number);
+        }
+        posted
+    }
+
     /// Calls `function` on the peer. `idempotent` is only the frame's hint
     /// (protocol section 9.3): the peer decides by the function's law.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call(
         self: &Arc<Self>,
         function: &str,
         args: Vec<Value>,
         handles: Vec<Handle>,
         key: Option<Vec<u8>>,
+        presenting: Option<&Presenting>,
         deadline: Instant,
         idempotent: bool,
     ) -> Answer {
@@ -1999,8 +2182,12 @@ impl Link {
                     deadline_ms,
                     idempotent,
                     any: false,
+                    credential: None,
+                    credential_ref: None,
+                    caller_peer: None,
                 })
             },
+            presenting,
             deadline,
         )
         .await
@@ -2015,6 +2202,7 @@ impl Link {
         function: &str,
         args: Vec<Value>,
         handles: Vec<Handle>,
+        presenting: Option<&Presenting>,
         deadline: Instant,
     ) -> Answer {
         let callables = self.export_all(handles);
@@ -2030,8 +2218,12 @@ impl Link {
                     deadline_ms,
                     idempotent: false,
                     any: true,
+                    credential: None,
+                    credential_ref: None,
+                    caller_peer: None,
                 })
             },
+            presenting,
             deadline,
         )
         .await
@@ -2057,6 +2249,7 @@ impl Link {
                     deadline_ms,
                 })
             },
+            None,
             deadline,
         )
         .await
@@ -2203,7 +2396,15 @@ async fn answers(link: &Arc<Link>) -> bool {
     }
     let deadline = Instant::now() + ALIVE_CHECK;
     match link
-        .call(FUNCTIONS, Vec::new(), Vec::new(), None, deadline, true)
+        .call(
+            FUNCTIONS,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            deadline,
+            true,
+        )
         .await
     {
         Ok(_) => true,

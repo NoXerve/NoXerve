@@ -156,14 +156,13 @@ pub mod map {
     /// A replica on worker `id`. (Constructors and writes are kept here, in
     /// one place, so a change of their signatures touches one function.)
     fn replica(id: WorkerId) -> MapReplica {
-        MapReplica::new(id)
+        MapReplica::new(id, 1)
     }
 
-    fn put(replica: &mut MapReplica, key: u32, value: u32, step: u64) {
+    fn put(replica: &mut MapReplica, key: u32, value: u32) {
         let _ = replica.put(
             format!("key-{key:06}").into_bytes(),
             value.to_be_bytes().to_vec(),
-            step,
         );
     }
 
@@ -172,15 +171,15 @@ pub mod map {
     pub fn with_delta(entries: u32) -> (Map, Delta) {
         let mut a = replica(1);
         for k in 0..entries {
-            put(&mut a, k, k, 1_000 + u64::from(k));
+            put(&mut a, k, k);
         }
         let mut b = replica(2);
         b.merge(&a.map().to_delta());
         let base = b.map().clone();
         let tenth = entries / 10;
         for k in 0..tenth {
-            put(&mut b, k * 10, k, 1_000_000 + u64::from(k));
-            put(&mut b, entries + k, k, 1_000_000 + u64::from(k));
+            put(&mut b, k * 10, k);
+            put(&mut b, entries + k, k);
         }
         (a.map().clone(), b.map().delta(&base))
     }
@@ -304,6 +303,9 @@ pub mod frame {
             deadline_ms: 5_000,
             idempotent: true,
             any: false,
+            credential: None,
+            credential_ref: None,
+            caller_peer: None,
         })
     }
 

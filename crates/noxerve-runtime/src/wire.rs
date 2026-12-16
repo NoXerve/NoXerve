@@ -130,6 +130,10 @@ pub struct Hello {
     /// The sending worker's listen address, its member address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
+    /// The sending worker's incarnation: names this start of its process
+    /// (protocol.md, section 2.5). Absent for a client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
     /// What the sender presents for admission, such as a token. Its meaning
     /// is up to the programs on both sides; the protocol only carries it.
     /// Links are encrypted and authenticated, so it travels to the peer
@@ -245,6 +249,21 @@ pub struct Call {
     /// the receiver.
     #[serde(default, skip_serializing_if = "is_false")]
     pub any: bool,
+    /// The caller's credential (docs/protocol.md, section 14), presented
+    /// with this call. With [`Call::credential_ref`], the receiver keeps it
+    /// under that number for later calls on this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub credential: Option<Vec<u8>>,
+    /// The number of the caller's credential on this connection, from 1 to
+    /// [`MAX_PRESENTED`](crate::credentials::MAX_PRESENTED): the one
+    /// presented with this call, or without it, one presented earlier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<u64>,
+    /// For a call that another worker of the receiver's group passes on:
+    /// the peer ID of the caller that presented the credential to the
+    /// group. The receiver ignores it from any other peer.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub caller_peer: Option<Vec<u8>>,
 }
 
 /// An invocation of a callable.
@@ -427,28 +446,148 @@ pub enum StateMessage {
         /// The reply.
         reply: RegisterReply,
     },
+    /// The epoch counter of a register key: a request to a replica.
+    EpochRequest {
+        /// The register's key.
+        #[serde(with = "plain_bytes")]
+        key: Vec<u8>,
+        /// The request.
+        request: EpochRequest,
+    },
+    /// The epoch counter of a register key: a replica's reply.
+    EpochReply {
+        /// The register's key.
+        #[serde(with = "plain_bytes")]
+        key: Vec<u8>,
+        /// The reply.
+        reply: EpochReply,
+    },
 }
 
-/// One `map` entry: key, tag (hybrid logical time and writer) and value,
-/// or no value for a tombstone.
+/// An epoch: its number, the worker that made it and that worker's
+/// incarnation (protocol.md, section 7.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EpochValue {
+    /// The number.
+    pub number: u64,
+    /// The worker that made it.
+    pub maker: WorkerId,
+    /// The maker's incarnation.
+    pub incarnation: u64,
+}
+
+/// A request to an epoch counter's replica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum EpochRequest {
+    /// "What epoch do you hold, and what did you promise?"
+    Query {
+        /// The request.
+        id: RegisterId,
+    },
+    /// The same, from a replica that lost its state and recovers in the
+    /// incarnation `id.incarnation`.
+    Recover {
+        /// The request.
+        id: RegisterId,
+    },
+    /// "Promise to store nothing below `ballot`."
+    Prepare {
+        /// The request.
+        id: RegisterId,
+        /// The ballot.
+        ballot: EpochValue,
+    },
+    /// "Hold `epoch` if it is larger than yours", under `ballot`.
+    Store {
+        /// The request.
+        id: RegisterId,
+        /// The epoch.
+        epoch: EpochValue,
+        /// The ballot.
+        ballot: EpochValue,
+    },
+}
+
+/// One recovery an epoch counter's replica recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Recovered {
+    /// The replica's worker.
+    pub worker: WorkerId,
+    /// The latest incarnation it recovered in.
+    pub incarnation: u64,
+}
+
+/// What an epoch counter's replica answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum EpochAnswer {
+    /// The epoch it accepted last, the ballot it accepted it under, and
+    /// the largest ballot it promised.
+    Query {
+        /// The epoch.
+        epoch: EpochValue,
+        /// Its ballot.
+        accepted: EpochValue,
+        /// The promise.
+        promised: EpochValue,
+    },
+    /// It promised; the epoch it accepted last, and its ballot.
+    Promise {
+        /// The epoch.
+        epoch: EpochValue,
+        /// Its ballot.
+        accepted: EpochValue,
+    },
+    /// It refuses: it promised `above`.
+    Rejected {
+        /// Its promise.
+        above: EpochValue,
+    },
+    /// It accepted the epoch under the ballot.
+    Stored {},
+    /// It lost its state and has not recovered yet.
+    Recovering {},
+}
+
+/// An epoch counter's replica's reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EpochReply {
+    /// The request.
+    pub id: RegisterId,
+    /// The replica's incarnation.
+    pub incarnation: u64,
+    /// The recoveries it recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered: Vec<Recovered>,
+    /// The answer.
+    pub answer: EpochAnswer,
+}
+
+/// One `map` entry: key, tag (Lamport counter, writer and the writer's
+/// incarnation) and value, or no value for a tombstone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct MapEntry {
     /// The key.
     #[serde(with = "plain_bytes")]
     pub key: Vec<u8>,
-    /// The tag's physical time (milliseconds since the Unix epoch).
-    pub physical: u64,
-    /// The tag's logical counter.
-    pub logical: u64,
+    /// The tag's Lamport counter.
+    pub counter: u64,
     /// The tag's writer.
     pub writer: WorkerId,
+    /// The tag's incarnation: the writer's, when it wrote.
+    pub incarnation: u64,
     /// The value, a [`Stored`] value in CBOR; `None` for a tombstone.
     #[serde(default, with = "opt_bytes")]
     pub value: Option<Vec<u8>>,
 }
 
-/// A register tag: stamp, then writer, the writer's boot and its operation.
+/// A register tag: stamp, then writer, the writer's incarnation and its
+/// operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct RegisterTag {
@@ -458,20 +597,22 @@ pub struct RegisterTag {
     pub sequence: u64,
     /// The writer.
     pub writer: WorkerId,
-    /// The writer's boot: a random number drawn at every start.
-    pub boot: u64,
-    /// The writer's operation, numbered within the boot.
+    /// The writer's incarnation (protocol.md, section 2.5). Stored state
+    /// of earlier versions names it `boot`.
+    #[serde(alias = "boot")]
+    pub incarnation: u64,
+    /// The writer's operation, numbered within the incarnation.
     pub op: u64,
 }
 
-/// A register request id: the client's boot, the operation number and the
+/// A register request id: the client's incarnation, the operation number and the
 /// attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct RegisterId {
-    /// The client's boot: a random number drawn at every start.
-    pub boot: u64,
-    /// The operation, numbered by its client within the boot.
+    /// The client's incarnation (protocol.md, section 2.5).
+    pub incarnation: u64,
+    /// The operation, numbered by its client within the incarnation.
     pub op: u64,
     /// Raised each time the operation is fenced and starts over.
     pub attempt: u32,
@@ -619,13 +760,13 @@ pub struct LeaseToken {
     pub sequence: u64,
 }
 
-/// A candidate's round: its boot and a counter.
+/// A candidate's round: its incarnation and a counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct LeaseRound {
-    /// The candidate's boot id.
-    pub boot: u64,
-    /// The round's number within the boot.
+    /// The candidate's incarnation (protocol.md, section 2.5).
+    pub incarnation: u64,
+    /// The round's number within the incarnation.
     pub seq: u64,
 }
 
@@ -1326,6 +1467,7 @@ mod tests {
             service: Some("org.example.a".into()),
             digest: Some("ab".into()),
             listen: Some("quic://127.0.0.1:1".into()),
+            incarnation: Some(3),
             credential: b"secret".to_vec(),
             detail: [("name".to_string(), "a".to_string())].into(),
         }));
@@ -1334,6 +1476,7 @@ mod tests {
             service: None,
             digest: None,
             listen: None,
+            incarnation: None,
             credential: vec![],
             detail: BTreeMap::new(),
         }));
@@ -1362,6 +1505,22 @@ mod tests {
             deadline_ms: 10_000,
             idempotent: true,
             any: true,
+            credential: Some(b"token".to_vec()),
+            credential_ref: Some(2),
+            caller_peer: Some(vec![7; 32]),
+        }));
+        round_trip(Frame::Call(Call {
+            id: 4,
+            function: "greet.echo".into(),
+            args: vec![],
+            callables: vec![],
+            key: None,
+            deadline_ms: 10,
+            idempotent: false,
+            any: false,
+            credential: None,
+            credential_ref: Some(2),
+            caller_peer: None,
         }));
         round_trip(Frame::Reply(Reply {
             id: 3,
@@ -1397,9 +1556,9 @@ mod tests {
             message: StateMessage::MapRepair {
                 delta: vec![MapEntry {
                     key: b"ada".to_vec(),
-                    physical: 1,
-                    logical: 0,
+                    counter: 1,
                     writer: 3,
+                    incarnation: 2,
                     value: None,
                 }],
                 digest: vec![0; 16],
@@ -1419,9 +1578,9 @@ mod tests {
                 id: 4,
                 entries: vec![MapEntry {
                     key: b"room/1".to_vec(),
-                    physical: 1,
-                    logical: 0,
+                    counter: 1,
                     writer: 3,
+                    incarnation: 2,
                     value: Some(vec![1]),
                 }],
                 synced: true,
@@ -1437,7 +1596,7 @@ mod tests {
                 key: vec![],
                 request: RegisterRequest::Store {
                     id: RegisterId {
-                        boot: 0x5eed,
+                        incarnation: 0x5eed,
                         op: 1,
                         attempt: 0,
                     },
@@ -1446,7 +1605,7 @@ mod tests {
                         epoch: 2,
                         sequence: 1,
                         writer: 3,
-                        boot: 0x5eed,
+                        incarnation: 0x5eed,
                         op: 1,
                     },
                     value: Some(vec![1, 2]),
@@ -1458,7 +1617,10 @@ mod tests {
             message: LeaseMessage::Request {
                 voters: vec![1, 2, 3],
                 request: LeaseRequest::Release {
-                    round: LeaseRound { boot: 7, seq: 2 },
+                    round: LeaseRound {
+                        incarnation: 7,
+                        seq: 2,
+                    },
                     token: LeaseToken {
                         epoch: 1,
                         sequence: 4,
@@ -1470,7 +1632,10 @@ mod tests {
         round_trip(Frame::Lease(LeaseFrame {
             name: "leader".into(),
             message: LeaseMessage::Reply(LeaseReply::Refused {
-                round: LeaseRound { boot: 7, seq: 3 },
+                round: LeaseRound {
+                    incarnation: 7,
+                    seq: 3,
+                },
                 refusal: LeaseRefusal::Held { holder: 3 },
                 highest: LeaseToken::default(),
             }),

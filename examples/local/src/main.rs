@@ -31,6 +31,13 @@
 //! holder <worker> <epoch>.<sequence> at <ms>
 //! ```
 //!
+//! With `--trust <issuer public key, hex>`, the worker also checks the
+//! caller credentials that calls present, against a trust set of those
+//! issuers at the revocation epoch `--trust-epoch`, and answers
+//! `jobs.caller`, open to authenticated callers only, with the caller's
+//! subject and groups. The line `epoch <n>` on its standard input raises
+//! the trust set's epoch, which revokes every credential of a lower epoch.
+//!
 //! A worker leaves the group when its standard input closes, on the line
 //! `quit`, or on Ctrl-C. Unix sockets, and so this example, need Linux,
 //! macOS or another Unix.
@@ -77,6 +84,14 @@ struct Args {
     /// `--data`.
     #[arg(long)]
     uid: Option<u32>,
+    /// Check caller credentials signed by this issuer: its Ed25519 public
+    /// key, in hex. Repeat for more issuers.
+    #[arg(long)]
+    trust: Vec<String>,
+    /// The trust set's revocation epoch: credentials of a lower epoch are
+    /// revoked.
+    #[arg(long, default_value_t = 0)]
+    trust_epoch: u64,
 }
 
 #[tokio::main]
@@ -101,8 +116,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::MetadataExt;
     use std::time::Duration;
 
+    use noxerve_runtime::credential::{Policy, TrustSet};
     use noxerve_runtime::{
-        Decision, Event, Functions, LeaseEvent, LeaseOptions, Reply, Role, Value, Worker,
+        Credentials, Decision, Event, Functions, Law, LeaseEvent, LeaseOptions, Reply, Role, Value,
+        Who, Worker,
     };
 
     std::fs::create_dir_all(&args.data)?;
@@ -129,6 +146,34 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(Reply::new(Value::Map(who)))
     });
+    // Who called, as the caller's credential says: for authenticated
+    // callers only.
+    let functions = functions
+        .add_with("jobs.caller", Law::ReadOnly, |req| async move {
+            let caller = req.caller().expect("only authenticated callers get here");
+            Ok(Reply::new(Value::Map(
+                [
+                    ("subject".to_string(), Value::Text(caller.subject.clone())),
+                    (
+                        "groups".to_string(),
+                        Value::List(caller.groups.iter().cloned().map(Value::Text).collect()),
+                    ),
+                ]
+                .into(),
+            )))
+        })
+        .access("jobs.caller", [Who::Authenticated]);
+    let credentials = if args.trust.is_empty() {
+        None
+    } else {
+        let issuers = args
+            .trust
+            .iter()
+            .map(|k| public_key(k))
+            .collect::<Result<Vec<_>, _>>()?;
+        let trust = TrustSet::new(issuers).at_epoch(args.trust_epoch);
+        Some(Credentials::new(trust, Policy::default()))
+    };
     let mut builder = Worker::builder(SERVICE)
         .key_file(args.data.join("worker.key"))
         .data_dir(&args.data)
@@ -156,6 +201,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .functions(functions);
+    if let Some(credentials) = &credentials {
+        builder = builder.credentials(credentials.clone());
+    }
     if let Some(addr) = &args.join {
         builder = builder.join(addr);
     }
@@ -178,7 +226,21 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    wait_for_quit().await;
+    wait_for_quit(|line| {
+        let Some(epoch) = line.strip_prefix("epoch ") else {
+            return;
+        };
+        let (Some(credentials), Ok(epoch)) = (&credentials, epoch.trim().parse()) else {
+            println!("refused: no trust set, or not an epoch");
+            return;
+        };
+        let trust = credentials.trust().at_epoch(epoch);
+        match credentials.set_trust(trust) {
+            Ok(()) => println!("epoch {epoch}"),
+            Err(e) => println!("refused: {e}"),
+        }
+    })
+    .await;
     worker.shutdown().await;
     println!("left the group");
     Ok(())
@@ -192,9 +254,24 @@ fn now_ms() -> u128 {
         .map_or(0, |d| d.as_millis())
 }
 
-/// Completes when standard input closes or says `quit`, or on Ctrl-C.
+/// An Ed25519 public key, from 64 hex digits.
 #[cfg_attr(not(unix), allow(dead_code))]
-async fn wait_for_quit() {
+fn public_key(hex: &str) -> Result<[u8; 32], String> {
+    let bad = || format!("--trust {hex}: not 64 hex digits");
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err(bad());
+    }
+    let mut key = [0; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(key)
+}
+
+/// Completes when standard input closes or says `quit`, or on Ctrl-C.
+/// Every other line goes to `other`.
+#[cfg_attr(not(unix), allow(dead_code))]
+async fn wait_for_quit(mut other: impl FnMut(&str)) {
     use tokio::io::AsyncBufReadExt;
     let stdin = async {
         let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -202,6 +279,7 @@ async fn wait_for_quit() {
             if line.trim() == "quit" {
                 break;
             }
+            other(line.trim());
         }
     };
     tokio::select! {

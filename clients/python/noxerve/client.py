@@ -33,6 +33,8 @@ from .link import UnixLink
 VERSION = 0
 #: How long a call waits for its result by default, in seconds.
 CALL_DEADLINE = 10.0
+# The number a client gives the one caller credential it presents.
+_CREDENTIAL_NUMBER = 1
 #: How much sooner than the worker's deadline a lease holder stops, by default.
 MARGIN = 0.1
 #: How often :meth:`Lease.held` asks the worker again, at most, by default.
@@ -129,9 +131,20 @@ class Client:
     >>> c.call("org.example.jobs", "jobs.whoami")                         # doctest: +SKIP
     """
 
-    def __init__(self, link: UnixLink, credential: bytes = b"", detail: dict | None = None):
+    def __init__(
+        self,
+        link: UnixLink,
+        credential: bytes = b"",
+        detail: dict | None = None,
+        call_credential: bytes | None = None,
+    ):
         self._link = link
         self._lock = threading.Lock()
+        # Held while a call frame is numbered and sent, so that the worker
+        # reads a credential's bytes before any call that names its number.
+        self._sending = threading.Lock()
+        self._call_credential: bytes | None = bytes(call_credential) if call_credential else None
+        self._call_credential_sent = False
         self._next = 0
         self._waiting: dict[int, _Waiter] = {}
         self._watches: dict[int, queue.Queue] = {}
@@ -160,6 +173,7 @@ class Client:
         peer: bytes | None = None,
         credential: bytes = b"",
         detail: dict | None = None,
+        call_credential: bytes | None = None,
         timeout: float = 10.0,
     ) -> Client:
         """Connects to the worker listening on the Unix socket `path`.
@@ -169,6 +183,8 @@ class Client:
         prove that peer ID. `credential` and `detail` go in the hello, for
         the worker's admission decision; the worker also learns this
         process's user, group and process id from the kernel.
+        `call_credential` is the caller credential that calls present, as
+        with :meth:`present`.
 
         Raises :class:`~noxerve.errors.Refused` if the worker does not admit
         this client.
@@ -176,7 +192,7 @@ class Client:
         if key is None:
             key = PeerKey.load_or_create(key_file) if key_file is not None else PeerKey.generate()
         link = UnixLink.connect(path, key, peer, timeout)
-        client = cls(link, credential, detail)
+        client = cls(link, credential, detail, call_credential)
         try:
             # The worker answers only once it has admitted the hello.
             client.functions(deadline=timeout)
@@ -212,6 +228,18 @@ class Client:
         releases a lease it holds for this client."""
         self._link.close()
         self._reader.join(timeout=2.0)
+
+    def present(self, credential: bytes | None) -> None:
+        """Presents `credential`, a caller credential (protocol section 14),
+        with the calls this client makes from now on; ``None`` to present
+        none. Its bytes go with the next call, and later calls name it by
+        number. The worker checks it before the function runs; a refusal
+        raises :class:`~noxerve.errors.CallFailed` with ``denied``."""
+        credential = bytes(credential) if credential else None
+        with self._sending:
+            if credential != self._call_credential:
+                self._call_credential = credential
+                self._call_credential_sent = False
 
     # ----- frames -------------------------------------------------------------
 
@@ -287,7 +315,21 @@ class Client:
                 raise self._error
             self._waiting[body["id"]] = waiter
         try:
-            self._send({kind: body})
+            with self._sending:
+                fresh = False
+                if kind == "call" and self._call_credential is not None:
+                    body["credential-ref"] = _CREDENTIAL_NUMBER
+                    if not self._call_credential_sent:
+                        body["credential"] = self._call_credential
+                        fresh = True
+                try:
+                    self._send({kind: body})
+                except BaseException:
+                    if fresh:
+                        self._call_credential_sent = False
+                    raise
+                if fresh:
+                    self._call_credential_sent = True
         except BaseException:
             with self._lock:
                 self._waiting.pop(body["id"], None)

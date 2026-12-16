@@ -58,11 +58,11 @@ use std::collections::BTreeSet;
 
 use noxerve_placement::{ClusterSalt, View, WorkerId, place};
 
-use crate::{Error, Stamp};
+use crate::{Error, Incarnation, Stamp};
 
-/// Identifies one lifetime of a process's monotonic clock. A restart gives
-/// a new boot id.
-pub type BootId = u64;
+/// Identifies one lifetime of a process's monotonic clock: the process's
+/// [`Incarnation`]. A restart gives a new one.
+pub type BootId = Incarnation;
 
 /// A reading of a monotonic clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,13 +81,13 @@ impl Instant {
 }
 
 /// Names one round of a candidate's requests, so replies can be matched.
-/// The boot id keeps the rounds of a restarted candidate apart from those
-/// of its earlier lifetime.
+/// The incarnation keeps the rounds of a restarted candidate apart from
+/// those of its earlier lifetime.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RoundId {
-    /// The candidate's boot.
-    pub boot: BootId,
-    /// Counts the candidate's rounds within the boot.
+    /// The candidate's incarnation.
+    pub incarnation: Incarnation,
+    /// Counts the candidate's rounds within the incarnation.
     pub seq: u64,
 }
 
@@ -767,6 +767,18 @@ impl LeaseCandidate {
         self.version = self.version.max(version);
     }
 
+    /// How many rounds the candidate has numbered in its incarnation.
+    pub fn rounds(&self) -> u64 {
+        self.next_round
+    }
+
+    /// Numbers the candidate's rounds after `rounds`: for a candidate that
+    /// replaces another of the same incarnation, so that a late reply to a
+    /// round of the one it replaces never matches a round of its own.
+    pub fn resume_rounds(&mut self, rounds: u64) {
+        self.next_round = self.next_round.max(rounds);
+    }
+
     /// The token under which this member may act at `now`, if it holds the
     /// lease. Check it before every action.
     pub fn holding(&self, now: Instant) -> Option<Stamp> {
@@ -828,7 +840,7 @@ impl LeaseCandidate {
     fn next_round_id(&mut self) -> RoundId {
         self.next_round += 1;
         RoundId {
-            boot: self.boot,
+            incarnation: self.boot,
             seq: self.next_round,
         }
     }
@@ -1025,7 +1037,7 @@ impl LeaseCandidate {
                 *next_renew = at + self.config.renew_every;
                 self.next_round += 1;
                 let id = RoundId {
-                    boot: self.boot,
+                    incarnation: self.boot,
                     seq: self.next_round,
                 };
                 *renew = Some(Round::new(id, at));
@@ -1475,7 +1487,10 @@ mod tests {
     }
 
     fn r(seq: u64) -> RoundId {
-        RoundId { boot: 0, seq }
+        RoundId {
+            incarnation: 0,
+            seq,
+        }
     }
 
     fn token(epoch: u64, sequence: u64) -> Stamp {

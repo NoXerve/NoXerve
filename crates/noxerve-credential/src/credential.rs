@@ -16,26 +16,56 @@ pub fn key_id(public_key: &[u8; 32]) -> u32 {
     u32::from_be_bytes([public_key[0], public_key[1], public_key[2], public_key[3]])
 }
 
-/// An issuer's Ed25519 signing key. Its public key goes in the trust set.
-pub struct IssuerKey(PrivateKey);
+/// A revocation epoch as a Datalog integer, which is signed 64-bit: epochs
+/// beyond its range count as its largest value.
+pub(crate) fn epoch_term(epoch: u64) -> i64 {
+    i64::try_from(epoch).unwrap_or(i64::MAX)
+}
 
-impl IssuerKey {
+/// An Ed25519 signing key. The deployment's trust set names each public key
+/// in one role: an issuer key signs credentials (this crate); a publisher
+/// key signs packages, and a revocation key signs package revocation lists
+/// (`noxerve-pkg`). A key is trusted only in the roles it is listed in.
+pub struct SigningKey(PrivateKey);
+
+/// An issuer's signing key. Its public key goes in the trust set.
+pub type IssuerKey = SigningKey;
+
+impl SigningKey {
     /// A fresh key from the operating system's secure random source.
     pub fn generate() -> Self {
-        IssuerKey(PrivateKey::new_with_algorithm(Algorithm::Ed25519))
+        SigningKey(PrivateKey::new_with_algorithm(Algorithm::Ed25519))
     }
 
     /// The key with this 32-byte Ed25519 secret (the RFC 8032 seed).
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        IssuerKey(PrivateKey::from_bytes(seed, Algorithm::Ed25519).expect("32 bytes"))
+        SigningKey(PrivateKey::from_bytes(seed, Algorithm::Ed25519).expect("32 bytes"))
     }
 
     /// Reads an Ed25519 key from a PKCS#8 document in DER form, such as a
     /// peer key file.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
         PrivateKey::from_private_key_der_with_algorithm(der, Algorithm::Ed25519)
-            .map(IssuerKey)
+            .map(SigningKey)
             .map_err(|e| Error::Format(e.to_string()))
+    }
+
+    /// Reads an Ed25519 key from a PKCS#8 document in PEM form
+    /// (`-----BEGIN PRIVATE KEY-----`), as [`SigningKey::to_pkcs8_pem`]
+    /// writes it.
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
+        PrivateKey::from_private_key_pem_with_algorithm(pem, Algorithm::Ed25519)
+            .map(SigningKey)
+            .map_err(|e| Error::Format(e.to_string()))
+    }
+
+    /// The key as a PKCS#8 document in PEM form, for a key file. It holds
+    /// the secret: whoever reads it can sign.
+    pub fn to_pkcs8_pem(&self) -> String {
+        self.0
+            .to_private_key_pem()
+            .expect("an Ed25519 key encodes as PKCS#8")
+            .to_string()
     }
 
     /// The 32-byte Ed25519 public key.
@@ -46,14 +76,40 @@ impl IssuerKey {
             .try_into()
             .expect("an Ed25519 public key is 32 bytes")
     }
+
+    /// The pure Ed25519 signature (RFC 8032, section 5.1.6) of `message`.
+    /// Signatures are deterministic: the same key and message give the same
+    /// bytes.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        let signature = self.0.sign(message).expect("Ed25519 signing does not fail");
+        signature
+            .to_bytes()
+            .try_into()
+            .expect("an Ed25519 signature is 64 bytes")
+    }
 }
 
-impl fmt::Debug for IssuerKey {
+impl fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IssuerKey")
+        f.debug_struct("SigningKey")
             .field("public_key", &Hex(&self.public_key()))
             .finish_non_exhaustive()
     }
+}
+
+/// Whether `signature` is a valid Ed25519 signature of `message` by
+/// `public_key`, under the strict rules: the signature's `S` is below the
+/// group order, and neither the public key nor the signature's `R` is a
+/// point of small order. Such keys and signatures are refused, so that one
+/// signature cannot verify for several messages or keys.
+pub fn verify_signature(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let Ok(key) = biscuit_auth::PublicKey::from_bytes(public_key, Algorithm::Ed25519) else {
+        return false;
+    };
+    let Ok(signature) = biscuit_auth::Signature::from_bytes(signature) else {
+        return false;
+    };
+    key.verify_signature(message, &signature).is_ok()
 }
 
 /// A credential id: the revocation identifier of a credential's last block,
@@ -98,8 +154,9 @@ impl fmt::Debug for Hex<'_> {
 /// restrictions of every block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Restrictions {
-    /// Valid only before this time, in seconds since the Unix epoch.
-    pub expires: Option<u64>,
+    /// Valid only until the trust set's revocation epoch passes this one:
+    /// while the trust set's epoch is at most this.
+    pub epoch: Option<u64>,
     /// Only for requests from these peer IDs (section 2.2 of the protocol).
     pub peers: Option<BTreeSet<[u8; 32]>>,
     /// Only for these actions. `read` allows read-only calls.
@@ -116,9 +173,10 @@ impl Restrictions {
         Self::default()
     }
 
-    /// Valid only before `time`.
-    pub fn expires(mut self, time: u64) -> Self {
-        self.expires = Some(time);
+    /// Valid only while the trust set's revocation epoch is at most
+    /// `epoch`.
+    pub fn epoch(mut self, epoch: u64) -> Self {
+        self.epoch = Some(epoch);
         self
     }
 
@@ -151,12 +209,13 @@ impl Restrictions {
         self.actions([Action::Read])
     }
 
-    /// Whether these restrictions alone let `request` through at `time`
-    /// (the checker's clock less the skew allowance). This is what the
-    /// block's Datalog checks compute; the checker runs those.
-    pub fn permits(&self, request: &crate::Request, time: u64) -> bool {
+    /// Whether these restrictions alone let `request` through under the
+    /// trust set's revocation epoch `epoch`. This is what the block's
+    /// Datalog checks compute; the checker runs those.
+    pub fn permits(&self, request: &crate::Request, epoch: u64) -> bool {
         let full = request.full_name();
-        self.expires.is_none_or(|e| time < e)
+        self.epoch
+            .is_none_or(|e| epoch_term(epoch) <= epoch_term(e))
             && self
                 .peers
                 .as_ref()
@@ -184,22 +243,35 @@ pub struct Claims {
     pub subject: String,
     /// The groups the holder is in.
     pub groups: BTreeSet<String>,
-    /// Valid only before this time, in seconds since the Unix epoch.
-    pub expires: u64,
+    /// The revocation epoch the credential belongs to: it is valid until
+    /// the trust set's epoch passes this one. An issuer gives the trust
+    /// set's current epoch, so that the next raise revokes it.
+    pub epoch: u64,
+    /// When it was issued, in seconds since the Unix epoch, for people
+    /// only: no check reads it.
+    pub issued: Option<u64>,
     /// Further limits.
     pub restrictions: Restrictions,
 }
 
 impl Claims {
-    /// Claims for `subject`, valid before `expires`, with no groups and no
-    /// restrictions.
-    pub fn new(subject: &str, expires: u64) -> Self {
+    /// Claims for `subject`, valid until the trust set's revocation epoch
+    /// passes `epoch`, with no groups and no restrictions.
+    pub fn new(subject: &str, epoch: u64) -> Self {
         Claims {
             subject: subject.to_owned(),
             groups: BTreeSet::new(),
-            expires,
+            epoch,
+            issued: None,
             restrictions: Restrictions::none(),
         }
+    }
+
+    /// The same claims with the date of issue, for people: the credential
+    /// states it as `issued(date)`, and no check reads it.
+    pub fn issued(mut self, time: u64) -> Self {
+        self.issued = Some(time);
+        self
     }
 
     /// The same claims with the holder in these groups.
@@ -245,14 +317,14 @@ impl Code {
         }
     }
 
-    fn expiry(&mut self, time: u64) {
-        let p = self.param(Term::Date(time));
-        self.line(format!("check if time($t), $t < {p}"));
+    fn epoch(&mut self, epoch: u64) {
+        let p = self.param(Term::Integer(epoch_term(epoch)));
+        self.line(format!("check if epoch($e), $e <= {p}"));
     }
 
     fn restrictions(&mut self, r: &Restrictions) {
-        if let Some(time) = r.expires {
-            self.expiry(time);
+        if let Some(epoch) = r.epoch {
+            self.epoch(epoch);
         }
         if let Some(peers) = &r.peers {
             let alts = peers
@@ -344,7 +416,11 @@ impl Credential {
             let g = code.param(Term::Str(g.clone()));
             code.line(format!("group({g})"));
         }
-        code.expiry(claims.expires);
+        if let Some(time) = claims.issued {
+            let t = code.param(Term::Date(time));
+            code.line(format!("issued({t})"));
+        }
+        code.epoch(claims.epoch);
         code.restrictions(&claims.restrictions);
         let token = Biscuit::builder()
             .merge(code.block()?)

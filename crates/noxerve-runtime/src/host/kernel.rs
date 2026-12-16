@@ -14,11 +14,18 @@
 //! link did not open), or when the callee's law for the function, from the
 //! service's description or from the `manage` contract, allows it; at most
 //! [`SENDS`] times in all.
+//!
+//! A call made while the component runs a call for a caller presents that
+//! caller's credential, narrowed to calls, to the service called, and to
+//! this worker's peer ID: the component acts as its caller, never as
+//! itself, and the copy it presents is good for nothing else. A call made
+//! for no caller presents no credential.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use noxerve_credential::{Action, Credential, Restrictions, Target};
 use noxerve_datatype::Value;
 use noxerve_pkg::Law;
 use noxerve_pkg::describe::{Description, Ty, TypeKind};
@@ -27,6 +34,7 @@ use wasmtime::component::Resource;
 use super::bindings::noxerve::platform::{dynamic, manage};
 use super::{SESSION, WitError, WitPayload, WorkerState, arguments};
 use crate::callables::Handle;
+use crate::credentials::Presenting;
 use crate::kernel::{Kernel, ServiceEntry, Source};
 use crate::manage as contract;
 use crate::mesh::{Answer, Link, Mesh};
@@ -36,6 +44,9 @@ use crate::wire::{DESCRIBE, DROP_SESSION, Failure, FailureKind};
 /// calls between the workers of a group (protocol.md, section 9.3).
 const SENDS: usize = 3;
 
+/// The most narrowed copies of its callers' credentials a worker keeps.
+const NARROWED: usize = 256;
+
 /// What a component in kernel mode keeps: where the deployment's services
 /// are, and what they export.
 pub(crate) struct KernelState {
@@ -44,7 +55,13 @@ pub(crate) struct KernelState {
     entries: Option<Vec<ServiceEntry>>,
     /// Service descriptions, by package digest.
     descriptions: HashMap<String, Arc<Description>>,
+    /// The callers' credentials, narrowed for one service (or for the
+    /// service manager, `None`): by credential id and service.
+    narrowed: HashMap<Narrowed, Arc<[u8]>>,
 }
+
+/// A caller's credential id, and the service its copy is narrowed to.
+type Narrowed = (Vec<u8>, Option<String>);
 
 impl KernelState {
     pub(crate) fn new(grant: Kernel) -> Self {
@@ -52,6 +69,7 @@ impl KernelState {
             source: grant.source,
             entries: None,
             descriptions: HashMap::new(),
+            narrowed: HashMap::new(),
         }
     }
 }
@@ -95,7 +113,7 @@ impl Drop for SessionRef {
             rt.spawn(async move {
                 let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
                 let _ = link
-                    .call_any(DROP_SESSION, args, Vec::new(), deadline)
+                    .call_any(DROP_SESSION, args, Vec::new(), None, deadline)
                     .await;
             });
         }
@@ -117,12 +135,14 @@ fn denied() -> WitError {
 /// `unavailable` or `timeout`. Returns the answer, the link that gave it,
 /// and how many times the call was sent. The callables in `handles` go
 /// with the call; they stay there if it was never sent.
+#[allow(clippy::too_many_arguments)]
 async fn send(
     mesh: &Arc<Mesh>,
     addrs: &[String],
     function: &str,
     args: Vec<Value>,
     handles: &mut Option<Vec<Handle>>,
+    presenting: Option<&Presenting>,
     law: Law,
     deadline: Instant,
 ) -> (Answer, Option<Arc<Link>>, usize) {
@@ -162,7 +182,9 @@ async fn send(
             handles.take()
         }
         .unwrap_or_default();
-        let answer = link.call_any(function, args.clone(), these, deadline).await;
+        let answer = link
+            .call_any(function, args.clone(), these, presenting, deadline)
+            .await;
         sent += 1;
         match answer {
             Err(f) if more && f.is_retryable() => last = Err(f),
@@ -283,6 +305,40 @@ impl WorkerState {
         self.kernel.as_mut().ok_or_else(denied)
     }
 
+    /// What a call to `service` (`None`: to the service manager) presents
+    /// for the caller of the call this worker runs: the caller's
+    /// credential, narrowed to calls, to that service, and to this worker's
+    /// peer ID. Nothing for a call made for no caller.
+    fn on_behalf(&mut self, service: Option<&str>) -> Option<Presenting> {
+        let caller = self.caller.clone()?;
+        let me = self.mesh.peer_id();
+        let kernel = self.kernel.as_mut()?;
+        let key = (caller.id.0.clone(), service.map(str::to_owned));
+        if let Some(bytes) = kernel.narrowed.get(&key) {
+            return Some(Presenting {
+                bytes: bytes.clone(),
+                peer: Some(me),
+            });
+        }
+        let mut narrower = Restrictions::none().actions([Action::Call]).peers([me.0]);
+        if let Some(target) = service.and_then(|s| Target::parse(s).ok()) {
+            narrower = narrower.targets([target]);
+        }
+        // A credential that cannot be narrowed (it has as many blocks as a
+        // credential may) goes as it is: still the caller's, never more.
+        let bytes: Arc<[u8]> = Credential::from_bytes(caller.credential())
+            .and_then(|c| c.attenuate(&narrower))
+            .map_or_else(|_| caller.credential().into(), |c| c.to_bytes().into());
+        if kernel.narrowed.len() >= NARROWED {
+            kernel.narrowed.clear();
+        }
+        kernel.narrowed.insert(key, bytes.clone());
+        Some(Presenting {
+            bytes,
+            peer: Some(me),
+        })
+    }
+
     /// Lists the deployment's services again, from the grant's source.
     async fn refresh(&mut self) -> Result<(), WitError> {
         let source = self.kernel()?.source.clone();
@@ -358,6 +414,7 @@ impl WorkerState {
                     DESCRIBE,
                     Vec::new(),
                     &mut None,
+                    None,
                     Law::ReadOnly,
                     deadline,
                 )
@@ -409,12 +466,14 @@ impl WorkerState {
         let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
         let mesh = self.mesh.clone();
         let mut handles = Some(handles);
+        let presenting = self.on_behalf(Some(service));
         let (mut answer, mut link, sent) = send(
             &mesh,
             &entry.addrs,
             function,
             args.clone(),
             &mut handles,
+            presenting.as_ref(),
             law,
             deadline,
         )
@@ -430,6 +489,7 @@ impl WorkerState {
                 function,
                 args,
                 &mut handles,
+                presenting.as_ref(),
                 law,
                 deadline,
             )
@@ -537,7 +597,18 @@ impl WorkerState {
         }
         let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
         let mesh = self.mesh.clone();
-        let (answer, _, _) = send(&mesh, &addrs, function, args, &mut None, law, deadline).await;
+        let presenting = self.on_behalf(None);
+        let (answer, _, _) = send(
+            &mesh,
+            &addrs,
+            function,
+            args,
+            &mut None,
+            presenting.as_ref(),
+            law,
+            deadline,
+        )
+        .await;
         answer.map(|(v, _)| v).map_err(WitError::from)
     }
 
@@ -706,7 +777,10 @@ impl dynamic::HostSession for WorkerState {
         all.extend(args);
         // The session lives on that worker only: one send, whatever the law.
         let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
-        let answer = link.call_any(&function, all, handles, deadline).await;
+        let presenting = self.on_behalf(Some(&service));
+        let answer = link
+            .call_any(&function, all, handles, presenting.as_ref(), deadline)
+            .await;
         Ok(match answer {
             Ok((value, handles)) => self
                 .returned(Called {
@@ -1099,12 +1173,16 @@ mod tests {
         let count = "greet.[method]session.count";
         let at = || vec![Value::Text(format!("{SESSION}{number}"))];
         let deadline = || Instant::now() + crate::mesh::CALL_DEADLINE;
-        assert!(link.call_any(count, at(), vec![], deadline()).await.is_ok());
+        assert!(
+            link.call_any(count, at(), vec![], None, deadline())
+                .await
+                .is_ok()
+        );
         dynamic::HostSession::drop(s, session).await.unwrap();
         let mut closed = false;
         for _ in 0..400 {
             if link
-                .call_any(count, at(), vec![], deadline())
+                .call_any(count, at(), vec![], None, deadline())
                 .await
                 .is_err()
             {
@@ -1114,7 +1192,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert!(closed, "the session stayed open");
-        let again = link.call_any(DROP_SESSION, at(), vec![], deadline()).await;
+        let again = link
+            .call_any(DROP_SESSION, at(), vec![], None, deadline())
+            .await;
         assert_eq!(again.unwrap_err().kind, FailureKind::NotFound);
     }
 
@@ -1207,6 +1287,122 @@ mod tests {
             .unwrap();
         assert_eq!(unpack(s, &mut r).0, text("done"));
         assert_eq!(runs.idempotent.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kernel_call_acts_as_its_caller_with_a_narrowed_credential() {
+        use crate::credentials::{Credentials, checked};
+        use noxerve_credential::{Claims, IssuerKey, TrustSet};
+        use noxerve_pkg::Who;
+
+        const NOTES: &str = "org.example.notes";
+        let issuer = IssuerKey::from_seed(&[8; 32]);
+        let credentials = Credentials::new(
+            TrustSet::new([issuer.public_key()]).at_epoch(2),
+            Default::default(),
+        );
+        // The callee: who called, and the credential it was shown.
+        let shown: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let functions = {
+            let shown = shown.clone();
+            Functions::new()
+                .add_with("notes.who", Law::ReadOnly, move |req| {
+                    let shown = shown.clone();
+                    async move {
+                        let caller = req.caller().expect("only callers with credentials");
+                        shown.lock().unwrap().push(caller.credential().to_vec());
+                        Ok(Reply::new(Value::Text(caller.subject.clone())))
+                    }
+                })
+                .access("*", [Who::Authenticated])
+        };
+        let notes = Worker::builder(NOTES)
+            .credentials(credentials.clone())
+            .admit(|_| Decision::Allow)
+            .functions(functions)
+            .start()
+            .await
+            .unwrap();
+        let directory = Services::new(vec![entry(NOTES, std::slice::from_ref(&notes), &[])]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut console = console(dir.path(), Kernel::new(directory)).await;
+        let me = console.store.data().mesh.peer_id();
+        let s = console.store.data_mut();
+        let call = async |s: &mut WorkerState| {
+            let args = payload(s, vec![]);
+            dynamic::Host::call(s, NOTES.into(), "notes.who".into(), args)
+                .await
+                .unwrap()
+        };
+
+        // Running a call for no caller, the console presents nothing: it
+        // never acts as itself.
+        let r = call(s).await;
+        assert!(matches!(r, Err(WitError::Denied(_))), "{r:?}");
+
+        // Running a call for ada, it acts as ada, twice with one copy.
+        let ada = Credential::issue(&issuer, &Claims::new("ada", 2))
+            .unwrap()
+            .to_bytes();
+        s.caller = Some(checked(
+            &credentials,
+            ada.clone(),
+            CONSOLE,
+            "greet.echo",
+            noxerve_net::PeerId([4; 32]),
+        ));
+        for _ in 0..2 {
+            let mut r = call(s).await.unwrap();
+            assert_eq!(unpack(s, &mut r).0, text("ada"));
+        }
+        let shown = shown.lock().unwrap().clone();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0], shown[1]);
+        // The copy is narrowed: to calls of this service, from this worker.
+        let copy = Credential::from_bytes(&shown[0]).unwrap();
+        assert_eq!(copy.blocks(), 2);
+        let other = noxerve_credential::Request::call(
+            NOTES,
+            "notes.who",
+            noxerve_credential::CallHint::ReadOnly,
+        );
+        assert!(
+            credentials
+                .check(&shown[0], &other.clone().with_peer(me.0))
+                .is_err(),
+            "no policy"
+        );
+        let checker = noxerve_credential::Checker::new(credentials.trust(), Default::default());
+        let authenticate = |request: &noxerve_credential::Request| {
+            checker.authenticate(&shown[0], request).map(|_| ())
+        };
+        assert!(authenticate(&other.clone().with_peer(me.0)).is_ok());
+        assert_eq!(
+            authenticate(&other.clone().with_peer([4; 32]))
+                .unwrap_err()
+                .name(),
+            "peer"
+        );
+        let elsewhere = noxerve_credential::Request::call(
+            HELLO,
+            "greet.echo",
+            noxerve_credential::CallHint::ReadOnly,
+        );
+        assert!(authenticate(&elsewhere.with_peer(me.0)).is_err());
+        assert!(authenticate(&noxerve_credential::Request::manage(NOTES).with_peer(me.0)).is_err());
+
+        // Revoking ada's credential revokes the copy.
+        let mut trust = credentials.trust();
+        trust
+            .revoked
+            .insert(Credential::from_bytes(&ada).unwrap().id());
+        credentials.set_trust(trust).unwrap();
+        let r = call(s).await;
+        assert!(
+            matches!(&r, Err(WitError::Denied(m)) if m.contains("revoked")),
+            "{r:?}"
+        );
+        notes.shutdown().await;
     }
 
     /// The calls a service manager got: function and arguments.
@@ -1406,7 +1602,10 @@ mod tests {
         std::fs::write(src.join("manifest.toml"), HELLO_MANIFEST).unwrap();
         std::fs::write(src.join("service.wasm"), HELLO_WASM).unwrap();
         let package = noxerve_pkg::pack(&src, &dir.path().join("out")).unwrap();
-        let store = crate::packages::PackageStore::new(dir.path());
+        let store = crate::packages::PackageStore::new(
+            dir.path(),
+            crate::packages::InstallPolicy::AllowUnsigned,
+        );
         let (installed, _) = store.install(&package).unwrap();
         // No worker runs it: the description comes from the package alone.
         let directory = Services::new(vec![ServiceEntry {
@@ -1538,7 +1737,10 @@ imports = []
     #[test]
     fn the_package_store_refuses_undeclared_kernel_imports() {
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::packages::PackageStore::new(dir.path());
+        let store = crate::packages::PackageStore::new(
+            dir.path(),
+            crate::packages::InstallPolicy::AllowUnsigned,
+        );
         let shell = component(SHELL_WIT, "shell");
         let package = dir.path().join("shell.nox");
         write_package(

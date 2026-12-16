@@ -43,6 +43,8 @@
 //! * [`info!`], [`warn!`], [`error!`], [`debug!`], [`trace!`]: logging
 //!   through the host;
 //! * [`my_id`], [`peers`], [`place`]: this worker and where things live;
+//! * [`caller`]: who made the call this worker is running, as the
+//!   runtime library checked the caller's credential;
 //! * [`platform`]: the raw `noxerve:platform` bindings of `types`, `group`,
 //!   `state` and `log`. Calls to other workers go through [`Function`]
 //!   handles only, so that each has a deadline and its law;
@@ -70,6 +72,7 @@ mod state;
 pub mod storage;
 
 pub use algebra::{CommutativeMonoid, Lattice, Monoid};
+pub use bindings::noxerve::platform::peer::CallerInfo as Caller;
 pub use call::{Broadcast, Call, Deadline, DeadlineState, Function, HasDeadline, NoDeadline};
 pub use gather::{Gather, Ordered, Reduce, Unordered};
 pub use noxerve_datatype::{CallableIndex, Value};
@@ -152,6 +155,17 @@ pub fn peers() -> Vec<WorkerId> {
 /// worker computes the same answer without communicating.
 pub fn place(key: impl AsRef<[u8]>, k: u32) -> Vec<WorkerId> {
     platform::group::place(key.as_ref(), k)
+}
+
+/// Who made the call this worker is running, as the caller's credential
+/// says: the runtime library checked the credential against the
+/// deployment's trust set, and that the caller may call the function,
+/// before the function ran. `None` for a caller without a credential, in
+/// `start` and `stop`, and in a callable, which needs no credential. The
+/// calls the function makes, to other workers and in kernel mode to other
+/// services, carry the same caller.
+pub fn caller() -> Option<Caller> {
+    bindings::noxerve::platform::peer::caller()
 }
 
 /// Used by the code that [`service!`] and [`laws`] generate. Not a stable

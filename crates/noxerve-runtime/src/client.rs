@@ -156,7 +156,15 @@ pub struct Client {
     next_id: u64,
     hello: Option<Hello>,
     events: VecDeque<LocalLeaseEvent>,
+    /// The caller credential calls present, and whether the worker has
+    /// its bytes, as number [`CREDENTIAL_NUMBER`].
+    credential: Option<Vec<u8>>,
+    credential_sent: bool,
 }
+
+/// The number a client gives the one credential it presents on its
+/// connection.
+const CREDENTIAL_NUMBER: u64 = 1;
 
 impl Client {
     /// Connects to the worker at `addr`, such as `quic://10.0.0.5:43100` or
@@ -195,6 +203,7 @@ impl Client {
             service: None,
             digest: None,
             listen: None,
+            incarnation: None,
             credential,
             detail,
         });
@@ -205,6 +214,8 @@ impl Client {
             next_id: 1,
             hello: None,
             events: VecDeque::new(),
+            credential: None,
+            credential_sent: false,
         })
     }
 
@@ -216,6 +227,18 @@ impl Client {
     /// The service the worker said it runs, once it has answered.
     pub fn service(&self) -> Option<&str> {
         self.hello.as_ref().and_then(|h| h.service.as_deref())
+    }
+
+    /// Presents `credential`, a caller credential (docs/protocol.md,
+    /// section 14), with the calls this client makes from now on; `None`
+    /// to present none. Its bytes go with the next call, and the calls
+    /// after it name it by number. The worker checks it before a function
+    /// runs, and the function sees who called.
+    pub fn present(&mut self, credential: Option<Vec<u8>>) {
+        if self.credential != credential {
+            self.credential = credential;
+            self.credential_sent = false;
+        }
     }
 
     /// Calls `function` with `args` and waits for its result.
@@ -248,7 +271,11 @@ impl Client {
             deadline_ms: millis(options.deadline),
             idempotent: options.idempotent,
             any: options.any,
+            credential: self.credential.clone().filter(|_| !self.credential_sent),
+            credential_ref: self.credential.as_ref().map(|_| CREDENTIAL_NUMBER),
+            caller_peer: None,
         });
+        self.credential_sent = self.credential.is_some();
         self.request(id, &frame, options.deadline).await
     }
 

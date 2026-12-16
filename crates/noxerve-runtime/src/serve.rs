@@ -196,6 +196,8 @@ pub(crate) enum Job {
         /// What the kernel says about the caller's process, if it is a
         /// client connected to this worker over a Unix socket.
         local: Option<noxerve_net::LocalPeer>,
+        /// Who made the call, as its credential says.
+        caller: Option<std::sync::Arc<crate::credentials::Caller>>,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },

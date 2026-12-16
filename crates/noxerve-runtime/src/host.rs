@@ -253,6 +253,8 @@ pub(crate) struct WorkerState {
     declared: BTreeMap<String, StateKind>,
     /// What the kernel interfaces keep, in kernel mode only.
     kernel: Option<kernel::KernelState>,
+    /// Who made the call the worker is running, as its credential says.
+    caller: Option<Arc<crate::credentials::Caller>>,
 }
 
 impl WasiView for WorkerState {
@@ -413,7 +415,10 @@ impl WorkerState {
                 &function,
                 &args,
                 handles,
-                crate::mesh::Origin::default(),
+                crate::mesh::Origin {
+                    caller: self.caller.clone(),
+                    ..Default::default()
+                },
                 deadline,
                 false,
             )
@@ -442,7 +447,10 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(Err(e)),
         };
-        let answer = self.mesh.peer_call(target, &function, args, handles).await;
+        let answer = self
+            .mesh
+            .peer_call(target, &function, args, handles, self.caller.as_deref())
+            .await;
         self.answer(answer)
     }
 
@@ -488,12 +496,24 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
-        let answers = self.mesh.broadcast(&function, args, handles).await;
+        let answers = self
+            .mesh
+            .broadcast(&function, args, handles, self.caller.clone())
+            .await;
         let mut out = Vec::with_capacity(answers.len());
         for (w, answer) in answers {
             out.push((w, self.answer(answer)?));
         }
         Ok(out)
+    }
+
+    async fn caller(&mut self) -> wasmtime::Result<Option<peer::CallerInfo>> {
+        Ok(self.caller.as_deref().map(|c| peer::CallerInfo {
+            subject: c.subject.clone(),
+            groups: c.groups.clone(),
+            credential_id: c.id.0.clone(),
+            issuer: c.issuer.to_vec(),
+        }))
     }
 }
 
@@ -658,6 +678,7 @@ impl Hosted {
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
             kernel: config.kernel.map(kernel::KernelState::new),
+            caller: None,
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -738,13 +759,16 @@ impl Hosted {
                 args,
                 handles,
                 sessions,
+                caller,
                 reply,
                 ..
             } => {
+                self.store.data_mut().caller = caller;
                 let answer = match self.call_with(&function, args, handles, sessions).await {
                     Ok(r) => Ok((r.value, r.callables)),
                     Err(e) => Err(e.failure()),
                 };
+                self.store.data_mut().caller = None;
                 let _ = reply.send(answer);
             }
             Job::Invoke {
@@ -907,6 +931,32 @@ impl Hosted {
             }
         }
         out
+    }
+
+    /// Who may call each function [`Hosted::functions`] lists, from the
+    /// manifest's `[access]`, under both names a call may use, with the
+    /// name the deployment's policy knows it by (`greet.echo`).
+    pub(crate) fn access(&self) -> crate::credentials::Access {
+        let engine = self.store.engine();
+        let mut out = Vec::new();
+        for (name, export) in self.component.component_type().exports(engine) {
+            if !self.manifest.interfaces.exports.iter().any(|e| e == name) {
+                continue;
+            }
+            if let ComponentItem::ComponentInstance(instance) = export.ty {
+                let short = short_name(name);
+                for (function, item) in instance.exports(engine) {
+                    if matches!(item.ty, ComponentItem::ComponentFunc(_)) {
+                        let who = self.manifest.access_of(Some(name), function);
+                        let policy_name = format!("{short}.{function}");
+                        out.push((policy_name.clone(), policy_name.clone(), who.clone()));
+                        out.push((format!("{name}.{function}"), policy_name, who));
+                    }
+                }
+            }
+        }
+        let default = self.manifest.access_of(None, "");
+        crate::credentials::Access::new(out, default)
     }
 
     /// The functions [`Hosted::functions`] lists that take or return a
@@ -1334,11 +1384,13 @@ mod tests {
             detail: Default::default(),
             announced: Default::default(),
             admit: Arc::new(|_| crate::Decision::Allow),
+            credentials: None,
             relay_limits: Default::default(),
             events: Events {
                 channel: tokio::sync::broadcast::channel(16).0,
                 callback: None,
             },
+            incarnation: 1,
         });
         let config = HostedConfig {
             mesh,
@@ -1353,6 +1405,72 @@ mod tests {
     async fn hello(root: &Path) -> Hosted {
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
         spawn_with(root, manifest, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{HELLO_MANIFEST}\n[access]\n\"*\" = [\"authenticated\"]\n\
+             \"example:hello/greet@0.1.0#echo\" = [\"anyone\"]\n"
+        );
+        let manifest = Manifest::parse(&text).unwrap();
+        let mut w = spawn_with(dir.path(), manifest, None).await.unwrap();
+        let access = w.access();
+        let anyone = |f: &str| {
+            crate::credentials::admit_call(
+                None,
+                &access,
+                crate::credentials::Asked {
+                    service: "org.noxerve.example.hello",
+                    function: f,
+                    law: Law::ReadOnly,
+                    held: None,
+                    peer: noxerve_net::PeerId([1; 32]),
+                    from_group: false,
+                },
+            )
+            .is_ok()
+        };
+        assert!(anyone("greet.echo"));
+        assert!(anyone("example:hello/greet@0.1.0.echo"));
+        assert!(!anyone("greet.whoami"));
+        assert!(!anyone("example:hello/greet@0.1.0.seen"));
+
+        // `peer.caller`, as the guest reads it while it runs a call.
+        let state = w.store.data_mut();
+        assert!(peer::Host::caller(state).await.unwrap().is_none());
+        let issuer = noxerve_credential::IssuerKey::from_seed(&[5; 32]);
+        let credentials = crate::Credentials::new(
+            noxerve_credential::TrustSet::new([issuer.public_key()]),
+            Default::default(),
+        );
+        let bytes = noxerve_credential::Credential::issue(
+            &issuer,
+            &noxerve_credential::Claims::new("ada", 0).groups(["ops"]),
+        )
+        .unwrap()
+        .to_bytes();
+        let held = Arc::new(crate::credentials::Held::new(bytes));
+        let caller = crate::credentials::admit_call(
+            Some(&credentials),
+            &access,
+            crate::credentials::Asked {
+                service: "org.noxerve.example.hello",
+                function: "greet.whoami",
+                law: Law::ReadOnly,
+                held: Some(held),
+                peer: noxerve_net::PeerId([1; 32]),
+                from_group: false,
+            },
+        )
+        .unwrap();
+        state.caller = caller;
+        let seen = peer::Host::caller(state).await.unwrap().unwrap();
+        assert_eq!(seen.subject, "ada");
+        assert_eq!(seen.groups, ["ops"]);
+        assert_eq!(seen.issuer, issuer.public_key());
+        assert_eq!(seen.credential_id.len(), 64);
     }
 
     #[test]

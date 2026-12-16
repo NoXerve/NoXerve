@@ -1751,6 +1751,7 @@ name = "noxerve-pkg"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-credential",
  "noxerve-datatype",
  "serde",
  "serde_json",
@@ -1790,12 +1791,14 @@ dependencies = [
  "async-trait",
  "bytes",
  "ciborium",
+ "noxerve-credential",
  "noxerve-datatype",
  "noxerve-membership",
  "noxerve-net",
  "noxerve-pkg",
  "noxerve-placement",
  "noxerve-replication",
+ "ring",
  "serde",
  "serde_json",
  "tar",

@@ -489,12 +489,14 @@ impl Mesh {
     /// If the link is relayed and a relay fails during the call, a
     /// function whose law allows it (`repeat`) is called again through the
     /// next relay; a `once` function is not.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_member(
         self: &Arc<Self>,
         target: WorkerId,
         function: &str,
         args: Vec<Value>,
         handles: Vec<Handle>,
+        presenting: Option<&crate::credentials::Presenting>,
         deadline: Instant,
         repeat: bool,
     ) -> Answer {
@@ -520,7 +522,15 @@ impl Mesh {
             }
             .unwrap_or_default();
             let answer = link
-                .call(function, args.clone(), these, None, deadline, repeat)
+                .call(
+                    function,
+                    args.clone(),
+                    these,
+                    None,
+                    presenting,
+                    deadline,
+                    repeat,
+                )
                 .await;
             match answer {
                 Err(f)
@@ -2057,6 +2067,7 @@ mod tests {
             service: None,
             digest: None,
             listen: None,
+            incarnation: None,
             credential: vec![],
             detail: BTreeMap::new(),
         }))
