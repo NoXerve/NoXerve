@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map` and `register` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Carrying those messages between workers is the runtime's job and is not wired yet; see [roadmap.md](roadmap.md).
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. Carrying those messages between workers is the runtime's job and is not wired yet; see [roadmap.md](roadmap.md).
 
 ## Declaring state
 
@@ -22,23 +22,26 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | Kind | Ladder rung | Consistency | Tolerates, of `n` replicas | Status |
 |---|---|---|---|---|
 | `map` | 2: coordination-free | each entry converges; last writer wins per key | `n − 1` (one live replica is enough) | built (replica state machine) |
+| `log` | 2: coordination-free | each writer's log converges; every replica folds the logs in the same order | `n − 1` | built (replica state machine) |
 | `register` | 3: leaderless quorum | linearizable reads and writes | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
+| `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines) |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
 | `set` | 2: coordination-free | converges (add and remove both kept correctly) | `n − 1` | planned |
 | `lock` | 4: leaderless consensus | mutual exclusion with fencing tokens | `⌊(n − 1) / 2⌋` | planned |
 | `queue` | 4: leaderless consensus | one agreed FIFO order | `⌊(n − 1) / 2⌋` | planned |
 
-All six kinds are accepted by the manifest parser today. The WIT has one `store` resource, used by `map` and `register`; counters, sets, locks and queues will get resources of their own.
+The manifest parser accepts `map`, `register`, `counter`, `set`, `lock` and `queue` today; `log` and `lease` are not yet accepted there. The WIT has one `store` resource, used by `map` and `register`; the other kinds will get resources of their own.
 
 The table is also in code, in the `ladder` module:
 
 ```rust
 pub enum Rung { Computed = 1, CoordinationFree = 2, LeaderlessQuorum = 3, LeaderlessConsensus = 4 }
-pub enum StateKind { Map, Register, Counter, Set, Lock, Queue }
+pub enum StateKind { Map, Register, Lease, Log, Counter, Set, Lock, Queue }
 
 StateKind::from_name("register")?.rung();          // Rung::LeaderlessQuorum
 Rung::LeaderlessQuorum.needs_majority();           // true
 Rung::LeaderlessQuorum.tolerated_failures(5);      // 2
+StateKind::from_name("lease")?.rung();             // Rung::LeaderlessQuorum
 StateKind::Lock.is_built();                        // false
 ```
 
@@ -77,6 +80,24 @@ If the digests are equal, B does not answer. A digest needs nothing remembered a
 **Removals and tombstones.** `remove` writes a **tombstone**: an entry with a tag and no value. It wins over older writes to the key that arrive later, exactly as a value would. Tombstones are kept for good. Dropping one is safe only once no replica can still deliver an older write for that key, and knowing that needs every replica of the set to confirm it has merged the tombstone. That is agreement among all replicas, which a coordination-free map neither has nor may wait for. A tombstone costs its key and its tag; it holds no value.
 
 **Failures.** A `map` keeps working with one live replica, and on every side of a partition: `f = n − 1`. Replicas merge when they can reach each other again. The price is that of two concurrent writes to the same key, only one is kept. Use it for data where that is acceptable: presence, caches, settings, indexes that can be rebuilt.
+
+## `log`: coordination-free
+
+Code: [`log`](../crates/noxerve-replication/src/log.rs).
+
+A `log` is one append-only log per writer. A worker appends only to its own log, so writers never contend and an append never waits for anyone. Each entry carries its writer, a sequence number (1, 2, 3 and so on, per writer), the writer's HLC timestamp and opaque payload bytes.
+
+**Deltas.** An append returns a delta holding the new entry, which the runtime sends to the other replicas. A replica that receives an entry past a gap in a writer's log asks the sender for the missing entries with a `Pull`.
+
+**Anti-entropy.** A replica's **high-water mark** for a writer is the largest sequence number up to which it holds every entry of that writer. Its digest is the list of its marks, one per writer. Two replicas exchange digests and send each other the entries above the other's marks, as `map` replicas do with buckets.
+
+**The fold.** A reader takes each writer's entries up to its high-water mark and merges them by (time, writer, sequence). The order depends only on which entries are held, never on the order they arrived in, so every replica with the same digest folds the same sequence. A writer's times grow with its sequence numbers, so the fold keeps each writer's own order. An entry appended after its writer received another entry has a larger time, so the fold also keeps that order. Entries beyond a gap are kept but not folded until the gap is filled, so a reader never sees a writer's entry without the ones before it.
+
+**Writers.** A writer must not reuse a sequence number: its own log must survive a restart, or the writer must come back under a new id.
+
+**Failures.** Like a `map`, a `log` keeps working with one live replica and on every side of a partition: `f = n − 1`. Nothing is ever lost to a conflict, because no two writers write the same entry.
+
+**Truncation.** Every entry is kept. Compaction (a snapshot plus a compaction point per writer) is planned; see [Planned](#planned).
 
 ## `register`: leaderless quorum
 
@@ -118,9 +139,51 @@ sequenceDiagram
 
 **Failures.** An operation completes as long as a quorum is up and messages eventually get through. With majority quorums that is `f = ⌊(n − 1) / 2⌋` failed replicas: one of three, two of five. With fewer replicas up, operations wait; they never return a wrong value.
 
+## `lease`: leaderless quorum
+
+Code: [`lease`](../crates/noxerve-replication/src/lease.rs).
+
+A `lease` lets at most one member act at a time. It is held by a majority of a fixed set of **voters**; the members that may hold it are **candidates**. There is no leader among the voters, and a candidate needs no other candidate's help.
+
+**Succession.** Candidates are ordered by placement (`succession`, a rendezvous ranking of the view). A candidate of rank `r` waits `r × step` before each attempt, so the preferred live candidate asks first and wins without a race. When an earlier candidate comes back while a later one holds the lease, the voters' refusals name the holder; the earlier candidate tells the holder it is back (`Back`), and the holder hands the lease over to it.
+
+**Grant.** An attempt starts with a pre-vote: the candidate asks every voter whether it would grant now. A pre-vote changes nothing on a voter, so a candidate that cannot win disturbs nobody. With a majority of yes answers, the candidate asks for the grant under a new **fencing token**, a `Stamp` larger than every stamp it saw in the answers. A voter grants if it has no live promise to another member, no live reservation for another member, has not restarted within one lease period, and the candidate's state version is not behind its own; the token must be newer than any it has granted. A voter that grants promises the lease to the candidate for `lease`, counted on its own clock from when the request arrived.
+
+**The holder stops first.** The holder's deadline is `lease − margin`, counted on its own monotonic clock from the *start* of the round that granted or last renewed the lease. Every voter of that round received the request after the round started, so its promise outlasts the holder's deadline, as long as clock rates do not drift apart too far: with rates within `±ρ` of real time, the condition is `ρ ≤ margin / (2 × lease − margin)` (`LeaseConfig::max_drift_ppm`). For a lease of 1 s and a margin of 50 ms, that is 2.56%. The holder renews in a new round every `renew_every`, and stops at once if a voter refuses a renewal.
+
+**Voters stay honest.** A voter's newest granted token, its holder and the state version are durable: the runtime stores them before replying. Its promises are not: a voter that restarts (a new boot id on its clock) refuses every new grant for one lease period, until every promise it might have made has expired. It still accepts renewals from the holder it last voted for, which promise nothing to anyone new.
+
+**Planned handover.** The holder stops acting, then asks the voters to drop its lease and reserve it for a named successor. A voter that holds a reservation grants only to that successor, at once and without waiting for an expiry. Once a majority has reserved it, the former holder tells the successor to ask (`TakeOver`). There is no overlap, because the holder stopped before any voter could grant, and no gap, because the successor need not wait. Releasing without a successor works the same way.
+
+**Fencing at the sink.** Effects outside the group carry the holder's token and an id derived from the request they answer. The receiver keeps a `SinkFence`: it takes each id at most once and refuses tokens older than the newest it has seen. A new holder redoes what the old one left unanswered, and nothing happens twice.
+
+```mermaid
+sequenceDiagram
+    participant A as Candidate A (rank 0)
+    participant V as Voters (a majority)
+    participant B as Candidate B (rank 1)
+    A->>V: PreVote
+    V-->>A: would grant; newest token (1, 4)
+    Note over A: round starts at t0
+    A->>V: Grant (1, 5)
+    V-->>A: Granted
+    Note over A: holds until t0 + lease − margin
+    A->>V: Renew (1, 5), round starts at t1
+    V-->>A: Granted
+    Note over A: holds until t1 + lease − margin
+    Note over A: stops acting
+    A->>V: Release (1, 5), successor B
+    V-->>A: Released (reserved for B)
+    A->>B: TakeOver
+    B->>V: PreVote, then Grant (1, 6)
+    V-->>B: Granted
+```
+
+**Failures.** A lease can be granted and renewed while a majority of voters is up and reachable: `f = ⌊(n − 1) / 2⌋`. Without a majority, the holder stops at its deadline and nobody else is granted the lease. A holder that crashes loses the lease when its voters' promises expire.
+
 ## Messages (provisional)
 
-These are the messages the state machines exchange today. They are provisional: the wire format and its versioning will be fixed by the protocol specification.
+These are the messages the state machines exchange today. They are provisional: the wire format and its versioning will be fixed by the protocol specification. The fields and rules of the `log` and `lease` messages are in [protocol.md, sections 7.5 and 7.6](protocol.md#75-leases-version-0-provisional).
 
 `map` (`MapMessage`), between any two replicas:
 
@@ -139,6 +202,31 @@ These are the messages the state machines exchange today. They are provisional: 
 
 `Fenced` carries the replica's epoch. A request id is the client's operation number and attempt; replies to other requests, to an earlier phase or from replicas outside the set are ignored.
 
+`log` (`LogMessage`), between any two replicas:
+
+| Message | Carries | Answer |
+|---|---|---|
+| `Delta` | entries to merge | `Pull` if they leave a gap, else none |
+| `Pull` | ranges of sequence numbers, per writer | `Delta` with the entries held in them, or none |
+| `Digest` | the sender's high-water marks | `Repair`, or none if there is nothing to exchange |
+| `Repair` | the entries above the asker's marks, and the answerer's marks | `Delta` with what the answerer lacks, or none |
+
+`lease`, from a candidate to a voter (`LeaseRequest`) and back (`LeaseReply`), and between candidates (`PeerMessage`):
+
+| Request | Carries | Reply |
+|---|---|---|
+| `PreVote` | round, state version | `PreVote`: would grant, or why not; the newest token granted |
+| `Grant` | round, new token, state version | `Granted`, or `Refused` with a reason and the newest token |
+| `Renew` | round, token, state version | `Granted`, or `Refused` |
+| `Release` | round, token, successor if any | `Released`, or `Refused` |
+
+| Peer message | Carries | Effect |
+|---|---|---|
+| `Back` | rank, state version | the holder hands the lease over if the sender ranks earlier and is not behind |
+| `TakeOver` | the former holder's token | the successor asks for the lease at once |
+
+A round is the candidate's boot id and a counter, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Restarting`, `Behind`, `Held`, `Reserved`, `Stale` and `Superseded`.
+
 ## Building blocks
 
 ### `Stamp`: ordering and fencing
@@ -154,7 +242,7 @@ replica.apply(writer, Stamp { epoch: 2, sequence: 0 }, value)?;   // accepted
 replica.apply(other, Stamp { epoch: 1, sequence: 50 }, v)?;       // Err(Stale): fenced
 ```
 
-For locks and leases, the epoch is the fencing token. `freshest` picks the value with the highest stamp from a set of replies.
+For a lease, the whole stamp is the fencing token: its epoch is the epoch of the view the grant was made in, and its sequence grows with every grant, as with register tags. `freshest` picks the value with the highest stamp from a set of replies.
 
 ### `Quorum`: sizes that overlap
 
@@ -170,15 +258,20 @@ Two rules are enforced: writes need a majority (`2w > n`), and reads overlap wri
 ## How it is tested
 
 - **`map`:** property tests (proptest) check that merge is commutative, associative and idempotent; that the incremental digest equals one computed from scratch; that the delta for a peer's digest brings that peer up to the merged state; and that replicas converge after any mix of lost, duplicated and reordered deltas followed by anti-entropy.
+- **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
+- **`lease`:** unit tests for every rule above. A property test sends a voter random pre-votes, grants, renewals and releases, with restarts and waits in between, and checks that it never promises the lease to a member while its promise to another is live, never lowers its token or version, and changes nothing on a pre-vote. A deterministic simulation runs 3 or 5 voters and 2 or 4 candidates for 120 simulated seconds per run (60 seeded runs) with a lease of 1 s and a margin of 50 ms: 10% message loss, 3% duplication, per-link delays of 0.2 to 5 ms or, on 30% of links, 20 to 150 ms, 3% of messages delayed up to 400 ms, members and links cut off for 0.3 to 3 s, crashes about every 15 s per member with 1 ms to 3 s of downtime, clock rates within ±2% of real time that change at every restart, and holders that hand over or release at random. The checker works in real time, which no member can read: no two tenures may overlap, tokens must grow from tenure to tenure, and every moment a candidate says it holds the lease must fall in its tenure. The same simulation with a margin too small for the drift (0.5% against ±8%) finds overlaps.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers (a Wing and Gong search). With a majority down, no operation completes.
 
 ## Planned
 
-- **Wiring into the runtime:** carrying `map` and `register` messages between workers, timers for `resend`, deadlines, and anti-entropy scheduling over the replica set.
+- **Wiring into the runtime:** carrying `map`, `log`, `register` and `lease` messages between workers, timers for `resend` and lease ticks, deadlines, storing a lease voter's durable state, and anti-entropy scheduling over the replica set.
+- **`log` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
+- **`log` compaction:** a snapshot plus a compaction point per writer. Compacting needs a cut that no writer can still append below, and knowing that needs every writer to confirm it, as dropping a `map` tombstone does; a lease holder can choose the cut.
+- **Bounded memory in the `SinkFence`:** today it keeps every effect id it has taken.
 - **Rung 4, leaderless consensus,** for `lock` and `queue`. A leaderless protocol (EPaxos or CASPaxos are candidates) lets any replica propose. A replica that recently succeeded may skip a round as a speed-up, but no replica is required. Every lock grant carries a fencing token: an epoch that increases with each grant. A resource refuses a request whose token is older than one it has already seen, so a holder that was paused and lost its lock cannot act on it.
 - **`counter` and `set`,** coordination-free like `map`.
-- **Moving a register to a new replica set** when the view changes, with its value carried over; today a register's replica set is fixed and the epoch only fences clients.
+- **Moving a register or a lease to a new replica set** when the view changes, with its value carried over; today the replica set and the lease's voters are fixed, and the epoch only fences clients and orders tokens.
 - **Finer digests for large maps:** a tree of buckets, so a sync sends only the entries that differ.
 - **The protocol specification,** which fixes the messages above.
 
-References: Gifford's weighted voting (1979), ABD (Attiya, Bar-Noy and Dolev, 1995), linearizability checking (Wing and Gong, 1993; Lowe, 2017), CRDTs (Shapiro et al., 2011), delta-state CRDTs (Almeida, Shoker and Baquero, 2018), hybrid logical clocks (Kulkarni et al., 2014), Dynamo anti-entropy (2007), EPaxos (2013), CASPaxos (2018), fencing tokens (Kleppmann, 2016).
+References: Gifford's weighted voting (1979), leases (Gray and Cheriton, 1989), pre-vote (Ongaro, 2014), ABD (Attiya, Bar-Noy and Dolev, 1995), linearizability checking (Wing and Gong, 1993; Lowe, 2017), CRDTs (Shapiro et al., 2011), delta-state CRDTs (Almeida, Shoker and Baquero, 2018), hybrid logical clocks (Kulkarni et al., 2014), Dynamo anti-entropy (2007), EPaxos (2013), CASPaxos (2018), fencing tokens (Kleppmann, 2016).

@@ -3,7 +3,11 @@
 //!
 //! - [`map`]: coordination-free. A delta-state CRDT map, last writer wins
 //!   per key by hybrid logical clock ([`hlc`]).
+//! - [`log`]: coordination-free. One append-only log per writer, folded by
+//!   readers in one deterministic order.
 //! - [`register`]: leaderless quorum. A multi-writer atomic register (ABD).
+//! - [`lease`]: leaderless quorum. A lease held by a majority of voters,
+//!   with fencing tokens, succession by placement and planned handover.
 //!
 //! Every replica is a plain state machine that takes messages and returns
 //! messages. Nothing here opens a socket, spawns a task or reads a clock;
@@ -17,6 +21,8 @@
 
 pub mod hlc;
 pub mod ladder;
+pub mod lease;
+pub mod log;
 pub mod map;
 pub mod register;
 
@@ -67,6 +73,23 @@ pub enum Error {
         replicas: usize,
         /// The quorum's replica count.
         n: usize,
+    },
+    /// A lease needs at least one voter.
+    #[error("a lease needs at least one voter")]
+    NoVoters,
+    /// Lease timing that cannot work: the margin must be positive and
+    /// shorter than the lease, and renewal rounds must start more often
+    /// than the holder's deadline (`lease − margin`).
+    #[error(
+        "lease {lease}, margin {margin}, renewal every {renew_every}: need 0 < margin < lease and 0 < renewal < lease − margin"
+    )]
+    LeaseTiming {
+        /// The lease period.
+        lease: u64,
+        /// The holder's margin.
+        margin: u64,
+        /// The time between renewal rounds.
+        renew_every: u64,
     },
     /// The write is older than what this replica already holds.
     #[error("stale write {got:?}, replica is at {current:?}")]

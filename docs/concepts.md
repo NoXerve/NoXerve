@@ -36,7 +36,7 @@
 
 **Peer call.** A call from a worker to another worker of the same service (`peer.call`), or to all of them (`peer.broadcast`).
 
-**State.** A replicated object declared in the manifest under `[state.<name>]` and opened in code by that name. Its `kind` (`map`, `register`, later `counter`, `set`, `lock`, `queue`) picks the weakest coordination that is correct for it. Values may contain callables. See [replication.md](replication.md).
+**State.** A replicated object declared in the manifest under `[state.<name>]` and opened in code by that name. Its `kind` (`map`, `log`, `register`, `lease`, later `counter`, `set`, `lock`, `queue`) picks the weakest coordination that is correct for it. Values may contain callables. See [replication.md](replication.md).
 
 **Coordination ladder.** The four forms of agreement, weakest first: computed, coordination-free (CRDTs), leaderless quorum, leaderless consensus. NoXerve always uses the weakest that is correct. See [zero-center.md](zero-center.md).
 
@@ -46,7 +46,7 @@
 
 **View.** The list of members (peer IDs) at a given **epoch** (version). Every deterministic computation (placement, replica sets) takes a view as input. Views spread by gossip; two workers may briefly hold different views and can tell from the epoch. See [placement.md](placement.md).
 
-**Fencing token.** An epoch carried by every lease and lock. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
+**Fencing token.** A stamp carried by every lease and lock, larger for every grant. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
 
 **Capability.** Something a service is allowed to do, declared in its manifest. Calling another service is declared by importing its interface; files only in the fixed spaces declared under `[storage]` (`/data`, `/cache`, read-only `/assets`); reaching outside destinations, spawning processes and administration (`admin`) are `[capabilities]`. Everything undeclared is denied.
 

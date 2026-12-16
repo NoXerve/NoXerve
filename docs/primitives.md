@@ -19,7 +19,7 @@ Every primitive and pattern is described the same way:
 |---|---|---|
 | Primitive, layer 0 | [Call](#call), [stream](#stream), [event](#event) | calls built within a worker process; streams and events planned |
 | Primitive, layer 1 | [Peer call](#peer-call) | in the WIT; routing between workers planned |
-| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lease and queue](#lease-and-queue) | group and state kinds `map` and `register` in progress; broadcast trees and repair built, not yet wired to links; lock and queue planned |
+| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lease and queue](#lease-and-queue) | group and state kinds `map`, `log`, `register` and `lease` in progress (built as sans-IO state machines, not yet wired to links); broadcast trees and repair built, not yet wired to links; lock and queue planned |
 | Primitive, layer 3 | [Computed choice](#computed-choice), [spawn](#spawn) | computed choice built; spawn planned |
 | Pattern | [Pool](#pool), [room](#room) | planned |
 
@@ -140,11 +140,10 @@ The cost of the safety net is control messages: about 11 digests per member per 
 ### Shared state
 
 - **Use it when:** members must see the same data.
-- **Limits:** a `map` merges concurrent writes, last writer wins per key; a `register` needs a majority of its replicas up.
+- **Limits:** a `map` merges concurrent writes, last writer wins per key; a `log` keeps every entry until compaction, which is planned; a `register` needs a majority of its replicas up.
 - **Properties:** declared in the manifest and opened by name; values may hold callables; no owner, no leader.
 - **Terms:** *state kind*, *replica*, *stamp* (an epoch and a sequence number that fence old writers).
-- **How it works:** see [replication.md](replication.md). `map` is coordination-free; `register` is a leaderless quorum (ABD). Planned kinds:
-  - `log`: one append-only log per writer; readers fold all writers' logs in an order-independent way, so no two writers ever contend;
+- **How it works:** see [replication.md](replication.md). `map` is coordination-free; `register` is a leaderless quorum (ABD); `log` is coordination-free: one append-only log per writer, and readers fold all writers' logs by (time, writer, sequence), an order that does not depend on how entries arrived, so no two writers ever contend. `map`, `register` and `log` are built as sans-IO state machines, not yet wired to links. Planned kind:
   - `blob`: large immutable objects addressed by their hash, replicated by placement.
 - **Typed, labelled, observable (planned):** a state declaration can name a WIT record type as its schema and a validator function that runs before each write commits; each record can carry an access label, checked against the caller's credential on every read; and members can subscribe to changes as events. NoXerve checks types and labels, never what records mean.
 
@@ -154,9 +153,9 @@ The cost of the safety net is control messages: about 11 digests per member per 
 - **Limits:** the most expensive rung: several message rounds per operation; needs a majority.
 - **Properties:** safe under any minority of failures; a holder that dies loses the lease when it expires; fenced by stamps, so a slow former holder cannot act.
 - **Terms:** *lease*, *holder*, *fencing token*, *succession order*.
-- **How it works:** state kinds `lease` and `queue` on leaderless quorums (planned). A lease follows these rules:
+- **How it works:** state kinds `lease` and `queue` on leaderless quorums. `lease` is built as a sans-IO state machine, not yet wired to links (see [replication.md](replication.md#lease-leaderless-quorum)); `queue` is planned. A lease follows these rules:
   - **Succession.** Candidates are ordered by placement. Each waits its rank times a step before asking, so the preferred member wins without a race, and a holder yields to a member earlier in the order once it is back.
-  - **The holder stops first.** The holder's own deadline is shorter than the lease, measured from the start of each renewal round on a monotonic clock, so it stops acting before any voter could grant the lease to someone else.
+  - **The holder stops first.** The holder's own deadline is shorter than the lease by a margin, measured from the start of each renewal round on a monotonic clock, so it stops acting before any voter could grant the lease to someone else. This holds while clock rates stay within `±margin / (2 × lease − margin)` of real time.
   - **Voters stay honest.** A voter that restarts refuses grants for one lease period, a voter refuses a candidate whose state is behind its own, and a pre-vote records nothing.
   - **Planned handover.** Moving a lease on purpose (an update, a drained node) reserves it for the successor, so there is neither a gap nor an overlap.
   - **Fencing at the sink.** Effects outside the group carry an id derived from the request they answer, and the receiver takes each id once. A new holder redoes what the old one left unanswered, and nothing happens twice.
