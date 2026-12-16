@@ -156,7 +156,7 @@ pub struct Returned {
 
 /// How a callable travels: a descriptor in the table next to a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Desc {
     /// A callable the sender lends: entry `export` of the sender's export
     /// table. Each time a sender sends an export, the receiver holds one
@@ -209,7 +209,7 @@ pub struct StateFrame {
 
 /// The messages of the state kinds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum StateMessage {
     /// `map`: entries to merge.
     MapDelta(Vec<MapEntry>),
@@ -299,7 +299,7 @@ pub struct RegisterId {
 
 /// A request from a `register` operation to a replica.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum RegisterRequest {
     /// "What tag and value do you hold?"
     Query {
@@ -325,7 +325,7 @@ pub enum RegisterRequest {
 
 /// A replica's reply to a [`RegisterRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum RegisterReply {
     /// The tag and value the replica holds.
     Query {
@@ -646,5 +646,25 @@ mod tests {
         });
         // A byte string, not an array of integers.
         assert!(encode(&frame).unwrap().len() < 1100);
+    }
+
+    #[test]
+    fn names_are_kebab_case() {
+        let frame = Frame::Reply(Reply {
+            id: 1,
+            result: Ok(Returned {
+                value: Value::Null,
+                callables: vec![Desc::Lent {
+                    export: 1,
+                    owner: 2,
+                    local_id: 3,
+                }],
+            }),
+        });
+        let bytes = encode(&frame).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        for name in ["reply", "Ok", "lent", "local-id"] {
+            assert!(text.contains(name), "{name} in {text:?}");
+        }
     }
 }
