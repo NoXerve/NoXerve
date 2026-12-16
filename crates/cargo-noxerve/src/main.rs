@@ -1,16 +1,16 @@
-//! `cargo nox`: build tools for services written on NoXerve.
+//! `cargo noxerve`: build tools for services written on NoXerve.
 //!
-//! * `cargo nox pack <dir>`: packs a service directory (`manifest.toml` and
+//! * `cargo noxerve pack <dir>`: packs a service directory (`manifest.toml` and
 //!   the component) into a `.nox` package, after checking the component
 //!   against the manifest; it refuses a component that exports a function
 //!   without a law in `[laws]`;
-//! * `cargo nox inspect <package>`: shows a package's manifest, the law of
+//! * `cargo noxerve inspect <package>`: shows a package's manifest, the law of
 //!   each exported function, files and digest;
-//! * `cargo nox place <key>`: shows which workers placement picks for a
+//! * `cargo noxerve place <key>`: shows which workers placement picks for a
 //!   key, as every worker computes it.
 //!
-//! Installed with `cargo install --path crates/cargo-nox`, cargo runs it as
-//! `cargo nox`. Running and calling services is the work of programs that
+//! Installed with `cargo install --path crates/cargo-noxerve`, cargo runs it as
+//! `cargo noxerve`. Running and calling services is the work of programs that
 //! embed the runtime library, such as a service manager and a shell.
 
 use clap::{Parser, Subcommand};
@@ -19,18 +19,18 @@ use std::process::ExitCode;
 
 type Error = Box<dyn std::error::Error>;
 
-/// Cargo runs `cargo-nox nox <args>`: the first argument is the
+/// Cargo runs `cargo-noxerve noxerve <args>`: the first argument is the
 /// subcommand's name.
 #[derive(Parser)]
 #[command(name = "cargo", bin_name = "cargo")]
 enum Cargo {
     /// Build tools for NoXerve services.
     #[command(version)]
-    Nox(Nox),
+    Noxerve(Noxerve),
 }
 
 #[derive(clap::Args)]
-struct Nox {
+struct Noxerve {
     #[command(subcommand)]
     command: Command,
 }
@@ -72,8 +72,8 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let Cargo::Nox(nox) = Cargo::parse();
-    match run(nox.command) {
+    let Cargo::Noxerve(noxerve) = Cargo::parse();
+    match run(noxerve.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

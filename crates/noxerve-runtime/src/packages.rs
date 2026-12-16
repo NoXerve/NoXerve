@@ -9,7 +9,7 @@
 //! packages/<digest>/files/        its contents: manifest.toml, the component, assets/
 //! ```
 //!
-//! A package is verified as `cargo nox inspect` verifies it (its manifest,
+//! A package is verified as `cargo noxerve inspect` verifies it (its manifest,
 //! and its component against the manifest) before it is stored. A package
 //! directory appears in one rename, so a reader never sees half of one, and
 //! installing the same package again changes nothing.

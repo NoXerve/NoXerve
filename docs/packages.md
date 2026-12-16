@@ -101,7 +101,7 @@ Files are local to one node. When placement moves a worker, its `/data` does not
 
 ### Interfaces are checked, not trusted
 
-A WebAssembly component carries the WIT of everything it imports and exports. `cargo nox pack` reads it and refuses the package unless:
+A WebAssembly component carries the WIT of everything it imports and exports. `cargo noxerve pack` reads it and refuses the package unless:
 
 - the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`);
 - its own exports are exactly `[interfaces].exports`;
@@ -109,7 +109,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 - it imports `wasi:sockets` only with `[capabilities].network`;
 - every function it exports has a law in `[laws]`, every law names a function it exports, and every `effect-key` names a parameter of its function. Each function without a law is named.
 
-`cargo nox inspect` prints the same lists, and the law of each function, so what a package can do is visible before it is installed.
+`cargo noxerve inspect` prints the same lists, and the law of each function, so what a package can do is visible before it is installed.
 
 ### Capabilities
 
@@ -119,12 +119,12 @@ Capabilities follow least privilege: declared up front, shown at install, denied
 
 ## Build tools
 
-`cargo nox` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-nox`). It builds and reads packages; it runs nothing:
+`cargo noxerve` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-noxerve`). It builds and reads packages; it runs nothing:
 
 ```sh
-cargo nox pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
-cargo nox inspect <package>            # manifest, interfaces, laws, files, blake3 digest
-cargo nox place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
+cargo noxerve pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
+cargo noxerve inspect <package>            # manifest, interfaces, laws, files, blake3 digest
+cargo noxerve place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
 ```
 
