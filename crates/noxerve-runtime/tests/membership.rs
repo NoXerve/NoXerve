@@ -71,7 +71,7 @@ async fn the_first_view_completes_once_gossip_settles() {
     let view = tokio::time::timeout(Duration::from_secs(10), c.view_complete())
         .await
         .expect("the view completes");
-    let mut all = vec![a.id(), b.id(), c.id()];
+    let mut all = [a.id(), b.id(), c.id()];
     all.sort_unstable();
     assert_eq!(view.members(), &all[..]);
     assert!(c.is_view_complete());
