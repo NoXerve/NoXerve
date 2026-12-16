@@ -75,13 +75,13 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// tolerates lost messages.
 const DIAL_BACKOFF: Duration = Duration::from_millis(500);
 
-/// The largest frame the mesh sends.
 /// The pace of the membership loop: one round per second. It paces this
 /// worker's own loop only. Every membership rule counts rounds and other
 /// members' heartbeats, so a worker whose loop runs late or stalls delays
 /// its own probes and accuses nobody for it.
 pub(crate) const ROUND: Duration = Duration::from_secs(1);
 
+/// The largest frame the mesh sends.
 const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
 
 /// The most bytes a link's bulk queue holds; a large item beyond it is

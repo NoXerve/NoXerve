@@ -179,14 +179,19 @@ impl BlobOptions {
         self
     }
 
-    /// How long a blob nobody pins is kept before it is removed.
+    /// How long a blob nobody pins is kept before it is removed, counted
+    /// in ticks of the store's loop.
     pub fn grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
         self
     }
 
-    /// How long a request for an item may go without an answer, or a
-    /// piece of one, before it goes to another worker.
+    /// The last resort for a request for an item: how long it may go
+    /// without an answer, or a piece of one, before it goes to another
+    /// worker, counted in ticks of the store's loop. A request moves on
+    /// sooner when its worker answers later requests first, its link fails
+    /// or membership suspects it. Also sent to the serving worker as the
+    /// request's deadline.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
