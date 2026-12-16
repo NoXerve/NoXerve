@@ -9,7 +9,10 @@
 //!
 //! Members can be placed in sites, with a separate latency between sites,
 //! and individual members can be slowed down: they take longer to handle
-//! each message and stall from time to time (see [`Slowness`]).
+//! each message and stall from time to time (see [`Slowness`]). A member can
+//! also lose a share of the messages sent to it (ingress loss), and the
+//! whole network can be changed while the cluster runs, to slow it down
+//! uniformly.
 
 use crate::{
     Config, Event, Membership, Message, Meta, Outgoing, Rng, SITE_KEY, Status, decode, encode,
@@ -142,6 +145,10 @@ pub struct Stats {
     pub false_deaths_of_slow: u64,
     /// Messages sent between members of different sites.
     pub cross_site_messages: u64,
+    /// `false_suspicions`, by suspected member.
+    pub false_suspicions_of: BTreeMap<WorkerId, u64>,
+    /// `false_deaths`, by member declared dead.
+    pub false_deaths_of: BTreeMap<WorkerId, u64>,
 }
 
 /// A recorded event: when, who noticed, and what.
@@ -164,6 +171,8 @@ struct Node {
     tick_at: Option<Duration>,
     site: Option<String>,
     slow: Option<Slow>,
+    /// The share of the messages sent to it that are lost on the way in.
+    ingress_loss: f64,
     /// When it is done with the messages it has already received.
     free_at: Duration,
 }
@@ -270,6 +279,7 @@ impl Sim {
                 tick_at: None,
                 site,
                 slow: None,
+                ingress_loss: 0.0,
                 free_at: Duration::ZERO,
             },
         );
@@ -334,6 +344,26 @@ impl Sim {
     /// Changes the loss rate from now on.
     pub fn set_loss(&mut self, loss: f64) {
         self.net.loss = loss;
+    }
+
+    /// Makes worker `id` lose this share of the messages sent to it, from
+    /// now on, on top of the network's loss. Its own messages go out as
+    /// usual.
+    pub fn set_ingress_loss(&mut self, id: WorkerId, loss: f64) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.ingress_loss = loss;
+        }
+    }
+
+    /// The network as it is now.
+    pub fn net(&self) -> &NetConfig {
+        &self.net
+    }
+
+    /// Replaces the network from now on: latencies, loss and handling time
+    /// for messages sent from now on.
+    pub fn set_net(&mut self, net: NetConfig) {
+        self.net = net;
     }
 
     /// The current virtual time.
@@ -508,6 +538,7 @@ impl Sim {
                     let incarnation = self.nodes[&s].m.incarnation();
                     if self.suspected.insert((s, incarnation)) {
                         self.stats.false_suspicions += 1;
+                        *self.stats.false_suspicions_of.entry(s).or_default() += 1;
                         if self.is_slow(s) {
                             self.stats.false_suspicions_of_slow += 1;
                         }
@@ -515,6 +546,7 @@ impl Sim {
                 }
                 Event::Died(s) if self.is_running(s) => {
                     self.stats.false_deaths += 1;
+                    *self.stats.false_deaths_of.entry(s).or_default() += 1;
                     if self.is_slow(s) {
                         self.stats.false_deaths_of_slow += 1;
                     }
@@ -575,6 +607,8 @@ impl Sim {
             self.stats.dropped += 1;
             return;
         };
+        let ingress = self.nodes.get(&to).map_or(0.0, |n| n.ingress_loss);
+        let lost = lost || self.rng.chance(ingress);
         let sites = (self.site(from), self.site(to));
         let cross = matches!(sites, (Some(a), Some(b)) if a != b);
         if cross {
