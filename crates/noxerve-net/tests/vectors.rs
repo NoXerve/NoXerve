@@ -422,6 +422,12 @@ mod quic {
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()))
     }
 
+    /// Whether `future` completes at once.
+    fn ready<F: std::future::Future>(future: F) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::pin!(future).poll(&mut cx).is_ready()
+    }
+
     fn peer_of(conn: &quinn::Connection) -> PeerId {
         let certs = conn
             .peer_identity()
@@ -474,6 +480,16 @@ mod quic {
                 .unwrap();
             assert_eq!(peer_of(&conn), a_key.peer_id());
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            // The accepting side allows this one bidirectional stream and
+            // no other, and no unidirectional stream.
+            let bidi = q["initial_max_streams_bidi_accepting"].as_u64().unwrap();
+            assert_eq!(bidi, 1);
+            assert_eq!(q["initial_max_streams_uni"].as_u64().unwrap(), 0);
+            assert!(!ready(conn.open_bi()), "a second stream was allowed");
+            assert!(
+                !ready(conn.open_uni()),
+                "a unidirectional stream was allowed"
+            );
             let header = unhex(q["stream_header"].as_str().unwrap());
             send.write_all(&header).await.unwrap();
             let mut theirs = [0u8; 4];
@@ -722,6 +738,11 @@ fn generate_vectors() {
             "close_normal": 0,
             "close_protocol": 1,
             "close_protocol_reason": hex(b"frame too large"),
+            "close_refused": 2,
+            "close_refused_reason": hex(b"not admitted"),
+            "initial_max_streams_bidi_accepting": 1,
+            "initial_max_streams_bidi_connecting": 0,
+            "initial_max_streams_uni": 0,
         },
         "relay": {
             "alpn": hex(noxerve_net::RELAY_ALPN),

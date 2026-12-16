@@ -106,6 +106,7 @@ A lease lets one worker at a time act. Each grant carries a fencing token that o
 
 ```rust
 let worker = Worker::builder("org.example.jobs")
+    .admit(admit)                         // the program's admission decision, as above
     .data_dir("jobs-data")                // where this worker's lease voter keeps its state
     .lease("scheduler")
     .start()

@@ -31,7 +31,7 @@
 //! A member that this worker cannot link to directly is reached through
 //! other members: see [`relay`].
 
-mod relay;
+pub(crate) mod relay;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -136,9 +136,10 @@ pub(crate) struct MeshConfig {
     /// Metadata the runtime library announces besides the fixed entries,
     /// such as the worker's node.
     pub announced: BTreeMap<String, String>,
-    /// The program's admission decision; without one, every peer is
-    /// admitted.
-    pub admit: Option<Admit>,
+    /// The program's admission decision, asked on every link.
+    pub admit: Admit,
+    /// What the worker buffers for the relayed streams it passes on.
+    pub relay_limits: relay::RelayLimits,
     /// Where events go.
     pub events: Events,
 }
@@ -157,7 +158,7 @@ pub(crate) struct Mesh {
     /// The calls and invocations this worker is running.
     pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
-    admit: Option<Admit>,
+    admit: Admit,
     events: Events,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     replicas: usize,
@@ -249,7 +250,7 @@ impl Mesh {
             leases: config.leases,
             blobs: config.blobs,
             lending: config.lending,
-            relays: relay::Relays::new(),
+            relays: relay::Relays::new(config.relay_limits),
             reported: Mutex::new(HashMap::new()),
         });
         (mesh, inbox)
@@ -639,7 +640,7 @@ impl Mesh {
         hop: Option<relay::Hop>,
     ) -> Arc<Link> {
         let conn: Arc<dyn Connection> = Arc::from(conn);
-        let (out, outbox) = mpsc::unbounded_channel::<Bytes>();
+        let (out, outbox) = mpsc::unbounded_channel::<Outgoing>();
         let (bulk, bulk_box) = mpsc::unbounded_channel::<Bulk>();
         let queues = Arc::new(Queues::default());
         let id = self.next_link.fetch_add(1, Ordering::Relaxed) + 1;
@@ -955,26 +956,21 @@ impl Mesh {
                     && hello.digest.as_deref() == Some(self.digest.as_str())
                     && hello.listen.is_some()
                     && link.worker != self.me;
-                let decision = match &self.admit {
-                    None => Decision::Allow,
-                    Some(admit) => {
-                        let role = match (&hello.service, &hello.listen) {
-                            (Some(service), Some(_)) => Role::Worker {
-                                service: service.clone(),
-                                same_group: member,
-                            },
-                            _ => Role::Client,
-                        };
-                        admit(&Presented {
-                            peer: link.peer,
-                            worker: link.worker,
-                            role: &role,
-                            credential: &hello.credential,
-                            detail: &hello.detail,
-                            local: link.local,
-                        })
-                    }
+                let role = match (&hello.service, &hello.listen) {
+                    (Some(service), Some(_)) => Role::Worker {
+                        service: service.clone(),
+                        same_group: member,
+                    },
+                    _ => Role::Client,
                 };
+                let decision = (self.admit)(&Presented {
+                    peer: link.peer,
+                    worker: link.worker,
+                    role: &role,
+                    credential: &hello.credential,
+                    detail: &hello.detail,
+                    local: link.local,
+                });
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
                     self.refuse(link, 0, RefusedReason::Denied, why);
@@ -1148,6 +1144,7 @@ impl Mesh {
             | Frame::RelayOpened(_)
             | Frame::RelayRefused(_)
             | Frame::RelayData(_)
+            | Frame::RelayCredit(_)
             | Frame::RelayClose(_)) => self.relay_frame(link, frame),
         }
     }
@@ -1780,7 +1777,7 @@ pub(crate) struct Link {
     dialed: OnceLock<String>,
     admitted: AtomicBool,
     member: AtomicBool,
-    out: mpsc::UnboundedSender<Bytes>,
+    out: mpsc::UnboundedSender<Outgoing>,
     /// Large items, sent a frame at a time whenever `out` is empty.
     bulk: mpsc::UnboundedSender<Bulk>,
     queues: Arc<Queues>,
@@ -1838,6 +1835,12 @@ impl Link {
 
     /// Queues a frame. Fails if it is too large or the link is closed.
     pub(crate) fn post(&self, frame: &Frame) -> Result<(), Failure> {
+        self.post_then(frame, None)
+    }
+
+    /// Queues a frame, and calls `written` once the connection has taken
+    /// it. `written` is dropped, uncalled, if the link closes first.
+    pub(crate) fn post_then(&self, frame: &Frame, written: Option<Written>) -> Result<(), Failure> {
         let bytes = wire::encode(frame)?;
         if bytes.len() > MAX_FRAME {
             return Err(Failure::new(
@@ -1850,7 +1853,7 @@ impl Link {
         }
         let size = bytes.len();
         self.queues.main.fetch_add(size, Ordering::Relaxed);
-        self.out.send(bytes).map_err(|_| {
+        self.out.send(Outgoing { bytes, written }).map_err(|_| {
             self.queues.main.fetch_sub(size, Ordering::Relaxed);
             Failure::new(FailureKind::Unavailable, "the link closed")
         })
@@ -2104,20 +2107,38 @@ pub(crate) struct Bulk {
 /// Whether bulk frames should wait: the link they travel over is busy.
 type Pressure = Box<dyn Fn() -> bool + Send>;
 
+/// What to do once the connection has taken a frame.
+pub(crate) type Written = Box<dyn FnOnce() + Send>;
+
+/// A frame on a link's main queue.
+pub(crate) struct Outgoing {
+    bytes: Bytes,
+    written: Option<Written>,
+}
+
+impl From<Bytes> for Outgoing {
+    fn from(bytes: Bytes) -> Self {
+        Outgoing {
+            bytes,
+            written: None,
+        }
+    }
+}
+
 /// Sends a link's frames: every frame of the main queue first, in order,
 /// and between them the frames of one bulk item after another, one frame
 /// at a time. A frame of the main queue waits for at most one bulk frame.
 async fn write_loop(
     conn: Arc<dyn Connection>,
-    mut main: mpsc::UnboundedReceiver<Bytes>,
+    mut main: mpsc::UnboundedReceiver<Outgoing>,
     mut bulk: mpsc::UnboundedReceiver<Bulk>,
     queues: Arc<Queues>,
     pressure: Option<Pressure>,
 ) {
     use tokio::sync::mpsc::error::TryRecvError;
     let mut current: VecDeque<Bytes> = VecDeque::new();
-    let take = |frame: Bytes| {
-        queues.main.fetch_sub(frame.len(), Ordering::Relaxed);
+    let take = |frame: Outgoing| {
+        queues.main.fetch_sub(frame.bytes.len(), Ordering::Relaxed);
         frame
     };
     loop {
@@ -2155,11 +2176,14 @@ async fn write_loop(
             Err(TryRecvError::Empty) => {
                 let piece = current.pop_front().expect("a bulk item in progress");
                 queues.bulk.fetch_sub(piece.len(), Ordering::Relaxed);
-                piece
+                piece.into()
             }
         };
-        if conn.send(frame).await.is_err() {
+        if conn.send(frame.bytes).await.is_err() {
             break;
+        }
+        if let Some(written) = frame.written {
+            written();
         }
     }
 }
@@ -2255,7 +2279,7 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(8)).await;
         queues.main.fetch_add(4, Ordering::Relaxed);
-        out.send(Bytes::from_static(b"call")).unwrap();
+        out.send(Bytes::from_static(b"call").into()).unwrap();
         for _ in 0..500 {
             if conn.sent.lock().unwrap().len() == 41 {
                 break;
@@ -2288,7 +2312,7 @@ mod tests {
     ) -> (Arc<Mesh>, Worker, String) {
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
         let wasm = Wasm::new(host.clone(), HELLO_WASM, manifest, "test", root).unwrap();
-        let mut builder = Worker::builder("").wasm(wasm);
+        let mut builder = Worker::builder("").admit_any().wasm(wasm);
         if let Some(addr) = join {
             builder = builder.join(addr);
         }
