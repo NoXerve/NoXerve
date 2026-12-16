@@ -594,10 +594,12 @@ Between candidates:
 1. A candidate MUST wait `r * step` after it starts, and `retry + r * step` after a failed attempt, before it starts an attempt; `retry` is local.
 2. An attempt sends `pre-vote` to every voter. With `q` replies without a refusal, the candidate sends `grant` with a new token to every voter; the round starts at the reading `t0` taken when it sends them. If more than `n - q` voters refuse, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder.
 3. With `q` replies `granted` with its token, the candidate holds the lease until its **deadline** `t0 + lease - margin`, on its own clock. If the deadline has already passed, it does not hold the lease, and it SHOULD send `release` to the voters that granted.
-4. A holder MUST NOT act at or after its deadline, and MUST NOT act under a reading of another boot. It starts a renewal round every `renew_every`; with `q` replies `granted`, the deadline becomes `t1 + lease - margin`, where `t1` is the reading taken when that round started. A refusal of a renewal with `behind`, or with a `highest` newer than its token, MUST make it stop at once. Other refusals come from voters outside the majority that granted the token, and count against the round.
-5. Replies to other rounds, repeated replies and replies from members that are not voters MUST be ignored. Unanswered requests MAY be resent with the same round.
+4. A holder MUST NOT act at or after its deadline, and MUST NOT act under a reading of another boot. It starts a renewal round every `renew_every`; with `q` replies `granted`, the deadline becomes `t1 + lease - margin`, where `t1` is the reading taken when that round started. A refusal of a renewal with `behind` and a version above the holder's own MUST make it stop at once: its state is behind. Every other refusal counts against the round, whatever its `highest`; without `q` replies `granted`, the deadline stays where it is, and the holder stops when it passes.
+5. Replies to other rounds, repeated replies and replies from members that are not voters MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
 6. To release or hand over the lease, the holder MUST stop acting first, then send `release` (with the successor, for a handover) to every voter. With `q` replies `released`, it sends `take-over` to the successor, which starts an attempt at once.
 7. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the lease over to it.
+
+**Why the deadline is enough.** A holder's deadline comes from a round that `q` voters granted. Each of them received the round's request after `t0` (or `t1`), and promises the lease to nobody else for `lease` from then, on its own clock. With clock rates within `ρ`, every such promise ends after the holder's deadline in real time. Any `q` voters include one of them, so no other candidate gathers `q` grants before the holder's deadline has passed, and a holder that cannot renew stops at that deadline. A refusal can only make a holder stop sooner; stopping at once is needed only when the holder's state is behind, never to keep two holders apart. A newer `highest` in a refusal does not show that another candidate holds the lease: a rival's attempt that failed may have left its token at a voter outside the holder's majority.
 
 **Sink fence.** A receiver of a holder's effects keeps the newest token it has seen and the ids of the effects it has taken. It MUST refuse an effect whose token is older than the newest, and an effect whose id it has taken; otherwise it takes the effect and keeps its token if newer. Effect ids SHOULD be derived from the request an effect answers, so that a new holder redoing unanswered work produces the same ids.
 
@@ -743,6 +745,7 @@ written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8
 | `service.description` | string | `""` | |
 | `service.world` | string | `"noxerve:platform/service-worker@0.1.0"` | |
 | `service.component` | string | `"service.wasm"` | a relative path of normal components only (no `..`, `.`, root) |
+| `service.mode` | string | `"user"` | `user` or `kernel` (section 8.5) |
 | `interfaces.exports` | array of strings | `[]` | interface names, not in `noxerve:platform/` |
 | `interfaces.imports` | array of strings | `[]` | interface names, not in `noxerve:platform/` |
 | `state.<name>.kind` | string | REQUIRED in each `state.<name>` | `counter`, `set`, `map`, `register`, `blob`, `lock` or `queue`; `<name>` is not empty and uses `a`-`z`, `0`-`9`, `-` |
@@ -753,7 +756,6 @@ written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8
 | `storage.data.size-mb`, `storage.cache.size-mb` | unsigned 32-bit integer | no space | at least 1 |
 | `capabilities.network` | array of strings | `[]` | `host:port` destinations |
 | `capabilities.process` | boolean | `false` | |
-| `capabilities.admin` | boolean | `false` | |
 | `workers.min` | unsigned 32-bit integer | 1 | |
 | `workers.max` | unsigned 32-bit integer | unbounded | at least `workers.min`; absent when `workers.placement` is `per-node` |
 | `workers.replicas` | unsigned 32-bit integer | 3 | at least 1 |
@@ -762,6 +764,8 @@ written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8
 | `laws.<function>` | string, or table of `law` (string) and `effect-key` (string) | none | the law: `read-only`, `idempotent` or `once`; `effect-key` only with `once`, a parameter name; `<function>` as below |
 
 An **interface name** is `namespace:package/interface`, optionally followed by `@` and a version. `namespace`, `package` and `interface` are not empty and use `a`-`z`, `0`-`9` and `-`.
+
+The **mode** says which world of `noxerve:platform` the component may import from. In `user` mode it imports from the user world, `service-worker`: `types`, `group`, `peer`, `state` and `log`. In `kernel` mode it may also import the **kernel interfaces** of the kernel world, `kernel-worker`: `dynamic` (describe and call any service of the deployment, section 9.9) and `manage` (the service management contract, section 9.10). A manifest only asks for kernel mode; the host program that runs the service grants it, or the service does not start (section 8.5).
 
 A **function key** of `laws` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (twice has the effect of once) or `once` (it must not run twice for one call).
 
@@ -772,10 +776,14 @@ The component MUST be a WebAssembly component whose embedded WIT names its impor
 1. the component exports `noxerve:platform/lifecycle@<any>` and `noxerve:platform/callables@<any>`;
 2. its exports outside `noxerve:platform/` are exactly `interfaces.exports`;
 3. every import outside `noxerve:platform/` and `wasi:` is in `interfaces.imports`;
-4. it imports a `wasi:sockets/` interface only if `capabilities.network` is not empty; and
-5. every function it exports outside `noxerve:platform/` has exactly one entry in `laws`, every entry of `laws` names such a function, and every `effect-key` names a parameter of its function.
+4. it imports a `wasi:sockets/` interface only if `capabilities.network` is not empty;
+5. every function it exports outside `noxerve:platform/` has exactly one entry in `laws`, every entry of `laws` names such a function, and every `effect-key` names a parameter of its function;
+6. it exports no interface of `noxerve:platform/` other than `lifecycle` and `callables`, and imports none outside the user and kernel worlds (section 8.4); and
+7. it imports a kernel interface (`noxerve:platform/dynamic`, `noxerve:platform/manage`) only if `service.mode` is `kernel`.
 
 A packer MUST refuse to pack, and a reader MUST refuse to install, a package that breaks these rules.
+
+A host links the kernel interfaces into a component only if two things hold: the component's manifest declares `service.mode = "kernel"`, and the host program granted that service kernel mode, through the host's own interface (in the reference implementation, `Wasm::kernel`). The grant comes from the host program, for example from what the deployment's root granted; never from the package. A host MUST NOT start a component whose manifest declares kernel mode without the grant, nor one granted kernel mode whose manifest does not declare it. Without both, the kernel interfaces have no definition in the host's linker, so a component that imports one cannot be instantiated.
 
 ### 8.6 Reading and unpacking
 
@@ -868,7 +876,7 @@ A `call` asks the receiving worker to run its function `function`:
 | Field | Type | Meaning |
 |---|---|---|
 | `id` | unsigned integer | see section 9.1 |
-| `function` | text | `interface.function`, with the interface's short (`greet`) or full (`example:hello/greet@0.1.0`) name; or `functions` or `members` |
+| `function` | text | `interface.function`, with the interface's short (`greet`) or full (`example:hello/greet@0.1.0`) name; or one of the reserved names `functions`, `members`, `describe` and `drop-session` |
 | `args` | array of NoxDataType values | the arguments, one per parameter, in order |
 | `callables` | array of descriptors, optional | the table that the arguments' callable indices refer to (section 9.4) |
 | `key` | byte string, optional | route by placement, as below |
@@ -876,7 +884,7 @@ A `call` asks the receiving worker to run its function `function`:
 | `idempotent` | boolean, default false | a hint: the sender believes the call is safe to repeat. It never decides a retry |
 | `any` | boolean, default false | without `key`: any worker of the group may run the call, and the receiver chooses one by load |
 
-A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's members, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the member address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it.
+A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's members, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the member address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it. `describe` is answered with the service's description (section 9.9), and `drop-session`, whose one argument is a session's text `session:<n>`, closes that session of the caller's connection (below); it fails with `not-found` when the connection holds no such session. Neither is ever forwarded.
 
 **Routing.** A call with `key` runs on the worker responsible for the key:
 
@@ -894,7 +902,7 @@ with the group's salt (section 6.2), the receiver's current view, and the servic
 
 **Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service, directly or through relays. `peer.call-any(function, args)` sends it to another member that the host chooses by two choices, and `peer.call-key(key, attempt, function, args)` to the member at position `attempt` (modulo the length) of the bounded-loads order for `key` (section 6.9), computed over the view without the calling worker, which cannot run its own exports while it waits. The host sends each of the three once; the SDK repeats them by the function's law. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
 
-**Sessions.** A function that returns a session (a WIT resource other than `callable`) to a client connected directly to the worker returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. When the connection closes, its sessions are dropped, which tells the worker that the holder is gone.
+**Sessions.** A function that returns a session (a WIT resource other than `callable`) to a peer that is not a member of the worker's group (a client, or a worker of another service calling through `dynamic`, section 9.9) returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. The holder closes a session with `drop-session`; when the connection closes, its remaining sessions are dropped. Either way the worker learns that the holder is gone.
 
 A hosted component runs one call or invocation at a time, in the order they arrive. While its own outgoing call waits for a reply, it runs nothing else; its host meanwhile keeps forwarding, answering membership and replicating state. A native worker of the reference implementation runs each call in a task of its own, so its calls run concurrently.
 
@@ -995,20 +1003,24 @@ The watcher's worker chooses the serving worker by placing `prefix` as a key of 
 
 | Message | Fields |
 |---|---|
-| request `{"query": {...}}` | `id` (`op`, `attempt`), `epoch` |
+| request `{"query": {...}}` | `id` (`boot`, `op`, `attempt`), `epoch` |
 | request `{"prepare": {...}}` | `id`, `epoch`, `ballot`: a tag |
-| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`), `value` (bytes or null) |
-| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is `(0, 0, 0)` |
+| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `boot`, `op`), `value` (bytes or null) |
+| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is all zeros |
 | reply `{"promise": {...}}` | `id`, `tag`, `value` |
 | reply `{"rejected": {...}}` | `id`, `above`: a tag |
 | reply `{"stored": {...}}` | `id` |
 | reply `{"fenced": {...}}` | `id`, `epoch` |
 
-A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. Tags are ordered by `epoch`, then `sequence`, then `writer`. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+A client draws `boot`, a random 64-bit number, each time its process starts, and numbers its operations within a boot (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts over after being fenced; so a reply to a request of a client's earlier start never matches one of its present operations.
+
+A tag is a map of five unsigned integers. `epoch` and `sequence` form its stamp (section 7.1); `writer` is the worker id of the client that made it; `boot` and `op` are those of the operation that made it. A tag therefore names one write: a client MUST make every tag with its current `boot` and the operation's `op`, so that two writes never share a tag, also when a client restarts with no memory of the tags it used, or runs operations at the same time. Tags are ordered by `epoch`, then `sequence`, `writer`, `boot` and `op`.
+
+A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
 
 1. `query`: answers with its tag, value and promise.
 2. `prepare`: if `ballot` is above both its promise and its tag, promises it and answers `promise` with its tag and value; otherwise answers `rejected` with the larger of its promise and its tag.
-3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`.
+3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`. A store of the tag it holds changes nothing: that tag names the write it holds, so the value is the same.
 
 A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store` of the new value, or of the value found if it differs from the expected one, under the ballot. An operation whose phase gets `rejected` goes on as such a round, with a ballot above every tag and promise seen, unless that would store its own value a second time after another value came (then it fails with `failed`: it may or may not have taken effect). The vectors in `spec/vectors/register.json` give a replica's answers.
 
@@ -1123,7 +1135,7 @@ The worker is the lease's candidate (section 7.5); the voters see only the worke
 3. In a `held` answer, `r = D - t`, where `D` is the worker's own deadline (section 7.5, candidate rules 3 and 4) and `t` is the worker's reading taken when it builds the answer. The worker answers `"not-held"` once it has passed `D` or stopped holding the lease.
 4. The worker keeps `T = t + r`, the end of the last deadline it told the lessee. If `T` passes without a newer `held` answer, the client has stopped asking: the worker MUST end the lending and release the lease.
 5. When the lessee's connection closes, because the client closed it or because its process ended and the operating system closed the socket, the worker MUST end the lending and release the lease at once.
-6. When the worker loses the lease (its deadline passed, or it stopped under section 7.5, candidate rule 4), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the lease again for that client.
+6. When the worker loses the lease (its deadline passed, or a voter showed its state behind, section 7.5, candidate rule 4), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the lease again for that client.
 7. A lease the worker holds while it lends it to no client, such as one handed over to it while no client waits, it releases, unless a client is waiting; then that client becomes the lessee.
 
 **Client rules.** The client derives its own deadline from the worker's, on its own monotonic clock:
@@ -1256,6 +1268,64 @@ A stream therefore passes through at most as many relays as the opening end's ho
 
 **Failover.** A call over a relayed link whose relay fails is sent again through the next relay only when the function's law allows it (section 9.3).
 
+### 9.9 Service descriptions and calls between services
+
+A component in kernel mode (section 8.4) reaches the other services of its deployment through `dynamic`: it lists them, reads what each exports, and calls any of their functions by name. This section specifies what it reads and how its calls travel.
+
+**Directory.** The host program says where the deployment's services are when it grants kernel mode: either the deployment's service manager, whose `manage.status` (section 9.10) lists the services and the member addresses of their running workers, or a list the host program keeps itself. `dynamic.services` reads that source again on every call. A call to a service reads it once and keeps it; it reads it again, once, when the list has no such service, or when no listed worker of the service could be reached and nothing was sent.
+
+**Descriptions.** A **service description** is a NoxDataType map that says what a service exports, with the types and laws of its functions. It comes from the service's installed package, when the host has it, or else from the `describe` call (section 9.3) to one of the service's workers. A hosted worker describes its component and manifest; a worker of a program's own functions describes their names and laws only.
+
+| Key | Value |
+|---|---|
+| `service` | text: the service id (section 8.4) |
+| `version` | text: the service's version; absent when it has none |
+| `digest` | text: the package digest, hex (section 8.3) |
+| `mode` | text: `user` or `kernel` for a package (section 8.4), `program` for a program's own functions |
+| `interfaces` | list of interfaces, in the component's order |
+| `types` | map from `interface#name` to a named type |
+
+An **interface** is a map of `name` (the full interface name; for a program's own functions, the part of their names before the first `.`), `docs` (text, absent when empty), `wit` (the interface's WIT text, absent for a program's own functions) and `functions`, a list of functions. A **function** is a map of `name` (as the Component Model names it: `echo`, `[constructor]session`, `[method]session.greet`, `[static]session.find`), `docs`, `params` (a list of maps of `name` and `type`), `result` (a type, or null when it returns nothing), `law` (text, section 8.4) and `effect-key` (text). `docs`, `law` and `effect-key` are absent when there is none; `params` and `result` are absent when the types are unknown, as for a program's own functions.
+
+A **type** is text for a primitive type (`bool`, `s8` to `s64`, `u8` to `u64`, `f32`, `f64`, `char`, `string`), for `callable` (the platform's untyped callable) and for `error-context`, and otherwise a map with one entry: `{"list": type}`, `{"fixed-list": {"type": type, "length": n}}`, `{"map": {"key": type, "value": type}}`, `{"tuple": [type, ..]}`, `{"option": type}`, `{"result": {"ok": type or null, "err": type or null}}`, `{"own": name}` and `{"borrow": name}` for a resource handle, `{"future": type or null}`, `{"stream": type or null}`, and `{"type": name}` for a named type. A **name** is `interface#name`, with the full name of the interface that defines the type; a type that another interface brings in with `use` is named where it is defined. A **named type** is a map of `docs`, `kind` and the kind's own key: `record` with `fields`, a list of maps of `name` and `type`; `variant` with `cases`, a list of maps of `name` and `type` (null for a case without payload); `enum` with `cases` and `flags` with `flags`, lists of text; `resource`, with nothing else; and `alias` with `type`.
+
+**Calls.** A component in kernel mode calls `dynamic.call(service-id, function, args)` with the function named as in section 9.3, and the arguments as a payload whose value is a list, one value per parameter. Its host:
+
+1. refuses a call to the component's own service with `invalid`: those are peer calls (section 9.3);
+2. finds the service (above) and its description, and refuses a function the description does not have with `not-found`;
+3. sends a `call` with `any` set (section 9.3) to one of the service's listed workers, chosen at random, over a link that its own worker opens to that worker. The receiving worker runs it or forwards it once, by load, within its group. Callables in the arguments are lent on that link, and those in the result are borrowed from it (section 9.4), so they work across services as within one;
+4. moves on to the next listed worker when a link does not open, since nothing was sent; and sends the call again, to the next worker, only when it failed with `unavailable` or `timeout` and the callee's law for the function, from the description, is `read-only` or `idempotent`. A function without a law is `once`. A call is sent at most three times in all, and every attempt shares one deadline, 10 seconds in the reference implementation;
+5. returns the result's value, its callables as handles, and its sessions as `dynamic.session` handles (below).
+
+**Sessions between services.** The worker that runs a call returns each session as `session:<n>` (section 9.3). The host finds them where the function's result type, from the description, holds a resource handle, replaces each by `session:<i>`, its position in the list of sessions the host returns with the value, and keeps each with the link it came on. `dynamic.session.open(service-id, resource, args)` calls the resource's constructor, `<interface>.[constructor]<resource>`, and returns its session, or the constructor's `err` as `remote`. `session.call(method, args)` sends `<interface>.[method]<resource>.<method>` with the session's text as the first argument, on that link only and once, whatever the law: the session exists on that worker alone. Dropping the handle sends `drop-session` on the link.
+
+### 9.10 The service management contract
+
+The service management interface, `noxerve:platform/manage`, is a contract between two services: the deployment's **service manager**, which implements it, and components in kernel mode, which call it. The runtime library defines the contract and implements no manager. A manager's workers answer calls named `manage.<function>`, with the arguments and results of the WIT converted to NoxDataType values as for any call (section 9.3): a record is a map by field name, an `option` is null or the value, an `enum` is its case as text, and a `u64` generation is an integer. A function's `error` is the call's failure, whose kind is the error's case.
+
+| Function | Arguments | Result | Law |
+|---|---|---|---|
+| `manage.status` | none | `deployment` | `read-only` |
+| `manage.start` | service id (text), `bounds` | generation | `idempotent` |
+| `manage.stop` | service id (text) | generation | `idempotent` |
+| `manage.apply` | a list of `wanted` | generation | `idempotent` |
+| `manage.rollback` | none | generation | `once` |
+| `manage.logs` | service id (text), cursor (text) | `output` | `read-only` |
+
+| Record | Fields |
+|---|---|
+| `bounds` | `min`, `max`: integer or null |
+| `deployment` | `generation`: integer; `services`: list of `service-status`; `workers`: list of `worker-status`; `unreachable`: list of node names (text) |
+| `service-status` | `id`, `version`, `digest`: text; `exports`: list of text; `kernel`: boolean; `bounds`; `running`: integer |
+| `worker-status` | `service`, `digest`, `node`: text; `worker`: integer or null; `state`: `starting`, `waiting`, `running`, `restarting` or `stopping`; `addrs`: list of text, the member address first; `restarts`: integer |
+| `wanted` | `digest`: text; `bounds` |
+| `output` | `parts`: list of `log-part`; `cursor`: text |
+| `log-part` | `service`, `node`: text; `worker`: integer or null; `text`: text |
+
+The laws are part of the contract: a manager registers each function with the law above, and a caller's host repeats a call by that law (section 9.9). `start`, `stop` and `apply` are idempotent because a change that leaves the deployment as it is writes no new generation: the manager answers it with the current one. A **generation** numbers the deployment's successive sets of services; `rollback` returns to the set of the previous one, as a new generation. A **cursor** is opaque to the caller: `logs` returns the output written since it, and the cursor to pass next; the empty text starts with the latest output.
+
+A host finds the manager as the host program says when it grants kernel mode (section 9.9): at the addresses it names, or as the service its list shows exporting `noxerve:platform/manage`. With no manager, every `manage` function fails with `unavailable`.
+
 ## 10. Versioning and extension
 
 This document is version 0 of the protocol, a draft. The wire identifiers below each carry their own number and change only when their bytes change:
@@ -1293,6 +1363,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 - A local client's identity (section 9.7) comes from the operating system, which the client cannot forge. It is as trustworthy as the node's kernel and its accounts: any process of the same user is the same identity.
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
 - The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
+- Kernel mode (section 8.5) lets a component describe and call every service of its deployment and manage its services. The package only asks for it; the host program grants it, and a host links the kernel interfaces into no other component. A component in kernel mode calls other services as a peer that is not a member of their group, so their admission and their own checks still apply to it.
 - A credential (section 14) is a bearer token: whoever holds it can present it. Credentials are short-lived, travel only over authenticated links, and can be bound to a peer ID. Revocation takes effect at a runtime when its copy of the trust set changes; until then only expiry limits a stolen credential.
 
 ## 12. Test vectors
@@ -1306,7 +1377,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
 | `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
-| `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest; manifest acceptance (section 8) |
+| `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
 The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs` and `crates/noxerve-runtime/tests/blob_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
@@ -1335,7 +1406,7 @@ The points below describe what the code does today where its behaviour looks acc
 18. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
 19. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
 20. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
-21. **Sessions across workers.** Sessions are returned only to clients connected directly to the worker (section 9.3); a session cannot be passed to another worker.
+21. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
 22. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 23. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
 24. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
@@ -1351,6 +1422,8 @@ The points below describe what the code does today where its behaviour looks acc
 34. **Relay flow control.** A relay passes bytes on as fast as they come, with no limit on what it buffers beyond the links' own; only the number of streams is capped.
 35. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
 36. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
+37. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
+38. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
 
 ## 14. Caller credentials (version 0, provisional)
 

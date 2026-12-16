@@ -23,6 +23,7 @@ description = "Echoes text, opens greeting sessions and hands out a callable gre
 world = "example:hello/service@0.1.0"   # the service's own world; it includes
                                         # noxerve:platform/service-worker@0.1.0
 component = "service.wasm"              # default
+mode = "user"                           # default; "kernel" asks the host for kernel mode
 
 [interfaces]            # the API, declared; checked against the component
 exports = ["example:hello/greet@0.1.0"]      # what clients and other services may import
@@ -53,7 +54,6 @@ cache = { size-mb = 512 }  # /cache: private, may be emptied at any time
 [capabilities]          # all default to "denied"
 network = ["api.example.com:443"] # outside destinations
 process = false                   # spawn processes on the node (privileged)
-admin = false                     # administration: install, describe, call anything (shells)
 
 [workers]        # how far the service may grow; the runtime library decides how many run, and where
 min = 1          # default 1
@@ -103,13 +103,27 @@ Files are local to one node. When placement moves a worker, its `/data` does not
 
 A WebAssembly component carries the WIT of everything it imports and exports. `cargo noxerve pack` reads it and refuses the package unless:
 
-- the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`);
+- the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`, or `kernel-worker` in kernel mode), and no other platform interface;
+- it imports platform interfaces of those two worlds only, and a kernel interface (`dynamic`, `manage`) only with `[service] mode = "kernel"`;
 - its own exports are exactly `[interfaces].exports`;
 - every interface it imports from another service is in `[interfaces].imports`;
 - it imports `wasi:sockets` only with `[capabilities].network`;
 - every function it exports has a law in `[laws]`, every law names a function it exports, and every `effect-key` names a parameter of its function. Each function without a law is named.
 
-`cargo noxerve inspect` prints the same lists, and the law of each function, so what a package can do is visible before it is installed.
+`cargo noxerve inspect` prints the same lists, the mode, and the law of each function, marking the kernel interfaces it imports, so what a package can do is visible before it is installed. The runtime library's `PackageStore::install` makes the same checks.
+
+### Kernel mode
+
+A service such as a shell, a gateway or an AI tool reaches across services: it lists the deployment's services, reads what each exports, calls any of their functions by name, and manages the deployment through its service manager. Those are the kernel interfaces `dynamic` and `manage`, in the `noxerve:platform/kernel-worker` world. A service that imports them includes that world, and declares it:
+
+```toml
+[service]
+id = "org.example.console"
+world = "example:console/console@0.1.0"   # includes noxerve:platform/kernel-worker@0.1.0
+mode = "kernel"
+```
+
+The manifest only asks. The host program that runs the service grants kernel mode, or the service does not start; a service manager grants it to the services root granted it in the deployment. See [architecture.md](architecture.md#kernel-mode-and-user-mode) and [security.md](security.md).
 
 ### Capabilities
 

@@ -62,13 +62,12 @@ pub fn answer(
             highest: durable.highest,
         }
     };
-    // A refusal the holder stops at at once, whatever the reason.
+    // A refusal the holder stops at at once, whatever the reason: a
+    // version newer than any the holder can have.
     match reply {
         LeaseReply::Refused { round, highest, .. } => LeaseReply::Refused {
             round,
-            refusal: Refusal::Behind {
-                version: durable.version,
-            },
+            refusal: Refusal::Behind { version: u64::MAX },
             highest,
         },
         reply => reply,

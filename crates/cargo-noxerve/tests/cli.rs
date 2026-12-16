@@ -129,6 +129,7 @@ fn packs_inspects_and_places() {
         "{shown}"
     );
     assert!(shown.contains("\ndigest: blake3:"), "{shown}");
+    assert!(shown.contains("\nmode:   user\n"), "{shown}");
     assert!(shown.contains("  visitors (Map)"), "{shown}");
     assert!(
         shown.contains("\nlaws:\n  example:hello/greet@0.1.0#[constructor]session: once\n"),
