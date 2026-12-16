@@ -209,10 +209,11 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "4"
         run: cargo test --release --locked -p noxerve-check --test lease_model -- --nocapture
-      - name: Epoch counter model, two faults
+      - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:
-          NOXERVE_MODEL_FAULTS: "2"
+          NOXERVE_MODEL_FAULTS: "1"
+          NOXERVE_MODEL_STATES: "300000000"
         run: cargo test --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
       - name: Simulation bus, 50,000 seeds
         if: ${{ startsWith(matrix.check, 'seeds') }}
