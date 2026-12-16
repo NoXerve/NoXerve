@@ -195,7 +195,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **NoxDataType.** A value that may contain callables ([definition](foundations.md#14-packages-interfaces-and-values)).
 
-**Callable.** A function of some worker passed around as a value, which any holder can call and which always runs on the worker that created it ([definition](foundations.md#14-packages-interfaces-and-values)).
+**Callable.** A function of some worker passed around as a value, which any process that holds it can call and which always runs on the worker that created it ([definition](foundations.md#14-packages-interfaces-and-values)).
 
 **Pattern.** A composition of service primitives, such as a pool or a room, which adds no mechanism ([primitives.md](primitives.md#patterns)).
 
@@ -215,7 +215,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **User** (planned). A person or account, managed by an identity service; the **root** user may install packages, change the deployment and have kernel mode granted to services.
 
-**Caller credential.** A signed credential that says who a caller is, a user, a machine, an AI tool or a worker, and narrows what it may do; any holder can narrow it and none can widen it ([definition](foundations.md#13-links-admission-and-permissions)).
+**Caller credential.** A signed credential that says who a caller is, a user, a machine, an AI tool or a worker, and narrows what it may do; any bearer can narrow it and none can widen it ([definition](foundations.md#13-links-admission-and-permissions)).
 
 **Trust set.** The issuer keys, revocations and revocation epoch a root cluster's processes check credentials and packages against, with no clock ([definition](foundations.md#13-links-admission-and-permissions)).
 
@@ -239,7 +239,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Fault model.** The pair of an object's quorum system and how many of its replicas may lie: none by default, where liars are detected afterwards, and up to f under `byzantine` ([definition](foundations.md#15-faults)).
 
-**Trust root.** An issuer or publisher key, the only thing every process of a root cluster trusts, planned as a key that k of its n holders must sign with ([definition](foundations.md#15-faults)).
+**Trust root.** An issuer or publisher key, the only thing every process of a root cluster trusts, planned as a key that k of its n key holders must sign with ([definition](foundations.md#15-faults)).
 
 ## Building blocks
 

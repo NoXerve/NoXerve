@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-example-pair"
-description = "Example: a native Rust program that embeds the NoXerve runtime library; run it twice and the two processes pair"
+description = "Example: a Rust program that embeds the NoXerve runtime library and answers calls with its own functions; run it twice and the two processes pair"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -836,7 +836,7 @@ The **mode** says which world of `noxerve:platform` the component may import fro
 
 A **function key** of `laws` and `access` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (twice has the effect of once) or `once` (it must not run twice for one call).
 
-The **access list** of a function says which callers may call it, by the caller credential the call presents (section 14.9): `anyone`, with or without a credential; `authenticated`, any caller with a valid credential; `group:<name>`, a caller in that group; `subject:<name>`, that subject. A caller may call the function if any entry admits it, or else if the root cluster's policy allows the call (section 14.5); an empty list leaves the decision to the policy alone. A function without an entry takes the entry `*`, and without that it is open to anyone. A name after `group:` or `subject:` is not empty and has no whitespace or control character. Every key other than `*` MUST name a function the component exports (section 8.5).
+The **access list** of a function says which callers may call it, by the caller credential the call presents (section 14.9): `anyone`, with or without a credential; `authenticated`, any caller with a valid credential; `group:<name>`, a caller in that user group; `subject:<name>`, that subject. A caller may call the function if any entry admits it, or else if the root cluster's policy allows the call (section 14.5); an empty list leaves the decision to the policy alone. A function without an entry takes the entry `*`, and without that it is open to anyone. A name after `group:` or `subject:` is not empty and has no whitespace or control character. Every key other than `*` MUST name a function the component exports (section 8.5).
 
 ```toml
 [access]
@@ -1651,7 +1651,7 @@ The points below describe what the code does today where its behaviour looks acc
 
 This section is provisional: it describes the reference implementation, the crates `noxerve-credential` and `noxerve-runtime`, and may change before version 1.
 
-A **credential** says who a caller is and limits what it may do. A service issues it (for example NoxIdentity), signed with a key in the root cluster's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any holder can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join the group of its service, is a credential in the same format (section 14.8).
+A **credential** says who a caller is and limits what it may do. A service issues it (for example NoxIdentity), signed with a key in the root cluster's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any bearer can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join the group of its service, is a credential in the same format (section 14.8).
 
 **No clocks.** Nothing in a credential's check reads a clock. A credential is valid until it is revoked: by its id, by its issuer's key, or by its **epoch**. The trust set carries a **revocation epoch**, a counter that only grows; every credential names the highest trust set epoch it is valid at, and raising the trust set's epoch past it revokes it, and every other credential of a lower epoch, at once and everywhere the new trust set has reached. A credential may state when it was issued, as a date, for people and logs; no check reads it.
 
@@ -1674,8 +1674,8 @@ The authority block states, in Datalog:
 
 | Statement | Meaning |
 |---|---|
-| `subject(s)` | the holder, a string: a user, a machine, an AI tool, or a worker. Exactly one. |
-| `group(g)` | a group the holder is in, a string. Zero or more. |
+| `subject(s)` | the bearer, a string: a user, a machine, an AI tool, or a worker. Exactly one. |
+| `group(g)` | a user group the bearer is in, a string. Zero or more. |
 | `check if epoch($e), $e <= N` | the credential is valid while the trust set's epoch is at most `N`, an integer. Exactly one. |
 | `issued(d)` | when the issuer issued it, a date; advisory, read by no check. Optional. |
 | restriction checks | as in section 14.3, optional |
@@ -1694,7 +1694,7 @@ check if epoch($e), $e <= 8;
 
 ### 14.3 Restrictions
 
-A restriction narrows what a credential allows. An issuer writes restrictions in the authority block; a holder writes them in an attenuation block (section 14.4). Each restriction is one check on the request facts of section 14.6:
+A restriction narrows what a credential allows. An issuer writes restrictions in the authority block; a bearer writes them in an attenuation block (section 14.4). Each restriction is one check on the request facts of section 14.6:
 
 | Restriction | Check |
 |---|---|
@@ -1716,7 +1716,7 @@ check if service("org.x.kv") or name("org.x.kv");
 
 ### 14.4 Attenuation
 
-Any holder can derive a weaker credential by appending a block, as Biscuit specifies: the block is signed with the token's current next key, and carries a fresh one. The reference implementation's attenuation blocks hold restriction checks only.
+Any bearer can derive a weaker credential by appending a block, as Biscuit specifies: the block is signed with the token's current next key, and carries a fresh one. The reference implementation's attenuation blocks hold restriction checks only.
 
 Attenuation can only narrow. In Biscuit version 3, the facts of an attenuation block are visible only to the rules and checks of that same block; the authority block's checks and the checker's own rules and queries do not see them. So an attenuation block cannot add a subject, a group or an epoch that the check uses, and its checks must pass in addition to every other block's. A holder can lower a credential's epoch in an attenuation block, never raise it. A credential with blocks `0..k` allows a request only if the credential with blocks `0..j`, `j < k`, allows it too.
 
@@ -1828,7 +1828,7 @@ sequenceDiagram
 **Where a call enters the group.** A call from a peer that is not a worker of the receiver's group, a client or a worker of another service, is checked in full:
 
 1. If the call presents a credential, authenticate it (section 14.7, steps 1 to 8) for the request `call` of the service and the function, with the function's hint and the peer ID the link authenticated. A refusal fails the call with `denied`, whose message names the refusal, whatever the function's access list says.
-2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the root cluster's policy allows the request for the credential's subject and groups (step 9), it may. Otherwise the call fails with `denied`.
+2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the root cluster's policy allows the request for the credential's subject and user groups (step 9), it may. Otherwise the call fails with `denied`.
 
 **Within the group.** A call from a worker, forwarded or made within the group, is authenticated only: the worker that took the call from outside decided who may call. The request names the peer ID in `caller-peer`, or without it the worker's own.
 

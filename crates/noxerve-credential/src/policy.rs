@@ -17,7 +17,7 @@ pub enum Action {
     Manage,
     /// Grant permissions on a target to others.
     Grant,
-    /// Join a deployment as a worker of a service.
+    /// Join a service's group as one of its workers.
     Admit,
 }
 
@@ -146,7 +146,7 @@ impl Request {
         Self::other(Action::Grant, service, function)
     }
 
-    /// Joining the deployment as a worker of `service`.
+    /// Joining the group of `service` as one of its workers.
     pub fn admit(service: &str) -> Self {
         Self::other(Action::Admit, service, None)
     }
@@ -217,7 +217,7 @@ impl Request {
 pub enum Principal {
     /// The credential's subject.
     Subject(String),
-    /// Any member of the group.
+    /// Anyone in the user group.
     Group(String),
 }
 
@@ -251,7 +251,8 @@ impl Rule {
         }
     }
 
-    /// Whether the rule allows `request` by `subject`, a member of `groups`.
+    /// Whether the rule allows `request` by `subject`, who is in the user
+    /// groups `groups`.
     pub fn allows(&self, subject: &str, groups: &[String], request: &Request) -> bool {
         let who = match &self.principal {
             Principal::Subject(s) => s == subject,
@@ -265,7 +266,7 @@ impl Rule {
 /// Who may do what: a list of allow rules. A request is allowed if any rule
 /// allows it; an empty policy allows nothing.
 ///
-/// The embedding program builds it from what the deployment's identity
+/// The embedding program builds it from what the root cluster's identity
 /// service publishes, and replaces it when that changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -279,7 +280,8 @@ impl Policy {
         Policy { rules }
     }
 
-    /// Whether any rule allows `request` by `subject`, a member of `groups`.
+    /// Whether any rule allows `request` by `subject`, who is in the user
+    /// groups `groups`.
     pub fn allows(&self, subject: &str, groups: &[String], request: &Request) -> bool {
         self.rules
             .iter()

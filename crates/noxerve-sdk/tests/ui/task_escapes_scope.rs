@@ -1,4 +1,4 @@
-// No call outlives its scope: a task cannot leave the scope that made it.
+// No call outlives its task group: a task cannot leave the task group that made it.
 use std::time::Duration;
 
 use noxerve::law::ReadOnly;

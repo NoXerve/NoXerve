@@ -59,7 +59,7 @@ impl Deadline {
         Instant::now() >= self.at
     }
 
-    /// The earlier of the two: a call inside a scope ends by both.
+    /// The earlier of the two: a call inside a task group ends by both.
     pub fn min(self, other: Deadline) -> Deadline {
         if other.at < self.at { other } else { self }
     }
@@ -329,7 +329,7 @@ impl Outgoing {
     }
 
     /// [`Outgoing::send`], with `me` as this worker and `host` as the
-    /// host's peer calls.
+    /// host's calls to other workers (the `peer` interface).
     pub(crate) fn send_through(
         self,
         me: WorkerId,

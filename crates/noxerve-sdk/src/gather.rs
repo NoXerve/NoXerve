@@ -2,8 +2,8 @@
 //!
 //! A [`Gather`] holds the parts that came back and the failures. Its second
 //! type parameter says whether the parts have an order: the replies of a
-//! broadcast or a [`scope`](crate::scope) are [`Unordered`], because they
-//! arrive in any order. Reducing unordered parts therefore needs a
+//! broadcast or a task group ([`scope`](crate::scope)) are [`Unordered`],
+//! because they arrive in any order. Reducing unordered parts therefore needs a
 //! combiner whose result does not depend on the order, a
 //! [`CommutativeMonoid`](crate::algebra::CommutativeMonoid);
 //! [`Gather::ordered`] puts the parts in the order the calls were made, and
