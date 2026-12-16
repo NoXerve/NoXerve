@@ -426,7 +426,7 @@ Features, amount names and sites are compared as exact byte strings (case-sensit
 
 ### 6.7 `place_on`
 
-`place_on(salt, nodes, needs, domain, key, k)` takes nodes with their profiles. It keeps the nodes whose profile meets `needs`, orders them by `(W(m), S(m), m)` descending, and returns the first `min(k, number kept)`. Node identifiers in the input MUST be distinct (see section 13).
+`place_on(salt, nodes, needs, domain, key, k)` takes nodes with their profiles. It keeps the nodes whose profile meets `needs`, orders them by `(W(m), S(m), m)` descending, and returns the first `min(k, number kept)`. Node identifiers in the input SHOULD be distinct. A node given more than once counts once, by its first entry in that order (its largest weight among the entries kept), and the result has no duplicates.
 
 With equal weights, `W` orders nodes as `S` does, and ties in `W` fall back to `S`, so `place_on` returns the same order as `place` over the same identifiers. A node with weight 2 wins about twice as many keys as one with weight 1.
 
@@ -446,23 +446,25 @@ A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps ar
 
 A replica holds at most one value with the stamp and writer it was written with. A write `(writer, stamp, value)` is applied as follows:
 
-- if the replica holds a value and `stamp` is not newer than the held stamp (`stamp <= held`), the write MUST be refused as **stale**, and the replica is unchanged;
+- if the replica holds this very write (the same `writer`, `stamp` and `value`), the write MUST be accepted again, and the replica is unchanged;
+- otherwise, if the replica holds a value and `stamp` is not newer than the held stamp (`stamp <= held`), the write MUST be refused as **stale**, and the replica is unchanged;
 - otherwise the replica MUST store `writer`, `stamp` and `value`.
 
-An equal stamp is refused, from any writer. A replica that holds no value accepts any stamp.
+So a retried write gets the answer its first attempt got, as long as nothing newer has been stored in between (section 13). An equal stamp from another writer, or with another value, is refused. A replica that holds no value accepts any stamp.
 
 ### 7.3 Reading
 
-Given replies from replicas, the freshest is the reply with the newest stamp among those that hold a value. If several have that stamp, the reference implementation picks the last of them in the order given (section 13).
+Given replies from replicas, the freshest is the reply with the newest stamp among those that hold a value. If several have that stamp, the one with the larger writer identifier wins. The choice depends only on the replies, not on the order they are given in. (The reference implementation breaks a remaining tie, equal stamps and writers, by the larger value; section 7.2 makes such replies hold the same write.)
 
 ### 7.4 Quorums
 
 A replica set of `n` replicas with write quorum `w` and read quorum `r` is valid if and only if
 
-1. `2w > n` (two writes cannot both commit), and
-2. `r + w > n` (a read overlaps the latest write).
+1. `2w > n` (two writes cannot both commit),
+2. `r + w > n` (a read overlaps the latest write), and
+3. `w <= n` and `r <= n` (both quorums can be gathered).
 
-An implementation MUST refuse an invalid configuration. The reference implementation checks rule 1 first and reports `no-majority`, then rule 2 and reports `no-overlap`. The usual configuration is the majority, `w = r = floor(n / 2) + 1`.
+An implementation MUST refuse an invalid configuration. The reference implementation checks rule 1 first and reports `no-majority`, then rule 2 and reports `no-overlap`, then rule 3 and reports `unattainable`. Together the rules imply `n >= 1`, `w >= 1` and `r >= 1`. The usual configuration is the majority, `w = r = floor(n / 2) + 1`; an empty replica set has none, and asking for its majority MUST be refused (`no-replicas`).
 
 Section 9.5 defines the messages that read and write replicas.
 
@@ -1042,31 +1044,28 @@ The points below describe what the code does today where its behaviour looks acc
 7. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
 8. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
 9. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
-10. **Duplicate nodes in `place_on`.** The reference implementation removes duplicate node identifiers only when they end up next to each other after sorting, so the same identifier with two different weights can appear twice in the result.
-11. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
-12. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
-13. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
-14. **Equal stamps.** A write with the stamp the replica already holds is refused, even when it repeats the same write from the same writer, so an idempotent retry fails as stale.
-15. **Freshest ties.** Between replies with equal stamps, the last one in input order wins, not the one with the larger writer identifier that the planned register protocol needs.
-16. **Unattainable quorums.** A configuration with `w > n` or `r > n` is accepted (for example `n = 3, w = 5, r = 5`), and `majority(0)` gives `w = r = 1`.
-17. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
-18. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts link and folder entries within the destination.
-19. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
-20. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
-21. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
-22. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
-23. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
-24. **Sessions across workers.** Sessions are returned only to clients connected directly to the worker (section 9.3); a session cannot be passed to another worker.
-25. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
-26. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
-27. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
-28. **Credentials on calls.** Where a call carries its caller's credential, how a runtime caches the credentials it has checked, and how the caller's subject reaches the service are not specified, and runtimes do not yet check credentials on calls or admission credentials on links (section 14).
-29. **Issuer keys.** The trust set has no versions and no validity periods for keys: a key is trusted or revoked as a whole, so rotating keys is adding the new key, then revoking the old one once its credentials have expired. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
-30. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, and its time bound is local, so a credential near the bounds can pass on one runtime and fail on another.
-31. **Credential clocks.** The skew allowance is local, and a credential has no not-before time: it is valid from the moment it is issued, whatever the checker's clock says.
-32. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
-33. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
-34. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
+10. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
+11. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
+12. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
+13. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
+14. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
+15. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts link and folder entries within the destination.
+16. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
+17. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
+18. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
+19. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
+20. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
+21. **Sessions across workers.** Sessions are returned only to clients connected directly to the worker (section 9.3); a session cannot be passed to another worker.
+22. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
+23. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
+24. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
+25. **Credentials on calls.** Where a call carries its caller's credential, how a runtime caches the credentials it has checked, and how the caller's subject reaches the service are not specified, and runtimes do not yet check credentials on calls or admission credentials on links (section 14).
+26. **Issuer keys.** The trust set has no versions and no validity periods for keys: a key is trusted or revoked as a whole, so rotating keys is adding the new key, then revoking the old one once its credentials have expired. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
+27. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, and its time bound is local, so a credential near the bounds can pass on one runtime and fail on another.
+28. **Credential clocks.** The skew allowance is local, and a credential has no not-before time: it is valid from the moment it is issued, whatever the checker's clock says.
+29. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
+30. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
+31. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
 
 ## 14. Caller credentials (version 0, provisional)
 

@@ -199,14 +199,14 @@ impl Config {
         })
     }
 
-    /// A replica set with majority quorums.
-    pub fn majority(replicas: impl IntoIterator<Item = WorkerId>) -> Self {
+    /// A replica set with majority quorums. Refuses an empty set.
+    pub fn majority(replicas: impl IntoIterator<Item = WorkerId>) -> Result<Self, Error> {
         let replicas: BTreeSet<_> = replicas.into_iter().collect();
-        let quorum = Quorum::majority(replicas.len());
-        Self {
+        let quorum = Quorum::majority(replicas.len())?;
+        Ok(Self {
             replicas: replicas.into_iter().collect(),
             quorum,
-        }
+        })
     }
 
     /// The replicas, sorted.
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn write_then_read_with_one_replica_down() {
         let mut rs = replicas(&[true, true, false]);
-        let config = Config::majority([1, 2, 3]);
+        let config = Config::majority([1, 2, 3]).unwrap();
         let mut a = RegisterClient::new(10, config.clone(), 1);
         let mut b = RegisterClient::new(20, config, 1);
 
@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn no_majority_no_progress() {
         let mut rs = replicas(&[true, false, false]);
-        let mut c = RegisterClient::new(10, Config::majority([1, 2, 3]), 1);
+        let mut c = RegisterClient::new(10, Config::majority([1, 2, 3]).unwrap(), 1);
         let (mut w, out) = c.write(7);
         run(&mut w, out, &mut rs);
         assert_eq!(w.outcome(), None);
@@ -583,7 +583,7 @@ mod tests {
             tag,
             value: Some(5),
         });
-        let mut c = RegisterClient::new(20, Config::majority([1, 2, 3]), 1);
+        let mut c = RegisterClient::new(20, Config::majority([1, 2, 3]).unwrap(), 1);
         let (mut r, out) = c.read::<u32>();
         run(&mut r, out, &mut rs);
         assert_eq!(
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn stale_epoch_is_fenced_and_the_operation_starts_over() {
         let mut rs = replicas(&[true, true, true]);
-        let config = Config::majority([1, 2, 3]);
+        let config = Config::majority([1, 2, 3]).unwrap();
         // A client with a newer view writes first; the replicas learn epoch 2.
         let mut new = RegisterClient::new(10, config.clone(), 2);
         let (mut w, out) = new.write(1);
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn a_store_fenced_midway_keeps_its_tag() {
-        let config = Config::majority([1, 2, 3]);
+        let config = Config::majority([1, 2, 3]).unwrap();
         let mut c = RegisterClient::new(10, config, 1);
         let (mut w, out) = c.write(9u32);
         let mut rs = replicas(&[true, true, true]);
@@ -688,11 +688,11 @@ mod tests {
     #[test]
     fn config_checks_sizes() {
         assert_eq!(
-            Config::new([1, 2, 3], Quorum::majority(5)),
+            Config::new([1, 2, 3], Quorum::majority(5).unwrap()),
             Err(Error::WrongSize { replicas: 3, n: 5 })
         );
-        assert_eq!(Config::majority([1, 2, 3]).tolerated_failures(), 1);
-        assert_eq!(Config::majority(1..=5).tolerated_failures(), 2);
-        assert_eq!(Config::majority(1..=4).tolerated_failures(), 1);
+        assert_eq!(Config::majority([1, 2, 3]).unwrap().tolerated_failures(), 1);
+        assert_eq!(Config::majority(1..=5).unwrap().tolerated_failures(), 2);
+        assert_eq!(Config::majority(1..=4).unwrap().tolerated_failures(), 1);
     }
 }

@@ -95,9 +95,20 @@ pub enum Error {
         /// The time between renewal rounds.
         renew_every: u64,
     },
-    /// A log compaction needs at least one replica.
+    /// A replica set with no replicas: a log compaction and a quorum need
+    /// at least one.
     #[error("the replica set is empty")]
     NoReplicas,
+    /// A quorum larger than the replica set can never be gathered.
+    #[error("write ({write}) and read ({read}) quorums must not exceed n ({n})")]
+    Unattainable {
+        /// Replica count.
+        n: usize,
+        /// Write quorum.
+        write: usize,
+        /// Read quorum.
+        read: usize,
+    },
     /// An entry at or below a log's compaction cut that the snapshot does
     /// not hold: it is refused, and a writer refuses to append it.
     #[error("entry at or below the compaction cut")]
@@ -152,7 +163,9 @@ pub enum Error {
 }
 
 impl Quorum {
-    /// Checks and creates a quorum configuration.
+    /// Checks and creates a quorum configuration: two write quorums must
+    /// overlap (`2w > n`), a read quorum must overlap a write quorum
+    /// (`r + w > n`), and both must be attainable (`w <= n`, `r <= n`).
     pub fn new(n: usize, write: usize, read: usize) -> Result<Self, Error> {
         if write * 2 <= n {
             return Err(Error::NoMajority { n, write });
@@ -160,17 +173,24 @@ impl Quorum {
         if read + write <= n {
             return Err(Error::NoOverlap { n, write, read });
         }
+        if write > n || read > n {
+            return Err(Error::Unattainable { n, write, read });
+        }
         Ok(Self { n, write, read })
     }
 
-    /// The smallest valid configuration: majority writes, majority reads.
-    pub fn majority(n: usize) -> Self {
+    /// The smallest valid configuration: majority writes, majority reads,
+    /// `⌊n / 2⌋ + 1` each. An empty replica set has no quorum and is refused.
+    pub fn majority(n: usize) -> Result<Self, Error> {
+        if n == 0 {
+            return Err(Error::NoReplicas);
+        }
         let m = n / 2 + 1;
-        Self {
+        Ok(Self {
             n,
             write: m,
             read: m,
-        }
+        })
     }
 
     /// Replica count.
@@ -198,9 +218,15 @@ pub struct Replica<V> {
     pub value: Option<V>,
 }
 
-impl<V> Replica<V> {
-    /// Applies a write if it is newer than the current one.
+impl<V: PartialEq> Replica<V> {
+    /// Applies a write if it is newer than the current one. The write the
+    /// replica holds, repeated (same owner, stamp and value), is accepted
+    /// again and changes nothing, so a retry gets the answer the first
+    /// attempt got.
     pub fn apply(&mut self, owner: WorkerId, stamp: Stamp, value: V) -> Result<(), Error> {
+        if stamp == self.stamp && self.owner == Some(owner) && self.value.as_ref() == Some(&value) {
+            return Ok(());
+        }
         if stamp <= self.stamp && self.value.is_some() {
             return Err(Error::Stale {
                 got: stamp,
@@ -214,15 +240,17 @@ impl<V> Replica<V> {
     }
 }
 
-/// Picks the freshest value out of read-quorum replies.
+/// Picks the freshest value out of read-quorum replies: the newest stamp,
+/// then the larger owner, then the larger value. The choice depends only on
+/// the replies, never on their order.
 pub fn freshest<'a, V>(replies: impl IntoIterator<Item = &'a Replica<V>>) -> Option<&'a Replica<V>>
 where
-    V: 'a,
+    V: Ord + 'a,
 {
     replies
         .into_iter()
         .filter(|r| r.value.is_some())
-        .max_by_key(|r| r.stamp)
+        .max_by(|a, b| (a.stamp, a.owner, &a.value).cmp(&(b.stamp, b.owner, &b.value)))
 }
 
 #[cfg(test)]
@@ -244,8 +272,17 @@ mod tests {
             Quorum::new(4, 2, 3),
             Err(Error::NoMajority { n: 4, write: 2 })
         );
-        let m = Quorum::majority(4);
+        let m = Quorum::majority(4).unwrap();
         assert_eq!((m.write(), m.read()), (3, 3));
+        assert_eq!(Quorum::majority(0), Err(Error::NoReplicas));
+        assert_eq!(
+            Quorum::new(3, 5, 5),
+            Err(Error::Unattainable {
+                n: 3,
+                write: 5,
+                read: 5
+            })
+        );
     }
 
     #[test]

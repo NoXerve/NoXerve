@@ -168,6 +168,10 @@ impl Needs {
 /// With equal weights the order is the same as [`place`]'s. The arithmetic is
 /// integer-only (a fixed-point logarithm), so every implementation on every
 /// platform computes the same ranking.
+///
+/// Node identifiers should be distinct. A node given more than once is
+/// ranked by its best entry among those that meet `needs`, and returned
+/// once.
 pub fn place_on<'a>(
     salt: &ClusterSalt,
     nodes: impl IntoIterator<Item = (WorkerId, &'a Profile)>,
@@ -185,8 +189,14 @@ pub fn place_on<'a>(
         })
         .collect();
     scored.sort_unstable_by(|a, b| b.cmp(a));
-    scored.dedup_by_key(|s| s.2);
-    scored.into_iter().take(k).map(|(_, _, w)| w).collect()
+    // Keep each node's best entry: its first in ranked order.
+    let mut seen = std::collections::BTreeSet::new();
+    scored
+        .into_iter()
+        .filter(|s| seen.insert(s.2))
+        .take(k)
+        .map(|(_, _, w)| w)
+        .collect()
 }
 
 /// Moves the nodes at `site` to the front of `ranked`, keeping the order

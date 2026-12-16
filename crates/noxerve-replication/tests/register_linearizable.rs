@@ -208,7 +208,7 @@ const CLIENT_BASE: u64 = 1000;
 
 impl Sim {
     fn new(seed: u64, s: Settings) -> Self {
-        let config = Config::majority(1..=s.replicas);
+        let config = Config::majority(1..=s.replicas).expect("replicas");
         let mut sim = Self {
             rng: Rng(seed),
             now: 0,

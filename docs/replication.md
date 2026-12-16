@@ -379,14 +379,14 @@ A round is the candidate's boot id and a counter, so replies to an earlier proce
 pub struct Stamp { pub epoch: u64, pub sequence: u64 }
 ```
 
-A `Stamp` orders writes, first by `epoch`, then by `sequence`. It is the ordering part of a register tag. `Replica` is the rule for a single writer per epoch: it refuses a write whose stamp is not newer than the one it holds.
+A `Stamp` orders writes, first by `epoch`, then by `sequence`. It is the ordering part of a register tag. `Replica` is the rule for a single writer per epoch: it refuses a write whose stamp is not newer than the one it holds, except the write it holds, repeated, which it accepts again without change, so a retry gets the answer its first attempt got.
 
 ```rust
 replica.apply(writer, Stamp { epoch: 2, sequence: 0 }, value)?;   // accepted
 replica.apply(other, Stamp { epoch: 1, sequence: 50 }, v)?;       // Err(Stale): fenced
 ```
 
-For a lease, the whole stamp is the fencing token: its epoch is the epoch of the view the grant was made in, and its sequence grows with every grant, as with register tags. `freshest` picks the value with the highest stamp from a set of replies.
+For a lease, the whole stamp is the fencing token: its epoch is the epoch of the view the grant was made in, and its sequence grows with every grant, as with register tags. `freshest` picks the value with the highest stamp from a set of replies; between equal stamps the larger writer wins, so the choice never depends on the order the replies came in.
 
 ### `Quorum`: sizes that overlap
 
@@ -394,10 +394,11 @@ For a lease, the whole stamp is the fencing token: its epoch is the epoch of the
 Quorum::new(5, 3, 3)?;   // ok
 Quorum::new(5, 3, 2)?;   // Err(NoOverlap): a read could miss the latest write
 Quorum::new(4, 2, 3)?;   // Err(NoMajority): two writes could both commit
-Quorum::majority(n);     // the usual choice
+Quorum::new(3, 5, 5)?;   // Err(Unattainable): five replies from three replicas
+Quorum::majority(n)?;    // the usual choice; Err(NoReplicas) for n = 0
 ```
 
-Two rules are enforced: writes need a majority (`2w > n`), and reads overlap writes (`r + w > n`).
+Three rules are enforced: writes need a majority (`2w > n`), reads overlap writes (`r + w > n`), and both quorums can be gathered (`w <= n`, `r <= n`).
 
 ## How it is tested
 
@@ -405,6 +406,7 @@ Two rules are enforced: writes need a majority (`2w > n`), and reads overlap wri
 - **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
 - **`lease`:** unit tests for every rule above. A property test sends a voter random pre-votes, grants, renewals and releases, with restarts and waits in between, and checks that it never promises the lease to a member while its promise to another is live, never lowers its token or version, and changes nothing on a pre-vote. A deterministic simulation runs 3 or 5 voters and 2 or 4 candidates for 120 simulated seconds per run (60 seeded runs) with a lease of 1 s and a margin of 50 ms: 10% message loss, 3% duplication, per-link delays of 0.2 to 5 ms or, on 30% of links, 20 to 150 ms, 3% of messages delayed up to 400 ms, members and links cut off for 0.3 to 3 s, crashes about every 15 s per member with 1 ms to 3 s of downtime, clock rates within ±2% of real time that change at every restart, and holders that hand over or release at random. The checker works in real time, which no member can read: no two tenures may overlap, tokens must grow from tenure to tenure, and every moment a candidate says it holds the lease must fall in its tenure. The same simulation with a margin too small for the drift (0.5% against ±8%) finds overlaps.
 - **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; a release lets the next contender in sooner than an expiry; a handover reaches the named worker within milliseconds; a holder whose worker stops is replaced once the voters' promises run out. Workers restarted with their data directories keep their pinned set, refuse grants for one lease period, then grant a token newer than any before; workers without one refuse as restarting. `examples/lease` runs three processes, kills the holder, and checks from the times they print that a new holder appears within the lease plus 3 s, under a larger token, with no overlap.
+- **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, hybrid logical clocks grow strictly, and `freshest` is invariant under permutation; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers (a Wing and Gong search). With a majority down, no operation completes.
 
 ## Planned

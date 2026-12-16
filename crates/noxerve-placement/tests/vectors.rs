@@ -169,7 +169,14 @@ fn reference_place_on(
         })
         .collect();
     scored.sort_by(|a, b| b.cmp(a));
-    scored.into_iter().take(k).map(|(_, _, id)| id).collect()
+    // A node named twice counts once, by its first entry in this order.
+    let mut seen = BTreeSet::new();
+    scored
+        .into_iter()
+        .filter(|(_, _, id)| seen.insert(*id))
+        .take(k)
+        .map(|(_, _, id)| id)
+        .collect()
 }
 
 #[test]
@@ -514,6 +521,19 @@ fn generate_vectors() {
             b"k".to_vec(),
             3,
         ),
+        (
+            "a node named twice counts once, by its best entry that meets the needs".into(),
+            vec![
+                (1, gpu_box.clone()),
+                (2, rented.clone()),
+                (1, laptop.clone()),
+                (3, rented.clone()),
+            ],
+            needs(&["gpu"], &[]),
+            b"t".to_vec(),
+            b"k".to_vec(),
+            3,
+        ),
     ];
     // Weighted rankings over many keys, so an implementation that differs
     // anywhere in the score function shows up.
@@ -533,6 +553,25 @@ fn generate_vectors() {
             b"task".to_vec(),
             i.to_be_bytes().to_vec(),
             6,
+        ));
+    }
+    // A node named twice counts once, by its best entry. With these keys
+    // its two entries rank apart, with other nodes between them.
+    let twice: Vec<(u64, Profile)> = vec![
+        (1, light.clone()),
+        (2, light.clone()),
+        (3, heavy.clone()),
+        (4, light.clone()),
+        (1, heavy.clone()),
+    ];
+    for i in [4u32, 6, 8] {
+        place_on_inputs.push((
+            format!("a node named twice counts once, key {i}"),
+            twice.clone(),
+            Needs::default(),
+            b"task".to_vec(),
+            i.to_be_bytes().to_vec(),
+            5,
         ));
     }
     // With equal weights, place_on ranks as place does.

@@ -27,8 +27,8 @@ let owners = place(&salt, &view, b"task", b"13100", 4);   // e.g. [4, 3, 8, 6]
 `place` uses **rendezvous hashing** (highest random weight, Thaler and Ravishankar, 1998). Each member gets a score `blake3_keyed(salt, domain ‖ key ‖ member_id)`; the `k` highest scores win.
 
 - **Same inputs, same answer.** Every worker with the same salt and view gets the same list, without messages.
-- **No duplicates.** The `k` members are always distinct.
-- **Minimal movement.** When a member joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`.
+- **No duplicates.** The `k` members are always distinct, for `place_on` too, even when its input names a node twice.
+- **Minimal movement.** When a member joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`, and over random views by the law tests in `tests/laws.rs`.
 - **Domains.** `domain` separates unrelated uses (which nodes run a service, which workers handle a task, replica sets) so they do not all land on the same members.
 - **Salt.** The group's placement seed is turned into a 32-byte salt. Groups with different seeds place differently; the salt is not a secret worth protecting.
 
