@@ -1,0 +1,1176 @@
+{
+  "about": "Membership verdicts (protocol section 9.2). Each case starts member 1 alone, with the default configuration, and tells it of `members`, alive at incarnation 0, in one gossip message with heartbeat 0. Then come the steps. `message`: a gossip message from `from` carrying `heartbeat` and `updates`, each [id, incarnation, status] or, for a suspicion, [id, incarnation, \"suspect\", accuser]. `beats`: `count` messages from each member of `from` in turn, each without updates and with a fresh heartbeat (one above the largest that member sent before in the case). `rounds`: that many rounds of member 1's own loop; nobody answers its probes or requests. Each step's `then` gives the events member 1 reported during the step, in order, its count of fresh heartbeats observed so far (`progress`) and whether it is degraded. `after` gives member 1's belief about each member (null: forgotten), its count of fresh heartbeats (`progress`), whether it is degraded and its own incarnation. Probe targets and helpers are chosen at random, so no case depends on an answer to a probe.",
+  "cases": [
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 3,
+        "statuses": {
+          "2": "alive",
+          "3": "alive"
+        }
+      },
+      "members": [
+        2,
+        3
+      ],
+      "name": "a heartbeat is fresh once: repeated and older ones count nothing",
+      "steps": [
+        {
+          "message": {
+            "from": 2,
+            "heartbeat": 5,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 2,
+            "heartbeat": 5,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 2,
+            "heartbeat": 4,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 2,
+            "heartbeat": 6,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 2
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 3
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 1,
+        "statuses": {
+          "2": "dead",
+          "3": "alive"
+        }
+      },
+      "members": [
+        2,
+        3
+      ],
+      "name": "messages from unknown and dead members are no progress",
+      "steps": [
+        {
+          "message": {
+            "from": 9,
+            "heartbeat": 50,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                0,
+                "dead"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              }
+            ],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 2,
+            "heartbeat": 7,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 1
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 14,
+        "statuses": {
+          "2": "dead",
+          "3": "alive",
+          "4": "alive",
+          "5": "alive",
+          "6": "alive",
+          "7": "alive",
+          "8": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "name": "a confirmed suspicion: dead once enough fresh heartbeats came from enough members",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                4
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 5,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                5
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "rounds": 20,
+          "then": {
+            "degraded": true,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "beats": {
+            "count": 12,
+            "from": [
+              6
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 12
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 12
+          }
+        },
+        {
+          "beats": {
+            "count": 1,
+            "from": [
+              7,
+              8
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 14
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              }
+            ],
+            "progress": 14
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": true,
+        "incarnation": 0,
+        "progress": 0,
+        "statuses": {
+          "2": "suspect",
+          "3": "alive",
+          "4": "alive",
+          "5": "alive",
+          "6": "alive",
+          "7": "alive",
+          "8": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "name": "the verdict waits for the others, not for rounds",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                4
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 5,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                5
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "rounds": 200,
+          "then": {
+            "degraded": true,
+            "events": [],
+            "progress": 0
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 19,
+        "statuses": {
+          "2": "dead",
+          "3": "alive",
+          "4": "alive",
+          "5": "alive",
+          "6": "alive",
+          "7": "alive",
+          "8": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "name": "hearing from the suspect starts the count again",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                4
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "message": {
+            "from": 5,
+            "heartbeat": 0,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                5
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "beats": {
+            "count": 4,
+            "from": [
+              6,
+              7,
+              8
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 12
+          }
+        },
+        {
+          "message": {
+            "from": 2,
+            "heartbeat": 9,
+            "updates": []
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 13
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 13
+          }
+        },
+        {
+          "beats": {
+            "count": 2,
+            "from": [
+              6,
+              7,
+              8
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 19
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              }
+            ],
+            "progress": 19
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": true,
+        "incarnation": 0,
+        "progress": 52,
+        "statuses": {
+          "2": "suspect",
+          "3": "alive",
+          "4": "alive",
+          "5": "alive",
+          "6": "alive",
+          "7": "alive",
+          "8": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "name": "one accuser: the member checks the suspect itself, and gives no verdict while its checks stay inconclusive",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 1
+          }
+        },
+        {
+          "beats": {
+            "count": 8,
+            "from": [
+              6,
+              7,
+              8
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 25
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 25
+          }
+        },
+        {
+          "beats": {
+            "count": 9,
+            "from": [
+              6,
+              7,
+              8
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 52
+          }
+        },
+        {
+          "rounds": 30,
+          "then": {
+            "degraded": true,
+            "events": [],
+            "progress": 52
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 74,
+        "statuses": {
+          "2": "alive",
+          "3": "alive",
+          "4": "alive",
+          "5": "alive",
+          "6": "alive",
+          "7": "alive",
+          "8": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "name": "a refutation with a higher incarnation ends the suspicion",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                0,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                1,
+                "alive"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "recovered": 2
+              }
+            ],
+            "progress": 2
+          }
+        },
+        {
+          "beats": {
+            "count": 24,
+            "from": [
+              6,
+              7,
+              8
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 74
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 74
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 4,
+        "statuses": {
+          "2": "suspect",
+          "3": "alive",
+          "4": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4
+      ],
+      "name": "accusations of an older incarnation, and alive news of the same one, change nothing",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                3,
+                "alive"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 2,
+            "updates": [
+              [
+                2,
+                2,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 2
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 3,
+            "updates": [
+              [
+                2,
+                3,
+                "suspect",
+                3
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 3
+          }
+        },
+        {
+          "message": {
+            "from": 4,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                3,
+                "alive"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 4
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 4,
+        "statuses": {
+          "2": "left",
+          "3": "alive"
+        }
+      },
+      "members": [
+        2,
+        3
+      ],
+      "name": "dead is final for its incarnation; a higher one brings the member back",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                0,
+                "dead"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              }
+            ],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 2,
+            "updates": [
+              [
+                2,
+                0,
+                "alive"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 2
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 3,
+            "updates": [
+              [
+                2,
+                1,
+                "alive"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "joined": 2
+              }
+            ],
+            "progress": 3
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 4,
+            "updates": [
+              [
+                2,
+                1,
+                "left"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "left": 2
+              }
+            ],
+            "progress": 4
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 2,
+        "progress": 2,
+        "statuses": {
+          "2": "alive",
+          "3": "alive"
+        }
+      },
+      "members": [
+        2,
+        3
+      ],
+      "name": "a suspicion of this member is refuted with a higher incarnation",
+      "steps": [
+        {
+          "message": {
+            "from": 2,
+            "heartbeat": 1,
+            "updates": [
+              [
+                1,
+                0,
+                "suspect",
+                2
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "refuted": 1
+              }
+            ],
+            "progress": 1
+          }
+        },
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                1,
+                1,
+                "dead"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "refuted": 2
+              }
+            ],
+            "progress": 2
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 0,
+        "statuses": {
+          "2": "dead"
+        }
+      },
+      "members": [
+        2
+      ],
+      "name": "a group of two: three missed direct probes, then four of the member's own rounds",
+      "steps": [
+        {
+          "rounds": 3,
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "suspected": 2
+              }
+            ],
+            "progress": 0
+          }
+        },
+        {
+          "rounds": 3,
+          "then": {
+            "degraded": true,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              }
+            ],
+            "progress": 0
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": true,
+        "incarnation": 0,
+        "progress": 0,
+        "statuses": {
+          "2": "alive",
+          "3": "alive",
+          "4": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4
+      ],
+      "name": "a member that hears no fresh heartbeat for five rounds is degraded, and accuses nobody",
+      "steps": [
+        {
+          "rounds": 4,
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": true,
+            "events": [],
+            "progress": 0
+          }
+        },
+        {
+          "rounds": 40,
+          "then": {
+            "degraded": true,
+            "events": [],
+            "progress": 0
+          }
+        }
+      ]
+    },
+    {
+      "after": {
+        "degraded": false,
+        "incarnation": 0,
+        "progress": 241,
+        "statuses": {
+          "2": null,
+          "3": "alive",
+          "4": "alive"
+        }
+      },
+      "members": [
+        2,
+        3,
+        4
+      ],
+      "name": "a dead member's record is kept until the others made enough progress",
+      "steps": [
+        {
+          "message": {
+            "from": 3,
+            "heartbeat": 1,
+            "updates": [
+              [
+                2,
+                0,
+                "dead"
+              ]
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [
+              {
+                "died": 2
+              }
+            ],
+            "progress": 1
+          }
+        },
+        {
+          "rounds": 300,
+          "then": {
+            "degraded": true,
+            "events": [],
+            "progress": 1
+          }
+        },
+        {
+          "beats": {
+            "count": 120,
+            "from": [
+              3,
+              4
+            ]
+          },
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 241
+          }
+        },
+        {
+          "rounds": 1,
+          "then": {
+            "degraded": false,
+            "events": [],
+            "progress": 241
+          }
+        }
+      ]
+    }
+  ],
+  "config": {
+    "alone_misses": 3,
+    "confirmations": 3,
+    "degraded_rounds": 5,
+    "suspicion_heartbeats_8": 4,
+    "suspicion_heartbeats_8_unconfirmed": 24,
+    "tombstone_heartbeats": 240,
+    "witnesses": 3
+  }
+}

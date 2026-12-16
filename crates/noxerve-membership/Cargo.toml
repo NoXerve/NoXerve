@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-membership"
-description = "Leaderless SWIM-style membership for NoXerve, as a sans-IO state machine"
+description = "Leaderless gossip membership for NoXerve, as a sans-IO state machine, counted in rounds"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,3 +18,4 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"

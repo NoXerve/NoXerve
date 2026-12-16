@@ -10,8 +10,6 @@
 //! Suspicions are left out: they start timers and count accusers, which no
 //! merge law covers.
 
-use std::time::Duration;
-
 use noxerve_membership::{Config, Membership, Message, Meta, Status, Update};
 use noxerve_placement::WorkerId;
 use proptest::prelude::*;
@@ -49,9 +47,9 @@ fn after(batches: &[Vec<Update>]) -> Membership {
     let mut m = member();
     for gossip in batches {
         m.receive(
-            Duration::ZERO,
             9,
             Message::Gossip {
+                heartbeat: 0,
                 gossip: gossip.clone(),
             },
         );
