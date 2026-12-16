@@ -84,6 +84,25 @@ def credential():
             write("credential", bytes([which]) + bytes.fromhex(case["bytes"]))
 
 
-for make in (frame, datatype, membership, unix_handshake, manifest, nox_unpack, credential):
+def signing():
+    vectors = load("signing.json")
+    write("signing", bytes.fromhex(vectors["package"]["signature_file"]))
+    for case in vectors["lists"] + vectors["accepts"]:
+        write("signing", bytes.fromhex(case["bytes"]))
+    for case in vectors["checks"]:
+        if case["signature_file"]:
+            write("signing", bytes.fromhex(case["signature_file"]))
+
+
+for make in (
+    frame,
+    datatype,
+    membership,
+    unix_handshake,
+    manifest,
+    nox_unpack,
+    credential,
+    signing,
+):
     make()
 print("seeded", ", ".join(sorted(p.name for p in CORPUS.iterdir())))

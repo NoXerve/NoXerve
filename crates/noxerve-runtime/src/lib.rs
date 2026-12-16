@@ -14,6 +14,8 @@
 //!   WebAssembly component ([`Wasm`]) that runs in wasmtime;
 //! * [`client`]: the side of a program that calls workers without being
 //!   one;
+//! * [`credentials`]: caller credentials on calls and admission credentials
+//!   on links, checked offline against the deployment's trust set;
 //! * [`host`]: the wasmtime engine that hosts components;
 //! * [`blob`]: declared `blob` objects, content-addressed and replicated
 //!   in chunks;
@@ -66,6 +68,7 @@
 pub mod blob;
 mod callables;
 pub mod client;
+pub mod credentials;
 pub mod host;
 mod incarnation;
 pub mod kernel;
@@ -85,6 +88,7 @@ pub mod worker;
 
 pub use blob::{Blob, BlobOptions, BlobReader};
 pub use callables::CallableRef;
+pub use credentials::{Caller, Credentials};
 pub use lease::{
     Lease, LeaseError, LeaseEvent, LeaseOptions, Refusal, SinkFence, SinkRefusal, Token,
 };
@@ -95,15 +99,17 @@ pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
     Callable, Decision, Detail, Event, Functions, Gone, Health, JoinError, Keys, PeerInfo,
     Presented, Reply, Request, Role, Store, Swap, Wasm, Worker, WorkerBuilder, WorkerError,
+    admit_by_credential,
 };
 
+pub use noxerve_credential as credential;
 pub use noxerve_datatype as datatype;
 pub use noxerve_datatype::Value;
 pub use noxerve_membership as membership;
 pub use noxerve_net as net;
 pub use noxerve_net::{LocalPeer, PeerId, PeerKey};
 pub use noxerve_pkg as pkg;
-pub use noxerve_pkg::Law;
+pub use noxerve_pkg::{Law, Who};
 pub use noxerve_placement as placement;
 pub use noxerve_placement::{View, WorkerId};
 pub use noxerve_replication as replication;

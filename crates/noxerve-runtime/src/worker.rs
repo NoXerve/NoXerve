@@ -69,9 +69,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use noxerve_credential::{Allowed, Refusal};
 use noxerve_datatype::{CallableIndex, Value};
 use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
-use noxerve_pkg::{Law, Manifest, StateKind};
+use noxerve_pkg::{Law, Manifest, StateKind, Who};
 use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::{View, WorkerId};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -80,6 +81,7 @@ use wasmtime::component::Component;
 
 use crate::blob::{Blob, BlobOptions, BlobRt};
 use crate::callables::{CallableRef, Handle, Route};
+use crate::credentials::{Access, Caller, Credentials};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::lease::{Lease, LeaseOptions, LeaseRt};
 use crate::lend::Lending;
@@ -114,6 +116,12 @@ pub struct Presented<'a> {
     pub role: &'a Role,
     /// The credential it presented; empty if none.
     pub credential: &'a [u8],
+    /// The credential, checked as an admission credential against the
+    /// worker's [`Credentials`]: for the action `admit`, the service the
+    /// peer runs (for a client, this worker's service) and the peer ID the
+    /// link proved (docs/protocol.md, section 14.8). `None` when the worker
+    /// has no credentials, or the peer presented none.
+    pub admission: Option<&'a Result<Allowed, Refusal>>,
     /// The detail it presented.
     pub detail: &'a Detail,
     /// Who its process is, according to the kernel, when it is on this
@@ -140,6 +148,20 @@ pub enum Role {
 
 /// The admission decision a program gives a worker.
 pub(crate) type Admit = Arc<dyn Fn(&Presented<'_>) -> Decision + Send + Sync>;
+
+/// Admits a peer that presented a valid admission credential: one the
+/// trust set vouches for, bound to the peer's ID, for the action `admit`
+/// on the peer's service (a client's on this worker's), and that the
+/// deployment's policy allows. Refuses every other peer. It is the
+/// decision of [`WorkerBuilder::admit_credentials`], and a part a program
+/// can combine with its own.
+pub fn admit_by_credential(peer: &Presented<'_>) -> Decision {
+    match peer.admission {
+        Some(Ok(_)) => Decision::Allow,
+        Some(Err(refusal)) => Decision::Deny(format!("the admission credential: {refusal}")),
+        None => Decision::Deny("this worker admits holders of an admission credential only".into()),
+    }
+}
 
 /// The event callback a program gives a worker.
 pub(crate) type OnEvent = Arc<dyn Fn(&Event) + Send + Sync>;
@@ -300,9 +322,18 @@ pub struct Request {
     /// `None` for every other call, including calls forwarded by another
     /// worker.
     pub local: Option<LocalPeer>,
+    caller: Option<Arc<Caller>>,
 }
 
 impl Request {
+    /// Who made the call, as the caller's credential says, once the runtime
+    /// library checked it against the worker's [`Credentials`]; `None` for
+    /// a caller that presented none, for a worker without credentials,
+    /// and for an invocation of a callable, which needs none.
+    pub fn caller(&self) -> Option<&Caller> {
+        self.caller.as_deref()
+    }
+
     /// Argument `i`.
     pub fn arg(&self, i: usize) -> Result<&Value, Failure> {
         self.args.get(i).ok_or_else(|| {
@@ -442,6 +473,7 @@ where
 #[derive(Clone, Default)]
 pub struct Functions {
     map: BTreeMap<String, (Law, Function)>,
+    access: BTreeMap<String, Vec<Who>>,
 }
 
 impl Functions {
@@ -474,6 +506,43 @@ impl Functions {
     /// The law of `name`, if it was added.
     pub fn law(&self, name: &str) -> Option<Law> {
         self.map.get(name).map(|(law, _)| *law)
+    }
+
+    /// Who may call `name`, as a manifest's `[access]` says it: `name` is
+    /// a function's name, or `*` for every function without a list of its
+    /// own. A function without either is open to every admitted caller.
+    /// A call that no entry lets in, and that the deployment's policy does
+    /// not allow either, fails with `denied` before the function runs.
+    ///
+    /// ```
+    /// use noxerve_runtime::{Functions, Law, Reply, Value, Who};
+    ///
+    /// let functions = Functions::new()
+    ///     .add_with("notes.get", Law::ReadOnly, |req| async move {
+    ///         Ok(Reply::new(Value::Text(req.caller().map_or("nobody", |c| &c.subject).into())))
+    ///     })
+    ///     .access("*", [Who::Authenticated])
+    ///     .access("notes.get", [Who::Anyone]);
+    /// ```
+    pub fn access(mut self, name: impl Into<String>, who: impl IntoIterator<Item = Who>) -> Self {
+        self.access.insert(name.into(), who.into_iter().collect());
+        self
+    }
+
+    /// Who may call each function.
+    fn access_lists(&self) -> Access {
+        let default = self
+            .access
+            .get(noxerve_pkg::ACCESS_DEFAULT)
+            .cloned()
+            .unwrap_or_else(|| vec![Who::Anyone]);
+        Access::new(
+            self.map.keys().map(|name| {
+                let who = self.access.get(name).unwrap_or(&default).clone();
+                (name.clone(), name.clone(), who)
+            }),
+            default.clone(),
+        )
     }
 }
 
@@ -585,6 +654,8 @@ pub struct WorkerBuilder {
     lend: Vec<String>,
     data_dir: Option<PathBuf>,
     admit: Option<Admit>,
+    admit_credentials: bool,
+    credentials: Option<Credentials>,
     relay_limits: RelayLimits,
     on_event: Option<OnEvent>,
     handler: Option<Handler>,
@@ -768,7 +839,35 @@ impl WorkerBuilder {
     /// reach it, and its failure detector will report the peer as failed.
     pub fn admit(mut self, f: impl Fn(&Presented<'_>) -> Decision + Send + Sync + 'static) -> Self {
         self.admit = Some(Arc::new(f));
+        self.admit_credentials = false;
         self
+    }
+
+    /// Checks credentials against `credentials`: the trust set of the
+    /// service that issues them and the deployment's policy, which the
+    /// program replaces as they change (see [`crate::credentials`]).
+    ///
+    /// A call presents its caller's credential; the worker checks it before
+    /// the function runs, for that function, then who may call the
+    /// function ([`Functions::access`], a manifest's `[access]`), or the
+    /// policy. The function sees the caller in [`Request::caller`] (a
+    /// hosted component, in `peer.caller`). A hello's credential is checked
+    /// as an admission credential for [`Presented::admission`].
+    ///
+    /// Without credentials, a worker checks none: calls count as made by
+    /// no one, and only functions open to `anyone` run.
+    pub fn credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// Admits the peers that present a valid admission credential, and no
+    /// others: see [`admit_by_credential`]. It needs
+    /// [`credentials`](Self::credentials).
+    pub fn admit_credentials(self) -> Self {
+        let mut b = self.admit(admit_by_credential);
+        b.admit_credentials = true;
+        b
     }
 
     /// Admits every peer that proves a peer key, whatever it presents:
@@ -859,6 +958,11 @@ impl WorkerBuilder {
                     .into(),
             ));
         };
+        if self.admit_credentials && self.credentials.is_none() {
+            return Err(WorkerError::Invalid(
+                "admitting by admission credential needs WorkerBuilder::credentials".into(),
+            ));
+        }
         for name in &self.lend {
             if !self.leases.contains_key(name) {
                 return Err(WorkerError::Invalid(format!(
@@ -991,6 +1095,7 @@ impl WorkerBuilder {
                 .map(|n| (crate::wire::META_NODE.to_string(), n.clone()))
                 .collect(),
             admit,
+            credentials: self.credentials.clone(),
             relay_limits: self.relay_limits,
             events: events.clone(),
             incarnation,
@@ -1027,6 +1132,7 @@ impl WorkerBuilder {
                         .to_value(),
                 );
                 mesh.set_functions(functions.map.keys().cloned().collect(), laws, Vec::new());
+                mesh.set_access(functions.access_lists());
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
             Handler::Wasm(w) => {
@@ -1044,6 +1150,7 @@ impl WorkerBuilder {
                     WorkerError::Invalid(format!("the component did not start: {e:?}"))
                 })?;
                 mesh.set_functions(hosted.functions(), hosted.laws(), hosted.pinned());
+                mesh.set_access(hosted.access());
                 let events = worker.inner.events.clone();
                 let host = w.host;
                 tokio::spawn(async move {
@@ -1246,6 +1353,8 @@ impl Worker {
             lend: Vec::new(),
             data_dir: None,
             admit: None,
+            admit_credentials: false,
+            credentials: None,
             relay_limits: RelayLimits::default(),
             on_event: None,
             handler: None,
@@ -1390,7 +1499,9 @@ impl Worker {
                 )
                 .await
         } else {
-            self.mesh().peer_call(worker, function, args, handles).await
+            self.mesh()
+                .peer_call(worker, function, args, handles, None)
+                .await
         };
         answer.map(Reply::from_answer)
     }
@@ -1457,7 +1568,7 @@ impl Worker {
     ) -> Vec<(WorkerId, Result<Reply, Failure>)> {
         let handles = callables.into_iter().map(|c| c.0).collect();
         self.mesh()
-            .broadcast(function, args, handles)
+            .broadcast(function, args, handles, None)
             .await
             .into_iter()
             .map(|(w, a)| (w, a.map(Reply::from_answer)))
@@ -1810,16 +1921,17 @@ async fn run_native(
                 None => break,
             },
         };
-        let (f, args, handles, local, reply) = match job {
+        let (f, args, handles, local, caller, reply) = match job {
             Job::Call {
                 function,
                 args,
                 handles,
                 local,
+                caller,
                 reply,
                 ..
             } => match functions.map.get(&function) {
-                Some((_, f)) => (f.clone(), args, handles, local, reply),
+                Some((_, f)) => (f.clone(), args, handles, local, caller, reply),
                 None => {
                     let _ = reply.send(Err(Failure::new(
                         FailureKind::NotFound,
@@ -1842,7 +1954,7 @@ async fn run_native(
                     .get(&local_id)
                     .cloned();
                 match f {
-                    Some(f) => (f, vec![args], handles, None, reply),
+                    Some(f) => (f, vec![args], handles, None, None, reply),
                     None => {
                         let _ = reply.send(Err(Failure::new(
                             FailureKind::NotFound,
@@ -1873,6 +1985,7 @@ async fn run_native(
             args,
             callables: handles.into_iter().map(Callable).collect(),
             local,
+            caller,
         };
         tokio::spawn(async move {
             let answer: Answer = f(request).await.map(Reply::into_answer);

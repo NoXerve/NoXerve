@@ -1,4 +1,7 @@
 //! Checking a credential, offline, against a trust set and a policy.
+//!
+//! Nothing here reads a clock. A credential belongs to a revocation epoch,
+//! and stays valid until the trust set's epoch passes it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -6,7 +9,7 @@ use std::time::Duration;
 use biscuit_auth::builder::Algorithm;
 use biscuit_auth::builder::Term;
 use biscuit_auth::error::{Format, Logic, Token};
-use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, PublicKey};
+use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, PublicKey};
 
 use crate::credential::Code;
 use crate::{Credential, CredentialId, Policy, Request, key_id};
@@ -17,9 +20,6 @@ pub const MAX_CREDENTIAL_SIZE: usize = 8192;
 /// The most blocks a checker reads: the issued block and 15 attenuations.
 pub const MAX_BLOCKS: usize = 16;
 
-/// The default clock skew allowance, in seconds.
-pub const DEFAULT_SKEW: u64 = 60;
-
 /// The keys a deployment trusts to issue credentials, and what it has
 /// revoked.
 ///
@@ -27,6 +27,10 @@ pub const DEFAULT_SKEW: u64 = 60;
 /// change; every runtime holds a copy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrustSet {
+    /// The revocation epoch: a counter that only grows. Every credential
+    /// whose epoch is below it is revoked. Raising it by one revokes, at
+    /// once, every credential issued for the epoch before.
+    pub epoch: u64,
     /// Issuer public keys (32-byte Ed25519).
     pub issuers: BTreeSet<[u8; 32]>,
     /// Revoked issuer keys: credentials they signed are refused, even if the
@@ -37,12 +41,55 @@ pub struct TrustSet {
 }
 
 impl TrustSet {
-    /// A trust set of these issuer keys, with nothing revoked.
+    /// A trust set of these issuer keys, at epoch 0, with nothing revoked.
     pub fn new(issuers: impl IntoIterator<Item = [u8; 32]>) -> Self {
         TrustSet {
             issuers: issuers.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// The same trust set at revocation epoch `epoch`.
+    pub fn at_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+}
+
+/// A credential whose signatures verified against an issuer key of the
+/// trust set: the expensive half of the check, which a runtime keeps for
+/// the credentials it sees again. [`Checker::authorize`] finishes the check
+/// for each request.
+#[derive(Clone)]
+pub struct Verified {
+    token: Biscuit,
+    issuer: [u8; 32],
+    chain: Vec<CredentialId>,
+}
+
+impl Verified {
+    /// The public key of the issuer that signed it.
+    pub fn issuer(&self) -> [u8; 32] {
+        self.issuer
+    }
+
+    /// The ids of its blocks, the issued one first; the last is the
+    /// credential's id.
+    pub fn chain(&self) -> &[CredentialId] {
+        &self.chain
+    }
+
+    /// The credential's id.
+    pub fn id(&self) -> &CredentialId {
+        self.chain.last().expect("a credential has a block")
+    }
+}
+
+impl std::fmt::Debug for Verified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Verified")
+            .field("id", self.id())
+            .finish_non_exhaustive()
     }
 }
 
@@ -82,9 +129,9 @@ pub enum Refusal {
     /// The credential, or one it was derived from, is revoked.
     #[error("credential {0} revoked")]
     Revoked(CredentialId),
-    /// Expired, allowing for clock skew.
-    #[error("credential expired")]
-    Expired,
+    /// The trust set's revocation epoch has passed the credential's epoch.
+    #[error("the credential's epoch is revoked")]
+    Epoch,
     /// Bound to other peers than the caller.
     #[error("credential not valid for this peer")]
     Peer,
@@ -100,7 +147,7 @@ pub enum Refusal {
     /// Some other check in the credential failed.
     #[error("credential restricted")]
     Restricted,
-    /// Checking took more facts, iterations or time than allowed.
+    /// Checking took more facts or iterations than allowed.
     #[error("credential too costly to check")]
     Limits,
     /// Valid, but no policy rule allows the request.
@@ -111,7 +158,7 @@ pub enum Refusal {
 impl Refusal {
     /// The refusal's name, as in the test vectors: `too-large`, `malformed`,
     /// `unknown-issuer`, `bad-signature`, `issuer-revoked`, `revoked`,
-    /// `expired`, `peer`, `action`, `target`, `hint`, `restricted`, `limits`
+    /// `epoch`, `peer`, `action`, `target`, `hint`, `restricted`, `limits`
     /// or `not-permitted`.
     pub fn name(&self) -> &'static str {
         match self {
@@ -121,7 +168,7 @@ impl Refusal {
             Refusal::BadSignature => "bad-signature",
             Refusal::IssuerRevoked => "issuer-revoked",
             Refusal::Revoked(_) => "revoked",
-            Refusal::Expired => "expired",
+            Refusal::Epoch => "epoch",
             Refusal::Peer => "peer",
             Refusal::Action => "action",
             Refusal::Target => "target",
@@ -136,37 +183,46 @@ impl Refusal {
 /// Checks credentials against a trust set and a policy, offline.
 ///
 /// The embedding program keeps one per deployment and replaces its trust set
-/// and policy when the identity service publishes new ones.
+/// and policy when the identity service publishes new ones. The check reads
+/// no clock.
 #[derive(Clone, Debug)]
 pub struct Checker {
-    /// The trusted issuer keys and the revocations.
+    /// The trusted issuer keys, the revocations and the revocation epoch.
     pub trust: TrustSet,
     /// Who may do what.
     pub policy: Policy,
-    /// How far the local clock may be ahead of the issuers', in seconds: a
-    /// credential is accepted until `expires + skew`.
-    pub skew: u64,
 }
 
 impl Checker {
-    /// A checker with the default skew allowance.
+    /// A checker of this trust set and policy.
     pub fn new(trust: TrustSet, policy: Policy) -> Self {
-        Checker {
-            trust,
-            policy,
-            skew: DEFAULT_SKEW,
-        }
+        Checker { trust, policy }
     }
 
-    /// Checks `credential` for `request` at `now` (seconds since the Unix
-    /// epoch): its signatures against the trust set, the revocations, its
-    /// expiry and restrictions, and the policy.
-    pub fn check(
-        &self,
-        credential: &[u8],
-        request: &Request,
-        now: u64,
-    ) -> Result<Allowed, Refusal> {
+    /// Checks `credential` for `request`: its signatures against the trust
+    /// set, the revocations and the revocation epoch, its restrictions, and
+    /// the policy.
+    pub fn check(&self, credential: &[u8], request: &Request) -> Result<Allowed, Refusal> {
+        let verified = self.verify(credential)?;
+        let allowed = self.authorize(&verified, request)?;
+        if !self.permits(&allowed, request) {
+            return Err(Refusal::NotPermitted);
+        }
+        Ok(allowed)
+    }
+
+    /// Checks `credential` for `request` as [`Checker::check`] does, but
+    /// leaves out the policy: the credential is valid, and its own
+    /// restrictions let the request through. Who the holder is decides the
+    /// rest, by rules of the caller's choosing.
+    pub fn authenticate(&self, credential: &[u8], request: &Request) -> Result<Allowed, Refusal> {
+        self.authorize(&self.verify(credential)?, request)
+    }
+
+    /// The first steps of the check, which depend on the credential alone:
+    /// its size and form, the issuer key that signed it, its signatures,
+    /// and the revocations. [`Checker::authorize`] finishes it.
+    pub fn verify(&self, credential: &[u8]) -> Result<Verified, Refusal> {
         if credential.len() > MAX_CREDENTIAL_SIZE {
             return Err(Refusal::TooLarge);
         }
@@ -202,21 +258,48 @@ impl Checker {
             }
         }
         let (issuer, token) = verified.ok_or(Refusal::BadSignature)?;
-        if self.trust.revoked_issuers.contains(&issuer) {
+        let verified = Verified {
+            token,
+            issuer,
+            chain: parsed.chain(),
+        };
+        self.revocations(&verified)?;
+        Ok(verified)
+    }
+
+    /// Whether the trust set still trusts the issuer of `verified`, and
+    /// revokes none of its ids.
+    fn revocations(&self, verified: &Verified) -> Result<(), Refusal> {
+        if self.trust.revoked_issuers.contains(&verified.issuer) {
             return Err(Refusal::IssuerRevoked);
         }
-        let chain = parsed.chain();
-        if let Some(revoked) = chain.iter().find(|c| self.trust.revoked.contains(c)) {
+        if !self.trust.issuers.contains(&verified.issuer) {
+            return Err(Refusal::UnknownIssuer);
+        }
+        if let Some(revoked) = verified
+            .chain
+            .iter()
+            .find(|c| self.trust.revoked.contains(c))
+        {
             return Err(Refusal::Revoked(revoked.clone()));
         }
+        Ok(())
+    }
 
+    /// Finishes the check of a credential that [`Checker::verify`]
+    /// verified, for `request`, without the policy: the revocations again,
+    /// since the trust set may have changed since, then the checks of every
+    /// block against the request and the trust set's epoch, and who the
+    /// holder is.
+    pub fn authorize(&self, verified: &Verified, request: &Request) -> Result<Allowed, Refusal> {
+        self.revocations(verified)?;
         // The checks of every block, against the request's facts.
-        let facts = request_facts(request, now.saturating_sub(self.skew));
+        let facts = request_facts(request, self.trust.epoch);
         let mut authorizer = AuthorizerBuilder::new()
             .code_with_params(&facts.source, facts.params, HashMap::new())
             .and_then(|b| b.policy("allow if true"))
             .map(|b| b.set_limits(limits()))
-            .and_then(|b| b.build(&token))
+            .and_then(|b| b.build(&verified.token))
             .map_err(|_| Refusal::Malformed)?;
         match authorizer.authorize() {
             Ok(_) => {}
@@ -243,27 +326,31 @@ impl Checker {
             .map_err(query_refusal)?;
         let mut groups: Vec<String> = groups.into_iter().map(|(g,)| g).collect();
         groups.sort();
-
-        if !self.policy.allows(&subject, &groups, request) {
-            return Err(Refusal::NotPermitted);
-        }
         Ok(Allowed {
             subject,
             groups,
-            id: chain.last().expect("a credential has a block").clone(),
-            issuer,
+            id: verified.id().clone(),
+            issuer: verified.issuer,
         })
+    }
+
+    /// Whether a rule of the policy allows `request` by the holder that
+    /// `allowed` names.
+    pub fn permits(&self, allowed: &Allowed, request: &Request) -> bool {
+        self.policy
+            .allows(&allowed.subject, &allowed.groups, request)
     }
 }
 
-/// The checker's bounds on Datalog evaluation. The time bound is a guard
-/// only; credentials in this format stay far below the fact, iteration and
-/// step bounds.
+/// The checker's bounds on Datalog evaluation: facts and iterations only,
+/// so that every runtime reaches the same answer. The token library also
+/// takes a time bound; it is set far beyond what any credential within
+/// these bounds and [`MAX_CREDENTIAL_SIZE`] needs, so that it never decides.
 fn limits() -> AuthorizerLimits {
     AuthorizerLimits {
         max_facts: 1000,
         max_iterations: 100,
-        max_time: Duration::from_millis(50),
+        max_time: Duration::from_secs(1 << 32),
         ..AuthorizerLimits::default()
     }
 }
@@ -275,14 +362,19 @@ fn query_refusal(e: Token) -> Refusal {
     }
 }
 
-/// The facts that describe a request at `time`.
-fn request_facts(request: &Request, time: u64) -> Code {
+/// The facts that describe a request, under the trust set's revocation
+/// epoch.
+fn request_facts(request: &Request, epoch: u64) -> Code {
     let mut code = Code::default();
     let fact = |code: &mut Code, predicate: &str, term: Term| {
         let p = code.param(term);
         code.source.push_str(&format!("{predicate}({p});\n"));
     };
-    fact(&mut code, "time", Term::Date(time));
+    fact(
+        &mut code,
+        "epoch",
+        Term::Integer(crate::credential::epoch_term(epoch)),
+    );
     for action in request.actions() {
         fact(&mut code, "action", Term::Str(action.as_str().into()));
     }
@@ -308,11 +400,16 @@ fn failed_rule(check: &biscuit_auth::error::FailedCheck) -> String {
 pub(crate) fn classify(rule: &str) -> Refusal {
     let request: BTreeSet<&str> = predicates(rule)
         .into_iter()
-        .filter(|p| matches!(*p, "time" | "peer" | "action" | "service" | "name" | "hint"))
+        .filter(|p| {
+            matches!(
+                *p,
+                "epoch" | "peer" | "action" | "service" | "name" | "hint"
+            )
+        })
         .collect();
     let only = |set: &[&str]| !request.is_empty() && request.iter().all(|p| set.contains(p));
-    if only(&["time"]) {
-        Refusal::Expired
+    if only(&["epoch"]) {
+        Refusal::Epoch
     } else if only(&["peer"]) {
         Refusal::Peer
     } else if only(&["action"]) {
@@ -328,7 +425,7 @@ pub(crate) fn classify(rule: &str) -> Refusal {
 
 fn rank(r: &Refusal) -> usize {
     match r {
-        Refusal::Expired => 0,
+        Refusal::Epoch => 0,
         Refusal::Peer => 1,
         Refusal::Action => 2,
         Refusal::Target => 3,
@@ -379,9 +476,11 @@ mod tests {
             predicates(r#"check if name($n), $n.starts_with("a(b") or service("x\"y(")"#),
             ["name", "service"]
         );
+        assert_eq!(classify("check if epoch($e), $e <= 7"), Refusal::Epoch);
+        // No checker states a time: a check that reads one is foreign.
         assert_eq!(
             classify("check if time($t), $t < 2026-12-15T00:00:00Z"),
-            Refusal::Expired
+            Refusal::Restricted
         );
         assert_eq!(
             classify(r#"check if service("a") or name("a")"#),
@@ -391,7 +490,7 @@ mod tests {
         assert_eq!(classify(r#"check if hint("read-only")"#), Refusal::Hint);
         assert_eq!(classify(r#"check if right("x")"#), Refusal::Restricted);
         assert_eq!(
-            classify(r#"check if time($t), hint("x")"#),
+            classify(r#"check if epoch($e), hint("x")"#),
             Refusal::Restricted
         );
         assert_eq!(classify("check if false"), Refusal::Restricted);

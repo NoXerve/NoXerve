@@ -1,6 +1,6 @@
 [package]
 name = "cargo-noxerve"
-description = "Build tools for NoXerve services: cargo noxerve pack, inspect and place"
+description = "Build tools for NoXerve services: cargo noxerve pack, inspect, sign, verify and place"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

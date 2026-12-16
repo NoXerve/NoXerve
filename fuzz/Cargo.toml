@@ -81,3 +81,10 @@ path = "fuzz_targets/credential.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "signing"
+path = "fuzz_targets/signing.rs"
+test = false
+doc = false
+bench = false

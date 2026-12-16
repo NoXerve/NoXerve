@@ -11,7 +11,7 @@ This document specifies the bytes that NoXerve workers and clients exchange and 
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
 - fencing: stamps and quorums, and provisionally the lease and log messages (section 7);
-- packages: the `.nox` file and its manifest (section 8);
+- packages: the `.nox` file, its manifest, signatures, the package trust set and revocation lists (section 8);
 - frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, admission and joining, and relayed streams (section 9, version 0, provisional).
 - caller credentials: their format, attenuation and the offline check (section 14, version 0, provisional).
 
@@ -787,13 +787,15 @@ Packing MUST produce the following tar stream, so that the same inputs give the 
 
 ### 8.3 Compression and digest
 
-The tar stream is compressed with Zstandard at level 19 into a single frame, with no dictionary. The package **digest** is
+The tar stream is compressed with Zstandard at level 19 into a single frame, with no dictionary. The package **digest** is the BLAKE3 hash of the tar stream:
 
 ```text
-digest = BLAKE3(entire .nox file)
+digest = BLAKE3(tar stream)
 ```
 
-written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8.2; the compressed bytes, and therefore the digest, are reproducible only with the same Zstandard encoder and parameters (section 13). Vector `pkg.json` gives both the tar stream's hash and the package digest.
+where the tar stream is every byte that decompressing the whole `.nox` file gives, including any bytes after the end of the archive. It is written as 64 lowercase hexadecimal digits, and in text that names a package as `blake3:` followed by them.
+
+The digest names a package's contents, not its compression. The tar stream is fixed by section 8.2, so every packer that follows it gives the same digest for the same inputs, whatever Zstandard encoder, version or level it uses, and a package compressed again keeps its digest. A reader computes the digest while it decompresses the package. Package stores, signatures (section 8.7), revocation lists (section 8.9), hellos (section 9.1) and service descriptions (section 9.9) all name a package by this digest. Vector `pkg.json` gives the tar stream's size, its first header and the digest: the tiny package's tar stream is 11776 bytes, and its digest is `blake3:5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f`.
 
 ### 8.4 The manifest
 
@@ -824,12 +826,22 @@ written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8
 | `workers.placement` | string | `"distributed"` | `distributed` or `per-node` |
 | `limits.memory-mb` | unsigned 32-bit integer | 64 | |
 | `laws.<function>` | string, or table of `law` (string) and `effect-key` (string) | none | the law: `read-only`, `idempotent` or `once`; `effect-key` only with `once`, a parameter name; `<function>` as below |
+| `access.<function>` | array of strings | `access."*"`, else `["anyone"]` | who may call the function: `anyone`, `authenticated`, `group:<name>` or `subject:<name>`; `<function>` as below, or `*` for every function without an entry |
 
 An **interface name** is `namespace:package/interface`, optionally followed by `@` and a version. `namespace`, `package` and `interface` are not empty and use `a`-`z`, `0`-`9` and `-`.
 
 The **mode** says which world of `noxerve:platform` the component may import from. In `user` mode it imports from the user world, `service-worker`: `types`, `group`, `peer`, `state` and `log`. In `kernel` mode it may also import the **kernel interfaces** of the kernel world, `kernel-worker`: `dynamic` (describe and call any service of the deployment, section 9.9) and `manage` (the service management contract, section 9.10). A manifest only asks for kernel mode; the host program that runs the service grants it, or the service does not start (section 8.5).
 
-A **function key** of `laws` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (twice has the effect of once) or `once` (it must not run twice for one call).
+A **function key** of `laws` and `access` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (twice has the effect of once) or `once` (it must not run twice for one call).
+
+The **access list** of a function says which callers may call it, by the caller credential the call presents (section 14.9): `anyone`, with or without a credential; `authenticated`, any caller with a valid credential; `group:<name>`, a caller in that group; `subject:<name>`, that subject. A caller may call the function if any entry admits it, or else if the deployment's policy allows the call (section 14.5); an empty list leaves the decision to the policy alone. A function without an entry takes the entry `*`, and without that it is open to anyone. A name after `group:` or `subject:` is not empty and has no whitespace or control character. Every key other than `*` MUST name a function the component exports (section 8.5).
+
+```toml
+[access]
+"*" = ["authenticated"]
+"example:notes/notes@1.0.0#list" = ["anyone"]
+"example:notes/notes@1.0.0#purge" = ["group:admins", "subject:root"]
+```
 
 ### 8.5 The component
 
@@ -839,7 +851,7 @@ The component MUST be a WebAssembly component whose embedded WIT names its impor
 2. its exports outside `noxerve:platform/` are exactly `interfaces.exports`;
 3. every import outside `noxerve:platform/` and `wasi:` is in `interfaces.imports`;
 4. it imports a `wasi:sockets/` interface only if `capabilities.network` is not empty;
-5. every function it exports outside `noxerve:platform/` has exactly one entry in `laws`, every entry of `laws` names such a function, and every `effect-key` names a parameter of its function;
+5. every function it exports outside `noxerve:platform/` has exactly one entry in `laws`, every entry of `laws` and every entry of `access` other than `*` names such a function, and every `effect-key` names a parameter of its function;
 6. it exports no interface of `noxerve:platform/` other than `lifecycle` and `callables`, and imports none outside the user and kernel worlds (section 8.4); and
 7. it imports a kernel interface (`noxerve:platform/dynamic`, `noxerve:platform/manage`) only if `service.mode` is `kernel`.
 
@@ -850,6 +862,107 @@ A host links the kernel interfaces into a component only if two things hold: the
 ### 8.6 Reading and unpacking
 
 A reader MUST refuse an entry whose path is absolute or has a component other than a normal name (`..`, `.`, a root or a drive prefix), and MUST refuse a package without `manifest.toml` or without the component the manifest names. Unpacking MUST NOT write outside the destination folder.
+
+### 8.7 Signatures
+
+A publisher signs a package with an Ed25519 key (RFC 8032), its **publisher key**. The signature is a separate file, the **signature file**, which travels with the package and is kept next to it under the package's name followed by `.sig` (`<id>-<version>.nox.sig`). It is 132 bytes:
+
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 4 | magic | `"NXS1"` |
+| 4 | 32 | publisher | the publisher key's public key |
+| 36 | 32 | digest | the package digest (section 8.3) |
+| 68 | 64 | signature | pure Ed25519 (RFC 8032, section 5.1.6) over `L_S \|\| digest` |
+
+```text
+L_S = "noxerve package v1: signature"    (29 bytes)
+```
+
+The label keeps a package signature from being taken for any other signature by the same key, such as a transcript of section 4.3.2 signed with a peer key.
+
+A verifier MUST verify Ed25519 signatures of this section and of section 8.9 by these strict rules: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation.
+
+**Why the digest is signed.** The signature covers the digest of the tar stream, not the compressed file, so it holds for every compression of the same contents and every implementation can check it from section 8.2 alone. The signature file names the publisher's whole public key, so a verifier looks the key up instead of trying candidates, and two keys never share a name.
+
+**Why the signature is a separate file.** The alternative, an entry inside the archive left out of the signed bytes, was rejected:
+
+- Signing changes neither the package nor its digest. A package is packed, pinned by digest, stored and copied between nodes the same way before and after it is signed, and a publisher that changes keys signs its packages again without changing any digest that names them.
+- The digest stays the hash of the whole tar stream. An entry left out of the signed bytes would make two archives that differ in that entry share a digest, and every reader would have to agree on which entry to leave out.
+- A `.nox` file stays an ordinary tar archive, with no entry that tools must skip.
+- A host can fetch the 132 bytes of a signature first, and refuse a package whose publisher it does not trust before it fetches the package.
+
+The cost is a second file: whoever copies a package copies its signature with it. A package without its signature file is unsigned.
+
+Example (vector `signing.json`): the RFC 8032 test 1 key, with the public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`, signs the tiny package of `pkg.json`; `signing.json` gives the signed message and the signature file byte for byte.
+
+### 8.8 Trust set and install policy
+
+The **package trust set** is the package part of a deployment's trust set, next to the credential issuers of section 14.5. It holds:
+
+- `publishers`: publisher public keys. A package that one of them signed is trusted.
+- `revokers`: the public keys of **revocation keys**, which sign revocation lists (section 8.9).
+
+Each role is a separate list, and a key is trusted only in the roles it is listed in: an issuer key signs no package, a publisher key signs no revocation list, and a revocation key signs no package, unless the trust set lists the key in that role too. A deployment MAY list one key in several roles. The lists are separate from the issuer keys because the two checks share nothing but the kind of key: a key that leaks from one role can then be used in no other, and checking a package needs no credential library. Like the issuer keys, the package trust set is part of the host's configuration, given by the program that runs it; it never comes from a package. How it reaches each host is outside this section.
+
+A host that installs packages runs with one of two **install policies**:
+
+- **Signed**, the policy of every host that has a package trust set. The host installs a package, and starts workers of an installed package, only if the check below admits it. It fails closed: a package without a signature, with a signature that fails, signed by a key outside `publishers`, or revoked is refused, and a trust set without publishers admits no package.
+- **Allow unsigned**, for development, which the program MUST choose explicitly. The host installs signed and unsigned packages. A package that has a signature file is still refused unless steps 2, 3 and 5 of the check pass; no trust set says whose signatures count, and the host accepts no revocation list.
+
+**The check.** A host checks the package with digest `d` and signature file `s`, given its package trust set and its newest revocation list `R` (section 8.9), by the steps below, in order. The first that fails gives the refusal, named as in the vectors.
+
+1. If there is no signature file, refuse with `unsigned`.
+2. If `s` is not 132 bytes or does not start with `"NXS1"`, refuse with `malformed`.
+3. If the digest of `s` is not `d`, refuse with `wrong-package`.
+4. If the publisher of `s` is not in `publishers`, refuse with `unknown-publisher`.
+5. If the signature does not verify (section 8.7), refuse with `bad-signature`.
+6. If `R` revokes the publisher's key, refuse with `publisher-revoked`.
+7. If `R` revokes `d`, refuse with `package-revoked`.
+8. Admit the package, signed by that publisher.
+
+A host MUST run the check when it installs a package, and again, with its current trust set and newest list, before it starts a worker of a package it installed earlier, so that a revocation or a change to the trust set also applies to packages installed before it. In the reference implementation, the runtime library's `PackageStore` runs the check in `install`, `get`, `find` and `list`.
+
+### 8.9 Revocation lists
+
+A **revocation list** names the package digests and the keys that a host no longer trusts. A revocation key signs it. Lists are ordered by an **epoch**, an unsigned 64-bit counter that grows with every new list, never by dates. A list is complete: a newer list replaces an older one whole, so it names everything revoked at its epoch, and a digest or key that a newer list leaves out is no longer revoked.
+
+| Size | Field | Value |
+|---|---|---|
+| 4 | magic | `"NXV1"` |
+| 8 | epoch | `u64be` |
+| 32 | signer | the revocation key's public key |
+| 4 | key count | `u32be(n)` |
+| `32 * n` | keys | revoked public keys |
+| 4 | digest count | `u32be(m)` |
+| `32 * m` | digests | revoked package digests |
+| 64 | signature | pure Ed25519 over `L_V \|\| body`, where `body` is every byte before the signature |
+
+```text
+L_V = "noxerve package v1: revocations"    (31 bytes)
+```
+
+Keys and digests are each in strictly ascending bytewise order, so each list has one encoding. A reader MUST refuse, as `malformed`, a list longer than 4194304 bytes (4 MiB), with another magic, whose counts do not account for its length exactly, or whose keys or digests are not strictly ascending.
+
+A revoked key is revoked in every package role: a host refuses the packages it signed (`publisher-revoked`) and the lists it signs (`revoker-revoked`). Revoking a publisher's key refuses every package that only it signed.
+
+**Accepting a list.** A host keeps the lists it has accepted. Its **newest list** is, among them, the one with the largest epoch whose signer is in `revokers`; a host without one revokes nothing. When a host receives a list `L`, it checks it by the steps below, in order:
+
+1. If `L` breaks the format above, refuse with `malformed`.
+2. If the signer of `L` is not in `revokers`, refuse with `unknown-revoker`.
+3. If the signature does not verify (section 8.7), refuse with `bad-signature`.
+4. If `L` is byte for byte the newest list, accept it again: nothing changes.
+5. If the newest list revokes the signer of `L`, refuse with `revoker-revoked`.
+6. If the epoch of `L` is smaller than the newest list's, or the host has no newest list and the epoch of `L` is 0, refuse with `stale`.
+7. If the epoch of `L` equals the newest list's, refuse with `conflict`: one epoch, two lists.
+8. Accept `L`: it is the host's newest list.
+
+A host MUST store a list it accepted durably before it uses it or reports it accepted, so that it never goes back to an older list, also across restarts. It then applies the list: it no longer starts workers of the packages that the check of section 8.8 now refuses, and SHOULD stop those that run.
+
+**No time.** A list carries no date, expiry or period of validity, and a host never ages it. Revocation takes effect at a host when the host receives the list. A host that cannot get a newer list keeps checking against the newest list it has, and goes on installing and starting what that list admits: nothing waits for a list, and no length of time without one changes what a host admits. A list proves itself by its signature, so a host MAY take it from any source, such as a peer, a URL or a folder, and SHOULD pass the newest list it has on to the hosts it shares packages with.
+
+**Changing the trust set.** When a deployment removes a key from `revokers`, the lists it signed no longer count, and a host's newest list is again the one with the largest epoch among those signed by keys still in `revokers`. A deployment whose revocation key leaked removes it this way, which also undoes a list it signed with an epoch too large for the deployment's other lists to pass. A publisher whose key leaked has it revoked, signs its packages again with a new key, and has the new key added to `publishers`.
+
+Example (vector `signing.json`): the RFC 8032 test 2 key, `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`, is the revocation key. Its list at epoch 2 revokes the tiny package, and its list at epoch 3 revokes the publisher's key; the file gives each list byte for byte, the checks of section 8.8 with and without them, and the lists a host refuses with each reason.
 
 ## 9. Frames between workers and clients (version 0, provisional)
 
@@ -868,7 +981,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `admitted` | `id`, `worker`, `epoch`, `members`, `seed` (section 9.7) | the member, admitting the newcomer |
 | `refused` | `id`, `reason`, `message` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
 | `membership` | one membership message (section 9.2) | workers of the same group |
-| `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent`, `any` (section 9.3) | clients and workers |
+| `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent`, `any`, `credential`, `credential-ref`, `caller-peer` (section 9.3) | clients and workers |
 | `invoke` | `id`, `target`, `args`, `callables`, `deadline-ms` (section 9.4) | clients and workers |
 | `reply` | `id`, `result` (section 9.3) | the side that received a `call` or `invoke` |
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
@@ -892,7 +1005,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's member address: the link address (section 4.1) at which other workers reach it; absent for a client |
-| `credential` | byte string, optional | what the sender presents for admission (section 9.7); absent means empty |
+| `credential` | byte string, optional | what the sender presents for admission (section 9.7), such as an admission credential (section 14.8); absent means empty |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 | `incarnation` | unsigned integer, optional | the sending worker's incarnation (section 2.5); absent for a client |
 
@@ -946,8 +1059,13 @@ A `call` asks the receiving worker to run its function `function`:
 | `deadline-ms` | unsigned integer | see section 9.1 |
 | `idempotent` | boolean, default false | a hint: the sender believes the call is safe to repeat. It never decides a retry |
 | `any` | boolean, default false | without `key`: any worker of the group may run the call, and the receiver chooses one by load |
+| `credential` | byte string, optional | the caller's credential (section 14), presented with this call |
+| `credential-ref` | unsigned integer, optional | the credential's number on this connection, from 1 to 64: with `credential`, the number it is kept under; alone, a credential presented earlier under that number |
+| `caller-peer` | byte string, optional | the 32-byte peer ID of the caller that presented the credential to the group, for a call that a member passes on; ignored from a peer that is not a member |
 
-A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's members, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the member address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it. `describe` is answered with the service's description (section 9.9), and `drop-session`, whose one argument is a session's text `session:<n>`, closes that session of the caller's connection (below); it fails with `not-found` when the connection holds no such session. Neither is ever forwarded.
+A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's members, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the member address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it. `describe` is answered with the service's description (section 9.9), and `drop-session`, whose one argument is a session's text `session:<n>`, closes that session of the caller's connection (below); it fails with `not-found` when the connection holds no such session. Neither is ever forwarded. The reserved names need no credential.
+
+**Caller credentials.** A call presents its caller's credential, if the caller has one, so that the worker knows who calls (section 14.9). Its bytes cross each connection once: the sender gives the credential a number between 1 and 64 on that connection and sends `credential` with `credential-ref` the first time, then `credential-ref` alone. A new credential under a number in use replaces the old one; a sender that presents more than 64 credentials on one connection reuses its numbers, the least recently assigned first. The receiver keeps the credentials of a connection by number, reads them in the order the calls arrive, and answers a call that names a number it does not hold, or a number outside 1 to 64, with `invalid`. A call with `credential` and no `credential-ref` presents a credential for that call only, and a call with neither presents none. When a member forwards a call, it presents the same credential on its own link, under its own number there, and sets `caller-peer` to the peer ID of the link the call came in on; so does a worker for a peer call it makes while it runs a call for a caller. Invocations of callables carry no credential: a callable is its own permission (section 9.4).
 
 **Routing.** A call with `key` runs on the worker responsible for the key:
 
@@ -1266,7 +1384,7 @@ This section will define the link between two worker processes on the same node 
 
 ### 9.7 Admission and joining
 
-**Admission.** When a peer's hello arrives, the receiver decides whether the peer may talk to it, from the peer ID the link proved, the hello's `credential` and `detail`, and whether the peer is a worker (its hello has `service` and `listen`) or a client. The decision is the program's: the protocol carries the credential and does not interpret it. A refused peer gets
+**Admission.** When a peer's hello arrives, the receiver decides whether the peer may talk to it, from the peer ID the link proved, the hello's `credential` and `detail`, and whether the peer is a worker (its hello has `service` and `listen`) or a client. The decision is the program's. A worker that holds a trust set (section 14.5) checks a non-empty `credential` as an admission credential first (section 14.8) and gives the result to the decision; a program may admit exactly the peers whose admission credential passed, and the reference implementation offers that decision (`admit_credentials`). A refused peer gets
 
 ```text
 {"refused": {"id": 0, "reason": "denied", "message": <why>}}
@@ -1392,6 +1510,8 @@ A **type** is text for a primitive type (`bool`, `s8` to `s64`, `u8` to `u64`, `
 4. moves on to the next listed worker when a link does not open, since nothing was sent; and sends the call again, to the next worker, only when it failed with `unavailable` or `timeout` and the callee's law for the function, from the description, is `read-only` or `idempotent`. A function without a law is `once`. A call is sent at most three times in all, and every attempt shares one deadline, 10 seconds in the reference implementation;
 5. returns the result's value, its callables as handles, and its sessions as `dynamic.session` handles (below).
 
+**On whose behalf.** A component in kernel mode acts as its caller, never as itself. While it runs a call that presented a credential (section 14.9), each call its host sends for it, through `dynamic`, a session or `manage`, presents that caller's credential, attenuated by one block (section 14.4) to the action `call`, to the service called (for `manage`, to no target), and to the peer ID of the component's own worker. The callee checks it as any caller's, and the copy is good for nothing else. A call the component makes while it runs no call for a caller, or for a caller without a credential, presents no credential. A credential that cannot take one more block (section 14.1) is presented as it is.
+
 **Sessions between services.** The worker that runs a call returns each session as `session:<n>` (section 9.3). The host finds them where the function's result type, from the description, holds a resource handle, replaces each by `session:<i>`, its position in the list of sessions the host returns with the value, and keeps each with the link it came on. `dynamic.session.open(service-id, resource, args)` calls the resource's constructor, `<interface>.[constructor]<resource>`, and returns its session, or the constructor's `err` as `remote`. `session.call(method, args)` sends `<interface>.[method]<resource>.<method>` with the session's text as the first argument, on that link only and once, whatever the law: the session exists on that worker alone. Dropping the handle sends `drop-session` on the link.
 
 ### 9.10 The service management contract
@@ -1435,6 +1555,8 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) |
 | Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
 | Platform WIT | `noxerve:platform@0.1.0` | the contract between a hosted service and its host (sections 8.4, 8.5) |
+| Signature file | `"NXS1"` and the label `"noxerve package v1: signature"` | package signatures (section 8.7) |
+| Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Envelope | `version` 0 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
@@ -1461,7 +1583,9 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
 - The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
 - Kernel mode (section 8.5) lets a component describe and call every service of its deployment and manage its services. The package only asks for it; the host program grants it, and a host links the kernel interfaces into no other component. A component in kernel mode calls other services as a peer that is not a member of their group, so their admission and their own checks still apply to it.
-- A credential (section 14) is a bearer token: whoever holds it can present it. Credentials are short-lived, travel only over authenticated links, and can be bound to a peer ID. Revocation takes effect at a runtime when its copy of the trust set changes; until then only expiry limits a stolen credential.
+- A package's signature (section 8.7) says which publisher vouched for its contents. It does not make the package safe to run; the sandbox and the manifest's declarations limit what it can do. A host with a package trust set refuses unsigned packages and packages of publishers it does not trust (section 8.8). Revocation (section 8.9) takes effect at a host when the host receives the list; a host that receives no newer list keeps the protection of the newest list it has, and never less. A publisher in the trust set can sign a package with any service id (section 13).
+- A credential (section 14) is a bearer token: whoever holds it can present it. Credentials travel only over authenticated and, between nodes, encrypted links, and can be bound to a peer ID. Revocation, of one credential or of every credential below an epoch, takes effect at a runtime when its copy of the trust set changes; no clock is involved, so a stolen credential stays valid until its owner's issuer revokes it.
+- A worker checks a call's credential where the call enters the group (section 14.9). Members trust each other for who may call a function, and check only that a forwarded credential is valid; a worker of the group could pass a credential on for a call its caller never made, as it can run any function itself.
 
 ## 12. Test vectors
 
@@ -1476,10 +1600,11 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
 | `epoch.json` | epoch order, an epoch counter replica's answers, recoveries recorded and answers while recovering (section 7.8) |
 | `state.json` | `hello` frames with an incarnation, `map` entries with their digests, and `register` and `epoch` frames byte for byte (sections 2.5, 9.1 and 9.5) |
-| `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
+| `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
+| `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
-The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
+The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
 
 ## 13. Open questions
 
@@ -1496,7 +1621,7 @@ The points below describe what the code does today where its behaviour looks acc
 7. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
 8. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
 9. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
-10. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
+10. **Publisher scope.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
 11. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts folder entries within the destination, and refuses link, device and every other kind of entry.
 12. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
 13. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
@@ -1506,10 +1631,10 @@ The points below describe what the code does today where its behaviour looks acc
 17. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
 18. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 19. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
-20. **Credentials on calls.** Where a call carries its caller's credential, how a runtime caches the credentials it has checked, and how the caller's subject reaches the service are not specified, and runtimes do not yet check credentials on calls or admission credentials on links (section 14).
-21. **Issuer keys.** The trust set has no versions and no validity periods for keys: a key is trusted or revoked as a whole, so rotating keys is adding the new key, then revoking the old one once its credentials have expired. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
-22. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, and its time bound is local, so a credential near the bounds can pass on one runtime and fail on another.
-23. **Credential clocks.** The skew allowance is local, and a credential has no not-before time: it is valid from the moment it is issued, whatever the checker's clock says.
+20. **Trust set distribution.** How the trust set and the policy reach each runtime is not specified (section 14.5): the program that embeds a runtime library sets them. Two workers of a group that hold different epochs disagree about a credential until both have the newer one.
+21. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
+22. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
+23. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
 24. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
 25. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
 26. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
@@ -1522,11 +1647,11 @@ The points below describe what the code does today where its behaviour looks acc
 
 ## 14. Caller credentials (version 0, provisional)
 
-This section is provisional: it describes the reference implementation, the crate `noxerve-credential`, and may change before version 1. Where a call carries a credential is not yet specified (section 13).
+This section is provisional: it describes the reference implementation, the crates `noxerve-credential` and `noxerve-runtime`, and may change before version 1.
 
 A **credential** says who a caller is and limits what it may do. A service issues it (for example NoxIdentity), signed with a key in the deployment's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any holder can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join a deployment, is a credential in the same format (section 14.8).
 
-Times are seconds since the Unix epoch, 1970-01-01T00:00:00Z.
+**No clocks.** Nothing in a credential's check reads a clock. A credential is valid until it is revoked: by its id, by its issuer's key, or by its **epoch**. The trust set carries a **revocation epoch**, a counter that only grows; every credential names the highest trust set epoch it is valid at, and raising the trust set's epoch past it revokes it, and every other credential of a lower epoch, at once and everywhere the new trust set has reached. A credential may state when it was issued, as a date, for people and logs; no check reads it.
 
 ### 14.1 Format
 
@@ -1549,10 +1674,11 @@ The authority block states, in Datalog:
 |---|---|
 | `subject(s)` | the holder, a string: a user, a machine, an AI agent, or a worker. Exactly one. |
 | `group(g)` | a group the holder is in, a string. Zero or more. |
-| `check if time($t), $t < E` | the credential expires at `E`, a date. |
+| `check if epoch($e), $e <= N` | the credential is valid while the trust set's epoch is at most `N`, an integer. Exactly one. |
+| `issued(d)` | when the issuer issued it, a date; advisory, read by no check. Optional. |
 | restriction checks | as in section 14.3, optional |
 
-An issuer MAY add other facts, rules and checks; the check of section 14.7 ignores facts other than `subject` and `group`, and applies every check.
+An issuer MAY add other facts, rules and checks; the check of section 14.7 ignores facts other than `subject` and `group`, and applies every check. An issuer issues new credentials at an epoch at least the trust set's current one, and revokes them all by publishing a trust set with a higher epoch.
 
 Example (vector `credentials.json`, `alice`):
 
@@ -1560,7 +1686,8 @@ Example (vector `credentials.json`, `alice`):
 subject("alice");
 group("ops");
 group("staff");
-check if time($t), $t < 2027-01-15T16:00:00Z;
+issued(2027-01-15T08:00:00Z);
+check if epoch($e), $e <= 8;
 ```
 
 ### 14.3 Restrictions
@@ -1569,7 +1696,7 @@ A restriction narrows what a credential allows. An issuer writes restrictions in
 
 | Restriction | Check |
 |---|---|
-| expiry `E` | `check if time($t), $t < E` |
+| epoch `N` | `check if epoch($e), $e <= N` |
 | peers `p1, ..., pn` | `check if peer(p1) or ... or peer(pn)`, each a 32-byte peer ID (section 2.2) |
 | actions `a1, ..., an` | `check if action(a1) or ... or action(an)` |
 | targets | `check if` the alternatives below, joined by `or` |
@@ -1577,7 +1704,7 @@ A restriction narrows what a credential allows. An issuer writes restrictions in
 
 A target pattern (section 14.5) gives the alternatives `service(name) or name(name)` for a name, and `name($n), $n.starts_with(prefix)` for `prefix*`, where `prefix` keeps its trailing dot. A target set that contains `*` adds no check. A restriction with an empty set allows nothing; it is written with its predicate so that a refusal names it: `check if peer($x), false`, `check if action($x), false`, `check if name($x), false` or `check if hint($x), false`. The reference implementation writes restrictions in the order of the table.
 
-Example (vector `credentials.json`, `worker`, after its expiry):
+Example (vector `credentials.json`, `worker`, after its epoch):
 
 ```text
 check if peer(hex:4242424242424242424242424242424242424242424242424242424242424242);
@@ -1589,12 +1716,12 @@ check if service("org.x.kv") or name("org.x.kv");
 
 Any holder can derive a weaker credential by appending a block, as Biscuit specifies: the block is signed with the token's current next key, and carries a fresh one. The reference implementation's attenuation blocks hold restriction checks only.
 
-Attenuation can only narrow. In Biscuit version 3, the facts of an attenuation block are visible only to the rules and checks of that same block; the authority block's checks and the checker's own rules and queries do not see them. So an attenuation block cannot add a subject, a group or a time that the check uses, and its checks must pass in addition to every other block's. A credential with blocks `0..k` allows a request only if the credential with blocks `0..j`, `j < k`, allows it too.
+Attenuation can only narrow. In Biscuit version 3, the facts of an attenuation block are visible only to the rules and checks of that same block; the authority block's checks and the checker's own rules and queries do not see them. So an attenuation block cannot add a subject, a group or an epoch that the check uses, and its checks must pass in addition to every other block's. A holder can lower a credential's epoch in an attenuation block, never raise it. A credential with blocks `0..k` allows a request only if the credential with blocks `0..j`, `j < k`, allows it too.
 
-Example (vector `credentials.json`, `alice-read`, block 1: read-only calls, for ten minutes):
+Example (vector `credentials.json`, `alice-read`, block 1: read-only calls, until the epoch passes 7):
 
 ```text
-check if time($t), $t < 2027-01-15T08:10:00Z;
+check if epoch($e), $e <= 7;
 check if action("read");
 ```
 
@@ -1602,11 +1729,12 @@ check if action("read");
 
 The **trust set** holds:
 
+- `epoch`: the revocation epoch, an unsigned 64-bit integer. A runtime MUST NOT replace its trust set with one of a lower epoch;
 - `issuers`: the trusted issuer public keys;
 - `revoked_issuers`: revoked issuer public keys. A credential signed by one is refused, also when the key is still among `issuers`;
 - `revoked`: revoked credential ids. A credential is refused if any id of its chain is revoked, so revoking a credential also revokes every credential derived from it, but not the credential it was derived from.
 
-The service that issues credentials publishes the trust set; how it reaches each runtime is outside this section.
+The service that issues credentials publishes the trust set; how it reaches each runtime is outside this section. The deployment's trust set also has a package part, with publisher and revocation keys in roles of their own (section 8.8).
 
 A **policy** is a list of allow rules `(principal, action, target)`. A request is allowed if any rule allows it; an empty policy allows nothing.
 
@@ -1618,13 +1746,13 @@ So `org.x.kv` covers the service `org.x.kv` and all its functions, and `org.x.kv
 
 ### 14.6 Requests
 
-A **request** is what the caller asks to do: an action (`call`, `manage`, `grant` or `admit`), a service id, a function for a call and optionally for `grant`, the function's call hint for a call, and the caller's peer ID when its link authenticated one. A function is named `interface.function`, with the interface's short name. A function's hint is `read-only`, `idempotent` or `destructive` as its service declares it, or `plain` if it has none. A runtime MUST build a request from what it knows itself, never from claims in the call.
+A **request** is what the caller asks to do: an action (`call`, `manage`, `grant` or `admit`), a service id, a function for a call and optionally for `grant`, the function's call hint for a call, and the caller's peer ID when its link authenticated one. A function is named `interface.function`, with the interface's short name. A function's hint follows its law (section 8.4): `read-only` for `read-only`, `idempotent` for `idempotent`, and `plain` for `once` and for a function without a law; the hint `destructive` is for services that declare it. A runtime MUST build a request from what it knows itself, never from claims in the call.
 
 The checker states a request as facts:
 
 | Fact | Value |
 |---|---|
-| `time(T)` | the checker's time less the skew allowance, as a date; 0 if negative |
+| `epoch(E)` | the trust set's epoch, as an integer; a larger epoch is stated as 2^63 - 1 |
 | `action(a)` | the request's action |
 | `action("read")` | also, for a call whose hint is `read-only` |
 | `service(s)` | the service id |
@@ -1632,11 +1760,11 @@ The checker states a request as facts:
 | `hint(h)` | the call hint, for a call |
 | `peer(p)` | the caller's 32-byte peer ID, if known |
 
-The **skew allowance** is local; the reference implementation's default is 60 seconds. A credential with expiry `E` is accepted while `now - skew < E`.
+A credential with epoch `N` is accepted while `E <= N`. No fact states a time, so a credential that checks a time is refused with `restricted`.
 
 ### 14.7 The check
 
-A checker holds a trust set, a policy and a skew allowance. It checks a credential's bytes for a request at a time `now` by the steps below, in order. The first that fails gives the refusal, named as in the vectors.
+A checker holds a trust set and a policy. It checks a credential's bytes for a request by the steps below, in order. The first that fails gives the refusal, named as in the vectors.
 
 1. If the bytes are longer than 8192, refuse with `too-large`.
 2. Parse the Biscuit token without verifying it. If that fails, refuse with `malformed`. If the token has more than 16 blocks, refuse with `too-large`. If it has no root key id, refuse with `malformed`.
@@ -1644,20 +1772,22 @@ A checker holds a trust set, a policy and a skew allowance. It checks a credenti
 4. Verify the token's signatures with each candidate as the root key, in ascending byte order of the keys, until one succeeds. If none does, refuse with `bad-signature`; if verification fails for a reason other than a signature, refuse with `malformed`.
 5. If the key that verified is in `revoked_issuers`, refuse with `issuer-revoked`.
 6. If an id of the credential's chain is in `revoked`, refuse with `revoked`, naming the first such id.
-7. Authorize the token, as Biscuit specifies, with the request facts of section 14.6 and the single policy `allow if true`, so that the result is decided by the checks of the token's blocks. The reference implementation bounds the evaluation to 1000 facts and 100 iterations, and to 50 ms as a local guard; if a bound is reached, refuse with `limits`. If any check fails, refuse with the first of the reasons below, in this order, that names a failed check:
-   - `expired`: the check reads `time` and no other request predicate;
+7. Authorize the token, as Biscuit specifies, with the request facts of section 14.6 and the single policy `allow if true`, so that the result is decided by the checks of the token's blocks. The reference implementation bounds the evaluation to 1000 facts and 100 iterations; if a bound is reached, refuse with `limits`. If any check fails, refuse with the first of the reasons below, in this order, that names a failed check:
+   - `epoch`: the check reads `epoch` and no other request predicate;
    - `peer`: it reads `peer` only;
    - `action`: it reads `action` only;
    - `target`: it reads `service`, `name` or both, and no other;
    - `hint`: it reads `hint` only;
    - `restricted`: any other check, including checks that read none of these predicates or several kinds of them.
 
-   The request predicates are `time`, `peer`, `action`, `service`, `name` and `hint`.
+   The request predicates are `epoch`, `peer`, `action`, `service`, `name` and `hint`.
 8. Query `subject($s)` and `group($g)` over the authority block and the request facts. Unless there is exactly one subject and it and every group are strings, refuse with `malformed`.
 9. If no rule of the policy allows the request for this subject and these groups, refuse with `not-permitted`.
 10. Allow, with the subject, the groups, the credential's id and the issuer's key.
 
 A credential's restrictions limit it; only the policy grants. A credential without restrictions allows exactly what the policy allows its subject and groups.
+
+Steps 1 to 6 depend on the credential and the trust set only, and steps 7 to 10 on the request too, so a runtime verifies a credential once and authorizes it for each request; it reads the revocations again whenever the trust set changes. A runtime may also stop after step 8, to **authenticate** a credential without the policy (section 14.9).
 
 ### 14.8 Admission credentials
 
@@ -1666,13 +1796,47 @@ An admission credential lets a worker join a deployment. It is a credential whos
 ```text
 subject("worker-42");
 group("workers");
-check if time($t), $t < 2027-01-15T09:00:00Z;
+check if epoch($e), $e <= 7;
 check if peer(hex:4242424242424242424242424242424242424242424242424242424242424242);
 check if action("admit");
 check if service("org.x.kv") or name("org.x.kv");
 ```
 
-A member checks it with the request `admit` for that service and the peer ID that the joining worker's link authenticated, and a policy rule with the action `admit`, such as `group workers admit *`. Since the credential names the peer ID, a copy presented by another worker is refused with `peer`. Links and membership do not yet ask for admission credentials (section 13).
+A worker that holds a trust set checks the `credential` of every hello (section 9.7) as an admission credential: with the request `admit` for the service the peer's hello names (for a client, the receiver's own service), the peer ID that the link authenticated, and a policy rule with the action `admit`, such as `group workers admit *`. Since the credential names the peer ID, a copy presented by another worker is refused with `peer`. The result goes to the program's admission decision. Each side checks the other's, on every link, so a worker joins a group only if the member it contacts admits it, and talks to each other member only once that member admits it too.
+
+### 14.9 Credentials on calls
+
+A worker that holds a trust set and a policy checks the caller credential of every call it is asked to run, before the function runs, and the function learns who called. The call carries the credential as section 9.3 describes.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Worker A
+    participant B as Worker B
+    C->>A: call notes.list, credential (bytes), credential-ref 1
+    Note over A: check for org.example.notes.notes.list,<br/>from C's peer ID; then the access list or the policy
+    A->>B: call notes.list, credential (bytes), credential-ref 3, caller-peer C
+    Note over B: check again, from C's peer ID; no access list
+    B-->>A: reply
+    A-->>C: reply
+    C->>A: call notes.list, credential-ref 1
+    Note over A: the result kept for this connection and credential
+```
+
+**Where a call enters the group.** A call from a peer that is not a member of the receiver's group, a client or a worker of another service, is checked in full:
+
+1. If the call presents a credential, authenticate it (section 14.7, steps 1 to 8) for the request `call` of the service and the function, with the function's hint and the peer ID the link authenticated. A refusal fails the call with `denied`, whose message names the refusal, whatever the function's access list says.
+2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the deployment's policy allows the request for the credential's subject and groups (step 9), it may. Otherwise the call fails with `denied`.
+
+**Within the group.** A call from a member, forwarded or a peer call, is authenticated only: the member that took the call from outside decided who may call. The request names the peer ID in `caller-peer`, or without it the member's own.
+
+**What the function sees.** The subject, the groups, the credential's id and the issuer's key reach the function: in the reference implementation as `Request::caller` for a program's own functions, and through `peer.caller` of the platform interface for a hosted component. A function called without a credential sees none. Callables, `lifecycle` and the reserved names of section 9.3 see none either.
+
+**Without a trust set.** A worker that holds none checks no credential: every call counts as made without one, and only the functions open to `anyone` run.
+
+**Caching.** A worker keeps, per connection and credential, the verified credential and the result of each request it authorized, until the trust set or the policy changes; a credential that is verified stays verified, and its revocations are read again. The cache is the reference implementation's local choice; the results are those of section 14.7 at the trust set the worker holds.
+
+**Delegation.** A service that calls another service for its caller presents the caller's credential, narrowed, and never one of its own: section 9.9 for components in kernel mode. A program's own client presents what it was given (`Client::present` in the reference implementation), and any holder can narrow a credential before it passes it on (section 14.4). Delegation therefore only narrows.
 
 ## 15. References
 

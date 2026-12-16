@@ -6,7 +6,15 @@
 //!   without a law in `[laws]`;
 //! * `cargo noxerve inspect <package>`: shows a package's manifest, its mode
 //!   (a component imports the kernel interfaces only in kernel mode), the
-//!   law of each exported function, files and digest;
+//!   law of each exported function, files, digest and signer;
+//! * `cargo noxerve keygen <key-file>`: makes an Ed25519 key for signing
+//!   packages or revocation lists;
+//! * `cargo noxerve sign <package> --key <key-file>` (or `pack --sign`):
+//!   writes the package's signature next to it, `<package>.sig`;
+//! * `cargo noxerve verify <package> --publisher <key>`: checks the
+//!   signature against trusted publisher keys, and optionally against a
+//!   revocation list;
+//! * `cargo noxerve revoke`: writes a signed revocation list;
 //! * `cargo noxerve place <key>`: shows which workers placement picks for a
 //!   key, as every worker computes it.
 //!
@@ -15,6 +23,9 @@
 //! embed the runtime library, such as a service manager and a shell.
 
 use clap::{Parser, Subcommand};
+use noxerve_pkg::signing::{
+    Accepted, PackageTrust, Revocations, Signature, SigningKey, from_hex, hex,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -46,11 +57,63 @@ enum Command {
         /// Where to write the package.
         #[arg(short, long, default_value = ".")]
         out: PathBuf,
+        /// Also sign the package with this key file, writing its signature
+        /// next to it.
+        #[arg(long, value_name = "KEY_FILE")]
+        sign: Option<PathBuf>,
     },
-    /// Show the manifest, function laws, files and digest of a package.
+    /// Show the manifest, function laws, files, digest and signer of a
+    /// package.
     Inspect {
         /// The .nox file.
         package: PathBuf,
+    },
+    /// Make an Ed25519 key for signing packages or revocation lists, and
+    /// print its public key.
+    Keygen {
+        /// Where to write the key (PKCS#8, PEM). It holds the secret.
+        key_file: PathBuf,
+    },
+    /// Sign a package, writing its signature next to it (<package>.sig).
+    Sign {
+        /// The .nox file.
+        package: PathBuf,
+        /// The publisher's key file.
+        #[arg(short, long, value_name = "KEY_FILE")]
+        key: PathBuf,
+    },
+    /// Check a package's signature as a host checks it.
+    Verify {
+        /// The .nox file. Its signature is <package>.sig.
+        package: PathBuf,
+        /// A trusted publisher's public key (64 hex digits). Repeat it for
+        /// more.
+        #[arg(long, value_name = "PUBLIC_KEY", required = true)]
+        publisher: Vec<String>,
+        /// A revocation list to check against.
+        #[arg(long, value_name = "LIST_FILE", requires = "revoker")]
+        revocations: Option<PathBuf>,
+        /// A trusted revocation key's public key, for the list.
+        #[arg(long, value_name = "PUBLIC_KEY")]
+        revoker: Vec<String>,
+    },
+    /// Write a revocation list, signed with a revocation key.
+    Revoke {
+        /// The revocation key's file.
+        #[arg(short, long, value_name = "KEY_FILE")]
+        key: PathBuf,
+        /// The list's epoch: larger than every list signed before.
+        #[arg(long)]
+        epoch: u64,
+        /// A package digest to revoke (blake3:<hex>). Repeat it for more.
+        #[arg(long, value_name = "DIGEST")]
+        package: Vec<String>,
+        /// A publisher or revocation key to revoke (64 hex digits).
+        #[arg(long = "revoke-key", value_name = "PUBLIC_KEY")]
+        revoke_key: Vec<String>,
+        /// Where to write the list.
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// Show which workers placement picks for a key.
     Place {
@@ -85,11 +148,55 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<(), Error> {
     match command {
-        Command::Pack { dir, out } => {
+        Command::Pack { dir, out, sign } => {
+            // Read the key first, so that a bad key file writes nothing.
+            let key = sign.as_deref().map(read_key).transpose()?;
             let path = noxerve_pkg::pack(&dir, &out)?;
             println!("{}", path.display());
+            if let Some(key) = key {
+                let (sig, _) = noxerve_pkg::sign(&path, &key)?;
+                println!("{}", sig.display());
+            }
         }
         Command::Inspect { package } => inspect(&package)?,
+        Command::Keygen { key_file } => {
+            let key = SigningKey::generate();
+            write_secret(&key_file, key.to_pkcs8_pem().as_bytes())?;
+            println!("public key: {}", hex(&key.public_key()));
+        }
+        Command::Sign { package, key } => {
+            let key = read_key(&key)?;
+            let (sig, signature) = noxerve_pkg::sign(&package, &key)?;
+            println!("{}", sig.display());
+            println!("signed by {}", hex(&signature.publisher));
+        }
+        Command::Verify {
+            package,
+            publisher,
+            revocations,
+            revoker,
+        } => verify(&package, &publisher, revocations.as_deref(), &revoker)?,
+        Command::Revoke {
+            key,
+            epoch,
+            package,
+            revoke_key,
+            out,
+        } => {
+            let key = read_key(&key)?;
+            let list = Revocations::new(epoch)
+                .digests(parse_all(&package, "package digest")?)
+                .keys(parse_all(&revoke_key, "public key")?)
+                .sign(&key);
+            std::fs::write(&out, list.to_bytes())?;
+            println!("{}", out.display());
+            println!(
+                "epoch {epoch}: {} package(s), {} key(s), signed by {}",
+                list.list.digests.len(),
+                list.list.keys.len(),
+                hex(&list.signer)
+            );
+        }
         Command::Place {
             key,
             service,
@@ -115,6 +222,7 @@ fn inspect(package: &Path) -> Result<(), Error> {
     println!("world:  {}", s.world);
     println!("mode:   {}", s.mode);
     println!("digest: blake3:{}", info.digest);
+    println!("signer: {}", signer(package, &info.digest)?);
     println!("exports:");
     for e in &info.interfaces.exports {
         println!("  {e}");
@@ -152,5 +260,84 @@ fn inspect(package: &Path) -> Result<(), Error> {
     for f in &info.files {
         println!("  {f}");
     }
+    Ok(())
+}
+
+/// Who signed `package`, as `inspect` shows it: checked against the
+/// package, not against any trust set.
+fn signer(package: &Path, digest: &str) -> Result<String, Error> {
+    let Some(bytes) = noxerve_pkg::read_signature(package)? else {
+        return Ok("none (unsigned)".into());
+    };
+    let digest = from_hex(digest).expect("a hex digest");
+    let publisher = Signature::from_bytes(&bytes).map(|s| hex(&s.publisher));
+    Ok(match (Signature::check(&bytes, &digest), publisher) {
+        (Ok(key), _) => hex(&key),
+        (Err(refusal), Ok(key)) => format!("{key} ({refusal})"),
+        (Err(refusal), Err(_)) => format!("none ({refusal})"),
+    })
+}
+
+fn verify(
+    package: &Path,
+    publishers: &[String],
+    revocations: Option<&Path>,
+    revokers: &[String],
+) -> Result<(), Error> {
+    let trust = PackageTrust::new(
+        parse_all(publishers, "public key")?,
+        parse_all(revokers, "public key")?,
+    );
+    let info = noxerve_pkg::inspect(package)?;
+    let digest = from_hex(&info.digest).expect("a hex digest");
+    let list = match revocations {
+        Some(path) => match trust.accept(None, &std::fs::read(path)?) {
+            Ok(Accepted::Newer(list)) => Some(list),
+            Ok(Accepted::Same) => unreachable!("no list to be the same as"),
+            Err(refusal) => return Err(format!("revocation list refused: {refusal}").into()),
+        },
+        None => None,
+    };
+    let signature = noxerve_pkg::read_signature(package)?;
+    let publisher = trust
+        .check(
+            list.as_ref().map(|l| &l.list),
+            &digest,
+            signature.as_deref(),
+        )
+        .map_err(|refusal| format!("refused ({}): {refusal}", refusal.name()))?;
+    println!("blake3:{}", info.digest);
+    println!("signed by {}", hex(&publisher));
+    if let Some(list) = list {
+        println!("not revoked at epoch {}", list.list.epoch);
+    }
+    Ok(())
+}
+
+fn read_key(path: &Path) -> Result<SigningKey, Error> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading the key file {}: {e}", path.display()))?;
+    SigningKey::from_pkcs8_pem(&text)
+        .map_err(|e| format!("the key file {}: {e}", path.display()).into())
+}
+
+fn parse_all(texts: &[String], what: &str) -> Result<Vec<[u8; 32]>, Error> {
+    texts
+        .iter()
+        .map(|t| from_hex(t).ok_or_else(|| format!("not a {what}: {t}").into()))
+        .collect()
+}
+
+/// Writes a new file that only its owner may read, and never replaces one.
+fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("writing the key file {}: {e}", path.display()))?;
+    file.write_all(bytes)?;
     Ok(())
 }

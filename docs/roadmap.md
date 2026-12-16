@@ -10,9 +10,11 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 - [x] `noxerve-replication`: stamps, strict quorum checks, stale-write fencing, freshest read
 - [x] `noxerve-datatype`: CBOR values with a callable table, nested callables
 - [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
+- [x] Package digest over the tar stream, the same whatever compressed it
+- [x] Package signatures: Ed25519 over the digest in a `.nox.sig` file next to the package; a package trust set of publisher and revocation keys next to the credential issuers; `PackageStore` admits only trusted, unrevoked packages (fail closed), or unsigned ones when a development host allows them; signed revocation lists of digests and keys, ordered by epoch, never by date; `cargo noxerve keygen`, `sign`, `pack --sign`, `verify`, `revoke`, and the signer in `inspect`; `spec/vectors/signing.json`
 - [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `cargo noxerve pack`
 - [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
-- [x] `cargo noxerve`: `pack`, `inspect`, `place`, as build tools for service authors
+- [x] `cargo noxerve`: `pack`, `inspect`, `place`, `keygen`, `sign`, `verify`, `revoke`, as build tools for service authors
 - [x] Hosting a WebAssembly component in the runtime library (wasmtime, component model, `service-worker` world): typed and dynamic calls, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
@@ -40,10 +42,11 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus the kernel interfaces `dynamic` and `manage`); `[service] mode = "kernel"` in the manifest asks for kernel mode; `cargo noxerve pack` and `PackageStore::install` refuse a kernel import without it; the host program grants kernel mode (`Wasm::kernel`), and the runtime library links the kernel world only into granted components that declare it
 - [x] The `dynamic` interface: list the deployment's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
 - [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which a deployment's service manager implements and kernel-mode services call; tested against a test double
-- [ ] Caller credentials on `dynamic` and `manage` calls, on behalf of the user a shell or AI tool acts for
-- [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
-- [ ] Caller credentials on every call: the runtime library carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
-- [ ] Issued admission credentials (signed by an existing member) as an option next to the program's own decision
+- [x] Caller credentials on `dynamic` and `manage` calls, on behalf of the user a shell or AI tool acts for: the caller's own credential, narrowed to the service called and the calling worker's peer ID; nothing for a call made for no caller
+- [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation by id, issuer and epoch (no clocks), restrictions and policy against a trust set; admission credentials in the same format; test vectors
+- [x] Caller credentials on every call: the call frame carries the caller's credential once per connection, the runtime library checks it locally against the deployment's trust set, then the function's `[access]` list or the policy, before the function runs, and passes it on with forwarded calls; `Request::caller` and `peer.caller` say who called; the Rust and Python clients present one
+- [x] Admission credentials on links: checked against the trust set for the peer ID the link proved, given to the program's decision, and `admit_credentials` to admit by them alone
+- [ ] Trust sets and policies that a deployment's identity service publishes and every runtime follows
 
 ## M2: many nodes
 
@@ -77,7 +80,8 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Generations with rollback
 - [ ] Self-hostable sources: any URL, a folder, or other nodes
 - [ ] Every node converges on the deployment, with no control plane
-- [ ] Package signatures (ed25519)
+- [ ] Revocation lists passed on between hosts, with the packages they share
+- [ ] Publisher scopes: the service ids each publisher of the trust set may sign
 - [ ] The service management interface (WIT), implemented by any service manager and used by shells, AI tools and other services
 
 ## M4: no planned downtime ([updates.md](updates.md))
