@@ -7,7 +7,7 @@ Status: draft. This document specifies what the code defines today. Section 9, t
 This document specifies the bytes that NoXerve workers and clients exchange and the results workers compute in agreement, precisely enough that a second, independent implementation interoperates with the first and computes identical placements. It covers:
 
 - identities: peer keys, peer IDs and worker ids (section 2);
-- frames and links: QUIC, Unix sockets, and relayed links through other members (sections 3 and 4);
+- frames and links: QUIC, Unix sockets, and relayed links through other workers (sections 3 and 4);
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
 - fencing: stamps and quorums, and provisionally the hold and log messages (section 7);
@@ -32,7 +32,7 @@ Notation:
 
 ### 1.2 Terms
 
-A **node** is a machine. A **worker** is one running instance of a service, in its own operating-system process; the process implements this protocol, usually by embedding the runtime library. A **client** is a process that calls workers without being one. The workers of one service that have joined each other form a **group**; each is a **member** of it. Each worker and each client has its own **peer key** and **peer ID**. Two of them talk over a **link**; a link carries **frames** between them. [concepts.md](concepts.md) defines the other terms. The **connecting side** of a link opens it, the **accepting side** listens for it.
+A **node** is a machine. A **worker** is one running instance of a service, in its own operating-system process; the process implements this protocol, usually by embedding the runtime library. A **client** is a process that calls workers without being one. The workers of one service that have joined each other form a **group**; each is a **worker** of it. Each worker and each client has its own **peer key** and **peer ID**. Two of them talk over a **link**; a link carries **frames** between them. [concepts.md](concepts.md) defines the other terms. The **connecting side** of a link opens it, the **accepting side** listens for it.
 
 ## 2. Identities
 
@@ -70,7 +70,7 @@ worker_id = u64be-decode(peer_id[0..8]) & 0x7fffffffffffffff
 
 That is, the first 8 bytes of the peer ID read as a big-endian unsigned integer, with the most significant bit cleared, so that every worker id also fits a signed 64-bit integer (the NoxDataType `Int` of section 5.1, and the integers of most languages). The peer ID above has the worker id `0x6c31041268f47160`, in decimal `7796016907071811936`.
 
-A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any deployment size.
+A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any size of root cluster.
 
 ### 2.5 Incarnation
 
@@ -79,7 +79,7 @@ An **incarnation** names one start of a worker's process: an unsigned 64-bit int
 - With a data directory, it reads the last incarnation it stored there (0 if none), adds one, and stores the result on stable storage, synced, before it uses it. The reference implementation keeps it as decimal text in the file `incarnation`, and refuses to start if the file is damaged or the counter would overflow.
 - Without one, it takes 64 bits from a cryptographically secure random source.
 
-Incarnations from a data directory grow from start to start; random ones are only distinct with overwhelming probability. Incarnations keep the tags, request ids and hold rounds of one start apart from those of every other start (sections 7.5, 7.6, 7.8, 9.5), with no clock. They are not membership incarnations (section 9.2), which a member raises to refute a suspicion.
+Incarnations from a data directory grow from start to start; random ones are only distinct with overwhelming probability. Incarnations keep the tags, request ids and hold rounds of one start apart from those of every other start (sections 7.5, 7.6, 7.8, 9.5), with no clock. They are not membership incarnations (section 9.2), which a worker raises to refute a suspicion.
 
 ## 3. Frames
 
@@ -116,7 +116,7 @@ A link address names a link driver and where to reach a worker through it:
 | `quic://HOST:PORT` | QUIC over UDP (section 4.2). `HOST` is an IPv4 address, a DNS name, or an IPv6 address in brackets (`quic://[::1]:43100`). `PORT` is a decimal number from 0 to 65535 and is REQUIRED. `HOST` MUST NOT be empty or contain `/`, `?`, `#` or `@`; an IPv6 address MUST be in brackets. |
 | `unix:///PATH` | A Unix domain socket at the absolute path `/PATH` (section 4.3). The path is taken literally, without percent-decoding. |
 
-Any other scheme is invalid. The canonical form writes an IPv6 host in brackets and everything else as given. Link addresses are what programs give the runtime library (listen and join addresses) and what workers announce (`listen` in the hello, member addresses in membership).
+Any other scheme is invalid. The canonical form writes an IPv6 host in brackets and everything else as given. Link addresses are what programs give the runtime library (listen and join addresses) and what workers announce (`listen` in the hello, worker addresses in membership).
 
 ### 4.2 The QUIC link
 
@@ -296,9 +296,9 @@ A receiver that reads a length greater than its maximum (section 3.2) MUST NOT r
 
 ### 4.4 The relayed link
 
-A relayed link connects two members of a group that cannot open a link of their own: one behind a NAT, one reachable only over a serial or radio link to another member, a small device that talks only to its hub, or a partition that separates some pairs and not others. It runs through one or two **relays**, members that hold links to the members on either side, over a **relayed stream** (section 9.8). It provides reliable, ordered, encrypted and mutually authenticated frames, end to end, as the QUIC link does. The relays carry ciphertext only: they can delay or drop the stream, which ends the link, but they cannot read a frame or change one unnoticed.
+A relayed link connects two workers of a group that cannot open a link of their own: one behind a NAT, one reachable only over a serial or radio link to another worker, a small device that talks only to its hub, or a partition that separates some pairs and not others. It runs through one or two **relays**, workers that hold links to the workers on either side, over a **relayed stream** (section 9.8). It provides reliable, ordered, encrypted and mutually authenticated frames, end to end, as the QUIC link does. The relays carry ciphertext only: they can delay or drop the stream, which ends the link, but they cannot read a frame or change one unnoticed.
 
-The member that opens the stream is the **opening end**, the member it reaches the **accepting end**.
+The worker that opens the stream is the **opening end**, the worker it reaches the **accepting end**.
 
 #### 4.4.1 The session
 
@@ -326,9 +326,9 @@ After the handshake, each end writes the 4-byte stream header `"NXR1"` (`4e58523
 
 ```mermaid
 sequenceDiagram
-    participant A as opening member
+    participant A as opening worker
     participant B as relay
-    participant C as accepting member
+    participant C as accepting worker
     A->>B: relay-open, to C, from A, hops 2
     B->>C: relay-open, to C, from A, hops 1
     C-->>B: relay-opened, credit
@@ -430,19 +430,19 @@ A callable always belongs to the worker that created it. Each worker keeps, per 
 
 ## 6. Placement
 
-Placement answers "which members are responsible for this key?" by computation. Every worker with the same inputs MUST compute the same result. Two implementations that follow this section compute identical results bit for bit.
+Placement answers "which workers are responsible for this key?" by computation. Every worker with the same inputs MUST compute the same result. Two implementations that follow this section compute identical results bit for bit.
 
 ### 6.1 Inputs
 
 | Input | Type |
 |---|---|
-| `salt` | 32 bytes, the same for every member of a group |
-| member and node identifiers | unsigned 64-bit integers; a member is a worker, named by its worker id (section 2.4) |
+| `salt` | 32 bytes, the same for every worker of a group |
+| worker and node identifiers | unsigned 64-bit integers; a worker is named by its worker id (section 2.4) |
 | `domain` | a byte string that separates independent uses, such as `"task"` or `"service"` |
 | `key` | a byte string |
-| `k` | how many members to return |
+| `k` | how many workers to return |
 
-A **view** is an epoch (an unsigned 64-bit integer) and a set of distinct members. The epoch versions the view; it does not enter the computation.
+A **view** is an epoch (an unsigned 64-bit integer) and a set of distinct workers. The epoch versions the view; it does not enter the computation.
 
 ### 6.2 Salt
 
@@ -450,11 +450,11 @@ A **view** is an epoch (an unsigned 64-bit integer) and a set of distinct member
 salt = BLAKE3-derive-key("noxerve 2026 cluster salt", seed)
 ```
 
-where `seed` is the group's placement seed. The worker that starts a group takes the seed its program gives it; the reference implementation uses the service id's UTF-8 bytes when the program gives none. A newcomer takes the seed from the member that admits it (section 9.7), so every member derives the same salt. Example: the seed `"lab"` gives `fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67`.
+where `seed` is the group's placement seed. The worker that starts a group takes the seed its program gives it; the reference implementation uses the service id's UTF-8 bytes when the program gives none. A newcomer takes the seed from the worker that admits it (section 9.7), so every worker derives the same salt. Example: the seed `"lab"` gives `fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67`.
 
 ### 6.3 Score
 
-The score of member `m` for `domain` and `key` is
+The score of worker `m` for `domain` and `key` is
 
 ```text
 S(m) = BLAKE3-keyed(salt, u64be(len(domain)) || domain || u64be(len(key)) || key || u64be(m))
@@ -464,7 +464,7 @@ Scores are compared as 32-byte unsigned big-endian integers, which is the same a
 
 ### 6.4 `place`
 
-`place(salt, view, domain, key, k)` returns the members of the view ordered by `(S(m), m)` descending, that is, by score, and by the larger member identifier when two scores are equal, truncated to the first `min(k, number of members)`. The result has no duplicates. An implementation MUST treat the view's members as a set: duplicates in its input are removed and their order is irrelevant.
+`place(salt, view, domain, key, k)` returns the workers of the view ordered by `(S(m), m)` descending, that is, by score, and by the larger worker id when two scores are equal, truncated to the first `min(k, number of workers)`. The result has no duplicates. An implementation MUST treat the view's workers as a set: duplicates in its input are removed and their order is irrelevant.
 
 ### 6.5 Weighted score
 
@@ -491,13 +491,13 @@ As `h` grows, `L` never increases and `W` never decreases. Nothing uses floating
 
 ### 6.6 Needs
 
-A node's **profile** is its weight, an optional site (text), a set of features (text) and a map of amounts (text to unsigned 64-bit integer). **Needs** are a set of features and a map of minimum amounts. A profile meets needs if and only if:
+A node's **profile** is its weight, an optional cluster (text, the name of a cluster of the hierarchy that contains the node; the key `site` in the test vectors), a set of features (text) and a map of amounts (text to unsigned 64-bit integer). **Needs** are a set of features and a map of minimum amounts. A profile meets needs if and only if:
 
 1. its weight is greater than 0;
 2. every needed feature is among its features; and
 3. for every needed amount `(name, min)`, the profile has an amount for `name` and it is at least `min`.
 
-Features, amount names and sites are compared as exact byte strings (case-sensitive).
+Features, amount names and clusters are compared as exact byte strings (case-sensitive).
 
 ### 6.7 `place_on`
 
@@ -505,11 +505,11 @@ Features, amount names and sites are compared as exact byte strings (case-sensit
 
 With equal weights, `W` orders nodes as `S` does, and ties in `W` fall back to `S`, so `place_on` returns the same order as `place` over the same identifiers. A node with weight 2 wins about twice as many keys as one with weight 1.
 
-### 6.8 `prefer_site`
+### 6.8 `prefer_cluster`
 
-`prefer_site(ranked, site, site_of)` reorders a ranking: the members whose site equals `site` come first, then the others, each part in its original order. A member without a site is in the second part.
+`prefer_cluster(ranked, cluster, cluster_of)` reorders a ranking: the workers whose cluster equals `cluster` come first, then the others, each part in its original order. A worker without a cluster is in the second part.
 
-Sites are a preference only. No result in sections 6.4 and 6.7 depends on a site.
+Clusters are a preference only. No result in sections 6.4 and 6.7 depends on a cluster.
 
 ### 6.9 Choosing by load
 
@@ -521,15 +521,15 @@ Sections 6.4 to 6.8 are pure functions of shared inputs, and every worker comput
 cap = ceil(c × (L + 1) / len(ranked))
 ```
 
-and the choice is the first `m` of `ranked` with `f(m) < cap`, where `c ≥ 1` is the load bound (the reference implementation uses 1.25, as an integer number of thousandths). Some member always qualifies, because the loads cannot all reach `cap`. When every `f(m)` is equal, `ranked[0]` qualifies, so a caller that sees no overload MUST choose `ranked[0]`: the key keeps its worker. The order for retries is the choice first, then the rest of `ranked` in rank order.
+and the choice is the first `m` of `ranked` with `f(m) < cap`, where `c ≥ 1` is the load bound (the reference implementation uses 1.25, as an integer number of thousandths). Some worker always qualifies, because the loads cannot all reach `cap`. When every `f(m)` is equal, `ranked[0]` qualifies, so a caller that sees no overload MUST choose `ranked[0]`: the key keeps its worker. The order for retries is the choice first, then the rest of `ranked` in rank order.
 
-**Without a key: two choices.** The caller draws two distinct members of the view at random (both, if there are only two) and, when the call may run on the caller's own worker, adds that worker; it chooses the candidate with the lowest cost `(f(m) + 1) × latency(m)`. `latency(m)` is a peak EWMA of the time its calls to `m` took, from sending to the reply, which is pure service time for the caller's own worker. In the reference implementation, with time constant τ = 10 s: a sample above the estimate replaces it; a sample of duration `d` below it moves the estimate toward it by the share `1 − e^(−d/τ)`; with no sample the estimate decays toward zero by `e^(−t/τ)`, so a worker not heard from is tried again; a call that fails with `unavailable` or `timeout` counts as a sample of at least 1 s; and a worker never measured costs 0 while idle and 1 s per call in flight. Ties go to the caller's own worker, then to the first member drawn.
+**Without a key: two choices.** The caller draws two distinct workers of the view at random (both, if there are only two) and, when the call may run on the caller's own worker, adds that worker; it chooses the candidate with the lowest cost `(f(m) + 1) × latency(m)`. `latency(m)` is a peak EWMA of the time its calls to `m` took, from sending to the reply, which is pure service time for the caller's own worker. In the reference implementation, with time constant τ = 10 s: a sample above the estimate replaces it; a sample of duration `d` below it moves the estimate toward it by the share `1 − e^(−d/τ)`; with no sample the estimate decays toward zero by `e^(−t/τ)`, so a worker not heard from is tried again; a call that fails with `unavailable` or `timeout` counts as a sample of at least 1 s; and a worker never measured costs 0 while idle and 1 s per call in flight. Ties go to the caller's own worker, then to the first worker drawn.
 
 ## 7. Fencing: stamps and quorums
 
 ### 7.1 Stamps
 
-A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps are ordered lexicographically: first by `epoch`, then by `sequence`. `(2, 0)` is newer than `(1, 2^64 - 1)`. For holds the whole stamp is the fencing token (section 7.5).
+A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps are ordered lexicographically: first by `epoch`, then by `sequence`. `(2, 0)` is newer than `(1, 2^64 - 1)`. For holds the whole stamp fences the holder (section 7.5).
 
 ### 7.2 Applying a write
 
@@ -561,7 +561,7 @@ Section 9.5 defines the messages that read and write replicas.
 
 This section and the next are provisional. They fix the fields of the messages and the rules for handling them. Section 9.5 gives the encoding of the hold messages between workers, and `spec/vectors/state.json` fixes some of them byte for byte; the log's encoding is not defined yet. They may change before version 1.
 
-A **hold** grants **epochs**, each to at most one member, its **holder**. A majority of a fixed set of `n` **voters** grants them; `q = floor(n / 2) + 1`. The members that may have the hold are **candidates**. No clock decides anything: no message carries a time or a duration, and no member compares its clock with another's. A member's only notion of time is its own **round**, a step of its own loop, at a pace it chooses. A candidate has four parameters, all counts of its own rounds: `step`, `retry`, `confirm_every` and `stop_after`, with `0 < confirm_every < stop_after` or `stop_after = 0`. Members MAY run with different values.
+A **hold** grants **epochs**, each to at most one worker, its **holder**. A majority of a fixed set of `n` **voters** grants them; `q = floor(n / 2) + 1`. The workers that may have the hold are **candidates**. No clock decides anything: no message carries a time or a duration, and no worker compares its clock with another's. A worker's only notion of time is its own **round**, a step of its own loop, at a pace it chooses. A candidate has four parameters, all counts of its own rounds: `step`, `retry`, `confirm_every` and `stop_after`, with `0 < confirm_every < stop_after` or `stop_after = 0`. Workers MAY run with different values.
 
 **Epochs.** A hold's epoch travels as a stamp (section 7.1), in the fields named `token`. A grant names `(e + 1, 0)`, where `e` is the largest epoch among the `highest` stamps a candidate has seen in replies and the epochs it asked for before. The epoch alone names a holder's time with the hold. These hold under any pace, pause, loss or clock step:
 
@@ -569,9 +569,9 @@ A **hold** grants **epochs**, each to at most one member, its **holder**. A majo
 2. each epoch has at most one holder;
 3. a sink that fences by epoch (below) takes effects in epoch order, and never an older epoch after a newer one.
 
-They do not keep two members from acting at the same instant: a holder that has not yet learned of a newer epoch still acts, and only a sink's fence refuses those effects. A service whose effects must not overlap sends them to fenced sinks.
+They do not keep two workers from acting at the same instant: a holder that has not yet learned of a newer epoch still acts, and only a sink's fence refuses those effects. A service whose effects must not overlap sends them to fenced sinks.
 
-**Lifetimes.** A **lifetime** is one start of a member: its worker id and its incarnation (section 2.5). Each voter takes **verdicts** on candidates from its membership (section 9.2): `alive`, `suspect` or `dead`, and learns each candidate's current incarnation from the link it sends on (its `hello`, section 9.1). A holder's lifetime is **over** for a voter once its membership declared the holder dead, or once it has heard from the same worker in another incarnation. A suspected holder is alive.
+**Lifetimes.** A **lifetime** is one start of a worker: its worker id and its incarnation (section 2.5). Each voter takes **verdicts** on candidates from its membership (section 9.2): `alive`, `suspect` or `dead`, and learns each candidate's current incarnation from the link it sends on (its `hello`, section 9.1). A holder's lifetime is **over** for a voter once its membership declared the holder dead, or once it has heard from the same worker in another incarnation. A suspected holder is alive.
 
 **Rounds.** Requests and replies carry a round `(incarnation, seq)`: the candidate's incarnation (section 2.5) and a counter of its rounds within that incarnation, which every candidate of one start numbers on from the last.
 
@@ -582,7 +582,7 @@ They do not keep two members from acting at the same instant: a holder that has 
 | `pre-vote` | round, version |
 | `grant` | round, token, version |
 | `confirm` | round, token, version |
-| `release` | round, token, successor (optional member) |
+| `release` | round, token, successor (optional worker) |
 
 From a voter to a candidate:
 
@@ -602,11 +602,11 @@ Between candidates:
 | `back` | rank, version |
 | `take-over` | token |
 
-**Voter state.** A voter keeps durable state: `highest` (a stamp, initially `(0, 0)`), `holder` (a lifetime or none), `released` (a boolean, initially false), `reserved` (a member or none, kept only with `released`) and `version` (initially 0). It also keeps, without storing them, the verdicts and the newest incarnation it knows of each candidate. A voter MUST decide without changing its state, store the state that follows from its decision, and only then take it in memory and send its reply. A voter whose write fails MUST keep its old state and send nothing.
+**Voter state.** A voter keeps durable state: `highest` (a stamp, initially `(0, 0)`), `holder` (a lifetime or none), `released` (a boolean, initially false), `reserved` (a worker or none, kept only with `released`) and `version` (initially 0). It also keeps, without storing them, the verdicts and the newest incarnation it knows of each candidate. A voter MUST decide without changing its state, store the state that follows from its decision, and only then take it in memory and send its reply. A voter whose write fails MUST keep its old state and send nothing.
 
 **Voter rules.** For a request from candidate `c` with version `v`, in a round of incarnation `i`:
 
-1. The **check** for a new grant, of epoch `T` if the request names one, fails with `behind` if `v < version`; with `reserved` if `released`, `reserved` names a member other than `c`, that member is not declared dead, and the request names no `T` or `T <= (highest.epoch + 1, 0)`; with `held` if not `released`, `holder` is a lifetime of a member other than `c`, and that lifetime is not over. A reservation is made at `highest` and binds the next epoch only: a token past it shows that the next epoch was asked for, which takes a majority of pre-votes, so the reservation was used or passed over at other voters.
+1. The **check** for a new grant, of epoch `T` if the request names one, fails with `behind` if `v < version`; with `reserved` if `released`, `reserved` names a worker other than `c`, that worker is not declared dead, and the request names no `T` or `T <= (highest.epoch + 1, 0)`; with `held` if not `released`, `holder` is a lifetime of a worker other than `c`, and that lifetime is not over. A reservation is made at `highest` and binds the next epoch only: a token past it shows that the next epoch was asked for, which takes a majority of pre-votes, so the reservation was used or passed over at other voters.
 2. `pre-vote`: reply with the result of the check and `highest`. A pre-vote MUST NOT change any state.
 3. `grant` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. Otherwise refuse if the check fails, and with `stale` if `T <= highest`. To grant, set `highest = T`, `holder = (c, i)`, `released = false`, no reservation, `version = max(version, v)`, and reply `granted`.
 4. `confirm` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. If `T > highest`, the voter missed the grant of `T`, which a majority gave without it: handle it as `grant`. Otherwise refuse with `superseded`.
@@ -615,18 +615,18 @@ Between candidates:
 
 A voter that restarts with its stored state goes on at once. A voter that has no stored state it can vouch for MUST answer every request with `recovering`: it would have forgotten `highest`, and could grant an epoch granted before.
 
-**Candidate rules.** A candidate has a rank `r` from the succession order: the members of the view ranked by section 6.4 with domain `"noxerve hold"` and the hold's name as key, `r = 0` first. Every wait below is a count of its own rounds.
+**Candidate rules.** A candidate has a rank `r` from the succession order: the workers of the view ranked by section 6.4 with domain `"noxerve hold"` and the hold's name as key, `r = 0` first. Every wait below is a count of its own rounds.
 
 1. A candidate MUST wait `r * step` rounds after it starts, and `retry + r * step` after a failed attempt, before it starts an attempt.
 2. An attempt sends `pre-vote` to every voter. A reply that refuses with `reserved` counts as without a refusal when the candidate knows an epoch newer than the reply's `highest`, since its grant will name an epoch past the reserved one. With `q` replies without a refusal, the candidate sends `grant` with a new epoch (section 7.5, epochs) to every voter. If more than `n - q` voters refuse, or one refuses with `behind` and a version above the candidate's own, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder. An attempt that fails after the candidate asked for an epoch MUST release that epoch (rule 7), so that no voter keeps a grant for it. A candidate whose program no longer wants the hold gives up an attempt under way the same way, and sends no `back`; if such an attempt wins anyway, it releases the hold at once.
-3. With `q` replies `granted` with its epoch, the candidate has the hold. It SHOULD announce its epoch to the other members.
+3. With `q` replies `granted` with its epoch, the candidate has the hold. It SHOULD announce its epoch to the other workers.
 4. A holder starts a **confirm** round, sending `confirm` with its epoch to every voter, every `confirm_every` rounds, and whenever its program asks. With `q` replies `granted`, the round succeeds. The holder MUST stop holding when:
    - more than `n - q` voters refuse a confirm round (`superseded`);
    - a voter refuses with `behind` and a version above the holder's own: its state is behind;
    - it learns of an epoch newer than its own, from another holder's announcement or from a sink's refusal;
    - its membership tells it that its own lifetime was suspected; it then starts a new attempt at once, which can only hold a newer epoch;
    - `stop_after > 0` rounds pass without a successful confirm round. This rule is local and serves liveness: a holder cut off from the voters stops on its own.
-5. Replies to other rounds, repeated replies and replies from members that are not voters MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
+5. Replies to other rounds, repeated replies and replies from workers that are not voters MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
 6. A holder that stops MUST release its epoch (rule 7).
 7. To release or hand over the hold, the holder MUST stop acting first, then send `release` (with the successor, for a handover) to every voter. With `q` replies `released`, it sends `take-over` to the successor, which starts an attempt at once.
 8. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the hold over to it. A candidate that does not have the hold and receives `back` SHOULD release the last epoch it asked for, so that no voter keeps it for a lifetime that no longer holds.
@@ -639,7 +639,7 @@ A voter that restarts with its stored state goes on at once. A voter that has no
 
 A **log** is one append-only log per writer, replicated without coordination.
 
-**Entries.** An entry is `(writer, seq, counter, payload)`: the writer's member identifier, a sequence number starting at 1, the writer's Lamport counter (an unsigned 64-bit integer) and opaque bytes. A writer appends only to its own log, with `seq` one more than the largest it has used and a counter larger than every counter it has issued or received. No wall clock enters an entry. A writer MUST NOT use a sequence number twice.
+**Entries.** An entry is `(writer, seq, counter, payload)`: the writer's worker id, a sequence number starting at 1, the writer's Lamport counter (an unsigned 64-bit integer) and opaque bytes. A writer appends only to its own log, with `seq` one more than the largest it has used and a counter larger than every counter it has issued or received. No wall clock enters an entry. A writer MUST NOT use a sequence number twice.
 
 **Marks.** A replica's **high-water mark** for a writer is the largest `m` such that it holds every entry `1..=m` of that writer, or 0. Its **digest** is the list of its non-zero marks, one per writer.
 
@@ -682,7 +682,7 @@ Once a replica has a cut, it MUST ignore every entry with `seq <= marks[writer]`
 
 This section is provisional, like sections 7.5 and 7.6: it fixes the fields of the messages and the rules for handling them, but not their encoding.
 
-**Chunks and manifests.** A blob is a byte string of `size` bytes, cut into chunks of `chunk_size` bytes, the last of which may be shorter; `1 <= chunk_size <= 2^20`, and writers SHOULD use `2^20` (1 MiB). An empty blob has no chunks. A chunk's hash is its BLAKE3 hash. The manifest is these bytes:
+**Chunks and chunk lists.** A blob is a byte string of `size` bytes, cut into chunks of `chunk_size` bytes, the last of which may be shorter; `1 <= chunk_size <= 2^20`, and writers SHOULD use `2^20` (1 MiB). An empty blob has no chunks. A chunk's hash is its BLAKE3 hash. The chunk list (the field `manifest` on the wire) is these bytes:
 
 ```text
 size        8 bytes, unsigned, little-endian
@@ -690,25 +690,25 @@ chunk_size  4 bytes, unsigned, little-endian
 hashes      ceil(size / chunk_size) chunk hashes of 32 bytes, in order
 ```
 
-A manifest with a `chunk_size` outside the range, or another number of hashes, MUST be refused. The **blob id** is the BLAKE3 hash, in key-derivation mode with the context `"noxerve 2026 blob manifest"`, of the manifest's bytes.
+A chunk list with a `chunk_size` outside the range, or another number of hashes, MUST be refused. The **blob id** is the BLAKE3 hash, in key-derivation mode with the context `"noxerve 2026 blob manifest"`, of the chunk list's bytes.
 
-**Items.** A replica stores **items** by hash: a manifest under its blob's id, a chunk under its own hash. Before it stores an item it asked for under a hash, it MUST check it: a manifest must be valid and its blob id must be that hash; a chunk's hash must be that hash. An item that fails the check MUST be dropped.
+**Items.** A replica stores **items** by hash: a chunk list under its blob's id, a chunk under its own hash. Before it stores an item it asked for under a hash, it MUST check it: a chunk list must be valid and its blob id must be that hash; a chunk's hash must be that hash. An item that fails the check MUST be dropped.
 
 **Messages.**
 
 | Message | Fields | Answer |
 |---|---|---|
-| `pin` | blob id, manifest (optional), holder, sources | `pinned`, unless the manifest's blob id is not the blob id given |
-| `unpin` | blob id, holder | `unpinned` |
-| `pinned` | blob id, holder | none |
-| `unpinned` | blob id, holder | none |
+| `pin` | blob id, chunk list (optional), pinner, sources | `pinned`, unless the chunk list's blob id is not the blob id given |
+| `unpin` | blob id, pinner | `unpinned` |
+| `pinned` | blob id, pinner | none |
+| `unpinned` | blob id, pinner | none |
 | `get` | hash, deadline | the item as `item` pieces if the replica stores an item under the hash and can start sending it before the deadline, else `missing` |
 | `item` | hash, offset, size, bytes: one piece of the item | none |
 | `missing` | hash | none |
 
-A holder is an opaque byte string, naming whatever references the blob; sources is a list of members, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a holder resends them until it gets the answer.
+A pinner (the field `holder` on the wire) is an opaque byte string, naming whatever references the blob; sources is a list of workers, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a pinner resends them until it gets the answer.
 
-**Pins.** A replica keeps, per blob, its set of holders and its sources. A blob with at least one holder is **pinned**. A replica fetches the manifest of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last holder unpins a blob, the replica notes the time. After a grace period with no holder, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
+**Pins.** A replica keeps, per blob, its set of pinners and its sources. A blob with at least one pinner is **pinned**. A replica fetches the chunk list of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last pinner unpins a blob, the replica notes the time. After a grace period with no pinner, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
 
 **Fetching.** A replica asks for an item with `get`, from one source at a time, and SHOULD limit its requests in flight, in all and per source. A request unanswered within a timeout, counted from the request or from the last piece of the answer that arrived, counts as a failure of the source; the item MAY then be asked of another source. A replica SHOULD back off from a source after a failure, doubling the back-off with every failure in a row, and SHOULD prefer sources it has not yet asked for the item, then those with fewer failures in a row. After `missing`, or an item that fails its check, it SHOULD NOT ask that source for that item again for a while. A replica answers `get` from what it stores, whether or not it pins the blob. Before it sends an item, it SHOULD check it against its hash, and it MUST NOT send one that fails: it drops it, answers `missing` and fetches the item again if a blob it pins uses it.
 
@@ -842,11 +842,11 @@ The digest names a package's contents, not its compression. The tar stream is fi
 
 An **interface name** is `namespace:package/interface`, optionally followed by `@` and a version. `namespace`, `package` and `interface` are not empty and use `a`-`z`, `0`-`9` and `-`.
 
-The **mode** says which world of `noxerve:platform` the component may import from. In `user` mode it imports from the user world, `service-worker`: `types`, `group`, `peer`, `state` and `log`. In `kernel` mode it may also import the **kernel interfaces** of the kernel world, `kernel-worker`: `dynamic` (describe and call any service of the deployment, section 9.9) and `manage` (the service management contract, section 9.10). A manifest only asks for kernel mode; the host program that runs the service grants it, or the service does not start (section 8.5).
+The **mode** says which world of `noxerve:platform` the component may import from. In `user` mode it imports from the user world, `service-worker`: `types`, `group`, `peer`, `state` and `log`. In `kernel` mode it may also import the **kernel interfaces** of the kernel world, `kernel-worker`: `dynamic` (describe and call any service of the root cluster, section 9.9) and `manage` (the service management contract, section 9.10). A manifest only asks for kernel mode; the host program that runs the service grants it, or the service does not start (section 8.5).
 
 A **function key** of `laws` and `access` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (twice has the effect of once) or `once` (it must not run twice for one call).
 
-The **access list** of a function says which callers may call it, by the caller credential the call presents (section 14.9): `anyone`, with or without a credential; `authenticated`, any caller with a valid credential; `group:<name>`, a caller in that group; `subject:<name>`, that subject. A caller may call the function if any entry admits it, or else if the deployment's policy allows the call (section 14.5); an empty list leaves the decision to the policy alone. A function without an entry takes the entry `*`, and without that it is open to anyone. A name after `group:` or `subject:` is not empty and has no whitespace or control character. Every key other than `*` MUST name a function the component exports (section 8.5).
+The **access list** of a function says which callers may call it, by the caller credential the call presents (section 14.9): `anyone`, with or without a credential; `authenticated`, any caller with a valid credential; `group:<name>`, a caller in that user group; `subject:<name>`, that subject. A caller may call the function if any entry admits it, or else if the root cluster's policy allows the call (section 14.5); an empty list leaves the decision to the policy alone. A function without an entry takes the entry `*`, and without that it is open to anyone. A name after `group:` or `subject:` is not empty and has no whitespace or control character. Every key other than `*` MUST name a function the component exports (section 8.5).
 
 ```toml
 [access]
@@ -869,7 +869,7 @@ The component MUST be a WebAssembly component whose embedded WIT names its impor
 
 A packer MUST refuse to pack, and a reader MUST refuse to install, a package that breaks these rules.
 
-A host links the kernel interfaces into a component only if two things hold: the component's manifest declares `service.mode = "kernel"`, and the host program granted that service kernel mode, through the host's own interface (in the reference implementation, `Wasm::kernel`). The grant comes from the host program, for example from what the deployment's root granted; never from the package. A host MUST NOT start a component whose manifest declares kernel mode without the grant, nor one granted kernel mode whose manifest does not declare it. Without both, the kernel interfaces have no definition in the host's linker, so a component that imports one cannot be instantiated.
+A host links the kernel interfaces into a component only if two things hold: the component's manifest declares `service.mode = "kernel"`, and the host program granted that service kernel mode, through the host's own interface (in the reference implementation, `Wasm::kernel`). The grant comes from the host program, for example from what the root user granted in the deployment; never from the package. A host MUST NOT start a component whose manifest declares kernel mode without the grant, nor one granted kernel mode whose manifest does not declare it. Without both, the kernel interfaces have no definition in the host's linker, so a component that imports one cannot be instantiated.
 
 ### 8.6 Reading and unpacking
 
@@ -909,12 +909,12 @@ Example (vector `signing.json`): the RFC 8032 test 1 key, with the public key `d
 
 ### 8.8 Trust set and install policy
 
-The **package trust set** is the package part of a deployment's trust set, next to the credential issuers of section 14.5. It holds:
+The **package trust set** is the package part of the root cluster's trust set, next to the credential issuers of section 14.5. It holds:
 
 - `publishers`: publisher public keys. A package that one of them signed is trusted.
 - `revokers`: the public keys of **revocation keys**, which sign revocation lists (section 8.9).
 
-Each role is a separate list, and a key is trusted only in the roles it is listed in: an issuer key signs no package, a publisher key signs no revocation list, and a revocation key signs no package, unless the trust set lists the key in that role too. A deployment MAY list one key in several roles. The lists are separate from the issuer keys because the two checks share nothing but the kind of key: a key that leaks from one role can then be used in no other, and checking a package needs no credential library. Like the issuer keys, the package trust set is part of the host's configuration, given by the program that runs it; it never comes from a package. How it reaches each host is outside this section.
+Each role is a separate list, and a key is trusted only in the roles it is listed in: an issuer key signs no package, a publisher key signs no revocation list, and a revocation key signs no package, unless the trust set lists the key in that role too. A trust set MAY list one key in several roles. The lists are separate from the issuer keys because the two checks share nothing but the kind of key: a key that leaks from one role can then be used in no other, and checking a package needs no credential library. Like the issuer keys, the package trust set is part of the host's configuration, given by the program that runs it; it never comes from a package. How it reaches each host is outside this section.
 
 A host that installs packages runs with one of two **install policies**:
 
@@ -972,7 +972,7 @@ A host MUST store a list it accepted durably before it uses it or reports it acc
 
 **No time.** A list carries no date, expiry or period of validity, and a host never ages it. Revocation takes effect at a host when the host receives the list. A host that cannot get a newer list keeps checking against the newest list it has, and goes on installing and starting what that list admits: nothing waits for a list, and no length of time without one changes what a host admits. A list proves itself by its signature, so a host MAY take it from any source, such as a peer, a URL or a folder, and SHOULD pass the newest list it has on to the hosts it shares packages with.
 
-**Changing the trust set.** When a deployment removes a key from `revokers`, the lists it signed no longer count, and a host's newest list is again the one with the largest epoch among those signed by keys still in `revokers`. A deployment whose revocation key leaked removes it this way, which also undoes a list it signed with an epoch too large for the deployment's other lists to pass. A publisher whose key leaked has it revoked, signs its packages again with a new key, and has the new key added to `publishers`.
+**Changing the trust set.** When the root cluster's operator removes a key from `revokers`, the lists it signed no longer count, and a host's newest list is again the one with the largest epoch among those signed by keys still in `revokers`. An operator whose revocation key leaked removes it this way, which also undoes a list it signed with an epoch too large for the root cluster's other lists to pass. A publisher whose key leaked has it revoked, signs its packages again with a new key, and has the new key added to `publishers`.
 
 Example (vector `signing.json`): the RFC 8032 test 2 key, `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`, is the revocation key. Its list at epoch 2 revokes the tiny package, and its list at epoch 3 revokes the publisher's key; the file gives each list byte for byte, the checks of section 8.8 with and without them, and the lists a host refuses with each reason.
 
@@ -989,8 +989,8 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | Kind | Fields | Sent by |
 |---|---|---|
 | `hello` | `version`, `service`, `digest`, `listen`, `credential`, `detail`, `incarnation` | each side, as its first frame |
-| `join` | `id` (section 9.7) | a newcomer, to the member it contacts |
-| `admitted` | `id`, `worker`, `epoch`, `members`, `seed` (section 9.7) | the member, admitting the newcomer |
+| `join` | `id` (section 9.7) | a newcomer, to the worker it contacts |
+| `admitted` | `id`, `worker`, `epoch`, `members`, `seed` (section 9.7) | the worker, admitting the newcomer |
 | `refused` | `id`, `reason`, `message` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
 | `membership` | one membership message (section 9.2) | workers of the same group |
 | `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent`, `any`, `credential`, `credential-ref`, `caller-peer` (section 9.3) | clients and workers |
@@ -1003,7 +1003,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `local-hold` | `id`, `name`, `op` (section 9.5.1) | a local client, to the worker it is connected to |
 | `local-hold-reply` | `id`, `result` (section 9.5.1) | the worker, answering a `local-hold` |
 | `local-hold-event` | `id`, `name`, `event` (section 9.5.1) | the worker, to a local client that watches a hold |
-| `relay-open` | `stream`, `to`, `from`, `hops`, `deadline-ms` (section 9.8) | a member that opens a relayed stream, and each relay on its way |
+| `relay-open` | `stream`, `to`, `from`, `hops`, `deadline-ms` (section 9.8) | a worker that opens a relayed stream, and each relay on its way |
 | `relay-opened` | `stream` (section 9.8) | the next hop, accepting a `relay-open` |
 | `relay-refused` | `stream`, `reason`, `message` (section 9.8) | the next hop, refusing a `relay-open` |
 | `relay-data` | `stream`, `opener`, `data` (section 9.8) | either side of a relayed stream |
@@ -1016,12 +1016,12 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `version` | unsigned integer | the envelope version: 0 |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
-| `listen` | text, optional | the sender's member address: the link address (section 4.1) at which other workers reach it; absent for a client |
+| `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
 | `credential` | byte string, optional | what the sender presents for admission (section 9.7), such as an admission credential (section 14.8); absent means empty |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 | `incarnation` | unsigned integer, optional | the sending worker's incarnation (section 2.5); absent for a client |
 
-On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a member, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
+On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -1038,24 +1038,24 @@ A frame that does not decode ends the connection. When a connection ends, every 
 
 Each worker runs one membership state machine (`noxerve-membership`, described in [placement.md](placement.md#gossip-membership)), and carries its messages as `membership` frames:
 
-- The member identifier is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
-- The member address is the address at which other workers reach the worker, in the text form of section 4.1. It is the address the worker advertises, if it advertises one, and otherwise its first listener's address as the listener reports it (with a port of 0 resolved). A worker whose first listener is bound to an unspecified address (`0.0.0.0` or `[::]`) MUST advertise another address, since no peer can dial an unspecified one; the reference implementation refuses to start without one. An advertised address uses the first listener's link, and the worker must be reachable there: it may differ from the bound address because of the unspecified address, a NAT or a published port. The hello's `listen` field carries the same member address.
-- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three members that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, one entry `hold.<name>` for each hold whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5), `node` (the node the worker runs on, as its host names it, when the host says), and `health` (`degraded` or `draining`; absent while the worker serves as usual). A reader MUST treat a `health` value it does not know as `degraded`. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update. A change to `via` or `hold.<name>` spreads the same way, but is not reported as an update.
+- The worker id is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
+- The worker address is the address at which other workers reach the worker, in the text form of section 4.1. It is the address the worker advertises, if it advertises one, and otherwise its first listener's address as the listener reports it (with a port of 0 resolved). A worker whose first listener is bound to an unspecified address (`0.0.0.0` or `[::]`) MUST advertise another address, since no peer can dial an unspecified one; the reference implementation refuses to start without one. An advertised address uses the first listener's link, and the worker must be reachable there: it may differ from the bound address because of the unspecified address, a NAT or a published port. The hello's `listen` field carries the same worker address.
+- The membership metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three workers that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, one entry `hold.<name>` for each hold whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5), `node` (the node the worker runs on, as its host names it, when the host says), and `health` (`degraded` or `draining`; absent while the worker serves as usual). A reader MUST treat a `health` value it does not know as `degraded`. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update. A change to `via` or `hold.<name>` spreads the same way, but is not reported as an update.
 
 The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Nack`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`heartbeat`, `seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. Every variant has `heartbeat` first: the sender's round count, an unsigned integer that it raises by one every round. No field carries a time or a duration. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it. [`spec/vectors/membership.json`](../spec/vectors/membership.json) lists sequences of messages and rounds with the verdicts they lead to.
 
 Sending:
 
-- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both. The newest link a member worker opens replaces the pooled one: after a restart with the same peer key, the older link leads to a process that is gone. The worker then calls `functions` (section 9.3) on the replaced link, and closes it if no reply comes within 1 second. Two relayed links between the same pair are the exception: both ends keep the one opened by the smaller peer ID (section 9.8).
-- A membership join request, which names an address but no member, goes over a new link to that address: the address of the member that admitted the newcomer (section 9.7).
-- A message that answers a worker not yet in the member list (the `Sync` that answers a `Join`) goes back over the link the request came in on.
+- A message addressed to a worker goes over the pooled link to that worker, opened to the worker's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both. The newest link a worker worker opens replaces the pooled one: after a restart with the same peer key, the older link leads to a process that is gone. The worker then calls `functions` (section 9.3) on the replaced link, and closes it if no reply comes within 1 second. Two relayed links between the same pair are the exception: both ends keep the one opened by the smaller peer ID (section 9.8).
+- A membership join request, which names an address but no worker, goes over a new link to that address: the address of the worker that admitted the newcomer (section 9.7).
+- A message that answers a worker not yet in the membership (the `Sync` that answers a `Join`) goes back over the link the request came in on.
 - If a link cannot be opened within 3 seconds, the message is dropped, and the worker does not dial that address again for 500 ms. Membership tolerates lost messages. A join request that cannot be sent makes the newcomer try its next address at once.
 
-The worker runs membership in **rounds**: it calls the state machine's `tick`, which carries no value, once per round of its own loop, by default every second. Before each tick it hands the state machine every membership message that has arrived. The pace decides no outcome: every wait in membership counts the worker's own rounds or fresh heartbeats of other members, so a worker that runs slower or stalls delays its own verdicts and never hastens one. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every member that is alive or suspected. Its epoch is local to each worker (section 6.1). When a member is declared dead or leaves, the worker closes its pooled link to it.
+The worker runs membership in **rounds**: it calls the state machine's `tick`, which carries no value, once per round of its own loop, by default every second. Before each tick it hands the state machine every membership message that has arrived. The pace decides no outcome: every wait in membership counts the worker's own rounds or fresh heartbeats of other workers, so a worker that runs slower or stalls delays its own verdicts and never hastens one. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every worker that is alive or suspected. Its epoch is local to each worker (section 6.1). When a worker is declared dead or leaves, the worker closes its pooled link to it.
 
-**Restarting with the same key.** A worker that starts again with the same peer key has the same worker id and starts at incarnation 0, while the others may remember its earlier life at a higher incarnation, alive, suspected, dead or left. The member list it receives when it joins names that earlier life; the worker takes the next incarnation above it, as for a refutation, and its alive update at that incarnation brings it back into every view, with its new address and metadata. Records of dead and left members are kept until the worker has observed 240 fresh heartbeats of other members since, so that older gossip cannot revive them; a restarted worker is admitted again within that time as after it.
+**Restarting with the same key.** A worker that starts again with the same peer key has the same worker id and starts at incarnation 0, while the others may remember its earlier life at a higher incarnation, alive, suspected, dead or left. The membership it receives when it joins names that earlier life; the worker takes the next incarnation above it, as for a refutation, and its alive update at that incarnation brings it back into every view, with its new address and metadata. Records of dead and left workers are kept until the worker has observed 240 fresh heartbeats of other workers since, so that older gossip cannot revive them; a restarted worker is admitted again within that time as after it.
 
-A crashed worker leaves every other member's view within `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` rounds of `n` members: 12 rounds, 12 seconds at the default pace, for three workers. A worker that stops normally announces that it leaves, and the others record it as left at once.
+A crashed worker leaves every other worker's view within `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` rounds of `n` workers: 12 rounds, 12 seconds at the default pace, for three workers. A worker that stops normally announces that it leaves, and the others record it as left at once.
 
 ### 9.3 Calls and their routing
 
@@ -1073,31 +1073,31 @@ A `call` asks the receiving worker to run its function `function`:
 | `any` | boolean, default false | without `key`: any worker of the group may run the call, and the receiver chooses one by load |
 | `credential` | byte string, optional | the caller's credential (section 14), presented with this call |
 | `credential-ref` | unsigned integer, optional | the credential's number on this connection, from 1 to 64: with `credential`, the number it is kept under; alone, a credential presented earlier under that number |
-| `caller-peer` | byte string, optional | the 32-byte peer ID of the caller that presented the credential to the group, for a call that a member passes on; ignored from a peer that is not a member |
+| `caller-peer` | byte string, optional | the 32-byte peer ID of the caller that presented the credential to the group, for a call that a worker passes on; ignored from a peer that is not a worker |
 
-A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's members, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the member address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it. `describe` is answered with the service's description (section 9.9), and `drop-session`, whose one argument is a session's text `session:<n>`, closes that session of the caller's connection (below); it fails with `not-found` when the connection holds no such session. Neither is ever forwarded. The reserved names need no credential.
+A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's workers, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the worker address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it. `describe` is answered with the service's description (section 9.9), and `drop-session`, whose one argument is a session's text `session:<n>`, closes that session of the caller's connection (below); it fails with `not-found` when the connection holds no such session. Neither is ever forwarded. The reserved names need no credential.
 
-**Caller credentials.** A call presents its caller's credential, if the caller has one, so that the worker knows who calls (section 14.9). Its bytes cross each connection once: the sender gives the credential a number between 1 and 64 on that connection and sends `credential` with `credential-ref` the first time, then `credential-ref` alone. A new credential under a number in use replaces the old one; a sender that presents more than 64 credentials on one connection reuses its numbers, the least recently assigned first. The receiver keeps the credentials of a connection by number, reads them in the order the calls arrive, and answers a call that names a number it does not hold, or a number outside 1 to 64, with `invalid`. A call with `credential` and no `credential-ref` presents a credential for that call only, and a call with neither presents none. When a member forwards a call, it presents the same credential on its own link, under its own number there, and sets `caller-peer` to the peer ID of the link the call came in on; so does a worker for a peer call it makes while it runs a call for a caller. Invocations of callables carry no credential: a callable is its own permission (section 9.4).
+**Caller credentials.** A call presents its caller's credential, if the caller has one, so that the worker knows who calls (section 14.9). Its bytes cross each connection once: the sender gives the credential a number between 1 and 64 on that connection and sends `credential` with `credential-ref` the first time, then `credential-ref` alone. A new credential under a number in use replaces the old one; a sender that presents more than 64 credentials on one connection reuses its numbers, the least recently assigned first. The receiver keeps the credentials of a connection by number, reads them in the order the calls arrive, and answers a call that names a number it does not hold, or a number outside 1 to 64, with `invalid`. A call with `credential` and no `credential-ref` presents a credential for that call only, and a call with neither presents none. When a worker forwards a call, it presents the same credential on its own link, under its own number there, and sets `caller-peer` to the peer ID of the link the call came in on; so does a worker for a call to another worker of its group that it makes while it runs a call for a caller. Invocations of callables carry no credential: a callable is its own permission (section 9.4).
 
 **Routing.** A call with `key` runs on the worker responsible for the key:
 
 ```text
-ranked = place(salt, view, service_id, key, number of members in the view)
+ranked = place(salt, view, service_id, key, number of workers in the view)
 ```
 
-with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. The receiver chooses by bounded loads over `ranked` (section 6.9), which is `ranked[0]` unless that worker is overloaded as the receiver sees it. Health comes before load: the receiver then moves the members whose `health` (section 9.2) is `degraded` behind the others, and those that are `draining` behind all, keeping the bounded-loads order within each part; it reads its own health from what it announces. A call without `key` runs on the receiving worker, unless it has `any` set and comes from a peer that is not a member of the group; the receiver then chooses among the members of its view and itself by two choices (section 6.9), over the healthiest of them only: the serving ones if any, else the degraded ones, else the draining ones. It still runs a call with `any` itself when the function takes or returns a session (below), or when the caller is a local client (section 9.7), whose process only the receiver knows. If the chosen worker is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key` and without `any`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
+with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. The receiver chooses by bounded loads over `ranked` (section 6.9), which is `ranked[0]` unless that worker is overloaded as the receiver sees it. Health comes before load: the receiver then moves the workers whose `health` (section 9.2) is `degraded` behind the others, and those that are `draining` behind all, keeping the bounded-loads order within each part; it reads its own health from what it announces. A call without `key` runs on the receiving worker, unless it has `any` set and comes from a peer that is not a worker of the group; the receiver then chooses among the workers of its view and itself by two choices (section 6.9), over the healthiest of them only: the serving ones if any, else the degraded ones, else the draining ones. It still runs a call with `any` itself when the function takes or returns a session (below), or when the caller is a local client (section 9.7), whose process only the receiver knows. If the chosen worker is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key` and without `any`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
 
 **Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries another worker, up to three workers in all, while the deadline allows: for a call with `key`, the next in the order of section 6.9; for a call with `any`, a new choice by two choices among the workers not tried yet. A `once` function is never repeated: it goes to exactly one worker, whichever load chose, and its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A worker with functions of its own program states their laws when it registers them, and a function registered without one is `once`.
 
-**Relays.** A call to another worker goes over a relayed link (section 9.8) when the caller has no direct one. If that link ends while the call waits for its reply, because a relay failed, the call is sent again to the same worker through the next relay when the function's law is `read-only` or `idempotent`, up to three attempts in all, while the deadline allows; a `once` call fails with `unavailable` and is not sent again. This holds for calls with `key`, calls with `any` and peer calls alike, before any retry on another worker. The callee's law decides, as for every retry: a call goes over one path at a time, and only a call that may repeat is ever sent over a second one.
+**Relays.** A call to another worker goes over a relayed link (section 9.8) when the caller has no direct one. If that link ends while the call waits for its reply, because a relay failed, the call is sent again to the same worker through the next relay when the function's law is `read-only` or `idempotent`, up to three attempts in all, while the deadline allows; a `once` call fails with `unavailable` and is not sent again. This holds for calls with `key`, calls with `any` and calls to a named worker alike, before any retry on another worker. The callee's law decides, as for every retry: a call goes over one path at a time, and only a call that may repeat is ever sent over a second one.
 
 **Draining.** A worker about to leave announces `health = draining`, waits for the group to hear it (the reference runtime waits three rounds of its membership loop), keeps answering the calls it gets until those it runs have finished or its grace time ends, and then leaves (section 9.2). Keyed calls and calls with `any` go elsewhere meanwhile, as do `peer.call-any` and `peer.call-key`; calls sent to it directly still run.
 
-**Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service, directly or through relays. `peer.call-any(function, args)` sends it to another member that the host chooses by two choices, and `peer.call-key(key, attempt, function, args)` to the member at position `attempt` (modulo the length) of the bounded-loads order for `key` (section 6.9), computed over the view without the calling worker, which cannot run its own exports while it waits. The host sends each of the three once; the SDK repeats them by the function's law. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
+**Calls within the group.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service, directly or through relays. `peer.call-any(function, args)` sends it to another worker that the host chooses by two choices, and `peer.call-key(key, attempt, function, args)` to the worker at position `attempt` (modulo the length) of the bounded-loads order for `key` (section 6.9), computed over the view without the calling worker, which cannot run its own exports while it waits. The host sends each of the three once; the SDK repeats them by the function's law. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other worker of the view, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives these calls a deadline of 10 seconds.
 
-**Sessions.** A function that returns a session (a WIT resource other than `callable`) to a peer that is not a member of the worker's group (a client, or a worker of another service calling through `dynamic`, section 9.9) returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. The holder closes a session with `drop-session`; when the connection closes, its remaining sessions are dropped. Either way the worker learns that the holder is gone.
+**Sessions.** A function that returns a session (a WIT resource other than `callable`) to a peer that is not a worker of the worker's group (a client, or a worker of another service calling through `dynamic`, section 9.9) returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. The holder closes a session with `drop-session`; when the connection closes, its remaining sessions are dropped. Either way the worker learns that the holder is gone.
 
-A hosted component runs one call or invocation at a time, in the order they arrive. While its own outgoing call waits for a reply, it runs nothing else; its host meanwhile keeps forwarding, answering membership and replicating state. A native worker of the reference implementation runs each call in a task of its own, so its calls run concurrently.
+A hosted component runs one call or invocation at a time, in the order they arrive. While its own outgoing call waits for a reply, it runs nothing else; its host meanwhile keeps forwarding, answering membership and replicating state. A program worker of the reference implementation runs each call in a task of its own, so its calls run concurrently.
 
 ```mermaid
 sequenceDiagram
@@ -1144,7 +1144,7 @@ A callable always belongs to the worker that created it, and is named by that wo
 | `target` | Meaning |
 |---|---|
 | `{"export": e}` | entry `e` of the receiver's export table on this connection |
-| `{"named": local-id}` | the receiving worker's own callable `local-id`. Only members of the group (section 9.1) may invoke by name; others get `denied`. |
+| `{"named": local-id}` | the receiving worker's own callable `local-id`. Only workers of the group (section 9.1) may invoke by name; others get `denied`. |
 
 `args` is one NoxDataType value and `callables` its table. The receiver runs its own callable (a host calls its component's `callables.invoke(local-id, args)`), or forwards the invocation along the proxy, and answers with a `reply`. A callable that the owner has dropped, or a target the receiver does not know, fails with `not-found`.
 
@@ -1156,11 +1156,11 @@ A callable always belongs to the worker that created it, and is named by that wo
 
 ### 9.5 Replicated state
 
-A `state` frame carries one message of the declared state object `name` (`[state.<name>]`, section 8.4) between members of the group. Each key of an object has a **replica set**:
+A `state` frame carries one message of the declared state object `name` (`[state.<name>]`, section 8.4) between workers of the group. Each key of an object has a **replica set**:
 
 ```text
 replicas = place(salt, view, service_id || "/state/" || name, key, k)
-k = min([workers] replicas, number of members in the view)
+k = min([workers] replicas, number of workers in the view)
 ```
 
 | `message` | Fields | Answer |
@@ -1188,11 +1188,11 @@ BLAKE3-derive-key("noxerve 2026 map entry",
     (0x00 for a tombstone, or 0x01 || u64be(len(value)) || value))
 ```
 
-A worker applies a write to its own copy and sends the delta to the other workers of the key's replica set. Every worker keeps a copy of each declared map; a worker outside a key's replica set reads the key with `map-get` from the replica set, merges the first answer, and falls back to its own copy if none comes within a second. Every 2 seconds, each worker sends the digest of each map to one member chosen at random, so that every copy converges, also after lost deltas and when workers join.
+A worker applies a write to its own copy and sends the delta to the other workers of the key's replica set. Every worker keeps a copy of each declared map; a worker outside a key's replica set reads the key with `map-get` from the replica set, merges the first answer, and falls back to its own copy if none comes within a second. Every 2 seconds, each worker sends the digest of each map to one worker chosen at random, so that every copy converges, also after lost deltas and when workers join.
 
 **Map watches.** A watch is identified by the watcher's worker id and its `id`. A worker that receives `watch-open` serves the watch: it answers with the entries of its copy of the map whose keys start with `prefix`, in every bucket where the digest of those entries (computed as above, over them alone) differs from `digest`, with `synced` true. Then, until the watch is closed or expires, whenever an entry under `prefix` strictly changes its copy (a write, a `map-delta`, `map-repair` or `map-got` it merges), it sends that entry to the watcher in a `watch-batch` with `synced` false. A worker MAY drop a watch whose watcher has left its view or is suspected, or whose `watch-open` it has not received for some rounds of its own membership loop (the reference implementation: 10). The watcher merges every entry it receives into its own copy, as a replica does, and reports to its program only the entries that changed that copy: a value as a put, a tombstone over a value as a removal. It sends `watch-open` with its digest once per round of its own loop (every second in the reference implementation) to the worker that serves it, and moves to another when membership suspects that worker, when it leaves the view or the link to it fails, or when it has left several `watch-open` in a row unanswered (the reference implementation: 3).
 
-The watcher's worker chooses the serving worker by placing `prefix` as a key of the map: itself if it is one of the `k` workers placed first, else the first of those it has not left for not answering, else the first such member of the whole ranking. A **cursor** is the CBOR map of `name`, `prefix` and `entries`, the watcher's copy, in the form of entries above; any worker serves it, by its digest.
+The watcher's worker chooses the serving worker by placing `prefix` as a key of the map: itself if it is one of the `k` workers placed first, else the first of those it has not left for not answering, else the first such worker of the whole ranking. A **cursor** is the CBOR map of `name`, `prefix` and `entries`, the watcher's copy, in the form of entries above; any worker serves it, by its digest.
 
 **Register.** Each key is a register (ABD, section 7 and [replication.md](replication.md#register-leaderless-quorum)) kept by its replica set, with majority quorums. `request` and `reply` carry the messages of the register's state machines:
 
@@ -1227,7 +1227,7 @@ A worker with a data directory MUST store a replica's epoch, promise, tag and va
 2. When the replica set it computes for a key differs from the one of its last operation on it, the client first increments the key's counter on the new set, and takes the number of the epoch it made.
 3. A replica raises its register's epoch to the number of its counter's `accepted` whenever that changes. So once an increment completes, a write quorum of the new set fences every operation that carries an older number.
 
-A worker without a data directory whose worker id the `admitted` answer it joined with lists as a member may have answered for counters in an earlier start: its counter replicas start out without their state, and each recovers (section 7.8) before it answers. Any other worker without a data directory starts its counter replicas at zero.
+A worker without a data directory whose worker id the `admitted` answer it joined with lists as a worker may have answered for counters in an earlier start: its counter replicas start out without their state, and each recovers (section 7.8) before it answers. Any other worker without a data directory starts its counter replicas at zero.
 
 An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds, increment included.
 
@@ -1245,7 +1245,7 @@ An operation sends its current phase again to the replicas that have not answere
 | answer `{"rejected": {...}}` | `above` |
 | answer `{"stored": {}}`, `{"recovering": {}}` | |
 
-**Hold.** A declared hold (section 7.5) named `name` is carried by `hold` frames: `{"hold": {"name": name, "message": message}}`, between members of the group. Every member runs a voter, and a candidate while its program contends for the hold.
+**Hold.** A declared hold (section 7.5) named `name` is carried by `hold` frames: `{"hold": {"name": name, "message": message}}`, between workers of the group. Every worker runs a voter, and a candidate while its program contends for the hold.
 
 | `message` | Fields | Sent by | Answer |
 |---|---|---|---|
@@ -1253,7 +1253,7 @@ An operation sends its current phase again to the replicas that have not answere
 | `{"reply": reply}` | a voter's reply | a voter | none |
 | `{"voters": [id, ...]}` | the voter set the voter is pinned to | a voter whose pin differs from the request's set | none |
 | `{"peer": {...}}` | `voters`; `message` | a candidate, to another | none |
-| `{"holder": {...}}` | `token`: the holder's epoch, which orders holders; `holding`: a boolean | the holder, to every other member, when it acquires or stops | none |
+| `{"holder": {...}}` | `token`: the holder's epoch, which orders holders; `holding`: a boolean | the holder, to every other worker, when it acquires or stops | none |
 
 The messages of section 7.5 are encoded as follows. An epoch, in a `token` field, is a map of `epoch` and `sequence`; a round is a map of `incarnation` and `seq`.
 
@@ -1264,33 +1264,33 @@ The messages of section 7.5 are encoded as follows. An epoch, in a `token` field
 | refusal | `"recovering"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `{"reserved": {"successor": id}}`, `"stale"`, `"superseded"` |
 | peer message | `{"back": {rank, version}}`, `{"take-over": {token}}` |
 
-Answers go back over the link the request came in on. A member ignores a `request` whose `voters` does not contain it.
+Answers go back over the link the request came in on. A worker ignores a `request` whose `voters` does not contain it.
 
-**Voter set.** The voters of a hold are the first `k` members of its succession order (section 7.5) in the view of the member that chooses them, sorted. `k` is a parameter of the hold; by default it is `min(5, n)` for a view of `n` members, minus one if that is even. The set is **pinned**: it does not follow later views.
+**Voter set.** The voters of a hold are the first `k` workers of its succession order (section 7.5) in the view of the worker that chooses them, sorted. `k` is a parameter of the hold; by default it is `min(5, n)` for a view of `n` workers, minus one if that is even. The set is **pinned**: it does not follow later views.
 
 1. A voter that has not pinned a set pins the request's `voters` when it first grants, and stores the pin with its durable state, before the reply leaves.
 2. A voter pinned to a set answers a request that names another set with `voters` and its own set, and changes nothing.
-3. A candidate uses, in this order: the set its own voter is pinned to; a set that another member advertises in its metadata (section 9.2), the one most members advertise if they differ; or, if it contends and knows none, a set it chooses from its view. It chooses only once its view holds the members listed in the `admitted` frame it joined with, and at least `k` members when `k` is set. It SHOULD take a set a voter answers with.
-4. Every member advertises the set its voter is pinned to.
+3. A candidate uses, in this order: the set its own voter is pinned to; a set that another worker advertises in its metadata (section 9.2), the one most workers advertise if they differ; or, if it contends and knows none, a set it chooses from its view. It chooses only once its view holds the workers listed in the `admitted` frame it joined with, and at least `k` workers when `k` is set. It SHOULD take a set a voter answers with.
+4. Every worker advertises the set its voter is pinned to.
 
-**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage, and store a change before the reply that follows from it leaves; a voter whose write fails keeps its old state and sends no reply. A member that cannot store state MUST answer every request with `recovering`: with a `pre-vote` reply or a `refused` reply whose refusal is `recovering` and whose `highest` is `(0, 0)`. A member that starts with stored state votes at once. A stored state that does not say whether its holder released counts as released, with no reservation; a stored `highest` may carry a sequence, and the next grant takes the next epoch all the same.
+**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage, and store a change before the reply that follows from it leaves; a voter whose write fails keeps its old state and sends no reply. A worker that cannot store state MUST answer every request with `recovering`: with a `pre-vote` reply or a `refused` reply whose refusal is `recovering` and whose `highest` is `(0, 0)`. A worker that starts with stored state votes at once. A stored state that does not say whether its holder released counts as released, with no reservation; a stored `highest` may carry a sequence, and the next grant takes the next epoch all the same.
 
-**Verdicts.** A voter takes its verdicts from membership (section 9.2): a member that joined or came back is alive, a suspected one is alive, one that died or left is dead, and, once the worker has run long enough to have heard the group, a member that membership does not know is dead. It learns a member's incarnation from the `hello` of each link the member opens (section 9.1). A worker that membership tells it was suspected, and that refuted the suspicion, stops having the hold and asks again (section 7.5, candidate rule 4).
+**Verdicts.** A voter takes its verdicts from membership (section 9.2): a worker that joined or came back is alive, a suspected one is alive, one that died or left is dead, and, once the worker has run long enough to have heard the group, a worker that membership does not know is dead. It learns a worker's incarnation from the `hello` of each link the worker opens (section 9.1). A worker that membership tells it was suspected, and that refuted the suspicion, stops having the hold and asks again (section 7.5, candidate rule 4).
 
-**Rounds.** Each worker runs its hold's rounds at a pace of its own. The reference implementation runs a round every 100 ms unless the program sets another pace, with `step` 2, `retry` 4, `confirm_every` 5 and `stop_after` 20, and sends unanswered requests again every 2 rounds. Members of a group MAY run with different paces and counts; they MUST use the same `k`.
+**Rounds.** Each worker runs its hold's rounds at a pace of its own. The reference implementation runs a round every 100 ms unless the program sets another pace, with `step` 2, `retry` 4, `confirm_every` 5 and `stop_after` 20, and sends unanswered requests again every 2 rounds. Workers of a group MAY run with different paces and counts; they MUST use the same `k`.
 
-A `holder` frame lets the others know who has the hold, until the holder announces that it stopped or a newer epoch is announced. A member that holds an older epoch than the one announced stops (section 7.5, candidate rule 4). Neither the frame nor its loss can break the properties of section 7.5.
+A `holder` frame lets the others know who has the hold, until the holder announces that it stopped or a newer epoch is announced. A worker that holds an older epoch than the one announced stops (section 7.5, candidate rule 4). Neither the frame nor its loss can break the properties of section 7.5.
 
-**Blob.** A declared `blob` object `name` (section 7.7) is carried by `blob` frames: `{"blob": {"name": name, "message": message}}`, between members of the group. A blob's replica set is
+**Blob.** A declared `blob` object `name` (section 7.7) is carried by `blob` frames: `{"blob": {"name": name, "message": message}}`, between workers of the group. A blob's replica set is
 
 ```text
 replicas = place(salt, view, service_id || "/state/" || name, blob_id, k)
-k = min(state.<name>.replicas, or else [workers] replicas, number of members in the view)
+k = min(state.<name>.replicas, or else [workers] replicas, number of workers in the view)
 ```
 
 | `message` | Fields | Answer |
 |---|---|---|
-| `{"pin": {...}}` | `blob`: the blob id; `manifest`: the manifest's bytes, absent if the sender leaves it out; `holder`: bytes; `sources`: an array of worker ids | `pinned` |
+| `{"pin": {...}}` | `blob`: the blob id; `manifest`: the chunk list's bytes, absent if the sender leaves it out; `holder`: bytes; `sources`: an array of worker ids | `pinned` |
 | `{"unpin": {...}}` | `blob`, `holder` | `unpinned` |
 | `{"pinned": {...}}` | `blob`, `holder` | none |
 | `{"unpinned": {...}}` | `blob`, `holder` | none |
@@ -1300,11 +1300,11 @@ k = min(state.<name>.replicas, or else [workers] replicas, number of members in 
 
 Blob ids and hashes are 32-byte byte strings; a message with another length is ignored. Answers go back over the link the request came in on.
 
-1. A writer stores every chunk and the manifest, then pins the blob for its holder on itself and on every member of the replica set, with `sources` the replica set and itself. It SHOULD include the manifest when it is at most 256 KiB; a replica fetches a manifest left out with `get`, under the blob id.
-2. A worker that pins a blob for a holder keeps the pin on the current replica set: it sends `pin` to each member of the set that has not answered `pinned` since the view last changed, when the view changes and every 10 ticks of its blob store in the reference implementation (a tick every 100 ms). When the holder unpins, it sends `unpin` to every member it sent the pin to, until each answers `unpinned`.
-3. A worker with a data directory MUST store a blob's holders before it answers `pinned` or `unpinned`, and every item it stores, and reads them back when it starts.
+1. A writer stores every chunk and the chunk list, then pins the blob for its pinner on itself and on every worker of the replica set, with `sources` the replica set and itself. It SHOULD include the chunk list when it is at most 256 KiB; a replica fetches a chunk list left out with `get`, under the blob id.
+2. A worker that pins a blob for a pinner keeps the pin on the current replica set: it sends `pin` to each worker of the set that has not answered `pinned` since the view last changed, when the view changes and every 10 ticks of its blob store in the reference implementation (a tick every 100 ms). When the pinner unpins, it sends `unpin` to every worker it sent the pin to, until each answers `unpinned`.
+3. A worker with a data directory MUST store a blob's pinners before it answers `pinned` or `unpinned`, and every item it stores, and reads them back when it starts.
 4. A worker SHOULD send `item` pieces only when no other frame waits to go out on the link, so that a large item does not hold up calls and other messages. The reference implementation queues the pieces of items apart from other frames and sends one piece at a time between them; it answers `missing` rather than queue more than 32 MiB of pieces on one link, and on a relayed link (section 9.8) it holds pieces back while its direct link to the first relay has more than 256 KiB queued.
-5. A worker adds the members of each blob's current replica set to the blob's sources. A worker that reads a blob it does not hold pins it on itself for the length of the read, with the first `k + 2` workers of the same ranking as sources, and keeps what it fetched for the grace period after.
+5. A worker adds the workers of each blob's current replica set to the blob's sources. A worker that reads a blob it does not keep pins it on itself for the length of the read, with the first `k + 2` workers of the same ranking as sources, and keeps what it fetched for the grace period after.
 
 The reference implementation asks with a deadline of 2 s, uses the timings of section 7.7, and keeps 16 requests in flight, 4 per source.
 
@@ -1312,7 +1312,7 @@ The reference implementation asks with a deadline of 2 s, uses the timings of se
 
 #### 9.5.1 Holds lent to local clients (version 0, provisional)
 
-A worker MAY **lend** a hold it declares to the clients on its own node, so that a program that is not a worker can have the hold through it. A client is **local** when its link is a Unix-socket link (section 4.3) and the worker learned the client's process from the operating system (section 9.7, local identity). The worker answers a request from any other peer, members of its group included, with the failure `denied`, and a request about a hold it does not lend with `not-found`.
+A worker MAY **lend** a hold it declares to the clients on its own node, so that a program that is not a worker can have the hold through it. A client is **local** when its link is a Unix-socket link (section 4.3) and the worker learned the client's process from the operating system (section 9.7, local identity). The worker answers a request from any other peer, workers of its group included, with the failure `denied`, and a request about a hold it does not lend with `not-found`.
 
 The worker is the hold's candidate (section 7.5); the voters see only the worker, never the client. The worker has the hold for one client at a time, the **lessee**. Whether the client has the hold is what the worker last answered; neither side reads a clock to decide it.
 
@@ -1393,39 +1393,39 @@ This section will define the link between two worker processes on the same node 
 {"refused": {"id": 0, "reason": "denied", "message": <why>}}
 ```
 
-and the receiver closes the link after it; a peer that receives `refused` closes the link too, and its open requests on it fail. Each side decides about the other, on every link, so admission is mutual and needs no agreement between members. A worker MUST have an admission decision: the reference implementation does not start a worker whose program gives none. A program that means to admit every peer says so explicitly (`admit_any` in the reference implementation), which fits tests, examples and closed networks where reaching a worker is the permission, and nothing else.
+and the receiver closes the link after it; a peer that receives `refused` closes the link too, and its open requests on it fail. Each side decides about the other, on every link, so admission is mutual and needs no agreement between workers. A worker MUST have an admission decision: the reference implementation does not start a worker whose program gives none. A program that means to admit every peer says so explicitly (`admit_any` in the reference implementation), which fits tests, examples and closed networks where reaching a worker is the permission, and nothing else.
 
 **Local identity.** On a Unix-socket link (section 4.3), the side that accepted the connection asks the operating system who the process at the other end is, when the connection is set up: its effective user id, its effective group id and, where the system reports it, its process id. Linux answers with `SO_PEERCRED`; macOS with `getpeereid` for the user and group and `LOCAL_PEEREPID` for the process. The admission decision sees this identity next to the credential and the detail, and a worker MUST take a local client's identity only from there, never from anything the client sends. A call from that connection carries the identity to the worker's program when the worker runs it itself; a call the worker forwards to another worker does not carry it, since only the operating system of the node can vouch for it. A process id names a process only while it runs, so a worker ties what it grants a local client to the connection, not to the process id. Links of other kinds have no local identity. The reference implementation offers local identity on Linux, macOS and the other systems with Unix sockets; on Windows, which would need named pipes, it has none, and a worker there cannot lend a hold (section 9.5.1).
 
-**Joining.** A newcomer listens first, so that its hello can carry its `listen` address. Then it tries the member addresses it was given, in a random order, so that newcomers spread over the members. On each it opens a link, sends its hello and
+**Joining.** A newcomer listens first, so that its hello can carry its `listen` address. Then it tries the worker addresses it was given, in a random order, so that newcomers spread over the workers. On each it opens a link, sends its hello and
 
 ```text
 {"join": {"id": <id>}}
 ```
 
-and waits for the answer, 5 seconds at most in the reference implementation. An address that cannot be reached or does not answer in time is skipped; when none answers, joining fails. The member answers with one of:
+and waits for the answer, 5 seconds at most in the reference implementation. An address that cannot be reached or does not answer in time is skipped; when none answers, joining fails. The worker answers with one of:
 
 | Answer | Fields | Meaning |
 |---|---|---|
-| `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the member's view; `seed`: the group's placement seed, a byte string (section 6.2) | the newcomer may join |
+| `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the worker's view; `seed`: the group's placement seed, a byte string (section 6.2) | the newcomer may join |
 | `refused` | `id`; `reason`; `message`: text for people | the newcomer may not join; it does not try other addresses |
 
 The reasons:
 
 | `reason` | When |
 |---|---|
-| `denied` | the member's admission decision refused the newcomer, or the newcomer runs another service or package |
-| `collision` | another link from a member with the same worker id is open and answers a `functions` call within 1 second: two live processes hold the same peer key. A link that does not answer leads to an earlier process of the same worker that is gone: the member closes it and goes on with the join |
-| `not-announced` | the member cannot tell the group: it has not joined a group yet, or it has left |
+| `denied` | the worker's admission decision refused the newcomer, or the newcomer runs another service or package |
+| `collision` | another link from a worker with the same worker id is open and answers a `functions` call within 1 second: two live processes hold the same peer key. A link that does not answer leads to an earlier process of the same worker that is gone: the worker closes it and goes on with the join |
+| `not-announced` | the worker cannot tell the group: it has not joined a group yet, or it has left |
 | `unknown` | any other reason |
 
-An admitted newcomer derives the salt from `seed`, closes the link, and joins the group's gossip membership (section 9.2) through the member that admitted it. The other members learn about it from gossip, and each runs its own admission when the newcomer first opens a link to it. The newcomer's view fills in from membership; the `members` of the answer are informational.
+An admitted newcomer derives the salt from `seed`, closes the link, and joins the group's gossip membership (section 9.2) through the worker that admitted it. The other workers learn about it from gossip, and each runs its own admission when the newcomer first opens a link to it. The newcomer's view fills in from membership; the `members` of the answer are informational.
 
-A worker announces new addresses or a new detail by setting new membership metadata (section 9.2), and leaves by announcing that it leaves. Both reach the other members by gossip, which report them to their programs as events.
+A worker announces new addresses or a new detail by setting new membership metadata (section 9.2), and leaves by announcing that it leaves. Both reach the other workers by gossip, which report them to their programs as events.
 
 ### 9.8 Relayed streams
 
-A member that cannot open a link to another member of its group reaches it through members that link to both. The frames below set up a **relayed stream** between the two, hop by hop over direct links; the two ends then run the relayed link of section 4.4 inside it, and on that link the frames of this section, hello and admission first, as on any link. A relayed link is pooled for the member it reaches, and carries calls, invocations, callables, sessions, state and membership as a direct link does. Which path a link takes is invisible to services: they name a function, a key or a member of their group, never a relay.
+A worker that cannot open a link to another worker of its group reaches it through workers that link to both. The frames below set up a **relayed stream** between the two, hop by hop over direct links; the two ends then run the relayed link of section 4.4 inside it, and on that link the frames of this section, hello and admission first, as on any link. A relayed link is pooled for the worker it reaches, and carries calls, invocations, callables, sessions, state and membership as a direct link does. Which path a link takes is invisible to services: they name a function, a key or a worker of their group, never a relay.
 
 **Frames.**
 
@@ -1451,44 +1451,44 @@ Credit is counted in bytes per stream, so a stream never waits for another strea
 |---|---|
 | `hop-limit` | `hops` is 0 at a relay |
 | `unreachable` | the receiver has no path to `to` within the deadline, or is leaving its group |
-| `denied` | the sender, or the member named by `from`, is not an admitted member of the receiver's group |
+| `denied` | the sender, or the worker named by `from`, is not an admitted worker of the receiver's group |
 | `busy` | the receiver passes on as many streams as it allows |
 | `invalid` | `to` or `from` is not 32 bytes |
 
-**Reachability.** A worker learns that it cannot link to a member when opening a direct link to it fails (section 9.2) or times out. It then reaches that member through relays, and tries a direct link again only after 30 seconds, when it next needs a link. Each worker lists in its membership metadata, under `via`, up to three members that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), 3)`, and announces a change at most once a second. This is the only reachability state that travels: a few worker ids per member, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing.
+**Reachability.** A worker learns that it cannot link to a worker when opening a direct link to it fails (section 9.2) or times out. It then reaches that worker through relays, and tries a direct link again only after 30 seconds, when it next needs a link. Each worker lists in its membership metadata, under `via`, up to three workers that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), 3)`, and announces a change at most once a second. This is the only reachability state that travels: a few worker ids per worker, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing.
 
-**Path choice.** The opening end ranks candidate relays for the member `d` it wants to reach: the members of its view other than itself and `d`, those that `d` lists in `via` first, each of the two parts ranked by
+**Path choice.** The opening end ranks candidate relays for the worker `d` it wants to reach: the workers of its view other than itself and `d`, those that `d` lists in `via` first, each of the two parts ranked by
 
 ```text
 place(salt, part, service_id || "/relay", u64be(d), len(part))
 ```
 
-so that every member ranks them alike, without messages. It tries up to three candidates in that order, each over its own direct link to the candidate, and sends `relay-open` with `to` and `from` set to the two ends' peer IDs (`to` from `d`'s `peer` metadata, which MUST hash to `d`'s worker id, section 2.4), `hops` set to its hop limit (2 by default), and the time it waits, 5 seconds in the reference implementation, as `deadline-ms`.
+so that every worker ranks them alike, without messages. It tries up to three candidates in that order, each over its own direct link to the candidate, and sends `relay-open` with `to` and `from` set to the two ends' peer IDs (`to` from `d`'s `peer` metadata, which MUST hash to `d`'s worker id, section 2.4), `hops` set to its hop limit (2 by default), and the time it waits, 5 seconds in the reference implementation, as `deadline-ms`.
 
-**At a relay.** A member that receives `relay-open` for another member:
+**At a relay.** A worker that receives `relay-open` for another worker:
 
-1. refuses with `denied` unless the sender is an admitted member of its group and `from` names a member of its view;
-2. refuses with `unreachable` while it is leaving its group, and when `to` names no member of its view;
+1. refuses with `denied` unless the sender is an admitted worker of its group and `from` names a worker of its view;
+2. refuses with `unreachable` while it is leaving its group, and when `to` names no worker of its view;
 3. refuses with `hop-limit` if `hops` is 0;
 4. refuses with `busy` when it already passes on its maximum of streams (256 in the reference implementation), or of streams that came in on that connection (32), or when the two windows of a new stream would not fit in its total; otherwise it reserves them;
-5. otherwise opens a stream to the member `to` over a direct link, with `hops - 1` and the time left; if it has none, and `hops - 1` is at least 1, it tries its own candidate relays for `to` (as above, without the sender and `from`) instead;
+5. otherwise opens a stream to the worker `to` over a direct link, with `hops - 1` and the time left; if it has none, and `hops - 1` is at least 1, it tries its own candidate relays for `to` (as above, without the sender and `from`) instead;
 6. answers `relay-opened` with its first credit once the next hop did, grants the next hop its first credit, and then passes the bytes of every `relay-data` of either stream on to the other as the other's credit allows, and every `relay-close`; or answers `relay-refused` with the last reason it got.
 
 A stream therefore passes through at most as many relays as the opening end's hop limit. A relay reads only these routing fields and the credit: `data` is the TLS session of section 4.4, which a relay passes on unchanged, though not necessarily cut into the same frames.
 
-**At the accepting end.** A member that receives `relay-open` with its own peer ID as `to` refuses with `denied` unless the sender is an admitted member and `from` names a member of its view, and with `unreachable` while it is leaving its group; otherwise it answers `relay-opened` with its window as credit and runs the TLS server of section 4.4 on the stream, expecting `from`.
+**At the accepting end.** A worker that receives `relay-open` with its own peer ID as `to` refuses with `denied` unless the sender is an admitted worker and `from` names a worker of its view, and with `unreachable` while it is leaving its group; otherwise it answers `relay-opened` with its window as credit and runs the TLS server of section 4.4 on the stream, expecting `from`.
 
-**Ends and failures.** When a connection closes, every stream on it ends: a relay sends `relay-close` on the other side of each stream it passed on, and an end's relayed link ends, failing the requests open on it with `unavailable` (section 9.1). Relay frames travel on direct links only; a worker ignores them on a relayed link. A relayed link stays in use until it ends; the next link to that member is tried directly first, once the 30 seconds have passed.
+**Ends and failures.** When a connection closes, every stream on it ends: a relay sends `relay-close` on the other side of each stream it passed on, and an end's relayed link ends, failing the requests open on it with `unavailable` (section 9.1). Relay frames travel on direct links only; a worker ignores them on a relayed link. A relayed link stays in use until it ends; the next link to that worker is tried directly first, once the 30 seconds have passed.
 
-**One path per pair.** Two members may each open a relayed link to the other at once. Both then pool the link opened by the member with the smaller peer ID (compared as 32-byte strings), so that both use the same path; the other carries only what was already sent on it.
+**One path per pair.** Two workers may each open a relayed link to the other at once. Both then pool the link opened by the worker with the smaller peer ID (compared as 32-byte strings), so that both use the same path; the other carries only what was already sent on it.
 
 **Failover.** A call over a relayed link whose relay fails is sent again through the next relay only when the function's law allows it (section 9.3).
 
 ### 9.9 Service descriptions and calls between services
 
-A component in kernel mode (section 8.4) reaches the other services of its deployment through `dynamic`: it lists them, reads what each exports, and calls any of their functions by name. This section specifies what it reads and how its calls travel.
+A component in kernel mode (section 8.4) reaches the other services of its root cluster through `dynamic`: it lists them, reads what each exports, and calls any of their functions by name. This section specifies what it reads and how its calls travel.
 
-**Directory.** The host program says where the deployment's services are when it grants kernel mode: either the deployment's service manager, whose `manage.status` (section 9.10) lists the services and the member addresses of their running workers, or a list the host program keeps itself. `dynamic.services` reads that source again on every call. A call to a service reads it once and keeps it; it reads it again, once, when the list has no such service, or when no listed worker of the service could be reached and nothing was sent.
+**Directory.** The host program says where the root cluster's services are when it grants kernel mode: either the root cluster's service manager, whose `manage.status` (section 9.10) lists the services and the worker addresses of their running workers, or a list the host program keeps itself. `dynamic.services` reads that source again on every call. A call to a service reads it once and keeps it; it reads it again, once, when the list has no such service, or when no listed worker of the service could be reached and nothing was sent.
 
 **Descriptions.** A **service description** is a NoxDataType map that says what a service exports, with the types and laws of its functions. It comes from the service's installed package, when the host has it, or else from the `describe` call (section 9.3) to one of the service's workers. A hosted worker describes its component and manifest; a worker of a program's own functions describes their names and laws only.
 
@@ -1507,7 +1507,7 @@ A **type** is text for a primitive type (`bool`, `s8` to `s64`, `u8` to `u64`, `
 
 **Calls.** A component in kernel mode calls `dynamic.call(service-id, function, args)` with the function named as in section 9.3, and the arguments as a payload whose value is a list, one value per parameter. Its host:
 
-1. refuses a call to the component's own service with `invalid`: those are peer calls (section 9.3);
+1. refuses a call to the component's own service with `invalid`: those are calls within the group (section 9.3);
 2. finds the service (above) and its description, and refuses a function the description does not have with `not-found`;
 3. sends a `call` with `any` set (section 9.3) to one of the service's listed workers, chosen at random, over a link that its own worker opens to that worker. The receiving worker runs it or forwards it once, by load, within its group. Callables in the arguments are lent on that link, and those in the result are borrowed from it (section 9.4), so they work across services as within one;
 4. moves on to the next listed worker when a link does not open, since nothing was sent; and sends the call again, to the next worker, only when it failed with `unavailable` or `timeout` and the callee's law for the function, from the description, is `read-only` or `idempotent`. A function without a law is `once`. A call is sent at most three times in all, and every attempt shares one deadline, 10 seconds in the reference implementation;
@@ -1519,15 +1519,15 @@ A **type** is text for a primitive type (`bool`, `s8` to `s64`, `u8` to `u64`, `
 
 ### 9.10 The service management contract
 
-The service management interface, `noxerve:platform/manage`, is a contract between two services: the deployment's **service manager**, which implements it, and components in kernel mode, which call it. The runtime library defines the contract and implements no manager. A manager's workers answer calls named `manage.<function>`, with the arguments and results of the WIT converted to NoxDataType values as for any call (section 9.3): a record is a map by field name, an `option` is null or the value, an `enum` is its case as text, and a `u64` generation is an integer. A function's `error` is the call's failure, whose kind is the error's case.
+The service management interface, `noxerve:platform/manage`, is a contract between two services: the root cluster's **service manager**, which implements it, and components in kernel mode, which call it. The runtime library defines the contract and implements no manager. A manager's workers answer calls named `manage.<function>`, with the arguments and results of the WIT converted to NoxDataType values as for any call (section 9.3): a record is a map by field name, an `option` is null or the value, an `enum` is its case as text, and a `u64` generation is an integer. A function's `error` is the call's failure, whose kind is the error's case.
 
 | Function | Arguments | Result | Law |
 |---|---|---|---|
 | `manage.status` | none | `deployment` | `read-only` |
-| `manage.start` | service id (text), `bounds` | generation | `idempotent` |
-| `manage.stop` | service id (text) | generation | `idempotent` |
-| `manage.apply` | a list of `wanted` | generation | `idempotent` |
-| `manage.rollback` | none | generation | `once` |
+| `manage.start` | service id (text), `bounds` | epoch | `idempotent` |
+| `manage.stop` | service id (text) | epoch | `idempotent` |
+| `manage.apply` | a list of `wanted` | epoch | `idempotent` |
+| `manage.rollback` | none | epoch | `once` |
 | `manage.logs` | service id (text), cursor (text) | `output` | `read-only` |
 
 | Record | Fields |
@@ -1535,12 +1535,12 @@ The service management interface, `noxerve:platform/manage`, is a contract betwe
 | `bounds` | `min`, `max`: integer or null |
 | `deployment` | `generation`: integer; `services`: list of `service-status`; `workers`: list of `worker-status`; `unreachable`: list of node names (text) |
 | `service-status` | `id`, `version`, `digest`: text; `exports`: list of text; `kernel`: boolean; `bounds`; `running`: integer |
-| `worker-status` | `service`, `digest`, `node`: text; `worker`: integer or null; `state`: `starting`, `waiting`, `running`, `restarting` or `stopping`; `addrs`: list of text, the member address first; `restarts`: integer |
+| `worker-status` | `service`, `digest`, `node`: text; `worker`: integer or null; `state`: `starting`, `waiting`, `running`, `restarting` or `stopping`; `addrs`: list of text, the worker address first; `restarts`: integer |
 | `wanted` | `digest`: text; `bounds` |
 | `output` | `parts`: list of `log-part`; `cursor`: text |
 | `log-part` | `service`, `node`: text; `worker`: integer or null; `text`: text |
 
-The laws are part of the contract: a manager registers each function with the law above, and a caller's host repeats a call by that law (section 9.9). `start`, `stop` and `apply` are idempotent because a change that leaves the deployment as it is writes no new generation: the manager answers it with the current one. A **generation** numbers the deployment's successive sets of services; `rollback` returns to the set of the previous one, as a new generation. A **cursor** is opaque to the caller: `logs` returns the output written since it, and the cursor to pass next; the empty text starts with the latest output.
+The laws are part of the contract: a manager registers each function with the law above, and a caller's host repeats a call by that law (section 9.9). `start`, `stop` and `apply` are idempotent because a change that leaves the deployment as it is makes no new epoch: the manager answers it with the current one. The deployment's **epoch** numbers its successive sets of services (the WIT field `generation`, planned to be named `epoch`); `rollback` applies the set of the previous epoch under a new epoch. A **cursor** is opaque to the caller: `logs` returns the output written since it, and the cursor to pass next; the empty text starts with the latest output.
 
 A host finds the manager as the host program says when it grants kernel mode (section 9.9): at the addresses it names, or as the service its list shows exporting `noxerve:platform/manage`. With no manager, every `manage` function fails with `unavailable`.
 
@@ -1575,20 +1575,20 @@ Rules:
 
 ## 11. Security considerations
 
-The threat model is the one in [security.md](security.md): nodes and workers may crash but are not malicious; services are untrusted code; the network is untrusted.
+The threat model is the one in [security.md](security.md): processes fail by crash or crash-recovery, and a Byzantine worker is detected and evicted, not masked (planned); quorums are majorities of each replica set; services are untrusted code; links are untrusted.
 
 - The QUIC link authenticates both sides by their peer keys and encrypts every frame. The expected peer ID and the admission hook apply only once TLS has verified the peer's `CertificateVerify` (section 4.2.3), so neither ever acts on a peer ID that was not proven. A peer can open no stream besides the link's own (section 4.2.1).
 - Every worker has an admission decision on the hello of every link (section 9.7); admitting every peer is an explicit choice of the program, never a default.
-- A relayed link (section 4.4) authenticates both ends to each other and encrypts every frame end to end, whatever links its stream crosses: the relays in between see the routing fields of section 9.8, the sizes and timing of the stream, and ciphertext. A relay can delay or drop a stream, which ends the link; a byte it changes fails the receiver's record check and ends it too. Admission stays with the ends. A worker relays only for admitted members of its group, towards members of its view, within a cap on streams.
+- A relayed link (section 4.4) authenticates both ends to each other and encrypts every frame end to end, whatever links its stream crosses: the relays in between see the routing fields of section 9.8, the sizes and timing of the stream, and ciphertext. A relay can delay or drop a stream, which ends the link; a byte it changes fails the receiver's record check and ends it too. Admission stays with the ends. A worker relays only for admitted workers of its group, towards workers of its view, within a cap on streams.
 - A relay holds at most a window of bytes for each direction of each stream it passes on, and a total for all of them (section 9.8): senders wait for credit, and a sender that sends more than its credit loses the stream. An end likewise holds at most a window it has not read.
 - The Unix-socket link authenticates both sides but does not encrypt. Any process that can reach the socket can attempt a handshake, and a process that can bind the socket path can relay one; both are processes on the node, which the threat model trusts.
 - A local client's identity (section 9.7) comes from the operating system, which the client cannot forge. It is as trustworthy as the node's kernel and its accounts: any process of the same user is the same identity.
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
 - The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
-- Kernel mode (section 8.5) lets a component describe and call every service of its deployment and manage its services. The package only asks for it; the host program grants it, and a host links the kernel interfaces into no other component. A component in kernel mode calls other services as a peer that is not a member of their group, so their admission and their own checks still apply to it.
+- Kernel mode (section 8.5) lets a component describe and call every service of its root cluster and manage its services. The package only asks for it; the host program grants it, and a host links the kernel interfaces into no other component. A component in kernel mode calls other services as a peer that is not a worker of their group, so their admission and their own checks still apply to it.
 - A package's signature (section 8.7) says which publisher vouched for its contents. It does not make the package safe to run; the sandbox and the manifest's declarations limit what it can do. A host with a package trust set refuses unsigned packages and packages of publishers it does not trust (section 8.8). Revocation (section 8.9) takes effect at a host when the host receives the list; a host that receives no newer list keeps the protection of the newest list it has, and never less. A publisher in the trust set can sign a package with any service id (section 13).
-- A credential (section 14) is a bearer token: whoever holds it can present it. Credentials travel only over authenticated and, between nodes, encrypted links, and can be bound to a peer ID. Revocation, of one credential or of every credential below an epoch, takes effect at a runtime when its copy of the trust set changes; no clock is involved, so a stolen credential stays valid until its owner's issuer revokes it.
-- A worker checks a call's credential where the call enters the group (section 14.9). Members trust each other for who may call a function, and check only that a forwarded credential is valid; a worker of the group could pass a credential on for a call its caller never made, as it can run any function itself.
+- A credential (section 14) is a bearer credential: whoever holds it can present it. Credentials travel only over authenticated and, between nodes, encrypted links, and can be bound to a peer ID. Revocation, of one credential or of every credential below an epoch, takes effect at a runtime when its copy of the trust set changes; no clock is involved, so a stolen credential stays valid until its owner's issuer revokes it.
+- A worker checks a call's credential where the call enters the group (section 14.9). Workers trust each other for who may call a function, and check only that a forwarded credential is valid; a worker of the group could pass a credential on for a call its caller never made, as it can run any function itself.
 
 ## 12. Test vectors
 
@@ -1598,8 +1598,8 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 |---|---|
 | `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the parameters of the relayed link's session, the Unix handshake byte by byte, link addresses (sections 2 to 4) |
 | `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
-| `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
-| `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
+| `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_cluster` results, the last under the key `prefer_site` (section 6) |
+| `fencing.json` | tag order, stamped writes, freshest reads, quorum validity (section 7) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
 | `epoch.json` | epoch order, an epoch counter replica's answers, recoveries recorded and answers while recovering (section 7.8) |
 | `state.json` | `hello` frames with an incarnation, `map` entries with their digests, and `register` and `epoch` frames byte for byte (sections 2.5, 9.1 and 9.5) |
@@ -1624,13 +1624,13 @@ The points below describe what the code does today where its behaviour looks acc
 9. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
 10. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
 11. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
-12. **Publisher scope.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
+12. **Unlimited publishers.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
 13. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts folder entries within the destination, and refuses link, device and every other kind of entry.
 14. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
 15. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
 16. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
 17. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
-18. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
+18. **Local admission.** Each worker decides admission on its own (section 9.7). Workers whose decisions differ about one peer cannot all reach it: a worker that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the workers of a group decide alike.
 19. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
 20. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 21. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
@@ -1638,11 +1638,11 @@ The points below describe what the code does today where its behaviour looks acc
 23. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
 24. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
 25. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
-26. **Choosing a hold's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
+26. **Choosing a hold's voter set.** Two workers that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Workers that see the same view choose the same set; a worker that joins later learns the pinned set from the metadata.
 27. **Moving a hold's voter set.** A pinned set never changes, so a hold whose voters have mostly left the group can no longer be granted.
-28. **Hold parameters.** Nothing checks that the members of a group run a hold with the same parameters.
-29. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
-30. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
+28. **Hold parameters.** Nothing checks that the workers of a group run a hold with the same parameters.
+29. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Workers do not report their load to each other, so a caller cannot see the load that other callers put on a worker, and a worker's own load counts only the calls it chose to run itself.
+30. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to that worker id (section 2.4): 63 bits. A worker that gossiped another worker's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
 31. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
 32. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
 33. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
@@ -1652,7 +1652,7 @@ The points below describe what the code does today where its behaviour looks acc
 
 This section is provisional: it describes the reference implementation, the crates `noxerve-credential` and `noxerve-runtime`, and may change before version 1.
 
-A **credential** says who a caller is and limits what it may do. A service issues it (for example NoxIdentity), signed with a key in the deployment's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any holder can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join a deployment, is a credential in the same format (section 14.8).
+A **credential** says who a caller is and limits what it may do. A service issues it (for example NoxIdentity), signed with a key in the root cluster's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any bearer can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join the group of its service, is a credential in the same format (section 14.8).
 
 **No clocks.** Nothing in a credential's check reads a clock. A credential is valid until it is revoked: by its id, by its issuer's key, or by its **epoch**. The trust set carries a **revocation epoch**, a counter that only grows; every credential names the highest trust set epoch it is valid at, and raising the trust set's epoch past it revokes it, and every other credential of a lower epoch, at once and everywhere the new trust set has reached. A credential may state when it was issued, as a date, for people and logs; no check reads it.
 
@@ -1675,8 +1675,8 @@ The authority block states, in Datalog:
 
 | Statement | Meaning |
 |---|---|
-| `subject(s)` | the holder, a string: a user, a machine, an AI agent, or a worker. Exactly one. |
-| `group(g)` | a group the holder is in, a string. Zero or more. |
+| `subject(s)` | the bearer, a string: a user, a machine, an AI tool, or a worker. Exactly one. |
+| `group(g)` | a user group the bearer is in, a string. Zero or more. |
 | `check if epoch($e), $e <= N` | the credential is valid while the trust set's epoch is at most `N`, an integer. Exactly one. |
 | `issued(d)` | when the issuer issued it, a date; advisory, read by no check. Optional. |
 | restriction checks | as in section 14.3, optional |
@@ -1695,7 +1695,7 @@ check if epoch($e), $e <= 8;
 
 ### 14.3 Restrictions
 
-A restriction narrows what a credential allows. An issuer writes restrictions in the authority block; a holder writes them in an attenuation block (section 14.4). Each restriction is one check on the request facts of section 14.6:
+A restriction narrows what a credential allows. An issuer writes restrictions in the authority block; a bearer writes them in an attenuation block (section 14.4). Each restriction is one check on the request facts of section 14.6:
 
 | Restriction | Check |
 |---|---|
@@ -1717,7 +1717,7 @@ check if service("org.x.kv") or name("org.x.kv");
 
 ### 14.4 Attenuation
 
-Any holder can derive a weaker credential by appending a block, as Biscuit specifies: the block is signed with the token's current next key, and carries a fresh one. The reference implementation's attenuation blocks hold restriction checks only.
+Any bearer can derive a weaker credential by appending a block, as Biscuit specifies: the block is signed with the token's current next key, and carries a fresh one. The reference implementation's attenuation blocks hold restriction checks only.
 
 Attenuation can only narrow. In Biscuit version 3, the facts of an attenuation block are visible only to the rules and checks of that same block; the authority block's checks and the checker's own rules and queries do not see them. So an attenuation block cannot add a subject, a group or an epoch that the check uses, and its checks must pass in addition to every other block's. A holder can lower a credential's epoch in an attenuation block, never raise it. A credential with blocks `0..k` allows a request only if the credential with blocks `0..j`, `j < k`, allows it too.
 
@@ -1737,12 +1737,12 @@ The **trust set** holds:
 - `revoked_issuers`: revoked issuer public keys. A credential signed by one is refused, also when the key is still among `issuers`;
 - `revoked`: revoked credential ids. A credential is refused if any id of its chain is revoked, so revoking a credential also revokes every credential derived from it, but not the credential it was derived from.
 
-The service that issues credentials publishes the trust set; how it reaches each runtime is outside this section. The deployment's trust set also has a package part, with publisher and revocation keys in roles of their own (section 8.8).
+The service that issues credentials publishes the trust set; how it reaches each runtime is outside this section. The root cluster's trust set also has a package part, with publisher and revocation keys in roles of their own (section 8.8).
 
 A **policy** is a list of allow rules `(principal, action, target)`. A request is allowed if any rule allows it; an empty policy allows nothing.
 
 - **Principal**: `subject s` or `group g`. It matches if the credential's subject is `s`, or if `g` is among its groups.
-- **Action**: `call` (call a function, whatever its hint), `read` (call a function whose hint is `read-only`), `manage` (install, update, stop or configure a service), `grant` (grant permissions on a target to others) or `admit` (join the deployment as a worker of a service). A rule's action covers a request if it equals the request's action, or if it is `read` and the request is a call with the hint `read-only`.
+- **Action**: `call` (call a function, whatever its hint), `read` (call a function whose hint is `read-only`), `manage` (install, update, stop or configure a service), `grant` (grant permissions on a target to others) or `admit` (join the group of a service as a worker). A rule's action covers a request if it equals the request's action, or if it is `read` and the request is a call with the hint `read-only`.
 - **Target**: a pattern over the request's **full name**: its service id, or `service.function` for a request that names a function. The pattern `*` matches every request. A name, such as `org.noxerve.example.hello` or `org.noxerve.example.hello.greet.say`, matches a request whose service id or full name equals it. A prefix followed by `.*`, such as `org.noxerve.*`, matches a request whose full name starts with the prefix and a dot. A name is non-empty, has no empty dot-separated segment, and contains no `*`, whitespace or control character.
 
 So `org.x.kv` covers the service `org.x.kv` and all its functions, and `org.x.kv.*` covers its functions only.
@@ -1794,7 +1794,7 @@ Steps 1 to 6 depend on the credential and the trust set only, and steps 7 to 10 
 
 ### 14.8 Admission credentials
 
-An admission credential lets a worker join a deployment. It is a credential whose subject names the worker, restricted to the action `admit`, to the target of the service the worker belongs to, and to the worker's peer ID:
+An admission credential lets a worker join the group of its service. It is a credential whose subject names the worker, restricted to the action `admit`, to the target of the service the worker belongs to, and to the worker's peer ID:
 
 ```text
 subject("worker-42");
@@ -1805,7 +1805,7 @@ check if action("admit");
 check if service("org.x.kv") or name("org.x.kv");
 ```
 
-A worker that holds a trust set checks the `credential` of every hello (section 9.7) as an admission credential: with the request `admit` for the service the peer's hello names (for a client, the receiver's own service), the peer ID that the link authenticated, and a policy rule with the action `admit`, such as `group workers admit *`. Since the credential names the peer ID, a copy presented by another worker is refused with `peer`. The result goes to the program's admission decision. Each side checks the other's, on every link, so a worker joins a group only if the member it contacts admits it, and talks to each other member only once that member admits it too.
+A worker that holds a trust set checks the `credential` of every hello (section 9.7) as an admission credential: with the request `admit` for the service the peer's hello names (for a client, the receiver's own service), the peer ID that the link authenticated, and a policy rule with the action `admit`, such as `group workers admit *`. Since the credential names the peer ID, a copy presented by another worker is refused with `peer`. The result goes to the program's admission decision. Each side checks the other's, on every link, so a worker joins a group only if the worker it contacts admits it, and talks to each other worker only once that worker admits it too.
 
 ### 14.9 Credentials on calls
 
@@ -1826,12 +1826,12 @@ sequenceDiagram
     Note over A: the result kept for this connection and credential
 ```
 
-**Where a call enters the group.** A call from a peer that is not a member of the receiver's group, a client or a worker of another service, is checked in full:
+**Where a call enters the group.** A call from a peer that is not a worker of the receiver's group, a client or a worker of another service, is checked in full:
 
 1. If the call presents a credential, authenticate it (section 14.7, steps 1 to 8) for the request `call` of the service and the function, with the function's hint and the peer ID the link authenticated. A refusal fails the call with `denied`, whose message names the refusal, whatever the function's access list says.
-2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the deployment's policy allows the request for the credential's subject and groups (step 9), it may. Otherwise the call fails with `denied`.
+2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the root cluster's policy allows the request for the credential's subject and user groups (step 9), it may. Otherwise the call fails with `denied`.
 
-**Within the group.** A call from a member, forwarded or a peer call, is authenticated only: the member that took the call from outside decided who may call. The request names the peer ID in `caller-peer`, or without it the member's own.
+**Within the group.** A call from a worker, forwarded or made within the group, is authenticated only: the worker that took the call from outside decided who may call. The request names the peer ID in `caller-peer`, or without it the worker's own.
 
 **What the function sees.** The subject, the groups, the credential's id and the issuer's key reach the function: in the reference implementation as `Request::caller` for a program's own functions, and through `peer.caller` of the platform interface for a hosted component. A function called without a credential sees none. Callables, `lifecycle` and the reserved names of section 9.3 see none either.
 

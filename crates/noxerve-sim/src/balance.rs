@@ -13,7 +13,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::time::Duration;
 
 use noxerve_placement::balance::{LoadConfig, Loads, Rng};
-use noxerve_placement::{ClusterSalt, View, WorkerId, place};
+use noxerve_placement::{GroupSalt, View, WorkerId, place};
 
 /// One way across a link.
 const LINK_NS: u64 = 100_000;
@@ -95,7 +95,7 @@ fn exponential(rng: &mut Rng, mean: f64) -> f64 {
 /// Runs `work` routed by `routing`.
 pub fn run(work: &Workload, routing: Routing) -> Outcome {
     let n = work.workers;
-    let salt = ClusterSalt::derive(b"noxerve-sim balance");
+    let salt = GroupSalt::derive(b"noxerve-sim balance");
     let view = View::new(1, 0..n as WorkerId);
     let mut arrivals = Rng::new(work.seed);
     let mut choices = Rng::new(work.seed ^ 0x5eed);

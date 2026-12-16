@@ -205,7 +205,7 @@ fn run(command: Command) -> Result<(), Error> {
             seed,
         } => {
             let seed = seed.unwrap_or_else(|| service.clone());
-            let salt = noxerve_placement::ClusterSalt::derive(seed.as_bytes());
+            let salt = noxerve_placement::GroupSalt::derive(seed.as_bytes());
             let view = noxerve_placement::View::new(0, workers);
             let picked =
                 noxerve_placement::place(&salt, &view, service.as_bytes(), key.as_bytes(), k);

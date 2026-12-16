@@ -6,17 +6,17 @@ Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (view
 
 ## 1. Views: who exists
 
-Deterministic placement only works if everyone feeds it the same member list. A **view** is that list plus an **epoch** (a version number) that increases with every change:
+Deterministic placement only works if everyone feeds it the same membership. A **view** is that set of workers plus an **epoch**, a counter of the worker's own view changes, which increases with every change:
 
 ```rust
-let view = View::new(7, [3, 4, 8, 6, 9]);   // epoch 7, five members
+let view = View::new(7, [3, 4, 8, 6, 9]);   // epoch 7, five workers
 ```
 
-Every message that depends on placement will carry the sender's view, so two workers never silently disagree. The epoch alone cannot do this: membership keeps it per worker (section 3), so two workers with the same member list may have different epochs. Membership therefore also gives each view a **digest**, a hash of its member set that is the same on every worker with the same members. Which of the two a message will carry, and how a worker that is behind catches up, is decided when placement is wired to membership (planned).
+Every message that depends on placement will carry the sender's view, so two workers never silently disagree. The epoch alone cannot do this: membership keeps it per worker (section 3), so two workers with the same membership may have different epochs. Membership therefore also gives each view a **digest**, a hash of its set of workers that is the same on every worker with the same workers. Which of the two a message will carry, and how a worker that is behind catches up, is decided when placement is wired to membership (planned).
 
-Views are produced by gossip membership (section 3), not by the placement crate. Members are workers: each worker process takes part in membership under its own peer ID, so member ids have the type `WorkerId`.
+Views are produced by gossip membership (section 3), not by the placement crate. Each worker process takes part in membership under its own peer ID, so a worker of a view is named by its worker id, of type `WorkerId`.
 
-The view is explicit on purpose: "every worker computes the same answer" holds only when every worker computes from the same member list, so the list is a value with an epoch and a digest, never an implicit local list of peers.
+The view is explicit on purpose: "every worker computes the same answer" holds only when every worker computes from the same membership, so the list is a value with an epoch and a digest, never an implicit local list of peers.
 
 ## 2. Placement: who is responsible for a key
 
@@ -24,15 +24,15 @@ The view is explicit on purpose: "every worker computes the same answer" holds o
 let owners = place(&salt, &view, b"task", b"13100", 4);   // e.g. [4, 3, 8, 6]
 ```
 
-`place` uses **rendezvous hashing** (highest random weight, Thaler and Ravishankar, 1998). Each member gets a score `blake3_keyed(salt, domain ‖ key ‖ member_id)`; the `k` highest scores win.
+`place` uses **rendezvous hashing** (highest random weight, Thaler and Ravishankar, 1998). Each worker gets a score `blake3_keyed(salt, domain ‖ key ‖ member_id)`; the `k` highest scores win.
 
 - **Same inputs, same answer.** Every worker with the same salt and view gets the same list, without messages.
-- **No duplicates.** The `k` members are always distinct, for `place_on` too, even when its input names a node twice.
-- **Minimal movement.** When a member joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`, and over random views by the law tests in `tests/laws.rs`.
-- **Domains.** `domain` separates unrelated uses (which nodes run a service, which workers handle a task, replica sets) so they do not all land on the same members.
+- **No duplicates.** The `k` workers are always distinct, for `place_on` too, even when its input names a node twice.
+- **Minimal movement.** When a worker joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`, and over random views by the law tests in `tests/laws.rs`.
+- **Domains.** `domain` separates unrelated uses (which nodes run a service, which workers handle a task, replica sets) so they do not all land on the same workers.
 - **Salt.** The group's placement seed is turned into a 32-byte salt. Groups with different seeds place differently; the salt is not a secret worth protecting.
 
-Placement is used at two levels:
+Placement is used in two ways:
 
 1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). A service manager's daemon on each chosen node starts a worker process for the service (planned).
 2. **Which workers of a service handle a key**: `place` over the service's workers. Workers reach this through `place` in the runtime library, and hosted components through `group.place` in [the WIT](../wit/noxerve.wit).
@@ -41,7 +41,7 @@ This is the default placement mode, `distributed`. A per-node service (`[workers
 
 ### Why rendezvous hashing
 
-Placement must stay put when membership changes, never pick the same member twice, and work with any member ids. Rendezvous hashing does all three: a join or leave moves only the keys that member wins or loses, the `k` winners are distinct by construction, and ids are only hashed, never used as indices.
+Placement must stay put when membership changes, never pick the same worker twice, and work with any worker ids. Rendezvous hashing does all three: a join or leave moves only the keys that worker wins or loses, the `k` winners are distinct by construction, and ids are only hashed, never used as indices.
 
 **Measured.** `noxerve-sim` places 100,000 keys with 3 replicas each (seed 1) over 1,000 nodes on every change, and over 10,000 nodes nightly. Replacing a tenth of the nodes means that a tenth of them leave and as many new ones join at once; every replica on a node that left must move, and the new nodes win their share of the rest.
 
@@ -80,27 +80,27 @@ Both choices are pure functions of the observations, the ranking and a seeded ra
 
 Without load, the hot key's worker and the slow worker receive more than they can serve, so their queues, and the tail latency, grow for as long as the run lasts; the numbers above are for this run's length. With load, both stay bounded. With keys spread evenly, 6.2% of keyed calls leave their first rank, briefly, while a caller has a call in flight to it; the tail still shortens. CI runs these scenarios on every run and fails if the p99 latency with load is not at most half of that without it where one worker is overloaded, or more than 1.25 times it where none is.
 
-**Over a whole group.** `noxerve-sim` also places calls one after another over every member of the group, and keeps them there, as in the analyses the two rules come from. With a key: four calls per member, the keys drawn from a Zipf distribution over ten keys per member, so that the hottest key carries about a tenth of all calls. Without a key: eight calls per member.
+**Over a whole group.** `noxerve-sim` also places calls one after another over every worker of the group, and keeps them there, as in the analyses the two rules come from. With a key: four calls per worker, the keys drawn from a Zipf distribution over ten keys per worker, so that the hottest key carries about a tenth of all calls. Without a key: eight calls per worker.
 
-| Metric | 1,000 members | 5,000 members | Limit |
+| Metric | 1,000 workers | 5,000 workers | Limit |
 |---|---|---|---|
-| keyed calls, busiest member / mean: first rank only | 116 | 454 | – |
-| keyed calls, busiest member / mean: bounded loads | 1.25 | 1.25 | c = 1.25 |
+| keyed calls, busiest worker / mean: first rank only | 116 | 454 | – |
+| keyed calls, busiest worker / mean: bounded loads | 1.25 | 1.25 | c = 1.25 |
 | keyed calls placed off their first rank | 65% | 68% | – |
-| calls without a key, busiest member above the mean: one random choice | 12 | 12 | – |
-| calls without a key, busiest member above the mean: two choices | 2 | 2 | ln ln n / ln 2 + 2: 4.8 and 5.1 |
+| calls without a key, busiest worker above the mean: one random choice | 12 | 12 | – |
+| calls without a key, busiest worker above the mean: two choices | 2 | 2 | ln ln n / ln 2 + 2: 4.8 and 5.1 |
 
 ### Broadcast trees
 
-The same scores also lay out broadcasts. For a message from a sender, every member ranks the other members by a rendezvous score keyed by the sender and the message, puts the sender first, and reads the ranking as an implicit `f`-ary heap: the member at position `i` forwards to positions `f·i + 1` to `f·i + f`. Every member that holds the view computes the same tree, every member is in it exactly once, no member has more than `f` children, and the depth is about `log_f(n)`. Because the ranking changes with every message, each member forwards for about one message in `f`, and the load spreads evenly.
+The same scores also lay out broadcasts. For a message from a sender, every worker ranks the other workers by a rendezvous score keyed by the sender and the message, puts the sender first, and reads the ranking as an implicit `f`-ary heap: the worker at position `i` forwards to positions `f·i + 1` to `f·i + f`. Every worker that holds the view computes the same tree, every worker is in it exactly once, no worker has more than `f` children, and the depth is about `log_f(n)`. Because the ranking changes with every message, each worker forwards for about one message in `f`, and the load spreads evenly.
 
-`FanoutPlan` hashes every member once per view; a tree then costs one keyed hash and a sort per message. With sites (`FanoutPlan::with_sites`), the best-ranked member of each site is its head: the heads form their own small tree under the sender, and each head roots a heap over its site, so a message crosses between sites once per site. The code is in [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs); its laws, the repair of lost copies and the measurements are in [foundations.md](foundations.md#r6-fan-out-tree).
+`FanoutPlan` hashes every worker once per view; a tree then costs one keyed hash and a sort per message. With clusters (`FanoutPlan::with_clusters`), the best-ranked worker of each cluster is its head: the heads form their own small tree under the sender, and each head roots a heap over its cluster, so a message crosses between clusters once per cluster. The code is in [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs); its laws, the repair of lost copies and the measurements are in [foundations.md](foundations.md#r6-fan-out-tree).
 
 ### Relays
 
-Rendezvous scores also choose relays. When a worker cannot open a link to a member `d` of its group, it reaches `d` through another member that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the members of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every member ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few members, and when one fails, every member moves to the same next one. Each member lists at most three such members, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per member, never a routing table.
+Rendezvous scores also choose relays. When a worker cannot open a link to a worker `d` of its group, it reaches `d` through another worker that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the workers of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every worker ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few workers, and when one fails, every worker moves to the same next one. Each memberships at most three such workers, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per worker, never a routing table.
 
-**Measured.** `noxerve-sim` applies this rule to 1,000 members on every change, and 5,000 nightly, of which a tenth accept no links and hold direct links only to the eight members each dialled. Every member that needs a relay to such a member ranks the same first relay, and that relay holds a direct link to it, so every relayed pair is one hop apart. No member relays for more than 2 of them (3 at 5,000 members), against a mean of 1.06. When the busiest relay fails, every member moves its targets to the same next relay. A target that listed the failed member without relaying through it lists another in its place, and that one can outrank its first relay: at 5,000 members, one target of 502 changed relays this way.
+**Measured.** `noxerve-sim` applies this rule to 1,000 workers on every change, and 5,000 nightly, of which a tenth accept no links and hold direct links only to the eight workers each dialled. Every worker that needs a relay to such a worker ranks the same first relay, and that relay holds a direct link to it, so every relayed pair is one hop apart. No worker relays for more than 2 of them (3 at 5,000 workers), against a mean of 1.06. When the busiest relay fails, every worker moves its targets to the same next relay. A target that listed the failed worker without relaying through it lists another in its place, and that one can outrank its first relay: at 5,000 workers, one target of 502 changed relays this way.
 
 ## 3. Agreement without a coordinator
 
@@ -110,30 +110,30 @@ There is no master, no master group and no designated coordinator. Two mechanism
 
 Membership is gossip with probes and suspicions. The protocol is built and tested as a state machine in [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs); the runtime library runs it over the links between workers ([protocol.md, section 9.2](protocol.md#92-membership)).
 
-Every worker runs one state machine. Members are identified by their `WorkerId` and carry a link address and a small metadata map, which holds the site of the member's node (section 4). No member has a special role.
+Every worker runs one state machine. Workers are identified by their `WorkerId` and carry a link address and a small metadata map, which holds the cluster of the worker's node (section 4). No worker has a special role.
 
-**Time decides nothing.** A member runs in **rounds** of its own loop. The runtime library paces one round per second, but no rule depends on that pace: every wait is a count of the member's own rounds or of messages from other members, and no message carries a time or a duration.
+**Time decides nothing.** A worker runs in **rounds** of its own loop. The runtime library paces one round per second, but no rule depends on that pace: every wait is a count of the worker's own rounds or of messages from other workers, and no message carries a time or a duration.
 
-- **Heartbeats.** Every round, a member raises its heartbeat by one, and every message it sends carries its heartbeat. A message whose heartbeat is above the last one heard from its sender, at the same incarnation, is a **fresh heartbeat**: evidence that the sender made progress. Members measure how long anything took in their own rounds in which others made such progress, or in fresh heartbeats of the others, never in seconds.
-- **Rank probes.** Each round, a member pings one other member, taken from a shuffled round-robin list (two lists with sites, below). If no ack arrives before its next round (or within the rounds learned for the target's site), it asks `k = 3` helpers to ping the target for it. A helper forwards the ack, or answers with a **nack** once two rounds of its own passed without one. The target **misses** the probe only when two helpers answered with nacks and it did not: its answer ranks behind theirs. A probe whose helpers stay silent too ends **inconclusive** after `3` more rounds: it accuses nobody. So a member that is paused, overloaded or cut off, and hears nobody, accuses nobody.
-- **Observers and confirmations.** The **observers** of a member are the `K = 5` members that a fixed hash of both ids ranks first for it. Every member computes them alike, without messages. A member whose target missed a probe suspects it and sends the accusation to the target's observers, which probe it out of turn. A suspicion is **confirmed** once `H = 3` members have accused the same incarnation.
-- **Verdicts by the others' progress.** A suspicion becomes a **dead** verdict once the member holding it has run `4 × max(1, log10 n)` rounds of its own in which it heard a fresh heartbeat from a member other than the suspect, while the suspicion stood, and those heartbeats came from at least three distinct members. At most one fresh heartbeat counts per round, so a member that hears many messages decides no sooner than one that hears few. Without confirmations, the wait is up to six times longer, falling logarithmically with each confirmation, and the member also checks the suspect twice with probes of its own, out of turn. Hearing from the suspect starts the count again. The count is of others' progress, so a member whose own loop stalls holds no verdict over anyone while it stalls.
-- **Refutation.** Every member has an incarnation number that only it raises. A suspected member that is alive refutes the suspicion with a higher incarnation; pings sent to a suspect carry the suspicion, so it learns of it quickly.
-- **Dissemination.** Every change is a rumor piggybacked on pings and acks, at most 16 per message. Each member sends a rumor at most `4 × ceil(log10(n + 1))` times. Refutations go first, then other failure news (suspicions, deaths, departures), then the rest, so a burst of joins cannot delay failure news and a burst of failures cannot delay a refutation.
-- **Repair.** Pings and acks carry the sender's view digest. A member whose probe exchanges show a different digest for 5 rounds in a row exchanges full member lists with that peer. Each member also exchanges lists with one random member every 30 rounds, multiplied by `ceil(log2(n / 32))` above 32 members.
-- **Join and leave.** A newcomer joins through any member it can reach, trying the addresses it was given in turn: the next one after a round without an answer, or at once when the link to one fails. That member adds it, starts the rumor and sends back its full list. A member that leaves tells three members directly and the news spreads as a rumor; it is recorded as **left**, not dead.
-- **Tombstones.** Records of dead and left members are kept until the member has observed 240 fresh heartbeats since, so that stale gossip cannot bring them back.
-- **Degraded.** A member that has heard no fresh heartbeat for 5 rounds, while others are in its view, is **degraded**: it is the one cut off, and says so (`is_degraded()`). It accuses nobody meanwhile, since its probes end inconclusive.
-- **Small groups.** With nobody but the target to compare with (a group of two), a member falls back to its own rounds: a target that missed three direct probes in a row is suspected, and the suspicion counts the member's own rounds as progress.
-- **Unreachable pairs.** Indirect probes already let a member that cannot reach another directly keep it alive: helpers ping it and forward the ack. The runtime library goes one step further for everything else: messages, calls and state for a member it cannot link to travel over a relayed link, through members that the unreachable member lists in its metadata as holding a direct link to it (section 2, relays). The list only orders candidate relays; it grants nothing.
-- **Views.** `view()` returns a `View` of every member that is alive or suspected (a suspicion is not a verdict, and dropping suspects would move placement on every lost packet). Its epoch is local: it increases by one whenever this worker's member set changes. `digest()` compares views across workers.
+- **Heartbeats.** Every round, a worker raises its heartbeat by one, and every message it sends carries its heartbeat. A message whose heartbeat is above the last one heard from its sender, at the same incarnation, is a **fresh heartbeat**: evidence that the sender made progress. Workers measure how long anything took in their own rounds in which others made such progress, or in fresh heartbeats of the others, never in seconds.
+- **Rank probes.** Each round, a worker pings one other worker, taken from a shuffled round-robin list (two lists with clusters, below). If no ack arrives before its next round (or within the rounds learned for the target's cluster), it asks `k = 3` helpers to ping the target for it. A helper forwards the ack, or answers with a **nack** once two rounds of its own passed without one. The target **misses** the probe only when two helpers answered with nacks and it did not: its answer ranks behind theirs. A probe whose helpers stay silent too ends **inconclusive** after `3` more rounds: it accuses nobody. So a worker that is paused, overloaded or cut off, and hears nobody, accuses nobody.
+- **Observers and confirmations.** The **observers** of a worker are the `K = 5` workers that a fixed hash of both ids ranks first for it. Every worker computes them alike, without messages. A worker whose target missed a probe suspects it and sends the accusation to the target's observers, which probe it out of turn. A suspicion is **confirmed** once `H = 3` workers have accused the same incarnation.
+- **Verdicts by the others' progress.** A suspicion becomes a **dead** verdict once the worker holding it has run `4 × max(1, log10 n)` rounds of its own in which it heard a fresh heartbeat from a worker other than the suspect, while the suspicion stood, and those heartbeats came from at least three distinct workers. At most one fresh heartbeat counts per round, so a worker that hears many messages decides no sooner than one that hears few. Without confirmations, the wait is up to six times longer, falling logarithmically with each confirmation, and the worker also checks the suspect twice with probes of its own, out of turn. Hearing from the suspect starts the count again. The count is of others' progress, so a worker whose own loop stalls holds no verdict over anyone while it stalls.
+- **Refutation.** Every worker has an incarnation number that only it raises. A suspected worker that is alive refutes the suspicion with a higher incarnation; pings sent to a suspect carry the suspicion, so it learns of it quickly.
+- **Dissemination.** Every change is a rumor piggybacked on pings and acks, at most 16 per message. Each worker sends a rumor at most `4 × ceil(log10(n + 1))` times. Refutations go first, then other failure news (suspicions, deaths, departures), then the rest, so a burst of joins cannot delay failure news and a burst of failures cannot delay a refutation.
+- **Repair.** Pings and acks carry the sender's view digest. A worker whose probe exchanges show a different digest for 5 rounds in a row exchanges full memberships with that peer. Each worker also exchanges lists with one random worker every 30 rounds, multiplied by `ceil(log2(n / 32))` above 32 workers.
+- **Join and leave.** A newcomer joins through any worker it can reach, trying the addresses it was given in turn: the next one after a round without an answer, or at once when the link to one fails. That worker adds it, starts the rumor and sends back its full list. A worker that leaves tells three workers directly and the news spreads as a rumor; it is recorded as **left**, not dead.
+- **Tombstones.** Records of dead and left workers are kept until the worker has observed 240 fresh heartbeats since, so that stale gossip cannot bring them back.
+- **Degraded.** A worker that has heard no fresh heartbeat for 5 rounds, while others are in its view, is **degraded**: it is the one cut off, and says so (`is_degraded()`). It accuses nobody meanwhile, since its probes end inconclusive.
+- **Small groups.** With nobody but the target to compare with (a group of two), a worker falls back to its own rounds: a target that missed three direct probes in a row is suspected, and the suspicion counts the worker's own rounds as progress.
+- **Unreachable pairs.** Indirect probes already let a worker that cannot reach another directly keep it alive: helpers ping it and forward the ack. The runtime library goes one step further for everything else: messages, calls and state for a worker it cannot link to travel over a relayed link, through workers that the unreachable memberships in its metadata as holding a direct link to it (section 2, relays). The list only orders candidate relays; it grants nothing.
+- **Views.** `view()` returns a `View` of every worker that is alive or suspected (a suspicion is not a verdict, and dropping suspects would move placement on every lost packet). Its epoch is local: it increases by one whenever this worker's set of workers changes. `digest()` compares views across workers.
 
 A probe that the target misses, and the refutation that follows:
 
 ```mermaid
 sequenceDiagram
-    participant A as Member A
-    participant B as Member B
+    participant A as Worker A
+    participant B as Worker B
     participant H as Helpers (k = 3)
     participant O as Observers of B
     A->>B: ping (heartbeat 41)
@@ -149,52 +149,52 @@ sequenceDiagram
     Note over O: the higher incarnation ends the suspicion
 ```
 
-A newcomer joins through any member:
+A newcomer joins through any worker:
 
 ```mermaid
 sequenceDiagram
     participant N as New worker
-    participant P as Any member
-    participant O as Other members
+    participant P as Any worker
+    participant O as Other workers
     N->>P: join, with its own record
-    P-->>N: full member list
+    P-->>N: full membership
     P->>O: gossip: N alive (piggybacked)
     N->>O: pings, which carry N's own record
     Note over N,O: digests differ until gossip or a list exchange catches up
     Note over N,O: every worker recomputes placement locally
 ```
 
-#### Slow members and distant sites
+#### Slow workers and distant clusters
 
-Nodes differ: a Raspberry Pi runs next to servers, homes and data centres are tens of milliseconds apart, and some links lose packets. Rank probes already keep a slow member from accusing healthy ones: its probes end inconclusive while it hears nobody. Two more mechanisms keep membership accurate there. Both are on by default; `Config::uniform()` turns them off, for comparison.
+Nodes differ: a Raspberry Pi runs next to servers, homes and data centres are tens of milliseconds apart, and some links lose packets. Rank probes already keep a slow worker from accusing healthy ones: its probes end inconclusive while it hears nobody. Two more mechanisms keep membership accurate there. Both are on by default; `Config::uniform()` turns them off, for comparison.
 
-**Local health awareness.** A member that is slow itself, because its machine is overloaded or its process was paused, misses answers that did arrive. Each member therefore keeps a score of its own health, from 0 to 7 (`awareness_max = 8`). Each point makes it probe one round less often, wait one more round for a direct ack, and wait one more round for nacks before a probe ends inconclusive.
+**Local health awareness.** A worker that is slow itself, because its machine is overloaded or its process was paused, misses answers that did arrive. Each worker therefore keeps a score of its own health, from 0 to 7 (`awareness_max = 8`). Each point makes it probe one round less often, wait one more round for a direct ack, and wait one more round for nacks before a probe ends inconclusive.
 
-- **Raising the score.** An inconclusive probe raises it by the number of helpers in the member's own site that did not answer, or by 1 if there was none. A suspicion about itself that it refutes raises it by 1.
+- **Raising the score.** An inconclusive probe raises it by the number of helpers in the worker's own cluster that did not answer, or by 1 if there was none. A suspicion about itself that it refutes raises it by 1.
 - **Lowering the score.** Each answered probe lowers it by 1.
-- **The driver rule.** The runtime library hands the state machine every message that arrived before it calls the next round. A member that was paused therefore hears the answers that waited in its queue before it looks for missing ones.
+- **The driver rule.** The runtime library hands the state machine every message that arrived before it calls the next round. A worker that was paused therefore hears the answers that waited in its queue before it looks for missing ones.
 
-A member's score changes only how it probes others, never how others probe it.
+A worker's score changes only how it probes others, never how others probe it.
 
-**Sites.** A member's metadata carries the site of its node under `SITE_KEY`; `node_meta` copies it from the node profile that the host states.
+**Clusters.** A worker's metadata carries the cluster of its node under `CLUSTER_KEY` (the key `site` on the wire); `node_meta` copies it from the node profile that the host states.
 
-- **Probing.** Each member keeps two shuffled round-robin lists, one for its own site and one for the other sites, and sends every fourth probe (`cross_site_share = 0.25`) to another site. Every member is still probed about once per round on average.
-- **Helpers.** An indirect probe asks helpers from the target's site, which reach the target over short links, and one from the prober's own site. Only helpers in the prober's own site count for its health, because a helper in another site may be cut off together with the target.
-- **Rounds per site.** How many rounds a direct ack takes is learned per site from the answered probes, late ones included, as TCP estimates round trips: `ceil(srtt + 4 × rttvar)` rounds, from 1 to 4. Members without a site share one estimate. `site_rounds` sets a fixed count for chosen sites instead.
-- **Confirmations across sites.** The observers of a member come from every site, and probe it out of turn when they hear that it is suspected, so a suspicion collects its confirmations at once even though members outside a site probe it only a quarter of the time.
+- **Probing.** Each worker keeps two shuffled round-robin lists, one for its own cluster and one for the other clusters, and sends every fourth probe (`cross_cluster_share = 0.25`) to another cluster. Every worker is still probed about once per round on average.
+- **Helpers.** An indirect probe asks helpers from the target's cluster, which reach the target over short links, and one from the prober's own cluster. Only helpers in the prober's own cluster count for its health, because a helper in another cluster may be cut off together with the target.
+- **Rounds per cluster.** How many rounds a direct ack takes is learned per cluster from the answered probes, late ones included, as TCP estimates round trips: `ceil(srtt + 4 × rttvar)` rounds, from 1 to 4. Workers without a cluster share one estimate. `cluster_rounds` sets a fixed count for chosen clusters instead.
+- **Confirmations across clusters.** The observers of a worker come from every cluster, and probe it out of turn when they hear that it is suspected, so a suspicion collects its confirmations at once even though workers outside a cluster probe it only a quarter of the time.
 
-The bounds, in rounds of the members that observe, where `s` is the cross-site share:
+The bounds, in rounds of the workers that observe, where `s` is the cross-cluster share:
 
-- **One member crashes.** Every member drops it within `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` rounds: a probe and its helpers, the wait for the others' progress, then the spread of the verdict. The members of other sites drop it within `ceil(1 / s)` rounds more. That is 19 and 23 rounds with 50 members, and 28 and 32 with 1000.
-- **A whole site of `l` members fails, or is cut off.** Each of its members is probed from outside about `s` times per round. The probability that one of them goes unprobed from outside for `t` rounds is about `e^(−s·t)`, so all of them are probed within `(ln l + 5) / s` rounds with a probability of about 99%. From then on, the single-crash bound applies. For 17 of 51 members, the bound is 50 rounds.
+- **One worker crashes.** Every worker drops it within `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` rounds: a probe and its helpers, the wait for the others' progress, then the spread of the verdict. The workers of other clusters drop it within `ceil(1 / s)` rounds more. That is 19 and 23 rounds with 50 workers, and 28 and 32 with 1000.
+- **A whole cluster of `l` workers fails, or is cut off.** Each of its workers is probed from outside about `s` times per round. The probability that one of them goes unprobed from outside for `t` rounds is about `e^(−s·t)`, so all of them are probed within `(ln l + 5) / s` rounds with a probability of about 99%. From then on, the single-crash bound applies. For 17 of 51 workers, the bound is 50 rounds.
 
-A slow member whose message handling stalls, probing a healthy member of its own site:
+A slow worker whose message handling stalls, probing a healthy worker of its own cluster:
 
 ```mermaid
 sequenceDiagram
-    participant S as Slow member S
-    participant T as Member T
-    participant H as Helpers in S's site
+    participant S as Slow worker S
+    participant T as Worker T
+    participant H as Helpers in S's cluster
     S->>T: ping
     T-->>S: ack, waiting in S's queue
     Note over S: S's loop stalls; its next round comes late
@@ -208,16 +208,16 @@ sequenceDiagram
     Note over S: T answered; health falls by 1
 ```
 
-A probe across sites, of a member that has failed:
+A probe across clusters, of a worker that has failed:
 
 ```mermaid
 sequenceDiagram
-    participant A as Member A, site a
-    participant HA as Helper, site a
-    participant HB as Helpers, site b
-    participant B as Member B, site b
+    participant A as Worker A, cluster a
+    participant HA as Helper, cluster a
+    participant HB as Helpers, cluster b
+    participant B as Worker B, cluster b
     A->>B: ping
-    Note over A: no ack within the rounds learned for site b
+    Note over A: no ack within the rounds learned for cluster b
     A->>HB: ping-req B
     A->>HA: ping-req B
     HB->>B: ping, over a short link
@@ -228,85 +228,85 @@ sequenceDiagram
     Note over A: A suspects B and tells B's observers
 ```
 
-**Sans-IO.** The state machine opens no sockets, starts no tasks and reads no clock. The runtime library drives it with `tick()`, once per round, and `receive(from, message)`; both queue the messages to send and the events (`Joined`, `Suspected`, `Recovered`, `Updated`, `Died`, `Left`, `Refuted`). `unreachable(address)` tells a joining member that the link to a seed failed. Random choices come from a seed, so a run is fully determined by its inputs. Messages are serde types encoded as CBOR. **The wire format is provisional**: a protocol specification, with versioning and size limits, will replace it. [`spec/vectors/membership.json`](../spec/vectors/membership.json) lists sequences of observations, with the verdict each one leads to.
+**Sans-IO.** The state machine opens no sockets, starts no tasks and reads no clock. The runtime library drives it with `tick()`, once per round, and `receive(from, message)`; both queue the messages to send and the events (`Joined`, `Suspected`, `Recovered`, `Updated`, `Died`, `Left`, `Refuted`). `unreachable(address)` tells a joining worker that the link to a seed failed. Random choices come from a seed, so a run is fully determined by its inputs. Messages are serde types encoded as CBOR. **The wire format is provisional**: a protocol specification, with versioning and size limits, will replace it. [`spec/vectors/membership.json`](../spec/vectors/membership.json) lists sequences of observations, with the verdict each one leads to.
 
-**Simulator results.** The crate includes a deterministic simulated network (seeded latency of 1 to 10 ms, optional loss, optional sites with their own latency between them, and optional slow, paused and isolated members) that runs whole clusters in one thread, in virtual time, with rounds of 1 s at a random phase for each member. Its tests, each over four seeds, with 50 members:
+**Simulator results.** The crate includes a deterministic simulated network (seeded latency of 1 to 10 ms, optional loss, optional clusters with their own latency between them, and optional slow, paused and isolated workers) that runs whole clusters in one thread, in virtual time, with rounds of 1 s at a random phase for each worker. Its tests, each over four seeds, with 50 workers:
 
 | Test | Result |
 |---|---|
-| 50 members join, one every 100 ms, each through a random member already in | views identical 5.4 to 8.9 rounds after the last join |
-| a member crashes | dropped by every member in 11.7 to 14.1 rounds; the stated bound is 19 rounds |
-| 10% of messages lost, 300 rounds | no member declared dead; 47 to 55 wrong suspicions in all, about 0.0035 per member per round, all refuted |
-| a member is cut off until suspected, then reconnected | it refutes, every member sees it recover, nobody declares it dead |
-| a member leaves | every member records it as left within 2.9 to 3.3 rounds; no death verdict |
-| a member is paused for 20 rounds | it accuses nobody; the others suspect it, and it refutes |
-| a member is cut off for 40 rounds | it declares nobody dead and marks itself degraded; back in every view within 13 to 20 rounds of reconnecting |
-| 30 members, one in ten running its rounds 2, 4 or 8 times slower than the others and taking 25 ms per message, at 5% loss, for 300 rounds | none of the slow members declared dead; 0 to 2 wrong suspicions of them |
-| message load with 10, 50 and 150 members | 2.0 to 2.1 messages sent per member per round at every size |
+| 50 workers join, one every 100 ms, each through a random worker already in | views identical 5.4 to 8.9 rounds after the last join |
+| a worker crashes | dropped by every worker in 11.7 to 14.1 rounds; the stated bound is 19 rounds |
+| 10% of messages lost, 300 rounds | no worker declared dead; 47 to 55 wrong suspicions in all, about 0.0035 per worker per round, all refuted |
+| a worker is cut off until suspected, then reconnected | it refutes, every worker sees it recover, nobody declares it dead |
+| a worker leaves | every worker records it as left within 2.9 to 3.3 rounds; no death verdict |
+| a worker is paused for 20 rounds | it accuses nobody; the others suspect it, and it refutes |
+| a worker is cut off for 40 rounds | it declares nobody dead and marks itself degraded; back in every view within 13 to 20 rounds of reconnecting |
+| 30 workers, one in ten running its rounds 2, 4 or 8 times slower than the others and taking 25 ms per message, at 5% loss, for 300 rounds | none of the slow workers declared dead; 0 to 2 wrong suspicions of them |
+| message load with 10, 50 and 150 workers | 2.0 to 2.1 messages sent per worker per round at every size |
 
-`noxerve-sim` runs the same scenarios with 1,000 members on every change and 5,000 nightly (`--members`; every member holds the full list, so a simulation needs memory and time in proportion to the square of its members). Times are counted in rounds of 1 s. With seed 1:
+`noxerve-sim` runs the same scenarios with 1,000 workers on every change and 5,000 nightly (`--members`; every worker holds the full list, so a simulation needs memory and time in proportion to the square of its workers). Times are counted in rounds of 1 s. With seed 1:
 
-| Metric | 1,000 members | 5,000 members | Limit |
+| Metric | 1,000 workers | 5,000 workers | Limit |
 |---|---|---|---|
 | views converge after the last join, joins one every 20 ms | 21.5 rounds | 27.5 rounds | 20 per decimal digit of n: 60 and 74 |
-| a crash: dropped by every member after | 17.7 rounds | 22.2 rounds | the stated bound: 28 and 35 |
-| a member leaves: dropped by every member after | 5.5 rounds | 6.4 rounds | `2 + 4 × ceil(log10 n)`: 14 and 18 |
-| members wrongly declared dead at 10% loss, 60 rounds | 0 | 0 | 0 |
-| wrong suspicions at 10% loss, all refuted, per member per round | 0.0052 | 0.0056 | – |
-| messages per member per round, steady / at 10% loss | 2.05 / 3.91 | 2.01 / 3.94 | 3 / 5 |
-| bytes per member per round, right after the joins | 4,724 | 4,788 | – |
+| a crash: dropped by every worker after | 17.7 rounds | 22.2 rounds | the stated bound: 28 and 35 |
+| a worker leaves: dropped by every worker after | 5.5 rounds | 6.4 rounds | `2 + 4 × ceil(log10 n)`: 14 and 18 |
+| workers wrongly declared dead at 10% loss, 60 rounds | 0 | 0 | 0 |
+| wrong suspicions at 10% loss, all refuted, per worker per round | 0.0052 | 0.0056 | – |
+| messages per worker per round, steady / at 10% loss | 2.05 / 3.91 | 2.01 / 3.94 | 3 / 5 |
+| bytes per worker per round, right after the joins | 4,724 | 4,788 | – |
 
-**Results on heterogeneous nodes and networks.** These tests run each scenario over four seeds, for 300 rounds, once with the defaults ("on") and once with `Config::uniform()` ("off"). A slow member takes 5 to 10 times as long as the others to handle each message, and stalls for 0.5 to 2.5 s about every 10 s. Half of its stalls pause the whole process; the others stop only its message handling, so its rounds keep coming while answers wait. The three sites have 1 ms of latency inside a site and 80 to 150 ms between sites. Counts are for the whole run, over all members.
+**Results on heterogeneous nodes and networks.** These tests run each scenario over four seeds, for 300 rounds, once with the defaults ("on") and once with `Config::uniform()` ("off"). A slow worker takes 5 to 10 times as long as the others to handle each message, and stalls for 0.5 to 2.5 s about every 10 s. Half of its stalls pause the whole process; the others stop only its message handling, so its rounds keep coming while answers wait. The three clusters have 1 ms of latency inside a cluster and 80 to 150 ms between clusters. Counts are for the whole run, over all workers.
 
 | Scenario | Metric | On | Off |
 |---|---|---|---|
-| 48 members in one site, one in eight slow | wrong suspicions of healthy members | 0 | 0 |
-| | wrong suspicions of slow members | 0 to 6 | 0 to 3 |
-| | members wrongly declared dead | 0 | 0 |
-| | messages per member per round | 2.11 to 2.13 | 2.12 to 2.13 |
-| | a crash: dropped by every member after | 11.9 to 13.0 rounds | 11.5 to 13.5 rounds |
-| 51 members in three sites, 2% loss | messages between sites | 24% | 68% |
+| 48 workers in one cluster, one in eight slow | wrong suspicions of healthy workers | 0 | 0 |
+| | wrong suspicions of slow workers | 0 to 6 | 0 to 3 |
+| | workers wrongly declared dead | 0 | 0 |
+| | messages per worker per round | 2.11 to 2.13 | 2.12 to 2.13 |
+| | a crash: dropped by every worker after | 11.9 to 13.0 rounds | 11.5 to 13.5 rounds |
+| 51 workers in three clusters, 2% loss | messages between clusters | 24% | 68% |
 | | wrong suspicions | 0 to 2 | 0 |
-| | members wrongly declared dead | 0 | 0 |
-| | messages per member per round | 2.48 to 2.51 | 2.49 to 2.52 |
-| | a crash: dropped inside its site, and in the other sites, after | 10.8 to 12.4, 11.3 to 11.9 rounds | 11.6 to 14.1, 11.9 to 13.6 rounds |
-| | a whole site of 17 fails: dropped by everyone after | 21.7 to 27.5 rounds (bound 50) | 15.3 to 18.8 rounds |
-| 51 members in three sites, one in eight slow, 5% loss | wrong suspicions of healthy members | 2 to 8 | 4 to 11 |
-| | wrong suspicions of slow members | 2 to 10 | 5 to 16 |
-| | members wrongly declared dead | 0 | 0 |
-| | messages per member per round | 3.04 to 3.17 | 3.09 to 3.17 |
-| | messages between sites | 22% | 68% |
-| | a crash: dropped inside its site, and in the other sites, after | 11.2 to 13.4, 12.5 to 13.6 rounds | 10.2 to 12.4, 10.5 to 12.1 rounds |
+| | workers wrongly declared dead | 0 | 0 |
+| | messages per worker per round | 2.48 to 2.51 | 2.49 to 2.52 |
+| | a crash: dropped inside its cluster, and in the other clusters, after | 10.8 to 12.4, 11.3 to 11.9 rounds | 11.6 to 14.1, 11.9 to 13.6 rounds |
+| | a whole cluster of 17 fails: dropped by everyone after | 21.7 to 27.5 rounds (bound 50) | 15.3 to 18.8 rounds |
+| 51 workers in three clusters, one in eight slow, 5% loss | wrong suspicions of healthy workers | 2 to 8 | 4 to 11 |
+| | wrong suspicions of slow workers | 2 to 10 | 5 to 16 |
+| | workers wrongly declared dead | 0 | 0 |
+| | messages per worker per round | 3.04 to 3.17 | 3.09 to 3.17 |
+| | messages between clusters | 22% | 68% |
+| | a crash: dropped inside its cluster, and in the other clusters, after | 11.2 to 13.4, 12.5 to 13.6 rounds | 10.2 to 12.4, 10.5 to 12.1 rounds |
 
-Slow members are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. Site awareness keeps three quarters of the probe traffic inside sites. It costs a slower verdict when a whole site fails, because members outside the site probe it only a quarter of the time.
+Slow workers are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. Cluster awareness keeps three quarters of the probe traffic inside clusters. It costs a slower verdict when a whole cluster fails, because workers outside the cluster probe it only a quarter of the time.
 
-`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 2,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 rounds about every 10 rounds. Times are counted in rounds. With seed 1:
+`noxerve-sim` runs the same mix (three clusters, one worker in eight slow, 5% loss) with 1,000 workers on every change and 2,000 nightly, then crashes one worker and then all of cluster b, a third of the workers. A slow worker here stalls for 0.5 to 2.5 rounds about every 10 rounds. Times are counted in rounds. With seed 1:
 
 | Metric | 1,000 on | 1,000 off | 2,000 on | 2,000 off | Limit (on) |
 |---|---|---|---|---|---|
 | views converge after the last join, joins one every 20 ms | 22.5 | 26 | 25 | 27.5 | 1.5 × that of membership: 90 and 100.5 |
-| wrong suspicions of healthy members per member per round | 0.0005 | 0.0003 | 0.0005 | 0.0004 | 0.003 |
-| wrong suspicions of slow members per member per round | 0.0009 | 0.0009 | 0.0006 | 0.0007 | – |
-| wrong death verdicts, on running members, slow ones included | 0 | 0 | 0 | 0 | 0 |
-| messages per member per round | 3.13 | 3.13 | 3.10 | 3.12 | 4 |
-| messages between sites | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other sites, 25%, + 5% |
-| a crash: dropped inside its site, and in the other sites, after | 18.9, 18.6 | 18.2, 19.2 | 22.0, 22.7 | 21.1, 20.5 | the stated bounds: 28 and 32 at 1,000; 34 and 38 at 2,000 |
-| a whole site fails: each of its members declared dead after | 46.0 | 24.1 | 57.7 | 31.5 | 71 at 1,000; 80 at 2,000 |
-| a whole site fails: all of it dropped by everyone after | 52.5 | 45.5 | 76 | 62 | 83 at 1,000; 96 at 2,000 |
+| wrong suspicions of healthy workers per worker per round | 0.0005 | 0.0003 | 0.0005 | 0.0004 | 0.003 |
+| wrong suspicions of slow workers per worker per round | 0.0009 | 0.0009 | 0.0006 | 0.0007 | – |
+| wrong death verdicts, on running workers, slow ones included | 0 | 0 | 0 | 0 | 0 |
+| messages per worker per round | 3.13 | 3.13 | 3.10 | 3.12 | 4 |
+| messages between clusters | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other clusters, 25%, + 5% |
+| a crash: dropped inside its cluster, and in the other clusters, after | 18.9, 18.6 | 18.2, 19.2 | 22.0, 22.7 | 21.1, 20.5 | the stated bounds: 28 and 32 at 1,000; 34 and 38 at 2,000 |
+| a whole cluster fails: each of its workers declared dead after | 46.0 | 24.1 | 57.7 | 31.5 | 71 at 1,000; 80 at 2,000 |
+| a whole cluster fails: all of it dropped by everyone after | 52.5 | 45.5 | 76 | 62 | 83 at 1,000; 96 at 2,000 |
 
-When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the bound for one site plus the spread of a verdict, `4 × ceil(log10 n)` rounds. The heterogeneous scenario simulates the cluster twice; `--skip-heterogeneous` leaves it out.
+When hundreds of workers fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without cluster awareness. `noxerve-sim` therefore holds the last row to the bound for one cluster plus the spread of a verdict, `4 × ceil(log10 n)` rounds. The heterogeneous scenario simulates the cluster twice; `--skip-heterogeneous` leaves it out.
 
 #### Failure detection under stress
 
-Three scenarios push the failure detector further than the results above. They run with the defaults (`Config::default()`) and have one limit only: every healthy member must drop a crashed member within 300 rounds.
+Three scenarios push the failure detector further than the results above. They run with the defaults (`Config::default()`) and have one limit only: every healthy worker must drop a crashed worker within 300 rounds.
 
-- **Starved observers.** One member in ten is starved of CPU: it takes 50 times as long as the others to handle each message, and stalls for 2 to 6 rounds about every 5 rounds; half of its stalls pause the whole process.
-- **Lossy and flapping links.** One member in a hundred loses 80% of the messages sent to it. Another one in a hundred has a link that is down for 2 rounds and up for 3, over and over. All of them keep running, so every verdict against them is wrong.
-- **A uniformly slowed cluster.** Every latency and every handling time is 10 times longer, and then 100 times (100 ms to 1 s one way), while every member keeps its pace of one round per second.
+- **Starved observers.** One worker in ten is starved of CPU: it takes 50 times as long as the others to handle each message, and stalls for 2 to 6 rounds about every 5 rounds; half of its stalls pause the whole process.
+- **Lossy and flapping links.** One worker in a hundred loses 80% of the messages sent to it. Another one in a hundred has a link that is down for 2 rounds and up for 3, over and over. All of them keep running, so every verdict against them is wrong.
+- **A uniformly slowed cluster.** Every latency and every handling time is 10 times longer, and then 100 times (100 ms to 1 s one way), while every worker keeps its pace of one round per second.
 
-Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 rounds, and then crashes one healthy member while the stress goes on. Times are counted in rounds after the crash; "every healthy member" leaves out the starved, lossy and flapping members, which hear less and drop it later. With seed 1:
+Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 rounds, and then crashes one healthy worker while the stress goes on. Times are counted in rounds after the crash; "every healthy worker" leaves out the starved, lossy and flapping workers, which hear less and drop it later. With seed 1:
 
-| Scenario | Members | Wrong suspicions of healthy members, per member per round | Healthy members declared dead | Impaired members declared dead | Messages per member per round | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member | Dissemination: first verdict to every healthy member |
+| Scenario | Workers | Wrong suspicions of healthy workers, per worker per round | Healthy workers declared dead | Impaired workers declared dead | Messages per worker per round | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy worker | Dissemination: first verdict to every healthy worker |
 |---|---|---|---|---|---|---|---|---|---|
 | starved observers | 1,000 | 0 | 0 | 11 of 93 | 2.57 | 2.5 | 13.9 | 28.7 | 14.8 |
 | | 5,000 | 0 | 0 | 151 of 510 | 2.51 | 5.1 | 19.9 | 74.2 | 54.3 |
@@ -317,7 +317,7 @@ Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to han
 | slowed ×100 | 1,000 | 0 | 0 | – | 2.24 | 6.5 | 18.4 | 25.5 | 7.1 |
 | | 5,000 | 0 | 0 | – | 2.23 | 8.8 | 25.2 | 33.5 | 8.3 |
 
-No healthy member is wrongly suspected in any scenario. A uniform slowdown, even by 100 times, causes no wrong suspicion and hardly more messages: members wait for answers in rounds and for verdicts in the others' progress, so a slower network only makes everything take more rounds. The cost falls on the impaired members and on how fast a verdict spreads. Members that keep running but are starved, lossy or flapping are sometimes declared dead: one in eight of the starved members at 1,000 and three in ten at 5,000, and about half of the lossy and flapping ones at 5,000. With starved members among the observers, the first verdict on a real crash comes after 14 to 20 rounds, as in the other scenarios, but it reaches every healthy member only after 29 rounds at 1,000 and 74 at 5,000: a tenth of the members pass gossip on late.
+No healthy worker is wrongly suspected in any scenario. A uniform slowdown, even by 100 times, causes no wrong suspicion and hardly more messages: workers wait for answers in rounds and for verdicts in the others' progress, so a slower network only makes everything take more rounds. The cost falls on the impaired workers and on how fast a verdict spreads. Workers that keep running but are starved, lossy or flapping are sometimes declared dead: one in eight of the starved workers at 1,000 and three in ten at 5,000, and about half of the lossy and flapping ones at 5,000. With starved workers among the observers, the first verdict on a real crash comes after 14 to 20 rounds, as in the other scenarios, but it reaches every healthy worker only after 29 rounds at 1,000 and 74 at 5,000: a tenth of the workers pass gossip on late.
 
 **Planned.**
 
@@ -329,17 +329,17 @@ No healthy member is wrongly suspected in any scenario. A uniform slowdown, even
 Each kind of agreement uses the weakest form that is correct for it:
 
 1. **computed**: placement, as in this document; no messages;
-2. **coordination-free**: CRDTs, such as state kind `map`;
-3. **leaderless quorum**: state kind `register`;
-4. **leaderless consensus**: state kinds `lock` and `queue` (planned).
+2. **coordination-free**: CRDTs, such as keyed state with `merge` (`map` today);
+3. **leaderless quorum**: keyed state with `linearizable` (`register` today), and holds;
+4. **leaderless consensus**: state kind `queue` (planned).
 
-Levels 1 and 2 keep working on any side of a partition. Levels 3 and 4 need a reachable majority of their replicas, and at least three of them. See [zero-center.md](zero-center.md) and [replication.md](replication.md).
+Rungs 1 and 2 keep working on any side of a partition. Rungs 3 and 4 need a reachable majority of their replicas, and at least three of them. See [zero-center.md](zero-center.md) and [replication.md](replication.md).
 
 ### Threat model
 
-Placement is predictable by anyone who knows the salt. That is fine when nodes and workers may crash but are not malicious, which is NoXerve's model. Systems whose participants may be adversaries use verifiable randomness instead. NoXerve does not claim that setting. See [security.md](security.md).
+Placement is predictable by anyone who knows the salt. That is fine under NoXerve's fault model, in which workers crash and recover, and a Byzantine worker is detected and evicted rather than masked. Placement that an adversary cannot predict needs verifiable randomness, which NoXerve does not use. See [security.md](security.md).
 
-## 4. Profiles, needs, weights and sites
+## 4. Profiles, needs, weights and clusters
 
 Nodes differ. Some have a GPU, more memory or a disk; some are at home and some in a data centre. Placement takes this into account without giving any node or worker a special role.
 
@@ -347,7 +347,7 @@ Nodes differ. Some have a GPU, more memory or a disk; some are at home and some 
 
 ```toml
 weight = 2                    # relative capacity, default 1; 0 = take no placed work
-site = "home"                 # where it is: a home, a rack, a region
+cluster = "home"              # the cluster it belongs to: a home, a rack, a building
 features = ["gpu"]            # what it has
 amounts = { ram-mb = 32000 }  # how much of it
 ```
@@ -365,27 +365,27 @@ at-least = { ram-mb = 16000 }
 1. **filters**: keeps only the nodes whose profile meets the needs (every feature present, every amount at least the minimum, weight above 0);
 2. **ranks**: orders the rest by **weighted rendezvous hashing**. A node with weight 2 wins about twice as many keys as one with weight 1. The score is `weight / -log2(h)`, computed in integer fixed-point arithmetic, so it is exact and gives the same ranking on every platform. With equal weights the ranking equals plain `place`'s.
 
-`prefer_site` then moves the nodes at a given site to the front, keeping the order within each part. Sites are a preference (latency, traffic cost), never a condition for correctness.
+`prefer_cluster` then moves the nodes in a given cluster to the front, keeping the order within each part. Clusters are a preference (latency, traffic cost), never a condition for correctness.
 
 ```rust
-use noxerve_placement::{place_on, prefer_site, ClusterSalt, Needs, Profile};
+use noxerve_placement::{place_on, prefer_cluster, GroupSalt, Needs, Profile};
 
-let salt = ClusterSalt::derive(b"lab");
+let salt = GroupSalt::derive(b"lab");
 let gpu_box = Profile {
     weight: 2,
-    site: Some("home".into()),
+    cluster: Some("home".into()),
     features: ["gpu".into()].into(),
     amounts: [("ram-mb".into(), 32_000)].into(),
 };
 let laptop = Profile {
     weight: 1,
-    site: Some("home".into()),
+    cluster: Some("home".into()),
     features: Default::default(),
     amounts: [("ram-mb".into(), 8_000)].into(),
 };
 let rented = Profile {
     weight: 1,
-    site: Some("cloud".into()),
+    cluster: Some("cloud".into()),
     features: ["gpu".into()].into(),
     amounts: [("ram-mb".into(), 64_000)].into(),
 };
@@ -401,11 +401,11 @@ let needs = Needs {
 let ranked = place_on(&salt, nodes, &needs, b"service", b"org.example.transcribe", 2);
 
 // Prefer nodes at home when the caller is at home.
-let site_of = |id| nodes.iter().find(|(n, _)| *n == id).and_then(|(_, p)| p.site.clone());
-let ranked = prefer_site(ranked, "home", site_of);
+let cluster_of = |id| nodes.iter().find(|(n, _)| *n == id).and_then(|(_, p)| p.cluster.clone());
+let ranked = prefer_cluster(ranked, "home", cluster_of);
 ```
 
-This is built and tested: `equal_weights_match_plain_rendezvous`, `weights_shift_load_proportionally`, `needs_filter_nodes`, `same_site_first_keeps_order`. The manifest's `[needs]` is parsed by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). Passing node profiles to the runtime library, so that a host can choose nodes with `place_on`, is planned.
+This is built and tested: `equal_weights_match_plain_rendezvous`, `weights_shift_load_proportionally`, `needs_filter_nodes`, `same_cluster_first_keeps_order`. The manifest's `[needs]` is parsed by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). Passing node profiles to the runtime library, so that a host can choose nodes with `place_on`, is planned.
 
 ### Node roles (planned)
 
@@ -419,6 +419,6 @@ What a node does follows from its profile:
 
 Placement already honours `weight = 0`: such a node is given no placed workers. Selecting a role is planned with node profiles. Profiles describe capacity, not authority: no profile gives a node a coordinating role.
 
-### Planned: spreading replicas across sites
+### Planned: spreading replicas across clusters
 
-Independent random replica sets are very likely to lose data when several nodes fail together (Copysets, 2013). Replica placement will use sites (and finer failure domains, such as rack or power feed) to spread copies, as CRUSH does. Today `prefer_site` only orders a ranking; it does not spread.
+Independent random replica sets are very likely to lose data when several nodes fail together (Copysets, 2013). The failure of a cluster fails every replica inside it at once, so replica placement will spread each key's replicas over the branches of the hierarchy, at every height a profile states (a rack, a power feed, a building), so that no cluster holds more replicas of a key than its fault bound allows ([foundations.md, section 15](foundations.md#15-faults)), as CRUSH does. Today `prefer_cluster` only orders a ranking; it does not spread.

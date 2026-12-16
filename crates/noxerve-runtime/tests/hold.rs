@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use noxerve_runtime::placement::ClusterSalt;
+use noxerve_runtime::placement::GroupSalt;
 use noxerve_runtime::replication::hold::succession;
 use noxerve_runtime::{
     Hold, HoldError, HoldEvent, HoldOptions, LostReason, Refusal, SinkFence, SinkRefusal, Token,
@@ -163,7 +163,7 @@ async fn one_holder_per_epoch(n: usize) {
     let recorder = Recorder::start(holds.clone());
     let mut tokens = Vec::new();
     let order = succession(
-        &ClusterSalt::derive(SERVICE.as_bytes()),
+        &GroupSalt::derive(SERVICE.as_bytes()),
         &workers[0].view(),
         HOLD.as_bytes(),
     );

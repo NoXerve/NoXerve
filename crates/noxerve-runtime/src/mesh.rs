@@ -46,7 +46,7 @@ use noxerve_net::{
 };
 use noxerve_pkg::Law;
 use noxerve_placement::balance::{LoadConfig, Loads, Rng};
-use noxerve_placement::{ClusterSalt, View, WorkerId};
+use noxerve_placement::{GroupSalt, View, WorkerId};
 use noxerve_replication::Incarnation;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
@@ -165,7 +165,7 @@ pub(crate) struct Mesh {
     service: String,
     digest: String,
     seed: Vec<u8>,
-    salt: ClusterSalt,
+    salt: GroupSalt,
     credential: Vec<u8>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
@@ -232,7 +232,7 @@ impl Mesh {
             key: config.key,
             service: config.service,
             digest: config.digest,
-            salt: ClusterSalt::derive(&config.seed),
+            salt: GroupSalt::derive(&config.seed),
             seed: config.seed,
             credential: config.credential,
             detail: Mutex::new(config.detail),
@@ -300,7 +300,7 @@ impl Mesh {
     }
 
     /// The placement salt.
-    pub(crate) fn salt(&self) -> &ClusterSalt {
+    pub(crate) fn salt(&self) -> &GroupSalt {
         &self.salt
     }
 

@@ -11,14 +11,14 @@ NoXerve ships no daemon, no command for people and no process that runs on every
 
 - a **service manager's daemon**, such as NoxSystem's `noxsysd`, which the operating system starts on each node. It is a worker of the service manager's own group, and the **host** of the workers it places on its node;
 - a **shell's client**, such as NoxShell's `noxshell`, which calls services for people;
-- **any program that is itself a worker** of its own service, written natively in Rust.
+- **any program that is itself a worker** of its own service, written in Rust against the runtime library.
 
 ```mermaid
 flowchart TB
     subgraph A["Node A (a machine)"]
         sysdA["noxsysd<br/>(service manager's daemon)<br/>embeds the runtime library"]
         wA["worker of service X<br/>(hosted by noxsysd)"]
-        appA["a native program,<br/>worker of service Y<br/>embeds the runtime library"]
+        appA["a program worker<br/>of service Y<br/>embeds the runtime library"]
     end
     subgraph B["Node B (a machine)"]
         sysdB["noxsysd<br/>embeds the runtime library"]
@@ -34,14 +34,14 @@ Each service is fully distributed by itself: its workers speak the protocol to e
 
 ## Nodes, workers and hosts
 
-**A node** is a machine. Its profile (capacity, site, features, amounts) is what placement weighs (planned: the host states it, see [placement.md](placement.md#4-profiles-needs-weights-and-sites)). A node runs any number of worker processes.
+**A node** is a machine: the cluster of the processes on it ([foundations.md, section 2](foundations.md#2-the-hierarchy-clusters-and-nodes)). Its profile (capacity, cluster, features, amounts) is what placement weighs (planned: the host states it, see [placement.md](placement.md#4-profiles-needs-weights-and-clusters)). A node runs any number of worker processes.
 
-**A service** is code that a group of workers runs. It contains only its own logic: the functions it offers, what it does when called, the callables it hands out. It never chooses where it runs. A service is either shipped as a `.nox` package, a WebAssembly component plus its manifest, or built into a native program.
+**A service** is code that a group of workers runs. It contains only its own logic: the functions it offers, what it does when called, the callables it hands out. It never chooses where it runs. A service is either shipped as a `.nox` package, a WebAssembly component plus its manifest, or built into a program that embeds the runtime library.
 
 **A worker** is one running instance of a service, in its own operating-system process. It has its own peer key, its own links and its own view, so every worker is a full peer, even next to other workers on the same node. A worker answers calls in one of two ways:
 
-- **Native**: the program embeds the runtime library and registers its own functions with it. This is the native way to write a worker in Rust; no WebAssembly is involved. The `examples/pair` program is one.
-- **Hosted**: a **host**, a program that embeds the runtime library, loads a service's WebAssembly component and runs it in wasmtime, in a sandbox with only what its manifest declares. A service manager's daemon is the usual host; the `examples/host-wasm` program is a minimal one.
+- **Program worker**: the program embeds the runtime library and registers its own functions with it, and those functions answer calls. This is how a worker is written in Rust; no WebAssembly is involved. The `examples/pair` program is one.
+- **Hosted worker**: a **host**, a program that embeds the runtime library, loads a service's WebAssembly component and runs it in wasmtime, in a sandbox with only what its manifest declares. A service manager's daemon is the usual host; the `examples/host-wasm` program is a minimal one.
 
 In both cases the runtime library does the same work for the worker: links, admission, membership, placement, call routing, callable tables and declared state. Hosting WebAssembly is one capability of the library, not the only one.
 
@@ -68,7 +68,7 @@ let worker = Worker::builder("org.example.greeter")
     .key_file("greeter.key")                 // its peer key, created if missing
     .listen("quic://0.0.0.0:43100")          // also unix:///path; repeat for more
     .advertise("quic://192.168.1.11:43100")  // the address the others dial
-    .join("quic://192.168.1.10:43100")       // any member will do
+    .join("quic://192.168.1.10:43100")       // any worker will do
     .credential(b"the shared secret".to_vec())
     .detail("name", "office")
     .map("visitors")                          // declared state
@@ -95,27 +95,27 @@ let worker = Worker::builder("org.example.greeter")
 | listen addresses | `quic://` or `unix://` link addresses |
 | a node name | the node the worker runs on, as its host names it; required for a per-node service |
 | an advertised address | the address the other workers dial, when it differs from the first listen address: a socket bound to `0.0.0.0` or `[::]`, a NAT, a published port |
-| join addresses | members to join through; without any, the worker starts a group |
+| join addresses | workers to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link; required, and `admit_any` admits every peer for tests and closed networks |
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
-| native functions, or a WebAssembly component | what answers calls |
+| the program's own functions, or a WebAssembly component | what answers calls |
 | declared state | `map`, `register` and `blob` objects, and holds; a component's manifest declares the objects |
 | a data directory | where the worker keeps durable state: each hold voter's, each register replica's, and its blobs' chunks and pins |
 
 | The program calls | Does |
 |---|---|
-| `call(worker, function, args, callables)` | calls one member, this one included |
-| `call_key(key, ...)` | calls the member responsible for `key`: placement's first, unless it is overloaded |
-| `call_any(function, ...)` | calls one member, this one included, chosen by load |
-| `broadcast(function, ...)` | calls every other member at once |
-| `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
+| `call(worker, function, args, callables)` | calls one worker, this one included |
+| `call_key(key, ...)` | calls the worker responsible for `key`: placement's first, unless it is overloaded |
+| `call_any(function, ...)` | calls one worker, this one included, chosen by load |
+| `broadcast(function, ...)` | calls every other worker at once |
+| `callable(f)`, `invoke(callable, arg, ...)` | lends a callable of the program; invokes any callable, wherever its owner is |
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`, and streams the changes to the keys under a prefix with `watch(prefix, cursor)`, served by a replica the runtime library picks and resumed from any replica; a register also has `compare_and_set` |
 | `hold(name)` | opens a declared hold, then `acquire`, `try_acquire`, `held`, `confirm`, `observe`, `watch`, `holder`, `release`, `handover` |
 | `blob(name)` | opens a declared `blob` object, then `put` or `put_reader` (streamed in chunks), `get` (a reader that fetches missing chunks from the replicas), `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`; see [replication.md](replication.md#running-blobs-between-workers) |
-| `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member (its addresses, detail, node and health), placement |
-| `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest member on a node |
-| `health()`, `set_health(health)` | how this worker says it is doing: serving, degraded or draining. Keyed calls, and calls chosen by load, go to serving members first, then degraded ones, then draining ones |
+| `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a worker (its addresses, detail, node and health), placement |
+| `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest worker on a node |
+| `health()`, `set_health(health)` | how this worker says it is doing: serving, degraded or draining. Keyed calls, and calls chosen by load, go to serving workers first, then degraded ones, then draining ones |
 | `drain(grace)` | announces draining, waits for the group to hear it and for the calls it runs to finish (at most `grace`), then leaves |
 | `view_complete()` | waits until the first view is complete (below) |
 | `update(addrs, detail)` | announces new addresses or detail |
@@ -123,32 +123,32 @@ let worker = Worker::builder("org.example.greeter")
 
 The client side is in the same library: `noxerve_runtime::client::Client::connect` connects to any worker of a service over a link, presents a credential, calls functions, holds the callables and sessions it gets back, and invokes callables. A shell and a service manager's command are built on it.
 
-**Joining.** The worker listens first. Then it tries its join addresses in random order, so newcomers spread over the members, and skips those that do not answer. The member that answers runs its program's admission decision on the newcomer's credential and detail, then admits it with what it needs to start (its worker id, the member's view and the group's placement seed) or refuses it with a reason: denied, collision, not announced, or unknown. An admitted newcomer joins the group's gossip membership through that member. See [protocol.md, section 9.7](protocol.md#97-admission-and-joining).
+**Joining.** The worker listens first. Then it tries its join addresses in random order, so newcomers spread over the workers, and skips those that do not answer. The worker that answers runs its program's admission decision on the newcomer's credential and detail, then admits it with what it needs to start (its worker id, the worker's view and the group's placement seed) or refuses it with a reason: denied, collision, not announced, or unknown. An admitted newcomer joins the group's gossip membership through that worker. See [protocol.md, section 9.7](protocol.md#97-admission-and-joining).
 
 **The first view.** Right after joining, a worker's view fills in as gossip arrives. A program that decides from the view, such as a service manager that places work on the nodes it sees, waits for `view_complete()`, or the `ViewComplete` event, which come once per worker. The view is complete when all of these hold:
 
-1. The member the worker joined through answered with its member list. A worker that starts a group has nothing to wait for: its view is complete at once.
+1. The worker it joined through answered with its membership. A worker that starts a group has nothing to wait for: its view is complete at once.
 2. Every worker named in the join answer is in the view, or the worker learned that it died or left.
-3. The view's member set then stayed the same for one full round of the worker's membership loop.
+3. The view's set of workers then stayed the same for one full round of the worker's membership loop.
 
-**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its hold voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. The member it joins through checks the links it still has to that worker id: a link that does not answer within a second leads to the process that is gone, and is closed; only one that answers is a collision of two live processes. The member list the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
+**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its hold voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. The worker it joins through checks the links it still has to that worker id: a link that does not answer within a second leads to the process that is gone, and is closed; only one that answers is a collision of two live processes. The membership the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
 
 ```mermaid
 sequenceDiagram
     participant N as Newcomer
-    participant M as Member (any)
-    participant O as Other members
+    participant M as Worker (any)
+    participant O as Other workers
     N->>M: hello (service, digest, listen, credential, detail)
     Note over M: admission decision of M's program
     N->>M: join
     M-->>N: admitted (worker id, view, placement seed)
     N->>M: membership join
-    M-->>N: membership sync (every member)
+    M-->>N: membership sync (every worker)
     M-)O: gossip: the newcomer joined
-    N->>O: hello (each member decides admission for itself)
+    N->>O: hello (each worker decides admission for itself)
 ```
 
-Admission is local: every member decides about every peer that opens a link to it, with no agreement step, so it scales with the group. The members of a group should decide alike: a member that refuses a peer the others admit cannot reach it, and suspects it.
+Admission is local: every worker decides about every peer that opens a link to it, with no agreement step, so it scales with the group. The workers of a group should decide alike: a worker that refuses a peer the others admit cannot reach it, and suspects it.
 
 ### Distributed protocol, local edges
 
@@ -180,11 +180,11 @@ Who does what:
 - **The package** asks: its manifest declares `[service] mode = "kernel"`. A package that imports a kernel interface without it does not pack or install.
 - **The protocol** defines the kernel interfaces as standard WIT interfaces, in a `kernel-worker` world next to the `service-worker` world ([protocol.md, sections 8.5, 9.9 and 9.10](protocol.md#85-the-component)).
 - **The runtime library** provides the mechanism: it links the kernel world only into a component whose host program granted it kernel mode (`Wasm::kernel`), and whose manifest declares it. Without both the component does not start.
-- **The host**, typically a service manager's daemon, decides which services it grants kernel mode, for example those that root granted it in the deployment. The grant also says where the deployment's services are: the service manager's addresses, or a list the host keeps.
+- **The host**, typically a service manager's daemon, decides which services it grants kernel mode, for example those that root granted it in the deployment. The grant also says where the root cluster's services are: the service manager's addresses, or a list the host keeps.
 
-Kernel mode is a mode of a hosted service, not a user: the root user (planned, see [concepts.md](concepts.md)) is who may grant it, just as in Linux, where processes run by root still run in user mode. A native worker is not sandboxed at all: it has whatever its operating-system process has, and kernel mode does not apply to it.
+Kernel mode is a mode of a hosted service, not a user: the root user (planned, see [concepts.md](concepts.md)) is who may grant it, just as in Linux, where processes run by root still run in user mode. A program worker is not sandboxed at all: it has whatever its operating-system process has, and kernel mode does not apply to it.
 
-<p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node running three worker processes: two in user mode and a system service in kernel mode. The host that runs them links the kernel interfaces only into the kernel-mode service's component."/></p>
+<p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node running three worker processes: two in user mode and a trusted service in kernel mode. The host that runs them links the kernel interfaces only into the kernel-mode service's component."/></p>
 
 Some mechanisms are **reserved for kernel mode** (planned), so that these services can do their job more efficiently. User-mode services never get them:
 
@@ -207,8 +207,8 @@ Imported by every hosted service:
 |---|---|---|
 | `types` | `payload`, `callable`, `error` | built |
 | `group` | `my-id`, `peers`, `place`, over its own group's view | built |
-| `peer` | `call`, `broadcast`, to the other members of its group | built |
-| `state` | `store`: its own declared state (`map`, `register`, later `blob` with streams, `lock`, `queue`) | built, replicated between members |
+| `peer` | `call`, `broadcast`, to the other workers of its group | built |
+| `state` | `store`: its own declared state (`map`, `register`, later `blob` with streams, `queue`) | built, replicated between workers |
 | `log` | structured logging | built |
 | `workers` | `spawn`, `stop`, `list`, its own workers | planned |
 | streams and events | WASI 0.3 streams; event exports | planned |
@@ -223,13 +223,13 @@ The user world plus:
 
 | Interface | Allows | Used by | Status |
 |---|---|---|---|
-| `dynamic` | `services`, `describe`, `call` and `session` on any service of the deployment by name, with NoxDataType values; the callee's law decides whether a call is sent again | shells, gateways, AI tools | built |
-| `manage` | `status`, `start`, `stop`, `apply`, `rollback` and `logs`: the contract that the deployment's service manager implements and kernel-mode services call | shells, AI tools | built (the contract; NoXerve implements no service manager) |
+| `dynamic` | `services`, `describe`, `call` and `session` on any service of the root cluster by name, with NoxDataType values; the callee's law decides whether a call is sent again | shells, gateways, AI tools | built |
+| `manage` | `status`, `start`, `stop`, `apply`, `rollback` and `logs`: the contract that the root cluster's service manager implements and kernel-mode services call | shells, AI tools | built (the contract; NoXerve implements no service manager) |
 | `process` | starting, stopping and watching any worker process on its node | a service manager | planned |
 | `introspect` | any service's view, the routing table, link statistics; sending frames on a link directly | monitoring, debugging, a service manager | planned |
 | `shm` | mapping zero-copy memory regions with other worker processes on its node | file and data services | planned |
 | `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
-| `exec` | starting a native program in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that hosts native programs | planned |
+| `exec` | starting an executable in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that runs executables | planned |
 | `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
 
 #### How the boundary is enforced
@@ -242,7 +242,7 @@ A WebAssembly component lists its imports in its binary, so the boundary is chec
 
 The protocol defines the interfaces, the runtime library provides the mechanism, and the host (a service manager's daemon) decides which services it grants kernel mode.
 
-No kernel interface adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `dynamic` calls go straight to the workers of the service called, chosen by the runtime library. `manage` reaches the deployment's service manager, which changes the deployment only through its own quorum-replicated state, and `privilege` will do the same, so no single worker holds that power alone.
+No kernel interface adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `dynamic` calls go straight to the workers of the service called, chosen by the runtime library. `manage` reaches the root cluster's service manager, which changes the deployment only through its own quorum-replicated state, and `privilege` will do the same, so no single worker holds that power alone.
 
 ### Starting services: the service manager's job
 
@@ -253,7 +253,7 @@ NoXerve has no boot, because nothing of NoXerve runs by itself. What runs on a n
 3. **The daemon hosts the workers** it places on its node: it installs their packages and runs each worker in a worker process of its own, which it starts (for example, its own program started again for that one worker). It decides which services run in kernel mode.
 4. **People** use the service manager's command (NoxSystem's `noxsys`) and a shell (NoxShell's `noxshell`), which are clients.
 
-NoXerve defines the parts every service manager needs: the service management contract (`manage`, which a service manager implements), and, planned, the `process` interface, the deployment files (`deployment.toml`, `deployment.lock` and generations; see [packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)), so that shells, AI tools and other services work with any service manager. A service manager is never in the path of calls: workers call each other directly, so while it restarts on a node every worker there keeps serving, and only control actions wait. It has no master copy: its workers are placed by placement, and its deployment state is replicated state fenced by epochs.
+NoXerve defines the parts every service manager needs: the service management contract (`manage`, which a service manager implements), and, planned, the `process` interface, the deployment files (`deployment.toml`, `deployment.lock` and their epochs; see [packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)), so that shells, AI tools and other services work with any service manager. A service manager is never in the path of calls: workers call each other directly, so while it restarts on a node every worker there keeps serving, and only control actions wait. It has no master copy: its workers are placed by placement, and its deployment state is replicated state fenced by epochs.
 
 ### What a service declares, and what the runtime library decides
 
@@ -265,11 +265,11 @@ A service is declarative: its developer states the desired result (**what**), an
 | state and its kind | where each replica lives, and how replicas agree |
 | `[needs]`: abstract features and amounts | which nodes qualify, from the profiles their hosts state |
 | `[workers] min` and `max` | how many workers run now, where, and when to start, stop or move them |
-| the service rules it follows | how it keeps running through failures, slow nodes, distant sites and updates |
+| the service rules it follows | how it keeps running through failures, slow nodes, distant clusters and updates |
 
 ### Scaling and spawning (planned)
 
-The runtime library keeps each service between `[workers] min` and `max`. When load rises it starts workers, and when load falls it stops them, on nodes whose profiles meet `[needs]`. Which nodes, and which member of the group asks for them, are computed choices over the shared view and load, so no scheduler exists. The host offering each chosen node, for example a service manager's daemon, starts the worker process.
+The runtime library keeps each service between `[workers] min` and `max`. When load rises it starts workers, and when load falls it stops them, on nodes whose profiles meet `[needs]`. Which nodes, and which worker of the group asks for them, are computed choices over the shared view and load, so no scheduler exists. The host offering each chosen node, for example a service manager's daemon, starts the worker process.
 
 A service can also ask for workers from its code, through the planned platform interface `workers`:
 
@@ -287,13 +287,13 @@ None of this is built yet: the manifest does not accept `placement` today, and n
 
 ```mermaid
 flowchart TB
-    svc["the worker's code<br/>native functions, or a hosted component<br/>with its own WIT interfaces"]
+    svc["the worker's code<br/>the program's functions, or a hosted component<br/>with its own WIT interfaces"]
     subgraph rt["NoXerve runtime library (embedded in this process)"]
         engine["wasmtime, for a hosted component<br/>sandbox, limits, capabilities"]
         admit["admission<br/>(the program's decision)"]
         calls["call routing<br/>NoxDataType tables"]
         place["placement<br/>(computed)"]
-        member["membership<br/>(gossip)"]
+        worker["membership<br/>(gossip)"]
         state["declared state<br/>(map, register, ...)"]
         links["link drivers<br/>Unix socket, QUIC"]
     end
@@ -304,18 +304,18 @@ flowchart TB
     calls --> links
     state --> place
     state --> links
-    member --> links
+    worker --> links
     admit --> links
-    place --> member
+    place --> worker
 ```
 
 The runtime library:
 
 - answers the peers that open links, after the program's admission decision;
 - keeps the NoxDataType import and export tables, so a callable created by one worker can be invoked from any other worker;
-- computes placement and takes part in gossip membership with the other members;
+- computes placement and takes part in gossip membership with the other workers;
 - replicates the declared state its worker holds;
-- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, peer calls, replicated state, logging, and in kernel mode dynamic calls and the service management contract).
+- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, calls to other workers of its group, replicated state, logging, and in kernel mode calls to any service by name and the service management contract).
 
 ## The WIT boundary
 
@@ -327,7 +327,7 @@ A hosted service has two contracts, both in WIT:
 | Imported by the service | Purpose |
 |---|---|
 | `group` | `my-id` (this worker's id), `peers`, `place` |
-| `peer` | `call` one member, `broadcast` to all, by `interface.function` |
+| `peer` | `call` one worker, `broadcast` to all, by `interface.function` |
 | `state` | `store`: the replicated objects declared under `[state.<name>]` |
 | `log` | structured logging |
 | `types` | `payload`, `callable`, `error` |
@@ -368,16 +368,16 @@ Installing is planned to be declarative too: a deployment file pinned by hash, w
 
 ## How a call travels
 
-Every call between processes is a frame on a link: a client's call to a worker, a worker's call to another member of its group, and an invocation of a callable. The frames are defined in [protocol.md, section 9](protocol.md#9-frames-between-workers-and-clients-version-0-provisional).
+Every call between processes is a frame on a link: a client's call to a worker, a worker's call to another worker of its group, and an invocation of a callable. The frames are defined in [protocol.md, section 9](protocol.md#9-frames-between-workers-and-clients-version-0-provisional).
 
-**The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The members run gossip membership over their links, in rounds of each worker's own loop. The result is each member's **view**: the members it considers alive. `peers()` and `place()` (`group.peers` and `group.place` for a component) read it, and a crashed worker leaves every view within a number of rounds that grows with the logarithm of the group's size (12 rounds, 12 seconds at the default pace, for three workers).
+**The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The workers run gossip membership over their links, in rounds of each worker's own loop. The result is each worker's **view**: the workers it considers alive. `peers()` and `place()` (`group.peers` and `group.place` for a component) read it, and a crashed worker leaves every view within a number of rounds that grows with the logarithm of the group's size (12 rounds, 12 seconds at the default pace, for three workers).
 
 **Choosing the worker.** Every caller balances its own calls, from what it observes itself: there is no balancer and no message about load. For each worker it routes calls to, the runtime library keeps two numbers: the calls it has in flight there, and a peak EWMA of their latency, which jumps to a slow sample at once and comes down slowly. The worker itself is one of these workers, with no link in its latency.
 
-- **A call with a key** goes to the first member of placement's ranking for that key, over the receiving worker's view, with the service id as the domain, unless that member is overloaded: rendezvous hashing with bounded loads. A member is skipped when its calls in flight from this worker, with the new call counted, would exceed ⌈c × mean⌉ over the view, and the call goes to the next in rank (c = 1.25 by default, set with `WorkerBuilder::loads`). With equal load, and so with no overload, the choice is the first in rank, which keeps a key's calls on one worker and its caches warm. Key affinity is a matter of speed, never of correctness: a function that must run on one worker at a time has a hold.
-- **A call without a key** runs where it arrives, unless its sender lets the worker choose (the call frame's `any` flag, `Options::any` in the client library, `Worker::call_any`, and the SDK's `call_any`). Then the worker draws two members of its view at random and takes the one with the lower cost, (calls in flight + 1) × latency: the power of two choices. The worker itself is a third candidate when the call may run there, so an idle worker keeps its own calls and saves the hop, and a busy or slow one passes them on. A call that takes or returns a session, and a call from a local client, always runs where it arrives.
+- **A call with a key** goes to the first worker of placement's ranking for that key, over the receiving worker's view, with the service id as the domain, unless that worker is overloaded: rendezvous hashing with bounded loads. A worker is skipped when its calls in flight from this worker, with the new call counted, would exceed ⌈c × mean⌉ over the view, and the call goes to the next in rank (c = 1.25 by default, set with `WorkerBuilder::loads`). With equal load, and so with no overload, the choice is the first in rank, which keeps a key's calls on one worker and its caches warm. Key affinity is a matter of speed, never of correctness: a function that must run on one worker at a time has a hold.
+- **A call without a key** runs where it arrives, unless its sender lets the worker choose (the call frame's `any` flag, `Options::any` in the client library, `Worker::call_any`, and the SDK's `call_any`). Then the worker draws two workers of its view at random and takes the one with the lower cost, (calls in flight + 1) × latency: the power of two choices. The worker itself is a third candidate when the call may run there, so an idle worker keeps its own calls and saves the hop, and a busy or slow one passes them on. A call that takes or returns a session, and a call from a local client, always runs where it arrives.
 
-If the chosen worker is another member, the receiving worker forwards the call once, over a pooled link to that member, and passes its reply back; a forwarded call runs where it arrives. A client does not pick a worker per call: its connection, which holds its sessions and callables, goes to one worker, and that worker chooses for it. Every call has a deadline, and the time left travels with each hop. Only a call to a function whose declared law is `read-only` or `idempotent` is tried again, on another member (the next in rank for a key, a new choice among the members not tried yet otherwise), when its worker cannot be reached or does not answer in time; the callee's law decides, not the caller. Balancing chooses which worker runs a call, never how many: a `once` function goes to exactly one.
+If the chosen worker is another one, the receiving worker forwards the call once, over a pooled link to that worker, and passes its reply back; a forwarded call runs where it arrives. A client does not pick a worker per call: its connection, which holds its sessions and callables, goes to one worker, and that worker chooses for it. Every call has a deadline, and the time left travels with each hop. Only a call to a function whose declared law is `read-only` or `idempotent` is tried again, on another worker (the next in rank for a key, a new choice among the workers not tried yet otherwise), when its worker cannot be reached or does not answer in time; the callee's law decides, not the caller. Balancing chooses which worker runs a call, never how many: a `once` function goes to exactly one.
 
 ```mermaid
 sequenceDiagram
@@ -402,13 +402,13 @@ sequenceDiagram
     R2-->>C: reply
 ```
 
-**Callables.** A callable always belongs to the worker that created it. When one crosses a link, the sending side adds it to that connection's export table and the receiving side to its import table; a worker that passes on a callable it borrowed lends it as a proxy, and invocations follow the chain back to the owner. When the last holder on a connection lets go, its side releases the import, counting what it received so that a release never overtakes a new loan. When no table, handle or stored value refers to a callable any more, the owner frees it: a native worker drops its closure, and a host calls its component's `callables.drop`.
+**Callables.** A callable always belongs to the worker that created it. When one crosses a link, the sending side adds it to that connection's export table and the receiving side to its import table; a worker that passes on a callable it borrowed lends it as a proxy, and invocations follow the chain back to the owner. When the last holder on a connection lets go, its side releases the import, counting what it received so that a release never overtakes a new loan. When no table, handle or stored value refers to a callable any more, the owner frees it: a program worker drops its closure, and a host calls its component's `callables.drop`.
 
 **Sessions.** A function of a hosted component that returns a session to a client returns it as an opaque handle that stays valid while the client's connection is open; the session's methods run on the worker that holds it.
 
-**Peer calls.** A worker calls another member of its group with `call` (`peer.call` for a component), which sends the same call frame to that member without a key, and `broadcast` (`peer.broadcast`), which sends it to every other member in the view at once. A component that needs no particular member calls `peer.call-any`, and one that needs the member responsible for a key calls `peer.call-key`; the runtime library chooses by load as above, among the other members.
+**Calls within the group.** A worker calls another worker of its group with `call` (`peer.call` for a component), which sends the same call frame to that worker without a key, and `broadcast` (`peer.broadcast`), which sends it to every other worker in the view at once. A component that needs no particular worker calls `peer.call-any`, and one that needs the worker responsible for a key calls `peer.call-key`; the runtime library chooses by load as above, among the other workers.
 
-**Relayed links.** When a worker cannot open a link to a member, because the member is behind a NAT, on a link only its hub has, or across a partial partition, the runtime library reaches it through one or two members that link to both. It picks the relay by a rendezvous score keyed by the destination, trying first the members the destination lists in its metadata as holding a direct link to it. The two ends run TLS 1.3 inside the relayed stream and then exchange hellos, so admission and every frame are end to end; the relays pass on ciphertext. The relayed link is pooled like a direct one and carries calls, callables, sessions, state and membership. If a relay fails during a call, the call is sent again through the next relay only when its function's law is `read-only` or `idempotent`. None of this reaches service code: a service never names a path or a relay.
+**Relayed links.** When a worker cannot open a link to another worker of its group, because that worker is behind a NAT, on a link only its hub has, or across a partial partition, the runtime library reaches it through one or two workers that link to both. It picks the relay by a rendezvous score keyed by the destination, trying first the workers the destination lists in its metadata as holding a direct link to it. The two ends run TLS 1.3 inside the relayed stream and then exchange hellos, so admission and every frame are end to end; the relays pass on ciphertext. The relayed link is pooled like a direct one and carries calls, callables, sessions, state and membership. If a relay fails during a call, the call is sent again through the next relay only when its function's law is `read-only` or `idempotent`. None of this reaches service code: a service never names a path or a relay.
 
 ```mermaid
 sequenceDiagram
@@ -431,7 +431,7 @@ sequenceDiagram
 
 **State.** A write to declared state is not a call to a particular worker. The runtime library applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch, and a `blob` is stored on the writer, then pulled in checked chunks by the replica set of its id. A blob's chunks travel on each link's bulk queue, a piece at a time between other frames, so a large transfer never holds up calls. See [replication.md](replication.md).
 
-A hosted component runs one call or invocation at a time. While it waits for the reply to its own outgoing call, its host keeps forwarding calls, answering membership and replicating state. A native worker runs each call in a task of its own.
+A hosted component runs one call or invocation at a time. While it waits for the reply to its own outgoing call, its host keeps forwarding calls, answering membership and replicating state. A program worker runs each call in a task of its own.
 
 ### Calls to other services (planned)
 

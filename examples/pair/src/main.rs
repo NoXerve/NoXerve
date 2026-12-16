@@ -1,6 +1,6 @@
 //! `pair`: an example program that embeds the NoXerve runtime library and
 //! becomes a worker of the service `org.noxerve.example.pair`, written in
-//! native Rust, with no WebAssembly.
+//! Rust, with no WebAssembly: it answers calls with its own functions.
 //!
 //! Run it twice. The first process starts a group; the second joins it
 //! through the first:
@@ -35,7 +35,7 @@ use tokio::io::AsyncBufReadExt;
 const SERVICE: &str = "org.noxerve.example.pair";
 
 #[derive(Parser)]
-#[command(about = "Example: a native worker that pairs with another process")]
+#[command(about = "Example: a program worker that pairs with another process")]
 struct Args {
     /// A name for this worker, in its detail.
     #[arg(long)]

@@ -67,7 +67,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use noxerve_placement::{ClusterSalt, View, WorkerId, place};
+use noxerve_placement::{GroupSalt, View, WorkerId, place};
 
 use crate::{Error, Incarnation, Stamp};
 
@@ -205,7 +205,7 @@ impl HoldConfig {
 /// The ranking of `view`'s members as holders of the hold `name`, best
 /// first: a member's rank is its position. Every member computes the same
 /// order.
-pub fn succession(salt: &ClusterSalt, view: &View, name: &[u8]) -> Vec<WorkerId> {
+pub fn succession(salt: &GroupSalt, view: &View, name: &[u8]) -> Vec<WorkerId> {
     place(salt, view, b"noxerve hold", name, view.members().len())
 }
 

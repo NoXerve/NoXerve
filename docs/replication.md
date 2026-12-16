@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `hold` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where something must happen again (a `hold` candidate's attempts and confirm rounds), the caller ticks the state machine at its own pace, and every wait is a count of ticks. The runtime library carries `map`, `register`, `hold` and `blob` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each hold voter's and register replica's durable state and each worker's blobs; carrying `log` messages is planned.
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `hold` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where something must happen again (a `hold` candidate's attempts and confirm rounds), the caller ticks the state machine at its own pace, and every wait is a count of ticks. The runtime library carries `map`, `register`, `hold` and `blob` messages between the workers of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each hold voter's and register replica's durable state and each worker's blobs; carrying `log` messages is planned.
 
 ## Declaring state
 
@@ -33,10 +33,9 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | epoch counter | 3: leaderless quorum (compare-and-set: 4) | a monotone counter; increments unique and ordered in real time | `⌊(n − 1) / 2⌋` | built (replica, operation and recovery state machines); a runtime primitive, used by the runtime library for each `register` key |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
 | `set` | 2: coordination-free | converges (add and remove both kept correctly) | `n − 1` | planned |
-| `lock` | 4: leaderless consensus | mutual exclusion with fencing tokens | `⌊(n − 1) / 2⌋` | planned |
 | `queue` | 4: leaderless consensus | one agreed FIFO order | `⌊(n − 1) / 2⌋` | planned |
 
-The manifest parser accepts `map`, `register`, `blob`, `counter`, `set`, `lock` and `queue` today; `log` and `hold` are not yet accepted there. The WIT has one `store` resource, used by `map` and `register`; the other kinds will get resources of their own.
+The manifest parser accepts `map`, `register`, `blob`, `counter`, `set`, `lock` and `queue` today, where `lock` is planned to be refused, since exclusive access is a hold; `log` and `hold` are not yet accepted there. The WIT has one `store` resource, used by `map` and `register`; the other kinds will get resources of their own.
 
 The table is also in code, in the `ladder` module:
 
@@ -166,9 +165,9 @@ Code: [`blob`](../crates/noxerve-replication/src/blob.rs).
 
 A `blob` holds large immutable objects: files, images, archives. A blob never changes, so replicas never disagree about its contents; they only differ in which parts of it they hold.
 
-**Addressing.** A blob is cut into chunks of 1 MiB; a writer may choose a smaller size, and the last chunk may be shorter. Its **manifest** lists the blob's size, the chunk size and the BLAKE3 hash of every chunk. The blob's id is the BLAKE3 hash of the manifest, derived with the context `noxerve 2026 blob manifest`. A replica checks a manifest against the id, and every chunk against the manifest, before it stores them, so it never stores a byte it has not checked. Fixed-size chunks keep this simple: a chunk's offset follows from its index, and the manifest costs 32 bytes per MiB.
+**Addressing.** A blob is cut into chunks of 1 MiB; a writer may choose a smaller size, and the last chunk may be shorter. Its **chunk list** lists the blob's size, the chunk size and the BLAKE3 hash of every chunk. The blob's id is the BLAKE3 hash of the chunk list, derived with the context `noxerve 2026 blob manifest`. A replica checks a chunk list against the id, and every chunk against the chunk list, before it stores them, so it never stores a byte it has not checked. Fixed-size chunks keep this simple: a chunk's offset follows from its index, and the chunk list costs 32 bytes per MiB.
 
-**Replicas.** Placement picks the blob's replica set on its id, and the set is passed to the store as the blob's **sources**. Each replica runs a `BlobStore` over a `Storage`, which keeps manifests and chunks by hash (`MemoryStorage` keeps them in memory). For every item it knows whether it has it, wants it or is fetching it.
+**Replicas.** Placement picks the blob's replica set on its id, and the set is passed to the store as the blob's **sources**. Each replica runs a `BlobStore` over a `Storage`, which keeps chunk lists and chunks by hash (`MemoryStorage` keeps them in memory). For every item it knows whether it has it, wants it or is fetching it.
 
 **Pulling.** A replica asks for each missing item (`Get`) from one source at a time, with a limit on requests in flight, in all and per source. It prefers sources it has not yet asked for that item, then those with the fewest failures in a row, then the least busy. A request is **overdue** when its source has answered 4 requests sent after it, when the link to the source fails, when membership suspects the source, or, as a last resort, after 20 ticks of the store with no piece of the answer. An overdue request counts as a failure and goes to another source; a source that failed `f` times in a row is skipped for `2^f` ticks, up to 256. A source that answers `Missing`, or sends bytes that do not match the hash, is not asked for that item again until 16 other items arrived, the view changed, or, as a last resort, 50 ticks passed. The store reads no clock: the runtime library ticks it every 100 ms, and every wait is a count of ticks, answers or fetches. A corrupt item is dropped and reported. Every replica serves the items it holds, so replicas that finished early relieve the writer.
 
@@ -178,21 +177,21 @@ sequenceDiagram
     participant R as Replica
     participant S as Other replica
     Note over W: put: cuts the blob, stores and pins it
-    W->>R: Pin(id, holder, sources)
+    W->>R: Pin(id, pinner, sources)
     R-->>W: Pinned
     R->>W: Get(id)
-    W-->>R: Item(manifest)
-    Note over R: checks the manifest against the id
+    W-->>R: Item(chunk list)
+    Note over R: checks the chunk list against the id
     R->>W: Get(chunk 0)
     R->>S: Get(chunk 1)
     W-->>R: Item(chunk 0)
     S-->>R: Missing(chunk 1)
     R->>W: Get(chunk 1)
     W-->>R: Item(chunk 1)
-    Note over R: checks each chunk against the manifest
+    Note over R: checks each chunk against the chunk list
 ```
 
-**Pins and garbage collection.** A replica keeps a blob while a **holder** pins it. A holder is whatever references the blob, named by opaque bytes. It pins the blob on every replica of the set (`Pin`, confirmed with `Pinned`) and unpins it there when it drops the reference (`Unpin`, confirmed with `Unpinned`), resending until each replica confirms; both are idempotent. Once no holder pins a blob, the replica removes it after a grace period, counted in ticks of the store, with every chunk that no remaining blob uses: blobs with equal chunks share them. A pinned blob, and every chunk it uses, is never removed, and pinning a blob again within the grace period keeps it.
+**Pins and garbage collection.** A replica keeps a blob while a **pinner** pins it. A pinner is whatever references the blob, named by opaque bytes. It pins the blob on every replica of the set (`Pin`, confirmed with `Pinned`) and unpins it there when it drops the reference (`Unpin`, confirmed with `Unpinned`), resending until each replica confirms; both are idempotent. Once no pinner pins a blob, the replica removes it after a grace period, counted in ticks of the store, with every chunk that no remaining blob uses: blobs with equal chunks share them. A pinned blob, and every chunk it uses, is never removed, and pinning a blob again within the grace period keeps it.
 
 **Failures.** A blob stays readable while one replica that holds it is reachable: `f = n − 1`. Writing needs only the writer's own store; the other replicas pull in the background.
 
@@ -200,9 +199,9 @@ Messages (`BlobMessage`):
 
 | Message | Carries | Answer |
 |---|---|---|
-| `Pin` | blob id, manifest if known, holder, sources | `Pinned` |
-| `Unpin` | blob id, holder | `Unpinned` |
-| `Get` | a hash: a blob id for its manifest, or a chunk's hash | `Item`, or `Missing` |
+| `Pin` | blob id, chunk list if known, pinner, sources | `Pinned` |
+| `Unpin` | blob id, pinner | `Unpinned` |
+| `Get` | a hash: a blob id for its chunk list, or a chunk's hash | `Item`, or `Missing` |
 | `Item` | hash, bytes | none |
 | `Missing` | hash | none |
 
@@ -231,51 +230,51 @@ files.unpin(id)?;                       // removed everywhere after the grace pe
 | The program calls | Does |
 |---|---|
 | `put(bytes)`, `put_reader(reader)` | cuts the bytes into chunks as they come, one chunk in memory at a time, stores them here, pins the blob for this worker here and on its replica set, and returns its `BlobId` |
-| `get(id)` | waits for the manifest, then returns a reader of the chunks in order: from this worker's storage, or fetched from the replica set as they arrive; fails with `not-found` if nobody answers within the wait |
+| `get(id)` | waits for the chunk list, then returns a reader of the chunks in order: from this worker's storage, or fetched from the replica set as they arrive; fails with `not-found` if nobody answers within the wait |
 | `has(id)` | whether every chunk is stored on this worker |
-| `manifest(id)` | the manifest, if this worker knows it |
+| `manifest(id)` | the chunk list, if this worker knows it |
 | `pin(id)`, `unpin(id)` | pins or unpins the blob for this worker, here and on the replica set |
-| `pin_as(id, holder)`, `unpin_as(id, holder)` | the same, for a holder the program names, such as the record that references the blob |
+| `pin_as(id, holder)`, `unpin_as(id, holder)` | the same, for a pinner the program names, such as the record that references the blob |
 | `ids()` | the blobs this worker keeps: pinned here, read here, or within their grace period |
 | `replicas(id)` | the blob's replica set in the current view |
 | `corrupt()` | how many items arrived, or were found in storage, that did not match their hash |
 
 A `BlobId` prints as 64 hexadecimal digits and parses back from them.
 
-**Replica set.** The replica set of a blob is the `k` workers placement ranks first for its id, in the domain `<service>/state/<name>`, with `k` from the options, the manifest's `replicas`, or `[workers].replicas`. Every worker computes the same set without messages.
+**Replica set.** The replica set of a blob is the `k` workers placement ranks first for its id, in the domain `<service>/state/<name>`, with `k` from the options, the package manifest's `replicas`, or `[workers].replicas`. Every worker computes the same set without messages.
 
-**Writes.** A write needs only the writer: `put` returns once every chunk and the manifest are stored on the writer. The writer then pins the blob on every member of the replica set (`Pin`, with the manifest when it is at most 256 KiB), and they pull the chunks from the writer and from each other. The writer keeps its copy as long as it pins the blob.
+**Writes.** A write needs only the writer: `put` returns once every chunk and the chunk list are stored on the writer. The writer then pins the blob on every worker of the replica set (`Pin`, with the chunk list when it is at most 256 KiB), and they pull the chunks from the writer and from each other. The writer keeps its copy as long as it pins the blob.
 
-**Holders.** The worker that pins a blob, for itself or for a named holder, keeps the pin on the blob's current replica set: every 10 ticks of the store, and whenever the view changes, it sends `Pin` to the members of the set that have not confirmed it in the current view. So a worker that joins the set later is pinned and pulls the blob. When the worker unpins, it sends `Unpin` to every worker it pinned the blob on, and resends until each one confirms. Each worker also adds the members of the current replica set to the sources of every blob it keeps, so that a replica pulls what it lacks from whoever holds it now.
+**Pinners.** The worker that pins a blob, for itself or for a named pinner, keeps the pin on the blob's current replica set: every 10 ticks of the store, and whenever the view changes, it sends `Pin` to the workers of the set that have not confirmed it in the current view. So a worker that joins the set later is pinned and pulls the blob. When the worker unpins, it sends `Unpin` to every worker it pinned the blob on, and resends until each one confirms. Each worker also adds the workers of the current replica set to the sources of every blob it keeps, so that a replica pulls what it lacks from whoever holds it now.
 
-**Reads.** `get` pins the blob on the reading worker for the length of the read, under a holder of its own, with the replica set and the next two workers in the ranking as sources: they held the blob before the view changed. The store fetches the chunks it lacks roughly in order, so the reader can start with the first ones. After the read, what it fetched stays for the grace period, as a cache. A chunk is checked against its hash when it arrives and again when it is read from storage; one that fails is dropped and fetched again.
+**Reads.** `get` pins the blob on the reading worker for the length of the read, under a pinner of its own, with the replica set and the next two workers in the ranking as sources: they held the blob before the view changed. The store fetches the chunks it lacks roughly in order, so the reader can start with the first ones. After the read, what it fetched stays for the grace period, as a cache. A chunk is checked against its hash when it arrives and again when it is read from storage; one that fails is dropped and fetched again.
 
 **Large items on a link.** An item is sent as pieces of at most 64 KiB, on the link's bulk queue. The link sends a piece only when no other frame waits, so a call waits for at most one piece. A request's counts start again with every piece that arrives, so a large item on a slow link is not taken for a lost one. A worker answers `missing` rather than queue more than 32 MiB of items on one link. On a relayed link, pieces also wait while the direct link to the first relay has more than 256 KiB queued, so that the relay link's other traffic does not wait behind them.
 
-**Garbage collection.** Once no holder pins a blob on a worker, the worker removes it after the grace period (10 minutes by default, 6000 ticks of the store), with every chunk no remaining blob uses. A collection never runs while a write is storing chunks it has not pinned yet.
+**Garbage collection.** Once no pinner pins a blob on a worker, the worker removes it after the grace period (10 minutes by default, 6000 ticks of the store), with every chunk no remaining blob uses. A collection never runs while a write is storing chunks it has not pinned yet.
 
-**Storage.** With a data directory, the chunks and manifests of the object `name` are files in `blobs/<name in hex>/items/<first byte of the hash in hex>/<hash in hex>`, and each blob's pins are in `blobs/<name in hex>/pins/<blob id in hex>`: the holders that pin it here, its sources, and the pins this worker made with the workers they went to. Every file is written to a temporary file, synced and renamed, and a pin is stored before it is confirmed. A worker that starts again reads its pins back, gives the blobs that were within their grace period a new one, pulls what its pinned blobs lack, and removes the items no blob it keeps uses, such as the chunks of a write that did not finish and copies kept for reads. Without a data directory, everything lives in memory.
+**Storage.** With a data directory, the chunks and chunk lists of the object `name` are files in `blobs/<name in hex>/items/<first byte of the hash in hex>/<hash in hex>`, and each blob's pins are in `blobs/<name in hex>/pins/<blob id in hex>`: the pinners that pin it here, its sources, and the pins this worker made with the workers they went to. Every file is written to a temporary file, synced and renamed, and a pin is stored before it is confirmed. A worker that starts again reads its pins back, gives the blobs that were within their grace period a new one, pulls what its pinned blobs lack, and removes the items no blob it keeps uses, such as the chunks of a write that did not finish and copies kept for reads. Without a data directory, everything lives in memory.
 
 ```mermaid
 sequenceDiagram
     participant W as Writer
     participant R as Replica
     participant C as Reader
-    Note over W: put: stores the chunks, then the manifest, and pins the blob
-    W->>R: Pin(id, manifest, holder, sources)
+    Note over W: put: stores the chunks, then the chunk list, and pins the blob
+    W->>R: Pin(id, chunk list, pinner, sources)
     R-->>W: Pinned
     R->>W: Get(chunk 0), Get(chunk 1)
     W-->>R: Item pieces, on the bulk queue
-    C->>R: Get(manifest)
+    C->>R: Get(chunk list)
     R-->>C: Item pieces
     C->>R: Get(chunk 0)
     C->>W: Get(chunk 1)
     Note over C: checks every chunk, hands them over in order
 ```
 
-**How `blob` is tested.** Unit tests cover manifests (round trip, malformed ones, a manifest that does not match the id), 1 MiB chunks, corrupt chunks, missing and silent sources, requests overtaken by later answers, unreachable sources, lacking sources asked again after other fetches or a view change, and the grace period. A property test (proptest, 256 cases) runs random puts, pins, unpins, ticks and collections over six blobs that share chunks, against a model: a pinned blob is never collected and stays readable, a blob nobody has pinned for the grace period is collected, and nothing stays stored that no kept blob uses. A deterministic simulation (40 seeded runs, 3 or 5 replicas, 8 blobs of up to 12 chunks of 4 KiB, every second one sharing the chunks of the one before) writes blobs and pins them on every replica, half of the pins without the manifest. For 20 s it loses 15% of messages, duplicates 3%, delays them 1 to 20 ms or, for 3% of them, up to 400 ms, cuts replicas off for 0.2 to 3 s, and one replica corrupts 30% of the chunks it serves. After the network heals, every replica must hold every blob byte for byte. Then holders unpin half the blobs; after the grace period exactly those are gone, and the chunks they shared with the others are not. Garbage is collected throughout, and every collection is checked to remove nothing a pinned blob uses.
+**How `blob` is tested.** Unit tests cover chunk lists (round trip, malformed ones, a chunk list that does not match the id), 1 MiB chunks, corrupt chunks, missing and silent sources, requests overtaken by later answers, unreachable sources, lacking sources asked again after other fetches or a view change, and the grace period. A property test (proptest, 256 cases) runs random puts, pins, unpins, ticks and collections over six blobs that share chunks, against a model: a pinned blob is never collected and stays readable, a blob nobody has pinned for the grace period is collected, and nothing stays stored that no kept blob uses. A deterministic simulation (40 seeded runs, 3 or 5 replicas, 8 blobs of up to 12 chunks of 4 KiB, every second one sharing the chunks of the one before) writes blobs and pins them on every replica, half of the pins without the chunk list. For 20 s it loses 15% of messages, duplicates 3%, delays them 1 to 20 ms or, for 3% of them, up to 400 ms, cuts replicas off for 0.2 to 3 s, and one replica corrupts 30% of the chunks it serves. After the partitions heal, every replica must hold every blob byte for byte. Then pinners unpin half the blobs; after the grace period exactly those are gone, and the chunks they shared with the others are not. Garbage is collected throughout, and every collection is checked to remove nothing a pinned blob uses.
 
-Between workers, in one process (`crates/noxerve-runtime/tests/blob.rs`): three workers with data directories, one writes a 5 MiB blob, another reads it, the writer stops, and the third reads it from the replica set; a worker that joins after the write is pinned and pulls the blob without reading it; a chunk damaged on a replica's disk is found by its hash when it is read, fetched again from the writer and stored again; a blob pinned by a second holder stays when the writer unpins it, an unpinned blob is removed everywhere after the grace period, and a chunk it shares with a kept blob stays; a worker restarted with its data directory still holds its pinned blobs and gives an unpinned one a new grace period. A unit test sends a blob through a relay, and another checks that a frame waits behind at most a few pieces of a large item.
+Between workers, in one process (`crates/noxerve-runtime/tests/blob.rs`): three workers with data directories, one writes a 5 MiB blob, another reads it, the writer stops, and the third reads it from the replica set; a worker that joins after the write is pinned and pulls the blob without reading it; a chunk damaged on a replica's disk is found by its hash when it is read, fetched again from the writer and stored again; a blob pinned by a second pinner stays when the writer unpins it, an unpinned blob is removed everywhere after the grace period, and a chunk it shares with a kept blob stays; a worker restarted with its data directory still holds its pinned blobs and gives an unpinned one a new grace period. A unit test sends a blob through a relay, and another checks that a frame waits behind at most a few pieces of a large item.
 
 ## Watching state
 
@@ -283,7 +282,7 @@ Code: [`watch`](../crates/noxerve-replication/src/watch.rs) (what a replica serv
 
 A **watch** is a stream of the changes to part of a state object. It is a read-only replica of a **projection** of the state: for a `map`, the entries whose keys start with a prefix (all of them, with an empty prefix). The watcher keeps its own copy of the projection and a **cursor**, asks a replica of the state to serve it, and merges what the replica sends into its copy. A service declares what it watches and from which cursor; the runtime library picks the replica that serves it.
 
-**What travels is a lattice delta.** A replica sends a watcher entries of the state itself, never counts or operations, so repeating, losing, batching or reordering them cannot corrupt the watcher's copy. The watcher reports a change only when an entry strictly changes its copy: an entry it already holds, or one that loses to what it holds, is absorbed and reported as nothing. This is the same rule replicas use among themselves: **merge reports exactly what inflated the state** (runtime primitive [R1](foundations.md#r1-merge)). The watch itself is a service primitive ([primitives.md](primitives.md#shared-state)).
+**What travels is a lattice delta.** A replica sends a watcher entries of the state itself, never counts or operations, so repeating, losing, batching or reordering them cannot corrupt the watcher's copy. The watcher reports a change only when an entry strictly changes its copy: an entry it already holds, or one that loses to what it holds, is absorbed and reported as nothing. This is the same rule replicas use among themselves: **merge reports exactly what inflated the state** (runtime primitive [R1](foundations.md#r1-merge)). The watch itself is a service primitive ([primitives.md](primitives.md#state)).
 
 **Delivery is at least once, applied idempotently.** A replica answers the watcher's cursor with what the watcher lacks above it, marked **synced**: once it is applied, the watcher holds everything the replica held of the projection when it answered. Synced never means every replica's writes, which no replica can know without asking every other. After that, the replica passes on every entry that strictly changes its own copy, as it changes. The watcher sends its cursor again once per round of its own loop (every second by default), which keeps the watch served and repairs anything lost.
 
@@ -423,13 +422,13 @@ sequenceDiagram
     Note over C: increment returns (5, 10, 7)
 ```
 
-**Replicas that lose their state.** A replica stores its epoch, ballot and promise and the recoveries it recorded before the reply that follows from a change. One that restarts with them goes on at once. One that lost them answers `recovering` until it has read enough other replicas that every quorum includes one of them (with majorities, a majority of the whole set), and takes the epoch accepted under the largest ballot and the largest promise among them. It marks that epoch as adopted, and says so in its answers until it accepts an epoch itself: before it lost its state, it may have promised a larger ballot that it had accepted nothing, so an operation does not count an adopted epoch among the answers that show a write quorum holds it. Each replica it reads records the incarnation it recovered in, and every reply names the replica's incarnation and the recoveries it recorded. An operation drops an answer from an incarnation older than a recovery it learns of: that answer may have counted for a store the recovery did not see. So an epoch stored on a quorum stays on a quorum as long as fewer than a quorum of replicas lose their state at once. In the runtime library, a worker with a data directory never loses its counters; a worker without one recovers each counter replica before it answers for it if the join answer listed it as a member already, and otherwise starts at zero.
+**Replicas that lose their state.** A replica stores its epoch, ballot and promise and the recoveries it recorded before the reply that follows from a change. One that restarts with them goes on at once. One that lost them answers `recovering` until it has read enough other replicas that every quorum includes one of them (with majorities, a majority of the whole set), and takes the epoch accepted under the largest ballot and the largest promise among them. It marks that epoch as adopted, and says so in its answers until it accepts an epoch itself: before it lost its state, it may have promised a larger ballot that it had accepted nothing, so an operation does not count an adopted epoch among the answers that show a write quorum holds it. Each replica it reads records the incarnation it recovered in, and every reply names the replica's incarnation and the recoveries it recorded. An operation drops an answer from an incarnation older than a recovery it learns of: that answer may have counted for a store the recovery did not see. So an epoch stored on a quorum stays on a quorum as long as fewer than a quorum of replicas lose their state at once. In the runtime library, a worker with a data directory never loses its counters; a worker without one recovers each counter replica before it answers for it if the join answer listed it as a worker already, and otherwise starts at zero.
 
 ## `hold`: leaderless quorum
 
 Code: [`hold`](../crates/noxerve-replication/src/hold.rs).
 
-A `hold` grants **epochs**, each to at most one member, its **holder**, which acts for the group under that epoch. A majority of a fixed set of **voters** grants it; the members that may have it are **candidates**. There is no leader among the voters, and a candidate needs no other candidate's help. No clock decides anything: a member's only notion of time is its own **round**, which paces its own loop and is never sent or compared.
+A `hold` grants **epochs**, each to at most one worker, its **holder**, which acts for the group under that epoch. A majority of a fixed set of **voters** grants it; the workers that may have it are **candidates**. There is no leader among the voters, and a candidate needs no other candidate's help. No clock decides anything: a worker's only notion of time is its own **round**, which paces its own loop and is never sent or compared.
 
 **Authority is the epoch.** A grant names a new epoch, carried as the `Stamp` `(epoch, 0)`, which the runtime library's API calls a `Token`. A voter grants only an epoch newer than every epoch it has granted, and stores it before it answers, so the voters keep an epoch counter, and since two majorities share a voter:
 
@@ -437,7 +436,7 @@ A `hold` grants **epochs**, each to at most one member, its **holder**, which ac
 - each epoch has at most one holder;
 - each fenced sink takes effects in epoch order, and never takes an older epoch after a newer one.
 
-These hold under any pace, pause, loss or clock step. Nothing here claims that two members never act at the same instant: a holder that pauses may act once more after a newer holder began, and only the sink's fence stops that effect. A hold without fenced sinks orders its holders; it does not exclude them in real time.
+These hold under any pace, pause, loss or clock step. Nothing here claims that two workers never act at the same instant: a holder that pauses may act once more after a newer holder began, and only the sink's fence stops that effect. A hold without fenced sinks orders its holders; it does not exclude them in real time.
 
 **Succession.** Candidates are ordered by placement (`succession`, a rendezvous ranking of the view). A candidate of rank `r` waits `r × step` of its own rounds before each attempt, so the preferred live candidate usually asks first and wins without a race. When an earlier candidate comes back while a later one has the hold, the voters' refusals name the holder; the earlier candidate tells the holder it is back (`Back`), and the holder hands the hold over to it.
 
@@ -445,7 +444,7 @@ These hold under any pace, pause, loss or clock step. Nothing here claims that t
 
 - the epoch is newer than every epoch it has granted;
 - the candidate's state version is not behind its own;
-- no other member's hold is reserved with it for that epoch: a reservation binds only the epoch after the one released, and an epoch past it shows that the next one was asked for elsewhere;
+- no other worker's hold is reserved with it for that epoch: a reservation binds only the epoch after the one released, and an epoch past it shows that the next one was asked for elsewhere;
 - the holder it last granted to has released, or its **lifetime** is over: the voter's membership declared that worker dead, or the voter has heard from a newer start of it (a newer incarnation). A worker that is only suspected is still alive.
 
 A voter that grants stores the new epoch, the holder and its incarnation before the reply leaves.
@@ -540,13 +539,13 @@ while let Some(epoch) = hold.held() {
 | `release()` | stops contending, gives up an attempt under way, stops acting and releases the hold; the next contender is granted the next epoch at once |
 | `handover(worker)` | stops acting and reserves the hold for `worker`, which takes it at once and contends from then on |
 
-`Lost` says why: `Superseded` (a newer epoch), `Behind` (a newer state version), `Suspected` (this worker's lifetime was suspected; it asks again), `Unconfirmed` (no confirm for `stop_after` rounds), `Released`, `HandedOver`, or `Stopped` (the worker stops). `SinkFence` is exported next to them, for the programs that receive a holder's effects. The holder announces its epoch to every other member in a `holder` frame; a receiver that holds an older epoch stops.
+`Lost` says why: `Superseded` (a newer epoch), `Behind` (a newer state version), `Suspected` (this worker's lifetime was suspected; it asks again), `Unconfirmed` (no confirm for `stop_after` rounds), `Released`, `HandedOver`, or `Stopped` (the worker stops). `SinkFence` is exported next to them, for the programs that receive a holder's effects. The holder announces its epoch to every other worker in a `holder` frame; a receiver that holds an older epoch stops.
 
 **Ranks.** A candidate's rank is its position in `succession` over the live view, keyed by the hold's name. When the view changes, an idle candidate takes its new rank.
 
 **The voter set is pinned.** The voters are the first `k` workers of the succession order, with `k` from the options or, by default, `min(5, n)` made odd for a view of `n` workers. Once chosen, the set no longer follows the view. Views are local: two workers that see different views, for example the two sides of a partition, would compute voter sets whose majorities need not overlap, and each side could grant the hold. A pinned set keeps every grant within one set of voters, so any two majorities share a voter.
 
-- The first worker that contends and knows no pinned set chooses one from its view. It waits until its view holds the members its join answer listed, and at least `k` workers when the options set `k`.
+- The first worker that contends and knows no pinned set chooses one from its view. It waits until its view holds the workers its join answer listed, and at least `k` workers when the options set `k`.
 - Every request carries the candidate's voter set. A voter pins the set of the first grant it accepts and stores it with its durable state. It answers a request that names another set with its own, and the candidate uses that one.
 - Every worker advertises the set it is pinned to in its membership metadata (`hold.<name>`), so that a worker that joins later uses the pinned set instead of choosing one.
 
@@ -655,7 +654,7 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 - **`hold`:** unit tests for every rule above, driven by rounds alone: a candidate waits its rank in rounds, a holder keeps the hold until it lets go or is declared dead, a holder cut off from the voters stops after its rounds, a voter grants another candidate only after a release, a death or a new lifetime, a vote changes nothing until it is stored, any stored token, whatever its sequence, yields the next epoch, a voter that missed the grant takes the confirm as the grant, and a holder ignores a refusal of its own older confirm. A property test sends a voter random pre-votes, grants, confirms, releases and verdicts, with restarts in between, and checks that it never grants one token twice, never lowers its token or version, changes nothing on a pre-vote or before it stores, and grants over a holder that has not let go only once that holder's lifetime is over or the hold is reserved for the asker. The hold is also model checked, and runs with `register` on a seeded simulation bus with adversarial pacing that requires progress once a majority heals (see [foundations.md](foundations.md#how-the-laws-are-tested)).
 - **Hold voters' stored state:** a voter whose write fails changes nothing and answers nothing; a slow write holds its answer and the voter's next decision, but no async thread; a voter without storage answers `recovering`; a stored state that does not say whether its holder released is read as released.
 - **`hold` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the epochs it sees never go down and that each token belongs to one worker; the first-ranked worker ends with the hold; an attempt the voters refuse while the holder keeps the hold is granted the next epoch as soon as the holder releases it; a handover gives the hold to the named worker, which was not contending; a holder whose worker stops is replaced once membership declares it gone; a holder that observes a newer epoch stops. Workers restarted with their data directories keep their pinned set and grant at once, a newer epoch than any before; workers without one answer `recovering`. No test bounds how long anything takes. `examples/hold` runs three processes, kills the holder, and checks from what they print that a new holder appears under a newer epoch, that each epoch has one holder, and that each process holds ever newer epochs.
-- **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; for `map` and `log`, the optimal delta brings its base up to the join, is minimal, and is empty between equal states, merge returns exactly the entries that inflated the state so that a duplicate delivery returns nothing, a `map` delta needs no base, and a `log` entry is folded only on its base; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, Lamport clocks grow strictly, `map` tags are unique per writer and incarnation and causally later writes win, and `freshest` is invariant under permutation; the epoch counter's six laws hold over seeded runs with loss, duplication, restarts that keep or lose state, and partitions; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
+- **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; for `map` and `log`, the optimal delta brings its base up to the join, is minimal, and is empty between equal states, merge returns exactly the entries that inflated the state so that a duplicate delivery returns nothing, a `map` delta needs no base, and a `log` entry is folded only on its base; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, Lamport counters grow strictly, `map` tags are unique per writer and incarnation and causally later writes win, and `freshest` is invariant under permutation; the epoch counter's six laws hold over seeded runs with loss, duplication, restarts that keep or lose state, and partitions; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale epochs and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients doing reads, writes and compare-and-sets, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers with compare-and-set (a Wing and Gong search), where an operation that failed may or may not have taken effect. With a majority down, no operation completes. `spec/vectors/register.json` fixes a replica's answers.
 - **Epoch counter:** a Stateright model in `noxerve-check` runs three replicas and two or three clients, exploring every order of the requests of small runs and longer ones by random walks, with lost requests and replies, duplicates, restarts, and a replica that loses its state and recovers, and checks the counter's laws on every history; it finds the planted bugs: an answer lost in a recovery that still counts, a replica that answers from nothing, and an epoch adopted in a recovery that counts as held. The simulation bus runs counters next to holds and registers. `spec/vectors/epoch.json` fixes a replica's answers.
 
@@ -663,17 +662,17 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 
 - **Running `log` in the runtime library:** carrying its messages between workers, compaction rounds, and storing each writer's log and clock.
 - **`blob` in the WIT:** a resource with streams for writes and reads, for hosted components.
-- **Moving a blob whose holders' workers are all gone:** such a blob stays on the replicas that pinned it, and reads find it there and on the next workers in the ranking; nothing pins it on workers that join its replica set later.
+- **Moving a blob whose pinners' workers are all gone:** such a blob stays on the replicas that pinned it, and reads find it there and on the next workers in the ranking; nothing pins it on workers that join its replica set later.
 - **Watches, next steps:** per-writer dots `(writer, sequence)` on every `map` write and a causal context (a version vector plus the dots past its gaps) carried in deltas and anti-entropy, so that a `map` cursor becomes a version vector and a resume sends exactly the entries the cursor lacks; `Stable` for a `map`, over a replica set agreed in a quorum register, which also allows dropping tombstones once every replica holds them, with a reset for a watcher below that horizon; `log` and `register` watches between workers; a retention mark that a `log` watcher holds on its serving replica with a hold-bounded lifetime, taken by the compaction holder as one more lower bound for the cut; watches of derived views, for a feed over the whole of a large map; handlers that receive net changes (a value replaced comes as the old value out and the new one in), and watches in the WIT and the SDK.
 - **Moving a hold's voter set:** today the set stays pinned while workers come and go. Moving it safely needs the old set's majority to hand over to the new one, for example through the holder, which already acts alone.
 - **`log` and `hold` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
 - **Compaction without every replica:** today a compaction round waits for every replica of the log, so one unreachable replica pauses compaction (never appends).
 - **Content-defined chunks for `blob`,** so an edited file shares most chunks with its previous version.
 - **Bounded memory in the `SinkFence`:** today it keeps every effect id it has taken.
-- **Rung 4, leaderless consensus,** for `lock` and `queue`. A leaderless protocol (EPaxos or CASPaxos are candidates) lets any replica propose. A replica that recently succeeded may skip a round as a speed-up, but no replica is required. Every lock grant carries a fencing token: an epoch that increases with each grant. A resource refuses a request whose token is older than one it has already seen, so a holder that was paused and lost its lock cannot act on it.
+- **Rung 4, leaderless consensus,** for `queue`. A leaderless protocol (EPaxos or CASPaxos are candidates) lets any replica propose. A replica that recently succeeded may skip a round as a speed-up, but no replica is required. Every item taken carries an epoch, and a resource refuses a request whose epoch is older than one it has already taken.
 - **`counter` and `set`,** coordination-free like `map`.
 - **Moving a register or a hold to a new replica set** when the view changes, with its value carried over; today the replica set and the hold's voters are fixed, and the epoch only fences clients and orders tokens.
 - **Finer digests for large maps:** a tree of buckets, so a sync sends only the entries that differ.
 - **The protocol specification,** which fixes the messages above.
 
-References: Gifford's weighted voting (1979), leases (Gray and Cheriton, 1989), pre-vote (Ongaro, 2014), ABD (Attiya, Bar-Noy and Dolev, 1995), linearizability checking (Wing and Gong, 1993; Lowe, 2017), CRDTs (Shapiro et al., 2011), delta-state CRDTs (Almeida, Shoker and Baquero, 2018), Dynamo anti-entropy (2007), EPaxos (2013), CASPaxos (2018), fencing tokens (Kleppmann, 2016).
+References: Gifford's weighted voting (1979), leases (Gray and Cheriton, 1989), pre-vote (Ongaro, 2014), ABD (Attiya, Bar-Noy and Dolev, 1995), linearizability checking (Wing and Gong, 1993; Lowe, 2017), CRDTs (Shapiro et al., 2011), delta-state CRDTs (Almeida, Shoker and Baquero, 2018), Dynamo anti-entropy (2007), EPaxos (2013), CASPaxos (2018), fencing (Kleppmann, 2016).

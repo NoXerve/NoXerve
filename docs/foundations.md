@@ -2,11 +2,276 @@
 
 Status: design, partly built. Each runtime primitive below says what exists in the code and which law tests exist. Parts marked (planned) are not built, and law tests listed as planned do not exist yet.
 
-This document is for implementers of the protocol and the runtime library. It states the **runtime primitives**: the algebraic objects the protocol and the runtime library are built from, each with the laws it obeys and the test that checks each law. Services never use runtime primitives directly. They use the **service primitives** in [primitives.md](primitives.md), which are built from these.
+This document is for implementers of the protocol and the runtime library. It begins with the **ontology**: every concept NoXerve uses is one of the mathematical objects defined there, or is built from them, with its laws. Then come the **runtime primitives**, the objects the protocol and the runtime library are built from, each with the laws it obeys and the test that checks each law. Services never use runtime primitives directly. They use the **service primitives** in [primitives.md](primitives.md), which are built from these. [concepts.md](concepts.md) is the glossary: it says each concept below in plain words and links back here.
 
 The laws here are what make NoXerve's second [design principle](README.md#design-principles) hold: **parallel by default, coordinated only where correctness requires it.** Each law lets the runtime library change how an operation runs without changing its result; where no law allows a change, the runtime library does not make it.
 
-## Terms
+## Ontology
+
+The ontology is stated in the language of category theory. Each definition is one statement with its symbol, followed by its unfolding in elementary terms, so that every law can be checked by a property test; the test is named after the law. A law whose test does not exist yet says so.
+
+### 0. Conventions
+
+- **Thin categories.** A preorder (X, ≤) is a category with at most one arrow x → y, present exactly when x ≤ y. A monotone map is a functor between such categories. In a thin category, the coproduct of x and y is their join x ⊔ y, the product is their meet x ⊓ y, an initial object is a least element ⊥, a terminal object is a greatest element ⊤, and the colimit of a diagram is the join of its objects. Every isomorphism in a partial order is an identity, so a colimit that exists is unique.
+- **Subobjects.** In the category of sets, a subobject of a set X is a subset S ⊆ X, the pullback of two subobjects of X is their intersection, and the initial object is ∅.
+- **Enriched categories.** For an ordered monoid V = (V, ≼, ⊗, I), a V-category X has a hom-object X(x, y) ∈ V for every pair, with I ≼ X(x, x) and X(x, y) ⊗ X(y, z) ≼ X(x, z). Two choices of V matter here: V₊ = ([0, ∞], ≥, +, 0) and V_max = ([0, ∞], ≥, max, 0). A V-functor f: X → Y satisfies X(x, x′) ≼ Y(fx, fx′); for V₊ and V_max that means Y(fx, fx′) ≤ X(x, x′): f does not expand distances.
+- **Notation.** ⊕ is a combining operation and e its identity; ⊔ is a join and ⊥ the least element; f ∘ g is composition; a · b runs a, then b; a ‖ b runs a and b at once; ⊗ is the monoidal product of section 11.
+
+### 1. Processes and cost
+
+**Definition.** The processes form a finite set P, totally ordered by id, and the communication cost is a symmetric dissimilarity d: P × P → [0, ∞], with d(p, p) = 0 and d(p, q) = d(q, p); when it also satisfies the triangle inequality, (P, d) is a symmetric V₊-category.
+
+**Unfolding.** d(p, q) is the cost of a message from p to q, and an infinite cost means no route. Two distinct processes may be at cost 0, and nothing below needs the triangle inequality. A map f: (P, d) → (Q, d′) is a morphism when it does not expand costs: d′(fp, fq) ≤ d(p, q).
+
+A **process** is one operating-system process that implements the protocol: a worker or a client (section 4). P is everything one operator runs.
+
+- **The node convention.** d(p, q) = 0 exactly when p and q run on the same machine, which the operating system tells; for p and q on different machines, d(p, q) = D(node(p), node(q)), a matrix over machines with values in ℕ ∪ {∞}, so all arithmetic is exact.
+- **Declared cost.** An operator states that machines are in one place by giving each a path of places, such as `["asia", "taipei", "rack-3"]`; the declared cost between two paths of length k is k minus the length of their common prefix, which is already an ultrametric.
+- **The agreed cost** (planned). Declared and measured costs go into a replicated table, and every use on which correctness depends reads it only through a snapshot D_η taken at an epoch η of an epoch counter. Whatever the costs say, every process computes the same hierarchy from the same snapshot, so safety never depends on d, only performance: a cost that a clock measured may decide which processes are near, never what is correct. This is the zero-time rule applied to cost.
+
+**Laws.** d(p, p) = 0 and symmetry. Tests: planned, with the agreed cost.
+
+### 2. The hierarchy: clusters and nodes
+
+**Definition.** The hierarchy is the subdominant ultrametric u of d: the reflection of (P, d) into the full subcategory of symmetric V_max-categories, whose unit is the identity of points η: (P, d) → (P, u).
+
+**Unfolding.** u(p, q) is the least, over chains p = x₀, x₁, …, xₙ = q, of the largest step d(xᵢ₋₁, xᵢ): the minimax path cost, computed by single linkage over a minimum spanning tree whose ties are broken by id. It satisfies u(p, r) ≤ max(u(p, q), u(q, r)), u ≤ d, and every ultrametric v ≤ d satisfies v ≤ u, so u is the largest ultrametric below d. The universal property says that every map from (P, d) to an ultrametric space that does not expand costs factors uniquely through η. Small changes of d move u little: the largest difference between u and u′ is at most the largest difference between d and d′.
+
+**Definition.** A **cluster** is a ball B(p, r) = {q ∈ P : u(p, q) ≤ r} for some p ∈ P and r ∈ [0, ∞], and H is the set of clusters, a thin category under inclusion.
+
+**Unfolding.** In an ultrametric, every point of a ball is a centre of it, so two clusters are either disjoint or nested, and the clusters that contain a given one form a chain: (H, ⊆) is a rooted tree, with at most 2M − 1 clusters over M machines. Its terminal object is the **root cluster** P = B(p, ∞), everything one operator runs. The **height** h(C), the largest u between two elements of C, is a functor (H, ⊆) → ([0, ∞], ≤), and u(p, q) is the least height of a cluster that contains both p and q. For each radius r, the balls of radius r partition P, and r ↦ P/~_r is a functor from ([0, ∞], ≤) into the partitions of P ordered by refinement: the dendrogram. On a finite set, ultrametrics and dendrograms determine each other, so the hierarchy is the ultrametric and the tree at once. Two processes lie in different branches at height h when u(p, q) > h.
+
+**Definition.** A **node** is a cluster of height 0: node(p) = B(p, 0).
+
+**Unfolding.** Under the node convention, B(p, 0) is the set of processes on p's machine, under one operating system, and the nodes partition P. A node's **profile** (weight, features, amounts) is a function on nodes that placement reads (section 7). Every other grouping of nodes, a rack, a building, a city, is a cluster at some greater height; the hierarchy has no other named levels.
+
+**Laws.** u ≤ d, and u is the largest ultrametric below d; the strong triangle inequality; u and H are pure functions of D and the ids; every point of a cluster is its centre; two clusters are disjoint or nested; the balls of one radius partition P; B(p, 0) is p's node; for declared paths, u = d. Tests: planned, with the agreed cost. Today the runtime library knows three heights: the node, the cluster a node's profile states, and the root cluster.
+
+### 3. Scopes
+
+**Definition.** The **scope** of radius r around a caller p is the cluster B(p, r), and r ↦ B(p, r) is a functor ([0, ∞], ≤) → (H, ⊆).
+
+**Unfolding.** A scope contains its caller and grows with its radius. Because every point of a ball is its centre, every caller inside a scope sees the same scope: q ∈ B(p, r) implies B(q, r) = B(p, r), so two scopes never partly overlap. A primitive at scope r around p acts on G ∩ B(p, r), the workers of its group G (section 4) inside the scope. Three radii mean the same whatever the unit of d: 0, the caller's node; cover(k), the least r with |G ∩ B(p, r)| ≥ k, the smallest cluster around p that holds k workers of G; and ∞, the root cluster, so all of G. Scoped primitives are planned; today every primitive acts at the root scope, except that a per-node service acts at scope 0.
+
+**Laws.** p ∈ B(p, r); r ≤ r′ implies B(p, r) ⊆ B(p, r′); callers in one scope agree on it; cover(k) grows with k, holds at least k workers whenever |G| ≥ k, and no smaller cluster around p does. Tests: planned.
+
+### 4. Groups, workers and clients
+
+**Definition.** The **group** of a service s is a subobject G_s ↪ P, and the groups of two services are disjoint.
+
+**Unfolding.** G_s is the set of processes that run s's code and have admitted and joined each other. A **worker** is an element of a group: one process, one service. A **client** is a process in no group that calls workers. The restriction of a group to a scope, G ∩ B(p, r), is the pullback of G ↪ P ↩ B(p, r).
+
+A **peer** of a process is the process at the other end of one of its links. Every process has a **peer key**, an Ed25519 key pair, and is named by the **peer ID** derived from it; a worker's **worker id** is derived from its peer ID ([protocol.md, section 2](protocol.md#2-identities)).
+
+### 5. Counters, epochs, incarnations and tags
+
+**Definition.** A **counter** is a strictly monotone functor c: (A, <) → (N, <) from a set of events A, ordered by happened-before or by real-time precedence, into a total order N, usually ℕ.
+
+**Unfolding.** If event a comes before event b, then c(a) < c(b). A counter's values are compared only by their order; no counter reads a clock, and none is converted into time.
+
+- **Lamport counter.** A worker's counter for its writes: one more at each write, and never below the largest counter it has merged. It is a counter for happened-before. Test: `lamport_counters_grow_strictly`.
+- **Incarnation.** For a worker id w, inc_w maps the starts of w's process, ordered in real time, into ℕ. With a data directory it is a counter (one more than the last start's); without one it is only injective, with overwhelming probability (64 random bits). Tests: `each_start_takes_one_more_than_the_last`, `without_a_directory_starts_differ` (unit tests in the runtime library).
+- **Epoch.** An element of a chain E, issued by a counter and read only through its order. An **epoch counter** ([R10](#r10-epoch-counter)) is a counter for the real-time order of its increments, held by a quorum; a worker's view epoch (section 6) is a counter of its own view changes; a trust set's revocation epoch and a revocation list's epoch are counters of their issuers' lists.
+- **Tag.** An element of a lexicographic product of chains that names one write, so a total order in which two writes never share a tag. A register tag is (epoch, sequence, writer, incarnation, operation); a `map` tag is (counter, writer, incarnation); a `log` key is (counter, writer, sequence). A **stamp** is the prefix (epoch, sequence), `Stamp` in code. Tests: `stamp_order_is_a_strict_total_order`, `register_tags_order_by_stamp_then_writer_incarnation_and_op`, `map_tags_are_unique_per_writer_and_incarnation`.
+- **Version vector.** A product of chains, one per writer, ordered and joined pointwise: a join-semilattice (section 9). `log` digests and watch cursors are version vectors.
+
+### 6. Membership and views
+
+**Definition.** The **membership** of a group is a join-semilattice (M, ⊔, ⊥) of records, one per worker id, each ordered by incarnation and then status; a worker's membership over time is a functor m: (ℕ, ≤) → (M, ≤), indexed by its view epoch e.
+
+**Unfolding.** Merging two copies of a membership keeps, for every worker id, the larger record, which is their join, so copies that received the same updates hold the same records in any order of delivery. A worker's own copy only grows, one view change after another. Suspicions are outside the lattice: they count accusers and wait, which no merge covers. Test: `member_list_is_independent_of_update_order`.
+
+**Definition.** The **view** of a worker at view epoch e is the pair (G_e, e), where G_e = V(m_e) is the set of workers whose record is alive or suspected.
+
+**Unfolding.** V is a function M → subsets of G, but it is not monotone: a worker that leaves or is declared dead drops out of later views. So e ↦ G_e is not a functor into sets and inclusions; two views of one worker are related by the span G_e ⊇ G_e ∩ G_e′ ⊆ G_e′ of the workers they share. View epochs are local: two workers whose views hold the same set of workers may have different epochs, so views are compared by their **digest**, a homomorphism from finite sets of workers under disjoint union to an XOR group. Test: `view_digest_is_a_homomorphism`.
+
+**Definition.** A worker's view is its **gossip view**. An **agreed view** (planned) is a pair (G_e, e) in which e is an epoch of an epoch counter (section 5) whose increments name the next set of workers, so that every worker that holds epoch e holds the same G_e.
+
+**Unfolding.** Gossip views may differ between workers for a while; agreed views never do, at the price of a quorum round per change, which is why they change only when correctness depends on the set: when a key's replica set or a hold's candidates must be the same for everyone (section 15). One membership per node, shared by every group on it, is planned; a group is then the fact of which processes serve which service.
+
+**Law (agreement).** A function of the view, f(G_e), is agreed by every worker that evaluates it at the same set of workers; workers whose gossip views differ may compute different answers, and section 7 bounds how many differ. A function of an agreed view is agreed by every worker that holds its epoch. This is the first instance of the rule in section 12: a computed answer is only as agreed as its inputs.
+
+### 7. Keys and rankings
+
+**Definition.** For a salt σ, a domain δ and a key k, the **ranking** is a natural transformation rank_{σ,δ,k}: 1 ⇒ Lin, where Lin is the presheaf on finite sets of worker ids and inclusions that sends a set S to its set of linear orders and an inclusion S′ ⊆ S to restriction, Lin(S) → Lin(S′).
+
+**Unfolding.** Naturality says that ranking S and then forgetting the workers outside S′ gives the ranking of S′: restricting the ranking equals ranking the restriction. Rendezvous hashing has this property because each worker's score, a keyed hash of (σ, δ, k, worker), depends on that worker alone. **Placement** takes a prefix: place(S, k, n) is the first min(n, |S|) workers of rank_k(S).
+
+A **key** is a byte string; a **domain** separates unrelated uses of keys (a service's calls, the replica sets of a state object); the **salt** is derived from the group's **seed**, so groups with different seeds rank differently. A **shard** is a block of the partition of the keys by their first-ranked worker.
+
+**Laws.**
+
+- **Naturality (minimal disruption).** For a worker m ∉ S, place(S ∪ {m}) ⊆ place(S) ∪ {m}; for m ∈ S outside place(S), place(S ∖ {m}) = place(S). A join or a leave moves only the keys that worker wins or loses. Tests: `place_is_a_prefix_of_the_full_ranking`, `removing_a_member_moves_only_its_keys`, `adding_a_member_moves_only_the_keys_it_wins`.
+- **A function of the set.** The ranking depends on S, never on the order S is listed in, and it lists distinct workers. Tests: `place_is_a_pure_function_of_the_view`, `place_returns_k_distinct_members`.
+- **Weighted ranking and needs.** Ranking nodes by weighted scores, after keeping only the nodes whose profile meets a service's needs, is natural too: the filter commutes with restriction, and each weighted score depends on one node. Tests: `place_on_is_independent_of_node_order`, `place_on_respects_needs`, `place_on_returns_no_duplicates`, `place_on_returns_k_distinct_when_k_is_at_most_eligible`, `place_on_adding_a_node_moves_only_the_keys_it_wins`.
+
+### 8. Replica sets and quorum systems
+
+**Definition.** The **replica set** of a key k at scope r around p is R = place(G_e ∩ B(p, r), k, n), a subobject of G ∩ B(p, r); today every replica set is taken at the root scope.
+
+**Definition.** A **quorum system** over a replica set R is a pair of families (Q_w, Q_r) of subobjects of R such that the pullback of any A ∈ Q_w with any B ∈ Q_w ∪ Q_r is not initial.
+
+**Unfolding.** Any two write quorums share a replica, and every read quorum shares a replica with every write quorum. With n replicas, write quorums of size w and read quorums of size r, that is 2w > n and r + w > n. Every quorum must also be attainable: 1 ≤ w ≤ n and 1 ≤ r ≤ n. Since R is a subobject of G ∩ B(p, r), so is every quorum: the quorums of a scoped primitive, such as a hold (section 10), lie in its scope.
+
+**Laws.** Intersection and attainability. Tests: `any_two_quorums_intersect`, `quorums_are_attainable`, `quorum_new_accepts_exactly_the_valid_configurations`, `majority_is_the_smallest_valid_quorum`. How many faulty replicas a quorum system tolerates, and of which kind, is in [section 15](#15-faults).
+
+### 9. State
+
+**Definition.** **Keyed state** is a function from keys to values, replicated on each key's replica set, that declares one of two semantics: `merge` or `linearizable` (planned as one declaration; today the kinds `map` and `register`).
+
+**Definition (`merge`).** The replicas of a mergeable value form a join-semilattice (S, ⊔, ⊥), a thin category in which ⊔ is the coproduct and ⊥ the initial object; a replica that has received the updates U holds the colimit ⊔U.
+
+**Unfolding.** Merge is associative, commutative and idempotent, with ⊥ as its identity, so the colimit of a set of updates does not depend on their order, grouping or repetition: replicas that received the same updates hold the same state. Convergence is the existence and uniqueness of that colimit. Every local update is inflationary, s ≤ u(s). Each kind is a semilattice:
+
+- `map`: per key, the tagged values (tag, value or tombstone) form a chain by tag, whose join is the maximum; the map is the product of these chains over all keys.
+- `log`: sets of entries under union.
+- `blob`: sets of chunks, addressed by their hash, under union.
+
+**Deltas.** A state that is the join of its join-irreducible parts (single entries, single chunks) has an optimal delta Δ(a, b), the parts of a not below b: Δ(a, b) ⊔ b = a ⊔ b, and every c with c ⊔ b = a ⊔ b lies above Δ(a, b).
+
+**Watches.** A **projection** is a join-preserving map π: S → S′, such as the entries of a `map` under a key prefix. A **watch** is a read-only replica of π(s), and its **cursor** is an element of S′, or a version vector, that only grows; the values a watch reports may be overwritten or removed.
+
+**Definition (`linearizable`).** Each replica holds a tagged value, so replicas again form a chain under the tag order; a history of operations, ordered by real-time precedence, is a thin category, and it is **linearizable** when it has a linearization: a functor into (ℕ, ≤) that is injective on objects and lists a legal sequence of the register.
+
+**Unfolding.** A linearization is a linear extension of real-time precedence in which every read returns the value of the latest write before it; failed operations may be counted as taken effect or not. Merging by the largest tag gives convergence, but not recency: a read must see the latest completed write. A register therefore runs every operation through a quorum system (section 8), and a read writes back what it read. This is why `linearizable` sits one rung above `merge` on the coordination ladder (section 12).
+
+**Laws.** The laws of [R1](#r1-merge) for `merge`; a linearizability check of every simulated history for `linearizable` ([R4](#r4-quorum-system)).
+
+### 10. Holds and fences
+
+**Definition.** A **hold** is an epoch counter (section 5) on a replica set within a scope, together with a partial function holder: E ⇀ G from its epochs to workers, so that each epoch has at most one holder.
+
+**Unfolding.** Acquiring a hold increments its epoch counter, and the increment names the holder; quorum intersection (section 8) gives each epoch one holder. A hold has no deadline: the holder's authority is its epoch, and it lasts until a newer epoch exists. The epoch carries the certificate of its grant, the signed votes of a quorum (planned, [section 15](#15-faults)). The hold is the one service primitive for acting alone; it is built today as the state kind `hold`, whose wire form and fencing are described in [replication.md](replication.md#hold-leaderless-quorum).
+
+**Definition.** A **fence** at a sink k is a functor ε: (A_k, ≤) → (E, ≤) from the effects the sink takes, in the order it takes them, to the epochs they carry, together with the set of effect ids it has taken.
+
+**Unfolding.** A sink takes an effect only if its epoch is at least the largest it has taken, and only once per effect id: it never takes an older epoch after a newer one. The fence's state, a pair (largest epoch, set of ids taken), is a join-semilattice under (max, ∪), and taking an effect is inflationary and idempotent. Every effect of a holder therefore factors through the epoch it was made under, and a former holder's late effect is refused.
+
+**Laws.** Tests: `sink_fence_refuses_stale_tokens`, `sink_fence_takes_each_key_at_most_once`, `sink_fence_is_idempotent_under_duplicate_delivery`.
+
+### 11. Calls
+
+**Definition.** Calls are the morphisms of a monoidal category whose objects are lists of WIT types, with sequential composition g ∘ f, parallel composition f ⊗ g (running at once), the empty list as unit, and a symmetry that swaps two parts.
+
+**Unfolding.** On pure functions this is a symmetric monoidal category: f ⊗ g and g ⊗ f agree up to the swap, and the interchange law (f ⊗ g) ∘ (f′ ⊗ g′) = (f ∘ f′) ⊗ (g ∘ g′) holds. Calls with effects satisfy interchange only as an inequality of behaviours, (a ‖ b) · (c ‖ d) ≤ (a · c) ‖ (b · d), and a · b ≤ a ‖ b: running parts one after another is always one of the behaviours of running them at once ([composition laws](#composition-laws)). A string diagram of effectful calls therefore stands for the set of schedules it allows.
+
+```mermaid
+flowchart LR
+    A(["A"]) --> f["f"]
+    B(["B"]) --> g["g"]
+    f -- "C" --> h["h"]
+    g -- "D" --> h
+    h --> E(["E"])
+```
+
+The diagram is h ∘ (f ⊗ g): f and g run at once on A and B, and h combines their results.
+
+**Definition.** A call's **target** is a selector, evaluated on the view at the caller's scope, that names the set T ⊆ G ∩ B(p, r) of workers it goes to: `worker(w)`, the named worker; `key(k)`, the first-ranked worker for k that is not overloaded; `any`, a worker chosen by load; `all`, every worker. Its **reply** is one value, none, or a stream. (Planned as one call; today the runtime library offers `call`, `call_key`, `call_any` and `broadcast`.)
+
+**Composites.**
+
+- A **task group** is a parallel composite f₁ ⊗ … ⊗ fₙ with one deadline, the meet of its parent's deadline and its own; no part outlives it ([R7](#r7-task-groups-partly-planned)).
+- A **gather** takes the n results of a task group as a bag, the quotient of Bⁿ by all permutations, because they arrive in any order; it names how many it needs (all, first, at least k).
+- A **reduction** of parts in a monoid (M, ⊕, e) is the unique monoid homomorphism List(A) → M that extends f: A → M, since lists are the free monoid. It factors through bags, the free commutative monoid, exactly when ⊕ is commutative, and through finite sets, the free join-semilattice, when ⊕ is also idempotent ([R2](#r2-reduction-planned)).
+- **Scatter-gather** is a reduction after a task group after a copy: reduce ∘ (f₁ ⊗ … ⊗ fₙ) ∘ copy.
+- A **pipeline** is composition in the Kleisli category of lists: each stage A → List(B) emits zero or more items for each item it reads.
+
+**Definition.** A function's **law** is its grade in the ordered monoid ({1, R, I, O}, ·, 1) with 1 ≤ R ≤ I ≤ O, and a function of grade g is an arrow A → T_g B of the graded monad T, so that law(g ∘ f) ≤ law(f) · law(g).
+
+**Unfolding.** R is `read-only`, I is `idempotent`, O is `once`, and 1 is a computation with no effect, the unit. Read-only functions are idempotent, and every function is a `once` function, so the grades order the classes by inclusion. Running f and then g has the grade in the row of f and the column of g:
+
+| f, then g | 1 | R | I | O |
+|---|---|---|---|---|
+| **1** | 1 | R | I | O |
+| **R** | R | R | O | O |
+| **I** | I | I | O | O |
+| **O** | O | O | O | O |
+
+A read followed by a write is not idempotent in general: reading a counter and writing one more is an increment, although each step is idempotent alone; nor are two idempotent writes when the second depends on what the first wrote. A write followed by reads is idempotent, because the write covers what the reads see. The SDK may lower R · I and I · I to I only when no write takes an argument derived from an earlier read of the same or an unknown service (planned). Today the SDK types each function's handle by its declared grade, and the callee's grade alone decides retries. Tests: the SDK's refusals of `.retry(..)` and `.hedge_after(..)` on a `once` handle (`retry_once`, `hedge_once` in `crates/noxerve-sdk/tests/ui`), and `the_callee_law_decides_retries`.
+
+### 12. Agreement
+
+**Definition.** The **coordination ladder** is the chain of rungs 1 < 2 < 3 < 4 (computed, coordination-free, leaderless quorum, leaderless consensus), ordered by what they cost, and an operation runs on the least rung at which its laws keep its result and its invariants correct.
+
+**Unfolding.** The rungs are defined in [When coordination is needed](#when-coordination-is-needed): a pure function of shared inputs; a join-semilattice merge; an overwrite whose reads must see the latest write, or one holder per epoch; an order agreed by a majority.
+
+**Law (a computed answer is only as agreed as its inputs).** A rung-1 answer f(x₁, …, xₙ) is agreed exactly as strongly as the weakest of its inputs: equal inputs give equal answers, and nothing more is promised. Placement over a view is a function of gossip, which is coordination-free, so it is only eventually agreed; results that depend on it are fenced by an epoch (section 10).
+
+### 13. Links, admission and permissions
+
+**Definition.** The **links** form a symmetric relation L ⊆ P × P, and a link carries a sequence of **frames**, byte strings delivered whole and in order; a **relayed link** is a path of at most three links whose two ends run one session through it.
+
+**Unfolding.** Two processes talk only over a link or a relayed link; the processes between the ends of a relayed link are **relays**, which pass bytes on and see neither content nor keys. A **partition** splits P into parts with no link or relayed link between them ([protocol.md, sections 3 and 4](protocol.md#3-frames)).
+
+**Definition.** A process's **admission** is a function adm_p: (peer ID, credential, detail) → {allow, deny(reason)}, asked once for every link.
+
+**Unfolding.** Each process decides for itself about every process that opens a link to it, with no agreement step; a group is the set of workers of one service that have admitted each other ([protocol.md, section 9.7](protocol.md#97-admission-and-joining)).
+
+**Definition.** A **caller credential** denotes a set of permitted calls, and attenuation is a map c ↦ c · b with perm(c · b) ⊆ perm(c); a **trust set** carries a revocation epoch per issuer, and a credential is valid while its epoch is at least that epoch.
+
+**Unfolding.** Any bearer can narrow a credential and none can widen it; raising a trust set's epoch revokes every older credential at once, and no clock is read. Tests: `attenuation_cannot_widen`, `attenuation_never_widens`, `raising_the_epoch_revokes`, `no_clock_is_read` ([`credential/tests/credentials.rs`](../crates/noxerve-credential/tests/credentials.rs)), and `spec/vectors/credentials.json`.
+
+**Definition.** A hosted service's **capabilities** are a subset of the permissions its host can grant, and the granted set is contained in the declared set; **kernel mode** is the grant of the kernel world, a superset of the user world of platform interfaces, made only when the package declares it and its host grants it.
+
+**Unfolding.** Everything undeclared is denied, and a component that imports a kernel interface without both the declaration and the grant does not start ([architecture.md](architecture.md#kernel-mode-and-user-mode)).
+
+### 14. Packages, interfaces and values
+
+**Definition.** A **package** is a tar stream with its manifest and component, named by its **digest**, the BLAKE3 hash of the stream; a **signature** is a publisher's signature over the digest, and a **revocation list** is a signed set of digests and keys numbered by an epoch.
+
+**Unfolding.** The same contents give the same digest, so a signature holds for every compression of them; a host takes a revocation list only if its epoch is larger than the newest it holds ([packages.md](packages.md)). Tests: `spec/vectors/pkg.json`, `spec/vectors/signing.json`.
+
+**Definition.** An **interface** is a set of typed functions and resources declared in WIT: objects and morphisms of the category of calls (section 11); a **session** is an instance of a resource, a value with state of its own whose methods are calls.
+
+**Definition.** A **value** is a NoxDataType payload, a CBOR data item together with a table of **callables**; a callable is a value that names a function of the worker that created it, so that any holder can call it.
+
+**Unfolding.** A callable always runs on the worker that created it; holding one is the permission to call it, as an object capability ([datatype.md](datatype.md)). Tests: `spec/vectors/datatype.json`.
+
+### 15. Faults
+
+**Definition.** A **run** assigns each process a sequence of steps, and a **fault class** is a set of sequences that a faulty process may take; the three classes form a chain Crash ⊆ Recovery ⊆ Byzantine, a thin category under inclusion.
+
+- **Crash.** A process follows the protocol until some step, and takes no step after it.
+- **Crash-recovery.** A process follows the protocol, may stop, and may start again from its durable state under a new incarnation (section 5). With **amnesia**, it starts again with part or all of that state lost; it then counts as faulty until it has recovered by reading a quorum (as the epoch counter's law 6 requires, [R10](#r10-epoch-counter)).
+- **Byzantine.** A process takes any sequence of steps at all, including messages the protocol never sends; it cannot sign with another process's key.
+
+**Unfolding.** Every crashed process is also a crash-recovery process that never starts again, and every crash-recovery process is also an arbitrary one, so the classes are nested. Tolerance is order-reversing: an object that tolerates a class tolerates every smaller one. A process outside every fault class is **correct**, or honest.
+
+**Definition.** A **quorum system** over the replicas (or voters) V of one object is an up-set Q of the subsets of V, equivalently a monotone map χ_Q: (𝒫(V), ⊆) → ({0 < 1}, ≤); its **fail-prone sets** are the down-set F_f = {F ⊆ V : |F| ≤ f}; and its **fault model** is the pair (Q, b) with a **liar bound** b ≤ f. It **tolerates** the model when:
+
+- **Meets (consistency).** For all A, B ∈ Q and every F ∈ F_b, the pullback A ∩ B is not a subobject of F: |A ∩ B| ≥ b + 1.
+- **Availability.** For every F ∈ F_f, some A ∈ Q is disjoint from F.
+
+**Unfolding.** A superset of a quorum is a quorum. The meet law says that two quorums share at least b + 1 replicas, so at least one that does not lie; availability says that the silence of f replicas always leaves a quorum. Section 8's read and write quorums are the case b = 0. A family of sets of processes that may fail together, closed under subsets, is a **fault structure**; the threshold structure F_f is one, and the failure of a whole cluster adds that cluster to it. With n replicas, quorums of size q and at most f faulty:
+
+| Fault model | Liar bound b | Meets | Least n | Quorum | Tolerates |
+|---|---|---|---|---|---|
+| A: crash and crash-recovery, signed (the default) | 0: liars are detected, not masked | at least 1 replica | 2f + 1 | majority, ⌊n/2⌋ + 1 | f < n/2 |
+| B: `byzantine` (declared, planned) | f | at least f + 1 replicas, so one honest | 3f + 1, on pairwise distinct nodes | ⌈(n + f + 1)/2⌉, 2f + 1 when n = 3f + 1 | f < n/3 |
+
+**The fault model.** NoXerve's quorums are majorities, so an object keeps its laws while fewer than half of its replicas, at most 49.999% of them, are faulty at once by crash or crash-recovery, amnesia included. A Byzantine worker is detected and evicted, not masked (planned):
+
+- **Statements.** Every replicated write (a delta, an append, a register write, a pin), every quorum answer (a read reply, an acknowledgement) and every vote (a grant, a promise, an acceptance, an epoch increment) is signed by the process that makes it, over its content, its object and the trust epoch it was made under. A correct process applies, counts or passes on no statement that does not verify, so a worker can write only as itself. Calls are not statements, and no reply to a call counts toward a quorum.
+- **Certificates.** A quorum of signed votes or acknowledgements is a certificate: a hold's epoch carries the certificate of its grant, and a completed linearizable write keeps its certificate of acknowledgements.
+- **Proofs.** Two statements signed by one key that no correct process signs together form a proof: two values for the same object, key and tag, or two votes for different holders in one epoch (equivocation); an answer that denies what a certificate shows the same key signed (contradiction); or a statement that breaks its object's rules (an invalid statement). Every process checks a proof from public keys alone, without trusting whoever passes it on.
+- **Eviction.** Any process that holds a proof proposes a compare-and-set on the root cluster's **trust epoch**, an epoch counter ([R10](#r10-epoch-counter)) whose voters accept exactly when the proof verifies. The new trust epoch removes the key from the trust set, raises the credential revocation epoch, so the worker's credentials stop working, and drops the worker from every agreed view; from then on, correct processes refuse its statements. Eviction needs no clock and no judgement: the proof is the whole case.
+
+Under model A, a liar in the meet of two quorums can break the safety of what that meet decides, but only by signing the contradiction, which ends with its eviction; it can never forge another worker's writes. Under model B (planned), quorums whose meets hold f + 1 replicas carry the newest signed value from any write quorum to any read quorum: dissemination quorums over signed values. Linearizable keyed state under model B also needs certificates: a write is certified by a quorum of signed acknowledgements, and a reader takes a value only with its certificate, or when f + 1 replicas report it alike. A machine that lies, lies with all its processes, so the replicas of a `byzantine` object are on pairwise distinct nodes, and f counts nodes.
+
+**What declares `byzantine`** (planned): keyed state (`consistency = "byzantine"`), holds (`faults = "byzantine"`), the epoch counters under them, and the agreed view and trust epoch of a group that declares anything `byzantine`. State that merges needs no declaration: every entry is signed by its writer, so a liar changes only its own entries, merge is a join, so the order and repetition of delivery cannot be exploited, and equivocation is a proof; gossip with every replica defeats a liar that withholds.
+
+**Fault bounds.** Every bound applies to one quorum system at a time, never to P as a whole:
+
+1. **Per quorum system.** For a key k at scope r, let R(k) be its replica set, a subobject of G ∩ B(p, r), and F ∩ R(k) the pullback of the faulty set F ↪ P along R(k) ↪ P. The key keeps its laws while |F ∩ R(k)| < |R(k)|/2 under model A, and, for state declared `byzantine` (planned), while |F ∩ R(k)| < |R(k)|/3 with |R(k)| = 3f + 1. No other key's replicas count.
+2. **Rolling replica sets.** R(k) is a function of the view (section 8), so it changes when the view does. It changes with the agreed view epoch (planned; today at the key's epoch counter, [R10](#r10-epoch-counter)), from R_e(k) to R_e′(k), and until the handover epoch e′ completes, both the old set and the new set must each stay within the bound.
+3. **Correlated failure.** The failure of a cluster C = B(p, r) makes every replica in R(k) ∩ C faulty at once. A key survives the failure of any one cluster of a given height only if no such cluster holds more than f of its replicas: its replicas are spread over the branches of the hierarchy H, at most f under any one of them (planned; today replica sets are taken from the ranking alone, and a node's cluster only reorders a ranking). A hold scoped to a cluster has all its quorums inside that cluster (section 10), so it is lost with the cluster.
+4. **The root.** No quorum system spans the root cluster: every quorum lies in the replica set of one object. So there is no global failure bound: a faulty set F stops exactly the keys k whose bound F ∩ R(k) exceeds, and a failure that meets none of k's replicas does not affect k.
+5. **Membership is not a quorum.** Membership is a join-semilattice spread by gossip (section 6), with no meet law, so no fault bound protects it. Under `byzantine` (planned), declaring a worker dead needs K > f confirmations of the suspicion, each signed by a different worker, so that f faulty workers cannot remove a correct one.
+6. **Trust roots.** Issuer keys and publisher keys are the only objects every process of the root cluster trusts. Each is planned as a threshold key shared by n key holders: a signature is valid exactly when a set S of key holders with |S| ≥ k made it. The signing sets form an up-set of the subsets of the key holders, so fewer than k compromised key holders cannot sign, and signing stays possible while at most n − k of them are unavailable.
+
+**Laws.** Under model A, majority quorums over each replica set meet and are available: `any_two_quorums_intersect`, `quorums_are_attainable`, `majority_is_the_smallest_valid_quorum`. Under crash-recovery with amnesia, the epoch counter's laws hold with fewer than a quorum of replicas without their state at once (`epoch_recovery_reads_a_quorum_first`). Planned: a superset of a quorum is a quorum; under model B, every two quorums share at least f + 1 replicas, and the replicas of a `byzantine` object are on distinct nodes; every statement a correct process applies verifies under its maker's key at a trust epoch that trusts the key; every proof verifies everywhere, and no two statements of a correct process form one; under model A, every run whose safety breaks ends with a correct process holding a proof; after an eviction, no correct process applies a statement by the evicted key; spread replica sets put at most f replicas under any cluster of the stated height; a threshold signature needs k key holders.
+
+## Laws and the freedoms they license
 
 - **Law.** An equation that an operation satisfies for all inputs, such as associativity or idempotence. A service declares the laws of its functions, combiners and state; a runtime primitive states its own.
 - **Licensed execution.** An execution that differs from one sequential execution of the program only by changes that its laws allow: regrouping, reordering, repeating, running parts at once or one after another, and moving parts to other workers.
@@ -14,12 +279,8 @@ The laws here are what make NoXerve's second [design principle](README.md#design
 - **Confluent.** Every licensed execution that completes gives the same result.
 - **Monotone.** More input never retracts output: if S ⊆ T, then P(S) ⊆ P(T).
 - **Invariant-confluent.** A set of operations is invariant-confluent for an invariant I when any two states that satisfy I, reached by running operations concurrently from a common state that satisfies I, merge into a state that satisfies I.
-- **Threshold read.** A read that reveals only whether the state has passed a given point, such as "at least 3 replicas have acknowledged". A threshold read of a growing state never changes its answer once it is yes.
+- **Threshold read.** A read that reveals only whether the state has passed a given point, such as "at least 3 replicas have acknowledged". A threshold read of a growing state is a monotone map into the two-element chain, so its answer never changes once it is yes.
 - **Exact read.** A read of the exact current value, such as "every replica has acknowledged" or "there are exactly 5 entries". Its answer can change as the state grows.
-
-Notation: ⊕ is a combining operation and e its identity; ⊔ is the join of a lattice and ⊥ its least element; a ≤ b is the lattice order (a ⊔ b = b); f ∘ g is function composition; a · b runs a, then b; a ‖ b runs a and b at once.
-
-## Laws and the freedoms they license
 
 Each law licenses one thing the runtime library may do without changing a result. Without the law, the runtime library must do the slower thing in the last column.
 
@@ -33,7 +294,7 @@ Each law licenses one thing the runtime library may do without changing a result
 | No hidden state (S1), with the laws above | the result does not depend on the worker | place, replicate and move freely | keep the work on one worker |
 | Monotone, or invariant-confluent | S ⊆ T ⇒ P(S) ⊆ P(T) | skip coordination; release output early | coordinate, at the weakest correct rung of the [coordination ladder](zero-center.md#the-coordination-ladder) |
 | Invertible | a ⊕ (−a) = e | retract a part; update a result incrementally | recompute from scratch |
-| Sequence refines concurrency | a · b ≤ a ‖ b | run the parts of a scope one after another or at once | (always holds for scoped parts; nothing to declare) |
+| Sequence refines concurrency | a · b ≤ a ‖ b | run the parts of a task group one after another or at once | (always holds for the parts of a task group; nothing to declare) |
 
 Two consequences matter throughout:
 
@@ -42,13 +303,13 @@ Two consequences matter throughout:
 
 ### The principle, stated formally
 
-Let p be a service's program, L the laws declared for its operations, and I its declared invariants, including the semantics of its state kinds. Let Exec_L(p) be the set of executions obtained from one sequential execution of p by the rewrites that L licenses:
+Let p be a service's program, L the laws declared for its operations, and I its declared invariants, including the semantics of its state. Let Exec_L(p) be the set of executions obtained from one sequential execution of p by the rewrites that L licenses:
 
 - regrouping associative combinations;
 - inserting or dropping identity elements;
 - permuting commutative combinations;
 - repeating idempotent operations;
-- running the parts of a scope one after another or at once (a · b ≤ a ‖ b);
+- running the parts of a task group one after another or at once (a · b ≤ a ‖ b);
 - moving any part to another worker (placement transparency).
 
 Principle 2 has four clauses:
@@ -80,12 +341,12 @@ The rungs of the [coordination ladder](zero-center.md#the-coordination-ladder) f
 
 | Rung | Algebraic condition | Runtime primitives | In NoXerve |
 |---|---|---|---|
-| 1. Computed | a pure function of shared inputs | [placement](#r5-placement), [fan-out tree](#r6-fan-out-tree) | placement, replica sets, broadcast trees, hold succession order |
-| 2. Coordination-free | a join-semilattice merge; monotone; invariant-confluent | [merge](#r1-merge), [stamp order](#r3-stamp-order) | `map`, `log`, `blob`; `counter` and `set` (planned) |
-| 3. Leaderless quorum | an overwrite whose reads must see the latest write; one holder per epoch | [quorum system](#r4-quorum-system), [stamp order](#r3-stamp-order), [effect keys](#r8-effect-keys) | `register`, `hold` |
-| 4. Leaderless consensus | not invariant-confluent: a unique chosen value, a sequence, a bounded decrement | [agreed sequence](#r9-agreed-sequence-planned) | `lock`, `queue` (planned) |
+| 1. Computed | a pure function of shared inputs | [placement](#r5-placement), [fan-out tree](#r6-fan-out-tree) | placement, replica sets, broadcast trees, the order in which candidates for a hold ask |
+| 2. Coordination-free | a join-semilattice merge; monotone; invariant-confluent | [merge](#r1-merge), [tag order](#r3-tag-order) | keyed state with `merge` (`map` today), `log`, `blob`; `counter` and `set` (planned) |
+| 3. Leaderless quorum | an overwrite whose reads must see the latest write; one holder per epoch | [quorum system](#r4-quorum-system), [tag order](#r3-tag-order), [effect keys](#r8-effect-keys), [epoch counter](#r10-epoch-counter) | keyed state with `linearizable` (`register` today), holds (the kind `hold`) |
+| 4. Leaderless consensus | not invariant-confluent: a unique chosen value, a sequence, a bounded decrement | [agreed sequence](#r9-agreed-sequence-planned) | `queue` (planned) |
 
-A `register` sits on rung 3, not rung 2, because confluence says nothing about recency: replicas that merge agree eventually, but a linearizable register promises that a read returns the latest completed write.
+Linearizable keyed state sits on rung 3, not rung 2, because confluence says nothing about recency: replicas that merge agree eventually, but a linearizable value promises that a read returns the latest completed write.
 
 **Threshold reads need no coordination; exact reads do.** On a state that only grows, "at least k have acknowledged" is a threshold read: once true, it stays true, so its answer does not depend on the schedule. "Every replica has acknowledged" or "exactly n entries" is an exact read: it needs a barrier, or an operation on rung 3 or 4. `log` compaction is such a step. Appends are joins and never wait, but choosing a cut reads every replica's marks, so compaction needs every replica of the set to answer (see [replication.md](replication.md#compaction)).
 
@@ -93,24 +354,26 @@ A `register` sits on rung 3, not rung 2, because confluence says nothing about r
 
 ## Runtime primitives
 
+Each runtime primitive is an object of the ontology, or built from them, with its laws.
+
 | | Runtime primitive | Object | Licenses | Status |
 |---|---|---|---|---|
-| R1 | [Merge](#r1-merge) | join-semilattice | gossip in any order, batching and repetition; skipping coordination | built |
-| R2 | [Reduction](#r2-reduction-planned) | monoid homomorphism; scan | split anywhere, combine in a tree, in arrival order with commutativity | planned |
-| R3 | [Stamp order](#r3-stamp-order) | total order on stamps and tags | a winner without messages; fencing | built |
-| R4 | [Quorum system](#r4-quorum-system) | intersecting, attainable quorums | a leaderless linearizable register; one holder of the hold per epoch | built |
-| R5 | [Placement](#r5-placement) | a pure function of the view; with load, a pure function of the caller's observations | agreement without messages; routing; balancing without a balancer; replica sets | built |
-| R6 | [Fan-out tree](#r6-fan-out-tree) | a spanning tree computed per message | broadcast with no root and no negotiation | built as a state machine |
-| R7 | [Scoped composition](#r7-scoped-composition-partly-planned) | parallel, sequence, first-of, otherwise over a tree of scopes | choosing the degree of concurrency; cancelling; deadlines | deadlines built; scopes planned |
-| R8 | [Effect keys](#r8-effect-keys) | a set of keys taken once, with fencing | turning an effect into an idempotent one | built |
-| R9 | [Agreed sequence](#r9-agreed-sequence-planned) | an order agreed by a majority | operations that are not invariant-confluent | planned |
-| R10 | [Epoch counter](#r10-epoch-counter) | a monotone counter held by a quorum, whose increments are unique and ordered in real time | fencing with no clock; a new owner that every sink can tell from an old one | built |
+| R1 | [Merge](#r1-merge) | join-semilattice: join as coproduct, convergence as colimit | gossip in any order, batching and repetition; skipping coordination | built |
+| R2 | [Reduction](#r2-reduction-planned) | the monoid homomorphism out of a free monoid; scan | split anywhere, combine in a tree, in arrival order with commutativity | planned |
+| R3 | [Tag order](#r3-tag-order) | chains and their lexicographic products | a winner without messages; fencing | built |
+| R4 | [Quorum system](#r4-quorum-system) | subobjects whose pairwise pullbacks are not initial | linearizable keyed state; one holder per epoch | built |
+| R5 | [Placement](#r5-placement) | a ranking natural in the set of workers; with load, a function of the caller's observations | agreement without messages; routing; balancing without a balancer; replica sets | built |
+| R6 | [Fan-out tree](#r6-fan-out-tree) | a tree order computed per message from a ranking | broadcast with no root and no negotiation | built as a state machine |
+| R7 | [Task groups](#r7-task-groups-partly-planned) | parallel composites in the category of calls, with deadlines as meets | choosing the degree of concurrency; cancelling; deadlines | deadlines built; task groups planned |
+| R8 | [Effect keys](#r8-effect-keys) | a join-semilattice of ids taken, with fencing | turning an effect into an idempotent one | built |
+| R9 | [Agreed sequence](#r9-agreed-sequence-planned) | a chain agreed by a majority | operations that are not invariant-confluent | planned |
+| R10 | [Epoch counter](#r10-epoch-counter) | a counter of real-time increments, held by a quorum | fencing with no clock; a new holder that every sink can tell from an old one | built |
 
 Each runtime primitive gets one property test per law. The service primitives each is used by are in [primitives.md](primitives.md).
 
 ### R1. Merge
 
-**Object.** A join-semilattice (S, ⊔, ⊥):
+**Object.** A join-semilattice (S, ⊔, ⊥) seen as a thin category: ⊔ is the binary coproduct, ⊥ the initial object, and the state of a replica that has received a set of updates is their colimit ([ontology, section 9](#9-state)). Unfolded:
 
 - a ⊔ (b ⊔ c) = (a ⊔ b) ⊔ c
 - a ⊔ b = b ⊔ a
@@ -129,32 +392,32 @@ Each runtime primitive gets one property test per law. The service primitives ea
 - the inflation filter: merging δ into s returns exactly Δ(δ, s), the parts that strictly raised s; so a duplicate delivery returns ⊥, and only real changes are passed on
 - the base: a delta whose parts depend on earlier ones (a `log` entry on its writer's earlier entries) takes effect only on a state that holds its base; a `map` delta has none and takes effect on any state
 
-**Watches.** A watch is a read-only replica of a projection of the state: it applies deltas idempotently, so it tolerates at-least-once delivery, and its cursor, which names writes and never a replica's offsets, never goes back. The values the watch reports are not monotone: they may be overwritten or removed.
+**Watches.** A watch is a read-only replica of the image of a join-preserving projection: it applies deltas idempotently, so it tolerates at-least-once delivery, and its cursor, which names writes and never a replica's offsets, never goes back. The values the watch reports are not monotone: they may be overwritten or removed.
 
-**Maps between lattices.** A read that is a monotone function of the state (a ≤ b ⇒ f(a) ≤ f(b)), such as a threshold read, gives answers that never go back.
+**Maps between lattices.** A read that is a monotone function of the state (a ≤ b ⇒ f(a) ≤ f(b)), such as a threshold read, is a functor between thin categories, and its answers never go back.
 
 **Licenses.** Delivering updates in any order, in any batches, any number of times and over any topology; repairing a replica by copying any other; serving a watch from any replica; and skipping coordination.
 
 **In NoXerve.**
 
-- `map`: per key, the entry with the larger tag (Lamport counter, then writer id, then incarnation) wins, and equal tags are broken by the larger value. Taking the maximum over a total order is a join, so the map is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-stamp-order) underpins R1.
-- `log`: the state is a set of entries, merged by union. Readers fold it in (time, writer, sequence) order, which depends only on which entries are held.
+- `map`: per key, the entry with the larger tag (Lamport counter, then writer id, then incarnation) wins, and equal tags are broken by the larger value. Taking the maximum over a chain is its join, so the map, a product of chains, is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-tag-order) underpins R1.
+- `log`: the state is a set of entries, merged by union. Readers fold it in (counter, writer, sequence) order, which depends only on which entries are held.
 - `blob`: the state is a set of chunks addressed by their hash, merged by union.
 
 Code: [`map.rs`](../crates/noxerve-replication/src/map.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs), [`blob.rs`](../crates/noxerve-replication/src/blob.rs).
 
 **Tests today.** Watches: `a_map_watcher_ends_with_the_projection` and `a_log_watcher_ends_with_the_state` (proptest, a watcher that moves between replicas under loss, duplication, reordering and compaction) in [`replication/tests/watch.rs`](../crates/noxerve-replication/tests/watch.rs). `map`: `merge_is_commutative`, `merge_is_associative`, `merge_is_idempotent`, the delta law, and `replicas_converge_under_loss_and_reordering` (proptest). `log`: `replicas_converge_to_one_fold` (proptest). `blob`: a property test against a model and a deterministic simulation (see [replication.md](replication.md#blob-coordination-free)).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): for `map`, `log` and `blob`, merge is associative, commutative and idempotent, the empty state is its identity, it is the least upper bound, and updates are inflationary; a `map` or `log` delta for a peer's digest is that peer's full state; for `map` and `log`, the optimal delta laws above (`map_optimal_delta_joined_with_its_base_is_the_join`, `map_optimal_delta_is_minimal`, `map_merge_reports_exactly_the_inflated_entries`, `map_delta_needs_no_base`, and the same for `log`, with `log_delta_is_folded_only_on_its_base`); the `log` fold does not depend on insertion order; a `blob` store does not depend on the order chunks arrived in, and a blob's id is determined by its bytes alone. [`membership/tests/laws.rs`](../crates/noxerve-membership/tests/laws.rs): the member list does not depend on the order of updates.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): for `map`, `log` and `blob`, merge is associative, commutative and idempotent, the empty state is its identity, it is the least upper bound, and updates are inflationary; a `map` or `log` delta for a peer's digest is that peer's full state; for `map` and `log`, the optimal delta laws above (`map_optimal_delta_joined_with_its_base_is_the_join`, `map_optimal_delta_is_minimal`, `map_merge_reports_exactly_the_inflated_entries`, `map_delta_needs_no_base`, and the same for `log`, with `log_delta_is_folded_only_on_its_base`); the `log` fold does not depend on insertion order; a `blob` store does not depend on the order chunks arrived in, and a blob's id is determined by its bytes alone. [`membership/tests/laws.rs`](../crates/noxerve-membership/tests/laws.rs): membership does not depend on the order of updates (`member_list_is_independent_of_update_order`).
 
 ### R2. Reduction (planned)
 
-**Object.** A monoid (M, ⊕, e), and a homomorphism h from lists to M:
+**Object.** A monoid (M, ⊕, e) and, for a function f: A → M, the unique monoid homomorphism h: List(A) → M with h([a]) = f(a), which exists because lists are the free monoid on A. Unfolded:
 
 - h(x ++ y) = h(x) ⊕ h(y)
 - h([]) = e
 
-Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ is associative, a reduction over any tree shape equals the left fold. If ⊕ is also commutative, the parts may be combined in any order.
+Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ is associative, a reduction over any tree shape equals the left fold. h factors through bags, the free commutative monoid, exactly when ⊕ is commutative, and then the parts may be combined in any order; it factors through finite sets, the free join-semilattice, when ⊕ is also idempotent, and then parts may be repeated.
 
 **Scan.** scan(x)ᵢ = x₁ ⊕ x₂ ⊕ … ⊕ xᵢ, for every prefix. Any associative ⊕ allows a scan with O(n) work and O(log n) depth, so a runtime library that offers reduction offers scan for the same laws. Scan computes offsets, running totals and packing.
 
@@ -166,13 +429,13 @@ Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ i
 
 **Tests planned.** Generic checks shared by the runtime library and the SDK: the monoid laws; h(x ++ y) = h(x) ⊕ h(y) at random split points; every random tree shape equals the left fold; scan equals the sequential prefixes.
 
-### R3. Stamp order
+### R3. Tag order
 
-**Object.** Total orders on stamps and tags:
+**Object.** Chains, and lexicographic products of chains ([ontology, section 5](#5-counters-epochs-incarnations-and-tags)):
 
-- a `Stamp` (epoch, sequence), ordered by epoch, then sequence;
+- a stamp (epoch, sequence), ordered by epoch, then sequence;
 - a register tag (stamp, writer, incarnation, operation): the writer's incarnation names one start of its process ([protocol.md, section 2.5](protocol.md#25-incarnation)), and its operations are numbered within it;
-- a `map` tag (counter, writer, incarnation), and a `log` entry's key (counter, writer, sequence), where the counter is the writer's Lamport clock: it rises by one at each write and takes in the largest counter the writer merged. No wall clock enters any of them.
+- a `map` tag (counter, writer, incarnation), and a `log` entry's key (counter, writer, sequence), where the counter is the writer's Lamport counter: it rises by one at each write and takes in the largest counter the writer merged. No clock enters any of them.
 
 **Laws.**
 
@@ -180,8 +443,8 @@ Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ i
 - **Growth per issuer.** Each tag a worker issues is larger than every tag it issued or merged before.
 - **Causally later writes win.** A `map` write made after its writer merged another write of the same key has a larger tag, so every replica keeps it, whatever the order of delivery.
 - **One write per tag.** Two register writes never share a tag, even with equal stamps: from two writers, the writer differs; from one writer, the incarnation or the operation does, also after a restart without stable storage. Two `map` writes never share a tag either: within one incarnation the counter grows, and incarnations differ. So the largest tag picks one value, whatever order the replies come in.
-- **Fencing.** A sink accepts a token t only if t ≥ m, where m is the largest token it has accepted.
-- **Maximum is a merge.** max over a total order is associative, commutative and idempotent: a semilattice, which [R1](#r1-merge) uses.
+- **Fencing.** A sink accepts an epoch t only if t ≥ m, where m is the largest epoch it has accepted: the epochs it accepts, in the order it accepts them, form a functor into the chain of epochs.
+- **Maximum is a merge.** The maximum of a chain is its join, associative, commutative and idempotent: a semilattice, which [R1](#r1-merge) uses.
 - **The freshest of several replies does not depend on their order**: freshest(π(replies)) = freshest(replies) for every reordering π.
 
 **Licenses.** A deterministic winner without messages; a `log` order that does not depend on arrival; fencing at sinks.
@@ -190,104 +453,104 @@ Code: [`lib.rs`](../crates/noxerve-replication/src/lib.rs) (`Stamp`, `freshest`)
 
 **Tests today.** `ticks_after_observing_are_larger`, `old_owner_is_fenced_by_epoch`, `read_picks_latest_stamp`, `a_write_after_a_merge_wins_whatever_the_counts`, `a_restarted_writer_never_reuses_a_tag` (unit tests).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): stamp order is a strict total order, consistent with epochs; `register_tags_order_by_stamp_then_writer_incarnation_and_op`; a Lamport clock is monotone (`lamport_counters_grow_strictly`); under runs of writes, deliveries and restarts that forget everything, `map` tags are unique per writer and incarnation (`map_tags_are_unique_per_writer_and_incarnation`) and causally later writes win (`map_causally_later_writes_win`); `freshest` picks the largest stamp and does not depend on the order of its replies (ties are broken by stamp, then writer, then value).
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): stamp order is a strict total order, consistent with epochs (`stamp_order_is_a_strict_total_order`, `stamp_order_is_consistent_with_epochs`); `register_tags_order_by_stamp_then_writer_incarnation_and_op`; a Lamport counter is monotone (`lamport_counters_grow_strictly`); under runs of writes, deliveries and restarts that forget everything, `map` tags are unique per writer and incarnation (`map_tags_are_unique_per_writer_and_incarnation`) and causally later writes win (`map_causally_later_writes_win`); `freshest` picks the largest stamp and does not depend on the order of its replies (`freshest_picks_the_largest_stamp`, `freshest_is_permutation_invariant`; ties are broken by stamp, then writer, then value).
 
 ### R4. Quorum system
 
-**Object.** n replicas, write quorums of size w and read quorums of size r.
+**Object.** A pair of families (Q_w, Q_r) of subobjects of a replica set R, such that the pullback of a write quorum with any quorum is not initial ([ontology, section 8](#8-replica-sets-and-quorum-systems)). Unfolded, for n replicas, write quorums of size w and read quorums of size r:
 
 - **Intersection.** Two write quorums share a replica: 2w > n. A read quorum and a write quorum share a replica: r + w > n.
 - **Attainability.** Every quorum can be formed: n ≥ 1, 1 ≤ w ≤ n and 1 ≤ r ≤ n.
 
-**Licenses.** A leaderless linearizable register; at most one holder of the hold per epoch; progress with any quorum. With majorities, an operation completes while at most ⌊(n − 1) / 2⌋ replicas are down.
+**Licenses.** Linearizable keyed state without a leader; at most one holder per epoch; progress with any quorum. With majorities, an operation completes while at most ⌊(n − 1) / 2⌋ replicas are faulty by crash or crash-recovery: fewer than half of them ([ontology, section 15](#15-faults)).
 
 Code: `Quorum` in [`lib.rs`](../crates/noxerve-replication/src/lib.rs), [`register.rs`](../crates/noxerve-replication/src/register.rs), [`hold.rs`](../crates/noxerve-replication/src/hold.rs).
 
-**Tests today.** `quorums_must_overlap` (unit); a linearizability check of `register` histories in a deterministic simulation; a property test of a hold voter; a model and a simulation bus in which each hold epoch has one holder (see [replication.md](replication.md#how-it-is-tested)).
+**Tests today.** `quorums_must_overlap` (unit); a linearizability check of `register` histories in a deterministic simulation ([`register_linearizable.rs`](../crates/noxerve-replication/tests/register_linearizable.rs)); a property test of a hold voter; a model and a simulation bus in which each hold epoch has one holder (see [replication.md](replication.md#how-it-is-tested)).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): any two quorums intersect, checked over every pair of subsets for n ≤ 9; every quorum can be formed (a configuration with `w > n` or `r > n` is refused, and `majority(0)` is refused); `majority(n)` is the smallest valid quorum.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): any two quorums intersect, checked over every pair of subsets for n ≤ 9 (`any_two_quorums_intersect`); every quorum can be formed (`quorums_are_attainable`: a configuration with `w > n` or `r > n` is refused, and `majority(0)` is refused; `quorum_new_accepts_exactly_the_valid_configurations`); `majority(n)` is the smallest valid quorum (`majority_is_the_smallest_valid_quorum`).
 
 ### R5. Placement
 
-**Object.** A pure function place(salt, domain, V, key, k) that returns a ranked list of min(k, |E|) distinct members, where E is the set of members of the view V whose profile meets the service's needs.
+**Object.** The ranking rank_{σ,δ,k}: 1 ⇒ Lin, natural in the finite set of workers, and its prefix place(σ, δ, S, k, n), a list of min(n, |S|) distinct workers, where S is the set of workers of a view whose node's profile meets the service's needs ([ontology, section 7](#7-keys-and-rankings)).
 
 **Laws.**
 
 - **Deterministic.** The same inputs give the same list, on every worker.
-- **Independent of the view's order.** place(salt, domain, π(V), key, k) = place(salt, domain, V, key, k) for every reordering π.
-- **Distinct.** No member appears twice.
-- **Minimal disruption.** Writing place(V) with the other arguments fixed, for a member m ∉ V: place(V ∪ {m}) ⊆ place(V) ∪ {m}. For a member m of V that is not in place(V): place(V ∖ {m}) = place(V). A join or a leave moves only the keys that member wins or loses.
-- **Needs.** Only members that meet the needs are chosen.
-- **Weights.** Over many keys, each member's share of first places is proportional to its weight.
+- **A function of the set.** place(σ, δ, π(S), k, n) = place(σ, δ, S, k, n) for every reordering π of the list S is given in.
+- **Distinct.** No worker appears twice.
+- **Natural, so minimal disruption.** For a worker m ∉ S: place(S ∪ {m}) ⊆ place(S) ∪ {m}. For a worker m of S that is not in place(S): place(S ∖ {m}) = place(S). A join or a leave moves only the keys that worker wins or loses.
+- **Needs.** Only workers whose node meets the needs are chosen.
+- **Weights.** Over many keys, each node's share of first places is proportional to its weight.
 
-**With load.** Choosing the worker for one call adds the caller's own observations: its calls in flight to each worker, f, and a peak-EWMA latency. Two functions do it.
+**With load.** Choosing the worker for one call adds the caller's own observations: its calls in flight to each worker, f, and a peak-EWMA latency. Two functions do it. Neither is natural in the set of workers: a choice depends on the loads of the others.
 
 - bounded(ranked, f, c) returns the first m of a key's full ranking with f(m) < ⌈c × (Σf + 1) / n⌉, for a load bound c ≥ 1 (rendezvous hashing with bounded loads).
-- two_choices(V, local, cost, rng) draws two members of V, adds the caller's own worker when the call may run there, and returns the one with the lowest (f + 1) × latency (the power of two choices).
+- two_choices(S, local, cost, rng) draws two workers of S, adds the caller itself when the call may run there, and returns the one with the lowest (f + 1) × latency (the power of two choices).
 
 Their laws:
 
-- **Affinity under equal load.** If f is the same for every member, bounded(ranked, f, c) = ranked[0], and the retry order is the ranking itself.
-- **Bounded.** After any sequence of assignments by bounded, every member that took one holds at most ⌈c × mean⌉, the mean over the final loads.
-- **Within the view.** two_choices returns a member of V, and nothing when V is empty.
-- **Deterministic.** The same ranking and loads give the same bounded choice; the same members, observations and seed give the same sequence of two_choices.
+- **Affinity under equal load.** If f is the same for every worker, bounded(ranked, f, c) = ranked[0], and the retry order is the ranking itself.
+- **Bounded.** After any sequence of assignments by bounded, every worker that took one holds at most ⌈c × mean⌉, the mean over the final loads.
+- **Within the view.** two_choices returns a worker of S, and nothing when S is empty.
+- **Deterministic.** The same ranking and loads give the same bounded choice; the same workers, observations and seed give the same sequence of two_choices.
 
-**Licenses.** Agreement without messages among workers that share a view; routing; replica sets; hold succession; deciding locally whether a key is this worker's. Workers with different views may disagree for a moment, so results that depend on placement are fenced by the view's epoch (guarantee G5). With load: each caller balances its own calls, with no balancer and no coordination, and moves a call to another worker only as placement transparency allows (principle 1); it chooses which worker runs a call, never how many (G3).
+**Licenses.** Agreement without messages among workers that share a view; routing; replica sets; the order of candidates for a hold; deciding locally whether a key is this worker's. Workers with different views may disagree for a moment, so results that depend on placement are fenced by an epoch (guarantee G5). With load: each caller balances its own calls, with no balancer and no coordination, and moves a call to another worker only as placement transparency allows (principle 1); it chooses which worker runs a call, never how many (G3).
 
-Code: `place`, `place_on`, `prefer_site` in [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs); `bounded`, `bounded_order`, `two_choices` and `Loads` in [`balance.rs`](../crates/noxerve-placement/src/balance.rs); `succession` in [`hold.rs`](../crates/noxerve-replication/src/hold.rs). See [placement.md](placement.md#choosing-by-load).
+Code: `place`, `place_on`, `prefer_cluster` in [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs); `bounded`, `bounded_order`, `two_choices` and `Loads` in [`balance.rs`](../crates/noxerve-placement/src/balance.rs); `succession` in [`hold.rs`](../crates/noxerve-replication/src/hold.rs). See [placement.md](placement.md#choosing-by-load).
 
 **Tests today.** `deterministic_and_distinct`, `removing_a_worker_only_moves_its_keys`, `needs_filter_nodes`, `weights_shift_load_proportionally` (unit tests, the last statistical).
 
-**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): `place` is a pure function of the view, returns k distinct members and a prefix of the full ranking; removing a member moves only its keys, and adding one moves only the keys it wins; `place_on` does not depend on the order of nodes, respects needs, returns distinct nodes (k of them when k nodes are eligible), and adding a node only inserts it. With load: `bounded_loads_with_equal_load_is_the_first_rank`, `bounded_loads_never_exceeds_the_bound`, `bounded_loads_is_deterministic`, `two_choices_picks_only_members_of_the_view` and `two_choices_is_deterministic_for_a_seed`. The runtime library's own test, [`runtime/tests/laws.rs`](../crates/noxerve-runtime/tests/laws.rs), checks that balancing never runs a `once` call twice.
+**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): `place_is_a_pure_function_of_the_view`, `place_returns_k_distinct_members`, `place_is_a_prefix_of_the_full_ranking`; `removing_a_member_moves_only_its_keys` and `adding_a_member_moves_only_the_keys_it_wins`; `place_on_is_independent_of_node_order`, `place_on_respects_needs`, `place_on_returns_no_duplicates`, `place_on_returns_k_distinct_when_k_is_at_most_eligible` and `place_on_adding_a_node_moves_only_the_keys_it_wins`. With load: `bounded_loads_with_equal_load_is_the_first_rank`, `bounded_loads_never_exceeds_the_bound`, `bounded_loads_is_deterministic`, `two_choices_picks_only_members_of_the_view` and `two_choices_is_deterministic_for_a_seed`. The runtime library's own test, [`runtime/tests/laws.rs`](../crates/noxerve-runtime/tests/laws.rs), checks that balancing never runs a `once` call twice (`balancing_chooses_the_worker_never_the_number_of_runs`).
 
 ### R6. Fan-out tree
 
-**Object.** A function tree(salt, V, sender, seq, f) that every member computes for a broadcast message, without a message.
+**Object.** For a broadcast message, a tree order on S ∪ {sender} with the sender as its least element, in which the workers below any worker form a chain: tree(σ, S, sender, seq, f), computed by every worker from a ranking, without a message.
 
 **Laws.**
 
-- **Exactly once.** The tree covers V ∪ {sender}, and every member appears in it exactly once.
-- **Rooted at the sender.** The sender is the root, even when it is outside V.
-- **Bounded fan-out.** No member has more than f children.
+- **Exactly once.** The tree covers S ∪ {sender}, and every worker appears in it exactly once.
+- **Rooted at the sender.** The sender is the root, even when it is outside S.
+- **Bounded fan-out.** No worker has more than f children.
 - **Shallow.** The depth d is the smallest with 1 + f + … + f^d ≥ n.
-- **Agreement.** Members with the same view compute the same tree.
-- **At most once.** Each member's set of delivered (sender, sequence) pairs only grows, so each member delivers each message at most once.
+- **Agreement.** Workers with the same view compute the same tree.
+- **At most once.** Each worker's set of delivered (sender, sequence) pairs only grows, so each worker delivers each message at most once.
 
-**Licenses.** Broadcast with no master, no fixed root and no negotiation; forwarding load spread evenly over the members; duplicates absorbed by the receiver.
+**Licenses.** Broadcast with no master, no fixed root and no negotiation; forwarding load spread evenly over the workers; duplicates absorbed by the receiver.
 
-Code: [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs), built as a sans-IO state machine; the runtime library does not use it yet, and its `broadcast` sends directly to every member.
+Code: [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs), built as a sans-IO state machine; the runtime library does not use it yet, and its `broadcast` sends directly to every worker.
 
 **Tests today.** `trees_cover_everyone_once_within_bounds` and `every_member_computes_the_same_tree` (proptest), load tests, and the simulation in [`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs).
 
-**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): each live member appears exactly once and has at most f children; the depth is at most ⌈log_f n⌉ (with sites, the bound `depth_bound` gives); the tree is deterministic for a view and a message; the relay delivers each message at most once.
+**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): each live worker appears exactly once and has at most f children (`fanout_tree_has_each_member_exactly_once`); the depth is at most ⌈log_f n⌉, or, with clusters, the bound `depth_bound` gives (`fanout_tree_depth_is_logarithmic`); the tree is deterministic for a view and a message (`fanout_tree_is_deterministic`); the relay delivers each message at most once (`relay_delivers_each_message_at_most_once`).
 
 #### The tree
 
 Each message gets its own tree:
 
-1. **Rank.** Every member other than the sender gets a rendezvous score for the message, keyed by the group's salt, the sender and the message key (the sender's sequence number). Members are sorted by score, highest first; the sender goes first.
-2. **Lay out.** The sorted list is read as an implicit `f`-ary heap: the member at position `i` forwards to the members at positions `f·i + 1` to `f·i + f`.
+1. **Rank.** Every worker other than the sender gets a rendezvous score for the message, keyed by the group's salt, the sender and the message key (the sender's sequence number). Workers are sorted by score, highest first; the sender goes first.
+2. **Lay out.** The sorted list is read as an implicit `f`-ary heap: the worker at position `i` forwards to the workers at positions `f·i + 1` to `f·i + f`.
 
 Why this layout:
 
-- **Exactly once.** Every position except 0 has exactly one parent, so every member of the view is reached exactly once, and the root is the sender.
-- **Depth.** A heap is as shallow as a tree with fan-out `f` can be: 1,000 members at fan-out 8 are 4 hops deep.
-- **Even load.** The scores change with every message, so each member is an inner node of about one tree in `f`, at a random place, with no tree to build or repair by negotiation. Over 10,000 messages from one sender to 200 members at fan-out 8, every member but the sender forwarded between 0.92 and 1.08 times the mean; with the sender changing from message to message, between 0.91 and 1.07 times the mean. The tests require 15%.
-- **Cost.** A plan made once per view hashes every member; each message then costs one keyed hash and a sort, `O(n log n)`. One tree over 1,000 members takes about 750,000 instructions ([counted in CI](#how-performance-is-checked)). Trees are cached per view epoch, sender and sequence number.
-- **Small groups.** A group of at most `f + 1` members gets a star: the sender sends to every member directly.
+- **Exactly once.** Every position except 0 has exactly one parent, so every worker of the view is reached exactly once, and the root is the sender.
+- **Depth.** A heap is as shallow as a tree with fan-out `f` can be: 1,000 workers at fan-out 8 are 4 hops deep.
+- **Even load.** The scores change with every message, so each worker is an inner node of about one tree in `f`, at a random place, with no tree to build or repair by negotiation. Over 10,000 messages from one sender to 200 workers at fan-out 8, every worker but the sender forwarded between 0.92 and 1.08 times the mean; with the sender changing from message to message, between 0.91 and 1.07 times the mean. The tests require 15%.
+- **Cost.** A plan made once per view hashes every worker; each message then costs one keyed hash and a sort, `O(n log n)`. One tree over 1,000 workers takes about 750,000 instructions ([counted in CI](#how-performance-is-checked)). Trees are cached per view epoch, sender and sequence number.
+- **Small groups.** A group of at most `f + 1` workers gets a star: the sender sends to every worker directly.
 
-**Sites.** When members carry sites, the highest-ranked member of each site becomes its *head* for the message. The heads form a small tree of their own, rooted at the sender, with fan-out `ceil(f / 2)`; each head then roots a heap over the rest of its site, using the slots it has left. A message crosses between sites once per site other than the sender's, the least possible, and every law above still holds. The depth is at most the depth of the heads' tree, plus one, plus the depth of a heap over the largest site. The head of a site changes with the message, so the cross-site work rotates through the site.
+**Clusters.** When workers carry the cluster of their node, the highest-ranked worker of each cluster becomes its *head* for the message. The heads form a small tree of their own, rooted at the sender, with fan-out `ceil(f / 2)`; each head then roots a heap over the rest of its cluster, using the slots it has left. A message crosses between clusters once per cluster other than the sender's, the least possible, and every law above still holds. The depth is at most the depth of the heads' tree, plus one, plus the depth of a heap over the largest cluster. The head of a cluster changes with the message, so the work between clusters rotates through the cluster.
 
 #### Repair
 
-Each member runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The caller calls its `tick` at a pace of its choosing, a tick carrying no value, and every wait is a count of those ticks; the defaults suit a tick every 25 ms. The tree is the fast path; gossip is the safety net.
+Each worker runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The caller calls its `tick` at a pace of its choosing, a tick carrying no value, and every wait is a count of those ticks; the defaults suit a tick every 25 ms. The tree is the fast path; gossip is the safety net.
 
-- **Push.** A member that receives a message for the first time delivers it and forwards it to its children, however the message reached it, so a member that was repaired repairs its subtree too.
-- **Gaps.** Sequence numbers are per sender. A member that receives message 9 before message 8 waits 3 ticks for the tree, then pulls 8 from its parent in 8's tree.
-- **Checks.** 3 ticks after delivering a message, a member sends its digest (the highest sequence number it has delivered, per sender) to its children in that message's tree, and 6 ticks after, to its grandchildren. A child that a lost copy missed learns of the message from its parent; a member whose parent crashed learns of it from its grandparent. Either pulls it from whoever told it.
-- **Gossip.** For 10 digests after it last delivered something new, a member also sends its digest to one random member every 4 ticks. This finds what both a parent and a grandparent missed, and the last message of a burst, which no gap reveals.
-- **Pulls.** A pull goes first to the member that revealed the message, then to the parent in the tree, then to random members. It moves on when the member asked is reported unreachable or leaves the view, or after 5 ticks without an answer, at most 10 times, after which the message is reported lost.
-- **View changes.** When membership removes a member, every member recomputes trees on the new view, and a pull waiting on the removed member is sent again at once, to the parent in the new tree.
+- **Push.** A worker that receives a message for the first time delivers it and forwards it to its children, however the message reached it, so a worker that was repaired repairs its subtree too.
+- **Gaps.** Sequence numbers are per sender. A worker that receives message 9 before message 8 waits 3 ticks for the tree, then pulls 8 from its parent in 8's tree.
+- **Checks.** 3 ticks after delivering a message, a worker sends its digest (the highest sequence number it has delivered, per sender) to its children in that message's tree, and 6 ticks after, to its grandchildren. A child that a lost copy missed learns of the message from its parent; a worker whose parent crashed learns of it from its grandparent. Either pulls it from whoever told it.
+- **Gossip.** For 10 digests after it last delivered something new, a worker also sends its digest to one random worker every 4 ticks. This finds what both a parent and a grandparent missed, and the last message of a burst, which no gap reveals.
+- **Pulls.** A pull goes first to the worker that revealed the message, then to the parent in the tree, then to random workers. It moves on when the worker asked is reported unreachable or leaves the view, or after 5 ticks without an answer, at most 10 times, after which the message is reported lost.
+- **View changes.** When membership removes a worker, every worker recomputes trees on the new view, and a pull waiting on the removed worker is sent again at once, to the parent in the new tree.
 
 A parent crashes before forwarding; the grandparent's check repairs the subtree:
 
@@ -295,7 +558,7 @@ A parent crashes before forwarding; the grandparent's check repairs the subtree:
 sequenceDiagram
     participant G as Grandparent
     participant P as Parent
-    participant X as Member
+    participant X as Worker
     participant C as Children of X
     G->>P: data (sender S, seq 7)
     Note over P: crashes before forwarding
@@ -306,49 +569,49 @@ sequenceDiagram
     X->>C: data (S, 7): first delivery, so X forwards
 ```
 
-Members forward with their own view. While two members hold different views, they may compute different trees for the same message; the result is duplicates or gaps, which the repair absorbs.
+Workers forward with their own view. While two workers hold different views, they may compute different trees for the same message; the result is duplicates or gaps, which the repair absorbs.
 
-Delivery is eventual and unordered: members deliver a message at different times, and one sender's messages may arrive out of order. A member that both its parent and its grandparent fail to reach depends on gossip, so it receives the message with high probability, not certainty, unless a later message from the same sender reveals the gap. A message that no reachable member holds any more is reported lost.
+Delivery is eventual and unordered: workers deliver a message at different times, and one sender's messages may arrive out of order. A worker that both its parent and its grandparent fail to reach depends on gossip, so it receives the message with high probability, not certainty, unless a later message from the same sender reveals the gap. A message that no reachable worker holds any more is reported lost.
 
 #### Measured
 
-A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs)) sends one broadcast to 1,000 members. Each message takes 1 to 20 ms, and 5% of messages are lost. Each member's uplink sends one message at a time: a copy of the 64 KiB payload takes 524 µs (1 Gbit/s), a control message 1 µs. 5% of the members crash at random times in the first 40 ms of the broadcast. Each member ticks its relay every 25 ms, at a phase of its own. The same broadcast also goes out as direct sends (one copy from the sender to every member), with the same repair. Medians over 20 seeds, with the range:
+A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs)) sends one broadcast to 1,000 workers. Each message takes 1 to 20 ms, and 5% of messages are lost. Each worker's uplink sends one message at a time: a copy of the 64 KiB payload takes 524 µs (1 Gbit/s), a control message 1 µs. 5% of the workers crash at random times in the first 40 ms of the broadcast. Each worker ticks its relay every 25 ms, at a phase of its own. The same broadcast also goes out as direct sends (one copy from the sender to every worker), with the same repair. Medians over 20 seeds, with the range:
 
 | | Tree, fan-out 8 | Direct sends |
 |---|---|---|
-| half of the live members have it | 45 ms (37 to 54) | 235 ms (232 to 241) |
+| half of the live workers have it | 45 ms (37 to 54) | 235 ms (232 to 241) |
 | 90% have it | 130 ms (104 to 171) | 421 ms (404 to 430) |
 | 99% have it | 229 ms (198 to 367) | 532 ms (515 to 551) |
-| every live member has it | 516 ms (379 to 686) | 656 ms (559 to 983) |
+| every live worker has it | 516 ms (379 to 686) | 656 ms (559 to 983) |
 | copies of the payload sent | 1,071 (1,050 to 1,112) | 1,395 (1,384 to 1,419) |
 | copies sent by the sender | 9 (8 to 14) | 1,025 (1,021 to 1,039) |
 | duplicate copies received | 19 (8 to 53) | 334 (315 to 350) |
 | pulls | 121 (80 to 173) | 419 (404 to 438) |
 | digests (checks and gossip) | 11,386 | 10,499 |
 
-Every live member received the message in every run. Without loss or crashes, the tree reaches all 1,000 members in 64 ms with exactly 999 copies and no repair traffic; direct sends take 531 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the members still waiting, and 419 of them pull their copy from members that already have it. Along the tree, the sender sends 8 copies instead of 999, and no member sends more than 8 per message plus the pulls it answers.
+Every live worker received the message in every run. Without loss or crashes, the tree reaches all 1,000 workers in 64 ms with exactly 999 copies and no repair traffic; direct sends take 531 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the workers still waiting, and 419 of them pull their copy from workers that already have it. Along the tree, the sender sends 8 copies instead of 999, and no worker sends more than 8 per message plus the pulls it answers.
 
-The cost of the safety net is control messages: about 11 digests per member per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of digests after the last new delivery, at one digest every 4 ticks whatever the message rate; checks cost about two digests per member per message, merged per recipient while they wait. The tail ("every live member") is set by gossip, which repairs the members that both their parent and grandparent failed to reach.
+The cost of the safety net is control messages: about 11 digests per worker per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of digests after the last new delivery, at one digest every 4 ticks whatever the message rate; checks cost about two digests per worker per message, merged per recipient while they wait. The tail ("every live worker") is set by gossip, which repairs the workers that both their parent and grandparent failed to reach.
 
-`noxerve-sim` runs the same broadcast with 1,000 members on every change and 5,000 nightly (seed 1); membership drops the crashed members 25 membership rounds after they crash, and each member ticks its relay every 25 ms. It counts hops, copies, and relay rounds, the relay's digest interval of 4 ticks (100 ms), and it checks the tree's laws over 10,000 messages from random senders:
+`noxerve-sim` runs the same broadcast with 1,000 workers on every change and 5,000 nightly (seed 1); membership drops the crashed workers 25 membership rounds after they crash, and each worker ticks its relay every 25 ms. It counts hops, copies, and relay rounds, the relay's digest interval of 4 ticks (100 ms), and it checks the tree's laws over 10,000 messages from random senders:
 
-| | 1,000 members | 5,000 members | Limit |
+| | 1,000 workers | 5,000 workers | Limit |
 |---|---|---|---|
 | deepest tree, fan-out 8 | 4 hops | 5 hops | the heap's depth: 4 and 5 |
-| deepest tree with three sites | 4 hops | 5 hops | `depth_bound`: 5 and 6 |
-| copies forwarded per member, busiest / idlest over the mean | 1.08 / 0.92 | 1.10 / 0.89 | 1.2 / 0.8 |
-| crossings between sites beyond one per other site | 0 | 0 | 0 |
-| 5% loss, 5% crashed: live members reached | 950 of 950 | 4,750 of 4,750 | all |
+| deepest tree with three clusters | 4 hops | 5 hops | `depth_bound`: 5 and 6 |
+| copies forwarded per worker, busiest / idlest over the mean | 1.08 / 0.92 | 1.10 / 0.89 | 1.2 / 0.8 |
+| crossings between clusters beyond one per other cluster | 0 | 0 | 0 |
+| 5% loss, 5% crashed: live workers reached | 950 of 950 | 4,750 of 4,750 | all |
 | 99% have it, tree / direct sends | 2.23 / 5.28 rounds | 3.02 / 11.08 rounds | tree below direct |
-| every live member has it, tree / direct sends | 5.55 / 6.66 rounds | 7.52 / 15.73 rounds | – |
-| copies of the payload per member | 1.05 | 1.09 | 1.5 |
+| every live worker has it, tree / direct sends | 5.55 / 6.66 rounds | 7.52 / 15.73 rounds | – |
+| copies of the payload per worker | 1.05 | 1.09 | 1.5 |
 | copies sent by the sender | 8 | 9 | 50 |
-| without faults: copies of the payload | 999 | 4,999 | one per member |
-| without faults: every member has it | 0.72 rounds | 0.90 rounds | – |
+| without faults: copies of the payload | 999 | 4,999 | one per worker |
+| without faults: every worker has it | 0.72 rounds | 0.90 rounds | – |
 
-### R7. Scoped composition (partly planned)
+### R7. Task groups (partly planned)
 
-**Object.** Four combinators over a tree of scopes, with the laws in [composition laws](#composition-laws):
+**Object.** A parallel composite f₁ ⊗ … ⊗ fₙ in the category of calls ([ontology, section 11](#11-calls)), nested in a tree of task groups, with four combinators whose laws are in [composition laws](#composition-laws):
 
 | Combinator | Meaning |
 |---|---|
@@ -357,73 +620,73 @@ The cost of the safety net is control messages: about 11 digests per member per 
 | f <x< g | first-of: f runs with x bound to the first result of g; the rest of g is cancelled |
 | f ; g | otherwise: g runs only if f ends without publishing a result |
 
-**Scope laws.**
+**Task-group laws.**
 
 - **Deadlines only shrink down the tree.** A child's deadline is min(its parent's deadline, its own). Deadlines with min form a meet-semilattice, so the order in which limits are applied does not matter.
-- **No part outlives its scope.** A scope ends only when all its children have ended.
-- **An error cancels the rest.** An unhandled error in one child cancels its siblings and is raised in the scope.
+- **No part outlives its task group.** A task group ends only when all its children have ended.
+- **An error cancels the rest.** An unhandled error in one child cancels its siblings and is raised in the task group.
 - **Sequence refines concurrency.** a · b ≤ a ‖ b: running the children one after another is always a correct way to run them at once.
 
 **Licenses.** Choosing the degree of concurrency, from one child at a time to all at once, from capacity; cancelling the losers of a first-of; carrying errors and deadlines; bounding run time by work and span (see [composition laws](#composition-laws)).
 
-**In NoXerve.** Built: every call has a deadline, and the time left travels with each forwarded hop ([architecture.md](architecture.md#how-a-call-travels)). Planned: the scope object, first-of and otherwise.
+**In NoXerve.** Built: every call has a deadline, and the time left travels with each forwarded hop ([architecture.md](architecture.md#how-a-call-travels)). Planned: the task-group object, first-of and otherwise.
 
 **Tests today.** Deadline behaviour, through integration tests only.
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs) checks a pure model of the deadline law (the meet is `min`, a semilattice) and that no child outlives its scope. Planned, once a scope exists: an error cancelling its siblings; the laws of the four combinators as observational tests; every sequential run of a scope being among its concurrent results.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs) checks a pure model of the deadline law (`deadline_meet_is_a_semilattice`: the meet is `min`) and that no child outlives its task group (`no_child_outlives_its_scope`). Planned, once a task group exists: an error cancelling its siblings; the laws of the four combinators as observational tests; every sequential run of a task group being among its concurrent results.
 
 ### R8. Effect keys
 
-**Object.** A set of keys that a sink has taken. Applying an operation under a key twice is the same as applying it once:
+**Object.** A join-semilattice of the effect ids a sink has taken, under union, paired with the largest epoch it has taken ([ontology, section 10](#10-holds-and-fences)). Applying an operation under a key twice is the same as applying it once:
 
 apply(apply(s, (k, op)), (k, op)) = apply(s, (k, op))
 
-Combined with fencing ([R3](#r3-stamp-order)): a sink refuses a token smaller than the largest it has accepted.
+Combined with fencing ([R3](#r3-tag-order)): a sink refuses an epoch smaller than the largest it has accepted.
 
-**Licenses.** Turning an effect that is not idempotent into one that is, so that retries, second copies and a hold's handover to a new holder are safe.
+**Licenses.** Turning an effect that is not idempotent into one that is, so that retries, second copies and the passing of a hold to a new holder are safe.
 
-**In NoXerve.** `SinkFence::accept(epoch, id)` in [`hold.rs`](../crates/noxerve-replication/src/hold.rs): a receiver takes each effect id at most once and refuses epochs older than the newest it has seen. `SinkFence::raise(epoch)` refuses older epochs from then on without taking an effect; a new holder of the hold raises the fence of a sink before it reads from it.
+**In NoXerve.** `SinkFence::accept(epoch, id)` in [`hold.rs`](../crates/noxerve-replication/src/hold.rs): a receiver takes each effect id at most once and refuses epochs older than the newest it has seen. `SinkFence::raise(epoch)` refuses older epochs from then on without taking an effect; a new holder raises the fence of a sink before it reads from it.
 
 **Tests today.** `the_sink_takes_each_effect_once_and_fences_old_tokens` (unit test).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): a `SinkFence` takes each key at most once, refuses stale tokens and is idempotent under duplicate delivery; a `register` write repeated with the same stamp and value is accepted again and answers as it did the first time. A retry after a newer write is still refused as stale ([protocol.md, section 13](protocol.md#13-open-questions)).
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): a `SinkFence` takes each key at most once (`sink_fence_takes_each_key_at_most_once`), refuses stale epochs (`sink_fence_refuses_stale_tokens`) and is idempotent under duplicate delivery (`sink_fence_is_idempotent_under_duplicate_delivery`); a `register` write repeated with the same stamp and value is accepted again and answers as it did the first time (`replica_write_is_idempotent_in_state_and_reply`, `register_store_is_idempotent_in_state_and_reply`). A retry after a newer write is still refused as stale ([protocol.md, section 13](protocol.md#13-open-questions)).
 
 ### R9. Agreed sequence (planned)
 
-**Object.** One total order of operations, agreed by a majority of replicas (consensus).
+**Object.** One chain of operations, the same functor from the operations into (ℕ, ≤) on every replica, agreed by a majority of replicas (consensus).
 
 **Licenses.** The operations that are not invariant-confluent: choosing a unique value, issuing sequential ids, decrementing under a bound. It is the top rung of the ladder and the most expensive.
 
-**In NoXerve.** Planned, for `lock` and `queue` (see [replication.md](replication.md#planned)).
+**In NoXerve.** Planned, for `queue` (see [replication.md](replication.md#planned)).
 
-**Tests planned.** Linearizability of `queue` histories; uniqueness of `lock` grants; tokens that only grow.
+**Tests planned.** Linearizability of `queue` histories; epochs that only grow.
 
 ### R10. Epoch counter
 
-**Object.** A monotone counter kept by a replica set with intersecting read and write quorums ([R4](#r4-quorum-system)). Its values are epochs `(number, maker, incarnation)`, ordered lexicographically ([R3](#r3-stamp-order)), where the maker is the worker that made the epoch and the incarnation names that worker's start. Three operations: `read`, `increment`, and `advance_if(expected)`, a compare-and-set that moves the counter to a new epoch of its caller only if it holds `expected`. Every change of value is a round of single-value Paxos whose ballot is an epoch, and a new value is the round's own ballot; a read returns the epoch accepted under the largest ballot, as an ABD read does ([protocol.md, section 7.8](protocol.md#78-epochs-version-0-provisional)).
+**Object.** A counter from the real-time order of its completed increments into the chain of epochs `(number, maker, incarnation)`, ordered lexicographically ([R3](#r3-tag-order)), kept by a replica set with intersecting read and write quorums ([R4](#r4-quorum-system)); the maker is the worker that made the epoch and the incarnation names that worker's start. Three operations: `read`, `increment`, and `advance_if(expected)`, a compare-and-set that moves the counter to a new epoch of its caller only if it holds `expected`. Every change of value is a round of single-value Paxos whose ballot is an epoch, and a new value is the round's own ballot; a read returns the epoch accepted under the largest ballot, as an ABD read does ([protocol.md, section 7.8](protocol.md#78-epochs-version-0-provisional)).
 
 **Laws.** With fewer than a quorum of replicas without their state at once:
 
 1. **Monotone.** A replica's accepted ballot and promise never decrease, restarts included, and neither does the counter's value.
-2. **Unique.** No two completed increments return the same epoch.
-3. **Ordered in real time.** An increment that completes before another starts returns a smaller epoch, with a smaller number.
+2. **Unique.** No two completed increments return the same epoch: the counter is injective.
+3. **Ordered in real time.** An increment that completes before another starts returns a smaller epoch, with a smaller number: the counter is strictly monotone.
 4. **Reads see completed increments.** A read that starts after an increment completed returns that epoch or a larger one.
 5. **Quorum only.** Only a side of a partition that holds a quorum of the replicas completes an increment or a read. Epochs made on different sides at different times are still ordered, so a sink that took the larger refuses the smaller.
 6. **Recovery before answers.** A replica that restarts with its stored state goes on at once. One that lost its state answers nothing but `recovering` until it has read enough other replicas that every quorum includes one of them, and then holds every epoch completed before its recovery started. It holds that epoch as adopted, not accepted, until it accepts one itself, and an operation does not count an adopted epoch toward a write quorum. The replicas it read record the recovery and name it in their replies, so an operation drops an answer whose state was lost.
 
 A compare-and-set swaps only when the counter holds the expected epoch, and at most one swaps from a given epoch; one that ends in a conflict may or may not take effect, as an increment would.
 
-**Licenses.** Fencing with no clock: a sink that has taken an epoch refuses every smaller one, so a new owner is told apart from an old one by an order every worker shares, not by a timeout. In NoXerve, each `register` key has an epoch counter on its replica set: a worker that finds the key's replica set changed increments it before its operation, and the epoch number fences the key's operations.
+**Licenses.** Fencing with no clock: a sink that has taken an epoch refuses every smaller one, so a new holder is told apart from an old one by an order every worker shares, not by a timeout. In NoXerve, each `register` key has an epoch counter on its replica set: a worker that finds the key's replica set changed increments it before its operation, and the epoch number fences the key's operations.
 
 **In NoXerve.** [`epoch.rs`](../crates/noxerve-replication/src/epoch.rs): `EpochReplica`, `EpochClient`, `EpochOp`, `Recovery`; the runtime library's use for registers is in [`replicas.rs`](../crates/noxerve-runtime/src/replicas.rs).
 
 **Tests today.** Unit tests in `epoch.rs`, among them `an_answer_lost_in_a_recovery_does_not_count`, `a_passed_round_does_not_swap` and `an_adopted_epoch_does_not_count_as_held`.
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs), over seeded runs of three replicas and three clients on a network that loses, duplicates and reorders messages, with restarts that keep or lose state, and partitions: `epoch_replicas_are_monotone` (1), `epoch_increments_are_unique` (2), `epoch_increments_are_ordered_in_real_time` (3), `epoch_reads_see_completed_increments` (4, with the compare-and-set's rules), `epoch_needs_a_quorum` (5), `epoch_recovery_reads_a_quorum_first` (6). `epoch_runs_cover_recovery_and_compare_and_set` checks that the runs reach recoveries, swaps and mismatches.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs), over seeded runs of three replicas and three clients that lose, duplicate and reorder messages, with restarts that keep or lose state, and partitions: `epoch_replicas_are_monotone` (1), `epoch_increments_are_unique` (2), `epoch_increments_are_ordered_in_real_time` (3), `epoch_reads_see_completed_increments` (4, with the compare-and-set's rules), `epoch_needs_a_quorum` (5), `epoch_recovery_reads_a_quorum_first` (6). `epoch_runs_cover_recovery_and_compare_and_set` checks that the runs reach recoveries, swaps and mismatches.
 
 ## Composition laws
 
-The combinators of [R7](#r7-scoped-composition-partly-planned) obey these laws, where 0 is the expression that publishes nothing and ends:
+The combinators of [R7](#r7-task-groups-partly-planned) obey these laws, where 0 is the expression that publishes nothing and ends:
 
 - f | g = g | f
 - (f | g) | h = f | (g | h)
@@ -440,15 +703,15 @@ Two equations do **not** hold, and they matter most:
 - f | f ≠ f: running a call twice publishes twice.
 - f >x> (g | h) ≠ (f >x> g) | (f >x> h): the right side runs f twice.
 
-Both say the same thing: a rewrite that duplicates or merges calls is sound only for calls declared idempotent or read-only. This is why S2 asks services to declare which calls are not idempotent, and why G3 and G11 forbid the runtime library from repeating anything else.
+Both say the same thing: a rewrite that duplicates or merges calls is sound only for calls declared idempotent or read-only. In the category of calls, f ⊗ f is not f, and copying is not natural for effectful calls. This is why S2 asks services to declare which calls are not idempotent, and why G3 and G11 forbid the runtime library from repeating anything else.
 
-**Sequence and concurrency.** Sequential composition · and concurrent composition ‖ satisfy the exchange law (a ‖ b) · (c ‖ d) ≤ (a · c) ‖ (b · d), where ≤ means "every behaviour of the left is a behaviour of the right". With the empty program as the unit of both, it gives a · b ≤ a ‖ b. The runtime library may therefore run a scope's children with any degree of concurrency it chooses. The inequality runs one way only: turning "do a, wait, then do b" into two independent lanes adds behaviours, and is correct only when nothing in b depends on a.
+**Sequence and concurrency.** Sequential composition · and concurrent composition ‖ satisfy the exchange law (a ‖ b) · (c ‖ d) ≤ (a · c) ‖ (b · d), where ≤ means "every behaviour of the left is a behaviour of the right". With the empty program as the unit of both, it gives a · b ≤ a ‖ b. The runtime library may therefore run a task group's children with any degree of concurrency it chooses. The inequality runs one way only: turning "do a, wait, then do b" into two independent lanes adds behaviours, and is correct only when nothing in b depends on a. On pure functions both sides are equal, and the category of calls is symmetric monoidal ([ontology, section 11](#11-calls)).
 
-**Pipelines need no service primitive of their own.** With stateless stages, any composition of pipelines and farms (pools of identical stages) can be rewritten into one normal form: a farm around a sequential composition of the stages. So a pool and sequential composition generate the stateless part, and a pipeline is a pattern. Separate stages pay off only when they hold state, are pinned to data or hardware, or are dominated by communication. A stage may emit zero or more outputs for each input, as f >x> g allows.
+**Pipelines need no service primitive of their own.** With stateless stages, any composition of pipelines and farms (pools of identical stages) can be rewritten into one normal form: a farm around a sequential composition of the stages. So a pool and sequential composition generate the stateless part, and a pipeline is a pattern. Separate stages pay off only when they hold state, are pinned to data or hardware, or are dominated by communication. A stage may emit zero or more outputs for each input, as f >x> g allows: it is an arrow of the Kleisli category of lists.
 
-**Series-parallel work.** Computations whose concurrency lives in scopes form series-parallel graphs. For them, a randomized work-stealing scheduler on P workers runs in expected time T₁/P + O(T∞), where T₁ is the total work and T∞ the longest chain of dependent steps.
+**Series-parallel work.** Computations whose concurrency lives in task groups form series-parallel graphs. For them, a randomized work-stealing scheduler on P workers runs in expected time T₁/P + O(T∞), where T₁ is the total work and T∞ the longest chain of dependent steps.
 
-**Reads that cannot see absence.** Monotone flow of information, with reads that never observe that something is missing, gives results independent of the schedule. A stream handler that polls whether a channel is empty, or a scope that reads how many children are still running, breaks this: its result depends on timing.
+**Reads that cannot see absence.** Monotone flow of information, with reads that never observe that something is missing, gives results independent of the schedule. A stream handler that polls whether a channel is empty, or a task group that reads how many children are still running, breaks this: its result depends on timing.
 
 ## Cost laws
 
@@ -464,9 +727,9 @@ The laws above say what the runtime library may do. The cost laws say what it is
 What they mean for NoXerve:
 
 - **Every wait says how many answers it needs and by when.** A wait for all runs at the pace of the slowest part. Waiting for the first answer, or for at least k, and cancelling the rest, cuts the tail. A second copy sent after the 95th percentile of the expected time costs about 5% more load, and is licensed only for idempotent functions.
-- **Fan-out goes through a tree.** Direct sends serialize on the sender's uplink: in the [measurement above](#measured), 1,000 members are reached in 65 ms through the tree and 522 ms by direct sends.
+- **Fan-out goes through a tree.** Direct sends serialize on the sender's uplink: in the [measurement above](#measured), 1,000 workers are reached in 65 ms through the tree and 522 ms by direct sends.
 - **Each caller balances with two choices, and keys with a bound.** A second random choice is what removes the long queues, so a caller needs no global view of load: the calls it has in flight and the latency it measures are enough (see [placement.md](placement.md#choosing-by-load) for the measurements). Bounded loads keeps every worker within c times the mean at the price of moving a key's calls only while its worker is overloaded.
-- **All-to-all updates carry the κ term.** State in which every member's update must reach every other member, such as a large room, grows its coordination cost with p², so it is split into shards as it grows. Replies that are independent of each other add no κ term.
+- **All-to-all updates carry the κ term.** State in which every worker's update must reach every other worker, such as a large room, grows its coordination cost with p², so it is split into shards as it grows. Replies that are independent of each other add no κ term.
 
 ## How the laws are tested
 
@@ -475,8 +738,9 @@ The tests follow the tiers.
 - **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists its law tests; they are in `tests/laws.rs` in the replication, placement and membership crates. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
 - **Runtime primitives also get deterministic simulations** under reordering, duplication, loss, crashes and pauses. They exist today for membership, `register`, `hold`, the epoch counter, `blob` and the fan-out tree (see [replication.md](replication.md#how-it-is-tested)).
 - **The epoch counter is model checked.** The `noxerve-check` crate runs three real epoch counter replicas and two or three clients with Stateright, with lost requests and replies, duplicates, restarts that keep the stored state, and a replica that loses its state and recovers. It checks the counter's laws on the history of every run, that no replica's ballot goes down, that a replica without its state answers nothing, and that a recovered replica holds every completed epoch. Every order of every request is explored for an increment against a read and a compare-and-set against a read (about 50,000 states each), and longer runs are explored by random walks (5 million states each): five operations of two clients with three faults, and two compare-and-sets racing three reads of a third client while replicas lose their state twice. A nightly run explores every order for an increment against a read with one fault, and a compare-and-set against an increment (about 5 million states each), and 300 million states of random walks. Two planted bugs are found: an operation that counts an answer whose state a recovery lost, and a replica that answers from nothing after losing its state. A third, an operation that counts an epoch a replica adopted in a recovery as held, breaks the laws on a fixed history of the model, and the random walks over three clients find it.
-- **The `hold` runtime primitive is model checked.** The `noxerve-check` crate explores every schedule of the real hold voters and candidates with Stateright, within bounds: 3 voters, 2 candidates and a few rounds. A round is a step of the model in which every candidate may tick once, in any order; no member reads it. A shared budget of faults is spent on lost, duplicated and postponed messages, a candidate that stalls through a round, a voter that wrongly declares a live candidate dead, a candidate wrongly told that it is suspected, and a crash: a voter that restarts from what it stored, or a candidate that starts again in a new incarnation. The model checks the three epoch properties: each epoch has one holder, epochs grow from holder to holder, and the sink never takes an older epoch after a newer one. Once calm (faults end, and every voter learns the truth about every candidate), it also checks that some candidate comes to have the hold, and that no holder is superseded unless a voter declared it dead. It does not ask that two holders never overlap: a holder that has not yet learned of a newer epoch still holds in its own eyes, and the sink's fence stops its effects. Every change checks a budget of 3 faults (about 460,000 states); a nightly run checks 4 (about 4.3 million).
-- **The `hold`, `register` and epoch counter runtime primitives run together on a seeded simulation bus.** One seed drives real hold voters and candidates and real `register` replicas and clients through loss, duplication, reordering, delays, partitions in one or both directions, paused members, crashes with restarts from stored state, and a pace of hold rounds that each client changes at random, from 5 to 200 ms. Membership's verdicts come from an oracle that is also wrong during the faults: it declares live clients dead and takes it back, and tells clients they are suspected. After the fault phase, a majority of the servers heal, and the run must then make progress: a holder within 5 s; no holder granted the hold after healing loses it unless it gives it up; and every register operation complete. Every run checks the hold's epoch properties and that every effect is sent while its sender has the hold, measures the share of time in which some candidate has the hold, and reports how long two holders overlapped in real time and how many effects the sink's fence refused: a metric, not a failure. It checks the register's history for linearizability. A seed gives the same event log, byte for byte, every time. The bus also checks that no register tag is ever stored with two values. Its clients also read, increment and compare-and-set an epoch counter on the servers, some of which lose their counter state in a crash and recover; every run checks the counter's laws on its history and that every recovery holds every epoch completed before it, and once healed, every counter operation must complete. Every change runs 64 fixed seeds and every seed that once failed; a nightly run sweeps 200,000 new seeds.
+- **The `hold` runtime primitive is model checked.** The `noxerve-check` crate explores every schedule of the real hold voters and candidates with Stateright, within bounds: 3 voters, 2 candidates and a few rounds. A round is a step of the model in which every candidate may tick once, in any order; no worker reads it. A shared budget of faults is spent on lost, duplicated and postponed messages, a candidate that stalls through a round, a voter that wrongly declares a live candidate dead, a candidate wrongly told that it is suspected, and a crash: a voter that restarts from what it stored, or a candidate that starts again in a new incarnation. The model checks the three epoch properties: each epoch has one holder, epochs grow from holder to holder, and the sink never takes an older epoch after a newer one. Once calm (faults end, and every voter learns the truth about every candidate), it also checks that some candidate comes to have the hold, and that no holder is superseded unless a voter declared it dead. It does not ask that two holders never overlap: a holder that has not yet learned of a newer epoch still holds in its own eyes, and the sink's fence stops its effects. Every change checks a budget of 3 faults (about 460,000 states); a nightly run checks 4 (about 4.3 million).
+- **The `hold`, `register` and epoch counter runtime primitives run together on a seeded simulation bus.** One seed drives real hold voters and candidates and real `register` replicas and clients through loss, duplication, reordering, delays, partitions in one or both directions, paused workers, crashes with restarts from stored state, and a pace of hold rounds that each client changes at random, from 5 to 200 ms. Membership's verdicts come from an oracle that is also wrong during the faults: it declares live clients dead and takes it back, and tells clients they are suspected. After the fault phase, a majority of the servers heal, and the run must then make progress: a holder within 5 s; no holder granted the hold after healing loses it unless it gives it up; and every register operation complete. Every run checks the hold's epoch properties and that every effect is sent while its sender has the hold, measures the share of time in which some candidate has the hold, and reports how long two holders overlapped in real time and how many effects the sink's fence refused: a metric, not a failure. It checks the register's history for linearizability. A seed gives the same event log, byte for byte, every time. The bus also checks that no register tag is ever stored with two values. Its clients also read, increment and compare-and-set an epoch counter on the servers, some of which lose their counter state in a crash and recover; every run checks the counter's laws on its history and that every recovery holds every epoch completed before it, and once healed, every counter operation must complete. Every change runs 64 fixed seeds and every seed that once failed; a nightly run sweeps 200,000 new seeds.
+- **The challenge suite composes them end to end.** [`examples/challenges`](../examples/challenges/README.md) solves fifteen classic distributed-systems problems with the runtime library alone, among them leader election, a replicated key-value store, counters, unique ids, scatter-gather, a barrier and a saga. Its workers run in one process behind a proxy that partitions them, severs their links and slows their traffic, and they crash and restart with or without their data. The tests check what the workers decide, never how long anything took, and histories of `register` operations are checked for linearizability.
 - **Service primitives get refusal tests and simulations** (planned): tests that the SDK and `cargo noxerve pack` refuse code that relies on a law it was not given, and simulations of services under every arrival order of small gathers, duplicated delivery of idempotent calls, a crash at every await point, forced second copies, and deadlines. See [primitives.md](primitives.md#declaring-laws).
 - **The checks are themselves checked** (planned): a combiner declared commutative that is not, and an increment declared idempotent, must each be caught, the first by a law test and the second by a simulation within a fixed number of seeds.
 
@@ -486,28 +750,28 @@ The law tests found four behaviours that broke a law stated here: duplicate node
 
 Performance is checked by counting, never by timing. A count is the same on every run, so CI can hold it to a tight limit; timings on shared machines vary too much from run to run for that.
 
-- **Scale simulations.** [`noxerve-sim`](../crates/noxerve-sim/src/main.rs) simulates a deployment of nodes and a group of members in one process, in virtual time. One seed drives every scenario, and the same seed gives the same report, byte for byte. Results are counted in protocol periods, relay rounds, hops, messages, keys and service times, never in seconds of the machine that runs the simulation. Most results have a limit taken from a law or a bound stated in these documents, such as ⌈c × mean⌉ for bounded loads, the depth of a heap for a broadcast tree, or the crash-detection bound of membership, and a result beyond its limit fails CI. The others are baselines, reported without a limit: failure detection under stress is one. Every change runs 1,000 members and 1,000 nodes; a nightly run, 5,000 members (2,000 for the heterogeneous scenario) and 10,000 nodes. The results are in [placement.md](placement.md) and, for broadcast trees, [above](#measured).
+- **Scale simulations.** [`noxerve-sim`](../crates/noxerve-sim/src/main.rs) simulates a root cluster of nodes and a group of workers in one process, in virtual time. One seed drives every scenario, and the same seed gives the same report, byte for byte. Results are counted in protocol periods, relay rounds, hops, messages, keys and service times, never in seconds of the machine that runs the simulation. Most results have a limit taken from a law or a bound stated in these documents, such as ⌈c × mean⌉ for bounded loads, the depth of a heap for a broadcast tree, or the crash-detection bound of membership, and a result beyond its limit fails CI. The others are baselines, reported without a limit: failure detection under stress is one. Every change runs 1,000 workers and 1,000 nodes; a nightly run, 5,000 workers (2,000 for the heterogeneous scenario) and 10,000 nodes. The results are in [placement.md](placement.md) and, for broadcast trees, [above](#measured).
 
   | Group | What it measures |
   |---|---|
   | `placement` | how evenly keys spread, and how many move when one node leaves, when 1% join, and when a tenth are replaced; weights and needs |
   | `routing` | load-aware routing in one group of 16 workers: a hot key, a slow worker, keys spread evenly |
   | `balance` | bounded loads and two choices over the whole group |
-  | `fanout` | the depth of broadcast trees and how evenly they spread forwarding, with and without sites; delivery by the relays under loss and crashes |
-  | `relays` | the choice of relays for members that others cannot reach directly |
+  | `fanout` | the depth of broadcast trees and how evenly they spread forwarding, with and without clusters; delivery by the relays under loss and crashes |
+  | `relays` | the choice of relays for workers that others cannot reach directly |
   | `membership` | joins, a crash, loss |
-  | `heterogeneous` | slow members, three distant sites, a whole site failing |
+  | `heterogeneous` | slow workers, three distant clusters, a whole cluster failing |
   | `stress-starved`, `stress-lossy`, `stress-slowed` | the failure detector with starved observers, with lossy and flapping links, and in a uniformly slowed cluster |
 
 - **Benchmarks.** [`noxerve-bench`](../crates/noxerve-bench/src/lib.rs) counts the instructions each hot path executes, under Valgrind's Callgrind (with Gungraun). Only the operation is counted, not its setup. A nightly run compares every count with [`baseline.json`](../crates/noxerve-bench/baseline.json) and fails if one is more than 5% above it. Counts depend on the compiler, so the benchmarks are built with the Rust release named in `crates/noxerve-bench/rust-version`. A new release, or an intended change to a hot path, comes with a new baseline: every run uploads its counts as one (`bench-baseline.json`). The baseline is a file in the repository, so a change that moves it shows in review, and the check needs no outside service and no write access to the repository. A count can also move when a change elsewhere alters how the compiler inlines the code it counts, so a failed comparison is a reason to look, not yet a verdict.
 
   | Benchmark | Instructions |
   |---|---|
-  | `place` 3 replicas of 100 / 1,000 / 10,000 members | 158,477 / 1,746,183 / 19,196,347 |
-  | the full ranking of 1,000 members | 1,756,153 |
+  | `place` 3 replicas of 100 / 1,000 / 10,000 workers | 158,477 / 1,746,183 / 19,196,347 |
+  | the full ranking of 1,000 workers | 1,756,153 |
   | `place_on` 3 of 1,000 nodes, weighted, with needs | 3,322,689 |
   | bounded loads over a ranking of 1,000 | 18,427 |
-  | one broadcast tree over 1,000 members, fan-out 8 | 746,214 |
+  | one broadcast tree over 1,000 workers, fan-out 8 | 746,214 |
   | NoxDataType encode / decode of a record with 1 KiB of bytes | 88,044 / 273,715 |
   | `map` merge of a delta of 2,000 entries into 10,000 | 25,975,467 |
   | `map` delta between two replicas of 10,000 entries that differ in 100, exactly / from a digest | 19,274,829 / 34,338,944 |

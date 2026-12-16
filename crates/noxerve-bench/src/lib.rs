@@ -20,32 +20,32 @@ pub mod compare;
 pub mod placement {
     use noxerve_placement::balance::{LoadBound, bounded};
     use noxerve_placement::fanout::{FanoutPlan, FanoutTree};
-    use noxerve_placement::{ClusterSalt, Needs, Profile, View, WorkerId, place, place_on};
+    use noxerve_placement::{GroupSalt, Needs, Profile, View, WorkerId, place, place_on};
 
     /// A salt and a view of `n` members.
-    pub fn view(n: u64) -> (ClusterSalt, View) {
-        (ClusterSalt::derive(b"noxerve-bench"), View::new(1, 0..n))
+    pub fn view(n: u64) -> (GroupSalt, View) {
+        (GroupSalt::derive(b"noxerve-bench"), View::new(1, 0..n))
     }
 
     /// `place` of 3 replicas for one key.
-    pub fn place_3(input: &(ClusterSalt, View)) -> Vec<WorkerId> {
+    pub fn place_3(input: &(GroupSalt, View)) -> Vec<WorkerId> {
         place(&input.0, &input.1, b"bench", b"some key", 3)
     }
 
     /// The full ranking of one key, as bounded loads and retries walk it.
-    pub fn rank_all(input: &(ClusterSalt, View)) -> Vec<WorkerId> {
+    pub fn rank_all(input: &(GroupSalt, View)) -> Vec<WorkerId> {
         let n = input.1.members().len();
         place(&input.0, &input.1, b"bench", b"some key", n)
     }
 
     /// `n` nodes, every tenth with weight 4, a GPU and more memory.
-    pub fn profiles(n: u64) -> (ClusterSalt, Vec<(WorkerId, Profile)>, Needs) {
+    pub fn profiles(n: u64) -> (GroupSalt, Vec<(WorkerId, Profile)>, Needs) {
         let nodes = (0..n)
             .map(|w| {
                 let big = w % 10 == 0;
                 let profile = Profile {
                     weight: if big { 4 } else { 1 },
-                    site: Some(if big { "a" } else { "b" }.into()),
+                    cluster: Some(if big { "a" } else { "b" }.into()),
                     features: if big {
                         ["gpu".to_string()].into()
                     } else {
@@ -60,11 +60,11 @@ pub mod placement {
             features: Default::default(),
             at_least: [("ram-mb".to_string(), 2_000)].into(),
         };
-        (ClusterSalt::derive(b"noxerve-bench"), nodes, needs)
+        (GroupSalt::derive(b"noxerve-bench"), nodes, needs)
     }
 
     /// `place_on` of 3 replicas, weighted, every node eligible.
-    pub fn place_on_3(input: &(ClusterSalt, Vec<(WorkerId, Profile)>, Needs)) -> Vec<WorkerId> {
+    pub fn place_on_3(input: &(GroupSalt, Vec<(WorkerId, Profile)>, Needs)) -> Vec<WorkerId> {
         let (salt, nodes, needs) = input;
         place_on(
             salt,

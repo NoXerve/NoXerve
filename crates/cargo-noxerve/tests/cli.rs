@@ -333,6 +333,6 @@ fn signs_verifies_and_revokes() {
     assert!(verified.ends_with("not revoked at epoch 2\n"), "{verified}");
 }
 
-fn noxerve_placement_salt(seed: &str) -> noxerve_placement::ClusterSalt {
-    noxerve_placement::ClusterSalt::derive(seed.as_bytes())
+fn noxerve_placement_salt(seed: &str) -> noxerve_placement::GroupSalt {
+    noxerve_placement::GroupSalt::derive(seed.as_bytes())
 }

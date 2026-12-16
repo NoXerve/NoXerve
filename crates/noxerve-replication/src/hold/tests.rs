@@ -167,7 +167,7 @@ fn config_checks_the_round_counts() {
 
 #[test]
 fn succession_ranks_every_member_the_same_way() {
-    let salt = ClusterSalt::derive(b"test");
+    let salt = GroupSalt::derive(b"test");
     let view = View::new(1, [10, 20, 30, 40]);
     let order = succession(&salt, &view, b"leader");
     assert_eq!(order.len(), 4);

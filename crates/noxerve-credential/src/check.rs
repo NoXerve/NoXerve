@@ -20,7 +20,7 @@ pub const MAX_CREDENTIAL_SIZE: usize = 8192;
 /// The most blocks a checker reads: the issued block and 15 attenuations.
 pub const MAX_BLOCKS: usize = 16;
 
-/// The keys a deployment trusts to issue credentials, and what it has
+/// The keys a root cluster trusts to issue credentials, and what it has
 /// revoked.
 ///
 /// The identity service keeps it in replicated state that only a quorum may
@@ -182,7 +182,7 @@ impl Refusal {
 
 /// Checks credentials against a trust set and a policy, offline.
 ///
-/// The embedding program keeps one per deployment and replaces its trust set
+/// The embedding program keeps one per root cluster and replaces its trust set
 /// and policy when the identity service publishes new ones. The check reads
 /// no clock.
 #[derive(Clone, Debug)]

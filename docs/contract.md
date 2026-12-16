@@ -32,7 +32,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | S1 | **No hidden state.** Durable data lives only in declared state. |
 | S2 | **Idempotent by default.** A call that is not idempotent is declared so. |
 | S3 | **Deadlines on every call,** including calls the service makes. |
-| S4 | **No singletons.** The service never assumes it is the only worker; exclusivity uses declared locks, holds and registers. |
+| S4 | **No singletons.** The service never assumes it is the only worker; exclusivity uses declared holds and linearizable keyed state. |
 | S5 | **Start and stop fast,** within the limits the manifest declares. |
 | S6 | **Any worker may vanish.** The service is correct if any worker stops at any instant. |
 | S7 | **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state. |
@@ -43,7 +43,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | | Assumption |
 |---|---|
 | E1 | Workers and nodes fail only by stopping. An admitted worker follows the protocol. |
-| E2 | Messages may be delayed, lost or reordered, but the network is eventually stable for long enough for workers that are up to reach each other, directly or through other members that relay for them. |
+| E2 | Messages may be delayed, lost or reordered, but the links are eventually stable for long enough for workers that are up to reach each other, directly or through other workers that relay for them. |
 | E3 | Enough eligible nodes exist for the load, up to `[workers] max`. |
 | E4 | For state that needs a quorum (`register`, `hold`), a majority of the workers holding it are up and can reach each other. |
 
@@ -72,7 +72,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 
 - Exactly-once execution: a call that failed by its deadline may or may not have taken effect. S2 makes retries safe.
 - Progress for quorum state on the side of a network split that holds less than a majority: those calls fail by their deadline.
-- Any response time while the network is unstable.
+- Any response time while the links are unstable.
 - Failure detection without mistakes: a slow worker can be taken for a stopped one. S4 and S6 make this safe.
 - `[workers] min` when fewer eligible nodes exist than it needs.
 - Behaviour under workers that do not follow the protocol.

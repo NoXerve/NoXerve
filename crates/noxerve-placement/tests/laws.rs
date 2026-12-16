@@ -24,13 +24,13 @@ use std::time::Duration;
 use noxerve_placement::balance::{LoadBound, Loads, Rng, bounded, bounded_order, two_choices};
 use noxerve_placement::fanout::relay::{Message, Output, Relay, RelayConfig};
 use noxerve_placement::fanout::{FanoutPlan, FanoutTree, children};
-use noxerve_placement::{ClusterSalt, Needs, Profile, View, WorkerId, place, place_on};
+use noxerve_placement::{GroupSalt, Needs, Profile, View, WorkerId, place, place_on};
 use proptest::prelude::*;
 
 const CASES: u32 = 256;
 
-fn salt() -> ClusterSalt {
-    ClusterSalt::derive(b"law tests")
+fn salt() -> GroupSalt {
+    GroupSalt::derive(b"law tests")
 }
 
 // ---------------------------------------------------------------------------
@@ -56,7 +56,7 @@ fn names(bits: u8, all: &[&str]) -> BTreeSet<String> {
 fn profile() -> impl Strategy<Value = Profile> {
     (0u32..4, 0u8..4, prop::option::of(0u64..4)).prop_map(|(weight, features, ram)| Profile {
         weight,
-        site: None,
+        cluster: None,
         features: names(features, &["gpu", "disk"]),
         amounts: ram.map(|r| ("ram".to_string(), r)).into_iter().collect(),
     })
@@ -375,15 +375,15 @@ proptest! {
 // R6 fan-out tree
 // ---------------------------------------------------------------------------
 
-fn site_of(sites: u64) -> impl Fn(WorkerId) -> Option<String> {
-    move |w| (sites > 0).then(|| format!("site-{}", w % sites))
+fn cluster_of(clusters: u64) -> impl Fn(WorkerId) -> Option<String> {
+    move |w| (clusters > 0).then(|| format!("cluster-{}", w % clusters))
 }
 
-fn plan(view: &View, sites: u64) -> FanoutPlan {
-    if sites == 0 {
+fn plan(view: &View, clusters: u64) -> FanoutPlan {
+    if clusters == 0 {
         FanoutPlan::new(&salt(), view)
     } else {
-        FanoutPlan::with_sites(&salt(), view, site_of(sites))
+        FanoutPlan::with_clusters(&salt(), view, cluster_of(clusters))
     }
 }
 
@@ -414,9 +414,9 @@ proptest! {
     /// members and the sender, the sender is the root, every other member
     /// has exactly one parent, and nobody has more than f children.
     #[test]
-    fn fanout_tree_has_each_member_exactly_once((m, sender, key, f, sites) in tree_case()) {
+    fn fanout_tree_has_each_member_exactly_once((m, sender, key, f, clusters) in tree_case()) {
         let view = View::new(1, m);
-        let tree = plan(&view, sites).tree(sender, &key, f);
+        let tree = plan(&view, clusters).tree(sender, &key, f);
         let mut expected: BTreeSet<WorkerId> = view.members().iter().copied().collect();
         expected.insert(sender);
         prop_assert_eq!(tree.len(), expected.len());
@@ -436,25 +436,25 @@ proptest! {
         prop_assert!(copies.values().all(|&c| c == 1));
     }
 
-    /// R6: the depth is bounded by ⌈log_f n⌉ + c: without sites, at most
+    /// R6: the depth is bounded by ⌈log_f n⌉ + c: without clusters, at most
     /// ⌈log_f n⌉ (c = 0) for f ≥ 2, and a chain of n − 1 for f = 1; with
-    /// sites, the heads' tree, one hop and a heap in the largest site
+    /// clusters, the heads' tree, one hop and a heap in the largest cluster
     /// (`FanoutTree::depth_bound`).
     #[test]
-    fn fanout_tree_depth_is_logarithmic((m, sender, key, f, sites) in tree_case()) {
+    fn fanout_tree_depth_is_logarithmic((m, sender, key, f, clusters) in tree_case()) {
         let view = View::new(1, m);
-        let tree = plan(&view, sites).tree(sender, &key, f);
+        let tree = plan(&view, clusters).tree(sender, &key, f);
         let n = tree.len();
         let f = f.max(1);
         if f == 1 {
             prop_assert_eq!(tree.depth(), n - 1);
-        } else if sites == 0 {
+        } else if clusters == 0 {
             prop_assert!(tree.depth() <= ceil_log(f, n), "depth {} for n {n}, f {f}", tree.depth());
         } else {
-            let site = site_of(sites);
+            let cluster = cluster_of(clusters);
             let mut sizes: BTreeMap<Option<String>, usize> = BTreeMap::new();
             for &w in view.members() {
-                *sizes.entry(site(w)).or_default() += 1;
+                *sizes.entry(cluster(w)).or_default() += 1;
             }
             if !view.contains(sender) {
                 sizes.insert(Some(format!("outside {sender}")), 1);
@@ -470,15 +470,15 @@ proptest! {
     /// same tree, and `children` agrees with it.
     #[test]
     fn fanout_tree_is_deterministic(
-        ((m, sender, key, f, sites), shuffled) in tree_case()
+        ((m, sender, key, f, clusters), shuffled) in tree_case()
             .prop_flat_map(|c| { let m = c.0.clone(); (Just(c), Just(m).prop_shuffle()) }),
     ) {
         let view = View::new(1, m);
         let other = View::new(1, shuffled);
-        let tree = plan(&view, sites).tree(sender, &key, f);
-        prop_assert_eq!(&tree, &plan(&other, sites).tree(sender, &key, f));
-        prop_assert_eq!(&tree, &plan(&view, sites).tree(sender, &key, f));
-        if sites == 0 {
+        let tree = plan(&view, clusters).tree(sender, &key, f);
+        prop_assert_eq!(&tree, &plan(&other, clusters).tree(sender, &key, f));
+        prop_assert_eq!(&tree, &plan(&view, clusters).tree(sender, &key, f));
+        if clusters == 0 {
             for &me in tree.members() {
                 prop_assert_eq!(&children(&salt(), &other, sender, &key, me, f)[..], tree.children(me));
             }

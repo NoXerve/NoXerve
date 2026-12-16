@@ -3,7 +3,7 @@
   <img width="250" src="imgs/NoXerveDark.png" alt="NoXerve"/>
 </p>
 
-<p align="center"><b>NoXerve: a self-organizing service system for clusters of any size.</b><br/>
+<p align="center"><b>NoXerve: self-organizing services on clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
 <p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b></p>
@@ -19,7 +19,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced holds held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and has a hold through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its deployment by name and calls the deployment's service manager. Zero time is being finished: holds are fenced by epoch and membership counts rounds, with no clock; blob collection still waits a grace period counted in ticks, and moves to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced holds held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and has a hold through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its root cluster by name and calls the root cluster's service manager. Zero time is being finished: holds are fenced by epoch and membership counts rounds, with no clock; blob collection still waits a grace period counted in ticks, and moves to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -68,14 +68,14 @@ NoXerve ships no daemon and no command. Every program belongs to a service built
 The rest follows from the protocol:
 
 - A **service** is code that a group of **workers** runs, each in its own process with its own peer key and links. It ships as a `.nox` package (a WebAssembly component plus a manifest that declares its interfaces, its state and what it needs from a node) or is built into a program that embeds the runtime library.
-- Workers of one service form a **group**: a newcomer joins through any member, whose program decides admission. Gossip membership keeps each member's **view**, and placement computes from it which member handles each key, taking node profiles (capacity, site, features such as a GPU) into account.
+- Workers of one service form a **group**: a newcomer joins through any worker, whose program decides admission. Gossip membership keeps each worker's **view**, and placement computes from it which worker handles each key, taking node profiles (capacity, cluster, features such as a GPU) into account.
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across processes and nodes.
 - Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services that others call like any service.
 - A host can run trusted WebAssembly services in **kernel mode**: it links the kernel interfaces only into them, `dynamic` to describe and call any service by name and `manage` to manage the deployment through its service manager (more, such as starting processes, are planned). The package asks for it; the host program grants it. They are still ordinary distributed packages.
 
 Hosted services are WebAssembly components. The contract between a service and its host is a [WIT](wit/noxerve.wit) interface, so a service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component.
 
-No node, process or committee is special. Nothing is provisioned as a scheduler, registry, broker or master. Every member computes the same placement from shared inputs, and agreement uses the weakest form that is correct: computed, coordination-free (CRDTs), leaderless quorum, or leaderless consensus. See [docs/zero-center.md](docs/zero-center.md).
+No node, process or committee is special. Nothing is provisioned as a scheduler, registry, broker or master. Every worker computes the same placement from shared inputs, and agreement uses the weakest form that is correct: computed, coordination-free (CRDTs), leaderless quorum, or leaderless consensus. See [docs/zero-center.md](docs/zero-center.md).
 
 ## How it fits together
 
@@ -97,7 +97,7 @@ let worker = Worker::builder("org.example.echo")
     .key_file("echo.key")
     .listen("quic://0.0.0.0:43100")
     .advertise("quic://192.168.1.11:43100") // the address the others dial
-    .join("quic://192.168.1.10:43100")    // any member; leave out to start a group
+    .join("quic://192.168.1.10:43100")    // any worker; leave out to start a group
     .credential(b"s3cret".to_vec())
     .admit(|peer| match peer.credential {
         b"s3cret" => Decision::Allow,

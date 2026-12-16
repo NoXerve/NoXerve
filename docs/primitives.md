@@ -19,13 +19,13 @@ Every service primitive and pattern is described the same way:
 - **Built from**: the runtime primitives under it.
 - **Today**: what exists.
 
-| Group | Members | Status |
+| Group | Service primitives | Status |
 |---|---|---|
 | [Declaring laws](#declaring-laws) | function laws, combiner laws, ordered and unordered results | built: `[laws]` in the manifest, combiner laws with generated tests, compile-time refusals; effect keys and stream laws planned |
-| [Talking](#talking) | [call](#call), [stream](#stream), [event](#event), [peer call](#peer-call) | calls and peer calls built between processes; streams and service events planned |
-| [Doing several things at once](#doing-several-things-at-once) | [scope](#scope-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other member built; scopes, gather and reduce planned |
-| [Keeping state](#keeping-state) | [shared state](#shared-state) | `map`, `register`, `hold` and `blob` run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
-| [Choosing and acting alone](#choosing-and-acting-alone) | [choice](#choice), [hold](#hold), [lock and queue](#lock-and-queue-planned), [fenced effects](#fenced-effects) | choice and holds built; the sink fence built; lock and queue planned |
+| [Talking](#talking) | [call](#call), [stream](#stream), [event](#event) | calls to a named worker, by key, by load and to all built between processes, as four operations; one call with a target, streams and service events planned |
+| [Doing several things at once](#doing-several-things-at-once) | [task group](#task-group-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other worker built; task groups, gather and reduce planned |
+| [Keeping state](#keeping-state) | [state](#state) | keyed state as the kinds `map` (`merge`) and `register` (`linearizable`), and `blob`, run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
+| [Choosing and acting alone](#choosing-and-acting-alone) | [select](#select), [hold](#hold), [queue](#queue-planned), [fenced effects](#fenced-effects) | select built; holds built as the state kind `hold`; the sink fence built; queue planned |
 | [Growing](#growing) | [workers](#workers-planned) | planned |
 | [Patterns](#patterns) | [pool](#pool), [room](#room), [scatter-gather](#scatter-gather), [pipeline](#pipeline) | planned |
 
@@ -58,8 +58,8 @@ A `once` function may name one of its parameters as its **effect key**. The runt
 3. a reduction over unordered results with a combiner that is not declared commutative;
 4. a fold over a stream that may repeat items, with a combiner that is not idempotent and items without keys;
 5. a read-modify-write on state that merges;
-6. a task that outlives its scope;
-7. a write to a fenced sink without a hold's token;
+6. a task that outlives its task group;
+7. a write to a fenced sink without a hold's epoch;
 8. a law declaration without a generator for its tests;
 9. any way to name a node: the SDK has no type for one (G1).
 
@@ -90,14 +90,23 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ### Call
 
-- **Use it when:** one party asks another for a result.
-- **Limits:** request and response only; a long result is a [stream](#stream). A call that fails by its deadline may or may not have taken effect.
-- **Laws it asks of you:** the law of the function called: `read-only`, `idempotent` or `once` (planned).
+- **Use it when:** one party asks a service for a result, or for an effect.
+- **Limits:** a call that fails by its deadline may or may not have taken effect; the reply is one value, none, or a [stream](#stream).
+- **Laws it asks of you:** the law of the function called: `read-only`, `idempotent` or `once`.
 - **What the runtime library may do:** pick the worker that answers, by key and by load; retry a `read-only` or `idempotent` call on another worker, or send it a second copy when the first is slow; retry a `once` call that has an effect key. Balancing picks which worker runs a call, never how many.
-- **Rules it enforces:** S3, because the deadline is a required argument (planned in the SDK), and a callee inherits the smaller of its caller's remaining time and its own; S2, because retries and second copies exist only where the law allows (planned).
-- **Built from:** [placement](foundations.md#r5-placement) for routing, [scoped composition](foundations.md#r7-scoped-composition-partly-planned) for deadlines, [effect keys](foundations.md#r8-effect-keys), [stamp order](foundations.md#r3-stamp-order) for the view epoch.
-- **Today:** typed by WIT; carries [NoxDataType](datatype.md) values, so callables and sessions travel as arguments and results. The runtime library sends the call to a worker of the service over a link. A call with a key goes to the first worker placement ranks for it, or the next in rank when that one is overloaded as the caller sees it (bounded loads); a call that any worker may answer goes to the cheaper of two workers drawn at random, by calls in flight and latency (two choices); either is forwarded once. Every call has a deadline, and the time left travels with each hop. A call to a `read-only` or `idempotent` function is retried on another worker; a `once` call goes to one worker. Many calls share one connection. See [architecture.md](architecture.md#how-a-call-travels).
-- **Terms:** *function*, *session* (a call target with state of its own, a WIT `resource`), *callable* (a function passed as a value).
+- **Rules it enforces:** S3, because the deadline is a required argument, and a callee inherits the smaller of its caller's remaining time and its own; S2, because retries and second copies exist only where the law allows; S4, because a target names a worker only as [select](#select) returned it, tagged with its view epoch (planned), and a missing worker is an ordinary error.
+- **Built from:** [placement](foundations.md#r5-placement) for routing, [task groups](foundations.md#r7-task-groups-partly-planned) for deadlines, [effect keys](foundations.md#r8-effect-keys), [tag order](foundations.md#r3-tag-order) for the view epoch.
+- **Target.** Every call names its target, which the runtime library evaluates on the caller's view within the call's [scope](concepts.md#scopes):
+
+  | Target | Goes to |
+  |---|---|
+  | `worker(w)` | the worker `w`, which [select](#select) returned |
+  | `key(k)` | the first worker that placement ranks for `k`, or the next in rank while that one is overloaded as the caller sees it (bounded loads) |
+  | `any` | the cheaper of two workers drawn at random, by calls in flight and latency (two choices) |
+  | `all` | every worker of the group, as a [gather](#gather) |
+
+- **Today:** one call with a target is planned; the runtime library offers the four targets as four operations: `Worker::call(worker, ...)`, `Worker::call_key(key, ...)`, `Worker::call_any(...)` and `Worker::broadcast(...)`, and `peer.call`, `peer.call-key`, `peer.call-any` and `peer.broadcast` in `noxerve:platform/peer` for a hosted component, which the SDK offers as `F.call(worker, args)`, `F.call_key(key, args)`, `F.call_any(args)` and `F.broadcast(args)`. A client's call goes to the worker it is linked to, and a call with a key is forwarded once to the worker placement ranks first. Calls are typed by WIT and carry [NoxDataType](datatype.md) values, so callables and sessions travel as arguments and results. Every call has a deadline, and the time left travels with each hop. A call to a `read-only` or `idempotent` function is retried on another worker; a `once` call goes to one worker. Many calls share one connection. See [architecture.md](architecture.md#how-a-call-travels).
+- **Terms:** *function*, *target*, *reply*, *session* (a call target with state of its own, a WIT `resource`), *callable* (a function passed as a value).
 
 ### Stream
 
@@ -105,56 +114,45 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **Limits:** one direction per stream; flow control applies, so a slow reader slows the writer.
 - **Laws it asks of you:** a handler of a stream that may deliver an item more than once must be idempotent, or take items with keys.
 - **What the runtime library may do:** deliver at least once where the handler allows it.
-- **Rules it enforces:** S3 and S6: a stream lives in a [scope](#scope-planned), and ending or cancelling the scope stops the producer.
-- **Built from:** [scoped composition](foundations.md#r7-scoped-composition-partly-planned) (sequence and cancellation), [stamp order](foundations.md#r3-stamp-order) (a sequence number per sender).
+- **Rules it enforces:** S3 and S6: a stream lives in a [task group](#task-group-planned), and ending or cancelling the task group stops the producer.
+- **Built from:** [task groups](foundations.md#r7-task-groups-partly-planned) (sequence and cancellation), [tag order](foundations.md#r3-tag-order) (a sequence number per sender).
 - **Today:** planned: WASI 0.3 streams in WIT, carried on their own stream of the link. Items are ordered, the stream ends with a final status, and a handler may emit zero or more items for each item it reads.
 - **Terms:** *stream*, *yield* (sending one part).
 
 ### Event
 
-- **Use it when:** a worker announces something and does not wait for anyone: a change, a tick, a membership update.
-- **Limits:** no result; delivery is best effort. A subscriber that must not miss a change watches [shared state](#shared-state) instead.
+- **Use it when:** a worker announces something and does not wait for anyone: a change, a membership update.
+- **Limits:** no reply; delivery is best effort. A subscriber that must not miss a change watches [state](#state) instead.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** deliver along a [fan-out tree](foundations.md#r6-fan-out-tree), in any order across senders.
-- **Rules it enforces:** S6: nothing that must survive a lost worker travels only in an event. A subscription to changes of shared state is not an event but a watch: a stream over shared state, with a cursor and resume.
+- **Rules it enforces:** S6: nothing that must survive a lost worker travels only in an event. A subscription to changes of state is not an event but a watch: a stream over state, with a cursor and resume.
 - **Built from:** [fan-out tree](foundations.md#r6-fan-out-tree).
-- **Today:** the runtime library reports membership events (joined, updated, left, view changed) to the program that embeds it. Events of a service are planned: an export that a host calls, or a callback that a native worker registers; events from one sender arrive in order.
+- **Today:** the runtime library reports membership events (joined, updated, left, view changed) to the program that embeds it. Events of a service are planned: an export that a host calls, or a callback that a program worker registers; events from one sender arrive in order.
 - **Terms:** *event*, *subscription*.
-
-### Peer call
-
-- **Use it when:** a worker needs another worker of its own service: one specific worker, the one responsible for a key, or any. It is also where most new patterns start.
-- **Limits:** the target may be gone; the caller handles the error, or picks another target with [choice](#choice).
-- **Laws it asks of you:** those of a [call](#call).
-- **What the runtime library may do:** what it may do for a call; with a named target, everything but choosing the worker.
-- **Rules it enforces:** S4: the target comes from choice, tagged with its view epoch (planned), and a missing target is an ordinary error.
-- **Built from:** [call](#call), [placement](foundations.md#r5-placement).
-- **Today:** `Worker::call(target, ...)`, `Worker::call_key(key, ...)` and `Worker::call_any(...)` in the runtime library; `peer.call`, `peer.call-key` and `peer.call-any` in `noxerve:platform/peer` for a hosted component, which the SDK offers as `F.call(worker, args)`, `F.call_key(key, args)` and `F.call_any(args)`. The last two leave the worker to the runtime library, which chooses by load among the other workers.
-- **Terms:** *peer* (another worker of the same service), *target*.
 
 ## Doing several things at once
 
-### Scope (planned)
+### Task group (planned)
 
 - **Use it when:** a call does several things at once: calls several workers, runs several tasks, or reads a stream while it writes another.
-- **Limits:** a scope ends by its deadline; work that must outlive the call goes to [shared state](#shared-state).
+- **Limits:** a task group ends by its deadline; work that must outlive the call goes to [state](#state).
 - **Laws it asks of you:** none of its own; each part keeps the laws of what it calls.
 - **What the runtime library may do:** run the parts one at a time, all at once, or anything between, chosen from capacity, since running parts one after another is always a correct way to run them at once.
-- **Rules it enforces:** S3 and S6: every part ends by the scope's deadline, which is the smaller of the caller's remaining time and its own; no part outlives the scope, which a lifetime enforces in Rust; an error in one part cancels the others and is raised in the scope.
-- **Built from:** [scoped composition](foundations.md#r7-scoped-composition-partly-planned).
-- **Today:** the Rust SDK's scope: no part outlives it, and every part ends by its deadline. Its parts run one after another for now; running them at once, and cancelling the others on an error, are planned.
-- **Terms:** *scope*, *part*.
+- **Rules it enforces:** S3 and S6: every part ends by the task group's deadline, which is the smaller of the caller's remaining time and its own; no part outlives the task group, which a lifetime enforces in Rust; an error in one part cancels the others and is raised in the task group.
+- **Built from:** [task groups](foundations.md#r7-task-groups-partly-planned).
+- **Today:** the Rust SDK's `scope`, a task group in which no part outlives it and every part ends by its deadline. Its parts run one after another for now; running them at once, and cancelling the others on an error, are planned.
+- **Terms:** *task group*, *part*.
 
 ### Gather
 
-- **Use it when:** a call needs the answers of several calls: one per shard, one per replica, or one from every member of the group.
+- **Use it when:** a call needs the answers of several calls: one per shard, one per replica, or one from every worker of the group.
 - **Limits:** a wait for every answer runs at the pace of the slowest; with many parts, a few slow ones set its time (see [cost laws](foundations.md#cost-laws)).
 - **Laws it asks of you:** none to collect; a law of the combiner to [reduce](#reduce-and-scan-planned) the answers.
 - **What the runtime library may do:** cancel the calls whose answers are no longer needed; send the parts along a [fan-out tree](foundations.md#r6-fan-out-tree) to a large group.
 - **Rules it enforces:** S3: every wait names how many answers it needs (`all`, `first`, `at_least(k)`) and ends by the deadline. Answers are typed as unordered (`Gather<T, Unordered>`), since they arrive in any order.
-- **Built from:** [scoped composition](foundations.md#r7-scoped-composition-partly-planned) (first-of and cancellation), [fan-out tree](foundations.md#r6-fan-out-tree).
-- **Today:** `broadcast` (`peer.broadcast` for a component) sends a call to every other member directly and collects their replies. Sending along a fan-out tree, and gathers over a scope, are planned.
-- **Terms:** *gather*, *broadcast* (a gather over every member of the group).
+- **Built from:** [task groups](foundations.md#r7-task-groups-partly-planned) (first-of and cancellation), [fan-out tree](foundations.md#r6-fan-out-tree).
+- **Today:** `broadcast` (`peer.broadcast` for a component), a call to the target `all`, sends a call to every other worker directly and collects their replies. Sending along a fan-out tree, and gathers over a task group, are planned.
+- **Terms:** *gather*.
 
 ### Reduce and scan (planned)
 
@@ -177,65 +175,64 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ## Keeping state
 
-### Shared state
+### State
 
-- **Use it when:** members must see the same data.
-- **Limits:** each kind has the cost of its rung of the ladder: a `map` keeps one of two concurrent writes to a key; a `log` is compacted only while every replica of its set answers; a `register` and a `hold` need a majority of their replicas up.
+- **Use it when:** workers must see the same data.
+- **Limits:** each kind has the cost of its rung of the ladder: keyed state with `merge` keeps one of two concurrent writes to a key; a `log` is compacted only while every replica of its set answers; keyed state with `linearizable` needs a majority of its replicas up.
 - **Laws it asks of you:** the kind declares them. A custom kind (planned) is a type that implements `Lattice`.
 - **What the runtime library may do:** on coordination-free kinds, apply each update on any replica, in any order, any number of times, with no agreement; place replicas where placement says.
-- **Rules it enforces:** S1, because only declared state exists; and, planned, the coordination-free kinds accept only merges (`put` of a whole value, `add`, `insert`, `append`), with no read-modify-write. A read-modify-write exists only as a `register` compare-and-set (planned) or under a [hold](#hold).
-- **Built from:** [merge](foundations.md#r1-merge), [stamp order](foundations.md#r3-stamp-order), [quorum system](foundations.md#r4-quorum-system), [placement](foundations.md#r5-placement); [agreed sequence](foundations.md#r9-agreed-sequence-planned) for `lock` and `queue` (planned).
+- **Rules it enforces:** S1, because only declared state exists; and the coordination-free kinds accept only merges (`put` of a whole value, `add`, `insert`, `append`), with no read-modify-write. A read-modify-write exists only as a compare-and-set of `linearizable` keyed state (planned) or under a [hold](#hold).
+- **Built from:** [merge](foundations.md#r1-merge), [tag order](foundations.md#r3-tag-order), [quorum system](foundations.md#r4-quorum-system), [placement](foundations.md#r5-placement), [epoch counter](foundations.md#r10-epoch-counter); [agreed sequence](foundations.md#r9-agreed-sequence-planned) for `queue` (planned).
 - **Today:** declared in the manifest and opened by name; values may hold callables; no owner, no leader.
 
   | Kind | Rung | Accepts | Status |
   |---|---|---|---|
-  | `map` | 2: coordination-free | `put` of a whole value, `remove`; last writer wins per key | run by the runtime library |
-  | `log` | 2: coordination-free | `append` to the writer's own log; compaction below a cut chosen by a holder of the hold | built as a state machine |
+  | keyed state, `merge` | 2: coordination-free | `put` of a whole value, `remove`; the write with the larger tag wins per key | run by the runtime library as the kind `map` |
+  | `log` | 2: coordination-free | `append` to the writer's own log; compaction below a cut chosen by a hold's holder | built as a state machine |
   | `blob` | 2: coordination-free | `put` of an immutable object addressed by its hash, streamed in chunks; pins | run by the runtime library (not yet in the WIT) |
   | `counter`, `set` | 2: coordination-free | increments; additions and removals | planned |
-  | `register` | 3: leaderless quorum | linearizable `get` and `put` | run by the runtime library |
-  | `hold` | 3: leaderless quorum | see [hold](#hold) | run by the runtime library |
-  | `lock`, `queue` | 4: leaderless consensus | see [lock and queue](#lock-and-queue-planned) | planned |
+  | keyed state, `linearizable` | 3: leaderless quorum | linearizable `get` and `put` | run by the runtime library as the kind `register` |
+  | `queue` | 4: leaderless consensus | see [queue](#queue-planned) | planned |
 
-  See [replication.md](replication.md) for how each kind works.
-- **Watch:** `watch(prefix, cursor)` on a `map` is a stream of the changes to the keys under a prefix: a read-only replica of that part of the map, kept by the watcher and served by a replica the runtime library picks. Delivery is at least once and applied idempotently, so a change is reported once, a removal always arrives as `Removed`, and intermediate values may be coalesced away. Batches marked `synced` mean the watch holds everything its serving replica held. The cursor names writes, not a replica, so the watch resumes from any replica, or from a stored cursor, without loss. The cursor never goes back; the values it reports may be overwritten or removed. A `log` watch, built as a state machine, reports each writer's entries in sequence and a `Reset` with the snapshot when its cursor falls below a compaction cut. A watch is part of this service primitive, built from the runtime primitives [merge](foundations.md#r1-merge) (optimal deltas and the inflation filter) and [placement](foundations.md#r5-placement). Today in the runtime library (`Store::watch`); watches for hosted components, of a `register`, and with handlers that receive net changes are planned. See [replication.md](replication.md#watching-state).
+  Keyed state is planned as one kind that declares `merge` or `linearizable`; today these are the kinds `map` and `register`. See [replication.md](replication.md) for how each kind works.
+- **Watch:** `watch(prefix, cursor)` on keyed state with `merge` is a stream of the changes to the keys under a prefix: a read-only replica of that part of the state, kept by the watcher and served by a replica the runtime library picks. Delivery is at least once and applied idempotently, so a change is reported once, a removal always arrives as `Removed`, and intermediate values may be coalesced away. Batches marked `synced` mean the watch holds everything its serving replica held. The cursor names writes, not a replica, so the watch resumes from any replica, or from a stored cursor, without loss. The cursor never goes back; the values it reports may be overwritten or removed. A `log` watch, built as a state machine, reports each writer's entries in sequence and a `Reset` with the snapshot when its cursor falls below a compaction cut. A watch is part of this service primitive, built from the runtime primitives [merge](foundations.md#r1-merge) (optimal deltas and the inflation filter) and [placement](foundations.md#r5-placement). Today in the runtime library (`Store::watch`) for a `map`; watches for hosted components, of `linearizable` keyed state, and with handlers that receive net changes are planned. See [replication.md](replication.md#watching-state).
 - **Typed, labelled (planned):** a state declaration can name a WIT record type as its schema and a validator function that runs before each write commits; and each record can carry an access label, checked against the caller's credential on every read. The runtime library checks types and labels, never what records mean.
-- **Terms:** *state kind*, *replica*, *stamp* (an epoch and a sequence number that fence old writers), *watch*, *cursor*.
+- **Terms:** *state kind*, *keyed state*, *replica*, *tag* (the ordered name of one write), *watch*, *cursor*.
 
 ## Choosing and acting alone
 
-### Choice
+### Select
 
-- **Use it when:** members must agree on a choice (who owns a key, who runs a job, which replicas hold a value) and the inputs are already shared; or a caller must pick the worker for one call, where load matters and agreement does not.
-- **Limits:** members agree only while they share the same view; during a view change, two members may briefly choose differently, so the result is fenced by the view's epoch. A choice by load is each caller's own and may differ between callers: it serves speed, never correctness.
+- **Use it when:** workers must agree on a choice (who owns a key, who runs a job, which replicas hold a value) and the inputs are already shared; or a caller must pick the worker for one call, where load matters and agreement does not.
+- **Limits:** workers agree only while they share the same view; during a view change, two workers may briefly choose differently, so the result is fenced by an epoch. A choice by load is each caller's own and may differ between callers: it serves speed, never correctness.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** compute it locally, with no message.
-- **Rules it enforces:** S4: `place(key, k)` returns workers, together with the view epoch (planned), and there is no "am I the leader?" query. Acting alone needs a [hold](#hold) token.
-- **Built from:** [placement](foundations.md#r5-placement), [stamp order](foundations.md#r3-stamp-order).
-- **Today:** rendezvous hashing over the view: `place(key, k)` in the runtime library and the SDK, `group.place(key, k)` for a hosted component. Deterministic; stable, because when one member joins or leaves only the keys it wins or loses move; respects node weights, needs and sites. For one call, the runtime library adds load, from what the caller observes: bounded loads for a key, which keeps the first in rank unless it is overloaded, and two choices without one. See [placement.md](placement.md#choosing-by-load).
-- **Terms:** *key*, *salt* (derived from the group's placement seed, so groups with different seeds choose differently), *domain* (the service, so different services choose independently).
+- **Rules it enforces:** S4: `place(key, k)` returns workers, together with the view epoch (planned), and there is no "am I the leader?" query. Acting alone needs a [hold](#hold).
+- **Built from:** [placement](foundations.md#r5-placement), [tag order](foundations.md#r3-tag-order).
+- **Today:** rendezvous hashing over the view: `place(key, k)` in the runtime library and the SDK, `group.place(key, k)` for a hosted component. Deterministic; stable, because when one worker joins or leaves only the keys it wins or loses move; respects node weights, needs and clusters. For one call, the runtime library adds load, from what the caller observes: bounded loads for a key, which keeps the first in rank unless it is overloaded, and two choices without one. See [placement.md](placement.md#choosing-by-load).
+- **Terms:** *key*, *salt* (derived from the group's seed, so groups with different seeds choose differently), *domain* (the service, so different services choose independently).
 
 ### Hold
 
-- **Use it when:** one member should act for the group: run a scheduler, compact a log, talk to a device that allows one client.
-- **Limits:** several message rounds per grant; needs a majority of its voters up. It orders its holders by epoch; it does not exclude them in real time. A holder that pauses may act once more after a newer holder began, so effects that must not overlap go through a [fenced sink](#fenced-effects).
-- **Laws it asks of you:** none; every effect of the holder carries the holder's epoch and an effect id ([fenced effects](#fenced-effects)).
-- **What the runtime library may do:** move the hold to another worker when membership declares its holder dead, or hand it over on purpose.
-- **Rules it enforces:** S4 and S6: safe under any minority of failures, any pace, pause or clock step; each epoch has one holder, and epochs only grow; the holder keeps the hold until a newer epoch supersedes it, and learns it is behind and stops: from its confirm rounds, from the new holder, or from a sink's refusal.
-- **Built from:** [quorum system](foundations.md#r4-quorum-system), [stamp order](foundations.md#r3-stamp-order), [effect keys](foundations.md#r8-effect-keys), [placement](foundations.md#r5-placement) (succession).
-- **Today:** state kind `hold`, run by the runtime library between workers that run their own functions, with each voter's state stored in the worker's data directory; holds for hosted components are planned. Succession, grants, holding, planned handover and the voters' stored state are in [replication.md](replication.md#hold-leaderless-quorum).
+- **Use it when:** exactly one worker may act at a time: run a scheduler, compact a log, talk to a device that allows one client, take exclusive access to a resource.
+- **Limits:** a round of the hold's epoch counter per change of holder; needs a majority of its replicas up. A hold scoped to a cluster is lost with that cluster. It orders its holders by epoch; it does not exclude them in real time: a holder that pauses may act once more after a newer holder began, so effects that must not overlap go through a [fenced sink](#fenced-effects).
+- **Laws it asks of you:** none; every effect of the holder carries the hold's epoch and an effect id ([fenced effects](#fenced-effects)).
+- **What the runtime library may do:** pass the hold to another worker when its holder fails, or hand it over on purpose; the candidates ask in the order placement ranks them.
+- **Rules it enforces:** S4 and S6: at most one holder per epoch, under any minority of failures; a hold has no deadline: the holder acts until a newer epoch exists, and epochs only grow; the holder stops once it learns of a newer epoch, from its confirm rounds, from the new holder or from a sink's refusal, and a fenced sink refuses a slow former holder's effects.
+- **Built from:** [epoch counter](foundations.md#r10-epoch-counter), [quorum system](foundations.md#r4-quorum-system), [tag order](foundations.md#r3-tag-order), [effect keys](foundations.md#r8-effect-keys), [placement](foundations.md#r5-placement) (the order of candidates). Defined in the [ontology](foundations.md#10-holds-and-fences).
+- **Today:** the state kind `hold`, run by the runtime library between program workers, with each voter's state stored in the worker's data directory, and lent to local clients; holds for hosted components are planned. Its succession, grants, confirm rounds, planned handover and the voters' stored state are in [replication.md](replication.md#hold-leaderless-quorum).
 - **Terms:** *hold*, *holder*, *epoch*, *confirm*, *succession order*.
 
-### Lock and queue (planned)
+### Queue (planned)
 
-- **Use it when:** work must be taken exactly once, in one order that every replica agrees on (queue), or members take turns at exclusive access in that agreed order (lock). "The next id" is a queue operation; "some unique id" needs no coordination (see [foundations.md](foundations.md#when-coordination-is-needed)).
+- **Use it when:** work must be taken exactly once, in one order that every replica agrees on. "The next id" is a queue operation; "some unique id" needs no coordination (see [foundations.md](foundations.md#when-coordination-is-needed)).
 - **Limits:** the most expensive rung: a consensus round per operation; needs a majority.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** let any replica propose; no replica is required.
-- **Rules it enforces:** S4: every grant carries a fencing token.
-- **Built from:** [agreed sequence](foundations.md#r9-agreed-sequence-planned), [quorum system](foundations.md#r4-quorum-system), [stamp order](foundations.md#r3-stamp-order).
+- **Rules it enforces:** S4: every item taken carries an epoch.
+- **Built from:** [agreed sequence](foundations.md#r9-agreed-sequence-planned), [quorum system](foundations.md#r4-quorum-system), [tag order](foundations.md#r3-tag-order).
 - **Today:** planned.
-- **Terms:** *lock*, *queue*.
+- **Terms:** *queue*.
 
 ### Fenced effects
 
@@ -243,10 +240,10 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **Limits:** the receiver keeps every effect id it has taken (bounded memory is planned).
 - **Laws it asks of you:** every effect carries an id derived from the request it answers.
 - **What the runtime library may do:** let a new holder redo what the old one left unanswered: nothing happens twice.
-- **Rules it enforces:** S4: a write to a fenced sink needs an epoch that only a granted hold can produce (planned in the SDK).
-- **Built from:** [effect keys](foundations.md#r8-effect-keys), [stamp order](foundations.md#r3-stamp-order).
+- **Rules it enforces:** S4: a write to a fenced sink needs an epoch that only a hold can produce (planned in the SDK).
+- **Built from:** [effect keys](foundations.md#r8-effect-keys), [tag order](foundations.md#r3-tag-order).
 - **Today:** `SinkFence`, exported by the runtime library and the Python client for programs that receive a holder's effects: it takes each id at most once and refuses epochs older than the newest it has seen. A new holder raises the fence to its epoch before it reads, so what it reads comes after every effect of an older epoch the sink will take. A refusal names the newest epoch; the former holder passes it to its hold, which stops.
-- **Terms:** *sink*, *effect id*.
+- **Terms:** *sink*, *fence*, *effect id*.
 
 ## Growing
 
@@ -256,7 +253,7 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **Limits:** within `[workers] min` and `max`, and only on nodes whose profile meets `[needs]`.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** choose the nodes, and when to start and stop.
-- **Rules it enforces:** S5 and S6: spawned workers run the same component, receive their arguments in `lifecycle.start`, and join the group like any other member; a service says how many, never where (G1).
+- **Rules it enforces:** S5 and S6: spawned workers run the same component, receive their arguments in `lifecycle.start`, and join the group like any other worker; a service says how many, never where (G1).
 - **Built from:** [placement](foundations.md#r5-placement) over eligible nodes.
 - **Today:** planned: `spawn(count, args)`, `stop` and `list` in the `workers` interface (see [architecture.md](architecture.md#scaling-and-spawning-planned)).
 - **Terms:** *spawn*, *scaling*.
@@ -268,22 +265,22 @@ Patterns are compositions of the service primitives above. They add no mechanism
 ### Pool
 
 - **Use it when:** work arrives faster than one worker can handle, and any worker can do any piece of it.
-- **Limits:** pieces of work must be independent, or share state through [shared state](#shared-state).
-- **Composed of:** [workers](#workers-planned), [choice](#choice) and [calls](#call): each piece of work goes to the worker responsible for its key, or, when any worker will do, to the less loaded of two drawn at random (`F.call_any`), so there is no dispatcher; each caller balances its own calls, and the pool grows and shrinks with its workers.
+- **Limits:** pieces of work must be independent, or share it through [state](#state).
+- **Composed of:** [workers](#workers-planned), [select](#select) and [calls](#call): each piece of work goes to the worker responsible for its key, or, when any worker will do, to the less loaded of two drawn at random (`F.call_any`), so there is no dispatcher; each caller balances its own calls, and the pool grows and shrinks with its workers.
 - **Terms:** *pool size*, *two choices*, *bounded loads*.
 
 ### Room
 
 - **Use it when:** several clients take part in one shared thing: a chat, a document, a game.
-- **Limits:** each client is connected to one worker at a time; members of the room on other workers are reached through the group. Every update reaching every member is all-to-all traffic, whose cost grows with the square of the members, so a large room is split into shards (see [cost laws](foundations.md#cost-laws)).
-- **Composed of:** a session per client, a `map` for the room's state, and a [gather](#gather) over the group to tell participants on other workers. The room survives any worker, because its state is shared state; when its worker goes, a client reconnects to another.
+- **Limits:** each client is connected to one worker at a time; clients of the room connected to other workers are reached through the group. Every update reaching every worker is all-to-all traffic, whose cost grows with the square of the workers, so a large room is split into shards (see [cost laws](foundations.md#cost-laws)).
+- **Composed of:** a session per client, keyed state with `merge` for the room's state, and a [gather](#gather) over the group to tell participants on other workers. The room survives any worker, because its state is replicated; when its worker goes, a client reconnects to another.
 - **Terms:** *room*, *participant*.
 
 ### Scatter-gather
 
 - **Use it when:** a query runs over many shards and its answers combine: search, aggregation, a sketch over every partition.
 - **Limits:** the laws of the combiner decide how much the runtime library may reorder and regroup.
-- **Composed of:** a [scope](#scope-planned), a [gather](#gather) that names how many answers it needs, and a [reduction](#reduce-and-scan-planned).
+- **Composed of:** a [task group](#task-group-planned), a [gather](#gather) that names how many answers it needs, and a [reduction](#reduce-and-scan-planned).
 
 ### Pipeline
 

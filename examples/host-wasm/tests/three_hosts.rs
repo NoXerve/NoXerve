@@ -214,7 +214,7 @@ async fn three_hosts_form_hello_group() {
     // A key that placement gives to worker 1, called through worker 2. The
     // group's seed is the service id: the first worker started it without
     // another.
-    let salt = noxerve_placement::ClusterSalt::derive(SERVICE.as_bytes());
+    let salt = noxerve_placement::GroupSalt::derive(SERVICE.as_bytes());
     let view = noxerve_placement::View::new(0, all.clone());
     let key = (0..)
         .map(|i| format!("key-{i}"))
@@ -249,7 +249,7 @@ async fn three_hosts_form_hello_group() {
         .unwrap();
     assert_eq!(got.value, greeting);
     c.close().await;
-    // Worker 2 gets it with a peer call and invokes it itself.
+    // Worker 2 gets it with a call to worker 1 and invokes it itself.
     assert_eq!(
         call(&w2.addr, "greet.relay", vec![Value::Int(w1.worker as i64)]).await,
         Value::Map([("ok".to_string(), greeting)].into())
