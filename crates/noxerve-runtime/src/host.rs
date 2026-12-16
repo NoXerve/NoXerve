@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use noxerve_datatype::Value;
-use noxerve_pkg::{Manifest, StateKind, Storage};
+use noxerve_pkg::{Law, Manifest, StateKind, Storage};
 use noxerve_placement::WorkerId;
 use tokio::sync::mpsc;
 use wasmtime::component::types::ComponentItem;
@@ -793,6 +793,35 @@ impl Hosted {
         out
     }
 
+    /// The law of each function [`Hosted::functions`] lists, from the
+    /// manifest's `[laws]`, under both names a call may use: with the
+    /// interface's short name (`greet.echo`) and with its full name
+    /// (`example:hello/greet@0.1.0.echo`). A function without a law, which
+    /// a checked package cannot have, is `once`.
+    pub fn laws(&self) -> Vec<(String, Law)> {
+        let engine = self.store.engine();
+        let mut out = Vec::new();
+        for (name, export) in self.component.component_type().exports(engine) {
+            if !self.manifest.interfaces.exports.iter().any(|e| e == name) {
+                continue;
+            }
+            if let ComponentItem::ComponentInstance(instance) = export.ty {
+                let short = short_name(name);
+                for (function, item) in instance.exports(engine) {
+                    if matches!(item.ty, ComponentItem::ComponentFunc(_)) {
+                        let law = self
+                            .manifest
+                            .law_of(Some(name), function)
+                            .map_or(Law::Once, |l| l.law);
+                        out.push((format!("{short}.{function}"), law));
+                        out.push((format!("{name}.{function}"), law));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Calls an exported function by name with component values.
     ///
     /// `function` is `interface.function`, where `interface` is either the
@@ -1167,6 +1196,14 @@ mod tests {
         ] {
             assert!(names.contains(&f.to_string()), "{f} in {names:?}");
         }
+
+        // The laws come from the manifest, under both names of a function.
+        let laws: std::collections::HashMap<String, Law> = w.laws().into_iter().collect();
+        assert_eq!(laws["greet.echo"], Law::ReadOnly);
+        assert_eq!(laws["example:hello/greet@0.1.0.echo"], Law::ReadOnly);
+        assert_eq!(laws["greet.greeter"], Law::Idempotent);
+        assert_eq!(laws["greet.[method]session.greet"], Law::Once);
+        assert_eq!(laws.len(), 2 * names.len());
 
         // Plain typed functions, by short and by full interface name.
         let hi = vec![Val::String("hi".into())];

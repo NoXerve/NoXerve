@@ -218,7 +218,7 @@ async fn native_workers_pair_call_lend_share_and_leave() {
         .unwrap();
     assert_eq!(b.place(&key, 1), [b.id()]);
     let routed = a
-        .call_key(&key, "pair.whoami", vec![], vec![], false)
+        .call_key(&key, "pair.whoami", vec![], vec![])
         .await
         .unwrap();
     assert_eq!(routed.value, Value::Int(b.id() as i64));

@@ -5,13 +5,17 @@ use std::process::Command;
 
 const CARGO_NOX: &str = env!("CARGO_BIN_EXE_cargo-nox");
 
-fn nox(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(CARGO_NOX)
+fn run(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(CARGO_NOX)
         .current_dir(dir)
         .arg("nox")
         .args(args)
         .output()
-        .expect("cargo-nox runs");
+        .expect("cargo-nox runs")
+}
+
+fn nox(dir: &Path, args: &[&str]) -> String {
+    let out = run(dir, args);
     assert!(
         out.status.success(),
         "cargo nox {args:?} failed:\n{}",
@@ -20,9 +24,89 @@ fn nox(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("UTF-8 output")
 }
 
+/// `cargo nox pack` of the hello component with `manifest`; the error it
+/// prints.
+fn pack_refused(manifest: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        testdata().join("hello.wasm"),
+        dir.path().join("service.wasm"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("manifest.toml"), manifest).unwrap();
+    let out = run(dir.path(), &["pack", ".", "-o", "dist"]);
+    assert!(!out.status.success(), "packed:\n{manifest}");
+    assert!(!dir.path().join("dist").exists());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn testdata() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../noxerve-runtime/testdata")
+}
+
+fn hello_manifest() -> String {
+    std::fs::read_to_string(testdata().join("hello.toml")).unwrap()
+}
+
+const ECHO: &str = "\"example:hello/greet@0.1.0#echo\" = \"read-only\"\n";
+
+#[test]
+fn pack_refuses_a_function_without_a_law() {
+    let manifest = hello_manifest();
+    assert!(manifest.contains(ECHO));
+    let err = pack_refused(&manifest.replace(ECHO, ""));
+    assert!(
+        err.contains("exports `example:hello/greet@0.1.0#echo` without a law"),
+        "{err}"
+    );
+
+    // Every missing law is named.
+    let start = manifest.find("[laws]").unwrap();
+    let end = start + manifest[start..].find("\n\n").unwrap();
+    let err = pack_refused(&format!("{}{}", &manifest[..start], &manifest[end..]));
+    for f in [
+        "echo",
+        "whoami",
+        "[constructor]session",
+        "[method]session.count",
+    ] {
+        assert!(
+            err.contains(&format!(
+                "exports `example:hello/greet@0.1.0#{f}` without a law"
+            )),
+            "{f}: {err}"
+        );
+    }
+}
+
+#[test]
+fn pack_refuses_a_law_for_an_unknown_function() {
+    let manifest = hello_manifest().replace(
+        ECHO,
+        &format!("{ECHO}\"example:hello/greet@0.1.0#shout\" = \"once\"\n"),
+    );
+    let err = pack_refused(&manifest);
+    assert!(
+        err.contains(
+            "[laws] declares `example:hello/greet@0.1.0#shout`, which the component does not export"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn pack_refuses_an_unknown_law() {
+    let manifest = hello_manifest().replace(
+        ECHO,
+        "\"example:hello/greet@0.1.0#echo\" = \"usually-safe\"\n",
+    );
+    let err = pack_refused(&manifest);
+    assert!(err.contains("unknown law `usually-safe`"), "{err}");
+}
+
 #[test]
 fn packs_inspects_and_places() {
-    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../noxerve-runtime/testdata");
+    let testdata = testdata();
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("hello");
     std::fs::create_dir(&src).unwrap();
@@ -42,6 +126,14 @@ fn packs_inspects_and_places() {
     );
     assert!(shown.contains("\ndigest: blake3:"), "{shown}");
     assert!(shown.contains("  visitors (Map)"), "{shown}");
+    assert!(
+        shown.contains("\nlaws:\n  example:hello/greet@0.1.0#[constructor]session: once\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("\n  example:hello/greet@0.1.0#echo: read-only\n"),
+        "{shown}"
+    );
 
     let placed = nox(
         dir.path(),

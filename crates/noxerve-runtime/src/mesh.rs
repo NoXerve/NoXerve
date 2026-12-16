@@ -33,6 +33,7 @@ use bytes::Bytes;
 use noxerve_datatype::Value;
 use noxerve_membership::{Config as MembershipConfig, Event as MemberEvent, Membership, Output};
 use noxerve_net::{Connection, LinkAddr, LinkError, Listener, PeerId, PeerKey, QuicLink};
+use noxerve_pkg::Law;
 use noxerve_placement::{ClusterSalt, View, WorkerId};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
@@ -136,6 +137,8 @@ pub(crate) struct Mesh {
     next_link: AtomicU64,
     jobs: Counts,
     functions: OnceLock<Vec<String>>,
+    /// The law of each function, by every name a call may use.
+    laws: OnceLock<HashMap<String, Law>>,
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
     pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
@@ -182,6 +185,7 @@ impl Mesh {
             next_link: AtomicU64::new(0),
             jobs,
             functions: OnceLock::new(),
+            laws: OnceLock::new(),
             quic: OnceLock::new(),
             state: Replicas::new(me, config.state),
             leases: config.leases,
@@ -233,9 +237,21 @@ impl Mesh {
         &self.jobs
     }
 
-    /// Records the worker's functions, for [`FUNCTIONS`] requests.
-    pub fn set_functions(&self, functions: Vec<String>) {
+    /// Records the worker's functions, for [`FUNCTIONS`] requests, and the
+    /// law of each, by every name a call may use. Routing reads the laws:
+    /// they, not the caller, decide whether a call may be sent again.
+    pub fn set_functions(&self, functions: Vec<String>, laws: Vec<(String, Law)>) {
         let _ = self.functions.set(functions);
+        let _ = self.laws.set(laws.into_iter().collect());
+    }
+
+    /// The law of `function` as this worker's service declares it: `once`
+    /// for a function it does not know.
+    pub(crate) fn law(&self, function: &str) -> Law {
+        self.laws
+            .get()
+            .and_then(|laws| laws.get(function).copied())
+            .unwrap_or(Law::Once)
     }
 
     fn now(&self) -> Duration {
@@ -852,15 +868,7 @@ impl Mesh {
                 tokio::spawn(async move {
                     let deadline = Instant::now() + Duration::from_millis(call.deadline_ms);
                     let answer = mesh
-                        .run_call(
-                            &link,
-                            call.function,
-                            call.args,
-                            handles,
-                            call.key,
-                            deadline,
-                            call.idempotent,
-                        )
+                        .run_call(&link, call.function, call.args, handles, call.key, deadline)
                         .await;
                     link.reply(call.id, answer);
                 });
@@ -1013,7 +1021,6 @@ impl Mesh {
         handles: Vec<Handle>,
         key: Option<Vec<u8>>,
         deadline: Instant,
-        idempotent: bool,
     ) -> Answer {
         if function == FUNCTIONS {
             let names = self.functions.get().cloned().unwrap_or_default();
@@ -1029,14 +1036,15 @@ impl Mesh {
                 .call_local(function, args, handles, sessions, deadline)
                 .await;
         };
-        self.route(function, args, handles, key, deadline, idempotent, sessions)
+        self.route(function, args, handles, key, deadline, sessions)
             .await
     }
 
     /// Runs a call on the worker placement picks for `key`: here, or
-    /// forwarded once. With `idempotent`, a failed attempt is tried on the
-    /// next workers placement ranks.
-    #[allow(clippy::too_many_arguments)]
+    /// forwarded once. If the function's law allows it (`read-only` or
+    /// `idempotent`), a failed attempt is tried on the next workers
+    /// placement ranks. A `once` function is sent to one worker only,
+    /// whatever the caller's hint says.
     pub(crate) async fn route(
         self: &Arc<Self>,
         function: String,
@@ -1044,12 +1052,12 @@ impl Mesh {
         handles: Vec<Handle>,
         key: Vec<u8>,
         deadline: Instant,
-        idempotent: bool,
         sessions: Option<u64>,
     ) -> Answer {
         let view = self.view();
         let ranked = self.place(&key, view.members().len());
-        let tries = if idempotent { ranked.len().min(3) } else { 1 };
+        let repeat = self.law(&function).may_repeat();
+        let tries = if repeat { ranked.len().min(3) } else { 1 };
         let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
         let mut handles = Some(handles);
         for (i, &target) in ranked.iter().take(tries).enumerate() {
@@ -1070,7 +1078,7 @@ impl Mesh {
             } else {
                 match self.member_link(target).await {
                     Ok(l) => {
-                        l.call(&function, args.clone(), these, None, deadline, idempotent)
+                        l.call(&function, args.clone(), these, None, deadline, repeat)
                             .await
                     }
                     Err(f) => Err(f),
@@ -1452,7 +1460,8 @@ impl Link {
         }
     }
 
-    /// Calls `function` on the peer.
+    /// Calls `function` on the peer. `idempotent` is only the frame's hint
+    /// (protocol section 9.3): the peer decides by the function's law.
     pub(crate) async fn call(
         self: &Arc<Self>,
         function: &str,

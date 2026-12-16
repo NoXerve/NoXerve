@@ -10,6 +10,21 @@ world = "example:hello/service@0.1.0"
 exports = ["example:hello/greet@0.1.0"]
 imports = []
 
+# What running each exported function twice does. Every exported function
+# has exactly one law: "read-only", "idempotent" or "once". The runtime
+# library retries or hedges a call only when the function's law allows it.
+[laws]
+"example:hello/greet@0.1.0#echo" = "read-only"
+"example:hello/greet@0.1.0#whoami" = "read-only"
+"example:hello/greet@0.1.0#seen" = "read-only"
+# Each call hands out a new callable; a second one is harmless.
+"example:hello/greet@0.1.0#greeter" = "idempotent"
+"example:hello/greet@0.1.0#relay" = "idempotent"
+# Opening a session and greeting in it count: never repeat them.
+"example:hello/greet@0.1.0#[constructor]session" = "once"
+"example:hello/greet@0.1.0#[method]session.greet" = "once"
+"example:hello/greet@0.1.0#[method]session.count" = "read-only"
+
 # Replicated state, opened in code by name. The kind sets the consistency.
 [state.visitors]
 kind = "map"

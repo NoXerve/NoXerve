@@ -1,0 +1,5 @@
+error[E0425]: cannot find type `Node` in crate `noxerve`
+ --> tests/ui/name_a_node.rs:3:23
+  |
+3 | fn pin(node: noxerve::Node) {
+  |                       ^^^^ not found in `noxerve`

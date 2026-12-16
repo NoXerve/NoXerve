@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-sdk-macros"
-description = "The service! macro of the NoXerve SDK"
+description = "The service! and laws macros of the NoXerve SDK"
 version = "0.1.0-dev"
 edition = "2024"
 license = "Apache-2.0"
@@ -13,3 +13,9 @@ proc-macro = true
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+# The service's WIT and the manifest's [laws], read at compile time.
+# wit-parser already builds for wit-bindgen's own macro.
+[dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+wit-parser = "0.264.0"

@@ -2,9 +2,10 @@
 //!
 //! * `cargo nox pack <dir>`: packs a service directory (`manifest.toml` and
 //!   the component) into a `.nox` package, after checking the component
-//!   against the manifest;
-//! * `cargo nox inspect <package>`: shows a package's manifest, files and
-//!   digest;
+//!   against the manifest; it refuses a component that exports a function
+//!   without a law in `[laws]`;
+//! * `cargo nox inspect <package>`: shows a package's manifest, the law of
+//!   each exported function, files and digest;
 //! * `cargo nox place <key>`: shows which workers placement picks for a
 //!   key, as every worker computes it.
 //!
@@ -45,7 +46,7 @@ enum Command {
         #[arg(short, long, default_value = ".")]
         out: PathBuf,
     },
-    /// Show the manifest, files and digest of a package.
+    /// Show the manifest, function laws, files and digest of a package.
     Inspect {
         /// The .nox file.
         package: PathBuf,
@@ -130,6 +131,15 @@ fn inspect(package: &Path) -> Result<(), Error> {
                 .unwrap_or_default();
             println!("  {name} ({:?}{key})", st.kind);
         }
+    }
+    println!("laws:");
+    for (function, law) in &info.manifest.laws {
+        let key = law
+            .effect_key
+            .as_deref()
+            .map(|k| format!(", effect key {k}"))
+            .unwrap_or_default();
+        println!("  {function}: {}{key}", law.law);
     }
     println!("files:");
     for f in &info.files {

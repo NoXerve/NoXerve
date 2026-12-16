@@ -1,0 +1,5 @@
+error[E0433]: cannot find `peer` in `platform`
+ --> tests/ui/raw_peer_call.rs:7:32
+  |
+7 |     let _ = noxerve::platform::peer::call(1, "notes.get", args);
+  |                                ^^^^ could not find `peer` in `platform`

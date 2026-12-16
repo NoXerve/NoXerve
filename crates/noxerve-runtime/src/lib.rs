@@ -86,6 +86,7 @@ pub use noxerve_membership as membership;
 pub use noxerve_net as net;
 pub use noxerve_net::{PeerId, PeerKey};
 pub use noxerve_pkg as pkg;
+pub use noxerve_pkg::Law;
 pub use noxerve_placement as placement;
 pub use noxerve_placement::{View, WorkerId};
 pub use noxerve_replication as replication;

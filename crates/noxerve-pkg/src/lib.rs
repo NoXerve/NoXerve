@@ -62,6 +62,10 @@ pub struct Manifest {
     /// Resource limits per worker.
     #[serde(default)]
     pub limits: Limits,
+    /// The law of every exported function, keyed by `interface#function`
+    /// (`[laws]`).
+    #[serde(default)]
+    pub laws: BTreeMap<String, FunctionLaw>,
 }
 
 /// `[service]`.
@@ -138,6 +142,125 @@ pub enum StateKind {
     Lock,
     /// A FIFO queue; needs a reachable majority.
     Queue,
+}
+
+/// What running a function twice does: the law an exported function
+/// declares. The callee's law decides whether the runtime library may send
+/// a call again, never a flag the caller sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Law {
+    /// Changes nothing. Implies `idempotent`: a call may be retried, sent
+    /// to a second worker (hedged) or run concurrently with others.
+    ReadOnly,
+    /// Running it twice has the effect of running it once: a call may be
+    /// retried and hedged.
+    Idempotent,
+    /// Runs at most once per call: never retried, never hedged.
+    Once,
+}
+
+impl Law {
+    /// Every law, from the one that licenses the most.
+    pub const ALL: [Law; 3] = [Law::ReadOnly, Law::Idempotent, Law::Once];
+
+    /// The law's name in `[laws]`: `read-only`, `idempotent` or `once`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Law::ReadOnly => "read-only",
+            Law::Idempotent => "idempotent",
+            Law::Once => "once",
+        }
+    }
+
+    /// Whether a call may be sent more than once: retried after a failure
+    /// or hedged with a second copy. True for `read-only` and `idempotent`.
+    pub fn may_repeat(self) -> bool {
+        matches!(self, Law::ReadOnly | Law::Idempotent)
+    }
+}
+
+impl std::fmt::Display for Law {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Law {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Law::ALL
+            .into_iter()
+            .find(|l| l.as_str() == s)
+            .ok_or_else(|| {
+                format!("unknown law `{s}`: expected \"read-only\", \"idempotent\" or \"once\"")
+            })
+    }
+}
+
+/// One entry of `[laws]`: a function's law, and for a `once` function
+/// optionally the parameter that names each effect.
+///
+/// In the manifest an entry is the law alone (`"read-only"`) or a table
+/// (`{ law = "once", effect-key = "order-id" }`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct FunctionLaw {
+    /// The law.
+    pub law: Law,
+    /// The parameter whose value names the call's effect. Only for `once`.
+    pub effect_key: Option<String>,
+}
+
+impl From<Law> for FunctionLaw {
+    fn from(law: Law) -> Self {
+        FunctionLaw {
+            law,
+            effect_key: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FunctionLaw {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FunctionLaw;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a law (\"read-only\", \"idempotent\" or \"once\") or a table \
+                     { law = .., effect-key = .. }",
+                )
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<FunctionLaw, E> {
+                s.parse::<Law>().map(FunctionLaw::from).map_err(E::custom)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<FunctionLaw, A::Error> {
+                use serde::de::Error;
+                let (mut law, mut effect_key) = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "law" => {
+                            let s: String = map.next_value()?;
+                            law = Some(s.parse::<Law>().map_err(A::Error::custom)?);
+                        }
+                        "effect-key" => effect_key = Some(map.next_value::<String>()?),
+                        other => {
+                            return Err(A::Error::unknown_field(other, &["law", "effect-key"]));
+                        }
+                    }
+                }
+                Ok(FunctionLaw {
+                    law: law.ok_or_else(|| A::Error::missing_field("law"))?,
+                    effect_key,
+                })
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
 }
 
 /// `[needs]`: what a node must offer to run a worker. Placement only
@@ -350,7 +473,57 @@ impl Manifest {
                 "workers.replicas must be at least 1".into(),
             ));
         }
+        for (key, law) in &self.laws {
+            self.check_law(key, law)?;
+        }
         Ok(())
+    }
+
+    /// Checks one `[laws]` entry against the manifest alone; [`pack`] also
+    /// checks it against the component's functions.
+    fn check_law(&self, key: &str, law: &FunctionLaw) -> Result<(), Error> {
+        let bad = |why: String| Err(Error::Manifest(format!("[laws] `{key}`: {why}")));
+        match key.split_once('#') {
+            Some((interface, function)) => {
+                if !self.interfaces.exports.iter().any(|e| e == interface) {
+                    return bad(format!(
+                        "`{interface}` is not in [interfaces].exports; key a law as \
+                         `interface#function`, with the interface as exports lists it"
+                    ));
+                }
+                if function.is_empty() {
+                    return bad("names no function after `#`".into());
+                }
+            }
+            None if !is_kebab(key) => {
+                return bad("key a law as `interface#function`, such as \
+                     `example:notes/notes@0.1.0#get`"
+                    .into());
+            }
+            None => {}
+        }
+        if let Some(param) = &law.effect_key {
+            if law.law != Law::Once {
+                return bad(format!(
+                    "only a `once` function names an effect key; a `{}` function may already run twice",
+                    law.law
+                ));
+            }
+            if !is_kebab(param) {
+                return bad(format!("effect-key `{param}` is not a parameter name"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The law of `function` of the exported `interface` (its full name,
+    /// as `[interfaces].exports` lists it), or of a function the world
+    /// exports directly when `interface` is `None`.
+    pub fn law_of(&self, interface: Option<&str>, function: &str) -> Option<&FunctionLaw> {
+        match interface {
+            Some(i) => self.laws.get(&format!("{i}#{function}")),
+            None => self.laws.get(function),
+        }
     }
 
     /// The canonical package file name.
@@ -374,6 +547,14 @@ fn is_interface_name(name: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     })
+}
+
+/// Lowercase letters, digits and `-`, not empty: a WIT name.
+fn is_kebab(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 fn safe_relative(path: &str) -> Result<(), Error> {
@@ -539,6 +720,11 @@ data = { size-mb = 16 }
 [workers]
 min = 2
 replicas = 3
+
+[laws]
+"test:hello/greet@0.1.0#echo" = "read-only"
+"test:hello/greet@0.1.0#[constructor]session" = { law = "once", effect-key = "name" }
+"test:hello/greet@0.1.0#[method]session.greet" = "idempotent"
 "#;
 
     const TEST_WIT: &str = r#"
@@ -624,6 +810,96 @@ world bare {
         assert_eq!(m.needs.features, vec!["gpu"]);
         assert_eq!(m.needs.at_least["ram-mb"], 4096);
         assert_eq!(m.file_name(), "org.noxerve.hello-0.1.0.nox");
+        assert_eq!(
+            m.law_of(Some("test:hello/greet@0.1.0"), "echo"),
+            Some(&FunctionLaw::from(Law::ReadOnly))
+        );
+        assert_eq!(
+            m.law_of(Some("test:hello/greet@0.1.0"), "[constructor]session"),
+            Some(&FunctionLaw {
+                law: Law::Once,
+                effect_key: Some("name".into())
+            })
+        );
+        assert_eq!(m.law_of(None, "echo"), None);
+    }
+
+    #[test]
+    fn laws_license_repeats() {
+        assert!(Law::ReadOnly.may_repeat() && Law::Idempotent.may_repeat());
+        assert!(!Law::Once.may_repeat());
+        for law in Law::ALL {
+            assert_eq!(law.as_str().parse::<Law>(), Ok(law));
+        }
+    }
+
+    #[test]
+    fn rejects_bad_laws() {
+        let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n\
+                    [interfaces]\nexports=[\"example:x/api@1.0.0\"]\n[laws]\n";
+        let ok = format!("{base}\"example:x/api@1.0.0#get\" = \"read-only\"\nping = \"once\"");
+        Manifest::parse(&ok).unwrap();
+        for (bad, why) in [
+            (
+                "\"example:x/api@1.0.0#get\" = \"sometimes\"",
+                "unknown law `sometimes`",
+            ),
+            (
+                "\"example:x/api@1.0.0#get\" = { law = \"once\", retries = 3 }",
+                "unknown field",
+            ),
+            (
+                "\"example:x/api@1.0.0#get\" = { effect-key = \"id\" }",
+                "missing field `law`",
+            ),
+            (
+                "\"example:y/api@1.0.0#get\" = \"once\"",
+                "not in [interfaces].exports",
+            ),
+            ("\"example:x/api@1.0.0#\" = \"once\"", "names no function"),
+            ("\"api.get\" = \"once\"", "interface#function"),
+            (
+                "\"example:x/api@1.0.0#put\" = { law = \"idempotent\", effect-key = \"id\" }",
+                "only a `once` function",
+            ),
+        ] {
+            let err = Manifest::parse(&format!("{base}{bad}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn pack_refuses_functions_without_laws() {
+        let out = tempfile::tempdir().unwrap();
+        let line = "\"test:hello/greet@0.1.0#echo\" = \"read-only\"\n";
+        let missing = MANIFEST_TEXT.replace(line, "");
+        let err = pack(source(&missing, "service").path(), out.path()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exports `test:hello/greet@0.1.0#echo` without a law"),
+            "{err}"
+        );
+
+        let unknown = MANIFEST_TEXT.replace(
+            line,
+            &format!("{line}\"test:hello/greet@0.1.0#nope\" = \"once\"\n"),
+        );
+        let err = pack(source(&unknown, "service").path(), out.path()).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "declares `test:hello/greet@0.1.0#nope`, which the component does not export"
+            ),
+            "{err}"
+        );
+
+        let wrong_key = MANIFEST_TEXT.replace("effect-key = \"name\"", "effect-key = \"order-id\"");
+        let err = pack(source(&wrong_key, "service").path(), out.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("not one of its parameters (name)"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -663,7 +939,8 @@ world bare {
     fn pack_refuses_what_the_manifest_does_not_declare() {
         let out = tempfile::tempdir().unwrap();
         let no_exports = MANIFEST_TEXT.replace("exports = [\"test:hello/greet@0.1.0\"]", "");
-        let err = pack(source(&no_exports, "service").path(), out.path()).unwrap_err();
+        let no_exports = &no_exports[..no_exports.find("[laws]").unwrap()];
+        let err = pack(source(no_exports, "service").path(), out.path()).unwrap_err();
         assert!(err.to_string().contains("does not declare"), "{err}");
 
         let err = pack(

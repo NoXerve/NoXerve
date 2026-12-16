@@ -70,7 +70,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 
 - [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
 - [ ] `health` and `drain` lifecycle exports; `cargo nox pack` requires them
-- [ ] Call hints in the manifest (`read-only`, `idempotent`, `destructive` per function): the SDK retries only idempotent calls, and shells and AI tools show the hints
+- [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo nox pack` refuse a function without one, and the callee's law alone decides retries
+- [ ] Effect keys: a `once` function's key taken once by the callee, so that callers may retry it
+- [ ] A `destructive` flag per function for shells and AI tools to show, orthogonal to the laws
 - [ ] Routing fenced by the serving epoch: new calls go only to workers of the serving version
 - [ ] Supervision handoff: a new version of a service manager's daemon takes over a node's running worker processes without restarting them
 - [ ] `[workers] surge` capacity

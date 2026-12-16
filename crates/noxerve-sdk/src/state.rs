@@ -9,6 +9,12 @@ use crate::{Error, Payload, Value};
 /// The declared `kind` sets the consistency (see docs/replication.md).
 /// Values that carry callables need [`State::store`].
 ///
+/// Writes are merges: `put` writes a whole value, and copies of a `map`
+/// that receive the same writes agree, in any order. There is no
+/// read-modify-write: a value read, changed and written back loses the
+/// writes other workers made in between, and a retry would apply the
+/// change twice (rule S2). `update(|v| ...)` does not compile.
+///
 /// ```ignore
 /// let visitors = noxerve::State::open("visitors")?;
 /// visitors.put("ada", &noxerve::Value::Int(7))?;
@@ -44,6 +50,18 @@ impl State {
     /// Removes `key`.
     pub fn remove(&self, key: impl AsRef<[u8]>) -> Result<(), Error> {
         self.store.remove(key.as_ref())
+    }
+
+    /// Refused at compile time: declared state has no read-modify-write.
+    /// See the type's documentation.
+    #[doc(hidden)]
+    pub fn update<F>(&self, _key: impl AsRef<[u8]>, _f: F) -> Result<(), Error>
+    where
+        F: crate::__private::ReadModifyWrite,
+    {
+        Err(Error::Denied(
+            "declared state has no read-modify-write; put a whole value".into(),
+        ))
     }
 
     /// The underlying `state.store` handle, for payloads with callables.
