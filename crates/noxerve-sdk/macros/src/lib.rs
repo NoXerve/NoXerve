@@ -618,14 +618,29 @@ world = "nope"
         assert_eq!(manifest_world(&other), None);
     }
 
-    fn hello() -> Vec<Exported> {
+    fn hello_world() -> (Vec<Exported>, Vec<String>) {
         let wit = Path::new(env!("CARGO_MANIFEST_DIR"));
-        exported_functions(
+        world_items(
             &wit.join("../../../wit"),
             &wit.join("../../../examples/hello/wit"),
             "example:hello/service@0.1.0",
         )
         .unwrap()
+    }
+
+    fn hello() -> Vec<Exported> {
+        hello_world().0
+    }
+
+    #[test]
+    fn maps_only_the_platform_interfaces_the_world_imports() {
+        // The hello service is in user mode: its world imports the user
+        // world, and no kernel interface.
+        let (_, imported) = hello_world();
+        for i in ["types", "group", "peer", "state", "log"] {
+            assert!(imported.iter().any(|m| m == i), "{i}: {imported:?}");
+        }
+        assert!(!imported.iter().any(|m| m == "dynamic" || m == "manage"));
     }
 
     fn laws(text: &str) -> toml::Value {
