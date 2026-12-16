@@ -6,11 +6,11 @@
 <p align="center"><b>NoXerve: a self-organizing service system for clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
-<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>No single point of failure</b> · <b>No planned downtime</b></p>
+<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No single point of failure</b> · <b>No planned downtime</b></p>
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. Zero time is being finished: leases, membership and blob collection still read local timers, and move to counters next. Calls between different services, kernel mode and the shared-memory link follow. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
