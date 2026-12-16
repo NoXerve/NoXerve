@@ -486,7 +486,7 @@ Performance is checked by counting, never by timing. A count is the same on ever
   | `map` merge of a delta of 2,000 entries into 10,000 | 25,975,467 |
   | `map` delta between two replicas of 10,000 entries that differ in 100, exactly / from a digest | 19,225,029 / 34,338,944 |
   | `register` write / read / compare-and-set, to completion with three replicas | 7,673 / 4,173 / 8,351 |
-  | call frame encode / decode | 86,942 / 273,969 |
+  | call frame encode / decode | 86,942 / 295,494 |
   | reply frame encode / decode | 3,758 / 10,476 |
 
   Counts are for Rust 1.100.1 on x86-64 Linux.

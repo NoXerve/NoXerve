@@ -267,21 +267,21 @@ sequenceDiagram
 
 Slow members are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. What local health awareness removes is their accusations of healthy members. Site awareness keeps three quarters of the probe traffic inside sites and avoids false suspicions caused by slow links between sites. It costs a slower verdict when a whole site fails, because members outside the site probe it only a quarter of the time.
 
-`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1000 members, then crashes one member and then all of site b (333 members). With seed 1:
+`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 5,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 periods about every 10 periods. Times are counted in protocol periods. With seed 1:
 
-| Metric, 1000 members | On | Off |
-|---|---|---|
-| views converge after 1000 joins, one every 20 ms | 25 s | 27 s |
-| wrong suspicions of healthy members per member per period | 0.0016 | 0.0097 |
-| wrong suspicions of slow members per member per period | 0.0046 | 0.0045 |
-| members wrongly declared dead | 0 | 5 |
-| messages per member per period | 3.27 | 3.23 |
-| messages between sites | 21% | 67% |
-| a crash: dropped inside its site, and in the other sites, after | 24.4 s, 28.3 s (bounds 26 s, 30 s) | 31.0 s, 31.0 s |
-| a whole site fails: each of its members declared dead after | 58 s (bound 69 s) | 66 s |
-| a whole site fails: all of it dropped by everyone after | 75.5 s | 84 s |
+| Metric | 1,000 on | 1,000 off | 5,000 on | 5,000 off | Limit (on) |
+|---|---|---|---|---|---|
+| views converge after the last join, joins one every 20 ms | 25 | 27 | HC5ON | HC5OFF | 1.5 × that of membership: 90 and 111 |
+| wrong suspicions of healthy members per member per period | 0.0012 | 0.0089 | HS5ON | HS5OFF | a quarter of off |
+| wrong suspicions of slow members per member per period | 0.0047 | 0.0047 | SS5ON | SS5OFF | – |
+| members wrongly declared dead | 0 | 0 | WD5ON | WD5OFF | 0 |
+| messages per member per period | 3.24 | 3.24 | MM5ON | MM5OFF | 4 |
+| messages between sites | 21% | 67% | XS5ON | XS5OFF | 30%: the share of probes sent to other sites, 25%, + 5% |
+| a crash: dropped inside its site, and in the other sites, after | 25.7, 29.8 | 48.5, 49.3 | CR5ON | CR5OFF | the stated bounds: 26 and 30 at 1,000 |
+| a whole site fails: each of its members declared dead after | 59.3 | 66.2 | SD5ON | SD5OFF | the stated bound: 69 at 1,000 |
+| a whole site fails: all of it dropped by everyone after | 73.5 | 91.5 | SA5ON | SA5OFF | 1.25 × off |
 
-When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the run without site awareness, with a quarter of slack. The heterogeneous scenario simulates the cluster twice and takes about 80 s of wall-clock time at 1000 members; `--skip-heterogeneous` leaves it out.
+When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the run without site awareness, with a quarter of slack. `--skip-heterogeneous` leaves this scenario out, as it simulates the cluster twice.
 
 #### Failure detection under stress
 
@@ -293,18 +293,18 @@ Three scenarios push the failure detector further than the results above. They r
 
 Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 periods, and then crashes one healthy member while the stress goes on. Times are counted in protocol periods after the crash; "every healthy member" leaves out the starved, lossy and flapping members, which hear less and drop it later. With seed 1:
 
-| Scenario | Members | Wrong suspicions of healthy members, per member per period | Healthy members declared dead | Impaired members declared dead | Messages per member per period | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member |
-|---|---|---|---|---|---|---|---|---|
-| starved observers | 1,000 | 0.0006 | 0 | 12 of 93 | 2.44 | 7.5 | 24.1 | STARVED1K |
-| | 5,000 | 0.0007 | 0 | 258 of 510 | 2.53 | 1.4 | 62.2 | STARVED5K |
-| lossy and flapping links | 1,000 | 0.0014 | 0 | 16 of 20 | 2.09 | 1.6 | 13.6 | LOSSY1K |
-| | 5,000 | 0.0012 | 0 | 72 of 100 | 2.09 | 1.8 | 33.4 | LOSSY5K |
-| slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 1.6 | 13.6 | 18.3 |
-| | 5,000 | 0 | 0 | – | 2.01 | 1.1 | 15.9 | 21.8 |
-| slowed ×100 | 1,000 | 0 | 0 | – | 10.2 | 7.3 | 19.3 | 24.0 |
-| | 5,000 | 0 | 0 | – | 10.2 | 9.2 | 24.0 | 29.4 |
+| Scenario | Members | Wrong suspicions of healthy members, per member per period | Healthy members declared dead | Impaired members declared dead | Messages per member per period | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member | Dissemination: first verdict to every healthy member |
+|---|---|---|---|---|---|---|---|---|---|
+| starved observers | 1,000 | 0.0006 | 0 | 12 of 93 | 2.44 | 7.5 | 24.1 | 49.4 | 25.3 |
+| | 5,000 | 0.0007 | 0 | 258 of 510 | 2.53 | 1.4 | 62.2 | 129 | 66.6 |
+| lossy and flapping links | 1,000 | 0.0014 | 0 | 16 of 20 | 2.09 | 1.6 | 13.6 | 23.3 | 9.7 |
+| | 5,000 | 0.0012 | 0 | 72 of 100 | 2.09 | 1.8 | 33.4 | 84.8 | 51.4 |
+| slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 1.6 | 13.6 | 18.3 | 4.7 |
+| | 5,000 | 0 | 0 | – | 2.01 | 1.1 | 15.9 | 21.8 | 5.9 |
+| slowed ×100 | 1,000 | 0 | 0 | – | 10.2 | 7.3 | 19.3 | 24.0 | 4.7 |
+| | 5,000 | 0 | 0 | – | 10.2 | 9.2 | 24.0 | 29.4 | 5.4 |
 
-What the baseline shows: local health awareness and learned timeouts keep every healthy member alive in all three scenarios, and a uniform slowdown causes no wrong suspicion at all, though at ×100 each member sends five times the messages, most of them indirect probes. The cost falls on the impaired members and on detection. Members that keep running but are starved, lossy or flapping are declared dead: half of the starved members at 5,000, and most of the lossy and flapping ones. With starved members among the observers, a real crash takes IMPAIREDTAIL.
+What the baseline shows: local health awareness and learned timeouts keep every healthy member alive in all three scenarios, and a uniform slowdown causes no wrong suspicion at all, though at ×100 each member sends five times the messages, most of them indirect probes. The cost falls on the impaired members and on detection. Members that keep running but are starved, lossy or flapping are declared dead: half of the starved members at 5,000, and most of the lossy and flapping ones. Detection itself slows down. With starved members among the observers, a real crash reaches every healthy member only after 49 periods at 1,000 members and 129 at 5,000, against 18 to 29 in a cluster that is only slowed: the confirmations that turn a suspicion into a verdict come late, and the verdict then spreads through members that relay gossip late. Lossy and flapping members are the last to hear of it, after 45 periods at 1,000 members and 145 at 5,000. CI fails only if a crash takes more than 300 periods to reach every healthy member; the rest of the table is the baseline to compare with.
 
 **Planned.**
 
