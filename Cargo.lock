@@ -1170,7 +1170,6 @@ dependencies = [
  "noxerve-pkg",
  "noxerve-placement",
  "noxerve-runtime",
- "serde_json",
  "tempfile",
  "tokio",
 ]
