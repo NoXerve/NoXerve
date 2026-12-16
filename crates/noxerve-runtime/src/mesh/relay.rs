@@ -1,0 +1,1402 @@
+//! Relayed links: how a worker reaches a member of its group that it has
+//! no link to, through members that link to both.
+//!
+//! **Reachability.** A worker learns that it cannot link to a member when
+//! opening the link fails. It remembers that for [`DIRECT_RETRY`], and goes
+//! through a relay meanwhile. Each worker advertises, in its membership
+//! metadata (`via`), up to [`VIA_COUNT`] members that hold a direct link to
+//! it: a few worker ids, whatever the size of the group.
+//!
+//! **Path choice.** The candidate relays for a destination are the members
+//! of the view, those that the destination lists in `via` first, each part
+//! ranked by a rendezvous score keyed by the destination. Every member
+//! ranks them alike, without messages. The worker tries up to
+//! [`RELAY_TRIES`] of them in that order, each over its own direct link.
+//!
+//! **The stream.** The worker sends [`Frame::RelayOpen`] to the relay,
+//! naming the destination and the source by peer ID, a hop limit and the
+//! time left. A relay that links directly to the destination opens a
+//! stream on that link; one that does not, and may still pass the stream
+//! through another relay, does so through its own candidates. Each relay
+//! joins the two streams and passes their bytes on. The two ends run the
+//! end-to-end session of `noxerve_net::RelaySession` (TLS 1.3, pinned peer
+//! IDs) inside the stream, then the frames of any link, hello and
+//! admission first: the result is a [`Link`] like any other, pooled for the
+//! destination, carrying calls, invocations, callables and state.
+//!
+//! **Failover.** When a relay fails, the streams through it end, and so
+//! does the relayed link: its open requests fail with `unavailable`. A call
+//! whose function's law is `read-only` or `idempotent` is sent again,
+//! through the next relay ([`Mesh::call_member`]); a `once` call is not.
+//!
+//! **Limits.** A worker relays only for admitted members of its group, to
+//! members of its view, at most [`MAX_STREAMS`] streams at once and
+//! [`MAX_STREAMS_PER_LINK`] from one link. Relay frames travel on direct
+//! links only.
+
+use std::collections::HashMap;
+use std::sync::Weak;
+use std::sync::atomic::AtomicU8;
+
+use async_trait::async_trait;
+use noxerve_net::{Carrier, RelaySession};
+
+use super::*;
+use crate::wire::{
+    META_PEER, META_VIA, RelayClose, RelayData, RelayOpen, RelayRefusal, RelayRefused, RelayStream,
+};
+
+/// How many relays a stream may pass through, by default.
+pub(crate) const HOP_LIMIT: u8 = 2;
+
+/// How many relays a worker tries for one destination, and how many times
+/// a call that may repeat is sent through a relay.
+pub(crate) const RELAY_TRIES: usize = 3;
+
+/// How long opening a relayed stream may take, end to end.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// After a direct link to a member failed, how long the worker goes
+/// through relays before it tries a direct link again.
+const DIRECT_RETRY: Duration = Duration::from_secs(30);
+
+/// How many members a worker lists in its `via` metadata.
+pub(crate) const VIA_COUNT: usize = 3;
+
+/// How often, at most, a worker announces a new `via` list.
+const VIA_EVERY: Duration = Duration::from_secs(1);
+
+/// How many streams a worker passes on at once.
+pub(crate) const MAX_STREAMS: usize = 256;
+
+/// How many of those may come from one link.
+pub(crate) const MAX_STREAMS_PER_LINK: usize = 32;
+
+/// How a relayed link runs: over the direct link to `via`, opened by this
+/// worker or by the other end.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hop {
+    pub(crate) via: WorkerId,
+    pub(crate) opened: bool,
+}
+
+/// A stream on a link: the link's id, the stream id its opener chose, and
+/// whether this worker opened it.
+type Key = (u64, u64, bool);
+
+/// Why a stream was not opened.
+type Refusal = (RelayRefusal, String);
+
+/// What this worker does with a stream's bytes.
+enum Entry {
+    /// It ends the stream: the bytes go to the end-to-end session.
+    End(mpsc::UnboundedSender<Bytes>),
+    /// It passes the stream on: the bytes go to this other stream.
+    Bridge { link: Arc<Link>, key: Key },
+}
+
+#[derive(Default)]
+struct Streams {
+    entries: HashMap<Key, Entry>,
+    /// Streams this worker opened and waits to hear about.
+    opening: HashMap<Key, oneshot::Sender<Result<(), Refusal>>>,
+    /// Streams passed on, and reserved for opens in progress.
+    bridges: usize,
+    /// The same, by the link the stream came in on.
+    per_link: HashMap<u64, usize>,
+}
+
+impl Streams {
+    fn release(&mut self, incoming: u64) {
+        self.bridges = self.bridges.saturating_sub(1);
+        if let Some(n) = self.per_link.get_mut(&incoming) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_link.remove(&incoming);
+            }
+        }
+    }
+
+    /// Removes the stream `key`, and its other half if this worker passes
+    /// it on: returns that half, to close.
+    fn remove(&mut self, key: Key) -> Option<(Arc<Link>, Key)> {
+        match self.entries.remove(&key)? {
+            Entry::End(_) => None,
+            Entry::Bridge { link, key: other } => {
+                self.entries.remove(&other);
+                let incoming = if key.2 { other.0 } else { key.0 };
+                self.release(incoming);
+                Some((link, other))
+            }
+        }
+    }
+}
+
+/// One worker's relay state.
+pub(crate) struct Relays {
+    next_stream: AtomicU64,
+    streams: Mutex<Streams>,
+    /// One relayed open at a time per destination.
+    gates: Mutex<HashMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
+    /// When a direct link to a member last failed.
+    direct_failed: Mutex<HashMap<WorkerId, Instant>>,
+    /// The `via` list last announced, and when.
+    via: Mutex<(String, Option<Instant>)>,
+    session: OnceLock<Arc<RelaySession>>,
+    hop_limit: AtomicU8,
+    /// Whether this worker changes the bytes it passes on, to test that
+    /// the ends notice.
+    #[cfg(test)]
+    tamper: AtomicBool,
+}
+
+impl Relays {
+    pub(crate) fn new() -> Self {
+        Relays {
+            next_stream: AtomicU64::new(0),
+            streams: Mutex::new(Streams::default()),
+            gates: Mutex::new(HashMap::new()),
+            direct_failed: Mutex::new(HashMap::new()),
+            via: Mutex::new((String::new(), None)),
+            session: OnceLock::new(),
+            hop_limit: AtomicU8::new(HOP_LIMIT),
+            #[cfg(test)]
+            tamper: AtomicBool::new(false),
+        }
+    }
+
+    /// The `via` list this worker announces.
+    pub(crate) fn via(&self) -> String {
+        self.via.lock().expect("via lock").0.clone()
+    }
+
+    fn direct_failed_recently(&self, id: WorkerId) -> bool {
+        self.direct_failed
+            .lock()
+            .expect("direct-failed lock")
+            .get(&id)
+            .is_some_and(|t| t.elapsed() < DIRECT_RETRY)
+    }
+
+    fn set_direct_failed(&self, id: WorkerId, failed: bool) {
+        let mut map = self.direct_failed.lock().expect("direct-failed lock");
+        if failed {
+            map.insert(id, Instant::now());
+        } else {
+            map.remove(&id);
+        }
+    }
+
+    /// Sets how many relays the streams this worker opens may pass through
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_hop_limit(&self, hops: u8) {
+        self.hop_limit.store(hops, Ordering::Relaxed);
+    }
+
+    /// Makes this worker change the bytes it passes on (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_tamper(&self, on: bool) {
+        self.tamper.store(on, Ordering::Relaxed);
+    }
+}
+
+/// Pairs of workers that refuse direct links with each other, to test
+/// relaying.
+#[cfg(test)]
+static FORBIDDEN: Mutex<Vec<(PeerId, PeerId)>> = Mutex::new(Vec::new());
+
+/// Makes `a` and `b` refuse direct links with each other (tests only).
+#[cfg(test)]
+pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
+    FORBIDDEN.lock().expect("forbidden lock").push((a, b));
+}
+
+/// The failure a caller sees when no relay opened a stream.
+fn refusal_failure((reason, message): Refusal, relay: WorkerId) -> Failure {
+    let kind = match reason {
+        RelayRefusal::Denied => FailureKind::Denied,
+        RelayRefusal::Invalid => FailureKind::Invalid,
+        _ => FailureKind::Unavailable,
+    };
+    Failure::new(
+        kind,
+        format!("worker {relay} did not relay ({reason}): {message}"),
+    )
+}
+
+fn peer_of(bytes: &[u8]) -> Option<PeerId> {
+    Some(PeerId(bytes.try_into().ok()?))
+}
+
+impl Mesh {
+    /// Whether this worker refuses a direct link with `peer`. Only tests
+    /// refuse any.
+    pub(super) fn refuses_direct(&self, peer: &PeerId) -> bool {
+        #[cfg(test)]
+        {
+            let me = self.key.peer_id();
+            FORBIDDEN
+                .lock()
+                .expect("forbidden lock")
+                .iter()
+                .any(|&(a, b)| (a, b) == (me, *peer) || (b, a) == (me, *peer))
+        }
+        #[cfg(not(test))]
+        {
+            let _ = peer;
+            false
+        }
+    }
+
+    /// A link to worker `id` of this service: the pooled one, a direct
+    /// one, or one through relays when no direct link can be opened.
+    pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
+            && !link.is_closed()
+        {
+            return Ok(link.clone());
+        }
+        let direct = if self.relays.direct_failed_recently(id) {
+            Failure::new(
+                FailureKind::Unavailable,
+                format!("no direct link to worker {id}"),
+            )
+        } else {
+            match self.direct_link(id).await {
+                Ok(link) => {
+                    self.relays.set_direct_failed(id, false);
+                    return Ok(link);
+                }
+                Err(f) if f.kind == FailureKind::NotFound => return Err(f),
+                Err(f) => {
+                    self.relays.set_direct_failed(id, true);
+                    f
+                }
+            }
+        };
+        self.relayed_link(id, direct).await
+    }
+
+    /// Calls `function` on worker `target` of this service, with no key.
+    /// If the link is relayed and a relay fails during the call, a
+    /// function whose law allows it (`repeat`) is called again through the
+    /// next relay; a `once` function is not.
+    pub(crate) async fn call_member(
+        self: &Arc<Self>,
+        target: WorkerId,
+        function: &str,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Instant,
+        repeat: bool,
+    ) -> Answer {
+        let mut handles = Some(handles);
+        let mut tries = 0;
+        loop {
+            let link = match tokio::time::timeout_at(deadline.into(), self.member_link(target))
+                .await
+            {
+                Ok(link) => link?,
+                Err(_) => return Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
+            };
+            tries += 1;
+            let again = repeat && link.relayed && tries < RELAY_TRIES;
+            // Callables in the arguments go with the last attempt; the
+            // others pass copies.
+            let these = if again {
+                handles
+                    .as_ref()
+                    .map(|h| h.iter().map(Handle::duplicate).collect())
+            } else {
+                handles.take()
+            }
+            .unwrap_or_default();
+            let answer = link
+                .call(function, args.clone(), these, None, deadline, repeat)
+                .await;
+            match answer {
+                Err(f)
+                    if again
+                        && f.kind == FailureKind::Unavailable
+                        && link.is_closed()
+                        && Instant::now() < deadline => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// The peer ID that membership gives for worker `id`.
+    fn member_peer(&self, id: WorkerId) -> Option<PeerId> {
+        let guard = self.membership.lock().expect("membership lock");
+        let member = guard.as_ref()?.member(id)?;
+        let peer: PeerId = member.meta.get(META_PEER)?.parse().ok()?;
+        (worker_id(&peer) == id).then_some(peer)
+    }
+
+    /// The members that worker `id` lists as holding a direct link to it.
+    fn member_via(&self, id: WorkerId) -> Vec<WorkerId> {
+        let guard = self.membership.lock().expect("membership lock");
+        guard
+            .as_ref()
+            .and_then(|m| m.member(id))
+            .and_then(|m| m.meta.get(META_VIA).cloned())
+            .map(|via| via.split(' ').filter_map(|w| w.parse().ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The relays to try for `to`, best first: the members `to` lists in
+    /// `via`, then the rest of the view, each part ranked by a rendezvous
+    /// score keyed by `to`.
+    fn relay_candidates(&self, to: WorkerId, exclude: &[WorkerId]) -> Vec<WorkerId> {
+        let via = self.member_via(to);
+        let (listed, rest): (Vec<WorkerId>, Vec<WorkerId>) = self
+            .view()
+            .members()
+            .iter()
+            .copied()
+            .filter(|&w| w != self.me && w != to && !exclude.contains(&w))
+            .partition(|w| via.contains(w));
+        let domain = [self.service.as_bytes(), b"/relay"].concat();
+        let key = to.to_be_bytes();
+        let rank = |ids: Vec<WorkerId>| {
+            let n = ids.len();
+            noxerve_placement::place(&self.salt, &View::new(0, ids), &domain, &key, n)
+        };
+        let mut ranked = rank(listed);
+        ranked.extend(rank(rest));
+        ranked
+    }
+
+    /// A direct link to worker `id`: one that is open, or a new one. Never
+    /// a relayed one.
+    pub(crate) async fn direct_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        let open = |l: &Arc<Link>| l.worker == id && !l.relayed && !l.is_closed();
+        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
+            && open(link)
+        {
+            return Ok(link.clone());
+        }
+        let found = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .find(|l| open(l) && l.is_member())
+            .cloned();
+        if let Some(link) = found {
+            return Ok(link);
+        }
+        let addr = {
+            let guard = self.membership.lock().expect("membership lock");
+            guard
+                .as_ref()
+                .and_then(|m| m.member(id))
+                .filter(|m| m.status.in_view())
+                .map(|m| m.addr.to_string())
+        };
+        let addr = addr.ok_or_else(|| {
+            Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
+        })?;
+        let link = self.dial(&addr).await?;
+        if link.worker != id {
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                format!("{addr} is now worker {}, not {id}", link.worker),
+            ));
+        }
+        Ok(link)
+    }
+
+    fn relay_session(&self) -> Result<Arc<RelaySession>, Failure> {
+        if let Some(session) = self.relays.session.get() {
+            return Ok(session.clone());
+        }
+        let session = RelaySession::new(&self.key)
+            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?;
+        Ok(self
+            .relays
+            .session
+            .get_or_init(|| Arc::new(session))
+            .clone())
+    }
+
+    /// Opens a relayed link to worker `to`; `direct` is why no direct link
+    /// could be opened.
+    async fn relayed_link(
+        self: &Arc<Self>,
+        to: WorkerId,
+        direct: Failure,
+    ) -> Result<Arc<Link>, Failure> {
+        let Some(peer) = self.member_peer(to) else {
+            return Err(direct);
+        };
+        let gate = self
+            .relays
+            .gates
+            .lock()
+            .expect("gates lock")
+            .entry(to)
+            .or_default()
+            .clone();
+        let _turn = gate.lock().await;
+        if let Some(link) = self.pool.lock().expect("pool lock").get(&to)
+            && !link.is_closed()
+        {
+            return Ok(link.clone());
+        }
+        let session = self.relay_session()?;
+        let hops = self.relays.hop_limit.load(Ordering::Relaxed);
+        let deadline = Instant::now() + OPEN_TIMEOUT;
+        let me = self.key.peer_id();
+        // A relay's answer tells more than a relay that cannot be reached.
+        let mut last = direct;
+        let mut answered = None;
+        for relay in self.relay_candidates(to, &[]).into_iter().take(RELAY_TRIES) {
+            let first =
+                match tokio::time::timeout_at(deadline.into(), self.direct_link(relay)).await {
+                    Ok(Ok(link)) => link,
+                    Ok(Err(f)) => {
+                        last = f;
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+            let key = match self.open_stream(&first, &peer, &me, hops, deadline).await {
+                Ok(key) => key,
+                Err(refusal) => {
+                    answered = Some(refusal_failure(refusal, relay));
+                    continue;
+                }
+            };
+            let carrier = self.stream_end(&first, key);
+            match session.connect(Box::new(carrier), peer).await {
+                Ok(conn) => {
+                    let hop = Hop {
+                        via: relay,
+                        opened: true,
+                    };
+                    let link = self.adopt_with(conn, Some(hop));
+                    self.pool_member(&link);
+                    return Ok(link);
+                }
+                Err(e) => {
+                    answered = Some(Failure::new(
+                        FailureKind::Unavailable,
+                        format!("no session with worker {to} through worker {relay}: {e}"),
+                    ));
+                }
+            }
+        }
+        Err(answered.unwrap_or(last))
+    }
+
+    /// Pools `link` as the link to its member. Of two relayed links
+    /// between the same two workers, both keep the one opened by the
+    /// worker with the smaller peer ID, so that both use the same path.
+    pub(crate) fn pool_member(&self, link: &Arc<Link>) {
+        let opener = |l: &Link| if l.opened { self.key.peer_id() } else { l.peer };
+        let mut pool = self.pool.lock().expect("pool lock");
+        let replace = match pool.get(&link.worker) {
+            Some(old) if Arc::ptr_eq(old, link) => false,
+            // Two relayed links between the same pair: both ends keep the
+            // one the smaller peer ID opened.
+            Some(old) if old.relayed && link.relayed && !old.is_closed() => {
+                opener(link) < opener(old)
+            }
+            // Otherwise the newest link serves the worker: after a restart
+            // with the same key, the old link leads to a process that is
+            // gone. It closes once it stops answering.
+            _ => true,
+        };
+        if replace {
+            let old = pool.insert(link.worker, link.clone());
+            drop(pool);
+            if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, link) && !o.is_closed()) {
+                tokio::spawn(async move {
+                    if !super::answers(&old).await {
+                        old.conn.close().await;
+                    }
+                });
+            }
+        }
+    }
+
+    /// Registers this worker as the end of stream `key` on `link`.
+    fn stream_end(self: &Arc<Self>, link: &Arc<Link>, key: Key) -> StreamEnd {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .entries
+            .insert(key, Entry::End(tx));
+        StreamEnd {
+            mesh: Arc::downgrade(self),
+            link: link.clone(),
+            key,
+            rx: tokio::sync::Mutex::new(rx),
+            done: AtomicBool::new(false),
+        }
+    }
+
+    /// Opens a stream towards `to` on `link` and waits for the answer.
+    async fn open_stream(
+        &self,
+        link: &Arc<Link>,
+        to: &PeerId,
+        from: &PeerId,
+        hops: u8,
+        deadline: Instant,
+    ) -> Result<Key, Refusal> {
+        let stream = self.relays.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = (link.id, stream, true);
+        let (tx, rx) = oneshot::channel();
+        self.relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .opening
+            .insert(key, tx);
+        let open = Frame::RelayOpen(RelayOpen {
+            stream,
+            to: to.as_bytes().to_vec(),
+            from: from.as_bytes().to_vec(),
+            hops,
+            deadline_ms: remaining_ms(deadline),
+        });
+        let answer = match link.post(&open) {
+            Err(f) => Err((RelayRefusal::Unreachable, f.message)),
+            Ok(()) => match tokio::time::timeout_at(deadline.into(), rx).await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(_)) => Err((RelayRefusal::Unreachable, "the link closed".into())),
+                Err(_) => {
+                    // Too late: whatever the answer, the stream is not used.
+                    let _ = link.post(&Frame::RelayClose(RelayClose {
+                        stream,
+                        opener: true,
+                    }));
+                    Err((RelayRefusal::Unreachable, "no answer in time".into()))
+                }
+            },
+        };
+        self.relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .opening
+            .remove(&key);
+        answer.map(|()| key)
+    }
+
+    /// Handles a relay frame that arrived on `link`.
+    pub(super) fn relay_frame(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
+        // Relay frames travel on direct links only.
+        if link.relayed {
+            return;
+        }
+        match frame {
+            Frame::RelayOpen(open) => {
+                let mesh = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move { mesh.relay_open(link, open).await });
+            }
+            Frame::RelayOpened(RelayStream { stream }) => {
+                self.answer_open((link.id, stream, true), Ok(()));
+            }
+            Frame::RelayRefused(RelayRefused {
+                stream,
+                reason,
+                message,
+            }) => {
+                self.answer_open((link.id, stream, true), Err((reason, message)));
+            }
+            Frame::RelayData(RelayData {
+                stream,
+                opener,
+                data,
+            }) => self.relay_data((link.id, stream, !opener), data),
+            Frame::RelayClose(RelayClose { stream, opener }) => {
+                self.close_stream((link.id, stream, !opener));
+            }
+            _ => {}
+        }
+    }
+
+    fn answer_open(&self, key: Key, answer: Result<(), Refusal>) {
+        let waiter = self
+            .relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .opening
+            .remove(&key);
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(answer);
+        }
+    }
+
+    /// Bytes of stream `key`: to the session, or on to the other stream.
+    fn relay_data(&self, key: Key, data: Vec<u8>) {
+        let target = {
+            let streams = self.relays.streams.lock().expect("streams lock");
+            match streams.entries.get(&key) {
+                None => return,
+                Some(Entry::End(tx)) => {
+                    let _ = tx.send(Bytes::from(data));
+                    return;
+                }
+                Some(Entry::Bridge { link, key }) => (link.clone(), *key),
+            }
+        };
+        #[cfg(test)]
+        let data = {
+            let mut data = data;
+            if self.relays.tamper.load(Ordering::Relaxed)
+                && let Some(last) = data.last_mut()
+            {
+                *last ^= 1;
+            }
+            data
+        };
+        let (link, other) = target;
+        let sent = link.post(&Frame::RelayData(RelayData {
+            stream: other.1,
+            opener: other.2,
+            data,
+        }));
+        if sent.is_err() {
+            self.close_stream(key);
+        }
+    }
+
+    /// Stream `key` ended: forget it, and close its other half.
+    fn close_stream(&self, key: Key) {
+        let other = self
+            .relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .remove(key);
+        if let Some((link, other)) = other {
+            let _ = link.post(&Frame::RelayClose(RelayClose {
+                stream: other.1,
+                opener: other.2,
+            }));
+        }
+    }
+
+    /// Link `id` closed: every stream on it ends, and the streams it was
+    /// joined to close.
+    pub(super) fn relay_closed(&self, id: u64) {
+        let others = {
+            let mut streams = self.relays.streams.lock().expect("streams lock");
+            streams.opening.retain(|key, _| key.0 != id);
+            let keys: Vec<Key> = streams
+                .entries
+                .keys()
+                .filter(|key| key.0 == id)
+                .copied()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| streams.remove(key))
+                .collect::<Vec<_>>()
+        };
+        for (link, other) in others {
+            let _ = link.post(&Frame::RelayClose(RelayClose {
+                stream: other.1,
+                opener: other.2,
+            }));
+        }
+    }
+
+    /// A member asks this worker to open a stream: end it here, or pass it
+    /// on.
+    async fn relay_open(self: Arc<Self>, link: Arc<Link>, open: RelayOpen) {
+        let stream = open.stream;
+        let key = (link.id, stream, false);
+        let refuse = |reason: RelayRefusal, message: String| {
+            let _ = link.post(&Frame::RelayRefused(RelayRefused {
+                stream,
+                reason,
+                message,
+            }));
+        };
+        if !link.is_member() {
+            return refuse(
+                RelayRefusal::Denied,
+                "a worker relays only for admitted members of its group".into(),
+            );
+        }
+        let leaving = {
+            let guard = self.membership.lock().expect("membership lock");
+            guard.as_ref().is_none_or(|m| m.has_left())
+        };
+        if leaving {
+            return refuse(
+                RelayRefusal::Unreachable,
+                "this worker is leaving its group".into(),
+            );
+        }
+        let (Some(to), Some(from)) = (peer_of(&open.to), peer_of(&open.from)) else {
+            return refuse(RelayRefusal::Invalid, "a peer ID is 32 bytes".into());
+        };
+        let view = self.view();
+        if !view.contains(worker_id(&from)) {
+            return refuse(
+                RelayRefusal::Denied,
+                format!("worker {} is not in the view", worker_id(&from)),
+            );
+        }
+
+        if to == self.key.peer_id() {
+            // This worker is the end: the session's handshake proves that
+            // the other end is `from`, and admission decides on its hello.
+            let session = match self.relay_session() {
+                Ok(session) => session,
+                Err(f) => return refuse(RelayRefusal::Unreachable, f.message),
+            };
+            let carrier = self.stream_end(&link, key);
+            let _ = link.post(&Frame::RelayOpened(RelayStream { stream }));
+            if let Ok(conn) = session.accept(Box::new(carrier), Some(from)).await {
+                let hop = Hop {
+                    via: link.worker,
+                    opened: false,
+                };
+                let _ = self.adopt_with(conn, Some(hop));
+            }
+            return;
+        }
+
+        let to_worker = worker_id(&to);
+        if open.hops == 0 {
+            return refuse(
+                RelayRefusal::HopLimit,
+                "the stream may pass through no more relays".into(),
+            );
+        }
+        if !view.contains(to_worker) {
+            return refuse(
+                RelayRefusal::Unreachable,
+                format!("no worker {to_worker} in the view"),
+            );
+        }
+        {
+            let mut streams = self.relays.streams.lock().expect("streams lock");
+            let here = streams.per_link.get(&link.id).copied().unwrap_or(0);
+            if streams.bridges >= MAX_STREAMS || here >= MAX_STREAMS_PER_LINK {
+                return refuse(
+                    RelayRefusal::Busy,
+                    "this worker relays as many streams as it allows".into(),
+                );
+            }
+            streams.bridges += 1;
+            *streams.per_link.entry(link.id).or_default() += 1;
+        }
+        let wait = Duration::from_millis(open.deadline_ms).min(OPEN_TIMEOUT);
+        let deadline = Instant::now() + wait;
+        let hops = open.hops - 1;
+        let mut last = (
+            RelayRefusal::Unreachable,
+            format!("no path to worker {to_worker}"),
+        );
+        let mut opened = None;
+        // A direct link to the end first; then, while the hop limit
+        // allows, another relay.
+        match tokio::time::timeout_at(deadline.into(), self.direct_link(to_worker)).await {
+            Ok(Ok(next)) if next.peer == to => {
+                match self.open_stream(&next, &to, &from, hops, deadline).await {
+                    Ok(next_key) => opened = Some((next, next_key)),
+                    Err(refusal) => last = refusal,
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(f)) => last = (RelayRefusal::Unreachable, f.message),
+            Err(_) => {}
+        }
+        if opened.is_none() && hops > 0 {
+            let exclude = [link.worker, worker_id(&from)];
+            for relay in self
+                .relay_candidates(to_worker, &exclude)
+                .into_iter()
+                .take(RELAY_TRIES)
+            {
+                let Ok(Ok(next)) =
+                    tokio::time::timeout_at(deadline.into(), self.direct_link(relay)).await
+                else {
+                    continue;
+                };
+                match self.open_stream(&next, &to, &from, hops, deadline).await {
+                    Ok(next_key) => {
+                        opened = Some((next, next_key));
+                        break;
+                    }
+                    Err(refusal) => last = refusal,
+                }
+            }
+        }
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        match opened {
+            Some((next, next_key)) if !link.is_closed() && !next.is_closed() => {
+                streams.entries.insert(
+                    key,
+                    Entry::Bridge {
+                        link: next.clone(),
+                        key: next_key,
+                    },
+                );
+                streams.entries.insert(
+                    next_key,
+                    Entry::Bridge {
+                        link: link.clone(),
+                        key,
+                    },
+                );
+                drop(streams);
+                let _ = link.post(&Frame::RelayOpened(RelayStream { stream }));
+            }
+            other => {
+                streams.release(link.id);
+                drop(streams);
+                if let Some((next, next_key)) = other {
+                    let _ = next.post(&Frame::RelayClose(RelayClose {
+                        stream: next_key.1,
+                        opener: true,
+                    }));
+                }
+                refuse(last.0, last.1);
+            }
+        }
+    }
+
+    /// Recomputes the `via` list, and announces it when it changed: up to
+    /// [`VIA_COUNT`] members with a direct link to this worker, chosen by a
+    /// rendezvous score keyed by this worker.
+    pub(super) fn refresh_via(self: &Arc<Self>) {
+        let view = self.view();
+        let direct: Vec<WorkerId> = self
+            .pool
+            .lock()
+            .expect("pool lock")
+            .values()
+            .filter(|l| !l.relayed && !l.is_closed() && l.is_member() && view.contains(l.worker))
+            .map(|l| l.worker)
+            .collect();
+        let n = direct.len().min(VIA_COUNT);
+        let domain = [self.service.as_bytes(), b"/via"].concat();
+        let mut chosen = noxerve_placement::place(
+            &self.salt,
+            &View::new(0, direct),
+            &domain,
+            &self.me.to_be_bytes(),
+            n,
+        );
+        chosen.sort_unstable();
+        let text = chosen
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        {
+            let mut via = self.relays.via.lock().expect("via lock");
+            if via.0 == text || via.1.is_some_and(|t| t.elapsed() < VIA_EVERY) {
+                return;
+            }
+            *via = (text, Some(Instant::now()));
+        }
+        self.publish_meta();
+    }
+}
+
+/// This worker's end of a relayed stream, as the session's carrier.
+struct StreamEnd {
+    mesh: Weak<Mesh>,
+    link: Arc<Link>,
+    key: Key,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    done: AtomicBool,
+}
+
+impl StreamEnd {
+    fn finish(&self) {
+        if self.done.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(mesh) = self.mesh.upgrade() {
+            mesh.relays
+                .streams
+                .lock()
+                .expect("streams lock")
+                .entries
+                .remove(&self.key);
+        }
+        let _ = self.link.post(&Frame::RelayClose(RelayClose {
+            stream: self.key.1,
+            opener: self.key.2,
+        }));
+    }
+}
+
+#[async_trait]
+impl Carrier for StreamEnd {
+    fn send(&self, chunk: Bytes) -> Result<(), LinkError> {
+        if self.done.load(Ordering::Relaxed) {
+            return Err(LinkError::Closed);
+        }
+        self.link
+            .post(&Frame::RelayData(RelayData {
+                stream: self.key.1,
+                opener: self.key.2,
+                data: chunk.to_vec(),
+            }))
+            .map_err(|_| LinkError::Closed)
+    }
+
+    async fn recv(&self) -> Option<Bytes> {
+        self.rx.lock().await.recv().await
+    }
+
+    fn close(&self) {
+        self.finish();
+    }
+}
+
+impl Drop for StreamEnd {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicI64;
+
+    use super::*;
+    use crate::{Functions, Law, Reply, Worker};
+
+    /// How many times each worker ran each counted function.
+    #[derive(Default)]
+    struct Counts {
+        charges: AtomicI64,
+        slow: AtomicI64,
+        slow_once: AtomicI64,
+    }
+
+    fn functions(counts: Arc<Counts>) -> Functions {
+        let (c1, c2, c3) = (counts.clone(), counts.clone(), counts);
+        Functions::new()
+            .add_with("t.whoami", Law::ReadOnly, |req| async move {
+                Ok(Reply::new(Value::Int(req.worker.id() as i64)))
+            })
+            .add("t.charge", move |_req| {
+                let counts = c1.clone();
+                async move {
+                    let n = counts.charges.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(Reply::new(Value::Int(n)))
+                }
+            })
+            .add_with("t.slow", Law::ReadOnly, move |req| {
+                let counts = c2.clone();
+                async move {
+                    counts.slow.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    Ok(Reply::new(Value::Int(req.worker.id() as i64)))
+                }
+            })
+            .add("t.slow-once", move |req| {
+                let counts = c3.clone();
+                async move {
+                    counts.slow_once.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    Ok(Reply::new(Value::Int(req.worker.id() as i64)))
+                }
+            })
+            .add_with("t.counter", Law::Idempotent, |req| async move {
+                let count = Arc::new(AtomicI64::new(0));
+                let callable = req.worker.callable(move |_| {
+                    let count = count.clone();
+                    async move {
+                        Ok(Reply::new(Value::Int(
+                            count.fetch_add(1, Ordering::SeqCst) + 1,
+                        )))
+                    }
+                })?;
+                Ok(Reply::callable(callable))
+            })
+    }
+
+    struct Member {
+        worker: Worker,
+        counts: Arc<Counts>,
+    }
+
+    async fn start(key: PeerKey, join: Option<&Worker>) -> Member {
+        let counts = Arc::new(Counts::default());
+        let mut builder = Worker::builder("org.test.relay")
+            .key(key)
+            .functions(functions(counts.clone()));
+        if let Some(other) = join {
+            builder = builder.join(other.addrs()[0].clone());
+        }
+        let worker = builder.start().await.unwrap();
+        if join.is_some() {
+            // Others may join through it once it is in the group.
+            until("the newcomer is in the group", async || {
+                worker.peers().len() > 1
+            })
+            .await;
+        }
+        Member { worker, counts }
+    }
+
+    fn keys<const N: usize>() -> [PeerKey; N] {
+        std::array::from_fn(|_| PeerKey::generate().unwrap())
+    }
+
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        for _ in 0..300 {
+            if done().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    async fn all_see(members: &[&Member]) {
+        let n = members.len();
+        until("every worker sees every other", async || {
+            members.iter().all(|m| m.worker.peers().len() == n)
+        })
+        .await;
+    }
+
+    async fn whoami(from: &Member, to: &Member) -> Result<Value, Failure> {
+        from.worker
+            .call(to.worker.id(), "t.whoami", vec![], vec![])
+            .await
+            .map(|r| r.value)
+    }
+
+    fn pooled(from: &Member, to: &Member) -> Option<Arc<Link>> {
+        from.worker
+            .mesh()
+            .pool
+            .lock()
+            .unwrap()
+            .get(&to.worker.id())
+            .cloned()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_and_a_callable_reach_a_member_through_a_relay() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+
+        // A has no direct link to C: the call goes through B.
+        let expected = Value::Int(c.worker.id() as i64);
+        until("a reaches c", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+        let link = pooled(&a, &c).expect("a pooled link to c");
+        assert!(link.relayed, "the link from a to c is direct");
+        assert_eq!(link.peer, c.worker.mesh().key.peer_id());
+        // And back: C calls A over the relayed link too.
+        assert_eq!(
+            whoami(&c, &a).await.unwrap(),
+            Value::Int(a.worker.id() as i64)
+        );
+
+        // A callable that C lends over the relayed link works as over any
+        // link, and is freed when A lets go.
+        let counter = a
+            .worker
+            .call(c.worker.id(), "t.counter", vec![], vec![])
+            .await
+            .unwrap()
+            .into_callable()
+            .unwrap();
+        assert_eq!(counter.name().owner, c.worker.id());
+        for n in 1..=2 {
+            let got = a.worker.invoke(&counter, Value::Null, vec![]).await;
+            assert_eq!(got.unwrap().value, Value::Int(n));
+        }
+        drop(counter);
+        until("c frees the callable", async || {
+            c.worker.table_sizes().1 == 0
+        })
+        .await;
+
+        // B relays without seeing a frame: it holds no link to C on A's
+        // behalf other than its own, and no stream in the clear.
+        let streams = b.worker.mesh().relays.streams.lock().unwrap().bridges;
+        assert!(streams >= 1, "b passes on no stream");
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keyed_calls_and_calls_by_load_go_through_relays() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+
+        // A key that placement gives to C, called on A.
+        let key = (0..)
+            .map(|i| format!("k{i}").into_bytes())
+            .find(|k| a.worker.place(k, 1) == [c.worker.id()])
+            .unwrap();
+        until("a's keyed call reaches c", async || {
+            let got = a.worker.call_key(&key, "t.whoami", vec![], vec![]).await;
+            got.ok().map(|r| r.value) == Some(expected.clone())
+        })
+        .await;
+        assert!(pooled(&a, &c).unwrap().relayed);
+
+        // A call that any worker may answer, chosen by load: with B busy as
+        // A sees it, the choice is C, reached through B.
+        let mesh = a.worker.mesh().clone();
+        for _ in 0..50 {
+            mesh.balance.lock().unwrap().loads.begin(b.worker.id());
+        }
+        for _ in 0..3 {
+            let deadline = Instant::now() + CALL_DEADLINE;
+            let got = mesh
+                .route_any(
+                    "t.whoami".into(),
+                    vec![],
+                    vec![],
+                    deadline,
+                    Origin::default(),
+                    false,
+                )
+                .await;
+            assert_eq!(got.unwrap().0, expected);
+        }
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_fail_over_to_the_next_relay_by_their_law() {
+        let [ka, kc, k1, k2, k3] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        let r1 = start(k1, Some(&a.worker)).await;
+        let r2 = start(k2, Some(&a.worker)).await;
+        let r3 = start(k3, Some(&a.worker)).await;
+        let c = start(kc, Some(&r1.worker)).await;
+        let mut relays = vec![r1, r2, r3];
+        all_see(&[&a, &c, &relays[0], &relays[1], &relays[2]]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+        until("a reaches c", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+        assert!(pooled(&a, &c).unwrap().relayed);
+
+        // The relay in use.
+        let take = |relays: &mut Vec<Member>| {
+            let via = pooled(&a, &c).unwrap().via.expect("a relayed link");
+            let i = relays
+                .iter()
+                .position(|r| r.worker.id() == via)
+                .expect("the link runs through a relay");
+            relays.remove(i)
+        };
+        let in_use = take(&mut relays);
+
+        // A read-only call survives its relay's end: it is sent again
+        // through the next relay.
+        let call = {
+            let worker = a.worker.clone();
+            let to = c.worker.id();
+            tokio::spawn(async move { worker.call(to, "t.slow", vec![], vec![]).await })
+        };
+        until("c runs the call", async || {
+            c.counts.slow.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        in_use.worker.shutdown().await;
+        let got = call.await.unwrap();
+        assert_eq!(got.unwrap().value, expected);
+        assert_eq!(c.counts.slow.load(Ordering::SeqCst), 2);
+        assert!(pooled(&a, &c).unwrap().relayed);
+
+        // A `once` call is never sent again: it fails with its relay.
+        let in_use = take(&mut relays);
+        let call = {
+            let worker = a.worker.clone();
+            let to = c.worker.id();
+            tokio::spawn(async move { worker.call(to, "t.slow-once", vec![], vec![]).await })
+        };
+        until("c runs the call", async || {
+            c.counts.slow_once.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        in_use.worker.shutdown().await;
+        let got = call.await.unwrap();
+        assert!(
+            matches!(&got, Err(f) if f.kind == FailureKind::Unavailable),
+            "{got:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert_eq!(c.counts.slow_once.load(Ordering::SeqCst), 1);
+
+        // The last relay carries the next calls.
+        until("a reaches c through the last relay", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+
+        c.worker.shutdown().await;
+        for r in relays {
+            r.worker.shutdown().await;
+        }
+        a.worker.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_end_rejects_bytes_a_relay_changed() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+        until("a reaches c", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+
+        // B flips a bit of everything it passes on. C's session refuses
+        // the record: the call never runs, and the relayed link ends.
+        b.worker.mesh().relays.set_tamper(true);
+        let charged = a
+            .worker
+            .call(c.worker.id(), "t.charge", vec![], vec![])
+            .await;
+        assert!(charged.is_err(), "{charged:?}");
+        assert_eq!(c.counts.charges.load(Ordering::SeqCst), 0);
+        // A new session cannot be set up through B either.
+        let again = whoami(&a, &c).await;
+        assert!(again.is_err(), "{again:?}");
+        assert_eq!(c.counts.charges.load(Ordering::SeqCst), 0);
+
+        b.worker.mesh().relays.set_tamper(false);
+        until("a reaches c again", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+        let charged = a
+            .worker
+            .call(c.worker.id(), "t.charge", vec![], vec![])
+            .await;
+        assert_eq!(charged.unwrap().value, Value::Int(1));
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_hop_limit_bounds_the_relays_on_a_path() {
+        // A links only to B, B to A and D, D to B and C: the path from A
+        // to C passes through two relays.
+        let [ka, kb, kd, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        forbid_direct(ka.peer_id(), kd.peer_id());
+        forbid_direct(kb.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        a.worker.mesh().relays.set_hop_limit(0);
+        let b = start(kb, Some(&a.worker)).await;
+        let d = start(kd, Some(&b.worker)).await;
+        let c = start(kc, Some(&d.worker)).await;
+        all_see(&[&a, &b, &d, &c]).await;
+
+        // With no relay allowed, every relay refuses the stream.
+        let got = whoami(&a, &c).await;
+        assert!(
+            matches!(&got, Err(f) if f.message.contains("hop limit")),
+            "{got:?}"
+        );
+        // With one, B cannot pass it on to D.
+        a.worker.mesh().relays.set_hop_limit(1);
+        a.worker.mesh().relays.direct_failed.lock().unwrap().clear();
+        let got = whoami(&a, &c).await;
+        assert!(got.is_err(), "{got:?}");
+        // With two, the stream goes through B and D.
+        a.worker.mesh().relays.set_hop_limit(2);
+        let expected = Value::Int(c.worker.id() as i64);
+        until("a reaches c through two relays", async || {
+            whoami(&a, &c).await.ok() == Some(expected.clone())
+        })
+        .await;
+        assert!(pooled(&a, &c).unwrap().relayed);
+        assert!(b.worker.mesh().relays.streams.lock().unwrap().bridges >= 1);
+        assert!(d.worker.mesh().relays.streams.lock().unwrap().bridges >= 1);
+
+        for m in [c, d, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_refuses_a_stream_for_a_stranger() {
+        let [ka, kb] = keys();
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        all_see(&[&a, &b]).await;
+        // A client is admitted, but is no member: B relays nothing for it.
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let conn = crate::serve::connect(key.clone(), &b.worker.addrs()[0].parse().unwrap(), None)
+            .await
+            .unwrap();
+        let send = |frame: Frame| conn.send(wire::encode(&frame).unwrap());
+        send(Frame::Hello(Hello {
+            version: wire::VERSION,
+            service: None,
+            digest: None,
+            listen: None,
+            credential: vec![],
+            detail: BTreeMap::new(),
+        }))
+        .await
+        .unwrap();
+        let to = a.worker.mesh().key.peer_id();
+        send(Frame::RelayOpen(RelayOpen {
+            stream: 1,
+            to: to.as_bytes().to_vec(),
+            from: key.peer_id().as_bytes().to_vec(),
+            hops: 2,
+            deadline_ms: 1000,
+        }))
+        .await
+        .unwrap();
+        let refused = loop {
+            let bytes = conn.recv().await.unwrap().unwrap();
+            if let Frame::RelayRefused(r) = wire::decode(&bytes).unwrap() {
+                break r;
+            }
+        };
+        assert_eq!(refused.reason, RelayRefusal::Denied);
+        conn.close().await;
+        for m in [b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+}

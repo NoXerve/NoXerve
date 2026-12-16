@@ -55,6 +55,7 @@ admin = false                     # administration: install, describe, call anyt
 min = 1          # default 1
 max = 8          # default unbounded
 replicas = 3     # replicas per replicated record, default 3
+placement = "distributed"   # default; or "per-node"
 
 [limits]
 memory-mb = 64   # per worker, default 64
@@ -78,7 +79,7 @@ There is no default: a function without a law is refused, as are unknown laws an
 
 A manifest never names a node. `[needs]` is matched against each node's profile (planned: the host offering the node states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
-Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-node"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+`[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-node"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. A per-node service takes no `max`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 ### Storage: fixed places, not arbitrary paths
 
@@ -96,7 +97,7 @@ Files are local to one node. When placement moves a worker, its `/data` does not
 
 ### Interfaces are checked, not trusted
 
-A WebAssembly component carries the WIT of everything it imports and exports. `cargo nox pack` reads it and refuses the package unless:
+A WebAssembly component carries the WIT of everything it imports and exports. `cargo noxerve pack` reads it and refuses the package unless:
 
 - the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`);
 - its own exports are exactly `[interfaces].exports`;
@@ -104,7 +105,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 - it imports `wasi:sockets` only with `[capabilities].network`;
 - every function it exports has a law in `[laws]`, every law names a function it exports, and every `effect-key` names a parameter of its function. Each function without a law is named.
 
-`cargo nox inspect` prints the same lists, and the law of each function, so what a package can do is visible before it is installed.
+`cargo noxerve inspect` prints the same lists, and the law of each function, so what a package can do is visible before it is installed.
 
 ### Capabilities
 
@@ -114,12 +115,12 @@ Capabilities follow least privilege: declared up front, shown at install, denied
 
 ## Build tools
 
-`cargo nox` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-nox`). It builds and reads packages; it runs nothing:
+`cargo noxerve` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-noxerve`). It builds and reads packages; it runs nothing:
 
 ```sh
-cargo nox pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
-cargo nox inspect <package>            # manifest, interfaces, laws, files, blake3 digest
-cargo nox place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
+cargo noxerve pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
+cargo noxerve inspect <package>            # manifest, interfaces, laws, files, blake3 digest
+cargo noxerve place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
 ```
 

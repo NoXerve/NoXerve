@@ -54,7 +54,7 @@ const ALPN: &[u8] = b"noxerve-link/1";
 /// The header each side writes first on the frame stream.
 const STREAM_HEADER: [u8; 4] = *b"NXL1";
 /// The TLS server name. Verifiers ignore it; QUIC needs one.
-const SERVER_NAME: &str = "noxerve.invalid";
+pub(crate) const SERVER_NAME: &str = "noxerve.invalid";
 /// How long a handshake, including the stream headers, may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `close` waits for the peer to acknowledge the last frames.
@@ -64,7 +64,7 @@ const CLOSE_NORMAL: u32 = 0;
 const CLOSE_PROTOCOL: u32 = 1;
 
 /// Where a verifier records why it refused a peer.
-type Rejection = Arc<Mutex<Option<LinkError>>>;
+pub(crate) type Rejection = Arc<Mutex<Option<LinkError>>>;
 
 /// The QUIC link driver.
 ///
@@ -96,14 +96,7 @@ impl QuicLink {
     /// authenticated peer and carries frames up to
     /// [`DEFAULT_MAX_FRAME_SIZE`].
     pub fn new(key: &PeerKey) -> Result<Self, LinkError> {
-        let key_der = PrivatePkcs8KeyDer::from(key.to_pkcs8_der().to_vec());
-        let signer =
-            rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519)
-                .map_err(|e| LinkError::Handshake(format!("peer key unusable for TLS: {e}")))?;
-        let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])
-            .and_then(|params| params.self_signed(&signer))
-            .map_err(|e| LinkError::Handshake(format!("cannot make certificate: {e}")))?;
-
+        let (cert, key_der) = certificate(key)?;
         let mut transport = TransportConfig::default();
         transport
             .keep_alive_interval(Some(Duration::from_secs(10)))
@@ -111,7 +104,7 @@ impl QuicLink {
 
         Ok(QuicLink {
             peer: key.peer_id(),
-            cert: cert.der().clone(),
+            cert,
             key: key_der,
             admission: Arc::new(AdmitAll),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -137,20 +130,13 @@ impl QuicLink {
         self.peer
     }
 
-    // ring has no post-quantum key exchange, hence the deprecation. It is
-    // used because it builds everywhere CI runs (Windows included) without
-    // extra tools; moving to aws-lc-rs for hybrid post-quantum key exchange
-    // only changes this function.
-    #[allow(deprecated)]
-    fn provider() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
-    }
-
     fn server_config(&self) -> Result<quinn::ServerConfig, LinkError> {
-        let provider = Self::provider();
+        let provider = provider();
         let verifier = Arc::new(ClientVerifier {
+            expected: None,
             admission: self.admission.clone(),
             algorithms: provider.signature_verification_algorithms,
+            rejection: Arc::new(Mutex::new(None)),
         });
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -173,7 +159,7 @@ impl QuicLink {
         &self,
         expected: Option<PeerId>,
     ) -> Result<(quinn::ClientConfig, Rejection), LinkError> {
-        let provider = Self::provider();
+        let provider = provider();
         let rejection = Arc::new(Mutex::new(None));
         let verifier = Arc::new(ServerVerifier {
             expected,
@@ -455,7 +441,30 @@ impl Connection for QuicConnection {
     }
 }
 
-fn tls_error(e: rustls::Error) -> LinkError {
+/// The self-signed certificate made from a peer key, and the key in the
+/// form TLS takes it.
+pub(crate) fn certificate(
+    key: &PeerKey,
+) -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>), LinkError> {
+    let key_der = PrivatePkcs8KeyDer::from(key.to_pkcs8_der().to_vec());
+    let signer = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519)
+        .map_err(|e| LinkError::Handshake(format!("peer key unusable for TLS: {e}")))?;
+    let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.to_owned()])
+        .and_then(|params| params.self_signed(&signer))
+        .map_err(|e| LinkError::Handshake(format!("cannot make certificate: {e}")))?;
+    Ok((cert.der().clone(), key_der))
+}
+
+// ring has no post-quantum key exchange, hence the deprecation. It is used
+// because it builds everywhere CI runs (Windows included) without extra
+// tools; moving to aws-lc-rs for hybrid post-quantum key exchange only
+// changes this function.
+#[allow(deprecated)]
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+pub(crate) fn tls_error(e: rustls::Error) -> LinkError {
     LinkError::Handshake(format!("TLS setup: {e}"))
 }
 
@@ -476,7 +485,7 @@ fn peer_of_connection(conn: &quinn::Connection) -> Result<PeerId, LinkError> {
 }
 
 /// Checks a self-signed Ed25519 certificate and returns its peer ID.
-fn peer_of_certificate(cert: &CertificateDer<'_>) -> Result<PeerId, rustls::Error> {
+pub(crate) fn peer_of_certificate(cert: &CertificateDer<'_>) -> Result<PeerId, rustls::Error> {
     let bad = |e| rustls::Error::InvalidCertificate(e);
     let (rest, x509) = x509_parser::parse_x509_certificate(cert.as_ref())
         .map_err(|_| bad(CertificateError::BadEncoding))?;
@@ -526,12 +535,12 @@ fn verify_signature(
 }
 
 /// Verifies the accepting side's certificate, on the connecting side.
-struct ServerVerifier {
-    expected: Option<PeerId>,
-    admission: SharedAdmission,
-    algorithms: WebPkiSupportedAlgorithms,
+pub(crate) struct ServerVerifier {
+    pub(crate) expected: Option<PeerId>,
+    pub(crate) admission: SharedAdmission,
+    pub(crate) algorithms: WebPkiSupportedAlgorithms,
     /// Why the peer was refused, for a precise error from `connect`.
-    rejection: Rejection,
+    pub(crate) rejection: Rejection,
 }
 
 impl std::fmt::Debug for ServerVerifier {
@@ -594,9 +603,13 @@ impl ServerCertVerifier for ServerVerifier {
 }
 
 /// Verifies the connecting side's certificate, on the accepting side.
-struct ClientVerifier {
-    admission: SharedAdmission,
-    algorithms: WebPkiSupportedAlgorithms,
+pub(crate) struct ClientVerifier {
+    /// The peer the accepting side expects, if it expects one.
+    pub(crate) expected: Option<PeerId>,
+    pub(crate) admission: SharedAdmission,
+    pub(crate) algorithms: WebPkiSupportedAlgorithms,
+    /// Why the peer was refused, for a precise error.
+    pub(crate) rejection: Rejection,
 }
 
 impl std::fmt::Debug for ClientVerifier {
@@ -616,11 +629,21 @@ impl ClientCertVerifier for ClientVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let peer = peer_of_certificate(end_entity)?;
-        if !self.admission.admit(&peer) {
-            return Err(rejected());
+        let actual = peer_of_certificate(end_entity)?;
+        let refusal = match self.expected {
+            Some(expected) if expected != actual => {
+                Some(LinkError::PeerMismatch { expected, actual })
+            }
+            _ if !self.admission.admit(&actual) => Some(LinkError::NotAdmitted(actual)),
+            _ => None,
+        };
+        match refusal {
+            Some(refusal) => {
+                *self.rejection.lock().expect("rejection lock") = Some(refusal);
+                Err(rejected())
+            }
+            None => Ok(ClientCertVerified::assertion()),
         }
-        Ok(ClientCertVerified::assertion())
     }
 
     fn verify_tls12_signature(

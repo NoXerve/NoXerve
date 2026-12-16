@@ -17,6 +17,7 @@
 //! let worker = Worker::builder("org.example.greeter")
 //!     .key_file("greeter.key")
 //!     .listen("quic://0.0.0.0:43100")
+//!     .advertise("quic://192.168.1.11:43100")
 //!     .join("quic://192.168.1.10:43100")
 //!     .credential(b"the shared secret".to_vec())
 //!     .detail("name", "office")
@@ -71,8 +72,9 @@ use std::time::{Duration, Instant};
 use noxerve_datatype::{CallableIndex, Value};
 use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::{Law, Manifest, StateKind};
+use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::{View, WorkerId};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use wasmtime::component::Component;
 
@@ -148,6 +150,26 @@ pub struct PeerInfo {
     pub addrs: Vec<String>,
     /// Its detail.
     pub detail: Detail,
+    /// The node it runs on, as its host names it; `None` if the host did
+    /// not say.
+    pub node: Option<String>,
+    /// How it is doing.
+    pub health: Health,
+}
+
+/// How a worker is doing, as it announces to its group. Keyed work goes to
+/// serving workers first, then to degraded ones, then to draining ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Health {
+    /// It takes work as usual.
+    #[default]
+    Serving,
+    /// It runs, but something is wrong, so it gets keyed work only when no
+    /// serving worker is left.
+    Degraded,
+    /// It is about to leave: it finishes the calls it runs and gets new
+    /// keyed work only when no other worker is left.
+    Draining,
 }
 
 /// How a worker left the view.
@@ -175,6 +197,11 @@ pub enum Event {
     },
     /// The view changed: who is in the group now.
     ViewChanged(View),
+    /// The worker's first view is complete: it holds every member the
+    /// join answer named that is still alive, and gossip has settled. It
+    /// comes once per worker, before or after the [`Event::ViewChanged`]
+    /// events of joining. See [`Worker::view_complete`].
+    ViewComplete(View),
     /// The hosted WebAssembly worker failed while running a call. The
     /// call's caller got an error; the worker keeps serving.
     Fault(String),
@@ -517,10 +544,13 @@ pub struct WorkerBuilder {
     digest: String,
     seed: Option<Vec<u8>>,
     listen: Vec<String>,
+    advertise: Option<String>,
+    node: Option<String>,
     join: Vec<String>,
     credential: Vec<u8>,
     detail: Detail,
     replicas: usize,
+    loads: LoadConfig,
     state: BTreeMap<String, StateKind>,
     leases: BTreeMap<String, LeaseOptions>,
     lend: Vec<String>,
@@ -570,6 +600,29 @@ impl WorkerBuilder {
         self
     }
 
+    /// Advertises `addr` as the member address: the address other workers
+    /// dial to reach this one, gossiped to the group and sent in every
+    /// hello. Use it when the first listener is bound to an address that
+    /// others cannot dial, such as `quic://0.0.0.0:43100`, or when they
+    /// reach the worker through another address (a NAT, a published port).
+    /// A port of 0 stands for the port the first listener got. It must use
+    /// the first listener's link. By default, the member address is the
+    /// first listener's own address, which then must not be unspecified
+    /// (`0.0.0.0` or `[::]`).
+    pub fn advertise(mut self, addr: impl Into<String>) -> Self {
+        self.advertise = Some(addr.into());
+        self
+    }
+
+    /// Names the node the worker runs on, as the host that starts it names
+    /// its nodes; the group sees it in [`PeerInfo::node`]. Only the host
+    /// sets it: service code never names a node. A hosted per-node
+    /// service (`[workers] placement = "per-node"`) requires it.
+    pub fn node(mut self, node: impl Into<String>) -> Self {
+        self.node = Some(node.into());
+        self
+    }
+
     /// Joins the group through the member at `addr`. Repeat for several;
     /// any member will do. Without any, the worker starts a group of its
     /// own.
@@ -595,6 +648,15 @@ impl WorkerBuilder {
     /// default). A hosted component's manifest sets it.
     pub fn replicas(mut self, replicas: usize) -> Self {
         self.replicas = replicas;
+        self
+    }
+
+    /// How this worker weighs load when it chooses where a call runs: c of
+    /// bounded loads for calls with a key (1.25 by default), and the time
+    /// constant and failure penalty of the latency estimate for calls
+    /// without one. See [`noxerve_placement::balance`].
+    pub fn loads(mut self, loads: LoadConfig) -> Self {
+        self.loads = loads;
         self
     }
 
@@ -639,10 +701,12 @@ impl WorkerBuilder {
     }
 
     /// Keeps the worker's durable state under `path`, created if needed:
-    /// today, each lease voter's state. Without it, the worker does not
-    /// vote on leases (see [`crate::lease`]). Give each worker a directory
-    /// of its own, and keep it with the worker's peer key: it belongs to
-    /// the worker id.
+    /// each lease voter's state, and the state of each register replica it
+    /// holds, written before every reply that follows from a change, so
+    /// that both survive a restart. Without it, the worker does not vote
+    /// on leases (see [`crate::lease`]), and its register replicas live in
+    /// memory only. Give each worker a directory of its own, and keep it
+    /// with the worker's peer key: it belongs to the worker id.
     pub fn data_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(path.into());
         self
@@ -700,6 +764,12 @@ impl WorkerBuilder {
             self.digest = w.digest.clone();
             self.replicas = m.workers.replicas as usize;
             self.state = m.state.iter().map(|(n, s)| (n.clone(), s.kind)).collect();
+            if m.workers.placement == noxerve_pkg::Placement::PerNode && self.node.is_none() {
+                return Err(WorkerError::Invalid(format!(
+                    "{} runs one worker per node; name the node with WorkerBuilder::node",
+                    m.service.id
+                )));
+            }
         }
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
@@ -744,7 +814,7 @@ impl WorkerBuilder {
                 .map_err(|e| WorkerError::Invalid(format!("{addr}: {e}")))?;
             listeners.push(serve::listen(key.clone(), &parsed).await?);
         }
-        let member_addr = listeners[0].local_addr().to_string();
+        let member_addr = member_address(&listeners[0].local_addr(), self.advertise.as_deref())?;
 
         // Join through a member before starting: it admits this worker and
         // gives it the group's seed.
@@ -799,15 +869,26 @@ impl WorkerBuilder {
             digest: self.digest.clone(),
             seed,
             replicas: self.replicas,
+            loads: self.loads,
             state: self.state.clone(),
             leases,
             lending,
             credential: self.credential.clone(),
             detail: self.detail.clone(),
+            announced: self
+                .node
+                .iter()
+                .map(|n| (crate::wire::META_NODE.to_string(), n.clone()))
+                .collect(),
             admit: self.admit.take(),
             events: events.clone(),
         });
+        if let Some(dir) = &self.data_dir {
+            mesh.state.open_dir(dir)?;
+        }
         let (stop, stopped) = oneshot::channel();
+        let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());
+        let complete = Arc::new(watch::channel(false).0);
         let inner = Arc::new(Inner {
             mesh: mesh.clone(),
             events,
@@ -815,6 +896,7 @@ impl WorkerBuilder {
             next_local: AtomicU64::new(0),
             is_native: matches!(handler, Handler::Native(_)),
             admitted,
+            complete: complete.clone(),
             stop: Mutex::new(Some(stop)),
             task: Mutex::new(None),
         });
@@ -828,6 +910,7 @@ impl WorkerBuilder {
                         .iter()
                         .map(|(name, (law, _))| (name.clone(), *law))
                         .collect(),
+                    Vec::new(),
                 );
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
@@ -843,7 +926,7 @@ impl WorkerBuilder {
                 hosted.start().await?.map_err(|e| {
                     WorkerError::Invalid(format!("the component did not start: {e:?}"))
                 })?;
-                mesh.set_functions(hosted.functions(), hosted.laws());
+                mesh.set_functions(hosted.functions(), hosted.laws(), hosted.pinned());
                 let events = worker.inner.events.clone();
                 let host = w.host;
                 tokio::spawn(async move {
@@ -853,7 +936,13 @@ impl WorkerBuilder {
             }
         };
         *worker.inner.task.lock().expect("task lock") = Some(task);
-        mesh.start(listeners, seeds);
+        mesh.start(listeners, member_addr, seeds);
+        tokio::spawn(crate::settle::watch(
+            Arc::downgrade(&mesh),
+            listed,
+            worker.inner.events.clone(),
+            complete,
+        ));
         Ok(worker)
     }
 }
@@ -870,6 +959,53 @@ fn load_or_create_key(path: &Path) -> Result<PeerKey, WorkerError> {
     let key = PeerKey::generate()?;
     key.save(path)?;
     Ok(key)
+}
+
+/// The member address of a worker whose first listener is bound to
+/// `bound`: `advertise` if given (with a port of 0 replaced by the bound
+/// port), else `bound`, which others must be able to dial.
+fn member_address(bound: &LinkAddr, advertise: Option<&str>) -> Result<String, WorkerError> {
+    let Some(advertise) = advertise else {
+        if let LinkAddr::Quic { host, .. } = bound
+            && host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified())
+        {
+            return Err(WorkerError::Invalid(format!(
+                "the worker listens on {bound}, which other workers cannot dial: \
+                 advertise the address they reach it at"
+            )));
+        }
+        return Ok(bound.to_string());
+    };
+    let parsed: LinkAddr = advertise
+        .parse()
+        .map_err(|e| WorkerError::Invalid(format!("{advertise}: {e}")))?;
+    match (parsed, bound) {
+        (
+            LinkAddr::Quic { host, port },
+            LinkAddr::Quic {
+                port: bound_port, ..
+            },
+        ) => {
+            if host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified())
+            {
+                return Err(WorkerError::Invalid(format!(
+                    "the advertised address {advertise} is unspecified; other workers cannot dial it"
+                )));
+            }
+            let port = if port == 0 { *bound_port } else { port };
+            Ok(LinkAddr::Quic { host, port }.to_string())
+        }
+        (parsed, bound) if std::mem::discriminant(&parsed) == std::mem::discriminant(bound) => {
+            Ok(parsed.to_string())
+        }
+        (_, bound) => Err(WorkerError::Invalid(format!(
+            "the advertised address {advertise} is not of the first listener's link ({bound})"
+        ))),
+    }
 }
 
 /// How long a member may take to answer a join.
@@ -947,6 +1083,7 @@ struct Inner {
     next_local: AtomicU64,
     is_native: bool,
     admitted: Option<Admitted>,
+    complete: Arc<watch::Sender<bool>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -979,10 +1116,13 @@ impl Worker {
             digest: String::new(),
             seed: None,
             listen: Vec::new(),
+            advertise: None,
+            node: None,
             join: Vec::new(),
             credential: Vec::new(),
             detail: Detail::new(),
             replicas: 3,
+            loads: LoadConfig::default(),
             state: BTreeMap::new(),
             leases: BTreeMap::new(),
             lend: Vec::new(),
@@ -1018,6 +1158,24 @@ impl Worker {
         self.inner.admitted.as_ref()
     }
 
+    /// Waits until the worker's first view is complete: the member it
+    /// joined through answered, every member that member named is in the
+    /// view (or known to have died or left), and the view then stayed the
+    /// same for one protocol period of membership (1 second by default). A
+    /// worker that started a group has a complete view at once. Returns at
+    /// once after that. [`Event::ViewComplete`] reports the same moment.
+    pub async fn view_complete(&self) -> View {
+        let mut done = self.inner.complete.subscribe();
+        let _ = done.wait_for(|&d| d).await;
+        self.view()
+    }
+
+    /// Whether the worker's first view is complete; see
+    /// [`view_complete`](Self::view_complete).
+    pub fn is_view_complete(&self) -> bool {
+        *self.inner.complete.borrow()
+    }
+
     /// The workers in its view, itself included, in ascending order.
     pub fn peers(&self) -> Vec<WorkerId> {
         self.mesh().view().members().to_vec()
@@ -1031,6 +1189,51 @@ impl Worker {
     /// What the group knows about worker `worker`.
     pub fn peer(&self, worker: WorkerId) -> Option<PeerInfo> {
         self.mesh().peer_info(worker)
+    }
+
+    /// The node this worker runs on, if its host named it.
+    pub fn node(&self) -> Option<String> {
+        self.mesh().announced(crate::wire::META_NODE)
+    }
+
+    /// The healthiest worker of the view on `node`, if any runs there:
+    /// for a per-node service, the one worker that serves that node.
+    pub fn on_node(&self, node: &str) -> Option<PeerInfo> {
+        let mesh = self.mesh();
+        mesh.view()
+            .members()
+            .iter()
+            .filter_map(|&id| crate::nodes::info(mesh, id))
+            .filter(|p| p.node.as_deref() == Some(node))
+            .min_by_key(|p| p.health)
+    }
+
+    /// How this worker says it is doing.
+    pub fn health(&self) -> Health {
+        Health::of_meta(self.mesh().announced(crate::wire::META_HEALTH).as_deref())
+    }
+
+    /// Announces how this worker is doing; the group sees it in
+    /// [`PeerInfo::health`], and keyed work prefers healthier workers.
+    pub fn set_health(&self, health: Health) {
+        self.mesh()
+            .announce(crate::wire::META_HEALTH, health.meta());
+    }
+
+    /// Drains the worker, then shuts it down: it announces
+    /// [`Health::Draining`], so that keyed work goes to other workers;
+    /// waits for the group to hear it; lets the calls it runs finish; and
+    /// leaves. It waits `grace` at most, and returns how many calls were
+    /// still running when it left (0 when all finished).
+    pub async fn drain(self, grace: Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + grace;
+        self.set_health(Health::Draining);
+        // Gossip reaches every member within a few protocol periods.
+        let spread = noxerve_membership::Config::default().probe_interval * 3;
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + spread)).await;
+        let left = self.mesh().in_flight.idle(deadline).await;
+        self.shutdown().await;
+        left
     }
 
     /// The `k` workers placement ranks first for `key`, as every member
@@ -1073,11 +1276,12 @@ impl Worker {
         answer.map(Reply::from_answer)
     }
 
-    /// Calls `function` on the worker placement picks for `key`. If the
-    /// function's law, as this worker's service declares it, is
-    /// `read-only` or `idempotent`, a failed attempt is tried on the next
-    /// worker placement ranks; a `once` function is sent to one worker
-    /// only.
+    /// Calls `function` on the worker responsible for `key`: the first in
+    /// placement's ranking, unless this worker sees it overloaded (bounded
+    /// loads), then the next in rank. If the function's law, as this
+    /// worker's service declares it, is `read-only` or `idempotent`, a
+    /// failed attempt is tried on the next worker of that order; a `once`
+    /// function is sent to one worker only.
     pub async fn call_key(
         &self,
         key: &[u8],
@@ -1095,6 +1299,31 @@ impl Worker {
                 key.to_vec(),
                 deadline,
                 Origin::default(),
+            )
+            .await
+            .map(Reply::from_answer)
+    }
+
+    /// Calls `function` on one worker of the service, this one included,
+    /// that this worker chooses by load: the cheapest of two workers drawn
+    /// from the view and this one, by calls in flight and latency. Retried
+    /// on another worker only if the function's law allows it.
+    pub async fn call_any(
+        &self,
+        function: &str,
+        args: Vec<Value>,
+        callables: Vec<Callable>,
+    ) -> Result<Reply, Failure> {
+        let handles = callables.into_iter().map(|c| c.0).collect();
+        let deadline = Instant::now() + CALL_DEADLINE;
+        self.mesh()
+            .route_any(
+                function.to_string(),
+                args,
+                handles,
+                deadline,
+                Origin::default(),
+                true,
             )
             .await
             .map(Reply::from_answer)
@@ -1248,21 +1477,66 @@ impl Store {
     /// and are invoked through their owner.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Reply>, Failure> {
         let mesh = self.worker.mesh();
-        let Some(stored) = mesh.state.get(mesh, &self.name, key).await? else {
-            return Ok(None);
+        mesh.state
+            .get(mesh, &self.name, key)
+            .await?
+            .map(reply_of)
+            .transpose()
+    }
+
+    /// For a `register`: stores `new` under `key` (removes it, with `None`)
+    /// if the register holds `expected` (`None`: nothing, never written or
+    /// removed), as one atomic step; otherwise changes nothing and returns
+    /// the value it holds. Values are compared by their encoding, so a
+    /// value that holds callables never matches.
+    ///
+    /// It runs as a round of Paxos over the key's replica set: two
+    /// compare-and-sets from the same value never both succeed. Under
+    /// contention it may fail with `failed`, having taken effect or not;
+    /// read the register to find out. A `put` on the same register at the
+    /// same time may fail the same way. A `map` fails with `invalid`.
+    pub async fn compare_and_set(
+        &self,
+        key: &[u8],
+        expected: Option<&Value>,
+        new: Option<&Value>,
+        callables: Vec<Callable>,
+    ) -> Result<Swap, Failure> {
+        let mesh = self.worker.mesh();
+        let encode = |value: &Value, n: usize| {
+            noxerve_datatype::Payload::encode(value, vec![(); n])
+                .map(|p| p.data)
+                .map_err(|e| Failure::new(FailureKind::Invalid, e.to_string()))
         };
-        let handles: Vec<Handle> = stored
-            .callables
-            .iter()
-            .map(|&(owner, local_id)| Handle::named(CallableRef { owner, local_id }))
-            .collect();
-        let value = noxerve_datatype::Payload {
-            data: stored.data,
-            callables: vec![(); handles.len()],
+        let expected = expected
+            .map(|v| {
+                encode(v, 0).map(|data| Stored {
+                    data,
+                    callables: Vec::new(),
+                })
+            })
+            .transpose()?;
+        let new = match new {
+            Some(v) => Some(Stored {
+                data: encode(v, callables.len())?,
+                callables: callables
+                    .into_iter()
+                    .map(|c| {
+                        let n = c.0.pin(mesh.counts());
+                        (n.owner, n.local_id)
+                    })
+                    .collect(),
+            }),
+            None => None,
+        };
+        match mesh
+            .state
+            .compare_and_set(mesh, &self.name, key, expected, new)
+            .await?
+        {
+            Ok(()) => Ok(Swap::Done),
+            Err(found) => Ok(Swap::Found(found.map(reply_of).transpose()?)),
         }
-        .decode()
-        .map_err(|e| Failure::new(FailureKind::Invalid, e.to_string()))?;
-        Ok(Some(Reply::from_answer((value, handles))))
     }
 
     /// Stores `value`, whose [`Value::Callable`]s refer to `callables`,
@@ -1299,6 +1573,64 @@ impl Store {
         let mesh = self.worker.mesh();
         mesh.state.put(mesh, &self.name, key.to_vec(), None).await
     }
+
+    /// Lists the keys of a `map` that start with `prefix`, in ascending
+    /// byte order, a page of at most `limit` (at least 1) at a time. Pass
+    /// `None` for the first page and the previous page's
+    /// [`Keys::next`] for the next one.
+    ///
+    /// It lists this worker's copy of the map, which holds every key: a
+    /// key this worker wrote is listed at once, and one written elsewhere
+    /// once anti-entropy brings it, within a few seconds. A `register`
+    /// lists no keys: it fails with `invalid`.
+    pub async fn keys(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Keys, Failure> {
+        let mesh = self.worker.mesh();
+        let (keys, more) = mesh.state.keys(&self.name, prefix, after, limit.max(1))?;
+        let next = if more { keys.last().cloned() } else { None };
+        Ok(Keys { keys, next })
+    }
+}
+
+/// What [`Store::compare_and_set`] did.
+#[derive(Debug)]
+pub enum Swap {
+    /// The register held the expected value; it holds the new one now.
+    Done,
+    /// The register held this value instead (`None`: nothing), and was not
+    /// changed.
+    Found(Option<Reply>),
+}
+
+/// A stored value as a reply: callables come back by name, and are invoked
+/// through their owner.
+fn reply_of(stored: Stored) -> Result<Reply, Failure> {
+    let handles: Vec<Handle> = stored
+        .callables
+        .iter()
+        .map(|&(owner, local_id)| Handle::named(CallableRef { owner, local_id }))
+        .collect();
+    let value = noxerve_datatype::Payload {
+        data: stored.data,
+        callables: vec![(); handles.len()],
+    }
+    .decode()
+    .map_err(|e| Failure::new(FailureKind::Invalid, e.to_string()))?;
+    Ok(Reply::from_answer((value, handles)))
+}
+
+/// A page of keys, from [`Store::keys`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
+    /// The keys, in ascending byte order.
+    pub keys: Vec<Vec<u8>>,
+    /// Where the next page starts, to pass as `after`; `None` when this is
+    /// the last page.
+    pub next: Option<Vec<u8>>,
 }
 
 /// Runs a native worker's jobs until it stops: each call and invocation in

@@ -55,9 +55,9 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **Needs.** What a node must offer to run a service's workers, declared under `[needs]` in the manifest: `features` (such as `gpu`) and `at-least` amounts (such as `ram-mb`). Needs are abstract: they never name a node. Placement only considers nodes that meet them.
 
-**Placement mode** (planned). `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-node"`.
+**Placement mode.** `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-node"`.
 
-**Per-node service** (planned). A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client reaches the worker on its own node, or one picked by key. A service that must run as a single instance declares `[workers] max = 1` and holds a `lease`; the runtime library places it and moves it when its node fails. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+**Per-node service.** A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client reaches the worker on its own node, found through the group's `members`, or one picked by key. A service that must run as a single instance declares `[workers] max = 1` and holds a `lease`; the runtime library places it and moves it when its node fails. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 **Scaling** (planned). The runtime library keeps a service between `[workers] min` and `max`, starting workers when load rises and stopping them when it falls, on nodes that meet `[needs]`. The decision is a computed choice over the group's shared view and load, so no scheduler makes it.
 
@@ -65,13 +65,17 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 ## Calls and values
 
-**Link.** A transport between two processes, provided by an optional driver: a Unix socket (and later shared memory) between processes on the same node, QUIC with mutual TLS between nodes, others later. Links are pairwise; nothing sits between the two sides. See [platform.md](platform.md).
+**Link.** A transport between two processes, provided by an optional driver: a Unix socket (and later shared memory) between processes on the same node, QUIC with mutual TLS between nodes, others later. A direct link is pairwise; nothing sits between the two sides. See [platform.md](platform.md).
 
-**Interface.** A service's API, declared in its own WIT package (for example `example:chat/chat@1.0.0`) and listed in the manifest under `[interfaces]`. Functions, records, errors and sessions are all typed. The contract is written once, and code, bindings in every language, permissions and tooling follow from it. `cargo nox pack` refuses a component whose interfaces differ from the manifest.
+**Relay.** A member of a group that passes bytes between two other members that have no direct link to each other, such as one behind a NAT or a device that talks only to its hub. The two ends run an end-to-end encrypted, mutually authenticated session through it, a **relayed link**, and decide admission themselves; the relay sees only which members the stream joins. A path has at most two relays, chosen by placement scores keyed by the destination; when one fails, the next takes over, and a call is sent again only if its function's law allows it. Services never see relays. See [protocol.md](protocol.md#44-the-relayed-link).
+
+**Interface.** A service's API, declared in its own WIT package (for example `example:chat/chat@1.0.0`) and listed in the manifest under `[interfaces]`. Functions, records, errors and sessions are all typed. The contract is written once, and code, bindings in every language, permissions and tooling follow from it. `cargo noxerve pack` refuses a component whose interfaces differ from the manifest.
 
 **Session.** A connection between a client and a worker that has state of its own, declared as a WIT `resource`. Opening it is the resource's constructor, whose arguments say who connects and why; the service may refuse. Its methods are the calls, and dropping the handle closes it.
 
-**Peer call.** A call from a worker to another member of its group (`peer.call` in the WIT, `Worker::call` in the runtime library), or to all of them (`peer.broadcast`, `Worker::broadcast`).
+**Peer call.** A call from a worker to another member of its group: a named one (`peer.call` in the WIT, `Worker::call` in the runtime library), the one responsible for a key (`peer.call-key`, `Worker::call_key`), any one (`peer.call-any`, `Worker::call_any`), or all of them (`peer.broadcast`, `Worker::broadcast`).
+
+**Load-aware routing.** How the runtime library picks the worker that runs one call, from what the caller observes itself: its own calls in flight to each worker and a peak-EWMA latency (one that jumps to a slow answer at once and comes down slowly). A call with a key goes to the first worker placement ranks for it, or the next in rank when that one is overloaded (**bounded loads**); a call that any worker may answer goes to the cheaper of two workers drawn at random, with the caller's own worker as a third candidate (**two choices**). There is no balancer: each caller balances its own calls, and the choice decides which worker runs a call, never how many. See [placement.md](placement.md#choosing-by-load).
 
 **NoxDataType.** A value that may contain **callables**. A callable is a function of some worker that can be passed around as data and invoked from anywhere; it always runs on the worker that created it. See [datatype.md](datatype.md).
 

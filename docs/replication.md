@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map`, `register` and `lease` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's durable state; carrying `log` and `blob` messages is planned.
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map`, `register` and `lease` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's and register replica's durable state; carrying `log` and `blob` messages is planned.
 
 ## Declaring state
 
@@ -24,7 +24,7 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | `map` | 2: coordination-free | each entry converges; last writer wins per key | `n − 1` (one live replica is enough) | built (replica state machine) |
 | `log` | 2: coordination-free | each writer's log converges; every replica folds the logs in the same order | `n − 1` | built (replica state machine) |
 | `blob` | 2: coordination-free | immutable and addressed by content, so replicas only differ in what they hold | `n − 1` (one replica that holds it) | built (store state machine) |
-| `register` | 3: leaderless quorum | linearizable reads and writes | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
+| `register` | 3: leaderless quorum (compare-and-set: 4) | linearizable reads, writes and compare-and-sets | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
 | `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
 | `set` | 2: coordination-free | converges (add and remove both kept correctly) | `n − 1` | planned |
@@ -79,6 +79,8 @@ sequenceDiagram
 If the digests are equal, B does not answer. A digest needs nothing remembered about peers and works whatever was lost, duplicated or merged before, so any replica can sync with any other at any time. Which peer to sync with, and how often, is the runtime library's choice.
 
 **Removals and tombstones.** `remove` writes a **tombstone**: an entry with a tag and no value. It wins over older writes to the key that arrive later, exactly as a value would. Tombstones are kept for good. Dropping one is safe only once no replica can still deliver an older write for that key, and knowing that needs every replica of the set to confirm it has merged the tombstone. That is agreement among all replicas, which a coordination-free map neither has nor may wait for. A tombstone costs its key and its tag; it holds no value.
+
+**Listing keys.** A map lists its present keys that start with a prefix, in ascending byte order, a page at a time: the caller gives a page size and, for every page after the first, the last key of the page before, and learns whether more keys follow. Tombstones are not listed. In the runtime library every worker keeps a copy of each declared map, which anti-entropy brings to every key, so a worker lists from its own copy without asking anyone: a key it wrote is listed at once, a key written elsewhere once anti-entropy brings it, within a few seconds. A listing is a snapshot of that copy for each page, not of the whole map: keys written between two pages appear in a later page if they sort after the cursor.
 
 **Failures.** A `map` keeps working with one live replica, and on every side of a partition: `f = n − 1`. Replicas merge when they can reach each other again. The price is that of two concurrent writes to the same key, only one is kept. Use it for data where that is acceptable: presence, caches, settings, indexes that can be rebuilt.
 
@@ -236,6 +238,34 @@ sequenceDiagram
 **Lost messages.** An operation never gives up on its own. When replies are overdue, the runtime library calls `resend`, which sends the current phase again to the replicas that have not answered. Replicas handle repeated requests the same way every time. A call's deadline, and failing it with `unavailable`, belong to the runtime library.
 
 **Failures.** An operation completes as long as a quorum is up and messages eventually get through. With majority quorums that is `f = ⌊(n − 1) / 2⌋` failed replicas: one of three, two of five. With fewer replicas up, operations wait; they never return a wrong value.
+
+**Compare-and-set.** `compare_and_set(key, expected, new)` stores `new` only if the register holds `expected`, and otherwise returns the value it holds. Two of them from the same value must not both succeed, which takes agreement: ABD's reads and writes do not give it. So a compare-and-set runs as a round of single-value Paxos over the same replicas, as in CASPaxos, with tags as ballots:
+
+1. **Prepare.** Ask a read quorum to promise a ballot: a tag above every tag and promise seen. A replica promises only a ballot above what it holds and promised, and from then on refuses every store with a smaller tag, except the tag it holds.
+2. **Store.** Take the value with the largest tag among the promises. If it is the expected one, store the new value under the ballot on a write quorum; if not, store the value found again under the ballot (skipped when a write quorum already holds it), so that the mismatch reported stays true, and change nothing else.
+
+```mermaid
+sequenceDiagram
+    participant C as Compare-and-set
+    participant R1 as Replica 1
+    participant R2 as Replica 2
+    participant W as A write at the same time
+    C->>R1: Prepare ballot (1, 7, C)
+    C->>R2: Prepare ballot (1, 7, C)
+    R1-->>C: Promise: (1, 6, w2) "a"
+    R2-->>C: Promise: (1, 5, w1) "z"
+    W->>R2: Store "x" with (1, 6, W)
+    R2-->>W: Rejected: promised (1, 7, C)
+    Note over C: "a" is expected: store the new value
+    C->>R1: Store "b" with (1, 7, C)
+    C->>R2: Store "b" with (1, 7, C)
+    R1-->>C: Stored
+    R2-->>C: Stored
+```
+
+A promise keeps any write that the compare-and-set did not see from completing under it. ABD writes pick their tags above the promises their query reported, so only a compare-and-set that runs at the same time refuses them. An operation that a replica refuses goes on as a round of Paxos with a larger ballot: a read stores back the value it finds under its ballot, a write stores its value. One case ends it instead: the operation stored its own value before, and the round finds a newer value that is not its own. Its first store may have been read and then overwritten, so storing again could make it take effect twice; it fails with `failed`, having taken effect or not. Without compare-and-sets on a register, no replica promises anything and reads and writes are plain ABD.
+
+**Durable replicas.** A worker with a data directory stores each register replica's epoch, promise, tag and value there before it sends a reply that follows from a change: a temporary file, synced, renamed over the old one, then the directory synced, as a lease voter does. A worker that restarts with the same peer key and data directory reads its replicas back, so a register keeps its value when every worker of the group restarts. A worker without one keeps its replicas in memory; a replica that restarts empty under the same worker id can then answer a read with an older value, so a service whose registers matter gives its workers data directories.
 
 ## `lease`: leaderless quorum
 
@@ -407,7 +437,7 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 - **`lease`:** unit tests for every rule above. A property test sends a voter random pre-votes, grants, renewals and releases, with restarts and waits in between, and checks that it never promises the lease to a member while its promise to another is live, never lowers its token or version, and changes nothing on a pre-vote. A deterministic simulation runs 3 or 5 voters and 2 or 4 candidates for 120 simulated seconds per run (60 seeded runs) with a lease of 1 s and a margin of 50 ms: 10% message loss, 3% duplication, per-link delays of 0.2 to 5 ms or, on 30% of links, 20 to 150 ms, 3% of messages delayed up to 400 ms, members and links cut off for 0.3 to 3 s, crashes about every 15 s per member with 1 ms to 3 s of downtime, clock rates within ±2% of real time that change at every restart, and holders that hand over or release at random. The checker works in real time, which no member can read: no two tenures may overlap, tokens must grow from tenure to tenure, and every moment a candidate says it holds the lease must fall in its tenure. The same simulation with a margin too small for the drift (0.5% against ±8%) finds overlaps. The lease is also model checked, and runs with `register` on a seeded simulation bus that requires progress once a majority heals (see [foundations.md](foundations.md#how-the-laws-are-tested)).
 - **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; a release lets the next contender in sooner than an expiry; a handover reaches the named worker within milliseconds; a holder whose worker stops is replaced once the voters' promises run out. Workers restarted with their data directories keep their pinned set, refuse grants for one lease period, then grant a token newer than any before; workers without one refuse as restarting. `examples/lease` runs three processes, kills the holder, and checks from the times they print that a new holder appears within the lease plus 3 s, under a larger token, with no overlap.
 - **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, hybrid logical clocks grow strictly, and `freshest` is invariant under permutation; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
-- **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers (a Wing and Gong search). With a majority down, no operation completes.
+- **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients doing reads, writes and compare-and-sets, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers with compare-and-set (a Wing and Gong search), where an operation that failed may or may not have taken effect. With a majority down, no operation completes. `spec/vectors/register.json` fixes a replica's answers.
 
 ## Planned
 

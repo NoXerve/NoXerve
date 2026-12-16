@@ -43,7 +43,7 @@ Every operation a service writes states the laws it obeys. Each law lets the run
 
 A `once` function may name one of its parameters as its **effect key**. The runtime library on the callee's side then takes each key once ([R8](foundations.md#r8-effect-keys)), so callers may retry it.
 
-- **No default.** `cargo nox pack` will refuse an exported function without a law, a law for a function the WIT does not have, and a version whose laws are weaker than its predecessor's (`idempotent` to `once`), which rule S7 forbids.
+- **No default.** `cargo noxerve pack` will refuse an exported function without a law, a law for a function the WIT does not have, and a version whose laws are weaker than its predecessor's (`idempotent` to `once`), which rule S7 forbids.
 - **The callee's law decides.** The runtime library repeats a call only if the law of the function being called allows it, whatever the caller asks. Today the caller marks a call `idempotent` in its frame ([protocol.md, section 9.3](protocol.md#93-calls-and-their-routing)).
 - A function's law is part of its **call hints** ([roadmap.md](roadmap.md)), next to `destructive`, which shells use to ask before a call. `destructive` is not a law: a delete is destructive and yet idempotent.
 
@@ -75,9 +75,9 @@ Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; cases
 and the Rust SDK turns each law into the type of the function's handle:
 
 ```rust
-GET.call_any(noxerve::place(&key, 3), args).within(ms(50)).hedge_after(ms(20)).send()?;  // read-only
-PUT.call(worker, args).within(ms(200)).retry(3).send()?;                                    // idempotent
-CHARGE.call(worker, order).within(s(2)).send()?;                                            // once: no .retry()
+GET.call_key(&key, args).within(ms(50)).hedge_after(ms(20)).send()?;  // read-only
+PUT.call_any(args).within(ms(200)).retry(3).send()?;                    // idempotent
+CHARGE.call_key(&order_id, order).within(s(2)).send()?;               // once: no .retry()
 let total: Sum<u64> = COUNT.broadcast(args).within(ms(300)).send().at_least(2)?.map(..).reduce();
 
 #[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = means)]
@@ -93,10 +93,10 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **Use it when:** one party asks another for a result.
 - **Limits:** request and response only; a long result is a [stream](#stream). A call that fails by its deadline may or may not have taken effect.
 - **Laws it asks of you:** the law of the function called: `read-only`, `idempotent` or `once` (planned).
-- **What the runtime library may do:** pick the worker that answers; retry a `read-only` or `idempotent` call on another worker, or send it a second copy when the first is slow; retry a `once` call that has an effect key.
+- **What the runtime library may do:** pick the worker that answers, by key and by load; retry a `read-only` or `idempotent` call on another worker, or send it a second copy when the first is slow; retry a `once` call that has an effect key. Balancing picks which worker runs a call, never how many.
 - **Rules it enforces:** S3, because the deadline is a required argument (planned in the SDK), and a callee inherits the smaller of its caller's remaining time and its own; S2, because retries and second copies exist only where the law allows (planned).
 - **Built from:** [placement](foundations.md#r5-placement) for routing, [scoped composition](foundations.md#r7-scoped-composition-partly-planned) for deadlines, [effect keys](foundations.md#r8-effect-keys), [stamp order](foundations.md#r3-stamp-order) for the view epoch.
-- **Today:** typed by WIT; carries [NoxDataType](datatype.md) values, so callables and sessions travel as arguments and results. The runtime library sends the call to a worker of the service over a link, and forwards it once to the worker placement picks when the call has a key. Every call has a deadline, and the time left travels with each hop. A call the caller marks idempotent is retried on the next worker in placement order. Many calls share one connection.
+- **Today:** typed by WIT; carries [NoxDataType](datatype.md) values, so callables and sessions travel as arguments and results. The runtime library sends the call to a worker of the service over a link. A call with a key goes to the first worker placement ranks for it, or the next in rank when that one is overloaded as the caller sees it (bounded loads); a call that any worker may answer goes to the cheaper of two workers drawn at random, by calls in flight and latency (two choices); either is forwarded once. Every call has a deadline, and the time left travels with each hop. A call to a `read-only` or `idempotent` function is retried on another worker; a `once` call goes to one worker. Many calls share one connection. See [architecture.md](architecture.md#how-a-call-travels).
 - **Terms:** *function*, *session* (a call target with state of its own, a WIT `resource`), *callable* (a function passed as a value).
 
 ### Stream
@@ -123,13 +123,13 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ### Peer call
 
-- **Use it when:** a worker needs one specific worker of its own service, for example the one placement picked for a key. It is also where most new patterns start.
+- **Use it when:** a worker needs another worker of its own service: one specific worker, the one responsible for a key, or any. It is also where most new patterns start.
 - **Limits:** the target may be gone; the caller handles the error, or picks another target with [choice](#choice).
 - **Laws it asks of you:** those of a [call](#call).
-- **What the runtime library may do:** what it may do for a call, except choose the target.
+- **What the runtime library may do:** what it may do for a call; with a named target, everything but choosing the worker.
 - **Rules it enforces:** S4: the target comes from choice, tagged with its view epoch (planned), and a missing target is an ordinary error.
 - **Built from:** [call](#call), [placement](foundations.md#r5-placement).
-- **Today:** `Worker::call(target, function, args, callables)` in the runtime library, and `peer.call(target, function, args)` in `noxerve:platform/peer` for a hosted component.
+- **Today:** `Worker::call(target, ...)`, `Worker::call_key(key, ...)` and `Worker::call_any(...)` in the runtime library; `peer.call`, `peer.call-key` and `peer.call-any` in `noxerve:platform/peer` for a hosted component, which the SDK offers as `F.call(worker, args)`, `F.call_key(key, args)` and `F.call_any(args)`. The last two leave the worker to the runtime library, which chooses by load among the other workers.
 - **Terms:** *peer* (another worker of the same service), *target*.
 
 ## Doing several things at once
@@ -205,13 +205,13 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ### Choice
 
-- **Use it when:** members must agree on a choice (who owns a key, who runs a job, which replicas hold a value) and the inputs are already shared.
-- **Limits:** members agree only while they share the same view; during a view change, two members may briefly choose differently, so the result is fenced by the view's epoch.
+- **Use it when:** members must agree on a choice (who owns a key, who runs a job, which replicas hold a value) and the inputs are already shared; or a caller must pick the worker for one call, where load matters and agreement does not.
+- **Limits:** members agree only while they share the same view; during a view change, two members may briefly choose differently, so the result is fenced by the view's epoch. A choice by load is each caller's own and may differ between callers: it serves speed, never correctness.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** compute it locally, with no message.
 - **Rules it enforces:** S4: `place(key, k)` returns workers, together with the view epoch (planned), and there is no "am I the leader?" query. Acting alone needs a [lease](#lease) token.
 - **Built from:** [placement](foundations.md#r5-placement), [stamp order](foundations.md#r3-stamp-order).
-- **Today:** rendezvous hashing over the view: `place(key, k)` in the runtime library and the SDK, `group.place(key, k)` for a hosted component. Deterministic; stable, because when one member joins or leaves only the keys it wins or loses move; respects node weights, needs and sites. See [placement.md](placement.md).
+- **Today:** rendezvous hashing over the view: `place(key, k)` in the runtime library and the SDK, `group.place(key, k)` for a hosted component. Deterministic; stable, because when one member joins or leaves only the keys it wins or loses move; respects node weights, needs and sites. For one call, the runtime library adds load, from what the caller observes: bounded loads for a key, which keeps the first in rank unless it is overloaded, and two choices without one. See [placement.md](placement.md#choosing-by-load).
 - **Terms:** *key*, *salt* (derived from the group's placement seed, so groups with different seeds choose differently), *domain* (the service, so different services choose independently).
 
 ### Lease
@@ -268,8 +268,8 @@ Patterns are compositions of the service primitives above. They add no mechanism
 
 - **Use it when:** work arrives faster than one worker can handle, and any worker can do any piece of it.
 - **Limits:** pieces of work must be independent, or share state through [shared state](#shared-state).
-- **Composed of:** [workers](#workers-planned), [choice](#choice) and [calls](#call): each piece of work goes to the worker placement picks for its key, so there is no dispatcher, and the pool grows and shrinks with its workers.
-- **Terms:** *pool size*.
+- **Composed of:** [workers](#workers-planned), [choice](#choice) and [calls](#call): each piece of work goes to the worker responsible for its key, or, when any worker will do, to the less loaded of two drawn at random (`F.call_any`), so there is no dispatcher; each caller balances its own calls, and the pool grows and shrinks with its workers.
+- **Terms:** *pool size*, *two choices*, *bounded loads*.
 
 ### Room
 

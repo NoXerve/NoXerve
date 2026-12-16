@@ -25,6 +25,11 @@
 //! | [`Frame::LocalLease`] | a local client asks about a lease the worker lends |
 //! | [`Frame::LocalLeaseReply`] | the answer to a [`Frame::LocalLease`] |
 //! | [`Frame::LocalLeaseEvent`] | news of a lent lease, for a client that watches it |
+//! | [`Frame::RelayOpen`] | opens a relayed stream to a member the sender has no link to |
+//! | [`Frame::RelayOpened`] | the next hop's yes to a [`Frame::RelayOpen`] |
+//! | [`Frame::RelayRefused`] | the next hop's no to a [`Frame::RelayOpen`], with the reason |
+//! | [`Frame::RelayData`] | bytes of a relayed stream: the end-to-end session's ciphertext |
+//! | [`Frame::RelayClose`] | ends a relayed stream |
 //!
 //! Callables travel as [`Desc`]riptors, in a table next to the value, as in
 //! a NoxDataType payload: inside the value a callable is its index in that
@@ -44,6 +49,10 @@ pub const VERSION: u32 = 0;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
+
+/// The request name that lists the members of a worker's view, with the
+/// node each runs on and its addresses.
+pub const MEMBERS: &str = "members";
 
 /// One frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,6 +88,17 @@ pub enum Frame {
     LocalLeaseReply(LocalLeaseReply),
     /// News of a lent lease, for a client that watches it.
     LocalLeaseEvent(LocalLeaseEvent),
+    /// Opens a relayed stream: the receiver passes it on towards `to`, or
+    /// ends it if it is `to`.
+    RelayOpen(RelayOpen),
+    /// The stream is open from here to its end.
+    RelayOpened(RelayStream),
+    /// The stream could not be opened.
+    RelayRefused(RelayRefused),
+    /// Bytes of a relayed stream.
+    RelayData(RelayData),
+    /// Ends a relayed stream.
+    RelayClose(RelayClose),
 }
 
 /// Who the sender is.
@@ -205,6 +225,12 @@ pub struct Call {
     /// (`read-only` or `idempotent`) allows it, whatever this says.
     #[serde(default, skip_serializing_if = "is_false")]
     pub idempotent: bool,
+    /// Without a key: the sender lets the receiver run the call on any
+    /// worker of its group, which the receiver chooses by load and
+    /// forwards the call to once. Without it, a call without a key runs on
+    /// the receiver.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub any: bool,
 }
 
 /// An invocation of a callable.
@@ -379,7 +405,7 @@ pub struct MapEntry {
 }
 
 /// A register tag: stamp, then writer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct RegisterTag {
     /// The stamp's epoch.
@@ -411,6 +437,16 @@ pub enum RegisterRequest {
         /// The client's epoch.
         epoch: u64,
     },
+    /// "Promise to store nothing older than `ballot`, and tell me what you
+    /// hold": the first phase of a round of Paxos, for a compare-and-set.
+    Prepare {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The ballot.
+        ballot: RegisterTag,
+    },
     /// "Hold this value unless you hold a newer one."
     Store {
         /// The request.
@@ -439,6 +475,27 @@ pub enum RegisterReply {
         /// Its value, if it was ever written.
         #[serde(default, with = "opt_bytes")]
         value: Option<Vec<u8>>,
+        /// The largest ballot it promised; absent means none.
+        #[serde(default, skip_serializing_if = "is_zero_tag")]
+        promised: RegisterTag,
+    },
+    /// The replica promised the ballot; the tag and value it holds.
+    Promise {
+        /// The request.
+        id: RegisterId,
+        /// Its tag.
+        tag: RegisterTag,
+        /// Its value, if it was ever written.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+    },
+    /// The replica refuses a prepare or a store: it holds or promised
+    /// `above`.
+    Rejected {
+        /// The request.
+        id: RegisterId,
+        /// The larger of its tag and its promise.
+        above: RegisterTag,
     },
     /// The replica holds that tag or a newer one.
     Stored {
@@ -452,6 +509,10 @@ pub enum RegisterReply {
         /// The replica's epoch.
         epoch: u64,
     },
+}
+
+fn is_zero_tag(t: &RegisterTag) -> bool {
+    *t == RegisterTag::default()
 }
 
 /// A message of the declared lease `name`, between workers of one service.
@@ -859,6 +920,108 @@ pub(crate) fn from_cbor<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T,
         .map_err(|e| Failure::new(FailureKind::Invalid, format!("malformed state: {e}")))
 }
 
+/// Opens a relayed stream between two members that have no link of their
+/// own. Sent by the member that opens it, and by each relay to the next
+/// hop. Relays read these routing fields only; the stream's bytes are an
+/// end-to-end TLS session that they cannot read or change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RelayOpen {
+    /// Chosen by the sender, unique among the streams it opened on this
+    /// connection.
+    pub stream: u64,
+    /// The peer ID of the member the stream ends at (32 bytes).
+    #[serde(with = "plain_bytes")]
+    pub to: Vec<u8>,
+    /// The peer ID of the member that opened the stream (32 bytes). The end
+    /// checks it against the peer ID the session proves.
+    #[serde(with = "plain_bytes")]
+    pub from: Vec<u8>,
+    /// How many more relays the stream may pass through. A relay refuses
+    /// a stream with 0, and passes it on with one less.
+    pub hops: u8,
+    /// How long the sender waits for the answer, in milliseconds. Each
+    /// relay passes on what is left.
+    pub deadline_ms: u64,
+}
+
+/// Names a relayed stream on a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RelayStream {
+    /// The id its opener chose.
+    pub stream: u64,
+}
+
+/// Why a relayed stream was not opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RelayRefused {
+    /// The id its opener chose.
+    pub stream: u64,
+    /// Why.
+    pub reason: RelayRefusal,
+    /// A message for people.
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Why a relay or the end refused a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelayRefusal {
+    /// The stream may pass through no more relays.
+    HopLimit,
+    /// The receiver cannot reach `to`.
+    Unreachable,
+    /// The previous hop or `from` is not an admitted member of the
+    /// receiver's group.
+    Denied,
+    /// The receiver passes on as many streams as it allows.
+    Busy,
+    /// The frame is malformed.
+    Invalid,
+}
+
+impl std::fmt::Display for RelayRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RelayRefusal::HopLimit => "hop limit",
+            RelayRefusal::Unreachable => "unreachable",
+            RelayRefusal::Denied => "denied",
+            RelayRefusal::Busy => "busy",
+            RelayRefusal::Invalid => "invalid",
+        })
+    }
+}
+
+/// Bytes of a relayed stream, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RelayData {
+    /// The id the stream's opener chose on this connection.
+    pub stream: u64,
+    /// Whether the sender opened the stream on this connection. Both sides
+    /// of a connection open streams, so the id and this flag together
+    /// name one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub opener: bool,
+    /// The bytes.
+    #[serde(with = "plain_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// Ends a relayed stream. A relay passes it on to the other side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RelayClose {
+    /// As in [`RelayData::stream`].
+    pub stream: u64,
+    /// As in [`RelayData::opener`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub opener: bool,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -872,10 +1035,22 @@ pub(crate) const META_DIGEST: &str = "digest";
 pub(crate) const META_ADDRS: &str = "addrs";
 /// The prefix of the membership metadata keys that hold a worker's detail.
 pub(crate) const META_DETAIL: &str = "detail.";
+/// The member metadata key of the node a worker runs on, as its host names
+/// it.
+pub(crate) const META_NODE: &str = "node";
+/// The member metadata key of a worker's health.
+pub(crate) const META_HEALTH: &str = "health";
 /// The prefix of the membership metadata keys that hold the voter set a
 /// worker is pinned to, per lease: `lease.<name>`, worker ids separated by
 /// spaces.
 pub(crate) const META_LEASE: &str = "lease.";
+
+/// The membership metadata key of a worker's peer ID, in its text form.
+pub(crate) const META_PEER: &str = "peer";
+/// The membership metadata key of the members that hold a direct link to
+/// a worker, at most three, by worker id in decimal, separated by spaces:
+/// the relays others try first when they cannot link to it.
+pub(crate) const META_VIA: &str = "via";
 
 /// A metadata map for membership: the service, the package digest, the
 /// other addresses and the detail.
@@ -939,7 +1114,7 @@ mod plain_bytes {
 }
 
 /// `Option<Vec<u8>>` as null or a CBOR byte string.
-mod opt_bytes {
+pub(crate) mod opt_bytes {
     use serde::de::{Deserializer, Error, Visitor};
     use serde::ser::Serializer;
 
@@ -1028,6 +1203,7 @@ mod tests {
             key: Some(b"k".to_vec()),
             deadline_ms: 10_000,
             idempotent: true,
+            any: true,
         }));
         round_trip(Frame::Reply(Reply {
             id: 3,
@@ -1197,6 +1373,105 @@ mod tests {
         )
         .unwrap();
         assert_eq!(encode(&frame).unwrap().as_ref(), expected.as_slice());
+    }
+
+    #[test]
+    fn relay_frames_have_the_documented_form() {
+        use ciborium::Value as Cbor;
+        // protocol.md, section 9.8.
+        let bytes = |b: &[u8]| Cbor::Bytes(b.to_vec());
+        let text = |t: &str| Cbor::Text(t.into());
+        let map = |kind: &str, fields: Vec<(&str, Cbor)>| {
+            Cbor::Map(vec![(
+                text(kind),
+                Cbor::Map(fields.into_iter().map(|(k, v)| (text(k), v)).collect()),
+            )])
+        };
+        let cbor = |v: Cbor| {
+            let mut out = Vec::new();
+            ciborium::into_writer(&v, &mut out).unwrap();
+            out
+        };
+        let cases = [
+            (
+                Frame::RelayOpen(RelayOpen {
+                    stream: 1,
+                    to: vec![0xc; 32],
+                    from: vec![0xa; 32],
+                    hops: 2,
+                    deadline_ms: 5000,
+                }),
+                map(
+                    "relay-open",
+                    vec![
+                        ("stream", 1.into()),
+                        ("to", bytes(&[0xc; 32])),
+                        ("from", bytes(&[0xa; 32])),
+                        ("hops", 2.into()),
+                        ("deadline-ms", 5000.into()),
+                    ],
+                ),
+            ),
+            (
+                Frame::RelayOpened(RelayStream { stream: 1 }),
+                map("relay-opened", vec![("stream", 1.into())]),
+            ),
+            (
+                Frame::RelayRefused(RelayRefused {
+                    stream: 1,
+                    reason: RelayRefusal::HopLimit,
+                    message: "no".into(),
+                }),
+                map(
+                    "relay-refused",
+                    vec![
+                        ("stream", 1.into()),
+                        ("reason", text("hop-limit")),
+                        ("message", text("no")),
+                    ],
+                ),
+            ),
+            (
+                Frame::RelayData(RelayData {
+                    stream: 1,
+                    opener: true,
+                    data: vec![1, 2, 3],
+                }),
+                map(
+                    "relay-data",
+                    vec![
+                        ("stream", 1.into()),
+                        ("opener", true.into()),
+                        ("data", bytes(&[1, 2, 3])),
+                    ],
+                ),
+            ),
+            (
+                Frame::RelayData(RelayData {
+                    stream: 4,
+                    opener: false,
+                    data: vec![],
+                }),
+                map(
+                    "relay-data",
+                    vec![("stream", 4.into()), ("data", bytes(&[]))],
+                ),
+            ),
+            (
+                Frame::RelayClose(RelayClose {
+                    stream: 1,
+                    opener: true,
+                }),
+                map(
+                    "relay-close",
+                    vec![("stream", 1.into()), ("opener", true.into())],
+                ),
+            ),
+        ];
+        for (frame, expected) in cases {
+            assert_eq!(encode(&frame).unwrap().as_ref(), cbor(expected).as_slice());
+            round_trip(frame);
+        }
     }
 
     #[test]

@@ -187,6 +187,26 @@ impl Map {
             .filter_map(|(k, e)| Some((k.as_slice(), e.value.as_deref()?)))
     }
 
+    /// Up to `limit` present keys that start with `prefix`, in ascending
+    /// byte order, after `after` if given (not included); and whether more
+    /// such keys follow. Tombstones are skipped.
+    pub fn keys(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> (Vec<Vec<u8>>, bool) {
+        use std::ops::Bound;
+        let start = match after {
+            Some(a) if a >= prefix => Bound::Excluded(a.to_vec()),
+            _ => Bound::Included(prefix.to_vec()),
+        };
+        let mut present = self
+            .entries
+            .range((start, Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .filter(|(_, e)| e.value.is_some())
+            .map(|(k, _)| k.clone());
+        let keys: Vec<Vec<u8>> = present.by_ref().take(limit).collect();
+        let more = present.next().is_some();
+        (keys, more)
+    }
+
     /// Number of present keys.
     pub fn len(&self) -> usize {
         self.iter().count()
@@ -400,6 +420,33 @@ mod tests {
         {
             deliver(b, &back);
         }
+    }
+
+    #[test]
+    fn keys_are_listed_by_prefix_in_pages() {
+        let mut a = MapReplica::new(1);
+        for k in ["user/3", "user/1", "other", "user/2", "user/4", "usera"] {
+            a.put(k.as_bytes().to_vec(), b"v".to_vec(), 10);
+        }
+        a.remove(b"user/2".to_vec(), 20);
+        let m = a.map();
+        let keys = |v: Vec<Vec<u8>>| -> Vec<String> {
+            v.into_iter()
+                .map(|k| String::from_utf8(k).unwrap())
+                .collect()
+        };
+        let (page, more) = m.keys(b"user/", None, 2);
+        assert_eq!(keys(page), ["user/1", "user/3"]);
+        assert!(more);
+        let (page, more) = m.keys(b"user/", Some(b"user/3"), 2);
+        assert_eq!(keys(page), ["user/4"]);
+        assert!(!more);
+        // A cursor before the prefix starts at the prefix.
+        let (page, _) = m.keys(b"user/", Some(b"a"), 10);
+        assert_eq!(keys(page), ["user/1", "user/3", "user/4"]);
+        let (page, more) = m.keys(b"", None, 10);
+        assert_eq!(keys(page), ["other", "user/1", "user/3", "user/4", "usera"]);
+        assert!(!more);
     }
 
     #[test]

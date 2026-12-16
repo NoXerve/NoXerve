@@ -93,12 +93,12 @@ impl Guest for Notes {
 }
 ```
 
-Build the component and pack it with `cargo nox` (install it once with `cargo install --path crates/cargo-nox` from the NoXerve repository):
+Build the component and pack it with `cargo noxerve` (install it once with `cargo install --path crates/cargo-noxerve` from the NoXerve repository):
 
 ```sh
 cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/notes.wasm service.wasm
-cargo nox pack . -o dist
+cargo noxerve pack . -o dist
 ```
 
 [`examples/hello`](../examples/hello) is a longer example, with a session and a callable.
@@ -149,7 +149,7 @@ The laws live in the `[laws]` table of `manifest.toml`, keyed by `interface#func
 
 `#` separates the interface from the function, as in the Component Model's own export names; resource functions use their Component Model names (`[constructor]session`, `[method]session.greet`, `[static]session.find`). A function the world exports directly is keyed by its name alone. An entry is a law, or a table with `law` and, for a `once` function, `effect-key`: the parameter whose value names the effect, such as an order id (see [planned](#planned)).
 
-There is no default law. A function without one is refused three times over: `service!` does not compile, naming each function without a law; `cargo nox pack` refuses the component; and a host refuses to install the package. Unknown laws, laws for functions the component does not export, and an `effect-key` that is not a parameter of its function are refused the same way.
+There is no default law. A function without one is refused three times over: `service!` does not compile, naming each function without a law; `cargo noxerve pack` refuses the component; and a host refuses to install the package. Unknown laws, laws for functions the component does not export, and an `effect-key` that is not a parameter of its function are refused the same way.
 
 **The callee's law is authoritative.** The runtime library that hosts the service reads the laws from its package and attaches each function's law to its routing. It retries or hedges a call only if the function's law is `read-only` or `idempotent`. A caller cannot make a `once` function repeatable: the `idempotent` flag of the call frame is only a hint (see [protocol.md](protocol.md#93-calls-and-their-routing)). A native worker states the laws in code, when it registers its functions (`Functions::add_with(name, Law::Idempotent, f)`); a function registered without a law is `once`.
 
@@ -184,9 +184,10 @@ use noxerve::{Payload, Value};
 // The arguments: a list, one value per parameter.
 let args = Payload::encode(&Value::List(vec![Value::Text(key)]))?;
 
-// read-only: may be retried and hedged.
+// read-only: may be retried and hedged. The worker responsible for the
+// key runs it, or the next in rank while that one is overloaded.
 let text = functions::notes::GET
-    .call(worker, args)
+    .call_key(&key, args)
     .within(Duration::from_millis(200))
     .retry(2)
     .send()?;
@@ -202,11 +203,12 @@ let receipt = functions::billing::CHARGE
 | Method | What it does |
 |---|---|
 | `F.call(worker, args)` | a call of `F` on one worker; a retry goes to the same worker |
-| `F.call_any(workers, args)` | a call on the first of `workers` that answers, such as the workers `place(key, k)` ranks; each retry or hedge goes to the next, and this worker is skipped |
+| `F.call_key(key, args)` | a call on the other worker responsible for `key`: the first placement ranks, unless the runtime library sees it overloaded (bounded loads), then the next in rank; each retry or hedge goes to the next of that order, and this worker is left out |
+| `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn at random, by calls in flight and latency; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
 | `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#scopes-and-gathers) |
 | `.within(duration)`, `.by(deadline)` | the deadline; `send` exists only after one of them |
 | `.retry(n)` | after an `unavailable` or `timeout` failure, up to `n` more attempts while the deadline allows; only for `read-only` and `idempotent` functions |
-| `.hedge_after(d)` | a second copy to the next worker if the first has not answered after `d`; only for `read-only` and `idempotent` functions |
+| `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for `read-only` and `idempotent` functions |
 | `.send()` | sends the call and waits for the result, until the deadline at most |
 
 The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.
@@ -366,14 +368,14 @@ The [contract](contract.md#the-contract) lists the rules a service follows so th
 | Rule | How the SDK helps |
 |---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | `State` and `storage::data()` are the two places to keep data, and both refuse what the manifest does not declare. Memory, sessions and callables last only as long as the worker. |
-| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo nox pack` compares versions (planned). |
+| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo noxerve pack` compares versions (planned). |
 | **Idempotent by default.** | Every exported function declares its law in `[laws]`; a service with a function that has none does not compile, and does not pack. `retry` and `hedge_after` exist only on handles to `read-only` and `idempotent` functions, and the runtime library repeats a call only when the callee's law allows it. State takes whole values: `put`, and no read-modify-write. |
 | **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
 | **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A scope ends its calls by its own deadline. |
 | **No singletons.** | `place(key, k)` picks the workers responsible for a key, and every worker gets the same answer. `peers()` is the current view, which changes. Use declared registers and locks for anything exclusive. |
 | **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
 | **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. Answers gathered from several workers are unordered, and reducing them needs a combiner whose result does not depend on which answered first. |
-| **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo nox pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
+| **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo noxerve pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
 
 ## What does not compile
 
@@ -403,7 +405,7 @@ Exclusive effects need a lease token, which a fenced sink asks for; leases are n
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.
 - **Leases and fenced effects.** A lease handle whose held token is the only way to write to a fenced sink.
-- **Version checks.** `cargo nox pack` comparing a version's laws with its predecessor's: weakening a law (`idempotent` to `once`) is an incompatible change (rule S7).
+- **Version checks.** `cargo noxerve pack` comparing a version's laws with its predecessor's: weakening a law (`idempotent` to `once`) is an incompatible change (rule S7).
 - **Generated law tests by property.** `tested_by` naming a generator of random values, besides a list of samples, and `#[derive(Lattice)]` for structs of lattices.
 
 ## How the SDK is built

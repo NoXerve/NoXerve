@@ -2017,6 +2017,41 @@ mod tests {
         assert_eq!(a.view().members(), &[1, 2, 3]);
     }
 
+    /// A worker restarts with the same id, so with incarnation 0, while the
+    /// group remembers its earlier life at a higher incarnation: alive, or
+    /// declared dead. The list it gets back names its earlier life, and it
+    /// refutes it with a higher incarnation, which brings it back.
+    #[test]
+    fn a_member_that_restarts_with_its_id_is_admitted_again() {
+        for earlier in [Status::Alive, Status::Dead, Status::Left] {
+            let mut a = new(1);
+            a.join(at(0), []);
+            let old = Update {
+                addr: "test://old".into(),
+                ..with(alive(2, 7), earlier)
+            };
+            a.receive(at(0), 3, Message::Gossip { gossip: vec![old] });
+            assert_eq!(a.view().members().contains(&2), earlier.in_view());
+
+            let mut b = new(2);
+            let out = b.join(at(10), ["test://1".to_string()]);
+            let out = a.receive(at(11), 2, out.messages[0].message.clone());
+            let out = b.receive(at(12), 1, out.messages[0].message.clone());
+            assert!(b.is_joined());
+            assert_eq!(b.incarnation(), 8, "after {earlier:?}");
+            assert!(out.events.contains(&Event::Joined(1)));
+            // Its next message carries the refutation.
+            let gossip = b.gossip(Some(1));
+            let out = a.receive(at(13), 2, Message::Gossip { gossip });
+            assert!(a.view().members().contains(&2), "after {earlier:?}");
+            assert_eq!(a.member(2).unwrap().addr, "test://2");
+            assert_eq!(a.member(2).unwrap().incarnation, 8);
+            if !earlier.in_view() {
+                assert!(out.events.contains(&Event::Joined(2)));
+            }
+        }
+    }
+
     #[test]
     fn precedence_follows_incarnation_then_status() {
         let mut m = new(1);

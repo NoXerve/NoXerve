@@ -33,6 +33,7 @@
 //! let worker = Worker::builder("org.example.echo")
 //!     .key_file("echo.key")
 //!     .listen("quic://0.0.0.0:43100")
+//!     .advertise("quic://192.168.1.11:43100") // the address the others dial
 //!     .join("quic://192.168.1.10:43100") // any member; leave out to start a group
 //!     .credential(b"s3cret".to_vec())
 //!     .admit(|peer| match peer.credential {
@@ -64,9 +65,11 @@ pub mod host;
 pub mod lease;
 pub mod lend;
 mod mesh;
+mod nodes;
 pub mod packages;
 mod replicas;
 mod serve;
+mod settle;
 mod values;
 pub mod wire;
 pub mod worker;
@@ -78,8 +81,8 @@ pub use lease::{
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
-    Callable, Decision, Detail, Event, Functions, Gone, JoinError, PeerInfo, Presented, Reply,
-    Request, Role, Store, Wasm, Worker, WorkerBuilder, WorkerError,
+    Callable, Decision, Detail, Event, Functions, Gone, Health, JoinError, Keys, PeerInfo,
+    Presented, Reply, Request, Role, Store, Swap, Wasm, Worker, WorkerBuilder, WorkerError,
 };
 
 pub use noxerve_datatype as datatype;

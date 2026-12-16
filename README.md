@@ -16,7 +16,7 @@ A service declares what it is, and never how to run it. The runtime library deci
 
 | The service declares | The runtime library decides, and the service never sees |
 |---|---|
-| the interfaces it exports and imports | which worker answers each call, and whether that worker is local or remote |
+| the interfaces it exports and imports | which worker answers each call, by key and by load, and whether that worker is local or remote |
 | the state it keeps, and the kind of each part | where the copies of that state live |
 | what a node must offer to run it (`[needs]`) | which nodes exist, and how they are configured |
 | how far it may scale (`[workers] min` and `max`) | how many workers run, on which nodes, and when they start, stop or move |
@@ -59,7 +59,7 @@ The rest follows from the protocol:
 - A **service** is code that a group of **workers** runs, each in its own process with its own peer key and links. It ships as a `.nox` package (a WebAssembly component plus a manifest that declares its interfaces, its state and what it needs from a node) or is built into a native program.
 - Workers of one service form a **group**: a newcomer joins through any member, whose program decides admission. Gossip membership keeps each member's **view**, and placement computes from it which member handles each key, taking node profiles (capacity, site, features such as a GPU) into account.
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across processes and nodes.
-- Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services (planned) that others call like any service.
+- Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services that others call like any service.
 - A host can run trusted WebAssembly services in **kernel mode** (planned): it links privileged interfaces, such as starting processes, only into them. They are still ordinary distributed packages.
 
 Hosted services are WebAssembly components. The contract between a service and its host is a [WIT](wit/noxerve.wit) interface, so a service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component.
@@ -70,10 +70,10 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 
 <p align="center">
   <!-- Width only, so GitHub adds no placeholder box. -->
-  <img width="1000" src="imgs/how-it-fits.svg" alt="Three nodes (machines) run service X as four workers and service Y as two; node A runs two workers of service X. Each worker is its own process: the worker on top of the NoXerve runtime library that its program embeds, on the node's operating system. Workers talk peer-to-peer: shared memory on the same node, QUIC with mutual TLS between nodes."/>
+  <img width="1000" src="imgs/how-it-fits.svg" alt="Three nodes (machines) run services X and Y. Each service runs as many workers, each its own process that embeds the NoXerve runtime library; a stack is several workers of one service on one node. Workers talk peer-to-peer: shared memory on the same node, QUIC with mutual TLS between nodes."/>
 </p>
 
-A service scales by its workers: here service X runs as four workers, two of them on node A, and service Y as two. A node may run any number of workers of a service, and every service has workers on more than one node, so losing a node loses no service. Every worker of a service is alike, and calls to the service go to whichever worker placement picks.
+A service scales by its workers: each stack in the graph is several workers of one service on one node, and every service has workers on more than one node, so losing a node loses no service. Every worker of a service is alike, and calls to the service go to whichever worker placement picks.
 
 Each node is a machine. Each worker on it is one process: the worker's code on top of the runtime library that its program embeds, with its own peer ID and links. A crash takes down one worker only. Workers of a service talk to each other directly, over whatever link they share: a Unix socket (later shared memory) on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
 
@@ -85,6 +85,7 @@ use noxerve_runtime::{Decision, Functions, Reply, Worker};
 let worker = Worker::builder("org.example.echo")
     .key_file("echo.key")
     .listen("quic://0.0.0.0:43100")
+    .advertise("quic://192.168.1.11:43100") // the address the others dial
     .join("quic://192.168.1.10:43100")    // any member; leave out to start a group
     .credential(b"s3cret".to_vec())
     .admit(|peer| match peer.credential {
@@ -139,13 +140,13 @@ crates/
   noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory
   noxerve-membership      leaderless gossip membership (SWIM with Lifeguard), sans-IO
   noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
-  noxerve-placement       rendezvous placement, views, node profiles and needs
+  noxerve-placement       rendezvous placement, views, node profiles and needs, choosing by load
   noxerve-replication     the coordination ladder: map (CRDT), register (ABD), stamps and quorums
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
-  noxerve-sim             membership simulations at 1,000 members
-  cargo-nox               `cargo nox`: build tools for service authors (pack, inspect, place)
+  noxerve-sim             placement, routing and membership simulations at 1,000 members
+  cargo-noxerve           `cargo noxerve`: build tools for service authors (pack, inspect, place)
 clients/
   python                  the client library for Python: calls and leases through a worker on the same node
 examples/
@@ -163,7 +164,7 @@ Requires Rust 1.88+ (edition 2024). The programs below are examples, not tools f
 
 ```sh
 cargo test --workspace                     # every test, the examples' end-to-end tests included
-cargo install --path crates/cargo-nox      # adds `cargo nox`
+cargo install --path crates/cargo-noxerve      # adds `cargo noxerve`
 ```
 
 ### Two native workers
@@ -239,14 +240,14 @@ The end-to-end test in [`examples/lease/tests`](examples/lease/tests/lease.rs) d
 
 ### Three hosts of a WebAssembly service
 
-Build the example service, a WebAssembly component, and pack it with `cargo nox pack` (`make example` does both):
+Build the example service, a WebAssembly component, and pack it with `cargo noxerve pack` (`make example` does both):
 
 ```sh
 rustup target add wasm32-wasip2
 cargo build --release --target wasm32-wasip2 --manifest-path examples/hello/Cargo.toml
 cp examples/hello/target/wasm32-wasip2/release/noxerve_example_hello.wasm examples/hello/service.wasm
-cargo nox pack examples/hello -o dist      # writes dist/org.noxerve.example.hello-0.1.0.nox
-cargo nox inspect dist/org.noxerve.example.hello-0.1.0.nox
+cargo noxerve pack examples/hello -o dist      # writes dist/org.noxerve.example.hello-0.1.0.nox
+cargo noxerve inspect dist/org.noxerve.example.hello-0.1.0.nox
 ```
 
 `examples/host-wasm` is a minimal host: it installs the package, runs one worker of it and prints the group's events. Start three, the second and third joining through the first (any member will do):
@@ -274,10 +275,10 @@ event: 2 worker(s) in view
 
 A killed worker leaves every view within a bound that grows with the logarithm of the group's size, at most 10 seconds for three workers, and the others keep serving. The end-to-end test in [`examples/host-wasm/tests`](examples/host-wasm/tests/three_hosts.rs) drives the same three processes through the client library: every worker sees three peers, a session opened on one worker records a visitor that another reads from the replicated map, a call with a key runs on the worker placement picks, and a callable lent by one worker is invoked through another.
 
-`cargo nox place` shows which workers placement picks for a key, here the two that hold the key `bob` among the three workers above:
+`cargo noxerve place` shows which workers placement picks for a key, here the two that hold the key `bob` among the three workers above:
 
 ```console
-$ cargo nox place bob --service org.noxerve.example.hello -w 4919038813703210518,8130669781134969928,9076053794273897316 -k 2
+$ cargo noxerve place bob --service org.noxerve.example.hello -w 4919038813703210518,8130669781134969928,9076053794273897316 -k 2
 [9076053794273897316, 8130669781134969928]
 ```
 
@@ -291,7 +292,7 @@ version = "0.1.0"
 
 world = "example:hello/service@0.1.0"
 
-[interfaces]            # the API, declared; `cargo nox pack` checks it against the component
+[interfaces]            # the API, declared; `cargo noxerve pack` checks it against the component
 exports = ["example:hello/greet@0.1.0"]
 imports = []            # other services' interfaces it may call
 
@@ -321,7 +322,7 @@ Start with [docs/README.md](docs/README.md). Highlights:
 - [Platform](docs/platform.md): what the runtime library needs from a node, and link drivers
 - [NoxDataType](docs/datatype.md): passing functions between processes, nodes and languages
 - [Availability and updates](docs/updates.md): no planned downtime; majority cutover; the rules services follow
-- [Packages](docs/packages.md): the `.nox` format, the manifest and `cargo nox`
+- [Packages](docs/packages.md): the `.nox` format, the manifest and `cargo noxerve`
 
 ## License
 

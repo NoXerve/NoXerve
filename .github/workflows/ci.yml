@@ -145,12 +145,12 @@ jobs:
           rustup toolchain install "$release" --profile minimal
           NOXERVE_UI_TESTS=1 cargo "+$release" test --manifest-path crates/noxerve-sdk/Cargo.toml --test rules
       - run: cargo clippy --locked --release --target wasm32-wasip2 --manifest-path examples/hello/Cargo.toml -- -D warnings
-      # Builds the component, then packs and inspects it with `cargo nox`,
+      # Builds the component, then packs and inspects it with `cargo noxerve`,
       # which checks the component against its manifest.
       - run: make example
       - uses: actions/upload-artifact@v4
         with:
-          name: hello-nox
+          name: hello-package
           path: dist/*.nox
           if-no-files-found: error
           retention-days: 14

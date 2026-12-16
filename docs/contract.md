@@ -43,7 +43,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | | Assumption |
 |---|---|
 | E1 | Workers and nodes fail only by stopping. An admitted worker follows the protocol. |
-| E2 | Messages may be delayed, lost or reordered, but the network is eventually stable for long enough for workers that are up to reach each other. |
+| E2 | Messages may be delayed, lost or reordered, but the network is eventually stable for long enough for workers that are up to reach each other, directly or through other members that relay for them. |
 | E3 | Enough eligible nodes exist for the load, up to `[workers] max`. |
 | E4 | For state that needs a quorum (`register`, `lease`), a majority of the workers holding it are up and can reach each other. |
 
@@ -55,7 +55,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | G2 | A worker runs only on an eligible node. |
 | G3 | A call not declared idempotent is never sent to a second worker. |
 | G4 | No call waits past its deadline: it returns a result or fails by then. |
-| G5 | Workers that share the same view of their group agree on which worker serves each key. |
+| G5 | Workers that share the same view of their group agree on which worker is responsible for each key, and a call with that key goes to it unless its caller sees it overloaded, then to the next in the same ranking. |
 | G6 | Declared state keeps the semantics of its kind: a `register` behaves as a single copy; copies of a `map` that received the same updates hold the same value; a `lease` accepts writes from at most one holder at a time. |
 | G11 | The runtime library repeats, reorders, regroups or runs at once only operations whose declared laws allow it, so a result never depends on how many times, in what order, in what grouping or how concurrently the parts of an operation ran. G3 is the case of repetition. |
 

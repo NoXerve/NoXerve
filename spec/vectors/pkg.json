@@ -37,6 +37,7 @@
         "workers": {
           "max": null,
           "min": 1,
+          "placement": "distributed",
           "replicas": 3
         }
       },
@@ -118,6 +119,7 @@
         "workers": {
           "max": 8,
           "min": 2,
+          "placement": "distributed",
           "replicas": 5
         }
       },
@@ -175,6 +177,7 @@
         "workers": {
           "max": null,
           "min": 1,
+          "placement": "distributed",
           "replicas": 3
         }
       },
@@ -230,6 +233,7 @@
         "workers": {
           "max": null,
           "min": 1,
+          "placement": "distributed",
           "replicas": 3
         }
       },
@@ -258,6 +262,56 @@
     {
       "name": "zero replicas",
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[workers]\nreplicas = 0\n"
+    },
+    {
+      "name": "per-node placement",
+      "parsed": {
+        "capabilities": {
+          "admin": false,
+          "network": [],
+          "process": false
+        },
+        "interfaces": {
+          "exports": [],
+          "imports": []
+        },
+        "laws": {},
+        "limits": {
+          "memory-mb": 64
+        },
+        "needs": {
+          "at-least": {},
+          "features": []
+        },
+        "service": {
+          "component": "service.wasm",
+          "description": "",
+          "id": "org.example.x",
+          "name": "X",
+          "version": "1.0.0",
+          "world": "noxerve:platform/service-worker@0.1.0"
+        },
+        "state": {},
+        "storage": {
+          "cache": null,
+          "data": null
+        },
+        "workers": {
+          "max": null,
+          "min": 1,
+          "placement": "per-node",
+          "replicas": 3
+        }
+      },
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[workers]\nplacement = \"per-node\"\n"
+    },
+    {
+      "name": "per-node placement with a max",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[workers]\nplacement = \"per-node\"\nmax = 3\n"
+    },
+    {
+      "name": "unknown placement",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[workers]\nplacement = \"everywhere\"\n"
     },
     {
       "name": "unknown law",

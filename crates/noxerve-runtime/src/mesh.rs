@@ -18,13 +18,22 @@
 //! of the same service and package form a group: membership frames from any
 //! other peer are ignored. Changes reach the program as [`Event`]s.
 //!
-//! Calls are routed here. A call with a key goes to the worker that
-//! placement ranks first for it, forwarded once if that is another worker.
-//! The worker itself runs one call at a time; the mesh hands calls to it as
-//! [`Job`]s and keeps forwarding, membership and replication going
-//! meanwhile.
+//! Calls are routed here, by load as this worker sees it
+//! ([`noxerve_placement::balance`]). A call with a key goes to the first
+//! worker in placement's ranking that is not overloaded (bounded loads). A
+//! call from a client without a key goes to the cheapest of two workers
+//! drawn from the view and this one (the power of two choices). Either is
+//! forwarded once if it goes to another worker, and a forwarded call runs
+//! where it arrives. The worker itself runs one call at a time; the mesh
+//! hands calls to it as [`Job`]s and keeps forwarding, membership and
+//! replication going meanwhile.
+//!
+//! A member that this worker cannot link to directly is reached through
+//! other members: see [`relay`].
 
-use std::collections::{BTreeMap, HashMap};
+mod relay;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -36,6 +45,7 @@ use noxerve_net::{
     Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey, QuicLink,
 };
 use noxerve_pkg::Law;
+use noxerve_placement::balance::{LoadConfig, Loads, Rng};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
@@ -46,7 +56,7 @@ use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, LeaseFrame,
-    LocalLease, LocalLeaseAnswer, LocalLeaseReply, Refused, RefusedReason, Release, Reply,
+    LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS, Refused, RefusedReason, Release, Reply,
     Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
@@ -99,6 +109,8 @@ pub(crate) struct MeshConfig {
     /// How many replicas each piece of declared state has, at most
     /// (`[workers] replicas`).
     pub replicas: usize,
+    /// How the worker weighs load when it routes calls.
+    pub loads: LoadConfig,
     /// The declared state objects and their kinds.
     pub state: BTreeMap<String, noxerve_pkg::StateKind>,
     /// The declared leases.
@@ -109,6 +121,9 @@ pub(crate) struct MeshConfig {
     pub credential: Vec<u8>,
     /// Facts about this worker, gossiped to the group.
     pub detail: Detail,
+    /// Metadata the runtime library announces besides the fixed entries,
+    /// such as the worker's node.
+    pub announced: BTreeMap<String, String>,
     /// The program's admission decision; without one, every peer is
     /// admitted.
     pub admit: Option<Admit>,
@@ -126,6 +141,9 @@ pub(crate) struct Mesh {
     salt: ClusterSalt,
     credential: Vec<u8>,
     detail: Mutex<Detail>,
+    announced: Mutex<BTreeMap<String, String>>,
+    /// The calls and invocations this worker is running.
+    pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
     admit: Option<Admit>,
     events: Events,
@@ -145,10 +163,20 @@ pub(crate) struct Mesh {
     functions: OnceLock<Vec<String>>,
     /// The law of each function, by every name a call may use.
     laws: OnceLock<HashMap<String, Law>>,
+    /// Functions that take or return a session, by every name a call may
+    /// use: they run on the worker the client is connected to.
+    pinned: OnceLock<HashSet<String>>,
+    /// What this worker knows of the load of each worker, from the calls
+    /// it routes, and the draws of the power of two choices.
+    balance: Mutex<Balance>,
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
     pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
     lending: BTreeMap<String, Arc<Lending>>,
+    pub(crate) relays: relay::Relays,
+    /// What the program last heard about each member, so that it hears of
+    /// an update only when the addresses or the detail changed.
+    reported: Mutex<HashMap<WorkerId, PeerInfo>>,
 }
 
 impl std::fmt::Debug for Mesh {
@@ -175,6 +203,8 @@ impl Mesh {
             seed: config.seed,
             credential: config.credential,
             detail: Mutex::new(config.detail),
+            announced: Mutex::new(config.announced),
+            in_flight: Default::default(),
             addrs: Mutex::new(Vec::new()),
             admit: config.admit,
             events: config.events,
@@ -193,10 +223,17 @@ impl Mesh {
             jobs,
             functions: OnceLock::new(),
             laws: OnceLock::new(),
+            pinned: OnceLock::new(),
+            balance: Mutex::new(Balance {
+                loads: Loads::new(config.loads),
+                rng: Rng::new(random_u64()),
+            }),
             quic: OnceLock::new(),
             state: Replicas::new(me, config.state),
             leases: config.leases,
             lending: config.lending,
+            relays: relay::Relays::new(),
+            reported: Mutex::new(HashMap::new()),
         });
         (mesh, inbox)
     }
@@ -245,12 +282,25 @@ impl Mesh {
         &self.jobs
     }
 
-    /// Records the worker's functions, for [`FUNCTIONS`] requests, and the
-    /// law of each, by every name a call may use. Routing reads the laws:
-    /// they, not the caller, decide whether a call may be sent again.
-    pub fn set_functions(&self, functions: Vec<String>, laws: Vec<(String, Law)>) {
+    /// Records the worker's functions, for [`FUNCTIONS`] requests, the law
+    /// of each, by every name a call may use, and those that take or
+    /// return a session. Routing reads the laws: they, not the caller,
+    /// decide whether a call may be sent again.
+    pub fn set_functions(
+        &self,
+        functions: Vec<String>,
+        laws: Vec<(String, Law)>,
+        pinned: Vec<String>,
+    ) {
         let _ = self.functions.set(functions);
         let _ = self.laws.set(laws.into_iter().collect());
+        let _ = self.pinned.set(pinned.into_iter().collect());
+    }
+
+    /// Whether `function` takes or returns a session, and so runs on the
+    /// worker its client is connected to.
+    fn is_pinned(&self, function: &str) -> bool {
+        self.pinned.get().is_some_and(|p| p.contains(function))
     }
 
     /// The law of `function` as this worker's service declares it: `once`
@@ -296,7 +346,7 @@ impl Mesh {
         }
     }
 
-    fn meta(&self) -> BTreeMap<String, String> {
+    pub(crate) fn meta(&self) -> BTreeMap<String, String> {
         let mut meta = wire::member_meta(
             &self.service,
             &self.digest,
@@ -304,7 +354,35 @@ impl Mesh {
             &self.detail.lock().expect("detail lock"),
         );
         meta.extend(self.leases.values().filter_map(|l| l.advert()));
+        meta.insert(wire::META_PEER.into(), self.key.peer_id().to_string());
+        let via = self.relays.via();
+        if !via.is_empty() {
+            meta.insert(wire::META_VIA.into(), via);
+        }
+        meta.extend(self.announced.lock().expect("announced lock").clone());
         meta
+    }
+
+    /// What this worker announces under the metadata key `key`, if anything.
+    pub(crate) fn announced(&self, key: &str) -> Option<String> {
+        self.announced
+            .lock()
+            .expect("announced lock")
+            .get(key)
+            .cloned()
+    }
+
+    /// Announces `value` under the metadata key `key` (removes it, with
+    /// `None`), and gossips the new metadata.
+    pub(crate) fn announce(self: &Arc<Self>, key: &str, value: Option<String>) {
+        {
+            let mut announced = self.announced.lock().expect("announced lock");
+            match value {
+                Some(v) => announced.insert(key.to_string(), v),
+                None => announced.remove(key),
+            };
+        }
+        self.publish_meta();
     }
 
     /// Gossips this worker's metadata again, after a change that the
@@ -365,6 +443,15 @@ impl Mesh {
         }
     }
 
+    /// Runs `f` on the membership state machine, once it runs.
+    pub(crate) fn with_membership<R>(&self, f: impl FnOnce(&Membership) -> R) -> Option<R> {
+        self.membership
+            .lock()
+            .expect("membership lock")
+            .as_ref()
+            .map(f)
+    }
+
     /// What the group knows about worker `id`.
     pub(crate) fn peer_info(&self, id: WorkerId) -> Option<PeerInfo> {
         let guard = self.membership.lock().expect("membership lock");
@@ -376,12 +463,16 @@ impl Mesh {
 
     /// Starts serving `listeners`: accepts connections, runs membership
     /// (joining through `join`, or starting a group of its own), and keeps
-    /// the state replicas in sync. The first listener's address is the
-    /// member address; the others are advertised next to it. Returns at
-    /// once; the work runs in tasks.
-    pub(crate) fn start(self: &Arc<Self>, listeners: Vec<Box<dyn Listener>>, join: Vec<String>) {
-        let mut addrs = listeners.iter().map(|l| l.local_addr().to_string());
-        let addr = addrs.next().expect("at least one listener");
+    /// the state replicas in sync. `addr` is the member address, which the
+    /// first listener serves; the other listeners' addresses are advertised
+    /// next to it. Returns at once; the work runs in tasks.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        listeners: Vec<Box<dyn Listener>>,
+        addr: String,
+        join: Vec<String>,
+    ) {
+        let addrs = listeners.iter().skip(1).map(|l| l.local_addr().to_string());
         *self.addrs.lock().expect("addrs lock") = addrs.collect();
         let _ = self.listen.set(addr.clone());
         let mut membership = Membership::new(
@@ -403,6 +494,9 @@ impl Mesh {
                     let accepted = listener.accept().await;
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
+                        Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
+                            tokio::spawn(async move { conn.close().await });
+                        }
                         Ok(conn) => {
                             m.adopt(conn);
                         }
@@ -466,6 +560,7 @@ impl Mesh {
             (out, m.next_deadline())
         };
         self.handle_output(out, None);
+        self.refresh_via();
         let wait = next.map_or(Duration::from_millis(250), |d| d.saturating_sub(now));
         wait.clamp(Duration::from_millis(5), Duration::from_millis(250))
     }
@@ -504,6 +599,15 @@ impl Mesh {
 
     /// Takes in a new connection: hello first, then frames until it closes.
     fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
+        self.adopt_with(conn, None)
+    }
+
+    /// Takes in a new connection: direct, or relayed through `hop`.
+    fn adopt_with(
+        self: &Arc<Self>,
+        conn: Box<dyn Connection>,
+        hop: Option<relay::Hop>,
+    ) -> Arc<Link> {
         let conn: Arc<dyn Connection> = Arc::from(conn);
         let (out, mut outbox) = mpsc::unbounded_channel::<Bytes>();
         let id = self.next_link.fetch_add(1, Ordering::Relaxed) + 1;
@@ -513,6 +617,9 @@ impl Mesh {
             peer,
             worker: worker_id(&peer),
             local: conn.local_peer(),
+            relayed: hop.is_some(),
+            opened: hop.is_some_and(|h| h.opened),
+            via: hop.map(|h| h.via),
             gone: Notify::new(),
             hello: OnceLock::new(),
             dialed: OnceLock::new(),
@@ -570,6 +677,7 @@ impl Mesh {
             }
         }
         link.shut();
+        self.relay_closed(link.id);
         for lending in self.lending.values() {
             lending.closed(self, link.id);
         }
@@ -600,6 +708,14 @@ impl Mesh {
             .map_err(|e| unavailable(format!("{addr}: {e}")))?;
         let connected = tokio::time::timeout(DIAL_TIMEOUT, self.connect(&parsed)).await;
         let conn = match connected {
+            Ok(Ok(conn)) if self.refuses_direct(&conn.peer_id()) => {
+                conn.close().await;
+                self.backoff
+                    .lock()
+                    .expect("backoff lock")
+                    .insert(addr.to_string(), Instant::now());
+                return Err(unavailable(format!("{addr}: no direct link")));
+            }
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 self.backoff
@@ -668,34 +784,6 @@ impl Mesh {
         }
     }
 
-    /// A link to worker `id` of this service, opened if needed.
-    pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
-            && !link.is_closed()
-        {
-            return Ok(link.clone());
-        }
-        let addr = {
-            let guard = self.membership.lock().expect("membership lock");
-            guard
-                .as_ref()
-                .and_then(|m| m.member(id))
-                .filter(|m| m.status.in_view())
-                .map(|m| m.addr.to_string())
-        };
-        let addr = addr.ok_or_else(|| {
-            Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
-        })?;
-        let link = self.dial(&addr).await?;
-        if link.worker != id {
-            return Err(Failure::new(
-                FailureKind::Unavailable,
-                format!("{addr} is now worker {}, not {id}", link.worker),
-            ));
-        }
-        Ok(link)
-    }
-
     // ----- membership ------------------------------------------------------
 
     fn handle_output(self: &Arc<Self>, out: Output, via: Option<&Arc<Link>>) {
@@ -705,13 +793,34 @@ impl Mesh {
                 guard.as_ref().expect("membership runs").view()
             };
             *self.view.write().expect("view lock") = view.clone();
+            self.balance
+                .lock()
+                .expect("balance lock")
+                .loads
+                .retain(|w| view.contains(w));
             let mut changed = false;
             for event in &out.events {
                 let emitted = match *event {
-                    MemberEvent::Joined(id) => self.peer_info(id).map(Event::Joined),
-                    MemberEvent::Updated(id) if id != self.me => {
-                        self.peer_info(id).map(Event::Updated)
-                    }
+                    MemberEvent::Joined(id) => self.peer_info(id).map(|info| {
+                        self.reported
+                            .lock()
+                            .expect("reported lock")
+                            .insert(id, info.clone());
+                        Event::Joined(info)
+                    }),
+                    // Only a change the program can see: other metadata,
+                    // such as the relays a member lists, changes quietly.
+                    MemberEvent::Updated(id) if id != self.me => self
+                        .peer_info(id)
+                        .filter(|info| {
+                            self.reported
+                                .lock()
+                                .expect("reported lock")
+                                .insert(id, info.clone())
+                                .as_ref()
+                                != Some(info)
+                        })
+                        .map(Event::Updated),
                     MemberEvent::Died(id) => Some(Event::Left {
                         worker: id,
                         how: Gone::Failed,
@@ -727,6 +836,7 @@ impl Mesh {
                     MemberEvent::Joined(_) | MemberEvent::Died(_) | MemberEvent::Left(_)
                 );
                 if let MemberEvent::Died(id) | MemberEvent::Left(id) = *event {
+                    self.reported.lock().expect("reported lock").remove(&id);
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
                         tokio::spawn(async move { link.conn.close().await });
@@ -830,11 +940,7 @@ impl Mesh {
                 link.admitted.store(true, Ordering::Relaxed);
                 link.member.store(member, Ordering::Relaxed);
                 if member {
-                    self.pool
-                        .lock()
-                        .expect("pool lock")
-                        .entry(link.worker)
-                        .or_insert_with(|| link.clone());
+                    self.pool_member(link);
                 }
             }
             Frame::Refused(refused) => {
@@ -847,19 +953,22 @@ impl Mesh {
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => {
-                let answer = self.answer_join(link);
-                let frame = match answer {
-                    Ok(mut admitted) => {
-                        admitted.id = join.id;
-                        Frame::Admitted(admitted)
-                    }
-                    Err((reason, message)) => Frame::Refused(Refused {
-                        id: join.id,
-                        reason,
-                        message,
-                    }),
-                };
-                let _ = link.post(&frame);
+                let mesh = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move {
+                    let frame = match mesh.answer_join(&link).await {
+                        Ok(mut admitted) => {
+                            admitted.id = join.id;
+                            Frame::Admitted(admitted)
+                        }
+                        Err((reason, message)) => Frame::Refused(Refused {
+                            id: join.id,
+                            reason,
+                            message,
+                        }),
+                    };
+                    let _ = link.post(&frame);
+                });
             }
             Frame::Admitted(_) => {}
             Frame::Membership(message) => {
@@ -889,7 +998,15 @@ impl Mesh {
                 tokio::spawn(async move {
                     let deadline = Instant::now() + Duration::from_millis(call.deadline_ms);
                     let answer = mesh
-                        .run_call(&link, call.function, call.args, handles, call.key, deadline)
+                        .run_call(
+                            &link,
+                            call.function,
+                            call.args,
+                            handles,
+                            call.key,
+                            call.any,
+                            deadline,
+                        )
                         .await;
                     link.reply(call.id, answer);
                 });
@@ -977,6 +1094,11 @@ impl Mesh {
                 });
             }
             Frame::LocalLeaseReply(_) | Frame::LocalLeaseEvent(_) => {}
+            frame @ (Frame::RelayOpen(_)
+            | Frame::RelayOpened(_)
+            | Frame::RelayRefused(_)
+            | Frame::RelayData(_)
+            | Frame::RelayClose(_)) => self.relay_frame(link, frame),
         }
     }
 
@@ -1019,7 +1141,7 @@ impl Mesh {
     }
 
     /// Whether the newcomer on `link` may join, and if so what it needs.
-    fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
+    async fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
         if !link.is_member() {
             return Err((
                 RefusedReason::Denied,
@@ -1041,17 +1163,28 @@ impl Mesh {
                 }
             }
         }
-        // Another live process with the same worker id: two processes hold
-        // one peer key.
-        let other =
-            self.links.lock().expect("links lock").values().any(|l| {
+        // Another link from the same worker id: a process that held the
+        // key before and restarted, or a second live process with the same
+        // key. Only a link that still answers is a collision; the others
+        // lead to a process that is gone, and close.
+        let others: Vec<Arc<Link>> = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .filter(|l| {
                 l.id != link.id && l.worker == link.worker && l.is_member() && !l.is_closed()
-            });
-        if other {
-            return Err((
-                RefusedReason::Collision,
-                format!("worker {} is already connected", link.worker),
-            ));
+            })
+            .cloned()
+            .collect();
+        for other in others {
+            if answers(&other).await {
+                return Err((
+                    RefusedReason::Collision,
+                    format!("worker {} is already connected", link.worker),
+                ));
+            }
+            other.conn.close().await;
         }
         let view = self.view();
         Ok(Admitted {
@@ -1065,8 +1198,9 @@ impl Mesh {
 
     // ----- calls -----------------------------------------------------------
 
-    /// Runs a call that arrived on `link`: here, or with a key on the
-    /// worker placement picks.
+    /// Runs a call that arrived on `link`: with a key on the worker
+    /// responsible for it, with `any` on a worker chosen by load, and
+    /// otherwise here.
     #[allow(clippy::too_many_arguments)]
     async fn run_call(
         self: &Arc<Self>,
@@ -1075,6 +1209,7 @@ impl Mesh {
         args: Vec<Value>,
         handles: Vec<Handle>,
         key: Option<Vec<u8>>,
+        any: bool,
         deadline: Instant,
     ) -> Answer {
         if function == FUNCTIONS {
@@ -1084,6 +1219,9 @@ impl Mesh {
                 vec![],
             ));
         }
+        if function == MEMBERS {
+            return Ok((crate::nodes::members(self), vec![]));
+        }
         // Sessions stay with the clients that open them directly, and so
         // does what the kernel says about a client's process.
         let from = Origin {
@@ -1091,19 +1229,33 @@ impl Mesh {
             local: link.local.filter(|_| !link.is_member()),
         };
         let Some(key) = key else {
+            // A call runs here unless its sender lets this worker choose.
+            // Even then, a call from another member runs here, so that a
+            // call is forwarded at most once; so does a call from a local
+            // client, whose process the kernel named to this worker only,
+            // and one that takes or returns a session, which stays with
+            // the client's connection.
+            if !any || link.is_member() || from.local.is_some() || self.is_pinned(&function) {
+                return self
+                    .call_local(function, args, handles, from, deadline)
+                    .await;
+            }
             return self
-                .call_local(function, args, handles, from, deadline)
+                .route_any(function, args, handles, deadline, from, true)
                 .await;
         };
         self.route(function, args, handles, key, deadline, from)
             .await
     }
 
-    /// Runs a call on the worker placement picks for `key`: here, or
-    /// forwarded once. If the function's law allows it (`read-only` or
-    /// `idempotent`), a failed attempt is tried on the next workers
-    /// placement ranks. A `once` function is sent to one worker only,
-    /// whatever the caller's hint says.
+    /// Runs a call on the worker responsible for `key`: here, or
+    /// forwarded once. That is the first worker in placement's ranking
+    /// whose load, as this worker sees it, stays within the bound (bounded
+    /// loads); with no worker overloaded, the first in rank. If the
+    /// function's law allows it (`read-only` or `idempotent`), a failed
+    /// attempt is tried on the next workers of that order. A `once`
+    /// function is sent to one worker only, whatever the caller's hint
+    /// says.
     pub(crate) async fn route(
         self: &Arc<Self>,
         function: String,
@@ -1113,42 +1265,136 @@ impl Mesh {
         deadline: Instant,
         from: Origin,
     ) -> Answer {
-        let view = self.view();
-        let ranked = self.place(&key, view.members().len());
+        let order = self.key_order(&key, true);
         let repeat = self.law(&function).may_repeat();
-        let tries = if repeat { ranked.len().min(3) } else { 1 };
+        let tries = if repeat { order.len().min(3) } else { 1 };
         let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
         let mut handles = Some(handles);
-        for (i, &target) in ranked.iter().take(tries).enumerate() {
+        for (i, &target) in order.iter().take(tries).enumerate() {
             let more = i + 1 < tries;
-            // Callables in the arguments go to the first worker tried; a
-            // retry passes copies.
-            let these = if more {
-                handles
-                    .as_ref()
-                    .map(|h| h.iter().map(Handle::duplicate).collect())
-            } else {
-                handles.take()
-            }
-            .unwrap_or_default();
-            let answer = if target == self.me {
-                self.call_local(function.clone(), args.clone(), these, from, deadline)
-                    .await
-            } else {
-                match self.member_link(target).await {
-                    Ok(l) => {
-                        l.call(&function, args.clone(), these, None, deadline, repeat)
-                            .await
-                    }
-                    Err(f) => Err(f),
-                }
-            };
+            let these = take_handles(&mut handles, more);
+            let answer = self
+                .attempt(target, &function, &args, these, from, deadline, repeat)
+                .await;
             match answer {
                 Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
                 other => return other,
             }
         }
         Err(last)
+    }
+
+    /// Runs a call without a key on one worker chosen by load: the
+    /// cheapest, by calls in flight and latency, of two workers drawn from
+    /// the view and, when `here` is true, this one (the power of two
+    /// choices). Forwarded once if that is another worker. If the
+    /// function's law allows it, a failed attempt is tried on a new choice
+    /// among the workers not tried yet; a `once` function is sent to one
+    /// worker only.
+    pub(crate) async fn route_any(
+        self: &Arc<Self>,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Instant,
+        from: Origin,
+        here: bool,
+    ) -> Answer {
+        let repeat = self.law(&function).may_repeat();
+        let tries = if repeat { 3 } else { 1 };
+        let mut tried: Vec<WorkerId> = Vec::new();
+        let mut last = Failure::new(FailureKind::Unavailable, "no other worker in the view");
+        let mut handles = Some(handles);
+        for i in 0..tries {
+            let Some(target) = self.choose_any(here, &tried) else {
+                return Err(last);
+            };
+            tried.push(target);
+            let more = i + 1 < tries;
+            let these = take_handles(&mut handles, more);
+            let answer = self
+                .attempt(target, &function, &args, these, from, deadline, repeat)
+                .await;
+            match answer {
+                Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
+                other => return other,
+            }
+        }
+        Err(last)
+    }
+
+    /// Where a call with `key` goes, and its retries: placement's full
+    /// ranking over the view (without this worker unless `here`), the
+    /// first worker within the load bound first, then the rest in rank
+    /// order.
+    pub(crate) fn key_order(&self, key: &[u8], here: bool) -> Vec<WorkerId> {
+        let view = self.view();
+        let mut ranked = self.place(key, view.members().len());
+        if !here {
+            ranked.retain(|&w| w != self.me);
+        }
+        let order = self
+            .balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .bounded_order(&ranked);
+        crate::nodes::by_health(self, order)
+    }
+
+    /// Where a call without a key goes: the power of two choices over the
+    /// view's workers not in `tried`, with this worker as a third
+    /// candidate when `here` is true; this worker is left out otherwise.
+    pub(crate) fn choose_any(&self, here: bool, tried: &[WorkerId]) -> Option<WorkerId> {
+        let members: Vec<WorkerId> = self
+            .view()
+            .members()
+            .iter()
+            .copied()
+            .filter(|w| !tried.contains(w) && (here || *w != self.me))
+            .collect();
+        let local = (here && !tried.contains(&self.me)).then_some(self.me);
+        let (members, local) = crate::nodes::healthiest(self, members, local);
+        let now = self.now();
+        let mut guard = self.balance.lock().expect("balance lock");
+        let Balance { loads, rng } = &mut *guard;
+        loads.choose(&members, local, now, rng)
+    }
+
+    /// One attempt of a routed call on `target`, this worker or another,
+    /// counted in what this worker knows of `target`'s load.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attempt(
+        self: &Arc<Self>,
+        target: WorkerId,
+        function: &str,
+        args: &[Value],
+        handles: Vec<Handle>,
+        from: Origin,
+        deadline: Instant,
+        repeat: bool,
+    ) -> Answer {
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .begin(target);
+        let started = Instant::now();
+        let answer = if target == self.me {
+            self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
+                .await
+        } else {
+            self.call_member(target, function, args.to_vec(), handles, deadline, repeat)
+                .await
+        };
+        let ok = !matches!(&answer, Err(f) if f.is_retryable());
+        let now = self.now();
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .end(target, now, started.elapsed(), ok);
+        answer
     }
 
     /// Hands a call to this worker.
@@ -1160,6 +1406,7 @@ impl Mesh {
         from: Origin,
         deadline: Instant,
     ) -> Answer {
+        let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Call {
@@ -1182,6 +1429,7 @@ impl Mesh {
         handles: Vec<Handle>,
         deadline: Instant,
     ) -> Answer {
+        let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Invoke {
@@ -1209,9 +1457,24 @@ impl Mesh {
             ));
         }
         let deadline = Instant::now() + CALL_DEADLINE;
-        let link = self.member_link(target).await?;
-        link.call(function, args, handles, None, deadline, false)
-            .await
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .begin(target);
+        let started = Instant::now();
+        let repeat = self.law(function).may_repeat();
+        let answer = self
+            .call_member(target, function, args, handles, deadline, repeat)
+            .await;
+        let ok = !matches!(&answer, Err(f) if f.is_retryable());
+        let now = self.now();
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .end(target, now, started.elapsed(), ok);
+        answer
     }
 
     /// Calls `function` on every other worker in the view, all at once.
@@ -1365,6 +1628,26 @@ impl Mesh {
     }
 }
 
+/// What a worker knows of load, and its source of random draws.
+struct Balance {
+    loads: Loads,
+    rng: Rng,
+}
+
+/// The handles for one attempt of a call: copies when more attempts may
+/// follow, the originals for the last one. Callables in the arguments go to
+/// the first worker tried; a retry passes copies.
+fn take_handles(handles: &mut Option<Vec<Handle>>, more: bool) -> Vec<Handle> {
+    if more {
+        handles
+            .as_ref()
+            .map(|h| h.iter().map(Handle::duplicate).collect())
+    } else {
+        handles.take()
+    }
+    .unwrap_or_default()
+}
+
 /// Where a call that this worker runs came from.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Origin {
@@ -1398,6 +1681,13 @@ pub(crate) struct Link {
     pub(crate) worker: WorkerId,
     /// What the kernel says about the process at the other end.
     pub(crate) local: Option<LocalPeer>,
+    /// The link runs through relays.
+    pub(crate) relayed: bool,
+    /// This worker opened the relayed link.
+    opened: bool,
+    /// The member at the other end of the direct link a relayed link runs
+    /// over.
+    pub(crate) via: Option<WorkerId>,
     /// Woken when the link closes.
     gone: Notify,
     hello: OnceLock<Hello>,
@@ -1419,6 +1709,7 @@ impl std::fmt::Debug for Link {
         f.debug_struct("Link")
             .field("id", &self.id)
             .field("worker", &self.worker)
+            .field("via", &self.via)
             .finish_non_exhaustive()
     }
 }
@@ -1570,6 +1861,7 @@ impl Link {
                     key,
                     deadline_ms,
                     idempotent,
+                    any: false,
                 })
             },
             deadline,
@@ -1628,21 +1920,25 @@ impl Link {
 
 /// What membership metadata says about a worker.
 fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> PeerInfo {
-    let mut addrs = vec![addr.to_string()];
-    if let Some(more) = meta.get(wire::META_ADDRS) {
-        addrs.extend(more.split(' ').filter(|a| !a.is_empty()).map(String::from));
+    PeerInfo::from_meta(worker, addr, meta)
+}
+
+/// How long a link that may lead to a process that is gone has to answer.
+const ALIVE_CHECK: Duration = Duration::from_secs(1);
+
+/// Whether the peer on `link` still answers: a `functions` call, which its
+/// runtime library answers itself.
+async fn answers(link: &Arc<Link>) -> bool {
+    if link.is_closed() {
+        return false;
     }
-    let detail = meta
-        .iter()
-        .filter_map(|(k, v)| {
-            k.strip_prefix(wire::META_DETAIL)
-                .map(|k| (k.to_string(), v.clone()))
-        })
-        .collect();
-    PeerInfo {
-        worker,
-        addrs,
-        detail,
+    let deadline = Instant::now() + ALIVE_CHECK;
+    match link
+        .call(FUNCTIONS, Vec::new(), Vec::new(), None, deadline, true)
+        .await
+    {
+        Ok(_) => true,
+        Err(f) => !matches!(f.kind, FailureKind::Timeout | FailureKind::Unavailable),
     }
 }
 

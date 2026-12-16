@@ -10,9 +10,9 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 - [x] `noxerve-replication`: stamps, strict quorum checks, stale-write fencing, freshest read
 - [x] `noxerve-datatype`: CBOR values with a callable table, nested callables
 - [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
-- [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `cargo nox pack`
+- [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `cargo noxerve pack`
 - [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
-- [x] `cargo nox`: `pack`, `inspect`, `place`, as build tools for service authors
+- [x] `cargo noxerve`: `pack`, `inspect`, `place`, as build tools for service authors
 - [x] Hosting a WebAssembly component in the runtime library (wasmtime, component model, `service-worker` world): typed and dynamic calls, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
@@ -25,6 +25,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown)
 - [x] Joining through any member: addresses tried in random order, the answer carries the worker id, the member's view and the group's placement seed
 - [x] Events for the program: joined, updated, left or failed, view changed
+- [x] An advertised member address next to the listen addresses, for workers bound to `0.0.0.0` or `[::]`, behind a NAT or on a published port
+- [x] The signal that a worker's first view is complete (`view_complete`, `ViewComplete`): the join answered, every listed member seen, gossip settled for one period
+- [x] Rejoining with the same peer key after a restart: links to the earlier process close when they stop answering, and membership takes the restarted worker back with a higher incarnation
 - [x] The client library (`client::Client`): connect to any worker of a service, present a credential, call it, hold callables and sessions, invoke callables
 - [x] Callables: native closures and a component's own callables, `callables.drop` when the last handle is gone
 - [x] Unix-socket and QUIC links between worker processes, with a pool of links that opens them again when needed
@@ -33,7 +36,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Examples that pair: `examples/pair` (native, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
 - [ ] Grant declared `[capabilities]` (today no hosted component gets sockets, even with `network` declared)
 - [ ] Sessions held by other workers (today a session is returned only to a client connected directly to its worker), and sessions for native workers
-- [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `cargo nox pack` and the runtime library's linker enforce the boundary, and the host marks which components run in kernel mode
+- [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `cargo noxerve pack` and the runtime library's linker enforce the boundary, and the host marks which components run in kernel mode
 - [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
 - [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
 - [ ] Caller credentials on every call: the runtime library carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
@@ -46,11 +49,16 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Membership on heterogeneous nodes and networks: Lifeguard's local health awareness with nacks, site-aware probing with per-site learned timeouts; simulated with slow members and three distant, lossy sites
 - [x] Membership run over links by the runtime library: a timer driving the protocol, only admitted workers of the same service and package in one group, `peers` and `place` (`group.peers` and `group.place` for a component) on the live view
 - [x] Routing calls and callables between nodes over QUIC (proxying; no third-party handoff)
+- [x] Load-aware routing, decided by each caller with no balancer: rendezvous hashing with bounded loads for calls with a key (the first in rank unless it is overloaded), the power of two choices over a peak-EWMA cost for calls that any worker may answer (the `any` flag of the call frame, `Worker::call_any`, `peer.call-any`), `peer.call-key` for components; law-tested, and measured in `noxerve-sim` with a hot key and a slow worker
+- [x] Relayed links: members that cannot link directly reach each other through one or two members that link to both, with TLS 1.3 end to end inside the relayed stream, admission at the ends, relays ranked by rendezvous score keyed by the destination after a small `via` hint in membership, a hop limit, caps on relayed streams, and failover to the next relay for calls whose law allows a repeat; tested with refused direct links, a killed relay, a relay that changes bytes and the hop limit
+- [ ] Load reported by members in membership, so that a caller also sees the load other callers put on a worker
 - [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
+- [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
+- [x] Register compare-and-set, as a round of single-value Paxos over the same replicas (checked for linearizability in the simulated network with reads and writes), and register replicas kept in the worker's data directory across restarts
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
 - [ ] Placement wired to node profiles and service needs, with the profile stated by the host
-- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"`; a client reaches the worker of a per-node service on its own node, or one picked by key
+- [x] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"` in the manifest; the host names each worker's node, the group gossips it, and a client finds the worker of a per-node service on its own node through `members`, or calls one picked by key
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`, for kernel-mode service managers
 - [ ] Hosts that offer their node: a host states its node's profile and starts worker processes when the runtime library asks (the protocol for starting a worker on another node)
 - [ ] Scaling: the runtime library keeps each service between `[workers] min` and `max` from load, on nodes that meet `[needs]`, decided by computed choice
@@ -69,8 +77,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 ## M4: no planned downtime ([updates.md](updates.md))
 
 - [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
-- [ ] `health` and `drain` lifecycle exports; `cargo nox pack` requires them
-- [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo nox pack` refuse a function without one, and the callee's law alone decides retries
+- [x] Health in membership (serving, degraded, draining): keyed calls prefer healthier workers; a draining worker finishes its calls, then leaves
+- [ ] `health` and `drain` lifecycle exports; `cargo noxerve pack` requires them
+- [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo noxerve pack` refuse a function without one, and the callee's law alone decides retries
 - [ ] Effect keys: a `once` function's key taken once by the callee, so that callers may retry it
 - [ ] A `destructive` flag per function for shells and AI tools to show, orthogonal to the laws
 - [ ] Routing fenced by the serving epoch: new calls go only to workers of the serving version
@@ -78,7 +87,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] `[workers] surge` capacity
 - [ ] A majority-cutover test on the simulator, driven by a test service manager
 - [ ] Session handoff, or automatic reconnect in the client library
-- [ ] `cargo nox pack` checks compatibility with the previous version (WIT and state declarations)
+- [ ] `cargo noxerve pack` checks compatibility with the previous version (WIT and state declarations)
 - [ ] Chaos tests for services on the deterministic network simulator
 - [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [x] Protocol checks (`noxerve-check`): a Stateright model of the real lease voters and candidates under message faults, crashes and clock drift, and a seeded simulation bus over the lease and `register` with a linearizability check and a liveness phase; on every change and in a nightly sweep (see [foundations.md](foundations.md#how-the-laws-are-tested))
@@ -113,6 +122,8 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Base services: distributed files, logging, a database (each in its own repository)
 - [ ] Home-lab deployment: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
+- [ ] Moving a relayed link back to a direct one once a direct link opens again
+- [ ] Store and forward for members that are offline: a per-recipient `log` with a time to live, placed by rendezvous
 - [ ] WASI 0.3 streams for yielding data
 - [ ] Recursive groups, following Astrolabe's zones
 - [ ] Optional OCI publishing of packages

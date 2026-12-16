@@ -1,30 +1,30 @@
-//! `cargo nox pack`, `inspect` and `place`, as cargo runs them.
+//! `cargo noxerve pack`, `inspect` and `place`, as cargo runs them.
 
 use std::path::Path;
 use std::process::Command;
 
-const CARGO_NOX: &str = env!("CARGO_BIN_EXE_cargo-nox");
+const CARGO_NOXERVE: &str = env!("CARGO_BIN_EXE_cargo-noxerve");
 
 fn run(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(CARGO_NOX)
+    Command::new(CARGO_NOXERVE)
         .current_dir(dir)
-        .arg("nox")
+        .arg("noxerve")
         .args(args)
         .output()
-        .expect("cargo-nox runs")
+        .expect("cargo-noxerve runs")
 }
 
-fn nox(dir: &Path, args: &[&str]) -> String {
+fn cargo_noxerve(dir: &Path, args: &[&str]) -> String {
     let out = run(dir, args);
     assert!(
         out.status.success(),
-        "cargo nox {args:?} failed:\n{}",
+        "cargo noxerve {args:?} failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).expect("UTF-8 output")
 }
 
-/// `cargo nox pack` of the hello component with `manifest`; the error it
+/// `cargo noxerve pack` of the hello component with `manifest`; the error it
 /// prints.
 fn pack_refused(manifest: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
@@ -117,13 +117,13 @@ fn packs_inspects_and_places() {
     std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
     std::fs::copy(testdata.join("hello.toml"), src.join("manifest.toml")).unwrap();
 
-    let package = nox(dir.path(), &["pack", "hello", "-o", "dist"]);
+    let package = cargo_noxerve(dir.path(), &["pack", "hello", "-o", "dist"]);
     let package = package.trim();
     assert!(
         package.ends_with("org.noxerve.example.hello-0.1.0.nox"),
         "{package}"
     );
-    let shown = nox(dir.path(), &["inspect", package]);
+    let shown = cargo_noxerve(dir.path(), &["inspect", package]);
     assert!(
         shown.starts_with("org.noxerve.example.hello 0.1.0 (Hello)\n"),
         "{shown}"
@@ -139,7 +139,7 @@ fn packs_inspects_and_places() {
         "{shown}"
     );
 
-    let placed = nox(
+    let placed = cargo_noxerve(
         dir.path(),
         &[
             "place",
@@ -157,8 +157,8 @@ fn packs_inspects_and_places() {
     let expected = noxerve_placement::place(&salt, &view, b"org.example.a", b"bob", 2);
     assert_eq!(placed, format!("{expected:?}\n"));
 
-    let out = Command::new(CARGO_NOX)
-        .args(["nox", "inspect", "missing.nox"])
+    let out = Command::new(CARGO_NOXERVE)
+        .args(["noxerve", "inspect", "missing.nox"])
         .output()
         .unwrap();
     assert!(!out.status.success());

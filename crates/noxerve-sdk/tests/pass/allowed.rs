@@ -36,7 +36,11 @@ fn calls(args: fn() -> Payload) -> Result<(), Error> {
         .within(Duration::from_millis(50))
         .hedge_after(Duration::from_millis(20))
         .send()?;
-    PUT.call_any(noxerve::place("ada", 3), args())
+    GET.call_any(args())
+        .within(Duration::from_millis(50))
+        .retry(1)
+        .send()?;
+    PUT.call_key("ada", args())
         .by(Deadline::after(Duration::from_millis(200)))
         .retry(3)
         .send()?;

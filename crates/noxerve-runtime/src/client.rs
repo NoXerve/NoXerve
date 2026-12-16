@@ -6,8 +6,9 @@
 //! sends a hello that names no service, with the credential and detail the
 //! worker's admission decision may ask for, then calls and invocations,
 //! and waits for each reply in turn. A worker answers any call; with a key,
-//! the call runs on the worker that placement picks for that key, which may
-//! be another one.
+//! the call runs on the worker responsible for that key, which may be
+//! another one, and with [`Options::any`] on the worker the connected one
+//! chooses by load.
 //!
 //! ```no_run
 //! use noxerve_runtime::Value;
@@ -98,6 +99,11 @@ pub struct Options {
     /// `idempotent` flag. It never decides a retry: the worker tries
     /// another worker only when the function's own law allows it.
     pub idempotent: bool,
+    /// Without a key: any worker of the service will do, so the worker
+    /// this client is connected to may run the call on another one, which
+    /// it chooses by load. Without this, a call without a key runs on the
+    /// connected worker.
+    pub any: bool,
     /// How long to wait for the result.
     pub deadline: Duration,
 }
@@ -107,6 +113,7 @@ impl Default for Options {
         Options {
             key: None,
             idempotent: false,
+            any: false,
             deadline: crate::mesh::CALL_DEADLINE,
         }
     }
@@ -240,6 +247,7 @@ impl Client {
             key: options.key.clone(),
             deadline_ms: millis(options.deadline),
             idempotent: options.idempotent,
+            any: options.any,
         });
         self.request(id, &frame, options.deadline).await
     }
@@ -422,6 +430,16 @@ impl Client {
                 .collect(),
             other => Err(ClientError::Protocol(format!("not a list: {other:?}"))),
         }
+    }
+
+    /// Lists the members of the worker's group, as that worker knows them:
+    /// each with its addresses, the node it runs on and its health. A
+    /// client of a per-node service picks the worker on its own node from
+    /// it; for work tied to a key it sets [`Options::key`] instead, and the
+    /// worker it calls passes the call on.
+    pub async fn members(&mut self) -> Result<Vec<crate::PeerInfo>, ClientError> {
+        let returned = self.call(crate::wire::MEMBERS, Vec::new()).await?;
+        crate::nodes::members_of(returned.value).map_err(ClientError::Protocol)
     }
 
     /// Closes the connection. The worker gives up the callables and

@@ -15,6 +15,8 @@ Inside that boundary:
 - **QUIC with mutual TLS 1.3** between nodes (quinn and rustls). Forward secrecy and authenticated encryption come from TLS 1.3.
 - **Links without their own encryption** (plain TCP, serial, radio) will get it from the runtime library (planned): Noise, or EDHOC on constrained links. See [platform.md](platform.md). Shared-memory and Unix-socket links between workers on one node rely on the operating system's process isolation.
 - **Admission.** Every worker and client presents a credential in its hello, and the program on the other side decides whether to admit it, on every link (see [protocol.md, section 9.7](protocol.md#97-admission-and-joining)). A newcomer joins through any reachable member; no member is a designated entry point. A worker that a member refuses is not admitted to that member's view. What a credential is (a shared secret, a signed token issued by an existing member) is the program's choice; issued credentials are planned.
+- **Relayed links.** Two members that cannot link directly talk through one or two members that link to both. The ends run TLS 1.3 inside the relayed stream, with the same certificates and peer checks as the QUIC link, so a relay sees only routing fields and ciphertext: it cannot read a frame, and a byte it changes fails the receiver's record check. The opening end pins the other end's peer ID; the accepting end pins the peer ID the stream names as its source. Admission stays with the two ends, on the hello inside the session. See [protocol.md, sections 4.4 and 9.8](protocol.md#44-the-relayed-link).
+- **Nothing a relay says is trusted.** Routing fields and the `via` lists that members gossip only choose a path; they never stand in for the end-to-end checks. A stranger cannot use a relay at all: a member opens and passes on streams only for admitted members of its group, towards members of its view, and the accepting end refuses a source outside its view before the session starts. Each member caps the streams it passes on (256 in all, 32 from one link), and relays at most two hops deep.
 - One connection per pair of workers that talk, with many streams on it.
 
 ## Inside a worker process
@@ -51,5 +53,6 @@ A call marked `destructive` in its service's call hints needs the user's answer,
 ## Known limits
 
 - Placement is predictable from the group's placement seed. An attacker who controls a node can predict where keys and replicas will land. Defending against that needs verifiable randomness and Byzantine-tolerant agreement, which NoXerve does not attempt.
+- A relay learns who talks to whom through it, and the sizes and timing of their traffic, though not its content. It can delay or drop a stream; the ends then fail over to the next relay, for calls whose law allows it.
 - An attacker who controls a node can read the traffic of every worker on it. Isolation between workers on the same node relies on separate processes and the sandbox, not on encryption.
 - A service manager's daemon starts worker processes on its node and decides which services run in kernel mode. It is as trusted as the node's operator.

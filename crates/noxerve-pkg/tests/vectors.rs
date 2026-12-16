@@ -249,6 +249,18 @@ exports = ["example:tiny/echo@0.1.0"]
         ),
         ("zero replicas", format!("{base}[workers]\nreplicas = 0\n")),
         (
+            "per-node placement",
+            format!("{base}[workers]\nplacement = \"per-node\"\n"),
+        ),
+        (
+            "per-node placement with a max",
+            format!("{base}[workers]\nplacement = \"per-node\"\nmax = 3\n"),
+        ),
+        (
+            "unknown placement",
+            format!("{base}[workers]\nplacement = \"everywhere\"\n"),
+        ),
+        (
             "unknown law",
             format!("{base}{api}\"example:x/api@1.0.0#get\" = \"safe\"\n"),
         ),

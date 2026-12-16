@@ -1,8 +1,8 @@
 # Placement and membership
 
-NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
+NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key, and which worker runs a call given load), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
 
-Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views, placement and broadcast trees) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
+Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views, placement, choosing by load and broadcast trees) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
 
 ## 1. Views: who exists
 
@@ -37,7 +37,7 @@ Placement is used at two levels:
 1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). A service manager's daemon on each chosen node starts a worker process for the service (planned).
 2. **Which workers of a service handle a key**: `place` over the service's workers. Workers reach this through `place` in the runtime library, and hosted components through `group.place` in [the WIT](../wit/noxerve.wit).
 
-This is the default placement mode, `distributed`. A per-node service (planned, `[workers] placement = "per-node"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+This is the default placement mode, `distributed`. A per-node service (`[workers] placement = "per-node"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 ### Why rendezvous hashing
 
@@ -45,13 +45,36 @@ Placement must stay put when membership changes, never pick the same member twic
 
 ### Failure handling
 
-If the first member for a key does not answer, a caller tries the next one in the list. For example, if the list is `[4, 3, 8, 6]` and worker 6 fails, callers use 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
+If the worker chosen for a key does not answer, a caller tries the next one in the list. For example, if the list is `[4, 3, 8, 6]` and worker 6 fails, callers use 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
+
+### Choosing by load
+
+Placement says who is responsible for a key; load says whether that worker should take one more call now. Every caller decides that for itself, from what it observes, with no balancer and no message ([`balance.rs`](../crates/noxerve-placement/src/balance.rs), specified in [protocol.md, section 6.9](protocol.md#69-choosing-by-load)). For each worker, a caller's `Loads` holds its own calls in flight there and a peak EWMA of their latency: a slow answer raises the estimate at once, fast answers bring it down slowly, a failure counts as a 1 s sample, and an estimate with no new samples decays toward zero, so a worker that was slow is tried again later.
+
+- **With a key: rendezvous hashing with bounded loads** (Mirrokni, Thorup and Zadimoghaddam, 2018). The caller walks the key's full ranking and takes the first worker whose calls in flight stay within ⌈c × mean⌉ once the new call is counted; c is 1.25 by default. When no worker is overloaded, that is the first in rank, so the key keeps its worker and that worker's caches. A hot key spills over to the next workers in its own ranking, in order, and comes back when the load falls.
+- **Without a key: the power of two choices** (Mitzenmacher, 2001). The caller draws two workers of the view at random and takes the one with the lower (calls in flight + 1) × latency. When the call may run on the caller's own worker, that worker is a third candidate whose latency has no link in it, so an idle worker runs its own calls and a busy or slow one passes them on.
+
+Both choices are pure functions of the observations, the ranking and a seeded random source, so they are tested as laws: with equal load bounded loads returns exactly the first rank, no worker that takes calls goes above ⌈c × mean⌉, and two choices never picks a worker outside the view ([`tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs)). Where the runtime library applies them, and why a client's own connection is not a per-call choice, is in [architecture.md](architecture.md#how-a-call-travels).
+
+**Measured.** `noxerve-sim` simulates one group of 16 workers, each serving one call at a time with exponential service times of mean 1 ms, 0.1 ms per link hop, and Poisson arrivals at half the group's capacity, each at a random worker: 200,000 calls per run, seed 1, each scenario run without load (first rank for a key, the arrival worker otherwise) and with load. In the hot-key scenario, one key carries 10% of the calls, more than its first worker can serve. In the slow-worker scenario, one worker serves at a tenth of the others' speed and calls carry no key.
+
+| Scenario | Longest queue, without → with load | p50 latency | p99 latency | Keyed calls off their first rank |
+|---|---|---|---|---|
+| hot key | 6,200 → 14 calls | 1.82 → 1.60 ms | 5,782 → 10.4 ms | 9.2% |
+| slow worker | 9,678 → 12 calls | 1.45 → 1.49 ms | 80,823 → 8.4 ms | – |
+| even keys | 15 → 11 calls | 1.57 → 1.47 ms | 9.31 → 8.05 ms | 6.2% |
+
+Without load, the hot key's worker and the slow worker receive more than they can serve, so their queues, and the tail latency, grow for as long as the run lasts; the numbers above are for this run's length. With load, both stay bounded. With keys spread evenly, 6.2% of keyed calls leave their first rank, briefly, while a caller has a call in flight to it; the tail still shortens. CI runs these scenarios on every run and fails if the p99 latency with load is not at most half of that without it where one worker is overloaded, or more than 1.25 times it where none is.
 
 ### Broadcast trees
 
 The same scores also lay out broadcasts. For a message from a sender, every member ranks the other members by a rendezvous score keyed by the sender and the message, puts the sender first, and reads the ranking as an implicit `f`-ary heap: the member at position `i` forwards to positions `f·i + 1` to `f·i + f`. Every member that holds the view computes the same tree, every member is in it exactly once, no member has more than `f` children, and the depth is about `log_f(n)`. Because the ranking changes with every message, each member forwards for about one message in `f`, and the load spreads evenly.
 
 `FanoutPlan` hashes every member once per view; a tree then costs one keyed hash and a sort per message. With sites (`FanoutPlan::with_sites`), the best-ranked member of each site is its head: the heads form their own small tree under the sender, and each head roots a heap over its site, so a message crosses between sites once per site. The code is in [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs); its laws, the repair of lost copies and the measurements are in [foundations.md](foundations.md#r6-fan-out-tree).
+
+### Relays
+
+Rendezvous scores also choose relays. When a worker cannot open a link to a member `d` of its group, it reaches `d` through another member that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the members of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every member ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few members, and when one fails, every member moves to the same next one. Each member lists at most three such members, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per member, never a routing table.
 
 ## 3. Agreement without a coordinator
 
@@ -68,6 +91,7 @@ Every worker runs one state machine. Members are identified by their `WorkerId` 
 - **Dissemination.** Every change is a rumor piggybacked on pings and acks, at most 16 per message. Each member sends a rumor at most `4 × ceil(log10(n + 1))` times. Refutations go first, then other failure news (suspicions, deaths, departures), then the rest, so a burst of joins cannot delay failure news and a burst of failures cannot delay a refutation.
 - **Repair.** Pings and acks carry the sender's view digest. A member whose probe exchanges show a different digest for 5 s in a row exchanges full member lists with that peer. Each member also exchanges lists with one random member every 30 s, multiplied by `ceil(log2(n / 32))` above 32 members.
 - **Join and leave.** A newcomer joins through any member it can reach, trying the addresses it was given in turn. That member adds it, starts the rumor and sends back its full list. A member that leaves tells three members directly and the news spreads as a rumor; it is recorded as **left**, not dead.
+- **Unreachable pairs.** Indirect probes already let a member that cannot reach another directly keep it alive: helpers ping it and forward the ack. The runtime library goes one step further for everything else: messages, calls and state for a member it cannot link to travel over a relayed link, through members that the unreachable member lists in its metadata as holding a direct link to it (section 2, relays). The list only orders candidate relays; it grants nothing.
 - **Views.** `view()` returns a `View` of every member that is alive or suspected (a suspicion is not a verdict, and dropping suspects would move placement on every lost packet). Its epoch is local: it increases by one whenever this worker's member set changes. `digest()` compares views across workers.
 
 A probe that fails directly and indirectly, and the refutation that follows:
