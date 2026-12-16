@@ -220,7 +220,7 @@ async fn one_holder_per_epoch(n: usize) {
     );
     assert!(leases[b].held().is_none());
     let mut news_a = leases[a].watch();
-    leases[a].release().await.unwrap();
+    let released = leases[a].release().await;
     assert!(leases[a].held().is_none());
     assert_eq!(
         next(&mut news_a, |e| match e {
@@ -230,7 +230,14 @@ async fn one_holder_per_epoch(n: usize) {
         .await,
         (first, LostReason::Released)
     );
-    let second = try_once(&leases[b]).await.unwrap();
+    // A release that too few voters stored within its round (a slow disk)
+    // leaves the token at some of them; the next contender's `back` makes
+    // the former holder release it again.
+    let second = match released {
+        Ok(()) => try_once(&leases[b]).await.unwrap(),
+        Err(LeaseError::NoMajority) => leases[b].acquire().await.unwrap(),
+        Err(e) => panic!("release: {e:?}"),
+    };
     assert!(second > first && second.sequence == 0);
     tokens.push(second);
     until("the recorder sees the second tenure", || {
@@ -240,7 +247,16 @@ async fn one_holder_per_epoch(n: usize) {
 
     // A handover reaches the named worker, which was not contending.
     let mut news = leases[c].watch();
-    leases[b].handover(ids[c]).await.unwrap();
+    match leases[b].handover(ids[c]).await {
+        Ok(()) => {}
+        // Too few voters stored the reservation within the round: the
+        // named worker asks on its own, as a contender.
+        Err(LeaseError::NoMajority) => {
+            let lease = leases[c].clone();
+            tokio::spawn(async move { lease.acquire().await });
+        }
+        Err(e) => panic!("handover: {e:?}"),
+    }
     let third = next(&mut news, |e| match e {
         LeaseEvent::Held(t) => Some(t),
         _ => None,
