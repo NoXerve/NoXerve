@@ -367,6 +367,36 @@ pub enum StateMessage {
         /// The entry, tombstones included, if the replica has one.
         entry: Option<MapEntry>,
     },
+    /// `map` watch: "serve my watch `id` of the keys that start with
+    /// `prefix`; this is the digest of my copy of them". Opens a watch,
+    /// resumes one on another replica, and repeated, keeps it served and
+    /// repairs what was lost. Answered with [`StateMessage::WatchBatch`].
+    WatchOpen {
+        /// The watch, among the sender's watches.
+        id: u64,
+        /// The keys watched: those that start with it.
+        #[serde(with = "plain_bytes")]
+        prefix: Vec<u8>,
+        /// The digest of the watcher's copy of those keys.
+        #[serde(with = "plain_bytes")]
+        digest: Vec<u8>,
+    },
+    /// `map` watch: entries for the watch `id`, tombstones included.
+    WatchBatch {
+        /// The watch.
+        id: u64,
+        /// The entries.
+        entries: Vec<MapEntry>,
+        /// Whether it answers a [`StateMessage::WatchOpen`]: once it is
+        /// merged, the watcher holds everything the sender held of the
+        /// keys watched when it answered.
+        synced: bool,
+    },
+    /// `map` watch: "stop serving my watch `id`".
+    WatchClose {
+        /// The watch.
+        id: u64,
+    },
     /// `register`: a request from an operation to a replica.
     RegisterRequest {
         /// The register's key.
@@ -1074,7 +1104,7 @@ pub(crate) fn member_meta(
 }
 
 /// `Vec<u8>` as a CBOR byte string.
-mod plain_bytes {
+pub(crate) mod plain_bytes {
     use serde::de::{Deserializer, Error, SeqAccess, Visitor};
     use serde::ser::Serializer;
 
@@ -1246,6 +1276,32 @@ mod tests {
                 }],
                 digest: vec![0; 16],
             },
+        }));
+        round_trip(Frame::State(StateFrame {
+            name: "visitors".into(),
+            message: StateMessage::WatchOpen {
+                id: 4,
+                prefix: b"room/".to_vec(),
+                digest: vec![0; 16],
+            },
+        }));
+        round_trip(Frame::State(StateFrame {
+            name: "visitors".into(),
+            message: StateMessage::WatchBatch {
+                id: 4,
+                entries: vec![MapEntry {
+                    key: b"room/1".to_vec(),
+                    physical: 1,
+                    logical: 0,
+                    writer: 3,
+                    value: Some(vec![1]),
+                }],
+                synced: true,
+            },
+        }));
+        round_trip(Frame::State(StateFrame {
+            name: "visitors".into(),
+            message: StateMessage::WatchClose { id: 4 },
         }));
         round_trip(Frame::State(StateFrame {
             name: "config".into(),

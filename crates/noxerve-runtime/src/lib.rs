@@ -17,6 +17,8 @@
 //! * [`host`]: the wasmtime engine that hosts components;
 //! * [`lease`]: declared leases, fenced and held by a majority of voters;
 //! * [`lend`]: leases that a worker holds for the clients on its node;
+//! * [`watch`]: the changes to a declared `map`, as a stream with a cursor
+//!   that any replica can serve;
 //! * [`packages`]: a content-addressed store of `.nox` packages, for hosts
 //!   that install packages;
 //! * [`wire`]: the frames on a link (version 0, provisional);
@@ -71,6 +73,7 @@ mod replicas;
 mod serve;
 mod settle;
 mod values;
+pub mod watch;
 pub mod wire;
 pub mod worker;
 
@@ -79,6 +82,7 @@ pub use lease::{
     Lease, LeaseError, LeaseEvent, LeaseOptions, Refusal, SinkFence, SinkRefusal, Token,
 };
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
+pub use watch::{Cursor, Watch};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
     Callable, Decision, Detail, Event, Functions, Gone, Health, JoinError, Keys, PeerInfo,
