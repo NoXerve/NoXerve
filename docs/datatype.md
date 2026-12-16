@@ -41,7 +41,7 @@ Callables follow **object-capability RPC** (E's CapTP, Cap'n Proto, OCapN) rathe
 |---|---|
 | Ownership | A callable always belongs to the worker that created it (`callable(local-id)`). |
 | Tables | Each worker keeps, per peer, an **export table** (callables it lends) and an **import table** (callables it borrows). The runtime library keeps them. |
-| Invocation | Calling an imported callable sends the call to the exporting worker, which runs it: a native closure, or its component's `callables.invoke(local-id, args)`. |
+| Invocation | Calling an imported callable sends the call to the exporting worker, which runs it: a closure its program registered, or its component's `callables.invoke(local-id, args)`. |
 | Third parties | When A passes B's callable to C, the first version proxies through A. Direct handoff (C talks to B) comes later; it is hard enough that Cap'n Proto shipped 1.0 without it. |
 | Release | When no table anywhere holds a callable, the owner frees it: a host calls its component's `callables.drop(local-id)`. |
 | Owner gone | Calls fail with `unavailable`. A callable stored in replicated state survives the state's replicas, but not its owner. Services that need durable behaviour should store data and re-create callables. |

@@ -2,7 +2,7 @@
 
 The `noxerve-sdk` crate is what a service written in Rust builds on. Services import it as `noxerve`. It runs on the guest side, inside the worker's WebAssembly component, and builds for `wasm32-wasip2`. A host, a program that embeds the runtime library (`noxerve-runtime`), runs the component.
 
-This SDK is for services shipped as WebAssembly packages. A program written in Rust can also be a worker natively, with no WebAssembly: it embeds the runtime library and registers its functions directly. See [architecture.md](architecture.md#the-runtime-library).
+This SDK is for services shipped as WebAssembly packages. A program written in Rust can also be a worker itself, a program worker, with no WebAssembly: it embeds the runtime library and registers its functions directly. See [architecture.md](architecture.md#the-runtime-library).
 
 A service author writes three things: the service's API, as a WIT interface; the law of each exported function, in the manifest; and plain Rust that implements the API. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in service primitives that follow the [service rules](contract.md#the-contract) by construction: code that would break a rule does not compile.
 
@@ -151,7 +151,7 @@ The laws live in the `[laws]` table of `manifest.toml`, keyed by `interface#func
 
 There is no default law. A function without one is refused three times over: `service!` does not compile, naming each function without a law; `cargo noxerve pack` refuses the component; and a host refuses to install the package. Unknown laws, laws for functions the component does not export, and an `effect-key` that is not a parameter of its function are refused the same way.
 
-**The callee's law is authoritative.** The runtime library that hosts the service reads the laws from its package and attaches each function's law to its routing. It retries or hedges a call only if the function's law is `read-only` or `idempotent`. A caller cannot make a `once` function repeatable: the `idempotent` flag of the call frame is only a hint (see [protocol.md](protocol.md#93-calls-and-their-routing)). A native worker states the laws in code, when it registers its functions (`Functions::add_with(name, Law::Idempotent, f)`); a function registered without a law is `once`.
+**The callee's law is authoritative.** The runtime library that hosts the service reads the laws from its package and attaches each function's law to its routing. It retries or hedges a call only if the function's law is `read-only` or `idempotent`. A caller cannot make a `once` function repeatable: the `idempotent` flag of the call frame is only a hint (see [protocol.md](protocol.md#93-calls-and-their-routing)). A program worker states the laws in code, when it registers its functions (`Functions::add_with(name, Law::Idempotent, f)`); a function registered without a law is `once`.
 
 **Why `[laws]` in the manifest, and not a laws file beside the WIT.** The package is what a host installs and what the runtime library reads, and a package holds the manifest, the component and assets, not the WIT sources. Laws in the manifest therefore travel with the code they describe, and are read and checked in one place: next to `[interfaces].exports`, whose names they use, with the same refusal of unknown keys. The WIT stays standard, so any language binds it. `service!` already reads the manifest for the service's world, so the SDK checks the laws from the same file. A caller does not need the callee's laws to be safe, because the callee decides.
 
@@ -159,7 +159,7 @@ Laws of combiners, the operations that merge partial results, are declared in Ru
 
 ## Who may call
 
-A call presents its caller's credential, and the runtime library that hosts the service checks it against the deployment's trust set before the function runs (see [protocol.md](protocol.md#149-credentials-on-calls)). The `[access]` table of `manifest.toml` says who may call each function, with the same keys as `[laws]`, and `*` for every function without an entry:
+A call presents its caller's credential, and the runtime library that hosts the service checks it against the root cluster's trust set before the function runs (see [protocol.md](protocol.md#149-credentials-on-calls)). The `[access]` table of `manifest.toml` says who may call each function, with the same keys as `[laws]`, and `*` for every function without an entry:
 
 ```toml
 [access]
@@ -175,7 +175,7 @@ A call presents its caller's credential, and the runtime library that hosts the 
 | `group:<name>` | a caller in that group |
 | `subject:<name>` | that subject |
 
-A call that no entry admits runs only if the deployment's policy allows it; otherwise it fails with `denied`, and the function never sees it. Without `[access]`, every function is open to anyone, and the policy plays no part. `cargo noxerve pack` refuses an entry that names a function the component does not export. A program that registers its own functions states the same in code: `Functions::access("*", [Who::Authenticated])`.
+A call that no entry admits runs only if the root cluster's policy allows it; otherwise it fails with `denied`, and the function never sees it. Without `[access]`, every function is open to anyone, and the policy plays no part. `cargo noxerve pack` refuses an entry that names a function the component does not export. A program that registers its own functions states the same in code: `Functions::access("*", [Who::Authenticated])`.
 
 The function reads who called with `noxerve::caller()`: the subject, the groups, the credential's id and the issuer's key, or `None` for a call without a credential.
 
@@ -237,7 +237,7 @@ let receipt = functions::billing::CHARGE
 | `F.call(worker, args)` | a call of `F` on one worker; a retry goes to the same worker |
 | `F.call_key(key, args)` | a call on the other worker responsible for `key`: the first placement ranks, unless the runtime library sees it overloaded (bounded loads), then the next in rank; each retry or hedge goes to the next of that order, and this worker is left out |
 | `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn at random, by calls in flight and latency; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
-| `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#scopes-and-gathers) |
+| `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#task-groups-and-gathers) |
 | `.within(duration)`, `.by(deadline)` | the deadline; `send` exists only after one of them |
 | `.retry(n)` | after an `unavailable` or `timeout` failure, up to `n` more attempts while the deadline allows; only for `read-only` and `idempotent` functions |
 | `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for `read-only` and `idempotent` functions |
@@ -245,11 +245,11 @@ let receipt = functions::billing::CHARGE
 
 The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.
 
-In this version a hosted component runs one call at a time. A hedge's second copy therefore goes out when the first attempt fails, as one more retry, and the host caps each peer call at its own deadline of 10 seconds; a shorter deadline is checked by the SDK before each attempt and when the reply arrives. Both are [planned](#planned) to move into the platform interface.
+In this version a hosted component runs one call at a time. A hedge's second copy therefore goes out when the first attempt fails, as one more retry, and the host caps each call to another worker at its own deadline of 10 seconds; a shorter deadline is checked by the SDK before each attempt and when the reply arrives. Both are [planned](#planned) to move into the platform interface.
 
-### Scopes and gathers
+### Task groups and gathers
 
-`noxerve::scope(within, |s| ...)` makes several calls that end by one deadline. Each call in the scope ends by the earlier of its own deadline and the scope's. `s.call(call)` returns a `Task`; `task.join()` takes its answer. The answers of tasks that are not joined come back from `scope` as a `Gather`. A task cannot leave its scope: the borrow checker refuses it, so no call outlives the scope that made it.
+`noxerve::scope(within, |s| ...)` makes a task group: several calls that end by one deadline. Each call in the task group ends by the earlier of its own deadline and the task group's. `s.call(call)` returns a `Task`; `task.join()` takes its answer. The answers of tasks that are not joined come back from `scope` as a `Gather`. A task cannot leave its scope: the borrow checker refuses it, so no call outlives the scope that made it.
 
 ```rust
 use noxerve::algebra::Sum;
@@ -270,9 +270,9 @@ let total: Sum<u64> = parts
     .reduce();
 ```
 
-A `Gather<T, O>` holds the parts that came back and the failures. `all()` and `at_least(k)` check how many answered, `first()` takes one part, `map` and `try_map` change each part. The parts of a broadcast or a scope are `Unordered`: they arrive in any order. `reduce()` combines them, and asks the parts' type for the laws the order needs: unordered parts need a `CommutativeMonoid`; `.ordered()` puts the parts in the order the calls were made, and then a `Monoid` is enough. `reduce` takes no closure: a closure states no laws.
+A `Gather<T, O>` holds the parts that came back and the failures. `all()` and `at_least(k)` check how many answered, `first()` takes one part, `map` and `try_map` change each part. The parts of a broadcast or a task group are `Unordered`: they arrive in any order. `reduce()` combines them, and asks the parts' type for the laws the order needs: unordered parts need a `CommutativeMonoid`; `.ordered()` puts the parts in the order the calls were made, and then a `Monoid` is enough. `reduce` takes no closure: a closure states no laws.
 
-The runtime library chooses how many calls of a scope run at once. A hosted component runs one call at a time, so in this version the calls of a scope run one after another, each as it is made, which is one of the schedules a scope allows.
+The runtime library chooses how many calls of a task group run at once. A hosted component runs one call at a time, so in this version the calls of a task group run one after another, each as it is made, which is one of the schedules a task group allows.
 
 ### Combiners and their laws
 
@@ -397,7 +397,7 @@ noxerve::warn!("{} retries left", n);
 ```rust
 use noxerve::kernel::{dynamic, manage};
 
-// Every service of the deployment, and what one of them exports.
+// Every service of the root cluster, and what one of them exports.
 for s in dynamic::services()? {
     noxerve::info!("{} {} exports {:?}", s.id, s.version, s.exports);
 }
@@ -431,8 +431,8 @@ The [contract](contract.md#the-contract) lists the rules a service follows so th
 | **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo noxerve pack` compares versions (planned). |
 | **Idempotent by default.** | Every exported function declares its law in `[laws]`; a service with a function that has none does not compile, and does not pack. `retry` and `hedge_after` exist only on handles to `read-only` and `idempotent` functions, and the runtime library repeats a call only when the callee's law allows it. State takes whole values: `put`, and no read-modify-write. |
 | **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
-| **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A scope ends its calls by its own deadline. |
-| **No singletons.** | `place(key, k)` picks the workers responsible for a key, and every worker gets the same answer. `peers()` is the current view, which changes. Use declared registers and locks for anything exclusive. |
+| **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A task group ends its calls by its own deadline. |
+| **No singletons.** | `place(key, k)` picks the workers responsible for a key, and every worker gets the same answer. `peers()` is the current view, which changes. Use declared holds and linearizable keyed state for anything exclusive. |
 | **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
 | **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. Answers gathered from several workers are unordered, and reducing them needs a combiner whose result does not depend on which answered first. |
 | **Declared laws hold.** | Each exported function's law is declared in `[laws]` (see [Declaring laws](#declaring-laws)), and `service!` and `cargo noxerve pack` refuse a function without one. A combiner's laws are declared with `#[noxerve::laws(..)]`, which generates their law test. Code that relies on a law it was not given does not compile (below). |
@@ -448,29 +448,29 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | `reduce` on unordered parts whose type is a monoid but not commutative | ``... cannot reduce parts in order `Unordered` `` and ``the trait `Commutative` is not implemented`` |
 | `reduce` with a closure | `this method takes 0 arguments` |
 | `update(key, \|v\| ..)` on declared state | ``declared state has no read-modify-write `update` `` (rule S2) |
-| a scope's task kept after the scope | `borrowed data escapes outside of closure` |
+| a task group's task kept after the task group | `borrowed data escapes outside of closure` |
 | `#[noxerve::laws(..)]` without `tested_by` | `` `#[noxerve::laws]` needs `tested_by = <function>` `` |
 | a law trait implemented by hand | `the laws of ... are not declared` |
 | naming a node | ``cannot find type `Node` in crate `noxerve` `` (guarantee G1) |
-| a raw peer call | ``could not find `peer` in `platform` `` |
+| a raw call through `peer` | ``could not find `peer` in `platform` `` |
 | an exported function without a law in `[laws]` | `every exported function declares one law ...`, naming each function |
 
-Exclusive effects need a lease token, which a fenced sink asks for; leases are not in the platform interface yet, so that rule has no case here.
+Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are not in the platform interface yet, so that rule has no case here.
 
 ## Planned
 
 - **Effect keys.** A `once` function that names an `effect-key` will have each key taken once by the callee's runtime library, which makes caller retries of it safe. Today the key is checked against the function's parameters, and the function is treated as `once`.
 - **Deadlines in the platform interface.** `peer.call`, `peer.broadcast`, callable invocations and `dynamic` calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
-- **Concurrent calls.** An asynchronous platform interface, so that the calls of a scope run at once, a hedge's second copy goes out while the first is running, and an error in one call of a scope cancels the others.
+- **Concurrent calls.** An asynchronous platform interface, so that the calls of a task group run at once, a hedge's second copy goes out while the first is running, and an error in one call of a task group cancels the others.
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.
-- **Leases and fenced effects.** A lease handle whose held token is the only way to write to a fenced sink.
+- **Holds and fenced effects.** A hold handle whose epoch is the only way to write to a fenced sink.
 - **Version checks.** `cargo noxerve pack` comparing a version's laws with its predecessor's: weakening a law (`idempotent` to `once`) is an incompatible change (rule S7).
 - **Generated law tests by property.** `tested_by` naming a generator of random values, besides a list of samples, and `#[derive(Lattice)]` for structs of lattices.
 
 ## How the SDK is built
 
-- `crates/noxerve-sdk` (the library `noxerve`) and `crates/noxerve-sdk/macros` (`noxerve-sdk-macros`) form a workspace of their own. They are not members of the main workspace, because the SDK only means something inside a component. Their unit tests also run natively: `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --workspace`.
+- `crates/noxerve-sdk` (the library `noxerve`) and `crates/noxerve-sdk/macros` (`noxerve-sdk-macros`) form a workspace of their own. They are not part of the main workspace, because the SDK only means something inside a component. Their unit tests also run outside a component, on the build machine: `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --workspace`.
 - The SDK reads the platform WIT from `wit/` at the repository root, the same file the runtime library is built from, so the two cannot drift apart.
 - `make testdata` rebuilds `examples/hello` with the SDK and refreshes the component that the runtime library's tests run.
 - `cargo +1.100 test --manifest-path crates/noxerve-sdk/Cargo.toml --test rules` runs the compile-fail cases. The expected errors are rustc's text, which changes between Rust releases, so they are written for one release, named in `tests/ui/rustc-version`; under another release the cases are skipped (CI runs them under that release). After changing an error message, or the release, `TRYBUILD=overwrite` rewrites the expected errors.

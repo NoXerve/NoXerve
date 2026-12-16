@@ -610,11 +610,11 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClusterSalt, View};
+    use crate::{GroupSalt, View};
 
     fn plan(epoch: u64, members: impl IntoIterator<Item = WorkerId>) -> FanoutPlan {
         FanoutPlan::new(
-            &ClusterSalt::derive(b"relay unit tests"),
+            &GroupSalt::derive(b"relay unit tests"),
             &View::new(epoch, members),
         )
     }

@@ -17,7 +17,7 @@ The design assumes no operating system (the code does, today; see [below](#where
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share, or, when they share none, through a member of their group that links to both (a relayed link, below). Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
+Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
 
 A driver declares what it provides:
 
@@ -64,13 +64,13 @@ IP addresses belong to the links that use IP, not to the protocol. Each worker h
 
 ## Relayed links
 
-Two members of a group do not always share a link: one is behind a NAT, one is a small device on a serial or radio link to a single other member, its hub, or a partition cuts some pairs and not others. The runtime library then reaches the member through one or two members that link to both, like a USB hub, but with failover: when a relay fails, the next one takes over.
+Two workers of a group do not always share a link: one is behind a NAT, one is a small device on a serial or radio link to a single other worker, its hub, or a partition cuts some pairs and not others. The runtime library then reaches the worker through one or two workers that link to both, like a USB hub, but with failover: when a relay fails, the next one takes over.
 
 - **What it needs from the links.** Nothing more than frames to a neighbour. A relay passes the bytes of a stream from one of its links to another; each hop may be a different driver: today QUIC or a Unix socket, and later, for example, a serial line from the relay to a device.
 - **End to end.** The two ends run TLS 1.3 inside the stream, with the same self-signed Ed25519 certificates and peer checks as the QUIC link, so the result is encrypted and authenticated end to end whatever the hops provide. The relays see ciphertext and the routing fields only. Admission stays with the two ends.
 - **Bounded buffers.** On each hop, the receiver of a stream's bytes grants the sender credit, a window at a time. A relay holds at most a window for each direction of each stream it passes on, and accepts a stream only while both windows fit in its total (128 KiB and 64 MiB by default, `WorkerBuilder::relay_limits`). A fast sender behind a slow hop waits for credit; a sender that ignores its credit loses the stream.
-- **Choosing a relay.** Each member lists in its membership metadata up to three members that hold a direct link to it. A member that cannot link to another ranks candidate relays by a rendezvous score keyed by the destination, the listed ones first, and tries them in that order. At most two relays sit on a path.
-- **Invisible to services.** A service names a function, a key or a member of its group, never a path. Calls, callables, sessions, state and membership use a relayed link as they use a direct one.
+- **Choosing a relay.** Each worker lists in its membership metadata up to three workers that hold a direct link to it. A worker that cannot link to another ranks candidate relays by a rendezvous score keyed by the destination, the listed ones first, and tries them in that order. At most two relays sit on a path.
+- **Invisible to services.** A service names a function, a key or a worker of its group, never a path. Calls, callables, sessions, state and membership use a relayed link as they use a direct one.
 
 ```mermaid
 sequenceDiagram
@@ -91,7 +91,7 @@ The frames and rules are in [protocol.md](protocol.md), sections 4.4 and 9.8.
 
 ## Link drivers in the code
 
-[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory, and the end-to-end session of relayed links. The runtime library uses QUIC and Unix sockets between worker processes, for admission, membership, calls, callables and state ([protocol.md](protocol.md) section 9), and relays over them between members that share no link; it does not use shared memory yet. TCP, and the library's own framing and encryption for links that lack them, are planned.
+[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory, and the end-to-end session of relayed links. The runtime library uses QUIC and Unix sockets between worker processes, for admission, membership, calls, callables and state ([protocol.md](protocol.md) section 9), and relays over them between workers that share no link; it does not use shared memory yet. TCP, and the library's own framing and encryption for links that lack them, are planned.
 
 ### The interface
 
@@ -218,7 +218,7 @@ The node's own kernel handling interrupts, devices and scheduling is fine. So is
 
 ## Small devices
 
-Two further node profiles are kept in mind but not designed: **Embedded**, a microcontroller as a node, running one small worker, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the protocol should rule them out, which is why the runtime library is designed to assume so little. There is no work planned on them yet.
+Two further kinds of node are kept in mind but not designed: **Embedded**, a microcontroller as a node, running one small worker, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the protocol should rule them out, which is why the runtime library is designed to assume so little. There is no work planned on them yet.
 
 ## Where the code is today
 

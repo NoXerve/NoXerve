@@ -21,7 +21,7 @@
 
 use noxerve_placement::fanout::FanoutPlan;
 use noxerve_placement::fanout::relay::{Message, Output, Payload, Relay, RelayConfig};
-use noxerve_placement::{ClusterSalt, View, WorkerId};
+use noxerve_placement::{GroupSalt, View, WorkerId};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -190,7 +190,7 @@ impl Sim {
 }
 
 fn run(seed: u64, fanout: usize, loss: f64, crash_fraction: f64) -> Report {
-    let salt = ClusterSalt::derive(&seed.to_be_bytes());
+    let salt = GroupSalt::derive(&seed.to_be_bytes());
     let members: Vec<WorkerId> = (0..MEMBERS as WorkerId).collect();
     let plan = FanoutPlan::new(&salt, &View::new(1, members.iter().copied()));
     let config = RelayConfig {

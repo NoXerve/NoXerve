@@ -10,14 +10,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A member's metadata: small key-value pairs that travel with every
-/// [`Update`] about it, such as the service it runs or its node's site.
+/// [`Update`] about it, such as the service it runs or its node's cluster.
 /// Keep it small: it is copied into gossip.
 pub type Meta = BTreeMap<String, String>;
 
-/// The [`Meta`] key under which a member announces its node's site, as set
-/// in the node profile. Membership probes mostly within a site and learns
-/// round trips per site, in rounds; see [`Config::site_aware`](crate::Config).
-pub const SITE_KEY: &str = "site";
+/// The [`Meta`] key under which a member announces its node's cluster, as set
+/// in the node profile. Membership probes mostly within a cluster and learns
+/// round trips per cluster, in rounds; see [`Config::cluster_aware`](crate::Config).
+pub const CLUSTER_KEY: &str = "site";
 
 /// What one member believes about another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

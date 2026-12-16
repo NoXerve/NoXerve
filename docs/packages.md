@@ -40,10 +40,10 @@ imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its
 [access]                # optional: who may call, by caller credential; default: anyone
 "*" = ["authenticated"]                                           # every other function
 "example:hello/greet@0.1.0#echo" = ["anyone"]                     # with or without one
-"example:pay/billing@1.0.0#charge" = ["group:billing"]            # or the deployment's policy
+"example:pay/billing@1.0.0#charge" = ["group:billing"]            # or the root cluster's policy
 
 [state.visitors]        # replicated state, opened in code by name
-kind = "map"            # map | register | blob (counter, set, lock, queue planned)
+kind = "map"            # map | register | blob (counter, set, queue planned)
 key = "room-id"         # optional placement key for related work (not for a blob)
 
 [state.files]           # content-addressed blobs: files, media, snapshots
@@ -88,9 +88,9 @@ An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `o
 
 There is no default: a function without a law is refused, as are unknown laws and laws for functions the component does not export. The runtime library that hosts the service reads the laws from the package and retries or hedges a call only when the function's law allows it; nothing the caller sends overrides that. [sdk.md](sdk.md#declaring-laws) explains how a Rust service declares and uses them, and why they live here rather than in a file beside the WIT: the package carries the manifest, not the WIT sources, so the laws travel with the code they describe and are checked against the component in one place.
 
-`[access]` says who may call each function, by the caller credential a call presents: `anyone`, `authenticated`, `group:<name>` or `subject:<name>`, keyed as `[laws]` is, with `*` for every function without an entry. A call that no entry admits runs only if the deployment's policy allows it, and fails with `denied` otherwise; without `[access]`, every function is open to anyone. An entry for a function the component does not export is refused. See [sdk.md](sdk.md#who-may-call) and [protocol.md](protocol.md#149-credentials-on-calls).
+`[access]` says who may call each function, by the caller credential a call presents: `anyone`, `authenticated`, `group:<name>` or `subject:<name>`, keyed as `[laws]` is, with `*` for every function without an entry. A call that no entry admits runs only if the root cluster's policy allows it, and fails with `denied` otherwise; without `[access]`, every function is open to anyone. An entry for a function the component does not export is refused. See [sdk.md](sdk.md#who-may-call) and [protocol.md](protocol.md#149-credentials-on-calls).
 
-A manifest never names a node. `[needs]` is matched against each node's profile (planned: the host offering the node states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
+A manifest never names a node. `[needs]` is matched against each node's profile (planned: the host offering the node states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-clusters).
 
 `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-node"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. A per-node service takes no `max`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
@@ -124,7 +124,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 
 ### Kernel mode
 
-A service such as a shell, a gateway or an AI tool reaches across services: it lists the deployment's services, reads what each exports, calls any of their functions by name, and manages the deployment through its service manager. Those are the kernel interfaces `dynamic` and `manage`, in the `noxerve:platform/kernel-worker` world. A service that imports them includes that world, and declares it:
+A service such as a shell, a gateway or an AI tool reaches across services: it lists the root cluster's services, reads what each exports, calls any of their functions by name, and manages the deployment through its service manager. Those are the kernel interfaces `dynamic` and `manage`, in the `noxerve:platform/kernel-worker` world. A service that imports them includes that world, and declares it:
 
 ```toml
 [service]
@@ -147,7 +147,7 @@ A host knows who published a package, not only what it contains: a publisher sig
 
 **The signature is a separate file.** `cargo noxerve sign` writes `<id>-<version>.nox.sig`, 132 bytes, next to the package; whoever copies the package copies it too. Signing changes neither the package nor its digest, so a package is pinned by digest the same way before and after it is signed, and a publisher that changes keys signs its packages again without changing any digest. The `.nox` file stays a plain tar archive.
 
-**The trust set.** A deployment's trust set has a package part next to the credential issuers: `publishers`, the keys whose package signatures count, and `revokers`, the keys whose revocation lists count. A key is trusted only in the roles it is listed in, so an issuer key cannot sign packages and a publisher key cannot sign revocation lists, unless the trust set lists it there too. The trust set is the host's configuration; a package never brings its own.
+**The trust set.** The root cluster's trust set has a package part next to the credential issuers: `publishers`, the keys whose package signatures count, and `revokers`, the keys whose revocation lists count. A key is trusted only in the roles it is listed in, so an issuer key cannot sign packages and a publisher key cannot sign revocation lists, unless the trust set lists it there too. The trust set is the host's configuration; a package never brings its own.
 
 **Install policy.** A host with a package trust set installs and starts only packages that a trusted publisher signed and that are not revoked, and refuses everything else: it fails closed. A development host chooses to allow unsigned packages explicitly; a signature that a package does carry must still be valid. The runtime library's `PackageStore` takes the policy (`InstallPolicy::Signed` with a `PackageTrust`, or `InstallPolicy::AllowUnsigned`), and checks it on `install` and again whenever it hands out an installed package (`get`, `find`, `list`), so a revocation or a change to the trust set also covers packages installed before it.
 
@@ -182,7 +182,7 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 
 ## Planned
 
-- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the digest and the signature make the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
+- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **epoch** of the deployment, and rolling back applies an earlier epoch's content under a new epoch. Every node converges on the current epoch by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the digest and the signature make the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
 - **Revocation lists between nodes**: hosts pass the newest revocation list they hold on to the hosts they share packages with.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
 - **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. Each node keeps a content-addressed package store.
