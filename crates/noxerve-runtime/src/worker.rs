@@ -940,8 +940,10 @@ impl WorkerBuilder {
             events: events.clone(),
             incarnation,
         });
-        if let Some(dir) = &self.data_dir {
-            mesh.state.open_dir(dir)?;
+        match &self.data_dir {
+            Some(dir) => mesh.state.open_dir(dir)?,
+            None if listed.contains(&me) => mesh.state.lost_state(),
+            None => {}
         }
         let (stop, stopped) = oneshot::channel();
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());

@@ -294,7 +294,7 @@ impl<V: Clone> RegisterReplica<V> {
 }
 
 /// A register's replica set and quorum sizes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Config {
     replicas: Vec<WorkerId>,
     quorum: Quorum,

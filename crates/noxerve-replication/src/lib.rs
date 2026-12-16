@@ -9,6 +9,8 @@
 //! - [`blob`]: coordination-free. Large immutable objects addressed by
 //!   their BLAKE3 hash, cut into chunks that replicas pull from each other.
 //! - [`register`]: leaderless quorum. A multi-writer atomic register (ABD).
+//! - [`epoch`]: leaderless quorum. A monotone counter whose increments are
+//!   unique and ordered in real time: the epochs that fence registers.
 //! - [`lease`]: leaderless quorum. A lease held by a majority of voters,
 //!   with fencing tokens, succession by placement and planned handover.
 //! - [`watch`]: read-only replicas of a projection of `map` or `log`
@@ -25,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blob;
+pub mod epoch;
 pub mod ladder;
 pub mod lamport;
 pub mod lease;
@@ -53,7 +56,7 @@ pub struct Stamp {
 }
 
 /// Quorum configuration for a replica set of `n` workers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Quorum {
     n: usize,
     write: usize,

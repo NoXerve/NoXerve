@@ -420,6 +420,120 @@ pub enum StateMessage {
         /// The reply.
         reply: RegisterReply,
     },
+    /// The epoch counter of a register key: a request to a replica.
+    EpochRequest {
+        /// The register's key.
+        #[serde(with = "plain_bytes")]
+        key: Vec<u8>,
+        /// The request.
+        request: EpochRequest,
+    },
+    /// The epoch counter of a register key: a replica's reply.
+    EpochReply {
+        /// The register's key.
+        #[serde(with = "plain_bytes")]
+        key: Vec<u8>,
+        /// The reply.
+        reply: EpochReply,
+    },
+}
+
+/// An epoch: its number, the worker that made it and that worker's
+/// incarnation (protocol.md, section 7.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EpochValue {
+    /// The number.
+    pub number: u64,
+    /// The worker that made it.
+    pub maker: WorkerId,
+    /// The maker's incarnation.
+    pub incarnation: u64,
+}
+
+/// A request to an epoch counter's replica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum EpochRequest {
+    /// "What epoch do you hold, and what did you promise?"
+    Query {
+        /// The request.
+        id: RegisterId,
+    },
+    /// The same, from a replica that lost its state and recovers in the
+    /// incarnation `id.incarnation`.
+    Recover {
+        /// The request.
+        id: RegisterId,
+    },
+    /// "Promise to store nothing below `ballot`."
+    Prepare {
+        /// The request.
+        id: RegisterId,
+        /// The ballot.
+        ballot: EpochValue,
+    },
+    /// "Hold `epoch` if it is larger than yours", under `ballot`.
+    Store {
+        /// The request.
+        id: RegisterId,
+        /// The epoch.
+        epoch: EpochValue,
+        /// The ballot.
+        ballot: EpochValue,
+    },
+}
+
+/// One recovery an epoch counter's replica recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Recovered {
+    /// The replica's worker.
+    pub worker: WorkerId,
+    /// The latest incarnation it recovered in.
+    pub incarnation: u64,
+}
+
+/// What an epoch counter's replica answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum EpochAnswer {
+    /// The epoch it holds and the largest ballot it promised.
+    Query {
+        /// The epoch.
+        max: EpochValue,
+        /// The promise.
+        promised: EpochValue,
+    },
+    /// It promised; the epoch it holds.
+    Promise {
+        /// The epoch.
+        max: EpochValue,
+    },
+    /// It refuses: it holds or promised `above`.
+    Rejected {
+        /// The larger of its epoch and its promise.
+        above: EpochValue,
+    },
+    /// It holds the epoch stored or a larger one.
+    Stored {},
+    /// It lost its state and has not recovered yet.
+    Recovering {},
+}
+
+/// An epoch counter's replica's reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EpochReply {
+    /// The request.
+    pub id: RegisterId,
+    /// The replica's incarnation.
+    pub incarnation: u64,
+    /// The recoveries it recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered: Vec<Recovered>,
+    /// The answer.
+    pub answer: EpochAnswer,
 }
 
 /// One `map` entry: key, tag (Lamport counter, writer and the writer's

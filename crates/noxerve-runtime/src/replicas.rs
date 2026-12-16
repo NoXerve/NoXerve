@@ -17,19 +17,31 @@
 //!   with `timeout` at [`STATE_DEADLINE`]. A worker with a data directory
 //!   keeps each register replica's state there, written before every reply
 //!   that follows from a change.
+//! * Each register key also has an epoch counter on the same replica set,
+//!   which fences the key's operations: an operation carries the largest
+//!   epoch number its worker knows for the key. A worker that finds the
+//!   key's replica set changed since its last operation on it increments
+//!   the counter on the new set first, and every replica raises its
+//!   register's epoch to its counter's. A worker that lost its state (no
+//!   data directory, and the join answer lists it as a member already)
+//!   recovers each counter replica from the others before it answers for
+//!   it.
 //!
 //! A worker also serves watches of its maps ([`crate::watch`]): after every
 //! change to its copy, it passes the entries that strictly changed it on
 //! to the watches whose prefix they fall under.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use noxerve_pkg::StateKind;
 use noxerve_placement::WorkerId;
+use noxerve_replication::epoch::{
+    self, Epoch, EpochClient, EpochDurable, EpochOutcome, EpochReplica, Recovery,
+};
 use noxerve_replication::map::{BUCKETS, Delta, Digest, Entry, MapMessage, MapReplica, Tag};
 use noxerve_replication::register::{
     self, Operation, Outcome, RegisterReplica, Reply, Request, RequestId,
@@ -42,8 +54,8 @@ use crate::lease::hex;
 use crate::mesh::{Link, Mesh};
 use crate::watch::Watches;
 use crate::wire::{
-    self, Failure, FailureKind, Frame, MapEntry, RegisterId, RegisterReply, RegisterRequest,
-    RegisterTag, Slot, StateFrame, StateMessage, Stored,
+    self, EpochAnswer, EpochValue, Failure, FailureKind, Frame, MapEntry, Recovered, RegisterId,
+    RegisterReply, RegisterRequest, RegisterTag, Slot, StateFrame, StateMessage, Stored,
 };
 
 /// How often each worker starts anti-entropy for its maps.
@@ -62,8 +74,21 @@ const REMOTE_READ: Duration = Duration::from_secs(1);
 
 type RegisterReplies = mpsc::UnboundedSender<(WorkerId, Reply<Vec<u8>>)>;
 
+type EpochReplies = mpsc::UnboundedSender<(WorkerId, epoch::EpochReply)>;
+
+/// A register key's replicas on this worker: the register and its epoch
+/// counter.
+struct KeyReplicas {
+    register: RegisterReplica<Vec<u8>>,
+    counter: EpochReplica,
+}
+
+/// A register key's replica set at this worker's last operation on it, and
+/// the largest epoch number it knows for the key.
+type Fence = (Vec<WorkerId>, u64);
+
 /// The register replicas this worker holds, by object name and key.
-type Registers = HashMap<(String, Vec<u8>), RegisterReplica<Vec<u8>>>;
+type Registers = HashMap<(String, Vec<u8>), KeyReplicas>;
 
 /// The replicas of one worker. See the module documentation.
 pub(crate) struct Replicas {
@@ -76,9 +101,20 @@ pub(crate) struct Replicas {
     maps: Mutex<BTreeMap<String, MapReplica>>,
     registers: Mutex<Registers>,
     operations: Mutex<HashMap<u64, RegisterReplies>>,
+    /// Epoch counter operations and recoveries in flight, by number.
+    epoch_ops: Mutex<HashMap<u64, EpochReplies>>,
     reads: Mutex<HashMap<u64, oneshot::Sender<Option<MapEntry>>>>,
     next: AtomicU64,
-    epoch: AtomicU64,
+    /// Per register key: the replica set of this worker's last operation on
+    /// it, and the largest epoch number it knows.
+    fences: Mutex<HashMap<(String, Vec<u8>), Fence>>,
+    /// One increment at a time: an epoch's maker must not run two.
+    increments: tokio::sync::Mutex<()>,
+    /// This worker lost the state of its counter replicas: each one
+    /// recovers before it answers.
+    amnesia: AtomicBool,
+    /// The keys whose counter replica is recovering.
+    recovering: Mutex<HashSet<(String, Vec<u8>)>>,
     /// Where register replicas keep their state, if anywhere.
     dir: OnceLock<PathBuf>,
     /// The watches this worker serves and runs.
@@ -104,6 +140,19 @@ struct DurableRegister {
     tag: RegisterTag,
     #[serde(default, with = "crate::wire::opt_bytes")]
     value: Option<Vec<u8>>,
+    /// The key's epoch counter replica.
+    #[serde(default)]
+    counter: DurableCounter,
+}
+
+/// An epoch counter replica's state on disk.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct DurableCounter {
+    max: EpochValue,
+    promised: EpochValue,
+    #[serde(default)]
+    recovered: Vec<Recovered>,
 }
 
 impl Replicas {
@@ -124,9 +173,13 @@ impl Replicas {
             maps: Mutex::new(maps),
             registers: Mutex::new(HashMap::new()),
             operations: Mutex::new(HashMap::new()),
+            epoch_ops: Mutex::new(HashMap::new()),
             reads: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
-            epoch: AtomicU64::new(0),
+            fences: Mutex::new(HashMap::new()),
+            increments: tokio::sync::Mutex::new(()),
+            amnesia: AtomicBool::new(false),
+            recovering: Mutex::new(HashSet::new()),
             dir: OnceLock::new(),
             watches: Watches::default(),
         }
@@ -153,19 +206,39 @@ impl Replicas {
                 let bytes = std::fs::read(entry.path())?;
                 let d: DurableRegister = wire::from_cbor(&bytes)
                     .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
+                let counter = EpochDurable {
+                    max: epoch_from_wire(d.counter.max),
+                    promised: epoch_from_wire(d.counter.promised),
+                    recovered: d
+                        .counter
+                        .recovered
+                        .iter()
+                        .map(|r| (r.worker, r.incarnation))
+                        .collect(),
+                };
                 registers.insert(
                     (name.clone(), key),
-                    RegisterReplica::from_parts(
-                        d.epoch,
-                        tag_from_wire(d.promised),
-                        tag_from_wire(d.tag),
-                        d.value,
-                    ),
+                    KeyReplicas {
+                        register: RegisterReplica::from_parts(
+                            d.epoch,
+                            tag_from_wire(d.promised),
+                            tag_from_wire(d.tag),
+                            d.value,
+                        ),
+                        counter: EpochReplica::from_durable(counter, self.incarnation),
+                    },
                 );
             }
         }
         let _ = self.dir.set(root);
         Ok(())
+    }
+
+    /// Marks this worker as one that lost its state: it was a member
+    /// before this start, and has no data directory. Its epoch counter
+    /// replicas recover before they answer.
+    pub(crate) fn lost_state(&self) {
+        self.amnesia.store(true, Ordering::Relaxed);
     }
 
     /// The kind of the object declared as `name`.
@@ -418,7 +491,8 @@ impl Replicas {
                     format!("no replicas of [state.{name}]: {e}"),
                 )
             })?;
-        let epoch = mesh.epoch().max(self.epoch.load(Ordering::Relaxed));
+        let deadline = Instant::now() + STATE_DEADLINE;
+        let epoch = self.fence(mesh, name, key, &config, deadline).await?;
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let client = (self.me, self.incarnation);
         let (mut op, out) = match operation {
@@ -454,7 +528,6 @@ impl Replicas {
             }
         };
         send(out);
-        let deadline = Instant::now() + STATE_DEADLINE;
         let result = loop {
             match op.outcome() {
                 Some(Outcome::Conflict) => {
@@ -483,7 +556,14 @@ impl Replicas {
                 }
             }
         };
-        self.epoch.fetch_max(op.epoch(), Ordering::Relaxed);
+        if let Some(known) = self
+            .fences
+            .lock()
+            .expect("fences lock")
+            .get_mut(&(name.to_string(), key.to_vec()))
+        {
+            known.1 = known.1.max(op.epoch());
+        }
         self.operations
             .lock()
             .expect("operations lock")
@@ -502,35 +582,294 @@ impl Replicas {
         request: Request<Vec<u8>>,
     ) -> Option<Reply<Vec<u8>>> {
         let mut registers = self.registers.lock().expect("registers lock");
-        let replica = registers
-            .entry((name.to_string(), key.to_vec()))
-            .or_default();
+        let replicas = self.key_replicas(&mut registers, name, key);
+        let replica = &mut replicas.register;
         let before = (replica.epoch(), replica.promised(), replica.tag());
         let reply = replica.handle(request);
-        let Some(root) = self.dir.get() else {
-            return Some(reply);
-        };
         if before == (replica.epoch(), replica.promised(), replica.tag()) {
             return Some(reply);
         }
+        self.store(mesh, registers, name, key).then_some(reply)
+    }
+
+    /// The replicas of `key` of `name` on this worker, made on first use:
+    /// a counter replica of a worker that lost its state starts out
+    /// recovering.
+    fn key_replicas<'a>(
+        &self,
+        registers: &'a mut Registers,
+        name: &str,
+        key: &[u8],
+    ) -> &'a mut KeyReplicas {
+        registers
+            .entry((name.to_string(), key.to_vec()))
+            .or_insert_with(|| KeyReplicas {
+                register: RegisterReplica::new(),
+                counter: if self.amnesia.load(Ordering::Relaxed) {
+                    EpochReplica::recovering(self.incarnation)
+                } else {
+                    EpochReplica::new(self.incarnation)
+                },
+            })
+    }
+
+    /// Stores the replicas of `key` of `name`, with a data directory.
+    /// Returns whether the reply that follows from the change may leave.
+    fn store(
+        &self,
+        mesh: &Mesh,
+        mut registers: std::sync::MutexGuard<'_, Registers>,
+        name: &str,
+        key: &[u8],
+    ) -> bool {
+        let Some(root) = self.dir.get() else {
+            return true;
+        };
+        let k = (name.to_string(), key.to_vec());
+        let Some(replicas) = registers.get(&k) else {
+            return true;
+        };
+        let (replica, counter) = (&replicas.register, replicas.counter.durable());
         let durable = DurableRegister {
             epoch: replica.epoch(),
             promised: tag_to_wire(replica.promised()),
             tag: tag_to_wire(replica.tag()),
             value: replica.value().cloned(),
+            counter: DurableCounter {
+                max: epoch_to_wire(counter.max),
+                promised: epoch_to_wire(counter.promised),
+                recovered: counter
+                    .recovered
+                    .iter()
+                    .map(|&(worker, incarnation)| Recovered {
+                        worker,
+                        incarnation,
+                    })
+                    .collect(),
+            },
         };
         let path = root.join(hex(name.as_bytes())).join(hex(key));
         match crate::lease::write_atomic(&path, &wire::to_cbor(&durable)) {
-            Ok(()) => Some(reply),
+            Ok(()) => true,
             Err(e) => {
                 // Forget the change, so that memory never runs ahead of
                 // the disk.
-                registers.remove(&(name.to_string(), key.to_vec()));
+                registers.remove(&k);
                 drop(registers);
                 mesh.fault(format!("cannot store register [state.{name}]: {e}"));
-                None
+                false
             }
         }
+    }
+
+    /// Handles a request from `from` to this worker's epoch counter replica
+    /// of `key` of `name`, and raises the key's register epoch to the
+    /// counter's. A replica that lost its state starts its recovery.
+    fn handle_epoch_request(
+        &self,
+        mesh: &Arc<Mesh>,
+        name: &str,
+        key: &[u8],
+        from: WorkerId,
+        request: epoch::EpochRequest,
+    ) -> Option<epoch::EpochReply> {
+        let mut registers = self.registers.lock().expect("registers lock");
+        let replicas = self.key_replicas(&mut registers, name, key);
+        let before = replicas.counter.durable().clone();
+        let reply = replicas.counter.handle(from, request);
+        if replicas.counter.is_recovering() {
+            drop(registers);
+            self.recover(mesh, name, key);
+            return Some(reply);
+        }
+        if *replicas.counter.durable() == before {
+            return Some(reply);
+        }
+        raise(replicas);
+        self.store(mesh, registers, name, key).then_some(reply)
+    }
+
+    /// Recovers this worker's counter replica of `key` of `name` from the
+    /// others of its replica set, unless it already does. Runs until it has.
+    fn recover(&self, mesh: &Arc<Mesh>, name: &str, key: &[u8]) {
+        let k = (name.to_string(), key.to_vec());
+        if !self
+            .recovering
+            .lock()
+            .expect("recovering lock")
+            .insert(k.clone())
+        {
+            return;
+        }
+        let Ok(config) = register::Config::majority(self.replica_set(mesh, name, key)) else {
+            self.recovering.lock().expect("recovering lock").remove(&k);
+            return;
+        };
+        let mesh = mesh.clone();
+        tokio::spawn(async move {
+            let this = &mesh.state;
+            let (name, key) = (&k.0, &k.1);
+            let op_no = this.next.fetch_add(1, Ordering::Relaxed) + 1;
+            let (mut recovery, out) = Recovery::start(this.me, this.incarnation, config, op_no);
+            let (tx, mut replies) = mpsc::unbounded_channel();
+            this.epoch_ops
+                .lock()
+                .expect("epoch ops lock")
+                .insert(op_no, tx);
+            let send = |out: Vec<(WorkerId, epoch::EpochRequest)>| {
+                for (to, request) in out {
+                    this.send_epoch(&mesh, name, key, to, request);
+                }
+            };
+            send(out);
+            let found = loop {
+                if let Some(found) = recovery.done() {
+                    break found.clone();
+                }
+                tokio::select! {
+                    reply = replies.recv() => match reply {
+                        Some((from, reply)) => recovery.handle(from, reply),
+                        None => return,
+                    },
+                    () = tokio::time::sleep(RESEND) => send(recovery.resend()),
+                }
+            };
+            this.epoch_ops
+                .lock()
+                .expect("epoch ops lock")
+                .remove(&op_no);
+            let mut registers = this.registers.lock().expect("registers lock");
+            let replicas = this.key_replicas(&mut registers, name, key);
+            replicas.counter.recover(&found);
+            raise(replicas);
+            this.store(&mesh, registers, name, key);
+            this.recovering.lock().expect("recovering lock").remove(&k);
+        });
+    }
+
+    /// Sends an epoch counter request to replica `to`, or hands it to this
+    /// worker's own replica.
+    fn send_epoch(
+        &self,
+        mesh: &Arc<Mesh>,
+        name: &str,
+        key: &[u8],
+        to: WorkerId,
+        request: epoch::EpochRequest,
+    ) {
+        if to == self.me {
+            if let Some(reply) = self.handle_epoch_request(mesh, name, key, self.me, request) {
+                self.route_epoch_reply(self.me, reply);
+            }
+            return;
+        }
+        mesh.send_state(
+            to,
+            StateFrame {
+                name: name.to_string(),
+                message: StateMessage::EpochRequest {
+                    key: key.to_vec(),
+                    request: epoch_request_to_wire(request),
+                },
+            },
+        );
+    }
+
+    fn route_epoch_reply(&self, from: WorkerId, reply: epoch::EpochReply) {
+        // A reply to an earlier start of this worker answers nothing that
+        // runs now.
+        if reply.id.incarnation != self.incarnation {
+            return;
+        }
+        if let Some(tx) = self
+            .epoch_ops
+            .lock()
+            .expect("epoch ops lock")
+            .get(&reply.id.op)
+        {
+            let _ = tx.send((from, reply));
+        }
+    }
+
+    /// The epoch number an operation on `key` of `name` carries: the
+    /// largest this worker knows for the key, after an increment of the
+    /// key's counter if its replica set changed since this worker's last
+    /// operation on it.
+    async fn fence(
+        &self,
+        mesh: &Arc<Mesh>,
+        name: &str,
+        key: &[u8],
+        config: &register::Config,
+        deadline: Instant,
+    ) -> Result<u64, Failure> {
+        let k = (name.to_string(), key.to_vec());
+        let set = config.replicas().to_vec();
+        let known = self.fences.lock().expect("fences lock").get(&k).cloned();
+        let epoch = match known {
+            Some((last, epoch)) if last == set => return Ok(epoch),
+            None => 0,
+            Some((_, epoch)) => {
+                let made = self.increment(mesh, name, key, config, deadline).await?;
+                epoch.max(made.number)
+            }
+        };
+        let mut fences = self.fences.lock().expect("fences lock");
+        let entry = fences.entry(k).or_insert((set.clone(), 0));
+        entry.0 = set;
+        entry.1 = entry.1.max(epoch);
+        Ok(entry.1)
+    }
+
+    /// Increments the epoch counter of `key` of `name` on `config`'s
+    /// replicas.
+    async fn increment(
+        &self,
+        mesh: &Arc<Mesh>,
+        name: &str,
+        key: &[u8],
+        config: &register::Config,
+        deadline: Instant,
+    ) -> Result<Epoch, Failure> {
+        let _one = self.increments.lock().await;
+        let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (mut op, out) = EpochClient::new(self.me, self.incarnation, config.clone())
+            .numbered_from(op_no)
+            .increment();
+        let (tx, mut replies) = mpsc::unbounded_channel();
+        self.epoch_ops
+            .lock()
+            .expect("epoch ops lock")
+            .insert(op_no, tx);
+        let send = |out: Vec<(WorkerId, epoch::EpochRequest)>| {
+            for (to, request) in out {
+                self.send_epoch(mesh, name, key, to, request);
+            }
+        };
+        send(out);
+        let result = loop {
+            if let Some(EpochOutcome::Incremented(e)) = op.outcome() {
+                break Ok(e);
+            }
+            tokio::select! {
+                reply = replies.recv() => match reply {
+                    Some((from, reply)) => send(op.handle(from, reply)),
+                    None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
+                },
+                () = tokio::time::sleep(RESEND) => send(op.resend()),
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    break Err(Failure::new(
+                        FailureKind::Timeout,
+                        format!("no majority of the replicas of [state.{name}] answered"),
+                    ));
+                }
+            }
+        };
+        self.epoch_ops
+            .lock()
+            .expect("epoch ops lock")
+            .remove(&op_no);
+        result
     }
 
     /// Handles a state frame from worker `link` of this service.
@@ -628,6 +967,23 @@ impl Replicas {
                         reply: reply_to_wire(reply),
                     });
                 }
+            }
+            StateMessage::EpochRequest { key, request } => {
+                if let Some(reply) = self.handle_epoch_request(
+                    mesh,
+                    &name,
+                    &key,
+                    link.worker,
+                    epoch_request_from_wire(request),
+                ) {
+                    answer(StateMessage::EpochReply {
+                        key,
+                        reply: epoch_reply_to_wire(reply),
+                    });
+                }
+            }
+            StateMessage::EpochReply { reply, .. } => {
+                self.route_epoch_reply(link.worker, epoch_reply_from_wire(reply));
             }
             StateMessage::RegisterReply { reply, .. } => {
                 let reply = reply_from_wire(reply);
@@ -885,6 +1241,128 @@ fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
         RegisterReply::Fenced { id, epoch } => Reply::Fenced {
             id: id_from_wire(id),
             epoch,
+        },
+    }
+}
+
+/// Raises a key's register epoch to its counter's epoch number: an
+/// operation fenced below the counter is refused.
+fn raise(replicas: &mut KeyReplicas) {
+    let number = replicas.counter.max().number;
+    let r = &replicas.register;
+    if r.epoch() < number {
+        replicas.register =
+            RegisterReplica::from_parts(number, r.promised(), r.tag(), r.value().cloned());
+    }
+}
+
+fn epoch_to_wire(e: Epoch) -> EpochValue {
+    EpochValue {
+        number: e.number,
+        maker: e.maker,
+        incarnation: e.incarnation,
+    }
+}
+
+fn epoch_from_wire(e: EpochValue) -> Epoch {
+    Epoch {
+        number: e.number,
+        maker: e.maker,
+        incarnation: e.incarnation,
+    }
+}
+
+pub(crate) fn epoch_request_to_wire(r: epoch::EpochRequest) -> wire::EpochRequest {
+    use epoch::EpochRequest as R;
+    match r {
+        R::Query { id } => wire::EpochRequest::Query { id: id_to_wire(id) },
+        R::Recover { id } => wire::EpochRequest::Recover { id: id_to_wire(id) },
+        R::Prepare { id, ballot } => wire::EpochRequest::Prepare {
+            id: id_to_wire(id),
+            ballot: epoch_to_wire(ballot),
+        },
+        R::Store { id, epoch, ballot } => wire::EpochRequest::Store {
+            id: id_to_wire(id),
+            epoch: epoch_to_wire(epoch),
+            ballot: epoch_to_wire(ballot),
+        },
+    }
+}
+
+pub(crate) fn epoch_request_from_wire(r: wire::EpochRequest) -> epoch::EpochRequest {
+    use epoch::EpochRequest as R;
+    match r {
+        wire::EpochRequest::Query { id } => R::Query {
+            id: id_from_wire(id),
+        },
+        wire::EpochRequest::Recover { id } => R::Recover {
+            id: id_from_wire(id),
+        },
+        wire::EpochRequest::Prepare { id, ballot } => R::Prepare {
+            id: id_from_wire(id),
+            ballot: epoch_from_wire(ballot),
+        },
+        wire::EpochRequest::Store { id, epoch, ballot } => R::Store {
+            id: id_from_wire(id),
+            epoch: epoch_from_wire(epoch),
+            ballot: epoch_from_wire(ballot),
+        },
+    }
+}
+
+pub(crate) fn epoch_reply_to_wire(r: epoch::EpochReply) -> wire::EpochReply {
+    use epoch::EpochAnswer as A;
+    wire::EpochReply {
+        id: id_to_wire(r.id),
+        incarnation: r.incarnation,
+        recovered: r
+            .recovered
+            .iter()
+            .map(|&(worker, incarnation)| Recovered {
+                worker,
+                incarnation,
+            })
+            .collect(),
+        answer: match r.answer {
+            A::Query { max, promised } => EpochAnswer::Query {
+                max: epoch_to_wire(max),
+                promised: epoch_to_wire(promised),
+            },
+            A::Promise { max } => EpochAnswer::Promise {
+                max: epoch_to_wire(max),
+            },
+            A::Rejected { above } => EpochAnswer::Rejected {
+                above: epoch_to_wire(above),
+            },
+            A::Stored => EpochAnswer::Stored {},
+            A::Recovering => EpochAnswer::Recovering {},
+        },
+    }
+}
+
+pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
+    use epoch::EpochAnswer as A;
+    epoch::EpochReply {
+        id: id_from_wire(r.id),
+        incarnation: r.incarnation,
+        recovered: r
+            .recovered
+            .iter()
+            .map(|r| (r.worker, r.incarnation))
+            .collect(),
+        answer: match r.answer {
+            EpochAnswer::Query { max, promised } => A::Query {
+                max: epoch_from_wire(max),
+                promised: epoch_from_wire(promised),
+            },
+            EpochAnswer::Promise { max } => A::Promise {
+                max: epoch_from_wire(max),
+            },
+            EpochAnswer::Rejected { above } => A::Rejected {
+                above: epoch_from_wire(above),
+            },
+            EpochAnswer::Stored {} => A::Stored,
+            EpochAnswer::Recovering {} => A::Recovering,
         },
     }
 }
