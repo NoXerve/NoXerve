@@ -70,8 +70,10 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
 
 <p align="center">
   <!-- Width only, so GitHub adds no placeholder box. -->
-  <img width="870" src="imgs/how-it-fits.svg" alt="Three nodes (machines). Each worker is its own process: the worker on top of the NoXerve runtime library that its program embeds, on the node's operating system. Workers talk peer-to-peer: shared memory on the same node, QUIC with mutual TLS between nodes."/>
+  <img width="980" src="imgs/how-it-fits.svg" alt="Three nodes (machines) run service X as three workers and service Y as two. Each worker is its own process: the worker on top of the NoXerve runtime library that its program embeds, on the node's operating system. Workers talk peer-to-peer: shared memory on the same node, QUIC with mutual TLS between nodes."/>
 </p>
+
+A service scales by its workers: here service X runs as three workers and service Y as two, spread over the nodes, so losing a node loses no service. Every worker of a service is alike, and calls to the service go to whichever worker placement picks.
 
 Each node is a machine. Each worker on it is one process: the worker's code on top of the runtime library that its program embeds, with its own peer ID and links. A crash takes down one worker only. Workers of a service talk to each other directly, over whatever link they share: a Unix socket (later shared memory) on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
 
