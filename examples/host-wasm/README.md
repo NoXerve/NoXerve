@@ -12,7 +12,7 @@ cargo noxerve pack examples/hello -o dist      # writes dist/org.noxerve.example
 cargo noxerve inspect dist/org.noxerve.example.hello-0.1.0.nox
 ```
 
-`examples/host-wasm` is a minimal host: it installs the package, runs one worker of it and prints the group's events. Start three, the second and third joining through the first (any member will do):
+`examples/host-wasm` is a minimal host: it installs the package, runs one worker of it and prints the group's events. Start three, the second and third joining through the first (any worker will do):
 
 ```sh
 cargo run -p noxerve-example-host-wasm -- dist/org.noxerve.example.hello-0.1.0.nox --data h1 --listen quic://127.0.0.1:43200

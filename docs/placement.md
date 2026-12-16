@@ -6,17 +6,17 @@ Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (view
 
 ## 1. Views: who exists
 
-Deterministic placement only works if everyone feeds it the same member list. A **view** is that list plus an **epoch** (a version number) that increases with every change:
+Deterministic placement only works if everyone feeds it the same membership. A **view** is that set of workers plus an **epoch**, a counter of the worker's own view changes, which increases with every change:
 
 ```rust
-let view = View::new(7, [3, 4, 8, 6, 9]);   // epoch 7, five members
+let view = View::new(7, [3, 4, 8, 6, 9]);   // epoch 7, five workers
 ```
 
-Every message that depends on placement will carry the sender's view, so two workers never silently disagree. The epoch alone cannot do this: membership keeps it per worker (section 3), so two workers with the same member list may have different epochs. Membership therefore also gives each view a **digest**, a hash of its member set that is the same on every worker with the same members. Which of the two a message will carry, and how a worker that is behind catches up, is decided when placement is wired to membership (planned).
+Every message that depends on placement will carry the sender's view, so two workers never silently disagree. The epoch alone cannot do this: membership keeps it per worker (section 3), so two workers with the same membership may have different epochs. Membership therefore also gives each view a **digest**, a hash of its set of workers that is the same on every worker with the same workers. Which of the two a message will carry, and how a worker that is behind catches up, is decided when placement is wired to membership (planned).
 
-Views are produced by gossip membership (section 3), not by the placement crate. Members are workers: each worker process takes part in membership under its own peer ID, so member ids have the type `WorkerId`.
+Views are produced by gossip membership (section 3), not by the placement crate. Each worker process takes part in membership under its own peer ID, so a worker of a view is named by its worker id, of type `WorkerId`.
 
-The view is explicit on purpose: "every worker computes the same answer" holds only when every worker computes from the same member list, so the list is a value with an epoch and a digest, never an implicit local list of peers.
+The view is explicit on purpose: "every worker computes the same answer" holds only when every worker computes from the same membership, so the list is a value with an epoch and a digest, never an implicit local list of peers.
 
 ## 2. Placement: who is responsible for a key
 
@@ -24,15 +24,15 @@ The view is explicit on purpose: "every worker computes the same answer" holds o
 let owners = place(&salt, &view, b"task", b"13100", 4);   // e.g. [4, 3, 8, 6]
 ```
 
-`place` uses **rendezvous hashing** (highest random weight, Thaler and Ravishankar, 1998). Each member gets a score `blake3_keyed(salt, domain ‖ key ‖ member_id)`; the `k` highest scores win.
+`place` uses **rendezvous hashing** (highest random weight, Thaler and Ravishankar, 1998). Each worker gets a score `blake3_keyed(salt, domain ‖ key ‖ member_id)`; the `k` highest scores win.
 
 - **Same inputs, same answer.** Every worker with the same salt and view gets the same list, without messages.
-- **No duplicates.** The `k` members are always distinct, for `place_on` too, even when its input names a node twice.
-- **Minimal movement.** When a member joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`, and over random views by the law tests in `tests/laws.rs`.
-- **Domains.** `domain` separates unrelated uses (which nodes run a service, which workers handle a task, replica sets) so they do not all land on the same members.
+- **No duplicates.** The `k` workers are always distinct, for `place_on` too, even when its input names a node twice.
+- **Minimal movement.** When a worker joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`, and over random views by the law tests in `tests/laws.rs`.
+- **Domains.** `domain` separates unrelated uses (which nodes run a service, which workers handle a task, replica sets) so they do not all land on the same workers.
 - **Salt.** The group's placement seed is turned into a 32-byte salt. Groups with different seeds place differently; the salt is not a secret worth protecting.
 
-Placement is used at two levels:
+Placement is used in two ways:
 
 1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). A service manager's daemon on each chosen node starts a worker process for the service (planned).
 2. **Which workers of a service handle a key**: `place` over the service's workers. Workers reach this through `place` in the runtime library, and hosted components through `group.place` in [the WIT](../wit/noxerve.wit).
@@ -41,7 +41,7 @@ This is the default placement mode, `distributed`. A per-node service (`[workers
 
 ### Why rendezvous hashing
 
-Placement must stay put when membership changes, never pick the same member twice, and work with any member ids. Rendezvous hashing does all three: a join or leave moves only the keys that member wins or loses, the `k` winners are distinct by construction, and ids are only hashed, never used as indices.
+Placement must stay put when membership changes, never pick the same worker twice, and work with any worker ids. Rendezvous hashing does all three: a join or leave moves only the keys that worker wins or loses, the `k` winners are distinct by construction, and ids are only hashed, never used as indices.
 
 ### Failure handling
 
@@ -68,13 +68,13 @@ Without load, the hot key's worker and the slow worker receive more than they ca
 
 ### Broadcast trees
 
-The same scores also lay out broadcasts. For a message from a sender, every member ranks the other members by a rendezvous score keyed by the sender and the message, puts the sender first, and reads the ranking as an implicit `f`-ary heap: the member at position `i` forwards to positions `f·i + 1` to `f·i + f`. Every member that holds the view computes the same tree, every member is in it exactly once, no member has more than `f` children, and the depth is about `log_f(n)`. Because the ranking changes with every message, each member forwards for about one message in `f`, and the load spreads evenly.
+The same scores also lay out broadcasts. For a message from a sender, every worker ranks the other workers by a rendezvous score keyed by the sender and the message, puts the sender first, and reads the ranking as an implicit `f`-ary heap: the worker at position `i` forwards to positions `f·i + 1` to `f·i + f`. Every worker that holds the view computes the same tree, every worker is in it exactly once, no worker has more than `f` children, and the depth is about `log_f(n)`. Because the ranking changes with every message, each worker forwards for about one message in `f`, and the load spreads evenly.
 
-`FanoutPlan` hashes every member once per view; a tree then costs one keyed hash and a sort per message. With sites (`FanoutPlan::with_sites`), the best-ranked member of each site is its head: the heads form their own small tree under the sender, and each head roots a heap over its site, so a message crosses between sites once per site. The code is in [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs); its laws, the repair of lost copies and the measurements are in [foundations.md](foundations.md#r6-fan-out-tree).
+`FanoutPlan` hashes every worker once per view; a tree then costs one keyed hash and a sort per message. With clusters (`FanoutPlan::with_sites`), the best-ranked worker of each cluster is its head: the heads form their own small tree under the sender, and each head roots a heap over its cluster, so a message crosses between clusters once per cluster. The code is in [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs); its laws, the repair of lost copies and the measurements are in [foundations.md](foundations.md#r6-fan-out-tree).
 
 ### Relays
 
-Rendezvous scores also choose relays. When a worker cannot open a link to a member `d` of its group, it reaches `d` through another member that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the members of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every member ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few members, and when one fails, every member moves to the same next one. Each member lists at most three such members, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per member, never a routing table.
+Rendezvous scores also choose relays. When a worker cannot open a link to a worker `d` of its group, it reaches `d` through another worker that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the workers of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every worker ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few workers, and when one fails, every worker moves to the same next one. Each memberships at most three such workers, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per worker, never a routing table.
 
 ## 3. Agreement without a coordinator
 
@@ -269,17 +269,17 @@ When hundreds of members fail at once, spreading their verdicts to everyone take
 Each kind of agreement uses the weakest form that is correct for it:
 
 1. **computed**: placement, as in this document; no messages;
-2. **coordination-free**: CRDTs, such as state kind `map`;
-3. **leaderless quorum**: state kind `register`;
-4. **leaderless consensus**: state kinds `lock` and `queue` (planned).
+2. **coordination-free**: CRDTs, such as keyed state with `merge` (`map` today);
+3. **leaderless quorum**: keyed state with `linearizable` (`register` today), and holds;
+4. **leaderless consensus**: state kind `queue` (planned).
 
-Levels 1 and 2 keep working on any side of a partition. Levels 3 and 4 need a reachable majority of their replicas, and at least three of them. See [zero-center.md](zero-center.md) and [replication.md](replication.md).
+Rungs 1 and 2 keep working on any side of a partition. Rungs 3 and 4 need a reachable majority of their replicas, and at least three of them. See [zero-center.md](zero-center.md) and [replication.md](replication.md).
 
 ### Threat model
 
-Placement is predictable by anyone who knows the salt. That is fine when nodes and workers may crash but are not malicious, which is NoXerve's model. Systems whose participants may be adversaries use verifiable randomness instead. NoXerve does not claim that setting. See [security.md](security.md).
+Placement is predictable by anyone who knows the salt. That is fine under NoXerve's fault model, in which workers crash and recover, and a Byzantine worker is detected and evicted rather than masked. Placement that an adversary cannot predict needs verifiable randomness, which NoXerve does not use. See [security.md](security.md).
 
-## 4. Profiles, needs, weights and sites
+## 4. Profiles, needs, weights and clusters
 
 Nodes differ. Some have a GPU, more memory or a disk; some are at home and some in a data centre. Placement takes this into account without giving any node or worker a special role.
 
@@ -287,7 +287,7 @@ Nodes differ. Some have a GPU, more memory or a disk; some are at home and some 
 
 ```toml
 weight = 2                    # relative capacity, default 1; 0 = take no placed work
-site = "home"                 # where it is: a home, a rack, a region
+site = "home"                 # the cluster it belongs to: a home, a rack, a building
 features = ["gpu"]            # what it has
 amounts = { ram-mb = 32000 }  # how much of it
 ```
@@ -305,7 +305,7 @@ at-least = { ram-mb = 16000 }
 1. **filters**: keeps only the nodes whose profile meets the needs (every feature present, every amount at least the minimum, weight above 0);
 2. **ranks**: orders the rest by **weighted rendezvous hashing**. A node with weight 2 wins about twice as many keys as one with weight 1. The score is `weight / -log2(h)`, computed in integer fixed-point arithmetic, so it is exact and gives the same ranking on every platform. With equal weights the ranking equals plain `place`'s.
 
-`prefer_site` then moves the nodes at a given site to the front, keeping the order within each part. Sites are a preference (latency, traffic cost), never a condition for correctness.
+`prefer_site` then moves the nodes in a given cluster to the front, keeping the order within each part. Clusters are a preference (latency, traffic cost), never a condition for correctness.
 
 ```rust
 use noxerve_placement::{place_on, prefer_site, ClusterSalt, Needs, Profile};
@@ -359,6 +359,6 @@ What a node does follows from its profile:
 
 Placement already honours `weight = 0`: such a node is given no placed workers. Selecting a role is planned with node profiles. Profiles describe capacity, not authority: no profile gives a node a coordinating role.
 
-### Planned: spreading replicas across sites
+### Planned: spreading replicas across clusters
 
-Independent random replica sets are very likely to lose data when several nodes fail together (Copysets, 2013). Replica placement will use sites (and finer failure domains, such as rack or power feed) to spread copies, as CRUSH does. Today `prefer_site` only orders a ranking; it does not spread.
+Independent random replica sets are very likely to lose data when several nodes fail together (Copysets, 2013). The failure of a cluster fails every replica inside it at once, so replica placement will spread each key's replicas over the branches of the hierarchy, at every height a profile states (a rack, a power feed, a building), so that no cluster holds more replicas of a key than its fault bound allows ([foundations.md, section 15](foundations.md#15-faults)), as CRUSH does. Today `prefer_site` only orders a ranking; it does not spread.

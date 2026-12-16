@@ -15,7 +15,7 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 - [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `cargo noxerve pack`
 - [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
 - [x] `cargo noxerve`: `pack`, `inspect`, `place`, `keygen`, `sign`, `verify`, `revoke`, as build tools for service authors
-- [x] Hosting a WebAssembly component in the runtime library (wasmtime, component model, `service-worker` world): typed and dynamic calls, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
+- [x] Hosting a WebAssembly component in the runtime library (wasmtime, component model, `service-worker` world): typed calls, calls by name, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
 - [x] Fuzzing (`fuzz/`, cargo-fuzz): frames between workers, NoxDataType payloads, membership messages, both sides of the Unix-link handshake, manifests, unpacking a package's tar stream, and caller credentials; corpora seeded from `spec/vectors`; every target each night in CI
@@ -24,44 +24,44 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 
 A program embeds the runtime library to become a worker of a service, or a client of one.
 
-- [x] The embeddable worker API (`Worker::builder`): peer key, service id, listen and join addresses, native Rust functions or a hosted component, declared state, `call`, `call_key`, `broadcast`, `callable` and `invoke`, `map`, `register`, `lease` and `blob`, a data directory, `peers`, `place`, `update`, `shutdown`
+- [x] The embeddable worker API (`Worker::builder`): peer key, service id, listen and join addresses, the program's own Rust functions or a hosted component, declared state, `call`, `call_key`, `broadcast`, `callable` and `invoke`, `map`, `register`, `lease` and `blob`, a data directory, `peers`, `place`, `update`, `shutdown`
 - [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown); a worker does not start without a decision, and `admit_any` admits every peer only when the program says so
-- [x] Joining through any member: addresses tried in random order, the answer carries the worker id, the member's view and the group's placement seed
+- [x] Joining through any worker: addresses tried in random order, the answer carries the worker id, the worker's view and the group's placement seed
 - [x] Events for the program: joined, updated, left or failed, view changed
-- [x] An advertised member address next to the listen addresses, for workers bound to `0.0.0.0` or `[::]`, behind a NAT or on a published port
-- [x] The signal that a worker's first view is complete (`view_complete`, `ViewComplete`): the join answered, every listed member seen, gossip settled for one period
+- [x] An advertised worker address next to the listen addresses, for workers bound to `0.0.0.0` or `[::]`, behind a NAT or on a published port
+- [x] The signal that a worker's first view is complete (`view_complete`, `ViewComplete`): the join answered, every listed worker seen, gossip settled for one period
 - [x] Rejoining with the same peer key after a restart: links to the earlier process close when they stop answering, and membership takes the restarted worker back with a higher incarnation
 - [x] The client library (`client::Client`): connect to any worker of a service, present a credential, call it, hold callables and sessions, invoke callables
-- [x] Callables: native closures and a component's own callables, `callables.drop` when the last handle is gone
+- [x] Callables: closures of the program and a component's own callables, `callables.drop` when the last handle is gone
 - [x] Unix-socket and QUIC links between worker processes, with a pool of links that opens them again when needed
-- [x] Typed calls and peer calls between worker processes: a call with a key runs on the worker placement picks, forwarded once; deadlines; retries only for calls marked idempotent; broadcast to every other member directly
+- [x] Typed calls between worker processes, to a named worker, by key, by load and to all: a call with a key runs on the worker placement picks, forwarded once; deadlines; retries only for calls marked idempotent; broadcast to every other worker directly
 - [x] Callable import and export tables between worker processes (proxying); release counting so that a release never overtakes a new loan
-- [x] Examples that pair: `examples/pair` (native, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
+- [x] Examples that pair: `examples/pair` (program workers, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
 - [ ] Grant declared `[capabilities]` (today no hosted component gets sockets, even with `network` declared)
-- [ ] Sessions passed on to other workers (today a session is returned only to the peer whose connection opened it, a client or a kernel-mode service), and sessions for native workers
+- [ ] Sessions passed on to other workers (today a session is returned only to the peer whose connection opened it, a client or a kernel-mode service), and sessions for program workers
 - [x] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus the kernel interfaces `dynamic` and `manage`); `[service] mode = "kernel"` in the manifest asks for kernel mode; `cargo noxerve pack` and `PackageStore::install` refuse a kernel import without it; the host program grants kernel mode (`Wasm::kernel`), and the runtime library links the kernel world only into granted components that declare it
-- [x] The `dynamic` interface: list the deployment's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
-- [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which a deployment's service manager implements and kernel-mode services call; tested against a test double
+- [x] The `dynamic` interface: list the root cluster's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
+- [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which the root cluster's service manager implements and kernel-mode services call; tested against a test double
 - [x] Caller credentials on `dynamic` and `manage` calls, on behalf of the user a shell or AI tool acts for: the caller's own credential, narrowed to the service called and the calling worker's peer ID; nothing for a call made for no caller
 - [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation by id, issuer and epoch (no clocks), restrictions and policy against a trust set; admission credentials in the same format; test vectors
-- [x] Caller credentials on every call: the call frame carries the caller's credential once per connection, the runtime library checks it locally against the deployment's trust set, then the function's `[access]` list or the policy, before the function runs, and passes it on with forwarded calls; `Request::caller` and `peer.caller` say who called; the Rust and Python clients present one
+- [x] Caller credentials on every call: the call frame carries the caller's credential once per connection, the runtime library checks it locally against the root cluster's trust set, then the function's `[access]` list or the policy, before the function runs, and passes it on with forwarded calls; `Request::caller` and `peer.caller` say who called; the Rust and Python clients present one
 - [x] Admission credentials on links: checked against the trust set for the peer ID the link proved, given to the program's decision, and `admit_credentials` to admit by them alone
-- [ ] Trust sets and policies that a deployment's identity service publishes and every runtime follows
+- [ ] Trust sets and policies that the root cluster's identity service publishes and every runtime follows
 
 ## M2: many nodes
 
 - [x] QUIC link driver with mutual TLS 1.3, and a Unix-socket link driver (`noxerve-net`)
 - [x] Peer checks after proof: the expected peer ID and the admission hook run only once the handshake has verified the peer's key, on the QUIC link and in the session of a relayed link; a refused QUIC peer gets application error code 2; tested with peers that present a certificate they cannot sign for
 - [x] One QUIC stream per link, enforced by the transport parameters: the connecting side may open one bidirectional stream, the accepting side none, and neither a unidirectional one
-- [x] Gossip membership (SWIM style, `noxerve-membership`): probing, suspicion with Lifeguard timeouts, join through any peer, views with epoch and digest; simulated at 1,000 members
-- [x] Membership on heterogeneous nodes and networks: Lifeguard's local health awareness with nacks, site-aware probing with per-site learned timeouts; simulated with slow members and three distant, lossy sites
+- [x] Gossip membership (SWIM style, `noxerve-membership`): probing, suspicion with Lifeguard timeouts, join through any peer, views with epoch and digest; simulated at 1,000 workers
+- [x] Membership on heterogeneous nodes and networks: Lifeguard's local health awareness with nacks, cluster-aware probing with per-cluster learned timeouts; simulated with slow workers and three distant, lossy clusters
 - [x] Membership run over links by the runtime library: a timer driving the protocol, only admitted workers of the same service and package in one group, `peers` and `place` (`group.peers` and `group.place` for a component) on the live view
 - [x] Routing calls and callables between nodes over QUIC (proxying; no third-party handoff)
 - [x] Load-aware routing, decided by each caller with no balancer: rendezvous hashing with bounded loads for calls with a key (the first in rank unless it is overloaded), the power of two choices over a peak-EWMA cost for calls that any worker may answer (the `any` flag of the call frame, `Worker::call_any`, `peer.call-any`), `peer.call-key` for components; law-tested, and measured in `noxerve-sim` with a hot key and a slow worker
-- [x] Relayed links: members that cannot link directly reach each other through one or two members that link to both, with TLS 1.3 end to end inside the relayed stream, admission at the ends, relays ranked by rendezvous score keyed by the destination after a small `via` hint in membership, a hop limit, caps on relayed streams, and failover to the next relay for calls whose law allows a repeat; tested with refused direct links, a killed relay, a relay that changes bytes and the hop limit
+- [x] Relayed links: workers that cannot link directly reach each other through one or two workers that link to both, with TLS 1.3 end to end inside the relayed stream, admission at the ends, relays ranked by rendezvous score keyed by the destination after a small `via` hint in membership, a hop limit, caps on relayed streams, and failover to the next relay for calls whose law allows a repeat; tested with refused direct links, a killed relay, a relay that changes bytes and the hop limit
 - [x] Flow control on relayed streams: credit per stream on each hop (`relay-credit`), a window per direction of each stream a relay passes on and a total for all of them, reserved when the relay accepts a stream (`WorkerBuilder::relay_limits`; 128 KiB and 64 MiB by default); tested with large calls through a relay with a small window, a sender that ignores its credit, and the reservations
-- [ ] Load reported by members in membership, so that a caller also sees the load other callers put on a worker
-- [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
+- [ ] Load reported by workers in membership, so that a caller also sees the load other callers put on a worker
+- [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between workers by the runtime library
 - [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
 - [x] Register compare-and-set, as a round of single-value Paxos over the same replicas (checked for linearizability in the simulated network with reads and writes), and register replicas kept in the worker's data directory across restarts
@@ -77,16 +77,16 @@ A program embeds the runtime library to become a worker of a service, or a clien
 ## M3: declarative install
 
 - [ ] `deployment.toml` listing the services to run, and `deployment.lock` pinning each package by BLAKE3 hash
-- [ ] Generations with rollback
+- [ ] Epochs of the deployment, with rollback
 - [ ] Self-hostable sources: any URL, a folder, or other nodes
 - [ ] Every node converges on the deployment, with no control plane
 - [ ] Revocation lists passed on between hosts, with the packages they share
-- [ ] Publisher scopes: the service ids each publisher of the trust set may sign
+- [ ] Limits on publishers: the service ids each publisher of the trust set may sign
 - [ ] The service management interface (WIT), implemented by any service manager and used by shells, AI tools and other services
 
 ## M4: no planned downtime ([updates.md](updates.md))
 
-- [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
+- [ ] Each worker's package version in membership, and a per-service serving epoch written by fenced quorum
 - [x] Health in membership (serving, degraded, draining): keyed calls prefer healthier workers; a draining worker finishes its calls, then leaves
 - [ ] `health` and `drain` lifecycle exports; `cargo noxerve pack` requires them
 - [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo noxerve pack` refuse a function without one, and the callee's law alone decides retries
@@ -111,9 +111,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Zero time, replica sets: moving a register or a lease to a new set by compare-and-set on the old set's epoch counter
 - [ ] Zero time, calls: a `cancel` frame instead of a deadline on the wire
 - [ ] Zero time, blob collection by pin version, not by a grace period
-- [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, scopes, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
+- [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, task groups, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
-## M5: data and native programs
+## M5: data and executables
 
 - [x] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [replication.md](replication.md#lease-leaderless-quorum), and a sink fence for effects (sans-IO)
 - [x] Leases run by the runtime library: `Worker::builder(..).lease(name)` and `worker.lease(name)` (`acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover`), lease frames between workers, timers on a monotonic clock with a boot id per start, a pinned voter set, and each voter's durable state stored atomically in the worker's data directory before it replies; tested in one process with 3 and 5 workers and with three processes and a killed holder (`examples/lease`)
@@ -122,7 +122,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] State kind `log`: one append-only log per writer, folded by readers in an order-independent way (sans-IO; wiring with routing)
 - [x] `log` compaction: entries below a cut, chosen by the lease holder from every replica's acks, folded into a snapshot; writers refuse to append below the cut (sans-IO; wiring with routing)
 - [x] State kind `blob`: large immutable objects addressed by hash, pulled in checked 1 MiB chunks from several sources, kept while pinned (sans-IO)
-- [x] Blobs run by the runtime library: `[state.<name>] kind = "blob"` with `replicas`, `Worker::builder(..).blob(name)` and `worker.blob(name)` (`put`, `put_reader`, `get` as a streaming reader, `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`), `blob` frames with deadlines, items sent in 64 KiB pieces on a bulk queue that gives way to every other frame, also over relayed links; writes stored on the writer and pinned on the replica set of the blob's id, holders that pin newcomers to the set, reads that cache for the grace period, chunks checked on arrival and on every read, garbage collection, and chunks and pins kept in the data directory; tested in one process with three workers, a writer that stops, a late replica, a damaged chunk, pins and collection, a restart and a relay; `spec/vectors/blob.json`
+- [x] Blobs run by the runtime library: `[state.<name>] kind = "blob"` with `replicas`, `Worker::builder(..).blob(name)` and `worker.blob(name)` (`put`, `put_reader`, `get` as a streaming reader, `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`), `blob` frames with deadlines, items sent in 64 KiB pieces on a bulk queue that gives way to every other frame, also over relayed links; writes stored on the writer and pinned on the replica set of the blob's id, pinners that pin newcomers to the set, reads that cache for the grace period, chunks checked on arrival and on every read, garbage collection, and chunks and pins kept in the data directory; tested in one process with three workers, a writer that stops, a late replica, a damaged chunk, pins and collection, a restart and a relay; `spec/vectors/blob.json`
 - [ ] Blobs in the WIT, with streams, for hosted components
 - [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
 - [ ] Access labels on records, checked against the caller's credential on every read
@@ -132,23 +132,23 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Local clients: a worker identifies a client on the same node from the operating system (the Unix socket's peer credentials: user, group and process id), never from what it sends, for its admission decision and its functions; it lends a declared lease to such a client, releases it when the client's connection closes or the client stops asking, and tells it how long it may act (`WorkerBuilder::lend`); tested in one process and end to end with `examples/local`
 - [x] The Python client library (`clients/python`): the Unix-socket handshake, the envelope, calls and callables, and leases held through a worker with the client's own deadline and a sink fence; the protocol's vectors for links and NoxDataType; tested end to end on Linux and macOS, with two Python processes that contend for a lease and a holder killed with `SIGKILL`
 - [ ] Client libraries in more languages, and Python clients that reach workers on other nodes (QUIC)
-- [ ] The kernel `exec` interface: run native programs in an operating-system sandbox (namespaces and cgroups on Linux, the system sandbox on macOS) with declared files, devices, limits and outbound reach
+- [ ] The kernel `exec` interface: run executables in an operating-system sandbox (namespaces and cgroups on Linux, the system sandbox on macOS) with declared files, devices, limits and outbound reach
 - [ ] Platforms: a Nix flake for the runtime library and the examples; Linux, Windows, Raspberry Pi and macOS nodes
 
 ## Later
 
-- [ ] State kinds `counter` and `set` (CRDTs), and `queue` (leaderless quorum with fencing tokens)
-- [ ] Replica placement spread across sites and failure domains
+- [ ] State kinds `counter` and `set` (CRDTs), and `queue` (leaderless consensus, fenced by epochs)
+- [ ] Replica placement spread across the clusters of the hierarchy, within each key's fault bound
 - [ ] Fast paths: a shared-memory link, pairwise between worker processes on one node, co-location by placement key
 - [ ] Several QUIC streams per link, so that bulk traffic such as blob chunks also has its own flow control on the wire
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the runtime library where needed
 - [ ] UI services
 - [ ] SDK helpers in more languages: Rust first, then Go, Python and JavaScript
 - [ ] Base services: distributed files, logging, a database (each in its own repository)
-- [ ] Home-lab deployment: packaging and a guide for a few nodes at home
+- [ ] Home lab: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
 - [ ] Moving a relayed link back to a direct one once a direct link opens again
-- [ ] Store and forward for members that are offline: a per-recipient `log` with a time to live, placed by rendezvous
+- [ ] Store and forward for workers that are offline: a per-recipient `log` with a time to live, placed by rendezvous
 - [ ] WASI 0.3 streams for yielding data
 - [ ] Recursive groups, following Astrolabe's zones
 - [ ] Optional OCI publishing of packages
