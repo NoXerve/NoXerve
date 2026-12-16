@@ -12,9 +12,9 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 - [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
 - [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `pack`
 - [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
-- [x] Settings: the node's profile in `[node]`, `[links.quic]`, link-qualified `join` addresses (parsed; not yet used)
+- [x] Settings: the node's profile in `[node]`, `[links.quic]`, link-qualified `join` addresses, used by `run`
 - [x] `noxerve` CLI: `pack`, `inspect`, `place`
-- [x] `noxerve-runtime`: the NoXerve runtime hosts one WebAssembly worker in wasmtime (component model, `service-worker` world): typed and dynamic calls, sessions, declared state kept locally, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
+- [x] `noxerve-runtime`: the NoXerve runtime hosts one WebAssembly worker in wasmtime (component model, `service-worker` world): typed and dynamic calls, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
 
@@ -25,9 +25,10 @@ Next is networking between workers, starting with the workers on one node.
 - [x] CLI: `install` verifies a package and stores it in the node's content-addressed package store; `run` starts one worker process with its own peer key, listening on a Unix socket or QUIC, until Ctrl-C; `call` calls a worker's functions over that link, with JSON arguments and results (provisional call protocol)
 - [x] Callables: the SDK runs a worker's own callables directly; the worker's `callables.drop` runs when the host releases the last handle it took
 - [ ] Grant declared `[capabilities]` (today no worker gets sockets, even with `network` declared)
-- [ ] Unix-socket link between worker processes on one node
-- [ ] Route typed calls, sessions and peer calls between those worker processes
-- [ ] Callable import and export tables between worker processes; `callables.drop` when the last remote handle is gone
+- [x] Unix-socket link between worker processes on one node, with a pool of links that opens them again when needed
+- [x] Route typed calls and peer calls between those worker processes: `call --key` runs on the worker placement picks, forwarded once; deadlines; retries only for calls marked idempotent; `peer.broadcast` to every other worker directly
+- [x] Callable import and export tables between worker processes (proxying); `callables.drop` when the last remote handle is gone
+- [ ] Sessions held by other workers (today a session is returned only to a client connected directly to its worker)
 - [ ] The `dynamic` interface: describe, call and open sessions by name, granted with the `admin` capability (what shells and gateways use)
 - [ ] Client library for activities (Rust first): connect to any worker of a service, call it, hold callables and sessions
 
@@ -35,15 +36,17 @@ Next is networking between workers, starting with the workers on one node.
 
 - [x] QUIC link driver with mutual TLS 1.3, and a Unix-socket link driver (`noxerve-net`)
 - [x] Gossip membership (SWIM style, `noxerve-membership`): probing, suspicion with Lifeguard timeouts, join through any peer, views with epoch and digest; simulated at 1,000 members
-- [ ] Membership wired to links, with admission credentials
+- [x] Membership wired to links: `run --join` through any worker, a timer driving the protocol, only workers of the same service and package in one group, `node.peers` and `node.place` on the live view
+- [ ] Admission credentials for links and membership
 - [ ] Placement wired to node profiles and service needs
 - [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the node of a per-host service (this node, a named node, or by key)
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`
 - [ ] Booting a node: the OS service manager starts the init service named in the node's configuration, in kernel mode; worker processes outlive the process that started them
-- [ ] Routing calls, sessions and callables between nodes (proxying; no third-party handoff yet)
+- [x] Routing calls and callables between nodes over QUIC (proxying; no third-party handoff)
 - [ ] Worker-native services: the `workers` interface (`spawn(where, count, args)`, `stop`, `list`), respecting `[workers] max`
-- [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`
-- [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`
+- [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between workers by the runtime
+- [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime with timeouts and resends
+- [x] End-to-end test with three worker processes on one host: join, `whoami`, replicated state, a routed call, a callable invoked through another worker, and a crash detected within the bound
 - [ ] End-to-end test with three nodes
 
 ## M3: declarative install
