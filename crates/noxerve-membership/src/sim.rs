@@ -6,8 +6,14 @@
 //! It counts messages, bytes, and wrong verdicts (a member suspected or
 //! declared dead while it is in fact running), which is what the tests and
 //! `noxerve-sim` check.
+//!
+//! Members can be placed in sites, with a separate latency between sites,
+//! and individual members can be slowed down: they take longer to handle
+//! each message and stall from time to time (see [`Slowness`]).
 
-use crate::{Config, Event, Membership, Message, Meta, Outgoing, Rng, Status, decode, encode};
+use crate::{
+    Config, Event, Membership, Message, Meta, Outgoing, Rng, SITE_KEY, Status, decode, encode,
+};
 use noxerve_placement::WorkerId;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
@@ -21,22 +27,94 @@ pub struct NetConfig {
     /// The longest one-way latency. Each message gets a uniform random
     /// latency in between, so messages can overtake each other.
     pub latency_max: Duration,
+    /// The shortest one-way latency between members of different sites
+    /// (both with a site).
+    pub site_latency_min: Duration,
+    /// The longest one-way latency between members of different sites.
+    pub site_latency_max: Duration,
     /// The probability that a message is lost, from 0 to 1.
     pub loss: f64,
+    /// How long a member takes to handle one message. Messages wait in
+    /// order while it is busy. Zero, the default, handles them at once.
+    pub handling: Duration,
     /// Whether to encode every message to bytes and decode it on arrival.
     /// Slower, but it tests the wire format and counts bytes.
     pub encode: bool,
 }
 
 impl Default for NetConfig {
-    /// 1 to 10 ms latency, no loss, messages encoded.
+    /// 1 to 10 ms latency, the same between sites, no loss, no handling
+    /// time, messages encoded.
     fn default() -> Self {
         Self {
             latency_min: Duration::from_millis(1),
             latency_max: Duration::from_millis(10),
+            site_latency_min: Duration::from_millis(1),
+            site_latency_max: Duration::from_millis(10),
             loss: 0.0,
+            handling: Duration::ZERO,
             encode: true,
         }
+    }
+}
+
+/// How a slow member differs from the others: a weak machine, or one shared
+/// with heavier work.
+#[derive(Clone, Debug)]
+pub struct Slowness {
+    /// It takes this many times [`NetConfig::handling`] per message.
+    pub factor: f64,
+    /// The mean time between the end of one stall and the start of the
+    /// next; each gap is uniform between half and one and a half times it.
+    pub stall_every: Duration,
+    /// The shortest stall.
+    pub stall_min: Duration,
+    /// The longest stall. Each stall lasts a uniform random time in
+    /// between. Half the stalls, at random, pause the whole process: its
+    /// timers fire late too. The others starve only its message handling,
+    /// so its timers fire on time while answers wait.
+    pub stall_max: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stall {
+    start: Duration,
+    end: Duration,
+    pause: bool,
+}
+
+struct Slow {
+    spec: Slowness,
+    stalls: std::collections::VecDeque<Stall>,
+    next_start: Duration,
+}
+
+impl Slow {
+    /// The stall that covers time `t`, if any. Stalls are generated as
+    /// needed; those that ended before `now` are forgotten.
+    fn at(&mut self, now: Duration, t: Duration, rng: &mut Rng) -> Option<Stall> {
+        while self.stalls.front().is_some_and(|s| s.end <= now) {
+            self.stalls.pop_front();
+        }
+        while self.next_start <= t {
+            let spec = &self.spec;
+            let length = spec.stall_min
+                + spec
+                    .stall_max
+                    .saturating_sub(spec.stall_min)
+                    .mul_f64(rng.unit());
+            let stall = Stall {
+                start: self.next_start,
+                end: self.next_start + length,
+                pause: rng.chance(0.5),
+            };
+            self.stalls.push_back(stall);
+            self.next_start = stall.end + spec.stall_every.mul_f64(0.5 + rng.unit());
+        }
+        self.stalls
+            .iter()
+            .find(|s| s.start <= t && t < s.end)
+            .copied()
     }
 }
 
@@ -58,6 +136,12 @@ pub struct Stats {
     pub false_suspicions: u64,
     /// Death verdicts on members that were running.
     pub false_deaths: u64,
+    /// The part of `false_suspicions` about slowed-down members.
+    pub false_suspicions_of_slow: u64,
+    /// The part of `false_deaths` about slowed-down members.
+    pub false_deaths_of_slow: u64,
+    /// Messages sent between members of different sites.
+    pub cross_site_messages: u64,
 }
 
 /// A recorded event: when, who noticed, and what.
@@ -78,6 +162,10 @@ struct Node {
     isolated: bool,
     sent: u64,
     tick_at: Option<Duration>,
+    site: Option<String>,
+    slow: Option<Slow>,
+    /// When it is done with the messages it has already received.
+    free_at: Duration,
 }
 
 enum Payload {
@@ -157,8 +245,19 @@ impl Sim {
 
     /// Adds worker `id`, not started yet.
     pub fn add(&mut self, id: WorkerId, config: Config) {
+        self.add_with(id, config, Meta::new());
+    }
+
+    /// Adds worker `id` on a node at `site`, not started yet.
+    pub fn add_in_site(&mut self, id: WorkerId, config: Config, site: &str) {
+        let meta = [(SITE_KEY.to_string(), site.to_string())].into();
+        self.add_with(id, config, meta);
+    }
+
+    fn add_with(&mut self, id: WorkerId, config: Config, meta: Meta) {
         let seed = self.rng.next_u64();
-        let m = Membership::new(id, Self::addr(id), Meta::new(), config, seed);
+        let site = meta.get(SITE_KEY).cloned();
+        let m = Membership::new(id, Self::addr(id), meta, config, seed);
         self.by_addr.insert(m.addr().to_string(), id);
         self.nodes.insert(
             id,
@@ -169,8 +268,32 @@ impl Sim {
                 isolated: false,
                 sent: 0,
                 tick_at: None,
+                site,
+                slow: None,
+                free_at: Duration::ZERO,
             },
         );
+    }
+
+    /// Slows worker `id` down from now on.
+    pub fn slow_down(&mut self, id: WorkerId, slowness: Slowness) {
+        let first = slowness.stall_every.mul_f64(self.rng.unit());
+        let node = self.nodes.get_mut(&id).expect("known worker");
+        node.slow = Some(Slow {
+            spec: slowness,
+            stalls: Default::default(),
+            next_start: self.now + first,
+        });
+    }
+
+    /// Whether worker `id` was slowed down.
+    pub fn is_slow(&self, id: WorkerId) -> bool {
+        self.nodes.get(&id).is_some_and(|n| n.slow.is_some())
+    }
+
+    /// The site of worker `id`'s node.
+    pub fn site(&self, id: WorkerId) -> Option<&str> {
+        self.nodes.get(&id).and_then(|n| n.site.as_deref())
     }
 
     /// Starts worker `id` and joins it through `seeds` (none: it starts a
@@ -271,6 +394,26 @@ impl Sim {
         })
     }
 
+    /// How long after `since` the last member of `victim`'s site, and the
+    /// last member of the other sites, dropped `victim` from its view (by a
+    /// death verdict or a departure), from the records. Zero for a group
+    /// with no such record.
+    pub fn drop_times(&self, victim: WorkerId, since: Duration) -> (Duration, Duration) {
+        let site = self.site(victim);
+        let (mut inside, mut across) = (Duration::ZERO, Duration::ZERO);
+        for r in &self.records {
+            if r.at >= since && matches!(r.event, Event::Died(v) | Event::Left(v) if v == victim) {
+                let t = r.at - since;
+                if self.site(r.observer) == site {
+                    inside = inside.max(t);
+                } else {
+                    across = across.max(t);
+                }
+            }
+        }
+        (inside, across)
+    }
+
     /// Runs until virtual time `end`.
     pub fn run_until(&mut self, end: Duration) {
         while self.queue.peek().is_some_and(|Reverse(s)| s.at <= end) {
@@ -314,6 +457,16 @@ impl Sim {
                 if !node.up || node.tick_at != Some(s.at) {
                     return;
                 }
+                // A paused process runs its timers when the pause ends,
+                // before the messages that queued up.
+                if let Some(slow) = &mut node.slow
+                    && let Some(stall) = slow.at(now, now, &mut self.rng)
+                    && stall.pause
+                {
+                    node.tick_at = Some(stall.end);
+                    self.schedule(stall.end, Action::Tick(id));
+                    return;
+                }
                 node.tick_at = None;
                 let out = node.m.tick(now);
                 self.handle(id, out, true);
@@ -355,9 +508,17 @@ impl Sim {
                     let incarnation = self.nodes[&s].m.incarnation();
                     if self.suspected.insert((s, incarnation)) {
                         self.stats.false_suspicions += 1;
+                        if self.is_slow(s) {
+                            self.stats.false_suspicions_of_slow += 1;
+                        }
                     }
                 }
-                Event::Died(s) if self.is_running(s) => self.stats.false_deaths += 1,
+                Event::Died(s) if self.is_running(s) => {
+                    self.stats.false_deaths += 1;
+                    if self.is_slow(s) {
+                        self.stats.false_deaths_of_slow += 1;
+                    }
+                }
                 Event::Joined(_) | Event::Updated(_) => continue,
                 _ => {}
             }
@@ -414,12 +575,46 @@ impl Sim {
             self.stats.dropped += 1;
             return;
         };
+        let sites = (self.site(from), self.site(to));
+        let cross = matches!(sites, (Some(a), Some(b)) if a != b);
+        if cross {
+            self.stats.cross_site_messages += 1;
+        }
         if lost || isolated {
             self.stats.dropped += 1;
             return;
         }
-        let span = self.net.latency_max.saturating_sub(self.net.latency_min);
-        let latency = self.net.latency_min + span.mul_f64(self.rng.unit());
-        self.schedule(self.now + latency, Action::Deliver { from, to, payload });
+        let (min, max) = if cross {
+            (self.net.site_latency_min, self.net.site_latency_max)
+        } else {
+            (self.net.latency_min, self.net.latency_max)
+        };
+        let latency = min + max.saturating_sub(min).mul_f64(self.rng.unit());
+        let at = self.handled_at(to, self.now + latency);
+        self.schedule(at, Action::Deliver { from, to, payload });
+    }
+
+    /// When worker `to` handles a message that arrives at `arrival`: after
+    /// the messages it already has, after any stall, and after its handling
+    /// time.
+    fn handled_at(&mut self, to: WorkerId, arrival: Duration) -> Duration {
+        let now = self.now;
+        let Some(node) = self.nodes.get_mut(&to) else {
+            return arrival;
+        };
+        let mut handling = self.net.handling;
+        if node.slow.is_none() && handling.is_zero() {
+            return arrival;
+        }
+        let mut at = arrival.max(node.free_at);
+        if let Some(slow) = &mut node.slow {
+            handling = handling.mul_f64(slow.spec.factor);
+            if let Some(stall) = slow.at(now, at, &mut self.rng) {
+                at = stall.end;
+            }
+        }
+        at += handling;
+        node.free_at = at;
+        at
     }
 }

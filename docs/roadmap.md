@@ -38,7 +38,8 @@ Next is networking between workers, starting with the workers on one node.
 
 - [x] QUIC link driver with mutual TLS 1.3, and a Unix-socket link driver (`noxerve-net`)
 - [x] Gossip membership (SWIM style, `noxerve-membership`): probing, suspicion with Lifeguard timeouts, join through any peer, views with epoch and digest; simulated at 1,000 members
-- [x] Membership wired to links: `run --join` through any worker, a timer driving the protocol, only workers of the same service and package in one group, `node.peers` and `node.place` on the live view
+- [x] Membership on heterogeneous nodes and networks: Lifeguard's local health awareness with nacks, site-aware probing with per-site learned timeouts; simulated with slow members and three distant, lossy sites
+- [x] Membership wired to links: join through any worker, a timer driving the protocol, only workers of the same service and package in one group, `node.peers` and `node.place` on the live view
 - [ ] Admission credentials for links and membership
 - [ ] Placement wired to node profiles and service needs
 - [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the node of a per-host service (this node, a named node, or by key)

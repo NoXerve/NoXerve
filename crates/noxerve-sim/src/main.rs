@@ -6,12 +6,13 @@
 //! status 1, so CI catches regressions. Results are printed as Markdown and
 //! can be written as JSON.
 //!
-//! Scenarios cover placement and membership. Routing and state will add
-//! their own as they are built.
+//! Scenarios cover placement and membership, the latter also on
+//! heterogeneous nodes and networks. Routing and state will add their own
+//! as they are built.
 
 use clap::Parser;
-use noxerve_membership::Rng;
-use noxerve_membership::sim::{NetConfig, Sim};
+use noxerve_membership::sim::{NetConfig, Sim, Slowness};
+use noxerve_membership::{Config, Rng};
 use noxerve_placement::{ClusterSalt, Needs, Profile, View, WorkerId, place, place_on};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -46,6 +47,10 @@ struct Args {
     /// Scale the time limits, for slow machines (2.0 = twice as lenient).
     #[arg(long, default_value_t = 1.0)]
     time_factor: f64,
+    /// Skip the heterogeneous membership scenario (three distant sites,
+    /// slow members, loss), which simulates the members twice.
+    #[arg(long)]
+    skip_heterogeneous: bool,
 }
 
 /// One measured value and its limit.
@@ -515,6 +520,236 @@ fn membership(args: &Args, r: &mut Report) {
     );
 }
 
+/// What one run of the heterogeneous scenario measured.
+struct Hetero {
+    converged: Option<Duration>,
+    healthy_suspicions: f64,
+    slow_suspicions: f64,
+    false_deaths: u64,
+    messages: f64,
+    cross_site: f64,
+    inside: Option<Duration>,
+    across: Option<Duration>,
+    site_detected: Option<Duration>,
+    site_failure: Option<Duration>,
+}
+
+/// One run of the heterogeneous scenario with `config`: `n` members in
+/// three sites (1 ms inside a site, 80 to 150 ms between sites), one member
+/// in eight slow (5 to 10 times the handling time, and a stall of 0.5 to
+/// 2.5 s about every 10 s), 5% of messages lost once the views converged.
+/// Then one healthy member crashes, and finally a whole site.
+fn hetero_run(args: &Args, config: &Config) -> Hetero {
+    const SITES: [&str; 3] = ["a", "b", "c"];
+    let n = args.members();
+    let period = config.probe_interval;
+    let net = NetConfig {
+        latency_min: Duration::from_millis(1),
+        latency_max: Duration::from_millis(1),
+        site_latency_min: Duration::from_millis(80),
+        site_latency_max: Duration::from_millis(150),
+        handling: Duration::from_micros(200),
+        // The membership scenario measures bytes; this one skips the
+        // encoding, which takes most of the simulation's time.
+        encode: false,
+        ..NetConfig::default()
+    };
+    let mut sim = Sim::new(args.seed, net);
+    for id in 0..n {
+        sim.add_in_site(id, config.clone(), SITES[id as usize % 3]);
+    }
+    sim.start(0, vec![]);
+    let mut rng = Rng::new(args.seed);
+    for id in 1..n {
+        sim.run_for(Duration::from_millis(20));
+        sim.start(id, vec![Sim::addr(rng.below(id))]);
+    }
+    let converged = sim.run_until_true(period * 120, period / 2, Sim::converged);
+    for id in (0..n).filter(|id| id % 8 == 3) {
+        sim.slow_down(
+            id,
+            Slowness {
+                factor: 5.0 + 5.0 * rng.unit(),
+                stall_every: Duration::from_secs(10),
+                stall_min: Duration::from_millis(500),
+                stall_max: Duration::from_millis(2500),
+            },
+        );
+    }
+    sim.set_loss(0.05);
+
+    let periods = 60;
+    let before = sim.stats().clone();
+    sim.run_for(period * periods);
+    let after = sim.stats().clone();
+    let per = |now: u64, then: u64| (now - then) as f64 / (n * u64::from(periods)) as f64;
+    let suspicions = per(after.false_suspicions, before.false_suspicions);
+    let slow_suspicions = per(
+        after.false_suspicions_of_slow,
+        before.false_suspicions_of_slow,
+    );
+    let messages = after.messages - before.messages;
+
+    // A healthy member of site a crashes.
+    let victim = loop {
+        let id = 3 * rng.below(n / 3);
+        if !sim.is_slow(id) {
+            break id;
+        }
+    };
+    let since = sim.now();
+    sim.crash(victim);
+    let limit = period * 120;
+    let detected = sim.run_until_true(limit, period / 10, |s| s.all_dropped(victim));
+    let (inside, across) = sim.drop_times(victim, since);
+
+    // Then all of site b.
+    let site_b: Vec<_> = (0..n).filter(|id| id % 3 == 1).collect();
+    for &id in &site_b {
+        sim.crash(id);
+    }
+    let since = sim.now();
+    let site_failure = sim.run_until_true(period * 300, period / 2, |s| {
+        site_b.iter().all(|&v| s.all_dropped(v))
+    });
+    // When every member of the site had been declared dead by someone.
+    let site_detected = site_failure.and_then(|_| {
+        let mut first = std::collections::BTreeMap::new();
+        for r in sim.records().iter().filter(|r| r.at >= since) {
+            if let noxerve_membership::Event::Died(v) = r.event {
+                first.entry(v).or_insert(r.at - since);
+            }
+        }
+        let all = site_b.iter().all(|v| first.contains_key(v));
+        all.then(|| first.values().copied().max().unwrap_or_default())
+    });
+    Hetero {
+        converged,
+        healthy_suspicions: suspicions - slow_suspicions,
+        slow_suspicions,
+        false_deaths: sim.stats().false_deaths,
+        messages: messages as f64 / (n * u64::from(periods)) as f64,
+        cross_site: (after.cross_site_messages - before.cross_site_messages) as f64
+            / messages as f64,
+        inside: detected.map(|_| inside),
+        across: detected.map(|_| across),
+        site_detected,
+        site_failure,
+    }
+}
+
+/// Membership on heterogeneous nodes and networks (see `hetero_run`), with
+/// the defaults (local health awareness, site-aware probing, learned
+/// timeouts) and with all three off. The limits apply to the defaults; the
+/// run without them is reported for comparison.
+fn heterogeneous(args: &Args, r: &mut Report) {
+    const ON: &str = "heterogeneous";
+    const OFF: &str = "heterogeneous, features off";
+    let n = args.members();
+    let start = Instant::now();
+    let config = Config::default();
+    let off = hetero_run(args, &Config::uniform());
+    let on = hetero_run(args, &config);
+    let period = config.probe_interval;
+    let secs = |d: Option<Duration>, limit: Duration| d.unwrap_or(limit + period).as_secs_f64();
+
+    // Bounds: the single-crash bound of the membership scenario, plus
+    // ceil(1 / share) periods for the verdict to cross sites. For a whole
+    // site of l members: (ln l + 5) / share periods until all of them were
+    // probed from outside, plus the single-crash bound, until each of them
+    // is declared dead by someone. Spreading hundreds of verdicts at once
+    // to everyone is limited by the gossip budget (16 updates per message)
+    // and the full-list repairs, with site awareness or without: that part
+    // is held to the run without it, with a quarter of slack.
+    let share = config.cross_site_share;
+    let spread = 4 * (n as f64).log10().ceil() as u32;
+    let crash_bound = config.suspicion_timeout(n as usize) + period * (2 + spread);
+    let cross_bound = crash_bound + period * (1.0 / share).ceil() as u32;
+    let site_bound = period.mul_f64(((n as f64 / 3.0).ln() + 5.0) / share) + crash_bound;
+    let site_all_bound = secs(off.site_failure, period * 300) * 1.25;
+
+    for (s, h) in [(OFF, &off), (ON, &on)] {
+        let limited = |l: Limit| if s == ON { l } else { Limit::Report };
+        r.add(
+            s,
+            "views converge after the last join",
+            secs(h.converged, period * 120),
+            "s",
+            limited(Limit::AtMost(90.0)),
+        );
+        r.add(
+            s,
+            "wrong suspicions of healthy members per member per period",
+            h.healthy_suspicions,
+            "",
+            limited(Limit::AtMost(off.healthy_suspicions / 4.0)),
+        );
+        r.add(
+            s,
+            "wrong suspicions of slow members per member per period",
+            h.slow_suspicions,
+            "",
+            Limit::Report,
+        );
+        r.add(
+            s,
+            "members wrongly declared dead",
+            h.false_deaths as f64,
+            "",
+            limited(Limit::AtMost(0.0)),
+        );
+        r.add(
+            s,
+            "messages per member per period",
+            h.messages,
+            "",
+            limited(Limit::AtMost(4.0)),
+        );
+        r.add(
+            s,
+            "share of messages between sites",
+            h.cross_site,
+            "",
+            limited(Limit::AtMost(share + 0.05)),
+        );
+        r.add(
+            s,
+            "a crash: dropped by every member of its site after",
+            secs(h.inside, cross_bound),
+            "s",
+            limited(Limit::AtMost(crash_bound.as_secs_f64())),
+        );
+        r.add(
+            s,
+            "a crash: dropped by every member of the other sites after",
+            secs(h.across, cross_bound),
+            "s",
+            limited(Limit::AtMost(cross_bound.as_secs_f64())),
+        );
+        r.add(
+            s,
+            "a whole site fails: each of its members declared dead after",
+            secs(h.site_detected, period * 300),
+            "s",
+            limited(Limit::AtMost(site_bound.as_secs_f64())),
+        );
+        r.add(
+            s,
+            "a whole site fails: all of it dropped by everyone after",
+            secs(h.site_failure, period * 300),
+            "s",
+            limited(Limit::AtMost(site_all_bound)),
+        );
+    }
+    r.add(
+        ON,
+        "run time, both runs (wall clock)",
+        start.elapsed().as_secs_f64(),
+        "s",
+        Limit::AtMost(120.0 * (n as f64 / 1000.0).powi(2).max(1.0) * args.time_factor),
+    );
+}
+
 fn main() {
     let args = Args::parse();
     assert!(args.nodes >= 10, "use at least 10 nodes");
@@ -525,6 +760,9 @@ fn main() {
     churn(&args, &mut report);
     weights_and_needs(&args, &mut report);
     membership(&args, &mut report);
+    if !args.skip_heterogeneous {
+        heterogeneous(&args, &mut report);
+    }
     report.add(
         "total",
         "run time",

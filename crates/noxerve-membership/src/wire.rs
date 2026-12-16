@@ -14,6 +14,11 @@ use std::collections::BTreeMap;
 /// Keep it small: it is copied into gossip.
 pub type Meta = BTreeMap<String, String>;
 
+/// The [`Meta`] key under which a member announces its node's site, as set
+/// in the node profile. Membership probes mostly within a site and learns
+/// probe timeouts per site; see [`Config::site_aware`](crate::Config).
+pub const SITE_KEY: &str = "site";
+
 /// What one member believes about another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Status {
@@ -95,8 +100,22 @@ pub enum Message {
         target: WorkerId,
         /// Where to reach it.
         target_addr: String,
+        /// If set, the receiver sends a [`Message::Nack`] when the target
+        /// has not answered this many milliseconds after the request
+        /// arrived. The requester picks it so that the nack reaches it
+        /// within its own probe window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nack_after_ms: Option<u32>,
         /// Piggybacked updates.
         gossip: Vec<Update>,
+    },
+    /// A helper asked by a `PingReq` got no ack from the target in the
+    /// time the requester asked for. A requester that expects nacks and does not get
+    /// them learns that its own links or processing are slow (Lifeguard's
+    /// local health awareness).
+    Nack {
+        /// The requester's probe number, from the `PingReq`.
+        seq: u64,
     },
     /// The answer to a `Ping`, or a forwarded answer to a `PingReq`.
     Ack {
@@ -135,6 +154,7 @@ impl Message {
             Message::Ping { .. } => "ping",
             Message::PingReq { .. } => "ping-req",
             Message::Ack { .. } => "ack",
+            Message::Nack { .. } => "nack",
             Message::Join { .. } => "join",
             Message::Sync { .. } => "sync",
             Message::Gossip { .. } => "gossip",
@@ -186,8 +206,10 @@ mod tests {
                 seq: 2,
                 target: 7,
                 target_addr: update.addr.clone(),
+                nack_after_ms: Some(250),
                 gossip: vec![],
             },
+            Message::Nack { seq: 2 },
             Message::Ack {
                 seq: u64::MAX,
                 digest: 1,
