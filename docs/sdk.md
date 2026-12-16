@@ -214,7 +214,7 @@ noxerve::warn!("{} retries left", n);
 
 ### Everything else
 
-`noxerve::platform` holds the raw bindings of the platform imports: `types`, `node`, `peer` (calls to other workers of the same service), `state`, `dynamic` (calls by service name) and `log`.
+`noxerve::platform` holds the raw bindings of the platform imports: `types`, `group` (this worker's id, its peers, placement), `peer` (calls to other members of the group), `state`, `dynamic` (calls by service name) and `log`.
 
 ## The service rules
 
@@ -223,7 +223,7 @@ noxerve::warn!("{} retries left", n);
 | Rule | How the SDK helps |
 |---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | `State` and `storage::data()` are the two places to keep data, and both refuse what the manifest does not declare. Memory, sessions and callables last only as long as the worker. |
-| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `pack` compares versions (planned). |
+| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo nox pack` compares versions (planned). |
 | **Idempotent by default.** | Write each function so that running it twice is harmless: `put` a whole value instead of reading, changing and writing it back. The SDK will retry only idempotent calls (planned). |
 | **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
 | **Deadlines on every call.** | Planned: a default deadline on every call made through the SDK. |
@@ -233,6 +233,6 @@ noxerve::warn!("{} retries left", n);
 
 ## How the SDK is built
 
-- `crates/noxerve-sdk` (the library `noxerve`) and `crates/noxerve-sdk/macros` (`noxerve-sdk-macros`) form a workspace of their own. They are not members of the host workspace, because the SDK only means something inside a component. Their unit tests also run on the host: `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --workspace`.
+- `crates/noxerve-sdk` (the library `noxerve`) and `crates/noxerve-sdk/macros` (`noxerve-sdk-macros`) form a workspace of their own. They are not members of the main workspace, because the SDK only means something inside a component. Their unit tests also run natively: `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --workspace`.
 - The SDK reads the platform WIT from `wit/` at the repository root, the same file the runtime library is built from, so the two cannot drift apart.
 - `make testdata` rebuilds `examples/hello` with the SDK and refreshes the component that the runtime library's tests run.

@@ -25,7 +25,7 @@ world = "example:hello/service@0.1.0"   # the service's own world; it includes
 component = "service.wasm"              # default
 
 [interfaces]            # the API, declared; checked against the component
-exports = ["example:hello/greet@0.1.0"]      # what activities may import
+exports = ["example:hello/greet@0.1.0"]      # what clients and other services may import
 imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its permissions
 
 [state.visitors]        # replicated state, opened in code by name
@@ -56,13 +56,13 @@ memory-mb = 64   # per worker, default 64
 
 Unknown keys are rejected, so typos fail loudly.
 
-`[needs]` is matched against each node's profile (the `[node]` table of its settings). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
+`[needs]` is matched against each node's profile (planned: the host states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
-Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-host"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. A node's init service, which starts the other worker processes on its node, is one such service. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-core-local-edges).
+Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-node"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 ### Storage: fixed places, not arbitrary paths
 
-A service never names a path on the node. The runtime mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the node's filesystem does not exist for the service.
+A service never names a path on the node. Its host mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the node's filesystem does not exist for the service.
 
 | Path | Declared by | Lifetime | Use |
 |---|---|---|---|
@@ -70,33 +70,39 @@ A service never names a path on the node. The runtime mounts each declared space
 | `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
 | `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
 
-On the node, they are kept under its data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}`), never where a service asks.
+On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with the runtime library's `worker_home`), never where a service asks.
 
 Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]` or in a storage service (NoxFile). Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 
-A WebAssembly component carries the WIT of everything it imports and exports. `noxerve pack` reads it and refuses the package unless:
+A WebAssembly component carries the WIT of everything it imports and exports. `cargo nox pack` reads it and refuses the package unless:
 
 - the component exports the platform's `lifecycle` and `callables` (its world includes `noxerve:platform/service-worker`);
 - its own exports are exactly `[interfaces].exports`;
 - every interface it imports from another service is in `[interfaces].imports`;
 - it imports `wasi:sockets` only with `[capabilities].network`.
 
-`noxerve inspect` prints the same lists, so what a package can do is visible before it is installed.
+`cargo nox inspect` prints the same lists, so what a package can do is visible before it is installed.
 
 ### Capabilities
 
-Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its runtime hands it the means, so the manifest is enforced, not advisory.
+Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its host hands it the means, so the manifest is enforced, not advisory.
 
-`process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it at install time.
+`process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it must declare `process = true`, and the operator must approve it when a service manager installs it.
 
-## Commands
+## Build tools
+
+`cargo nox` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-nox`). It builds and reads packages; it runs nothing:
 
 ```sh
-noxerve pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
-noxerve inspect <package>            # manifest, files, blake3 digest
+cargo nox pack <dir> [-o <out-dir>]    # dir contains manifest.toml + component
+cargo nox inspect <package>            # manifest, interfaces, files, blake3 digest
+cargo nox place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
+                                       # which workers placement picks for a key
 ```
+
+Installing a package is the job of a host: the runtime library's `PackageStore` checks and unpacks it, and a service manager decides where it runs.
 
 ## Why a .nox file (tar + zstd) and not OCI
 
@@ -104,7 +110,7 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 
 ## Planned
 
-- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the hash makes the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only the init service's first start at boot comes from the OS service manager.
+- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **generation**, and rolling back means returning to an earlier one. Every node converges on the current generation by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the hash makes the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
 - **Signatures**: an ed25519 signature over the archive digest, checked on install.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
 - **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. Each node keeps a content-addressed package store.

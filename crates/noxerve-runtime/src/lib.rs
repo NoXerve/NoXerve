@@ -4,7 +4,7 @@
 //! NoXerve is a protocol (docs/protocol.md, the WIT in `wit/`, the test
 //! vectors in `spec/vectors`) and this library. It ships no program of its
 //! own: every process that runs is a program that embeds this library,
-//! such as a service manager's daemon, a shell's client, or any program
+//! such as a service manager's daemon, a shell, or any program
 //! that is itself a worker. Each service is fully distributed: its workers
 //! speak the protocol to each other directly.
 //!
@@ -21,7 +21,38 @@
 //! * [`worker_home`]: a directory and peer key per worker, for hosts that
 //!   run several workers on one machine.
 //!
-//! See [`worker`] for an example.
+//! A native worker with one function, admitting only peers that present
+//! the shared secret:
+//!
+//! ```no_run
+//! use noxerve_runtime::{Decision, Event, Functions, Reply, Worker};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let worker = Worker::builder("org.example.echo")
+//!     .key_file("echo.key")
+//!     .listen("quic://0.0.0.0:43100")
+//!     .join("quic://192.168.1.10:43100") // any member; leave out to start a group
+//!     .credential(b"s3cret".to_vec())
+//!     .admit(|peer| match peer.credential {
+//!         b"s3cret" => Decision::Allow,
+//!         _ => Decision::Deny("wrong secret".into()),
+//!     })
+//!     .on_event(|event| {
+//!         if let Event::Joined(peer) = event {
+//!             println!("{} joined", peer.worker);
+//!         }
+//!     })
+//!     .functions(Functions::new().add("echo.say", |req| async move {
+//!         Ok(Reply::new(req.arg(0)?.clone()))
+//!     }))
+//!     .start()
+//!     .await?;
+//! # worker.shutdown().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See [`worker`] and [`client`] for more.
 
 #![forbid(unsafe_code)]
 

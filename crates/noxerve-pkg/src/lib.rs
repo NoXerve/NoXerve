@@ -98,7 +98,7 @@ fn default_component() -> String {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Interfaces {
-    /// Interfaces this service provides. Activities import them.
+    /// Interfaces this service provides. Clients and other services import them.
     #[serde(default)]
     pub exports: Vec<String>,
     /// Other services' interfaces this service uses. This is also the
@@ -140,8 +140,8 @@ pub enum StateKind {
     Queue,
 }
 
-/// `[needs]`: what a node must offer to host a worker. Placement only
-/// considers nodes whose `[node]` settings meet these.
+/// `[needs]`: what a node must offer to run a worker. Placement only
+/// considers nodes whose profile meets these.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Needs {

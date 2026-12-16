@@ -1,8 +1,8 @@
 # Platform assumptions
 
-This document lists what NoXerve needs from the node it runs on, and what it deliberately does not assume. The goal is a core (the NoXerve runtime inside every worker process) that can run wherever a worker can send a frame to a neighbour.
+This document lists what the runtime library needs from the node and the program it runs in, and what it deliberately does not assume. The goal is a library that works wherever a worker can send a frame to a neighbour.
 
-## What the core needs from below
+## What the runtime library needs from below
 
 | Need | Why | Notes |
 |---|---|---|
@@ -13,11 +13,11 @@ This document lists what NoXerve needs from the node it runs on, and what it del
 | Memory | everything | Bounded; no assumption of 64-bit pointers. |
 | Storage | packages, `/data`, replicated state on disk | **Optional.** On a node without storage, workers keep state in memory and rely on their replicas. |
 
-No operating system is assumed by the core.
+The design assumes no operating system (the code does, today; see [below](#where-the-code-is-today)).
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. A worker's runtime uses the drivers it has, and two workers talk over any link they share. Since every worker is its own process, two workers on the same node also talk over a link: shared memory, pairwise between the two processes (no hub or daemon), with a Unix socket as the fallback.
+Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share. Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
 
 A driver declares what it provides:
 
@@ -30,11 +30,11 @@ A driver declares what it provides:
 | authenticated | the connection proves the peer's peer ID |
 | same node only | the link reaches only workers on the same node |
 
-The core adds only what is missing: framing, retries, fragmentation, and encryption (Noise, or EDHOC on constrained links).
+The runtime library adds only what is missing (planned): framing, retries, fragmentation, and encryption (Noise, or EDHOC on constrained links).
 
 ```mermaid
 flowchart TD
-    core["NoXerve core<br/>membership, placement, state, calls"]
+    core["NoXerve runtime library<br/>membership, placement, state, calls"]
     adapt["link layer<br/>adds framing, retries, fragmentation,<br/>encryption only where a driver lacks them"]
     quic["QUIC<br/>reliable, ordered, encrypted"]
     tcp["TCP<br/>reliable, ordered"]
@@ -47,22 +47,22 @@ flowchart TD
     adapt --> lora
 ```
 
-For example, QUIC already provides everything, so the core adds nothing; over plain TCP the core adds framing and encryption; over LoRa it would add fragmentation, retries and encryption.
+For example, QUIC already provides everything, so the library adds nothing; over plain TCP it would add framing and encryption; over LoRa, fragmentation, retries and encryption.
 
-Settings name links explicitly. A node's settings list the links to listen on under `[links.<kind>]`, and `join` uses link-qualified addresses:
+Addresses name their link explicitly. The program gives the runtime library link-qualified addresses to listen on and to join through:
 
-```toml
-join = ["quic://192.168.1.10:43100"]
-
-[links.quic]
-listen = "[::]:43100"
+```rust
+Worker::builder("org.example.greeter")
+    .listen("quic://[::]:43100")
+    .listen("unix:///run/greeter.sock")
+    .join("quic://192.168.1.10:43100")
 ```
 
-IP addresses belong to the links that use IP, not to the core. Today only `[links.quic]` exists in the settings. Each worker has its own links; how the workers on one node divide listening addresses is not designed yet.
+IP addresses belong to the links that use IP, not to the protocol. Each worker has its own links and addresses; on a node with several workers, the program that starts them (a service manager's daemon) gives each its own.
 
 ## Link drivers in the code
 
-[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory. The runtime uses QUIC and Unix sockets between worker processes, for membership, calls, callables and state ([protocol.md](protocol.md) section 9); shared memory is not used by the runtime yet. TCP and the core's own framing and encryption for links that lack them are planned.
+[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory. The runtime library uses QUIC and Unix sockets between worker processes, for admission, membership, calls, callables and state ([protocol.md](protocol.md) section 9); it does not use shared memory yet. TCP, and the library's own framing and encryption for links that lack them, are planned.
 
 ### The interface
 
@@ -163,33 +163,33 @@ Each side chooses the capacity of the ring it sends on (2 MiB by default, a powe
 
 The shared-memory link is clearly the fastest. Its median round trip is 7 to 20 times shorter than the Unix socket's, and its throughput 5 to 20 times higher. While both sides poll, a frame crosses as one copy in and one copy out, with no system call and no scheduler wake-up. Its p99 is where a side had stopped polling and was woken through the socket. A Unix socket costs a system call per frame on each side, and on macOS its buffer is 8 KiB, so a 256 KiB frame crosses in about 32 wake-ups each way. QUIC adds encryption, user-space acknowledgements and pacing timers; its numbers here are a reference for the same interface, not a tuned QUIC setup.
 
-## Assumptions removed from the core
+## Assumptions the design avoids
 
-The core does not assume:
+The runtime library is designed not to assume:
 
-- **filesystem paths.** Services see fixed spaces (`/data`, `/cache`, `/assets`), and the runtime decides where they live, or whether they exist. See [packages.md](packages.md).
-- **threads or processes.** Inside a worker process, work is tasks on an executor. On a hosted system each worker is one OS process, but the core does not create threads or processes itself; starting worker processes is the job of the node's init service, a per-host service (planned, see [architecture.md](architecture.md#booting-a-node-and-managing-services-planned)).
-- **DNS.** Services are found by id through the runtime; peers are found by link address or through gossip.
+- **filesystem paths.** Hosted services see fixed spaces (`/data`, `/cache`, `/assets`), and the host decides where they live, or whether they exist. See [packages.md](packages.md).
+- **threads or processes.** Inside a worker process, work is tasks on an executor. On an operating system each worker is one process, but the runtime library starts no processes itself; starting worker processes is the job of a service manager's daemon (see [architecture.md](architecture.md#starting-services-the-service-managers-job)).
+- **DNS.** Services are found by id; peers are found by link address or through gossip.
 - **a synchronized wall clock.** Ordering uses logical clocks and stamps; timeouts use a local monotonic clock.
 - **64-bit pointers.**
 - **an always-on connection.** A node that is cut off keeps working on what it has (static stability, see [zero-center.md](zero-center.md)).
 
 ## How NoXerve ships
 
-**Supported now: hosted.** Each worker is an ordinary process on Linux, macOS or Windows. CI runs the tests on all three. Running one runtime and engine per worker costs memory; compiled components are cached on disk and shared between processes through the OS page cache.
+**Supported now: on an operating system.** Each worker is an ordinary process on Linux, macOS or Windows. CI runs the tests on all three. One copy of the library and one engine per worker process costs memory; compiled components are cached on disk and shared between processes through the OS page cache.
 
 **Future possibilities, not planned work:**
 
-- an appliance OS image that boots straight into NoXerve;
+- an appliance OS image that boots straight into a program that embeds the runtime library;
 - a unikernel build;
 - bare-metal and embedded builds.
 
-The node's own kernel handling interrupts, devices and scheduling is fine. So is the OS service manager (systemd, launchd) starting the node's init service at boot. Both are local to one node, not a center of the network.
+The node's own kernel handling interrupts, devices and scheduling is fine. So is the operating system's service manager (systemd, launchd) starting a NoXerve service manager's daemon at boot. Both are local to one node, not a center of the network.
 
 ## Small devices
 
-Two further node profiles are kept in mind but not designed: **Embedded**, a microcontroller as a node, running one small worker, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the core should rule them out, which is why the core assumes so little. There is no work planned on them yet.
+Two further node profiles are kept in mind but not designed: **Embedded**, a microcontroller as a node, running one small worker, and **Leaf**, a device that only offers or uses a service through a nearby node. Nothing in the protocol should rule them out, which is why the runtime library is designed to assume so little. There is no work planned on them yet.
 
 ## Where the code is today
 
-The separation above is the target. The current crates use the Rust standard library and run hosted only. The settings use a filesystem path for `data-dir`. The pure crates ([placement](../crates/noxerve-placement/src/lib.rs), [replication](../crates/noxerve-replication/src/lib.rs), [datatype](../crates/noxerve-datatype/src/lib.rs)) do no I/O, which keeps them portable. The link drivers in [`noxerve-net`](../crates/noxerve-net/src/lib.rs) run on tokio, the operating system's sockets and, between processes on one node, shared memory; the `Link`, `Listener` and `Connection` interface itself depends on neither.
+The separation above is the target. The current crates use the Rust standard library and tokio, and run on Linux, macOS and Windows only. The pure crates ([placement](../crates/noxerve-placement/src/lib.rs), [replication](../crates/noxerve-replication/src/lib.rs), [datatype](../crates/noxerve-datatype/src/lib.rs)) do no I/O, which keeps them portable. The link drivers in [`noxerve-net`](../crates/noxerve-net/src/lib.rs) run on tokio, the operating system's sockets and, between processes on one node, shared memory; the `Link`, `Listener` and `Connection` interface itself depends on neither.

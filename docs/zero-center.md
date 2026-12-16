@@ -1,17 +1,17 @@
 # Zero center
 
-NoXerve has zero core and zero center: no node, process or group of them that the rest depends on. This document states the rule, the tools that make it possible, and the limits that physics and theory put on it.
+NoXerve has zero center: no node, process or group of them that the rest depends on. The rule binds the protocol and the runtime library, and every service built on them inherits it. This document states the rule, the tools that make it possible, and the limits that physics and theory put on it.
 
 ## The rule
 
-- **No node, process or committee is special**, by configuration or by code. Every node runs the same software with the same settings schema. Each worker is its own process, so a crash takes down one worker only.
+- **No node, process or committee is special**, by configuration or by code. Every member of a group runs the same protocol with the same rules. Each worker is its own process, so a crash takes down one worker only.
 - **No role is held by a single process.** Anything that would be a "master" elsewhere is either computed by every worker or spread over a replica set.
 - **No single failure, and no failure of a minority, may block the system.**
 - **A leader may appear only as an optional speed-up**, never as a requirement for correctness. If it disappears, any other replica can carry on.
 
-## Distributed core, local edges
+## Distributed protocol, local edges
 
-NoXerve's core is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a legacy system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-host service, planned), and other services use it through its interface like any other service. If that node is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the core never is. See [architecture.md](architecture.md#distributed-core-local-edges).
+The protocol is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-node service, planned), and other services use it through its interface like any other service. If that node is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the protocol never is. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 ## The coordination ladder
 
@@ -80,7 +80,7 @@ Gossip means two workers may briefly hold different views. Rendezvous placement 
 
 ## What "center" does not mean
 
-The node's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one node, not a center of the network. The same holds for a node's init service (planned), which starts and stops worker processes on its node: no other node depends on state it holds, and workers that are already running keep running if it fails. Zero center is about the deployment. No node in it is needed by the others.
+The node's own operating system kernel handles interrupts, schedules threads and owns the network card. That is fine: it is local to one node, not a center of the network. The same holds for a service manager's daemon on a node, which starts and stops worker processes there: no other node depends on state only it holds, and workers that are already running keep running if it fails. Zero center is about the deployment. No node in it is needed by the others.
 
 ## Status
 
@@ -89,8 +89,8 @@ The node's own operating system kernel handles interrupts, schedules threads and
 | Computed placement, with node profiles, needs, weights and sites | built: [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs) |
 | Quorum checks (`2w > n`, `r + w > n`) and stamp fencing | built: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | State kinds declared in the manifest | built: parsed and checked by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) |
-| Gossip membership | built, not yet wired to links: [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs), simulated at 1,000 members |
-| `map` (CRDT) and `register` (ABD) replication | built, not yet wired between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
+| Gossip membership | built and run by the runtime library over links: [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs), simulated at 1,000 members |
+| `map` (CRDT) and `register` (ABD) replication | built and run by the runtime library between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | `counter`, `set`, `lock`, `queue` | planned (later) |
 
 References: SWIM (2002), CRDTs (Shapiro et al., 2011), ABD (1995), EPaxos (2013), CASPaxos (2018), fencing tokens as described by Kleppmann (2016), static stability as described in the AWS Builders' Library.

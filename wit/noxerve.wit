@@ -36,7 +36,7 @@ package noxerve:platform@0.1.0;
 
 /// Shared types.
 interface types {
-    /// Identifies a worker across the whole deployment: the first 8 bytes of
+    /// Identifies a worker, to every other worker: the first 8 bytes of
     /// the worker's peer ID, big-endian, with the top bit cleared, so that it
     /// also fits a signed 64-bit integer.
     type worker-id = u64;

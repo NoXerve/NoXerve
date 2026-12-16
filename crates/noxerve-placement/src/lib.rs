@@ -1,6 +1,6 @@
 //! Deterministic, coordinator-free placement.
 //!
-//! Every runtime that holds the same [`ClusterSalt`] and the same [`View`]
+//! Every worker that holds the same [`ClusterSalt`] and the same [`View`]
 //! computes the same answer to "which workers are responsible for this key?"
 //! without sending a single message.
 //!
@@ -28,12 +28,12 @@
 
 pub mod fanout;
 
-/// Identifies a worker across a deployment.
+/// Identifies a worker: derived from its peer ID, unique across a deployment.
 pub type WorkerId = u64;
 
-/// A per-deployment secret salt shared by every runtime.
+/// A group's placement salt, shared by every member.
 ///
-/// Two deployments with different salts place the same keys differently. It is
+/// Two groups with different salts place the same keys differently. It is
 /// not a security boundary.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClusterSalt([u8; 32]);
@@ -71,7 +71,7 @@ impl std::fmt::Debug for ClusterSalt {
 
 /// An agreed membership: which workers exist, as of which epoch.
 ///
-/// Every deterministic computation takes a view as input, so two runtimes
+/// Every deterministic computation takes a view as input, so two workers
 /// that disagree can at least tell that they disagree (different epochs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {

@@ -30,14 +30,14 @@ let owners = place(&salt, &view, b"task", b"13100", 4);   // e.g. [4, 3, 8, 6]
 - **No duplicates.** The `k` members are always distinct.
 - **Minimal movement.** When a member joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`.
 - **Domains.** `domain` separates unrelated uses (which nodes run a service, which workers handle a task, replica sets) so they do not all land on the same members.
-- **Salt.** The deployment seed is turned into a 32-byte salt. Different deployments place differently; the salt is not a secret worth protecting.
+- **Salt.** The group's placement seed is turned into a 32-byte salt. Groups with different seeds place differently; the salt is not a secret worth protecting.
 
 Placement is used at two levels:
 
-1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). Each chosen node starts a worker process for the service (through the node's init service, planned).
-2. **Which workers of a service handle a key**: `place` over the service's workers. Services reach this through `node.place` in [the WIT](../wit/noxerve.wit).
+1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). A service manager's daemon on each chosen node starts a worker process for the service (planned).
+2. **Which workers of a service handle a key**: `place` over the service's workers. Workers reach this through `place` in the runtime library, and hosted components through `group.place` in [the WIT](../wit/noxerve.wit).
 
-This is the default placement mode, `distributed`. A per-host service (planned, `[workers] placement = "per-host"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-core-local-edges).
+This is the default placement mode, `distributed`. A per-node service (planned, `[workers] placement = "per-node"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 ### Why rendezvous hashing
 
@@ -59,7 +59,7 @@ There is no master, no master group and no designated coordinator. Two mechanism
 
 ### Gossip membership
 
-Membership is SWIM-style gossip (Das, Gupta and Motivala, 2002), with refinements from Lifeguard (Dadgar, Phillips and Currey, 2018) and HashiCorp's memberlist. The protocol is built and tested as a state machine in [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs); it is not yet connected to links (planned, below).
+Membership is SWIM-style gossip (Das, Gupta and Motivala, 2002), with refinements from Lifeguard (Dadgar, Phillips and Currey, 2018) and HashiCorp's memberlist. The protocol is built and tested as a state machine in [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs); the runtime library runs it over the links between workers ([protocol.md, section 9.2](protocol.md#92-membership)).
 
 Every worker runs one state machine. Members are identified by their `WorkerId` and carry a link address and a small metadata map. No member has a special role.
 
@@ -105,7 +105,7 @@ sequenceDiagram
     Note over N,O: every worker recomputes placement locally
 ```
 
-**Sans-IO.** The state machine opens no sockets, starts no tasks and reads no clock. The runtime will drive it with `tick(now)` and `receive(now, from, message)`; both return the messages to send and the events (`Joined`, `Suspected`, `Recovered`, `Updated`, `Died`, `Left`, `Refuted`). `next_deadline()` says when to call `tick` next. Random choices come from a seed, so a run is fully determined by its inputs. Messages are serde types encoded as CBOR. **The wire format is provisional**: a protocol specification, with versioning and size limits, will replace it.
+**Sans-IO.** The state machine opens no sockets, starts no tasks and reads no clock. The runtime library drives it with `tick(now)` and `receive(now, from, message)`; both return the messages to send and the events (`Joined`, `Suspected`, `Recovered`, `Updated`, `Died`, `Left`, `Refuted`). `next_deadline()` says when to call `tick` next. Random choices come from a seed, so a run is fully determined by its inputs. Messages are serde types encoded as CBOR. **The wire format is provisional**: a protocol specification, with versioning and size limits, will replace it.
 
 **Simulator results.** The crate includes a deterministic simulated network (seeded latency of 1 to 10 ms, optional loss) that runs whole clusters in one thread, in virtual time. Its tests, each over several seeds, with 50 members:
 
@@ -133,8 +133,6 @@ The simulation takes about 10 to 20 s of wall-clock time at 1000 members. A run 
 
 **Planned.**
 
-- Wiring to links: the runtime drives the state machine and sends its messages over the links of [`noxerve-net`](../crates/noxerve-net), and placement takes its views.
-- Admission: a worker joins only with an admission credential, checked by the member it joins through (see [security.md](security.md)). Today any worker that can reach a member is let in.
 - A written wire protocol replacing the provisional CBOR encoding.
 - Reports from callers that a worker did not answer (see "Failure handling" above) feeding membership as suspicions.
 - Lifeguard's local health awareness, so that a worker whose own links are slow suspects others less readily.
@@ -158,10 +156,9 @@ Placement is predictable by anyone who knows the salt. That is fine when nodes a
 
 Nodes differ. Some have a GPU, more memory or a disk; some are at home and some in a data centre. Placement takes this into account without giving any node or worker a special role.
 
-**A node declares facts**, its profile, in the `[node]` table of its `settings.toml`:
+**A node declares facts**, its profile (planned: the host that runs on it states it; NoXerve does not read it from any file). In the form of a table:
 
 ```toml
-[node]
 weight = 2                    # relative capacity, default 1; 0 = take no placed work
 site = "home"                 # where it is: a home, a rack, a region
 features = ["gpu"]            # what it has
@@ -221,19 +218,19 @@ let site_of = |id| nodes.iter().find(|(n, _)| *n == id).and_then(|(_, p)| p.site
 let ranked = prefer_site(ranked, "home", site_of);
 ```
 
-This is built and tested: `equal_weights_match_plain_rendezvous`, `weights_shift_load_proportionally`, `needs_filter_nodes`, `same_site_first_keeps_order`. The runtime reads `[node]` into a `Profile` (`NodeSettings::profile` in [`noxerve-runtime`](../crates/noxerve-runtime/src/lib.rs)), and the manifest's `[needs]` is parsed by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). Wiring them together happens with the runtime's main loop (milestone 2).
+This is built and tested: `equal_weights_match_plain_rendezvous`, `weights_shift_load_proportionally`, `needs_filter_nodes`, `same_site_first_keeps_order`. The manifest's `[needs]` is parsed by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). Passing node profiles to the runtime library, so that a host can choose nodes with `place_on`, is planned.
 
-### Node profiles
+### Node roles (planned)
 
-Every node runs the same software. What it does follows from its settings:
+What a node does follows from its profile:
 
-| Profile | Runs workers | Holds replicated state | Uses services |
+| Role | Runs workers | Holds replicated state | Uses services |
 |---|---|---|---|
 | **Full** | yes | yes | yes |
-| **Host** | yes | no | yes |
-| **Client** | no | no | yes |
+| **Stateless** | yes | no | yes |
+| **Client only** | no | no | yes |
 
-Placement already honours `weight = 0`: such a node is given no placed workers. Settings that select Full, Host or Client are planned with replicated state. Profiles describe capacity, not authority: no profile gives a node a coordinating role.
+Placement already honours `weight = 0`: such a node is given no placed workers. Selecting a role is planned with node profiles. Profiles describe capacity, not authority: no profile gives a node a coordinating role.
 
 ### Planned: spreading replicas across sites
 

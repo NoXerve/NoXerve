@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" width="640" height="400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-<title>One worker process: the worker, its WIT interfaces, wasmtime with WASI, the NoXerve runtime and its links, on the node&#x27;s operating system.</title>
+<title>One worker process of a hosted service: the component, its WIT interfaces, wasmtime with WASI, the NoXerve runtime library that the host embeds, and its links, on the node&#x27;s operating system.</title>
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker></defs>
 <rect x="10" y="10" width="620" height="316" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
 <text x="320.0" y="34" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">One worker process</text>
@@ -13,7 +13,7 @@
 <text x="320.0" y="175.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">wasmtime + WASI</text>
 <text x="320.0" y="192.0" font-size="11" fill="#303434" text-anchor="middle">sandbox, memory and CPU limits, declared storage only</text>
 <path d="M30,204 h580 v64 h-580 z" fill="#f8c02c"/>
-<text x="320.0" y="233.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">NoXerve runtime</text>
+<text x="320.0" y="233.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">NoXerve runtime library</text>
 <text x="320.0" y="250.0" font-size="11" fill="#303434" text-anchor="middle">peer ID · membership · placement · state · call routing · NoxDataType</text>
 <path d="M30,268 h580 v46 a6,6 0 0 1 -6,6 h-568 a6,6 0 0 1 -6,-6 z" fill="#fc9c18"/>
 <text x="320.0" y="291.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">Links</text>

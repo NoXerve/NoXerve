@@ -24,13 +24,13 @@ The parts below come in this order. A section with nothing to say yet is left ou
 
 - `docs/README.md` is the index: a table of `Document | What it covers`, then anything that applies to all documents (such as principles).
 - Every document starts with `# Title`. A document about something not built yet starts with a line `Status: planned.` and marks planned parts as "(planned)".
-- Terms follow [concepts.md](concepts.md): a **node** is a host; a **worker** is its own process on its own **NoXerve runtime**; a worker has a **peer ID**, and **identity** is for users; **kernel mode** is a service mode, not a user. The word "agent" is retired.
+- Terms follow [concepts.md](concepts.md), each in one meaning: a **node** is a machine; a **worker** is one instance of a service in its own process, which embeds the **runtime library**; a **host** is a program that runs a service's component; a worker has a **peer ID**, and **identity** is for users; **kernel mode** is a mode a host gives a hosted service, not a user. NoXerve itself never runs: the programs that embed it do. Say who acts: the protocol, the runtime library, the program or host, or the service.
 - Public docs state the final design only: what NoXerve is and why it works, never how it was reached (no history, earlier versions, prior-art surveys or sources of inspiration). Published papers may be cited as references. That material lives in the organization's private project.
 - Relative links only between documents of the same repository; absolute GitHub links across repositories.
 
 ## Diagrams
 
-- **Structure** (nodes, worker processes, layers): SVG files in `imgs/`, in the layered style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame; a worker process is one block, edge to edge, with the worker on top and the runtime as its base layer; the operating system is a bar underneath; links are a dashed layer at the bottom.
+- **Structure** (nodes, worker processes, layers): SVG files in `imgs/`, in the layered style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame; a worker process is one block, edge to edge, with the worker on top and the runtime library as its base layer; the operating system is a bar underneath; links are a dashed layer at the bottom.
 - **Behaviour over time** (calls, protocols, updates): Mermaid `sequenceDiagram`.
 - Never ASCII art.
 - Embed SVGs centred, with `width` only: `<p align="center"><img width="…" src="…" alt="…"/></p>`, and always write a real `alt` text.
@@ -39,7 +39,7 @@ The palette comes from the logo:
 
 | Use | Colour |
 |---|---|
-| NoXerve runtime | logo yellow `#f8c02c`, charcoal text |
+| NoXerve runtime library | logo yellow `#f8c02c`, charcoal text |
 | kernel mode, links layer | logo orange `#fc9c18`, charcoal text |
 | operating system | logo charcoal `#303434`, white text |
 | worker | white `#ffffff`, text `#1f2328` |

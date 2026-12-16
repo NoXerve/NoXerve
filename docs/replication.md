@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map` and `register` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Carrying those messages between workers is the runtime's job and is not wired yet; see [roadmap.md](roadmap.md).
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map` and `register` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. The runtime library carries those messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)).
 
 ## Declaring state
 
@@ -56,7 +56,7 @@ A `map` is a delta-state CRDT (conflict-free replicated data type). Any replica 
 
 **Merge.** For each key, the entry with the larger tag wins. Two entries with the same tag come from the same write and are equal; should they ever differ, the larger value wins, so merge stays a total, deterministic rule. Merge is commutative, associative and idempotent, so replicas that have received the same writes hold the same map, whatever the order, duplication or batching of delivery.
 
-**Deltas.** A local `put` or `remove` returns a **delta**: a small map with only the changed entry, which the runtime sends to the other replicas of the set. A delta that is lost is repaired by anti-entropy.
+**Deltas.** A local `put` or `remove` returns a **delta**: a small map with only the changed entry, which the runtime library sends to the other replicas of the set. A delta that is lost is repaired by anti-entropy.
 
 **Anti-entropy.** A replica's keys are split into 64 buckets by a hash of the key. A replica's **digest** holds one 128-bit value per bucket: the XOR of the BLAKE3 hashes of the bucket's entries (key, tag and value), kept up to date on every change. Two replicas exchange digests and send each other the entries of the buckets that differ:
 
@@ -114,7 +114,7 @@ sequenceDiagram
 
 **Epochs and fencing.** Every request carries the client's epoch: the epoch of the membership view it used to find the replica set. A replica remembers the largest epoch it has seen and answers a request with an older one with `Fenced`. The client adopts the newer epoch and repeats the current phase in it. A query phase starts over. A store phase keeps its tag, because some replicas may already hold the value, and storing it under a second tag could make it reappear after a newer write. A tag carries the epoch in which it was made, so a tag made in a later epoch is larger than every tag made in an earlier one.
 
-**Lost messages.** An operation never gives up on its own. When replies are overdue, the runtime calls `resend`, which sends the current phase again to the replicas that have not answered. Replicas handle repeated requests the same way every time. A call's deadline, and failing it with `unavailable`, belong to the runtime.
+**Lost messages.** An operation never gives up on its own. When replies are overdue, the runtime library calls `resend`, which sends the current phase again to the replicas that have not answered. Replicas handle repeated requests the same way every time. A call's deadline, and failing it with `unavailable`, belong to the runtime.
 
 **Failures.** An operation completes as long as a quorum is up and messages eventually get through. With majority quorums that is `f = ⌊(n − 1) / 2⌋` failed replicas: one of three, two of five. With fewer replicas up, operations wait; they never return a wrong value.
 
@@ -174,7 +174,6 @@ Two rules are enforced: writes need a majority (`2w > n`), and reads overlap wri
 
 ## Planned
 
-- **Wiring into the runtime:** carrying `map` and `register` messages between workers, timers for `resend`, deadlines, and anti-entropy scheduling over the replica set.
 - **Rung 4, leaderless consensus,** for `lock` and `queue`. A leaderless protocol (EPaxos or CASPaxos are candidates) lets any replica propose. A replica that recently succeeded may skip a round as a speed-up, but no replica is required. Every lock grant carries a fencing token: an epoch that increases with each grant. A resource refuses a request whose token is older than one it has already seen, so a holder that was paused and lost its lock cannot act on it.
 - **`counter` and `set`,** coordination-free like `map`.
 - **Moving a register to a new replica set** when the view changes, with its value carried over; today a register's replica set is fixed and the epoch only fences clients.
