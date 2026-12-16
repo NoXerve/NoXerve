@@ -1682,22 +1682,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "noxerve-example-host-wasm"
+name = "noxerve-example-hold"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
- "noxerve-pkg",
- "noxerve-placement",
  "noxerve-runtime",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
-name = "noxerve-example-lease"
+name = "noxerve-example-host-wasm"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "noxerve-pkg",
+ "noxerve-placement",
  "noxerve-runtime",
  "tempfile",
  "tokio",

@@ -2,16 +2,17 @@
 //! state machines of `noxerve-replication`, not a second description of
 //! them:
 //!
-//! - [`lease_model`]: a Stateright model of the lease. It explores every
+//! - [`hold_model`]: a Stateright model of the hold. It explores every
 //!   interleaving of a small configuration (three voters, two candidates, a
-//!   few ticks of true time) over a network that loses, duplicates and
-//!   reorders messages, with drifting clocks and crashes, and checks safety
-//!   and liveness properties.
-//! - [`bus`]: a seeded simulation bus. One seed drives lease voters and
+//!   few rounds) over a network that loses, duplicates and reorders
+//!   messages, with stalled rounds, crashes and wrong membership verdicts,
+//!   and checks safety and liveness properties.
+//! - [`bus`]: a seeded simulation bus. One seed drives hold voters and
 //!   candidates and register replicas and clients through long runs with
-//!   loss, duplication, delay, partitions, crashes, skewed clocks and
-//!   process pauses, then heals the faults and requires progress. The same
-//!   seed always gives the same event log.
+//!   loss, duplication, delay, partitions, crashes, process pauses, members
+//!   that run their rounds at any pace, and wrong membership verdicts, then
+//!   heals the faults and requires progress. The same seed always gives the
+//!   same event log.
 //!
 //! - [`epoch_model`]: a Stateright model of the epoch counter. It explores
 //!   every interleaving of three replicas and two clients over a network
@@ -25,11 +26,11 @@
 
 pub mod bus;
 pub mod epoch_model;
-pub mod lease_model;
+pub mod hold_model;
 pub mod linearizable;
 
 use noxerve_placement::WorkerId;
-use noxerve_replication::lease::{Instant, LeaseReply, LeaseRequest, LeaseVoter, Refusal};
+use noxerve_replication::hold::{HoldReply, HoldRequest, HoldVoter, Refusal};
 
 /// A bug planted in the checks' adapters, to show that the checks find it.
 /// The protocol's code is never changed.
@@ -38,45 +39,51 @@ pub enum Mutant {
     /// No planted bug: the protocol as it is.
     #[default]
     None,
-    /// A voter refuses a renewal under a token it never voted for (it
-    /// missed the grant), and the holder stops at once on any refused
-    /// renewal. The lease is then lost with nothing failed.
+    /// A voter refuses a confirm under a token it never granted (it missed
+    /// the grant), and the holder stops at once on any refused confirm. The
+    /// hold is then lost with nothing failed.
     MissedGrant,
+    /// A voter answers a grant before it stores it, and the write is lost:
+    /// the voter grants the same epoch again.
+    AnswerBeforeStore,
 }
 
-/// Hands `request` from candidate `from` to `voter` at `now`, with the
-/// planted bug `mutant`, and returns the reply.
+/// Hands `request` from candidate `from` to `voter`, with the planted bug
+/// `mutant`, and returns the reply. The voter stores what it decides at
+/// once, as a voter whose storage never fails.
 pub fn answer(
     mutant: Mutant,
-    voter: &mut LeaseVoter,
+    voter: &mut HoldVoter,
     from: WorkerId,
-    request: LeaseRequest,
-    now: Instant,
-) -> LeaseReply {
-    let LeaseRequest::Renew { round, token, .. } = request else {
-        return voter.handle(from, request, now);
-    };
-    if mutant == Mutant::None {
-        return voter.handle(from, request, now);
-    }
-    let durable = voter.durable();
-    let reply = if durable.holder == Some(from) && durable.highest == token {
-        voter.handle(from, request, now)
-    } else {
-        LeaseReply::Refused {
-            round,
-            refusal: Refusal::Superseded,
-            highest: durable.highest,
+    request: &HoldRequest,
+) -> HoldReply {
+    match (mutant, request) {
+        (Mutant::None, _) => voter.handle(from, request),
+        (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => voter.vote(from, request).reply,
+        (Mutant::MissedGrant, &HoldRequest::Confirm { round, token, .. }) => {
+            let durable = voter.durable();
+            let of_record =
+                durable.highest == token && durable.holder.is_some_and(|h| h.worker == from);
+            let reply = if of_record {
+                voter.handle(from, request)
+            } else {
+                HoldReply::Refused {
+                    round,
+                    refusal: Refusal::Superseded,
+                    highest: durable.highest,
+                }
+            };
+            // A refusal the holder stops at at once, whatever the reason: a
+            // version newer than any the holder can have.
+            match reply {
+                HoldReply::Refused { round, highest, .. } => HoldReply::Refused {
+                    round,
+                    refusal: Refusal::Behind { version: u64::MAX },
+                    highest,
+                },
+                reply => reply,
+            }
         }
-    };
-    // A refusal the holder stops at at once, whatever the reason: a
-    // version newer than any the holder can have.
-    match reply {
-        LeaseReply::Refused { round, highest, .. } => LeaseReply::Refused {
-            round,
-            refusal: Refusal::Behind { version: u64::MAX },
-            highest,
-        },
-        reply => reply,
+        _ => voter.handle(from, request),
     }
 }

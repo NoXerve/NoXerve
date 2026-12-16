@@ -19,8 +19,8 @@
 //! * [`host`]: the wasmtime engine that hosts components;
 //! * [`blob`]: declared `blob` objects, content-addressed and replicated
 //!   in chunks;
-//! * [`lease`]: declared leases, fenced and held by a majority of voters;
-//! * [`lend`]: leases that a worker holds for the clients on its node;
+//! * [`hold`]: declared holds, fenced and held by a majority of voters;
+//! * [`lend`]: holds that a worker holds for the clients on its node;
 //! * [`watch`]: the changes to a declared `map`, as a stream with a cursor
 //!   that any replica can serve;
 //! * [`packages`]: a content-addressed store of `.nox` packages, for hosts
@@ -69,10 +69,10 @@ pub mod blob;
 mod callables;
 pub mod client;
 pub mod credentials;
+pub mod hold;
 pub mod host;
 mod incarnation;
 pub mod kernel;
-pub mod lease;
 pub mod lend;
 pub mod manage;
 mod mesh;
@@ -89,8 +89,8 @@ pub mod worker;
 pub use blob::{Blob, BlobOptions, BlobReader};
 pub use callables::CallableRef;
 pub use credentials::{Caller, Credentials};
-pub use lease::{
-    Lease, LeaseError, LeaseEvent, LeaseOptions, Refusal, SinkFence, SinkRefusal, Token,
+pub use hold::{
+    Hold, HoldError, HoldEvent, HoldOptions, LostReason, Refusal, SinkFence, SinkRefusal, Token,
 };
 pub use mesh::relay::RelayLimits;
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};

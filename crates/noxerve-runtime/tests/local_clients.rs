@@ -1,21 +1,21 @@
 //! Clients on the worker's node, over a Unix socket: the worker learns who
-//! they are from the kernel, admits them by it, and lends them a lease
+//! they are from the kernel, admits them by it, and lends them a hold
 //! that follows their connection.
 #![cfg(unix)]
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use noxerve_runtime::client::{
-    Client, ClientError, Connect, FailureKind, LeaseToken, LocalLeaseAnswer, LocalLeaseNews,
-    LocalLeaseOp, RefusedReason,
+    Client, ClientError, Connect, FailureKind, HoldToken, LocalHoldAnswer, LocalHoldNews,
+    LocalHoldOp, RefusedReason,
 };
-use noxerve_runtime::{Decision, Functions, LeaseOptions, LocalPeer, Reply, Value, Worker};
+use noxerve_runtime::{Decision, Functions, HoldOptions, LocalPeer, Reply, Value, Worker};
 
 const SERVICE: &str = "org.example.local";
-const LEASE: &str = "leader";
+const HOLD: &str = "leader";
 
 /// The effective user id of this process: the owner of a directory it
 /// creates.
@@ -109,35 +109,35 @@ async fn a_non_matching_uid_is_refused() {
     worker.shutdown().await;
 }
 
-fn held(answer: LocalLeaseAnswer) -> (LeaseToken, Duration) {
+fn held(answer: LocalHoldAnswer) -> HoldToken {
     match answer {
-        LocalLeaseAnswer::Held {
-            token,
-            remaining_us,
-        } => (token, Duration::from_micros(remaining_us)),
+        LocalHoldAnswer::Held { token } => token,
         other => panic!("not held: {other:?}"),
     }
 }
 
-fn key(t: LeaseToken) -> (u64, u64) {
+fn key(t: HoldToken) -> (u64, u64) {
     (t.epoch, t.sequence)
 }
 
-const ACQUIRE: LocalLeaseOp = LocalLeaseOp::Acquire { wait_ms: 10_000 };
+const ACQUIRE: LocalHoldOp = LocalHoldOp::Acquire;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lent_lease_follows_its_client() {
+async fn a_lent_hold_follows_its_client() {
     let dir = tempfile::tempdir().unwrap();
-    let options = LeaseOptions::new()
-        .length(Duration::from_millis(1_000))
-        .margin(Duration::from_millis(100));
+    // A lessee that asks nothing for 10 of the worker's rounds loses the
+    // hold.
+    let options = HoldOptions::new()
+        .pace(Duration::from_millis(20))
+        .confirm_every(5)
+        .stop_after(10);
     let worker = Worker::builder(SERVICE)
         .admit_any()
         .listen(socket(dir.path()))
         .listen("quic://127.0.0.1:0")
         .data_dir(dir.path().join("data"))
-        .lease_with(LEASE, options)
-        .lend(LEASE)
+        .hold_with(HOLD, options)
+        .lend(HOLD)
         .start()
         .await
         .unwrap();
@@ -145,7 +145,7 @@ async fn a_lent_lease_follows_its_client() {
 
     // A client over QUIC has no local identity, and may not hold it.
     let mut remote = connect(&worker.addrs()[1]).await;
-    match remote.lease(LEASE, ACQUIRE).await {
+    match remote.hold(HOLD, ACQUIRE).await {
         Err(ClientError::Failed(f)) => assert_eq!(f.kind, FailureKind::Denied),
         other => panic!("{other:?}"),
     }
@@ -154,18 +154,19 @@ async fn a_lent_lease_follows_its_client() {
     // A watcher hears who holds it.
     let mut watcher = connect(&addr).await;
     assert_eq!(
-        watcher.lease(LEASE, LocalLeaseOp::Watch).await.unwrap(),
-        LocalLeaseAnswer::Done
+        watcher.hold(HOLD, LocalHoldOp::Watch).await.unwrap(),
+        LocalHoldAnswer::Done
     );
 
-    // A holds it; the deadline it is told is within the holder's.
+    // A holds it, and a majority of the voters confirms its token.
     let mut a = connect(&addr).await;
-    let (t1, remaining) = held(a.lease(LEASE, ACQUIRE).await.unwrap());
-    assert!(remaining > Duration::ZERO && remaining <= Duration::from_millis(900));
-    let event = watcher.lease_event().await.unwrap();
+    let t1 = held(a.hold(HOLD, ACQUIRE).await.unwrap());
+    assert_eq!(t1.sequence, 0);
+    assert_eq!(held(a.hold(HOLD, LocalHoldOp::Confirm).await.unwrap()), t1);
+    let event = watcher.hold_event().await.unwrap();
     assert_eq!(
         event.event,
-        LocalLeaseNews::Holder {
+        LocalHoldNews::Holder {
             worker: worker.id(),
             token: t1
         }
@@ -174,78 +175,68 @@ async fn a_lent_lease_follows_its_client() {
     // B waits while A holds it and keeps asking.
     let mut b = connect(&addr).await;
     assert_eq!(
-        b.lease(LEASE, LocalLeaseOp::Watch).await.unwrap(),
-        LocalLeaseAnswer::Done
+        b.hold(HOLD, LocalHoldOp::Watch).await.unwrap(),
+        LocalHoldAnswer::Done
     );
     assert_eq!(
-        b.lease(LEASE, LocalLeaseOp::Held).await.unwrap(),
-        LocalLeaseAnswer::NotHeld
+        b.hold(HOLD, LocalHoldOp::Held).await.unwrap(),
+        LocalHoldAnswer::NotHeld
     );
     let waiting = tokio::spawn(async move {
-        let answer = b.lease(LEASE, ACQUIRE).await;
-        (b, answer, Instant::now())
+        let answer = b.hold(HOLD, ACQUIRE).await;
+        (b, answer)
     });
-    for _ in 0..10 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let (t, _) = held(a.lease(LEASE, LocalLeaseOp::Held).await.unwrap());
-        assert_eq!(t, t1);
+    // A asks after each round of the worker, for many rounds.
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(held(a.hold(HOLD, LocalHoldOp::Held).await.unwrap()), t1);
     }
-    assert!(!waiting.is_finished(), "B got the lease while A held it");
-    match a.lease(LEASE, LocalLeaseOp::Holder).await.unwrap() {
-        LocalLeaseAnswer::Holder(Some(h)) => {
+    assert!(!waiting.is_finished(), "B got the hold while A held it");
+    match a.hold(HOLD, LocalHoldOp::Holder).await.unwrap() {
+        LocalHoldAnswer::Holder(Some(h)) => {
             assert_eq!((h.worker, h.token, h.yours), (worker.id(), t1, true));
         }
         other => panic!("{other:?}"),
     }
 
     // A's connection closes: the worker releases at once, and B holds it
-    // under a larger token.
-    let closed = Instant::now();
+    // under a newer epoch.
     a.close().await;
-    let (mut b, answer, at) = waiting.await.unwrap();
-    let (t2, _) = held(answer.unwrap());
+    let (mut b, answer) = waiting.await.unwrap();
+    let t2 = held(answer.unwrap());
     assert!(key(t2) > key(t1), "{t2:?} after {t1:?}");
-    assert!(
-        at - closed < Duration::from_secs(3),
-        "B waited {:?}",
-        at - closed
-    );
-    let held_event = b.lease_event().await.unwrap();
-    assert_eq!(held_event.event, LocalLeaseNews::Held(t2));
+    let held_event = b.hold_event().await.unwrap();
+    assert_eq!(held_event.event, LocalHoldNews::Held(t2));
 
-    // B stops asking: the worker releases the lease when the deadline it
-    // last told B runs out, and C gets it.
+    // B stops asking: once 10 of the worker's rounds pass without a
+    // question from B, the worker releases the hold, and C gets it.
     let mut c = connect(&addr).await;
-    let (t3, _) = held(c.lease(LEASE, ACQUIRE).await.unwrap());
+    let t3 = held(c.hold(HOLD, ACQUIRE).await.unwrap());
     assert!(key(t3) > key(t2), "{t3:?} after {t2:?}");
-    let lost = b.lease_event().await.unwrap();
-    assert_eq!(lost.event, LocalLeaseNews::Lost(t2));
+    let lost = b.hold_event().await.unwrap();
+    assert_eq!(lost.event, LocalHoldNews::Lost(t2));
     assert_eq!(
-        b.lease(LEASE, LocalLeaseOp::Held).await.unwrap(),
-        LocalLeaseAnswer::NotHeld
+        b.hold(HOLD, LocalHoldOp::Held).await.unwrap(),
+        LocalHoldAnswer::NotHeld
     );
     assert_eq!(
-        b.lease(LEASE, LocalLeaseOp::Release).await.unwrap(),
-        LocalLeaseAnswer::NotHeld
+        b.hold(HOLD, LocalHoldOp::Release).await.unwrap(),
+        LocalHoldAnswer::NotHeld
     );
 
     // C releases it; then nobody holds it.
     assert_eq!(
-        c.lease(LEASE, LocalLeaseOp::Release).await.unwrap(),
-        LocalLeaseAnswer::Done
+        c.hold(HOLD, LocalHoldOp::Release).await.unwrap(),
+        LocalHoldAnswer::Done
     );
     assert_eq!(
-        c.lease(LEASE, LocalLeaseOp::Held).await.unwrap(),
-        LocalLeaseAnswer::NotHeld
+        c.hold(HOLD, LocalHoldOp::Held).await.unwrap(),
+        LocalHoldAnswer::NotHeld
     );
-    assert!(worker.lease(LEASE).unwrap().held().is_none());
+    assert!(worker.hold(HOLD).unwrap().held().is_none());
 
-    // Without waiting, a free lease is granted at once.
-    let (t4, _) = held(
-        c.lease(LEASE, LocalLeaseOp::Acquire { wait_ms: 0 })
-            .await
-            .unwrap(),
-    );
+    // One attempt: a free hold is granted at once.
+    let t4 = held(c.hold(HOLD, LocalHoldOp::Try).await.unwrap());
     assert!(key(t4) > key(t3));
     c.close().await;
     b.close().await;

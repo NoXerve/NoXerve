@@ -4,37 +4,31 @@
 //! a time: write to an outside database, drive a device. Workers crash,
 //! are cut off, and come back.
 //!
-//! **Property.** At most one acting leader. Every effect of a leader
-//! reaches the outside world through a sink, and the sink takes effects in
-//! the order of the leaders' terms: once it has taken an effect of one
-//! term, it takes none of an earlier term, and every term belongs to one
-//! worker. After a fault heals, some worker leads again.
+//! **Property.** One leader per term, and the sink takes effects in the
+//! order of the terms: once it has taken an effect of one term, it takes
+//! none of an earlier term, and every term belongs to one worker. After a
+//! fault heals, some worker leads again.
 //!
-//! **Solution.** A declared `lease`. A worker that holds it acts under its
-//! fencing token, and every effect carries the token; the sink keeps a
+//! **Solution.** A declared `hold`. A worker that holds it acts under its
+//! epoch, and every effect carries the epoch; the sink keeps a
 //! [`SinkFence`]. No worker is special: every worker contends, and the
-//! voters, a majority of a pinned set, grant the lease to one at a time.
+//! voters, a majority of a pinned set, grant each epoch to one worker. A
+//! leader that is cut off may still believe it leads after the others
+//! granted a newer epoch; the sink refuses its effects from then on.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use noxerve_runtime::{
-    Lease, LeaseError, LeaseOptions, SinkFence, SinkRefusal, Token, Worker, WorkerBuilder, WorkerId,
+    Hold, HoldError, HoldOptions, SinkFence, SinkRefusal, Token, Worker, WorkerBuilder, WorkerId,
 };
 
-/// The lease's name.
-pub const LEASE: &str = "leader";
+/// The hold's name.
+pub const HOLD: &str = "leader";
 
-/// Declares the lease. Every worker declares it with the same options.
+/// Declares the hold. Every worker declares it with the same options.
 /// Voters need a data directory: a worker without one does not vote.
 pub fn declare(b: WorkerBuilder) -> WorkerBuilder {
-    b.lease_with(
-        LEASE,
-        LeaseOptions::new()
-            .length(Duration::from_millis(1000))
-            .margin(Duration::from_millis(100))
-            .voters(3),
-    )
+    b.hold_with(HOLD, HoldOptions::new().voters(3))
 }
 
 /// An effect, as the sink took it.
@@ -83,7 +77,7 @@ impl Sink {
 /// A worker's part in the election.
 #[derive(Clone)]
 pub struct Leader {
-    lease: Lease,
+    hold: Hold,
     me: WorkerId,
     sink: Arc<Mutex<Sink>>,
 }
@@ -92,27 +86,23 @@ impl Leader {
     /// This worker's part, writing to `sink`.
     pub fn new(worker: &Worker, sink: Arc<Mutex<Sink>>) -> Leader {
         Leader {
-            lease: worker.lease(LEASE).expect("the lease is declared"),
+            hold: worker.hold(HOLD).expect("the hold is declared"),
             me: worker.id(),
             sink,
         }
     }
 
-    /// Contends until this worker leads, and returns its token. A worker
-    /// that loses the lease contends again by itself.
-    pub async fn campaign(&self) -> Result<Token, LeaseError> {
-        loop {
-            match self.lease.acquire().await {
-                Err(LeaseError::Timeout) => continue,
-                other => return other,
-            }
-        }
+    /// Contends until this worker leads, and returns its epoch. A worker
+    /// that loses the hold contends again by itself.
+    pub async fn campaign(&self) -> Result<Token, HoldError> {
+        self.hold.acquire().await
     }
 
-    /// Does `job` if this worker leads: the effect carries the token it
-    /// leads under. `None` if it does not lead.
+    /// Does `job` if this worker believes it leads: the effect carries the
+    /// epoch it leads under, and the sink decides. `None` if it does not
+    /// lead.
     pub fn act(&self, job: u64) -> Option<Result<(), SinkRefusal>> {
-        let token = self.lease.held()?;
+        let token = self.hold.held()?;
         Some(self.sink.lock().expect("sink lock").write(Effect {
             token,
             by: self.me,
@@ -120,9 +110,9 @@ impl Leader {
         }))
     }
 
-    /// The lease, to watch or release it.
-    pub fn lease(&self) -> &Lease {
-        &self.lease
+    /// The hold, to watch or release it.
+    pub fn hold(&self) -> &Hold {
+        &self.hold
     }
 }
 

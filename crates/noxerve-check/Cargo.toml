@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-check"
-description = "Protocol checks for NoXerve: a Stateright model of the lease and a seeded simulation bus, both over the real state machines"
+description = "Protocol checks for NoXerve: a Stateright model of the hold and a seeded simulation bus, both over the real state machines"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

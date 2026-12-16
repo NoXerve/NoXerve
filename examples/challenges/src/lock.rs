@@ -2,34 +2,35 @@
 //!
 //! **Problem.** Workers take turns at a shared resource, such as a file in
 //! shared storage, under a lock. The classic bug: a holder pauses (a long
-//! garbage collection, a stalled disk, a frozen virtual machine), its lock
-//! runs out, another worker takes the lock and writes, and then the first
-//! holder wakes up and writes too, sure that it still holds the lock.
+//! garbage collection, a stalled disk, a frozen virtual machine), the
+//! others give up on it, another worker takes the lock and writes, and then
+//! the first holder wakes up and writes too, sure that it still holds the
+//! lock.
 //!
 //! **Property.** Storage never takes a write from a holder whose lock was
 //! superseded, however long the holder paused.
 //!
-//! **Solution.** The lock is a `lease`; taking it returns a fencing token,
-//! and every write carries the token. Storage refuses a token older than
-//! the newest it has seen. Two kinds of storage are shown:
+//! **Solution.** The lock is a `hold`; taking it returns an epoch, and
+//! every write carries it. The voters grant a newer epoch only once the
+//! holder released it or membership declared the holder dead. Storage
+//! refuses an epoch older than the newest it has seen. Two kinds of storage
+//! are shown:
 //!
 //! - outside the group, storage keeps a [`SinkFence`];
-//! - inside the group, a `register` keeps the token next to the value, and
-//!   a write is a compare-and-set that refuses an older token
+//! - inside the group, a `register` keeps the epoch next to the value, and
+//!   a write is a compare-and-set that refuses an older epoch
 //!   ([`fenced_put`]).
 //!
 //! [`Unfenced`] is the storage that has the bug.
 
-use std::time::Duration;
-
 use noxerve_runtime::{
-    Failure, FailureKind, Lease, LeaseError, LeaseOptions, Reply, SinkFence, SinkRefusal, Store,
-    Swap, Token, Value, Worker, WorkerBuilder,
+    Failure, FailureKind, Hold, HoldError, HoldOptions, Reply, SinkFence, SinkRefusal, Store, Swap,
+    Token, Value, Worker, WorkerBuilder,
 };
 
 use crate::values::{field, int, record, text};
 
-/// The lease used as the lock.
+/// The hold used as the lock.
 pub const LOCK: &str = "lock";
 
 /// The register that holds the fenced value inside the group.
@@ -37,25 +38,19 @@ pub const FILES: &str = "files";
 
 /// Declares the lock and the register.
 pub fn declare(b: WorkerBuilder) -> WorkerBuilder {
-    b.lease_with(
-        LOCK,
-        LeaseOptions::new()
-            .length(Duration::from_millis(1000))
-            .margin(Duration::from_millis(100))
-            .voters(3),
-    )
-    .register(FILES)
+    b.hold_with(LOCK, HoldOptions::new().voters(3))
+        .register(FILES)
 }
 
 /// The lock, on one worker.
 pub struct Lock {
-    lease: Lease,
+    hold: Hold,
 }
 
-/// Proof of holding the lock when it was taken: the token to write with.
+/// Proof of holding the lock when it was taken: the epoch to write with.
 #[derive(Clone, Copy, Debug)]
 pub struct Guard {
-    /// The fencing token.
+    /// The epoch of the lock.
     pub token: Token,
 }
 
@@ -63,24 +58,19 @@ impl Lock {
     /// The lock on `worker`.
     pub fn new(worker: &Worker) -> Lock {
         Lock {
-            lease: worker.lease(LOCK).expect("the lock is declared"),
+            hold: worker.hold(LOCK).expect("the lock is declared"),
         }
     }
 
     /// Waits until this worker holds the lock.
-    pub async fn lock(&self) -> Result<Guard, LeaseError> {
-        loop {
-            match self.lease.acquire().await {
-                Ok(token) => return Ok(Guard { token }),
-                Err(LeaseError::Timeout) => continue,
-                Err(e) => return Err(e),
-            }
-        }
+    pub async fn lock(&self) -> Result<Guard, HoldError> {
+        let token = self.hold.acquire().await?;
+        Ok(Guard { token })
     }
 
     /// Gives the lock up at once, for the next worker.
-    pub async fn unlock(&self) -> Result<(), LeaseError> {
-        self.lease.release().await
+    pub async fn unlock(&self) -> Result<(), HoldError> {
+        self.hold.release().await
     }
 }
 
@@ -98,7 +88,7 @@ impl Unfenced {
     }
 }
 
-/// Storage outside the group that refuses older tokens.
+/// Storage outside the group that refuses older epochs.
 #[derive(Debug, Default)]
 pub struct Fenced {
     fence: SinkFence<(Token, String)>,
@@ -107,7 +97,7 @@ pub struct Fenced {
 }
 
 impl Fenced {
-    /// Writes under `guard`, unless a newer token has written.
+    /// Writes under `guard`, unless a newer epoch has written.
     pub fn write(&mut self, guard: Guard, contents: &str) -> Result<(), SinkRefusal> {
         self.fence
             .accept(guard.token, (guard.token, contents.to_string()))?;
@@ -134,9 +124,9 @@ fn token_of(v: &Value) -> Result<Token, Failure> {
 }
 
 /// Writes `contents` to `key` of the register under `guard`, unless a
-/// newer token has written there: a compare-and-set from the value read,
+/// newer epoch has written there: a compare-and-set from the value read,
 /// repeated while other writers change it. Fails with `denied` for an older
-/// token.
+/// epoch.
 pub async fn fenced_put(
     files: &Store,
     key: &[u8],

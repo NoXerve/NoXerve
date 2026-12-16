@@ -50,8 +50,8 @@ pub enum StateKind {
     Map,
     /// Linearizable reads and writes of one value ([`crate::register`]).
     Register,
-    /// At most one holder at a time, fenced by tokens ([`crate::lease`]).
-    Lease,
+    /// At most one holder at a time, fenced by epochs ([`crate::hold`]).
+    Hold,
     /// One append-only log per writer, folded in one order
     /// ([`crate::log`]).
     Log,
@@ -72,7 +72,7 @@ impl StateKind {
     pub const ALL: [StateKind; 9] = [
         StateKind::Map,
         StateKind::Register,
-        StateKind::Lease,
+        StateKind::Hold,
         StateKind::Log,
         StateKind::Blob,
         StateKind::Counter,
@@ -89,7 +89,7 @@ impl StateKind {
             | StateKind::Blob
             | StateKind::Counter
             | StateKind::Set => Rung::CoordinationFree,
-            StateKind::Register | StateKind::Lease => Rung::LeaderlessQuorum,
+            StateKind::Register | StateKind::Hold => Rung::LeaderlessQuorum,
             StateKind::Lock | StateKind::Queue => Rung::LeaderlessConsensus,
         }
     }
@@ -100,7 +100,7 @@ impl StateKind {
             self,
             StateKind::Map
                 | StateKind::Register
-                | StateKind::Lease
+                | StateKind::Hold
                 | StateKind::Log
                 | StateKind::Blob
         )
@@ -111,7 +111,7 @@ impl StateKind {
         match self {
             StateKind::Map => "map",
             StateKind::Register => "register",
-            StateKind::Lease => "lease",
+            StateKind::Hold => "hold",
             StateKind::Log => "log",
             StateKind::Blob => "blob",
             StateKind::Counter => "counter",
@@ -136,10 +136,10 @@ mod tests {
         assert_eq!(StateKind::Map.rung(), Rung::CoordinationFree);
         assert_eq!(StateKind::Register.rung(), Rung::LeaderlessQuorum);
         assert_eq!(StateKind::Lock.rung().level(), 4);
-        assert_eq!(StateKind::Lease.rung(), Rung::LeaderlessQuorum);
+        assert_eq!(StateKind::Hold.rung(), Rung::LeaderlessQuorum);
         assert_eq!(StateKind::Log.rung(), Rung::CoordinationFree);
-        assert!(StateKind::Lease.is_built() && StateKind::Log.is_built());
-        assert_eq!(StateKind::from_name("lease"), Some(StateKind::Lease));
+        assert!(StateKind::Hold.is_built() && StateKind::Log.is_built());
+        assert_eq!(StateKind::from_name("hold"), Some(StateKind::Hold));
         assert_eq!(StateKind::from_name("log"), Some(StateKind::Log));
         assert_eq!(StateKind::from_name("blob"), Some(StateKind::Blob));
         assert_eq!(StateKind::Blob.rung(), Rung::CoordinationFree);

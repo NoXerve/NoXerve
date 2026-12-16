@@ -6,7 +6,7 @@ This document lists what the runtime library needs from the node and the program
 
 | Need | Why | Notes |
 |---|---|---|
-| A clock | timeouts, probe intervals, leases | A local monotonic clock. Not a synchronized wall clock. |
+| A clock | timeouts, probe intervals | A local monotonic clock. Not a synchronized wall clock. |
 | Randomness | probe targets, retry jitter, keys | A cryptographic source. |
 | A task executor | run many calls and timers at once | Any async executor; threads are not required. |
 | Frames to a neighbour | everything between workers | Send and receive bounded byte frames over some link. |

@@ -38,15 +38,15 @@ class CallFailed(NoxerveError):
         self.message = message
 
 
-class LeaseError(NoxerveError):
-    """A lease operation failed."""
+class HoldError(NoxerveError):
+    """A hold operation failed."""
 
 
-class LeaseTimeout(LeaseError):
-    """The lease was not granted within the wait."""
+class HoldTimeout(HoldError):
+    """The hold was not granted within the wait the caller gave."""
 
 
-class LeaseRefused(LeaseError):
+class HoldRefused(HoldError):
     """The voters refused the attempt; `refusal` says why."""
 
     def __init__(self, refusal):
@@ -54,5 +54,5 @@ class LeaseRefused(LeaseError):
         self.refusal = refusal
 
 
-class NotHeld(LeaseError):
-    """This client does not hold the lease."""
+class NotHeld(HoldError):
+    """This client does not have the hold."""

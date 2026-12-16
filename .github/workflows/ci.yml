@@ -94,22 +94,22 @@ jobs:
       - name: Tests
         run: >
           cargo test --workspace --locked
-          --exclude noxerve-example-pair --exclude noxerve-example-lease
+          --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
       # The examples' tests start the example programs as separate
       # processes, pair them over QUIC and drive them with the client
-      # library: two native workers, three that contend for a lease while
+      # library: two workers, three that contend for a hold while
       # the holder is killed, then three hosts of the hello component.
       #
       # These steps run even when an earlier one failed, so that one failure
       # does not hide the others' results.
       - name: End-to-end tests of the examples
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p noxerve-example-pair -p noxerve-example-lease -p noxerve-example-host-wasm
+        run: cargo test --locked -p noxerve-example-pair -p noxerve-example-hold -p noxerve-example-host-wasm
         timeout-minutes: 10
       # The Python client library: the protocol's vectors, then three
-      # workers of examples/local that Python processes call and hold a
-      # lease through over Unix sockets. Not on Windows, which has no Unix
+      # workers of examples/local that Python processes call and take a
+      # hold through over Unix sockets. Not on Windows, which has no Unix
       # sockets for the runtime library. 3.10 is the oldest Python it
       # supports.
       - uses: actions/setup-python@v5
@@ -157,7 +157,7 @@ jobs:
       - name: Tests
         run: >
           cargo test --workspace --locked
-          --exclude noxerve-example-pair --exclude noxerve-example-lease
+          --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
 
   # Line coverage of the workspace's tests, on pushes to master and on
@@ -184,7 +184,7 @@ jobs:
       - name: Tests under coverage
         run: >
           cargo llvm-cov --no-report --workspace --locked
-          --exclude noxerve-example-pair --exclude noxerve-example-lease
+          --exclude noxerve-example-pair --exclude noxerve-example-hold
           --exclude noxerve-example-host-wasm
       - name: Report
         env:
