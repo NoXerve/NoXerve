@@ -138,6 +138,9 @@ pub enum Error {
     /// A manifest that does not hash to the blob id it was given for.
     #[error("the manifest does not match the blob id")]
     ManifestMismatch,
+    /// Text that is not a blob id: 64 hexadecimal digits.
+    #[error("a blob id is 64 hexadecimal digits")]
+    BadBlobId,
     /// A chunk size of 0 or above the largest allowed.
     #[error("chunk size {size}: need 1 to {max} bytes")]
     ChunkSize {

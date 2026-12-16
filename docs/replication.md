@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map`, `register` and `lease` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's and register replica's durable state; carrying `log` and `blob` messages is planned.
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map`, `register`, `lease` and `blob` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's and register replica's durable state and each worker's blobs; carrying `log` messages is planned.
 
 ## Declaring state
 
@@ -13,6 +13,10 @@ key = "room-id"     # optional: entries with the same key land on the same worke
 
 [state.config]
 kind = "register"
+
+[state.files]
+kind = "blob"
+replicas = 3        # optional, for a blob only: workers that keep each blob; default [workers].replicas
 ```
 
 In code, a worker opens the object by name (`store.open("visitors")` in the `state` interface of [the WIT](../wit/noxerve.wit)) and uses `get`, `put` and `remove`. Values are NoxDataType payloads, so they may contain callables. Replication treats keys and values as opaque bytes.
@@ -23,7 +27,7 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 |---|---|---|---|---|
 | `map` | 2: coordination-free | each entry converges; last writer wins per key | `n − 1` (one live replica is enough) | built (replica state machine) |
 | `log` | 2: coordination-free | each writer's log converges; every replica folds the logs in the same order | `n − 1` | built (replica state machine) |
-| `blob` | 2: coordination-free | immutable and addressed by content, so replicas only differ in what they hold | `n − 1` (one replica that holds it) | built (store state machine) |
+| `blob` | 2: coordination-free | immutable and addressed by content, so replicas only differ in what they hold | `n − 1` (one replica that holds it) | built (store state machine), run by the runtime library |
 | `register` | 3: leaderless quorum (compare-and-set: 4) | linearizable reads, writes and compare-and-sets | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
 | `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
@@ -31,7 +35,7 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | `lock` | 4: leaderless consensus | mutual exclusion with fencing tokens | `⌊(n − 1) / 2⌋` | planned |
 | `queue` | 4: leaderless consensus | one agreed FIFO order | `⌊(n − 1) / 2⌋` | planned |
 
-The manifest parser accepts `map`, `register`, `counter`, `set`, `lock` and `queue` today; `log` and `lease` are not yet accepted there. The WIT has one `store` resource, used by `map` and `register`; the other kinds will get resources of their own.
+The manifest parser accepts `map`, `register`, `blob`, `counter`, `set`, `lock` and `queue` today; `log` and `lease` are not yet accepted there. The WIT has one `store` resource, used by `map` and `register`; the other kinds will get resources of their own.
 
 The table is also in code, in the `ladder` module:
 
@@ -197,7 +201,75 @@ Messages (`BlobMessage`):
 | `Item` | hash, bytes | none |
 | `Missing` | hash | none |
 
+### Running blobs between workers
+
+Code: [`blob`](../crates/noxerve-runtime/src/blob.rs) in the runtime library.
+
+A program declares a `blob` object with `Worker::builder(..).blob(name)`, or `blob_with(name, options)` to set the number of replicas, the chunk size, the grace period, the request timeout and how long a read waits; a hosted component's manifest declares it under `[state.<name>]`. The program opens it with `worker.blob(name)`. Every worker of the service declares it with the same options.
+
+```rust
+let worker = Worker::builder("org.example.files")
+    .key_file("files.key")
+    .data_dir("files-data")             // where the chunks and pins live
+    .blob_with("files", BlobOptions::new().replicas(3))
+    .start()
+    .await?;
+let files = worker.blob("files")?;
+let id = files.put_reader(tokio::fs::File::open("checkpoint.bin").await?).await?;
+let mut reader = files.get(id).await?;  // an AsyncRead, or one chunk at a time
+let mut bytes = Vec::new();
+reader.read_to_end(&mut bytes).await?;
+files.unpin(id)?;                       // removed everywhere after the grace period
+```
+
+| The program calls | Does |
+|---|---|
+| `put(bytes)`, `put_reader(reader)` | cuts the bytes into chunks as they come, one chunk in memory at a time, stores them here, pins the blob for this worker here and on its replica set, and returns its `BlobId` |
+| `get(id)` | waits for the manifest, then returns a reader of the chunks in order: from this worker's storage, or fetched from the replica set as they arrive; fails with `not-found` if nobody answers within the wait |
+| `has(id)` | whether every chunk is stored on this worker |
+| `manifest(id)` | the manifest, if this worker knows it |
+| `pin(id)`, `unpin(id)` | pins or unpins the blob for this worker, here and on the replica set |
+| `pin_as(id, holder)`, `unpin_as(id, holder)` | the same, for a holder the program names, such as the record that references the blob |
+| `ids()` | the blobs this worker keeps: pinned here, read here, or within their grace period |
+| `replicas(id)` | the blob's replica set in the current view |
+| `corrupt()` | how many items arrived, or were found in storage, that did not match their hash |
+
+A `BlobId` prints as 64 hexadecimal digits and parses back from them.
+
+**Replica set.** The replica set of a blob is the `k` workers placement ranks first for its id, in the domain `<service>/state/<name>`, with `k` from the options, the manifest's `replicas`, or `[workers].replicas`. Every worker computes the same set without messages.
+
+**Writes.** A write needs only the writer: `put` returns once every chunk and the manifest are stored on the writer. The writer then pins the blob on every member of the replica set (`Pin`, with the manifest when it is at most 256 KiB), and they pull the chunks from the writer and from each other. The writer keeps its copy as long as it pins the blob.
+
+**Holders.** The worker that pins a blob, for itself or for a named holder, keeps the pin on the blob's current replica set: every second, and whenever the view changes, it sends `Pin` to the members of the set that have not confirmed it in the current view. So a worker that joins the set later is pinned and pulls the blob. When the worker unpins, it sends `Unpin` to every worker it pinned the blob on, and resends until each one confirms. Each worker also adds the members of the current replica set to the sources of every blob it keeps, so that a replica pulls what it lacks from whoever holds it now.
+
+**Reads.** `get` pins the blob on the reading worker for the length of the read, under a holder of its own, with the replica set and the next two workers in the ranking as sources: they held the blob before the view changed. The store fetches the chunks it lacks roughly in order, so the reader can start with the first ones. After the read, what it fetched stays for the grace period, as a cache. A chunk is checked against its hash when it arrives and again when it is read from storage; one that fails is dropped and fetched again.
+
+**Large items on a link.** An item is sent as pieces of at most 64 KiB, on the link's bulk queue. The link sends a piece only when no other frame waits, so a call waits for at most one piece. A request's timeout counts from the last piece that arrived, so a large item on a slow link is not taken for a lost one. A worker answers `missing` rather than queue more than 32 MiB of items on one link. On a relayed link, pieces also wait while the direct link to the first relay has more than 256 KiB queued, so that the relay link's other traffic does not wait behind them.
+
+**Garbage collection.** Once no holder pins a blob on a worker, the worker removes it after the grace period (10 minutes by default), with every chunk no remaining blob uses. A collection never runs while a write is storing chunks it has not pinned yet.
+
+**Storage.** With a data directory, the chunks and manifests of the object `name` are files in `blobs/<name in hex>/items/<first byte of the hash in hex>/<hash in hex>`, and each blob's pins are in `blobs/<name in hex>/pins/<blob id in hex>`: the holders that pin it here, its sources, and the pins this worker made with the workers they went to. Every file is written to a temporary file, synced and renamed, and a pin is stored before it is confirmed. A worker that starts again reads its pins back, gives the blobs that were within their grace period a new one, pulls what its pinned blobs lack, and removes the items no blob it keeps uses, such as the chunks of a write that did not finish and copies kept for reads. Without a data directory, everything lives in memory.
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant R as Replica
+    participant C as Reader
+    Note over W: put: stores the chunks, then the manifest, and pins the blob
+    W->>R: Pin(id, manifest, holder, sources)
+    R-->>W: Pinned
+    R->>W: Get(chunk 0), Get(chunk 1)
+    W-->>R: Item pieces, on the bulk queue
+    C->>R: Get(manifest)
+    R-->>C: Item pieces
+    C->>R: Get(chunk 0)
+    C->>W: Get(chunk 1)
+    Note over C: checks every chunk, hands them over in order
+```
+
 **How `blob` is tested.** Unit tests cover manifests (round trip, malformed ones, a manifest that does not match the id), 1 MiB chunks, corrupt chunks, missing and silent sources, and the grace period. A property test (proptest, 256 cases) runs random puts, pins, unpins, waits and collections over six blobs that share chunks, against a model: a pinned blob is never collected and stays readable, a blob nobody has pinned for the grace period is collected, and nothing stays stored that no kept blob uses. A deterministic simulation (40 seeded runs, 3 or 5 replicas, 8 blobs of up to 12 chunks of 4 KiB, every second one sharing the chunks of the one before) writes blobs and pins them on every replica, half of the pins without the manifest. For 20 s it loses 15% of messages, duplicates 3%, delays them 1 to 20 ms or, for 3% of them, up to 400 ms, cuts replicas off for 0.2 to 3 s, and one replica corrupts 30% of the chunks it serves. After the network heals, every replica must hold every blob byte for byte. Then holders unpin half the blobs; after the grace period exactly those are gone, and the chunks they shared with the others are not. Garbage is collected throughout, and every collection is checked to remove nothing a pinned blob uses.
+
+Between workers, in one process (`crates/noxerve-runtime/tests/blob.rs`): three workers with data directories, one writes a 5 MiB blob, another reads it, the writer stops, and the third reads it from the replica set; a worker that joins after the write is pinned and pulls the blob without reading it; a chunk damaged on a replica's disk is found by its hash when it is read, fetched again from the writer and stored again; a blob pinned by a second holder stays when the writer unpins it, an unpinned blob is removed everywhere after the grace period, and a chunk it shares with a kept blob stays; a worker restarted with its data directory still holds its pinned blobs and gives an unpinned one a new grace period. A unit test sends a blob through a relay, and another checks that a frame waits behind at most a few pieces of a large item.
 
 ## `register`: leaderless quorum
 
@@ -441,9 +513,11 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 
 ## Planned
 
-- **Running `log` and `blob` in the runtime library:** carrying their messages between workers, compaction rounds and blob fetches, and storing blob pins and each writer's log and clock.
+- **Running `log` in the runtime library:** carrying its messages between workers, compaction rounds, and storing each writer's log and clock.
+- **`blob` in the WIT:** a resource with streams for writes and reads, for hosted components.
+- **Moving a blob whose holders' workers are all gone:** such a blob stays on the replicas that pinned it, and reads find it there and on the next workers in the ranking; nothing pins it on workers that join its replica set later.
 - **Moving a lease's voter set:** today the set stays pinned while workers come and go. Moving it safely needs the old set's majority to hand over to the new one, for example through the holder, which already acts alone.
-- **`log`, `blob` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
+- **`log` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
 - **Compaction without every replica:** today a compaction round waits for every replica of the log, so one unreachable replica pauses compaction (never appends).
 - **Content-defined chunks for `blob`,** so an edited file shares most chunks with its previous version.
 - **Bounded memory in the `SinkFence`:** today it keeps every effect id it has taken.

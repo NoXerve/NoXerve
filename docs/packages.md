@@ -35,8 +35,12 @@ imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its
 "example:pay/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }
 
 [state.visitors]        # replicated state, opened in code by name
-kind = "map"            # map | register (counter, set, lock, queue planned)
-key = "room-id"         # optional placement key for related work
+kind = "map"            # map | register | blob (counter, set, lock, queue planned)
+key = "room-id"         # optional placement key for related work (not for a blob)
+
+[state.files]           # content-addressed blobs: files, media, snapshots
+kind = "blob"
+replicas = 3            # optional, blob only: workers that keep each blob; default [workers].replicas
 
 [needs]                 # what a node must offer to run a worker
 features = ["gpu"]

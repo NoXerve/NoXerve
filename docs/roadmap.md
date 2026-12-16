@@ -21,7 +21,7 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 
 A program embeds the runtime library to become a worker of a service, or a client of one.
 
-- [x] The embeddable worker API (`Worker::builder`): peer key, service id, listen and join addresses, native Rust functions or a hosted component, declared state, `call`, `call_key`, `broadcast`, `callable` and `invoke`, `map`, `register` and `lease`, a data directory, `peers`, `place`, `update`, `shutdown`
+- [x] The embeddable worker API (`Worker::builder`): peer key, service id, listen and join addresses, native Rust functions or a hosted component, declared state, `call`, `call_key`, `broadcast`, `callable` and `invoke`, `map`, `register`, `lease` and `blob`, a data directory, `peers`, `place`, `update`, `shutdown`
 - [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown)
 - [x] Joining through any member: addresses tried in random order, the answer carries the worker id, the member's view and the group's placement seed
 - [x] Events for the program: joined, updated, left or failed, view changed
@@ -100,7 +100,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Leases in the manifest and the WIT, for hosted components
 - [x] State kind `log`: one append-only log per writer, folded by readers in an order-independent way (sans-IO; wiring with routing)
 - [x] `log` compaction: entries below a cut, chosen by the lease holder from every replica's acks, folded into a snapshot; writers refuse to append below the cut (sans-IO; wiring with routing)
-- [x] State kind `blob`: large immutable objects addressed by hash, pulled in checked 1 MiB chunks from several sources, kept while pinned (sans-IO; wiring with routing)
+- [x] State kind `blob`: large immutable objects addressed by hash, pulled in checked 1 MiB chunks from several sources, kept while pinned (sans-IO)
+- [x] Blobs run by the runtime library: `[state.<name>] kind = "blob"` with `replicas`, `Worker::builder(..).blob(name)` and `worker.blob(name)` (`put`, `put_reader`, `get` as a streaming reader, `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`), `blob` frames with deadlines, items sent in 64 KiB pieces on a bulk queue that gives way to every other frame, also over relayed links; writes stored on the writer and pinned on the replica set of the blob's id, holders that pin newcomers to the set, reads that cache for the grace period, chunks checked on arrival and on every read, garbage collection, and chunks and pins kept in the data directory; tested in one process with three workers, a writer that stops, a late replica, a damaged chunk, pins and collection, a restart and a relay; `spec/vectors/blob.json`
+- [ ] Blobs in the WIT, with streams, for hosted components
 - [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
 - [ ] Access labels on records, checked against the caller's credential on every read
 - [ ] Change subscriptions on declared state, delivered as events
@@ -115,6 +117,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] State kinds `counter` and `set` (CRDTs), and `queue` (leaderless quorum with fencing tokens)
 - [ ] Replica placement spread across sites and failure domains
 - [ ] Fast paths: a shared-memory link, pairwise between worker processes on one node, co-location by placement key
+- [ ] Several QUIC streams per link, so that bulk traffic such as blob chunks also has its own flow control on the wire
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the runtime library where needed
 - [ ] UI services
 - [ ] SDK helpers in more languages: Rust first, then Go, Python and JavaScript

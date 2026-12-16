@@ -73,7 +73,8 @@ let worker = Worker::builder("org.example.greeter")
     .detail("name", "office")
     .map("visitors")                          // declared state
     .lease("scheduler")                       // a fenced lease, one holder at a time
-    .data_dir("greeter-data")                 // durable state: a lease voter's
+    .blob("files")                            // content-addressed blobs, in chunks
+    .data_dir("greeter-data")                 // durable state: a lease voter's, blobs
     .admit(|p| {
         if p.credential == b"the shared secret" {
             Decision::Allow
@@ -99,8 +100,8 @@ let worker = Worker::builder("org.example.greeter")
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
 | native functions, or a WebAssembly component | what answers calls |
-| declared state | `map` and `register` objects, and leases; a component's manifest declares the objects |
-| a data directory | where the worker keeps durable state: each lease voter's, and each register replica's |
+| declared state | `map`, `register` and `blob` objects, and leases; a component's manifest declares the objects |
+| a data directory | where the worker keeps durable state: each lease voter's, each register replica's, and its blobs' chunks and pins |
 
 | The program calls | Does |
 |---|---|
@@ -111,6 +112,7 @@ let worker = Worker::builder("org.example.greeter")
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`; a register also has `compare_and_set` |
 | `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
+| `blob(name)` | opens a declared `blob` object, then `put` or `put_reader` (streamed in chunks), `get` (a reader that fetches missing chunks from the replicas), `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`; see [replication.md](replication.md#running-blobs-between-workers) |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member (its addresses, detail, node and health), placement |
 | `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest member on a node |
 | `health()`, `set_health(health)` | how this worker says it is doing: serving, degraded or draining. Keyed calls, and calls chosen by load, go to serving members first, then degraded ones, then draining ones |
@@ -205,7 +207,7 @@ Imported by every hosted service:
 | `types` | `payload`, `callable`, `error` | built |
 | `group` | `my-id`, `peers`, `place`, over its own group's view | built |
 | `peer` | `call`, `broadcast`, to the other members of its group | built |
-| `state` | `store`: its own declared state (`map`, `register`, later `lock`, `queue`) | built, replicated between members |
+| `state` | `store`: its own declared state (`map`, `register`, later `blob` with streams, `lock`, `queue`) | built, replicated between members |
 | `log` | structured logging | built |
 | `workers` | `spawn`, `stop`, `list`, its own workers | planned |
 | streams and events | WASI 0.3 streams; event exports | planned |
@@ -423,7 +425,7 @@ sequenceDiagram
     RA->>RC: the same call again, through the next relay
 ```
 
-**State.** A write to declared state is not a call to a particular worker. The runtime library applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, and a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch. See [replication.md](replication.md).
+**State.** A write to declared state is not a call to a particular worker. The runtime library applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch, and a `blob` is stored on the writer, then pulled in checked chunks by the replica set of its id. A blob's chunks travel on each link's bulk queue, a piece at a time between other frames, so a large transfer never holds up calls. See [replication.md](replication.md).
 
 A hosted component runs one call or invocation at a time. While it waits for the reply to its own outgoing call, its host keeps forwarding calls, answering membership and replicating state. A native worker runs each call in a task of its own.
 

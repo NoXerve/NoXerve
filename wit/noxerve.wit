@@ -130,8 +130,8 @@ interface peer {
 /// Replicated state declared in the manifest under `[state.<name>]`. The
 /// declared `kind` sets the consistency: a `map` merges without coordination
 /// (last writer wins per key), a `register` uses a leaderless quorum. Both
-/// use the `store` below; counters, sets, locks and queues will get
-/// resources of their own.
+/// use the `store` below; blobs, counters, sets, locks and queues will get
+/// resources of their own (planned), a blob's with streams for its bytes.
 interface state {
     use types.{payload, error};
 
