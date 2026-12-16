@@ -5,8 +5,8 @@
 //! functions (parameters, result and declared law), the records, variants,
 //! enums, flags and resources those functions use, and the WIT text of each
 //! interface. It is what a shell shows for a service, what an AI tool turns
-//! into tools, and what the runtime library reads to find the sessions in a
-//! dynamic call's result. A worker answers the reserved call `describe`
+//! into tools, and what the runtime library reads to find the sessions in
+//! the result of a call made through `dynamic`. A worker answers the reserved call `describe`
 //! with it, and `dynamic.describe` returns it, as a NoxDataType value
 //! ([`Description::to_value`]).
 //!

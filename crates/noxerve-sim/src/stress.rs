@@ -141,7 +141,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     let (mut sim, converged) = join_all(args.seed, n, &config, base_net(), |_| None, bound * 2);
     r.add(
         s,
-        format!("{n} members: views converge after the last join"),
+        format!("{n} workers: views converge after the last join"),
         p(converged.unwrap_or(period * (bound * 2 + 1))),
         "rounds",
         Limit::AtMost(bound as f64),
@@ -190,8 +190,8 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
             sim.set_net(NetConfig {
                 latency_min: base.latency_min.mul_f64(f),
                 latency_max: base.latency_max.mul_f64(f),
-                site_latency_min: base.site_latency_min.mul_f64(f),
-                site_latency_max: base.site_latency_max.mul_f64(f),
+                cluster_latency_min: base.cluster_latency_min.mul_f64(f),
+                cluster_latency_max: base.cluster_latency_max.mul_f64(f),
                 handling: base.handling.mul_f64(f),
                 ..base
             });
@@ -215,21 +215,21 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     };
     r.add(
         s,
-        format!("{STRESSED} rounds: wrong suspicions of healthy members per member per round"),
+        format!("{STRESSED} rounds: wrong suspicions of healthy workers per worker per round"),
         rate(&healthy, &after, &before),
         "",
         Limit::Report,
     );
     r.add(
         s,
-        "healthy members wrongly declared dead",
+        "healthy workers wrongly declared dead",
         distinct(&after.false_deaths_of, &before.false_deaths_of, &healthy) as f64,
         "",
         Limit::Report,
     );
     r.add(
         s,
-        "wrong death verdicts on healthy members (all observers)",
+        "wrong death verdicts on healthy workers (all observers)",
         (sum_of(&after.false_deaths_of, &healthy) - sum_of(&before.false_deaths_of, &healthy))
             as f64,
         "",
@@ -238,7 +238,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     if !impaired.is_empty() {
         r.add(
             s,
-            format!("wrong suspicions of {label} members per member per round"),
+            format!("wrong suspicions of {label} workers per worker per round"),
             rate(&impaired, &after, &before),
             "",
             Limit::Report,
@@ -246,7 +246,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
         r.add(
             s,
             format!(
-                "{label} members wrongly declared dead, of {}",
+                "{label} workers wrongly declared dead, of {}",
                 impaired.len()
             ),
             distinct(&after.false_deaths_of, &before.false_deaths_of, &impaired) as f64,
@@ -256,7 +256,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     }
     r.add(
         s,
-        "messages per member per round",
+        "messages per worker per round",
         (after.messages - before.messages) as f64 / member_rounds,
         "",
         Limit::Report,
@@ -306,7 +306,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     );
     r.add(
         s,
-        "a crash: dropped by every healthy member after",
+        "a crash: dropped by every healthy worker after",
         healthy_done.unwrap_or(missing),
         "rounds",
         // Every scenario must still detect a crash.
@@ -315,7 +315,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     if !impaired.is_empty() {
         r.add(
             s,
-            format!("a crash: dropped by every member, {label} ones included, after"),
+            format!("a crash: dropped by every worker, {label} ones included, after"),
             all.unwrap_or(missing),
             "rounds",
             Limit::Report,
@@ -323,7 +323,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     }
     r.add(
         s,
-        "dissemination: from the first verdict to every healthy member",
+        "dissemination: from the first verdict to every healthy worker",
         match (healthy_done, died) {
             (Some(a), Some(d)) => (a - d).max(0.0),
             _ => missing,

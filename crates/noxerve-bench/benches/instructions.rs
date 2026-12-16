@@ -24,13 +24,13 @@ use std::hint::black_box;
 #[bench::n_100(args = (100), setup = placement::view)]
 #[bench::n_1000(args = (1000), setup = placement::view)]
 #[bench::n_10000(args = (10000), setup = placement::view)]
-fn place_3(input: (noxerve_placement::ClusterSalt, noxerve_placement::View)) -> Vec<u64> {
+fn place_3(input: (noxerve_placement::GroupSalt, noxerve_placement::View)) -> Vec<u64> {
     black_box(placement::place_3(black_box(&input)))
 }
 
 #[library_benchmark]
 #[bench::n_1000(args = (1000), setup = placement::view)]
-fn rank_all(input: (noxerve_placement::ClusterSalt, noxerve_placement::View)) -> Vec<u64> {
+fn rank_all(input: (noxerve_placement::GroupSalt, noxerve_placement::View)) -> Vec<u64> {
     black_box(placement::rank_all(black_box(&input)))
 }
 
@@ -38,7 +38,7 @@ fn rank_all(input: (noxerve_placement::ClusterSalt, noxerve_placement::View)) ->
 #[bench::n_1000(args = (1000), setup = placement::profiles)]
 fn place_on_3(
     input: (
-        noxerve_placement::ClusterSalt,
+        noxerve_placement::GroupSalt,
         Vec<(u64, noxerve_placement::Profile)>,
         noxerve_placement::Needs,
     ),

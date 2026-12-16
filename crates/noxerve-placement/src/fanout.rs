@@ -4,7 +4,7 @@
 //! member: the sender's uplink would carry every copy. Instead each message
 //! travels down a tree rooted at its sender, and every member forwards it to
 //! at most `fanout` children. Nobody builds or announces the tree: every
-//! member computes it from inputs it already has (the [`ClusterSalt`], the
+//! member computes it from inputs it already has (the [`GroupSalt`], the
 //! [`View`], the sender and a message key), so every member that holds the
 //! same view derives the same tree and knows its own children without a
 //! message.
@@ -40,24 +40,24 @@
 //!   tree exactly once; the sender is the root, and every other member has
 //!   exactly one parent. A sender outside `V` is still the root.
 //! - **Bounded fan-out.** No member has more than `fanout` children.
-//! - **Bounded depth.** Without sites, the depth is the smallest `d` with
+//! - **Bounded depth.** Without clusters, the depth is the smallest `d` with
 //!   `1 + f + ... + f^d >= n`, about `log_f(n)`. [`FanoutTree::depth_bound`]
-//!   gives the bound with sites.
+//!   gives the bound with clusters.
 //! - **Cost.** Building a tree is `O(n log n)`, from one sort; a tree can be
 //!   cached per `(view epoch, sender, key)`.
 //!
-//! # Sites
+//! # Clusters
 //!
-//! A plan made with [`FanoutPlan::with_sites`] prefers edges inside a site.
-//! For each site, the highest-ranked member is its *head*. The heads form a
+//! A plan made with [`FanoutPlan::with_clusters`] prefers edges inside a cluster.
+//! For each cluster, the highest-ranked member is its *head*. The heads form a
 //! small tree of their own, rooted at the sender, with fan-out
-//! `ceil(fanout / 2)`; each head then roots a heap over the rest of its site,
-//! using the slots it has left. A message therefore crosses between sites
-//! exactly once per site other than the sender's, which is the least
-//! possible, and every guarantee above still holds. The head of a site
-//! changes with the key, so the cross-site work rotates too.
+//! `ceil(fanout / 2)`; each head then roots a heap over the rest of its cluster,
+//! using the slots it has left. A message therefore crosses between clusters
+//! exactly once per cluster other than the sender's, which is the least
+//! possible, and every guarantee above still holds. The head of a cluster
+//! changes with the key, so the cross-cluster work rotates too.
 
-use crate::{ClusterSalt, View, WorkerId};
+use crate::{GroupSalt, View, WorkerId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -67,7 +67,7 @@ const MEMBER_DOMAIN: &[u8] = b"noxerve fanout member";
 const MESSAGE_DOMAIN: &[u8] = b"noxerve fanout message";
 
 /// Everything a view contributes to its broadcast trees, computed once per
-/// view: each member's hash and, optionally, its site.
+/// view: each member's hash and, optionally, its cluster.
 ///
 /// Cloning is cheap; clones share the same data.
 #[derive(Clone, Debug)]
@@ -75,54 +75,54 @@ pub struct FanoutPlan(Arc<PlanData>);
 
 #[derive(Debug)]
 struct PlanData {
-    salt: ClusterSalt,
+    salt: GroupSalt,
     epoch: u64,
     /// The view's members, sorted.
     members: Vec<WorkerId>,
     /// Per member, two 64-bit words of its keyed hash.
     bases: Vec<(u64, u64)>,
-    /// Per member, its site group. All zero without sites.
+    /// Per member, its cluster group. All zero without clusters.
     groups: Vec<u32>,
-    /// Number of site groups (1 without sites).
+    /// Number of cluster groups (1 without clusters).
     group_count: u32,
-    /// Whether the plan was made with sites.
-    sited: bool,
+    /// Whether the plan was made with clusters.
+    clustered: bool,
 }
 
 impl FanoutPlan {
-    /// A plan over `view` that ignores sites.
-    pub fn new(salt: &ClusterSalt, view: &View) -> Self {
+    /// A plan over `view` that ignores clusters.
+    pub fn new(salt: &GroupSalt, view: &View) -> Self {
         let n = view.members().len();
         Self::build(salt, view, vec![0; n], 1, false)
     }
 
-    /// A plan over `view` that keeps edges inside sites where it can.
-    /// `site_of` tells where each member is; members without a site are
+    /// A plan over `view` that keeps edges inside clusters where it can.
+    /// `cluster_of` tells where each member is; members without a cluster are
     /// grouped together as if they shared one.
-    pub fn with_sites(
-        salt: &ClusterSalt,
+    pub fn with_clusters(
+        salt: &GroupSalt,
         view: &View,
-        site_of: impl Fn(WorkerId) -> Option<String>,
+        cluster_of: impl Fn(WorkerId) -> Option<String>,
     ) -> Self {
         let mut names: BTreeMap<Option<String>, u32> = BTreeMap::new();
-        let sites: Vec<Option<String>> = view.members().iter().map(|&w| site_of(w)).collect();
-        for site in &sites {
-            names.entry(site.clone()).or_insert(0);
+        let clusters: Vec<Option<String>> = view.members().iter().map(|&w| cluster_of(w)).collect();
+        for cluster in &clusters {
+            names.entry(cluster.clone()).or_insert(0);
         }
         for (index, id) in names.values_mut().enumerate() {
             *id = index as u32;
         }
-        let groups = sites.iter().map(|s| names[s]).collect();
+        let groups = clusters.iter().map(|s| names[s]).collect();
         let group_count = names.len().max(1) as u32;
         Self::build(salt, view, groups, group_count, true)
     }
 
     fn build(
-        salt: &ClusterSalt,
+        salt: &GroupSalt,
         view: &View,
         groups: Vec<u32>,
         group_count: u32,
-        sited: bool,
+        clustered: bool,
     ) -> Self {
         let bases = view
             .members()
@@ -136,7 +136,7 @@ impl FanoutPlan {
             bases,
             groups,
             group_count,
-            sited,
+            clustered,
         }))
     }
 
@@ -171,14 +171,14 @@ impl FanoutPlan {
             Ok(i) => i,
             Err(_) => {
                 ids.push(sender);
-                // With sites, a sender outside the view is a site of its own.
-                groups.push(if plan.sited { group_count } else { 0 });
-                group_count += u32::from(plan.sited);
+                // With clusters, a sender outside the view is a cluster of its own.
+                groups.push(if plan.clustered { group_count } else { 0 });
+                group_count += u32::from(plan.clustered);
                 ids.len() - 1
             }
         };
-        // A chain cannot both cross to another site and continue inside
-        // its own, so a fan-out of 1 ignores sites.
+        // A chain cannot both cross to another cluster and continue inside
+        // its own, so a fan-out of 1 ignores clusters.
         if fanout == 1 || group_count == 1 {
             groups.iter_mut().for_each(|g| *g = 0);
             group_count = 1;
@@ -191,11 +191,11 @@ impl FanoutPlan {
             .collect();
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
-        // Split the ranking by site; each list starts with the site's head.
+        // Split the ranking by cluster; each list starts with the cluster's head.
         let root_group = groups[root];
         let mut lists: Vec<Vec<u32>> = vec![Vec::new(); group_count as usize];
         lists[root_group as usize].push(root as u32);
-        // Heads of the other sites, in rank order, after the sender.
+        // Heads of the other clusters, in rank order, after the sender.
         let mut heads = vec![root as u32];
         for &(_, _, i) in &ranked {
             let list = &mut lists[groups[i as usize] as usize];
@@ -206,10 +206,10 @@ impl FanoutPlan {
         }
 
         let mut kids: Vec<Vec<u32>> = vec![Vec::new(); ids.len()];
-        // The heads' own tree: the only edges that cross sites.
+        // The heads' own tree: the only edges that cross clusters.
         let cross = fanout.div_ceil(2);
         fill(&heads, cross, cross, &mut kids);
-        // Each site's heap, under its head, with the head's remaining slots.
+        // Each cluster's heap, under its head, with the head's remaining slots.
         for list in lists.iter().filter(|l| !l.is_empty()) {
             let head_slots = fanout - kids[list[0] as usize].len();
             fill(list, head_slots, fanout, &mut kids);
@@ -245,7 +245,7 @@ fn fill(list: &[u32], root_slots: usize, slots: usize, kids: &mut [Vec<u32>]) {
 pub struct FanoutTree {
     epoch: u64,
     fanout: usize,
-    cross_site_edges: usize,
+    cross_cluster_edges: usize,
     /// Members, breadth first; the sender is first.
     order: Vec<WorkerId>,
     /// Per position in `order`: parent position (the root has itself).
@@ -266,13 +266,13 @@ impl FanoutTree {
         ids: &[WorkerId],
         root: usize,
         kids: &[Vec<u32>],
-        cross_site_edges: usize,
+        cross_cluster_edges: usize,
     ) -> Self {
         let n = ids.len();
         let mut tree = Self {
             epoch,
             fanout,
-            cross_site_edges,
+            cross_cluster_edges,
             order: Vec::with_capacity(n),
             parent: Vec::with_capacity(n),
             depth: Vec::with_capacity(n),
@@ -383,15 +383,15 @@ impl FanoutTree {
         self.depth.last().copied().unwrap_or(0) as usize
     }
 
-    /// The number of edges between members of different sites: one per
-    /// site other than the sender's, or 0 for a plan without sites.
-    pub fn cross_site_edges(&self) -> usize {
-        self.cross_site_edges
+    /// The number of edges between members of different clusters: one per
+    /// cluster other than the sender's, or 0 for a plan without clusters.
+    pub fn cross_cluster_edges(&self) -> usize {
+        self.cross_cluster_edges
     }
 
     /// The depth of a heap of `n` members with fan-out `fanout`: the
     /// smallest `d` with `1 + f + ... + f^d >= n`. This is the depth of
-    /// every tree without sites.
+    /// every tree without clusters.
     pub fn heap_depth(n: usize, fanout: usize) -> usize {
         let f = fanout.max(1);
         let (mut depth, mut level, mut covered) = (0, 1usize, 1usize);
@@ -403,26 +403,26 @@ impl FanoutTree {
         depth
     }
 
-    /// An upper bound on the depth of a tree with sites: the heads' tree,
-    /// one hop into the site, then a full heap within the largest site.
-    /// `sites` counts the sites with members, the sender's included.
-    pub fn depth_bound(sites: usize, largest_site: usize, fanout: usize) -> usize {
-        if sites <= 1 || fanout <= 1 {
-            return Self::heap_depth(largest_site, fanout);
+    /// An upper bound on the depth of a tree with clusters: the heads' tree,
+    /// one hop into the cluster, then a full heap within the largest cluster.
+    /// `clusters` counts the clusters with members, the sender's included.
+    pub fn depth_bound(clusters: usize, largest_cluster: usize, fanout: usize) -> usize {
+        if clusters <= 1 || fanout <= 1 {
+            return Self::heap_depth(largest_cluster, fanout);
         }
-        Self::heap_depth(sites, fanout.div_ceil(2))
+        Self::heap_depth(clusters, fanout.div_ceil(2))
             + 1
-            + Self::heap_depth(largest_site.saturating_sub(1), fanout)
+            + Self::heap_depth(largest_cluster.saturating_sub(1), fanout)
     }
 }
 
 /// The members `me` forwards the message `key` from `sender` to, in the
-/// broadcast tree over `view` without sites.
+/// broadcast tree over `view` without clusters.
 ///
 /// This builds the whole tree; to compute many, make a [`FanoutPlan`] once
 /// per view and cache the trees.
 pub fn children(
-    salt: &ClusterSalt,
+    salt: &GroupSalt,
     view: &View,
     sender: WorkerId,
     key: &[u8],
@@ -460,12 +460,12 @@ fn member_score(base: (u64, u64), seed: (u64, u64)) -> u64 {
 mod tests {
     use super::*;
 
-    fn salt() -> ClusterSalt {
-        ClusterSalt::derive(b"fanout unit tests")
+    fn salt() -> GroupSalt {
+        GroupSalt::derive(b"fanout unit tests")
     }
 
     #[test]
-    fn heap_layout_without_sites() {
+    fn heap_layout_without_clusters() {
         let view = View::new(3, 1..=40);
         let tree = FanoutPlan::new(&salt(), &view).tree(7, b"m", 3);
         assert_eq!(tree.sender(), 7);
@@ -511,17 +511,17 @@ mod tests {
     }
 
     #[test]
-    fn sites_cross_once_per_site() {
+    fn clusters_cross_once_per_cluster() {
         let view = View::new(1, 1..=60);
-        let site = |w: WorkerId| Some(format!("s{}", w % 3));
-        let plan = FanoutPlan::with_sites(&salt(), &view, site);
+        let cluster = |w: WorkerId| Some(format!("s{}", w % 3));
+        let plan = FanoutPlan::with_clusters(&salt(), &view, cluster);
         for k in 0..50u32 {
             let tree = plan.tree(1, &k.to_be_bytes(), 4);
-            assert_eq!(tree.cross_site_edges(), 2);
+            assert_eq!(tree.cross_cluster_edges(), 2);
             let crossing = tree
                 .members()
                 .iter()
-                .filter(|&&w| tree.parent(w).is_some_and(|p| site(p) != site(w)))
+                .filter(|&&w| tree.parent(w).is_some_and(|p| cluster(p) != cluster(w)))
                 .count();
             assert_eq!(crossing, 2);
         }

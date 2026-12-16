@@ -15,7 +15,7 @@
 //!   progress, never in seconds.
 //! - **Rank probes.** Each round a member pings one other member, taken
 //!   from a shuffled round-robin list. If no ack arrives before its next
-//!   round (or within the rounds learned for the target's site), it asks
+//!   round (or within the rounds learned for the target's cluster), it asks
 //!   `k` helpers to ping the target for it (`PingReq`). A helper forwards
 //!   the ack, or answers with a nack once a full round of its own passed
 //!   without one. The target **misses** the probe only when `controls` of
@@ -63,10 +63,10 @@
 //!   A member that hears no fresh heartbeat at all for `degraded_rounds`
 //!   rounds is **degraded** ([`Membership::is_degraded`]): it is the one
 //!   cut off.
-//! - **Sites.** A member's metadata can name its node's site
-//!   ([`SITE_KEY`]). Members probe mostly inside their own site and send a
-//!   fixed share of probes to other sites, take helpers from the target's
-//!   site and from their own, and learn per site how many rounds an ack
+//! - **Clusters.** A member's metadata can name its node's cluster
+//!   ([`CLUSTER_KEY`]). Members probe mostly inside their own cluster and send a
+//!   fixed share of probes to other clusters, take helpers from the target's
+//!   cluster and from their own, and learn per cluster how many rounds an ack
 //!   takes.
 //! - **Small groups.** With nobody but the target to compare with (a group
 //!   of two), a member falls back to its own rounds: a target that missed
@@ -95,7 +95,7 @@ pub mod sim;
 mod wire;
 
 pub use rng::Rng;
-pub use wire::{DecodeError, Message, Meta, SITE_KEY, Status, Update, decode, encode};
+pub use wire::{CLUSTER_KEY, DecodeError, Message, Meta, Status, Update, decode, encode};
 
 use noxerve_placement::{Profile, View, WorkerId};
 use std::cmp::Reverse;
@@ -103,8 +103,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Tuning, in rounds of the member's own loop and in counts of messages.
 /// The defaults suit a local network or a data centre at one round per
-/// second; local health awareness and site awareness make them hold on
-/// slow members and between distant sites too.
+/// second; local health awareness and cluster awareness make them hold on
+/// slow members and between distant clusters too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// How many members are asked to probe indirectly (`k`): the
@@ -117,21 +117,21 @@ pub struct Config {
     /// helpers exist. Default 2.
     pub controls: usize,
     /// How many rounds a direct ack may take before the probe asks
-    /// helpers, for a site with no learned round trips (or with
+    /// helpers, for a cluster with no learned round trips (or with
     /// `learn_rounds` off). 1: the ack is due before the prober's next
     /// round. Default 1.
     pub probe_rounds: u32,
-    /// Learn per site how many rounds an ack takes, from the answered
+    /// Learn per cluster how many rounds an ack takes, from the answered
     /// direct probes: a smoothed count and its mean deviation, as TCP
     /// estimates round trips, giving `ceil(srtt + 4 × rttvar)`
     /// rounds, between `probe_rounds` and `max_probe_rounds`. Members
-    /// without a site share one estimate. Default on.
+    /// without a cluster share one estimate. Default on.
     pub learn_rounds: bool,
     /// The most rounds a learned direct phase lasts. Default 4.
     pub max_probe_rounds: u32,
-    /// Fixed direct phases for some sites, in rounds, used instead of
+    /// Fixed direct phases for some clusters, in rounds, used instead of
     /// learned ones. Default none.
-    pub site_rounds: BTreeMap<String, u32>,
+    pub cluster_rounds: BTreeMap<String, u32>,
     /// The observers of a member (`K`): the members ranked first for it by
     /// a fixed hash of both ids. When it is suspected, its observers probe
     /// it out of turn, and every accuser sends its accusation to them.
@@ -181,7 +181,7 @@ pub struct Config {
     /// local health score. Each point of the score makes the member probe
     /// one round less often and wait one more round for direct acks and
     /// for nacks. An inconclusive probe raises the score by the number of
-    /// helpers in this member's own site that did not answer (at least 1),
+    /// helpers in this member's own cluster that did not answer (at least 1),
     /// a refuted suspicion about this member raises it by 1, and every
     /// answered probe lowers it by 1. 1 turns local health awareness off.
     /// Default 8.
@@ -192,20 +192,20 @@ pub struct Config {
     /// With nobody but the target to compare with, a target that missed
     /// this many direct probes in a row is suspected. Default 3.
     pub alone_misses: u32,
-    /// Site-aware probing, for members whose metadata names a site
-    /// ([`SITE_KEY`]): most probes go to members of the same site, a share
-    /// `cross_site_share` to members of other sites, and an indirect probe
-    /// of a member in another site asks helpers from that site and, as
+    /// Cluster-aware probing, for members whose metadata names a cluster
+    /// ([`CLUSTER_KEY`]): most probes go to members of the same cluster, a share
+    /// `cross_cluster_share` to members of other clusters, and an indirect probe
+    /// of a member in another cluster asks helpers from that cluster and, as
     /// controls, from this member's own. Default on.
-    pub site_aware: bool,
-    /// The share of probes sent to members of other sites, from 0 to 1.
+    pub cluster_aware: bool,
+    /// The share of probes sent to members of other clusters, from 0 to 1.
     /// Probes alternate deterministically, so with 0.25 every fourth probe
-    /// crosses sites. Each member is still probed about once per round on
-    /// average; a member whose whole site fails is probed from outside
-    /// about `cross_site_share` times per round. 0 means sites never probe
-    /// each other, which leaves failures of a whole site undetected.
+    /// crosses clusters. Each member is still probed about once per round on
+    /// average; a member whose whole cluster fails is probed from outside
+    /// about `cross_cluster_share` times per round. 0 means clusters never probe
+    /// each other, which leaves failures of a whole cluster undetected.
     /// Default 0.25.
-    pub cross_site_share: f64,
+    pub cross_cluster_share: f64,
 }
 
 impl Default for Config {
@@ -216,7 +216,7 @@ impl Default for Config {
             probe_rounds: 1,
             learn_rounds: true,
             max_probe_rounds: 4,
-            site_rounds: BTreeMap::new(),
+            cluster_rounds: BTreeMap::new(),
             observers: 5,
             confirmations: 3,
             suspicion_mult: 4,
@@ -231,19 +231,19 @@ impl Default for Config {
             awareness_max: 8,
             degraded_rounds: 5,
             alone_misses: 3,
-            site_aware: true,
-            cross_site_share: 0.25,
+            cluster_aware: true,
+            cross_cluster_share: 0.25,
         }
     }
 }
 
 impl Config {
-    /// The defaults with local health awareness, site awareness and learned
+    /// The defaults with local health awareness, cluster awareness and learned
     /// rounds all off. For comparisons.
     pub fn uniform() -> Self {
         Self {
             awareness_max: 1,
-            site_aware: false,
+            cluster_aware: false,
             learn_rounds: false,
             ..Self::default()
         }
@@ -307,12 +307,12 @@ impl Config {
     }
 }
 
-/// The metadata a worker announces for its node: the site of the node
-/// profile, under [`SITE_KEY`]. Callers may add keys of their own.
+/// The metadata a worker announces for its node: the cluster of the node
+/// profile, under [`CLUSTER_KEY`]. Callers may add keys of their own.
 pub fn node_meta(profile: &Profile) -> Meta {
     let mut meta = Meta::new();
-    if let Some(site) = &profile.site {
-        meta.insert(SITE_KEY.to_string(), site.clone());
+    if let Some(cluster) = &profile.cluster {
+        meta.insert(CLUSTER_KEY.to_string(), cluster.clone());
     }
     meta
 }
@@ -634,16 +634,16 @@ pub struct Membership {
     /// measures the rounds an ack takes.
     ended: BTreeMap<u64, (WorkerId, u64)>,
     next_probe: u64,
-    /// Probe targets in this member's site (every member, without site
-    /// awareness), and in other sites.
+    /// Probe targets in this member's cluster (every member, without cluster
+    /// awareness), and in other clusters.
     local: Ring,
     remote: Ring,
-    /// Accumulates `cross_site_share` per probe; a probe crosses sites when
+    /// Accumulates `cross_cluster_share` per probe; a probe crosses clusters when
     /// it reaches 1.
     cross_credit: f64,
     /// The local health score, from 0 to `awareness_max - 1`.
     health: u32,
-    /// Round-trip estimates by site, in rounds ("" for members without one).
+    /// Round-trip estimates by cluster, in rounds ("" for members without one).
     rtt: BTreeMap<String, Rtt>,
     suspects: BTreeMap<WorkerId, Suspicion>,
     /// Suspects this member checks itself, before a verdict.
@@ -795,9 +795,9 @@ impl Membership {
         self.digest
     }
 
-    /// This member's site, from its metadata ([`SITE_KEY`]).
-    pub fn site(&self) -> Option<&str> {
-        self.meta.get(SITE_KEY).map(String::as_str)
+    /// This member's cluster, from its metadata ([`CLUSTER_KEY`]).
+    pub fn cluster(&self) -> Option<&str> {
+        self.meta.get(CLUSTER_KEY).map(String::as_str)
     }
 
     /// The local health score, from 0 (healthy) to
@@ -817,11 +817,11 @@ impl Membership {
             && self.round.saturating_sub(self.last_fresh) >= u64::from(self.config.degraded_rounds)
     }
 
-    /// How many rounds a direct probe of a member of `site` (`None`: a
+    /// How many rounds a direct probe of a member of `cluster` (`None`: a
     /// member without one) waits for its ack before it asks helpers, with
     /// the local health score added.
-    pub fn probe_rounds_for(&self, site: Option<&str>) -> u32 {
-        self.base_rounds(site.unwrap_or("")) + self.health
+    pub fn probe_rounds_for(&self, cluster: Option<&str>) -> u32 {
+        self.base_rounds(cluster.unwrap_or("")) + self.health
     }
 
     /// How many rumors wait to be piggybacked. For diagnostics.
@@ -1141,7 +1141,7 @@ impl Membership {
                 self.compare_digest(from, digest);
                 if let Some(p) = self.probes.get(&seq) {
                     // A direct answer measures the rounds an ack takes to
-                    // the target's site, whether or not helpers were asked
+                    // the target's cluster, whether or not helpers were asked
                     // meanwhile: their answers carry their own numbers.
                     let sample = (from == p.target).then(|| self.round - p.sent);
                     let target = p.target;
@@ -1624,13 +1624,13 @@ impl Membership {
         }
     }
 
-    /// The direct phase for a member of `site`, before the local health
+    /// The direct phase for a member of `cluster`, before the local health
     /// score: configured, learned, or the default.
-    fn base_rounds(&self, site: &str) -> u32 {
-        if let Some(&r) = self.config.site_rounds.get(site) {
+    fn base_rounds(&self, cluster: &str) -> u32 {
+        if let Some(&r) = self.config.cluster_rounds.get(cluster) {
             return r.max(1);
         }
-        match self.rtt.get(site) {
+        match self.rtt.get(cluster) {
             Some(r) if self.config.learn_rounds => r
                 .rounds()
                 .clamp(self.config.probe_rounds, self.config.max_probe_rounds),
@@ -1640,16 +1640,16 @@ impl Membership {
 
     /// The direct phase for member `id`, before the local health score.
     fn rounds_of(&self, id: WorkerId) -> u32 {
-        self.base_rounds(self.site_of(id))
+        self.base_rounds(self.cluster_of(id))
     }
 
-    /// Adds a sample for `id`'s site: an ack that took `rounds` rounds.
+    /// Adds a sample for `id`'s cluster: an ack that took `rounds` rounds.
     fn learn_rounds(&mut self, id: WorkerId, rounds: u64) {
         if !self.config.learn_rounds {
             return;
         }
         let sample = rounds as f64;
-        let key = self.members.get(&id).map_or("", |r| site(&r.meta));
+        let key = self.members.get(&id).map_or("", |r| cluster(&r.meta));
         match self.rtt.get_mut(key) {
             Some(r) => r.add(sample),
             None => {
@@ -1659,29 +1659,29 @@ impl Membership {
         }
     }
 
-    /// The site of member `id`, "" if it has none or is unknown.
-    fn site_of(&self, id: WorkerId) -> &str {
-        self.members.get(&id).map_or("", |r| site(&r.meta))
+    /// The cluster of member `id`, "" if it has none or is unknown.
+    fn cluster_of(&self, id: WorkerId) -> &str {
+        self.members.get(&id).map_or("", |r| cluster(&r.meta))
     }
 
-    /// Whether probing follows sites: site awareness is on and this member
-    /// has a site.
-    fn sited(&self) -> bool {
-        self.config.site_aware && self.meta.contains_key(SITE_KEY)
+    /// Whether probing follows clusters: cluster awareness is on and this member
+    /// has a cluster.
+    fn clustered(&self) -> bool {
+        self.config.cluster_aware && self.meta.contains_key(CLUSTER_KEY)
     }
 
-    /// Whether a member belongs to the remote ring: probing follows sites
-    /// and the member is not in this member's site.
+    /// Whether a member belongs to the remote ring: probing follows clusters
+    /// and the member is not in this member's cluster.
     fn is_remote(&self, r: &Record) -> bool {
-        self.sited() && r.meta.get(SITE_KEY) != self.meta.get(SITE_KEY)
+        self.clustered() && r.meta.get(CLUSTER_KEY) != self.meta.get(CLUSTER_KEY)
     }
 
     /// Whether a missing nack from `helper` counts against this member's
-    /// health: always without site awareness, otherwise only from helpers
-    /// in its own site. A helper in another site may be cut off together
+    /// health: always without cluster awareness, otherwise only from helpers
+    /// in its own cluster. A helper in another cluster may be cut off together
     /// with the target, so its silence says nothing about this member.
     fn vouches(&self, helper: WorkerId) -> bool {
-        !self.sited()
+        !self.clustered()
             || self
                 .members
                 .get(&helper)
@@ -1689,37 +1689,37 @@ impl Membership {
     }
 
     /// Up to `count` alive members to probe `target` indirectly. Without
-    /// site awareness, any. With it, for a target in another site: up to
-    /// `count - controls` from the target's site, which reach it over short
-    /// links, and the rest from this member's own site, which answer
-    /// whether or not the target's whole site is gone; for a target in
-    /// this member's site, members of that site. Any other members fill up
+    /// cluster awareness, any. With it, for a target in another cluster: up to
+    /// `count - controls` from the target's cluster, which reach it over short
+    /// links, and the rest from this member's own cluster, which answer
+    /// whether or not the target's whole cluster is gone; for a target in
+    /// this member's cluster, members of that cluster. Any other members fill up
     /// the rest.
     fn pick_helpers(&mut self, count: usize, controls: usize, target: WorkerId) -> Vec<WorkerId> {
         let alive = |id: WorkerId, r: &Record| id != target && r.status == Status::Alive;
-        let target_site = self
+        let target_cluster = self
             .members
             .get(&target)
-            .and_then(|r| r.meta.get(SITE_KEY))
-            .filter(|_| self.config.site_aware)
+            .and_then(|r| r.meta.get(CLUSTER_KEY))
+            .filter(|_| self.config.cluster_aware)
             .cloned();
-        let Some(ts) = target_site else {
+        let Some(ts) = target_cluster else {
             return sample(&self.members, &mut self.rng, count, alive);
         };
-        let mine = self.meta.get(SITE_KEY).cloned();
+        let mine = self.meta.get(CLUSTER_KEY).cloned();
         let mut picked = if let Some(mine) = mine.as_ref().filter(|m| **m != ts) {
             let near = count.saturating_sub(controls);
             let mut picked = sample(&self.members, &mut self.rng, near, |id, r| {
-                alive(id, r) && r.meta.get(SITE_KEY) == Some(&ts)
+                alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(&ts)
             });
             let want = count - picked.len();
             picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
-                alive(id, r) && r.meta.get(SITE_KEY) == Some(mine)
+                alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(mine)
             }));
             picked
         } else {
             sample(&self.members, &mut self.rng, count, |id, r| {
-                alive(id, r) && r.meta.get(SITE_KEY) == Some(&ts)
+                alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(&ts)
             })
         };
         if picked.len() < count {
@@ -1802,17 +1802,17 @@ impl Membership {
         None
     }
 
-    /// The next member to probe. Without site awareness, from one
+    /// The next member to probe. Without cluster awareness, from one
     /// shuffled round-robin list of all members: each member is probed
     /// once per pass. With it, from
-    /// two such lists, one of this member's site and one of the others,
-    /// alternating so that a share `cross_site_share` of probes crosses
-    /// sites. When one list is empty, the other is used.
+    /// two such lists, one of this member's cluster and one of the others,
+    /// alternating so that a share `cross_cluster_share` of probes crosses
+    /// clusters. When one list is empty, the other is used.
     fn next_target(&mut self) -> Option<WorkerId> {
-        if !self.sited() {
+        if !self.clustered() {
             return self.next_in(false);
         }
-        self.cross_credit += self.config.cross_site_share.clamp(0.0, 1.0);
+        self.cross_credit += self.config.cross_cluster_share.clamp(0.0, 1.0);
         let remote = self.cross_credit >= 1.0;
         if remote {
             self.cross_credit -= 1.0;
@@ -2190,9 +2190,9 @@ fn mix(id: WorkerId) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A member's site from its metadata, "" without one.
-fn site(meta: &Meta) -> &str {
-    meta.get(SITE_KEY).map_or("", String::as_str)
+/// A member's cluster from its metadata, "" without one.
+fn cluster(meta: &Meta) -> &str {
+    meta.get(CLUSTER_KEY).map_or("", String::as_str)
 }
 
 /// Up to `count` distinct random members that pass `keep`, by reservoir
@@ -2870,33 +2870,33 @@ mod tests {
         assert_eq!(m.status(2), None);
     }
 
-    fn in_site(id: WorkerId, site: &str) -> Update {
+    fn in_cluster(id: WorkerId, cluster: &str) -> Update {
         Update {
-            meta: [(SITE_KEY.to_string(), site.to_string())].into(),
+            meta: [(CLUSTER_KEY.to_string(), cluster.to_string())].into(),
             ..alive(id, 0)
         }
     }
 
-    /// Member 1 in site "a", with members 2 to 7 in sites a, a, b, b, c, c.
-    fn three_sites() -> Membership {
+    /// Member 1 in cluster "a", with members 2 to 7 in clusters a, a, b, b, c, c.
+    fn three_clusters() -> Membership {
         let mut m = Membership::new(
             1,
             "test://1",
-            [(SITE_KEY.to_string(), "a".to_string())].into(),
+            [(CLUSTER_KEY.to_string(), "a".to_string())].into(),
             Config::default(),
             7,
         );
         m.join([]);
         let all = (2..=7)
-            .map(|id| in_site(id, ["a", "b", "c"][(id as usize - 2) / 2]))
+            .map(|id| in_cluster(id, ["a", "b", "c"][(id as usize - 2) / 2]))
             .collect();
         m.receive(2, gossip(0, all));
         m
     }
 
     #[test]
-    fn probes_stay_mostly_inside_the_site() {
-        let mut m = three_sites();
+    fn probes_stay_mostly_inside_the_cluster() {
+        let mut m = three_clusters();
         let mut local = 0;
         let mut remote = 0;
         drive(&mut m, 2_000, |round, o| match o.message {
@@ -2918,11 +2918,11 @@ mod tests {
     }
 
     #[test]
-    fn helpers_come_from_the_target_site_and_from_mine() {
-        let mut m = three_sites();
+    fn helpers_come_from_the_target_cluster_and_from_mine() {
+        let mut m = three_clusters();
         let mut groups: BTreeMap<u64, (WorkerId, Vec<WorkerId>)> = BTreeMap::new();
         drive(&mut m, 30, |round, o| match &o.message {
-            // Member 4, in site b, never answers.
+            // Member 4, in cluster b, never answers.
             Message::Ping { target: 4, .. } => vec![],
             Message::Ping { seq, target, .. } => vec![(*target, ack(round, *seq))],
             Message::PingReq { target, seq, .. } => {
@@ -2939,16 +2939,16 @@ mod tests {
         let (target, helpers) = groups.values().next().expect("an indirect probe");
         assert_eq!(*target, 4);
         assert_eq!(helpers.len(), 3);
-        // Site b has one other member, 5; the controls come from this
-        // member's site a (2 and 3).
+        // Cluster b has one other member, 5; the controls come from this
+        // member's cluster a (2 and 3).
         assert!(helpers.contains(&5), "{helpers:?}");
         assert!(helpers.contains(&2) && helpers.contains(&3), "{helpers:?}");
     }
 
     #[test]
-    fn rounds_are_learned_per_site() {
-        let mut m = three_sites();
-        // Acks from site a come within the round; from sites b and c two
+    fn rounds_are_learned_per_cluster() {
+        let mut m = three_clusters();
+        // Acks from cluster a come within the round; from clusters b and c two
         // rounds later.
         let mut pending: Vec<(u64, WorkerId, u64)> = Vec::new();
         for _ in 0..400 {

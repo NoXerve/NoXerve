@@ -1,4 +1,4 @@
-//! Scopes: several calls that end together, by one deadline.
+//! Task groups: several calls that end together, by one deadline.
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -9,12 +9,13 @@ use crate::gather::{Gather, Unordered};
 use crate::law::Law;
 use crate::{Error, Payload};
 
-/// Runs `f` with a scope that ends `within` from now, and gathers the
+/// Runs `f` with a task group that ends `within` from now, and gathers the
 /// answers of the calls made in it that were not joined.
 ///
-/// Every call in the scope ends by the earlier of its own deadline and the
-/// scope's. A call's [`Task`] cannot leave the scope: the borrow checker
-/// refuses it, so no call outlives the scope that made it. The answers
+/// Every call in the task group ends by the earlier of its own deadline and
+/// the task group's. A call's [`Task`] cannot leave the task group: the
+/// borrow checker refuses it, so no call outlives the task group that made
+/// it. The answers
 /// come back [`Unordered`].
 ///
 /// ```ignore
@@ -31,68 +32,68 @@ use crate::{Error, Payload};
 /// The runtime library chooses how many of the calls run at once. A hosted
 /// component runs one call at a time, so in this version the calls run one
 /// after another, each as it is made, which is one of the schedules the
-/// scope allows.
+/// task group allows.
 pub fn scope<F>(within: Duration, f: F) -> Gather<Payload, Unordered>
 where
     F: for<'s> FnOnce(&'s Scope<'s>),
 {
-    let scope = Scope {
+    let group = Scope {
         deadline: Deadline::after(within),
         parts: RefCell::new(Vec::new()),
         send: &Outgoing::send,
-        scope: PhantomData,
+        invariant: PhantomData,
     };
-    f(&scope);
-    scope.gather()
+    f(&group);
+    group.gather()
 }
 
-/// How a scope sends a call; a test replaces it.
+/// How a task group sends a call; a test replaces it.
 type Send<'a> = &'a dyn Fn(Outgoing) -> Result<Payload, Error>;
 
-/// The calls made in one [`scope`].
+/// The calls made in one task group, made by [`scope`].
 pub struct Scope<'s> {
     deadline: Deadline,
     parts: RefCell<Vec<Option<Result<Payload, Error>>>>,
     send: Send<'s>,
-    scope: PhantomData<&'s mut &'s ()>,
+    invariant: PhantomData<&'s mut &'s ()>,
 }
 
 impl<'s> Scope<'s> {
-    /// The scope's deadline.
+    /// The task group's deadline.
     pub fn deadline(&self) -> Deadline {
         self.deadline
     }
 
-    /// Makes `call` in the scope. The call needs no deadline of its own;
-    /// it ends by the scope's in any case.
+    /// Makes `call` in the task group. The call needs no deadline of its own;
+    /// it ends by the task group's in any case.
     pub fn call<L: Law, D: DeadlineState>(&'s self, call: Call<L, D>) -> Task<'s> {
         let answer = (self.send)(call.bounded(self.deadline));
         let mut parts = self.parts.borrow_mut();
         parts.push(Some(answer));
         Task {
-            scope: self,
+            group: self,
             index: parts.len() - 1,
         }
     }
 
-    /// The answers not joined. Called once the scope's closure has
-    /// returned, so no task of the scope is left.
+    /// The answers not joined. Called once the task group's closure has
+    /// returned, so no task of the task group is left.
     fn gather(&self) -> Gather<Payload, Unordered> {
         Gather::from_results(self.parts.take().into_iter().flatten())
     }
 }
 
-/// A call made in a [`Scope`]. Joining it takes its answer out of the
-/// scope's gather; a task that is not joined leaves its answer there.
+/// A call made in a task group, a [`Scope`]. Joining it takes its answer out
+/// of the task group's gather; a task that is not joined leaves its answer there.
 pub struct Task<'s> {
-    scope: &'s Scope<'s>,
+    group: &'s Scope<'s>,
     index: usize,
 }
 
 impl Task<'_> {
     /// The call's answer.
     pub fn join(self) -> Result<Payload, Error> {
-        self.scope.parts.borrow_mut()[self.index]
+        self.group.parts.borrow_mut()[self.index]
             .take()
             .expect("a task is joined once")
     }
@@ -121,20 +122,20 @@ mod tests {
                 Ok(text(call.function))
             }
         };
-        let scope = Scope {
+        let group = Scope {
             deadline: Deadline::after(Duration::from_secs(1)),
             parts: RefCell::new(Vec::new()),
             send: &send,
-            scope: PhantomData,
+            invariant: PhantomData,
         };
-        let joined = scope.call(GET.call(1, text("a")).within(Duration::from_secs(60)));
-        scope.call(GET.call(2, text("b")));
-        scope.call(CHARGE.call(3, text("c")));
+        let joined = group.call(GET.call(1, text("a")).within(Duration::from_secs(60)));
+        group.call(GET.call(2, text("b")));
+        group.call(CHARGE.call(3, text("c")));
         assert_eq!(
             joined.join().unwrap().decode().unwrap(),
             Value::Text("notes.get".into())
         );
-        let gather = scope.gather();
+        let gather = group.gather();
         assert_eq!((gather.len(), gather.failures().len()), (1, 1));
     }
 }

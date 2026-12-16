@@ -384,7 +384,7 @@ pub enum Accepted {
     Same,
 }
 
-/// The package part of a deployment's trust set: the keys whose package
+/// The package part of a root cluster's trust set: the keys whose package
 /// signatures a host accepts, and the keys whose revocation lists it
 /// accepts. It sits next to the credential issuers (`noxerve-credential`),
 /// and its roles are separate from theirs and from each other: a key is

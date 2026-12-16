@@ -29,8 +29,8 @@
 //!   calls to other workers of the service. Every call has a [`Deadline`];
 //!   only [`law::ReadOnly`] and [`law::Idempotent`] functions can be
 //!   retried or hedged;
-//! * [`scope`] and [`Gather`]: several calls that end by one deadline, and
-//!   their answers, unordered;
+//! * [`scope`] and [`Gather`]: a task group, several calls that end by one
+//!   deadline, and their answers, unordered;
 //! * [`algebra`]: combiners and their laws; [`Gather::reduce`] needs a
 //!   [`CommutativeMonoid`] for unordered parts, and [`laws`] declares the
 //!   laws of a combiner of your own, with a test of each;
@@ -117,12 +117,12 @@ pub mod platform {
 /// and whose host granted it kernel mode. Anywhere else a component that
 /// uses them does not pack, install or start.
 ///
-/// * [`dynamic`](kernel::dynamic): the deployment's services, their
+/// * [`dynamic`](kernel::dynamic): the root cluster's services, their
 ///   descriptions, and calls to any of their functions by name. The
 ///   callee's law for the function decides whether the runtime library
 ///   sends a call again; the call ends by the runtime library's deadline.
 /// * [`manage`](kernel::manage): the service management contract, which
-///   the deployment's service manager implements: `status`, `start`,
+///   the root cluster's service manager implements: `status`, `start`,
 ///   `stop`, `apply`, `rollback` and `logs`.
 pub mod kernel {
     pub use crate::bindings::noxerve::platform::{dynamic, manage};
@@ -159,7 +159,7 @@ pub fn place(key: impl AsRef<[u8]>, k: u32) -> Vec<WorkerId> {
 
 /// Who made the call this worker is running, as the caller's credential
 /// says: the runtime library checked the credential against the
-/// deployment's trust set, and that the caller may call the function,
+/// root cluster's trust set, and that the caller may call the function,
 /// before the function ran. `None` for a caller without a credential, in
 /// `start` and `stop`, and in a callable, which needs no credential. The
 /// calls the function makes, to other workers and in kernel mode to other

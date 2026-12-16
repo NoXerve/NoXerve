@@ -22,7 +22,7 @@ pub(crate) fn epoch_term(epoch: u64) -> i64 {
     i64::try_from(epoch).unwrap_or(i64::MAX)
 }
 
-/// An Ed25519 signing key. The deployment's trust set names each public key
+/// An Ed25519 signing key. The root cluster's trust set names each public key
 /// in one role: an issuer key signs credentials (this crate); a publisher
 /// key signs packages, and a revocation key signs package revocation lists
 /// (`noxerve-pkg`). A key is trusted only in the roles it is listed in.
@@ -238,10 +238,10 @@ impl Restrictions {
 /// What an issuer says about a credential's holder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claims {
-    /// Who the holder is: a user, a machine or an AI agent, or for an
+    /// Who the holder is: a user, a machine or an AI tool, or for an
     /// admission credential a worker.
     pub subject: String,
-    /// The groups the holder is in.
+    /// The user groups the holder is in.
     pub groups: BTreeSet<String>,
     /// The revocation epoch the credential belongs to: it is valid until
     /// the trust set's epoch passes this one. An issuer gives the trust

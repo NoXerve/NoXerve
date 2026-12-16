@@ -88,7 +88,7 @@ pub const ACCESS_DEFAULT: &str = "*";
 
 /// One entry of an `[access]` list: who may call a function. A call is
 /// allowed if any entry of the function's list lets its caller in, or the
-/// deployment's own policy allows it; the runtime library checks before the
+/// root cluster's own policy allows it; the runtime library checks before the
 /// function runs, and refuses with `denied`.
 ///
 /// In the manifest each entry is text: `anyone`, `authenticated`,

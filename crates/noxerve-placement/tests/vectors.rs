@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use noxerve_placement::{
-    ClusterSalt, Needs, Profile, View, WorkerId, place, place_on, prefer_site,
+    GroupSalt, Needs, Profile, View, WorkerId, place, place_on, prefer_cluster,
 };
 use serde_json::{Value as Json, json};
 
@@ -96,7 +96,7 @@ fn ids(json: &Json) -> Vec<WorkerId> {
 fn profile_from(json: &Json) -> Profile {
     Profile {
         weight: json["weight"].as_u64().unwrap() as u32,
-        site: json["site"].as_str().map(str::to_owned),
+        cluster: json["site"].as_str().map(str::to_owned),
         features: json["features"]
             .as_array()
             .unwrap()
@@ -187,7 +187,7 @@ fn salts_match() {
         let seed = unhex(case["seed"].as_str().unwrap());
         let salt = bytes32(case["salt"].as_str().unwrap());
         assert_eq!(reference::salt(&seed), salt);
-        assert!(ClusterSalt::derive(&seed) == ClusterSalt::from_bytes(salt));
+        assert!(GroupSalt::derive(&seed) == GroupSalt::from_bytes(salt));
     }
 }
 
@@ -230,7 +230,7 @@ fn place_matches() {
         let key = unhex(case["key"].as_str().unwrap());
         let k = case["k"].as_u64().unwrap() as usize;
         let expected = ids(&case["result"]);
-        let got = place(&ClusterSalt::from_bytes(salt), &view, &domain, &key, k);
+        let got = place(&GroupSalt::from_bytes(salt), &view, &domain, &key, k);
         assert_eq!(got, expected, "{name}: the crate");
         let spec = reference_place(&salt, &members, &domain, &key, k);
         assert_eq!(spec, expected, "{name}: the reference");
@@ -255,7 +255,7 @@ fn place_on_matches() {
         let k = case["k"].as_u64().unwrap() as usize;
         let expected = ids(&case["result"]);
         let got = place_on(
-            &ClusterSalt::from_bytes(salt),
+            &GroupSalt::from_bytes(salt),
             nodes.iter().map(|(id, p)| (*id, p)),
             &needs,
             &domain,
@@ -279,17 +279,17 @@ fn needs_match() {
 }
 
 #[test]
-fn prefer_site_matches() {
+fn prefer_cluster_matches() {
     let vectors = load();
     for case in vectors["prefer_site"].as_array().unwrap() {
-        let sites: BTreeMap<u64, Option<String>> = case["sites"]
+        let clusters: BTreeMap<u64, Option<String>> = case["sites"]
             .as_object()
             .unwrap()
             .iter()
             .map(|(id, s)| (id.parse().unwrap(), s.as_str().map(str::to_owned)))
             .collect();
-        let got = prefer_site(ids(&case["ranked"]), case["site"].as_str().unwrap(), |id| {
-            sites.get(&id).cloned().flatten()
+        let got = prefer_cluster(ids(&case["ranked"]), case["site"].as_str().unwrap(), |id| {
+            clusters.get(&id).cloned().flatten()
         });
         assert_eq!(got, ids(&case["result"]), "{}", case["name"]);
     }
@@ -298,7 +298,7 @@ fn prefer_site_matches() {
 fn profile_json(p: &Profile) -> Json {
     json!({
         "weight": p.weight,
-        "site": p.site,
+        "site": p.cluster,
         "features": p.features,
         "amounts": p.amounts,
     })
@@ -308,10 +308,15 @@ fn needs_json(n: &Needs) -> Json {
     json!({ "features": n.features, "at_least": n.at_least })
 }
 
-fn profile(weight: u32, site: Option<&str>, features: &[&str], amounts: &[(&str, u64)]) -> Profile {
+fn profile(
+    weight: u32,
+    cluster: Option<&str>,
+    features: &[&str],
+    amounts: &[(&str, u64)],
+) -> Profile {
     Profile {
         weight,
-        site: site.map(str::to_owned),
+        cluster: cluster.map(str::to_owned),
         features: features.iter().map(|f| f.to_string()).collect(),
         amounts: amounts.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
     }
@@ -445,7 +450,7 @@ fn generate_vectors() {
         .iter()
         .map(|(name, salt, epoch, members, domain, key, k)| {
             let view = View::new(*epoch, members.clone());
-            let result = place(&ClusterSalt::from_bytes(*salt), &view, domain, key, *k);
+            let result = place(&GroupSalt::from_bytes(*salt), &view, domain, key, *k);
             json!({
                 "name": name,
                 "salt": hex(salt),
@@ -588,7 +593,7 @@ fn generate_vectors() {
         .iter()
         .map(|(name, nodes, needs, domain, key, k)| {
             let result = place_on(
-                &ClusterSalt::from_bytes(lab),
+                &GroupSalt::from_bytes(lab),
                 nodes.iter().map(|(id, p)| (*id, p)),
                 needs,
                 domain,
@@ -642,7 +647,7 @@ fn generate_vectors() {
         })
         .collect();
 
-    let sites: BTreeMap<u64, Option<&str>> = [
+    let clusters: BTreeMap<u64, Option<&str>> = [
         (2, Some("home")),
         (4, Some("home")),
         (5, Some("cloud")),
@@ -658,15 +663,15 @@ fn generate_vectors() {
     ];
     let prefer_cases: Vec<Json> = prefer_inputs
         .iter()
-        .map(|(name, ranked, site)| {
-            let result = prefer_site(ranked.clone(), site, |id| {
-                sites.get(&id).copied().flatten().map(str::to_owned)
+        .map(|(name, ranked, cluster)| {
+            let result = prefer_cluster(ranked.clone(), cluster, |id| {
+                clusters.get(&id).copied().flatten().map(str::to_owned)
             });
             json!({
                 "name": name,
                 "ranked": ranked,
-                "site": site,
-                "sites": sites.iter().map(|(id, s)| (id.to_string(), json!(s))).collect::<serde_json::Map<_, _>>(),
+                "site": cluster,
+                "sites": clusters.iter().map(|(id, s)| (id.to_string(), json!(s))).collect::<serde_json::Map<_, _>>(),
                 "result": result,
             })
         })

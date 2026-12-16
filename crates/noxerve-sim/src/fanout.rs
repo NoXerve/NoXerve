@@ -28,64 +28,65 @@ pub fn run(args: &Args, r: &mut Report) {
     delivery(args, r);
 }
 
-/// Trees for many messages from random senders, without and with sites.
+/// Trees for many messages from random senders, without and with clusters.
 fn trees(args: &Args, r: &mut Report) {
     const S: &str = "fan-out tree";
     let n = args.members() as usize;
     let view = View::new(1, 0..n as WorkerId);
     let plan = FanoutPlan::new(&salt(), &view);
-    let sites = ["a", "b", "c"];
-    let site_of = |w: WorkerId| Some(sites[w as usize % 3].to_string());
-    let sited = FanoutPlan::with_sites(&salt(), &view, site_of);
+    let clusters = ["a", "b", "c"];
+    let cluster_of = |w: WorkerId| Some(clusters[w as usize % 3].to_string());
+    let clustered = FanoutPlan::with_clusters(&salt(), &view, cluster_of);
     let messages = 10_000u64;
     let mut rng = noxerve_placement::balance::Rng::new(args.seed);
     let mut forwarded = vec![0u64; n];
-    let (mut depth, mut sited_depth, mut extra_crossings) = (0, 0, 0u64);
+    let (mut depth, mut clustered_depth, mut extra_crossings) = (0, 0, 0u64);
     for seq in 0..messages {
         let sender = rng.index(n) as WorkerId;
         let tree = plan.tree(sender, &seq.to_be_bytes(), FANOUT);
         depth = depth.max(tree.depth());
         count_forwards(&tree, &mut forwarded);
-        let tree = sited.tree(sender, &seq.to_be_bytes(), FANOUT);
-        sited_depth = sited_depth.max(tree.depth());
-        extra_crossings += (tree.cross_site_edges() as u64).abs_diff(sites.len() as u64 - 1);
+        let tree = clustered.tree(sender, &seq.to_be_bytes(), FANOUT);
+        clustered_depth = clustered_depth.max(tree.depth());
+        extra_crossings += (tree.cross_cluster_edges() as u64).abs_diff(clusters.len() as u64 - 1);
     }
     let bound = FanoutTree::heap_depth(n, FANOUT);
-    let sited_bound = FanoutTree::depth_bound(sites.len(), n.div_ceil(sites.len()), FANOUT);
+    let clustered_bound =
+        FanoutTree::depth_bound(clusters.len(), n.div_ceil(clusters.len()), FANOUT);
     let mean = forwarded.iter().sum::<u64>() as f64 / n as f64;
     let max = *forwarded.iter().max().unwrap_or(&0) as f64 / mean;
     let min = *forwarded.iter().min().unwrap_or(&0) as f64 / mean;
     r.add(
         S,
-        format!("{messages} trees over {n} members, fan-out {FANOUT}: deepest"),
+        format!("{messages} trees over {n} workers, fan-out {FANOUT}: deepest"),
         depth as f64,
         "hops",
         Limit::AtMost(bound as f64),
     );
     r.add(
         S,
-        "copies forwarded: busiest member / mean",
+        "copies forwarded: busiest worker / mean",
         max,
         "×",
         Limit::AtMost(1.2),
     );
     r.add(
         S,
-        "copies forwarded: idlest member / mean",
+        "copies forwarded: idlest worker / mean",
         min,
         "×",
         Limit::AtLeast(0.8),
     );
     r.add(
         S,
-        "three sites: deepest",
-        sited_depth as f64,
+        "three clusters: deepest",
+        clustered_depth as f64,
         "hops",
-        Limit::AtMost(sited_bound as f64),
+        Limit::AtMost(clustered_bound as f64),
     );
     r.add(
         S,
-        "three sites: crossings beyond one per other site",
+        "three clusters: crossings beyond one per other cluster",
         extra_crossings as f64,
         "",
         Limit::AtMost(0.0),
@@ -108,14 +109,14 @@ fn delivery(args: &Args, r: &mut Report) {
     let clean = deliver(args.seed, n, FANOUT, 0.0, 0.0);
     r.add(
         S,
-        format!("5% loss, 5% crash: live members reached, of {}", tree.live),
+        format!("5% loss, 5% crash: live workers reached, of {}", tree.live),
         tree.reached as f64,
         "",
         Limit::AtLeast(tree.live as f64),
     );
     r.add(
         S,
-        "half the live members have it after",
+        "half the live workers have it after",
         rounds(tree.p50_us),
         "rounds",
         Limit::Report,
@@ -129,7 +130,7 @@ fn delivery(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "every live member has it after",
+        "every live worker has it after",
         rounds(tree.all_live_us),
         "rounds",
         Limit::Report,
@@ -143,14 +144,14 @@ fn delivery(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "direct sends: every live member has it after",
+        "direct sends: every live worker has it after",
         rounds(direct.all_live_us),
         "rounds",
         Limit::Report,
     );
     r.add(
         S,
-        "copies of the payload per member",
+        "copies of the payload per worker",
         tree.data as f64 / n as f64,
         "",
         Limit::AtMost(1.5),
@@ -165,7 +166,7 @@ fn delivery(args: &Args, r: &mut Report) {
     r.add(S, "pulls", tree.pulls as f64, "", Limit::Report);
     r.add(
         S,
-        "digests per member",
+        "digests per worker",
         tree.digests as f64 / n as f64,
         "",
         Limit::Report,
@@ -179,7 +180,7 @@ fn delivery(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "no faults: every member has it after",
+        "no faults: every worker has it after",
         rounds(clean.all_live_us),
         "rounds",
         Limit::Report,
