@@ -203,22 +203,25 @@ jobs:
           path: scale.json
           retention-days: 90
 
-  # Nightly: 5,000 members and 10,000 nodes, one part per runner.
+  # Nightly: 5,000 members and 10,000 nodes, one part per runner. The
+  # heterogeneous scenario runs 3,000 members: at 5,000 it needs more
+  # memory than one runner has. Each part reports its peak memory, so the
+  # margin stays in view.
   scale-nightly:
-    name: Scale checks, 5,000 members (${{ matrix.only }})
+    name: Scale checks, ${{ matrix.members }} members (${{ matrix.only }})
     if: ${{ github.event_name == 'schedule' || inputs.nightly }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        only:
-          - placement,routing,balance,fanout,relays
-          - membership
-          - heterogeneous
-          - stress-starved
-          - stress-lossy
-          - stress-slowed
+        include:
+          - { only: "placement,routing,balance,fanout,relays", members: "5,000" }
+          - { only: membership, members: "5,000" }
+          - { only: heterogeneous, members: "3,000" }
+          - { only: stress-starved, members: "5,000" }
+          - { only: stress-lossy, members: "5,000" }
+          - { only: stress-slowed, members: "5,000" }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -226,13 +229,18 @@ jobs:
         with:
           shared-key: scale
           save-if: false
+      - name: Build
+        run: cargo build --release --locked -p noxerve-sim
       - name: Simulate a deployment
         env:
           ONLY: ${{ matrix.only }}
-        run: >
-          cargo run --release --locked -p noxerve-sim --
-          --nodes 10000 --members 5000 --keys 100000 --only "$ONLY"
-          --summary "$GITHUB_STEP_SUMMARY" --json scale.json
+          MEMBERS: ${{ matrix.members }}
+        run: |
+          [ -x /usr/bin/time ] || { sudo apt-get update -q && sudo apt-get install -y -q time; }
+          /usr/bin/time -v -o time.txt target/release/noxerve-sim \
+            --nodes 10000 --members "${MEMBERS//,/}" --keys 100000 --only "$ONLY" \
+            --summary "$GITHUB_STEP_SUMMARY" --json scale.json
+          grep -E 'Maximum resident|Elapsed' time.txt | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
