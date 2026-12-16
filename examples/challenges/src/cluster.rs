@@ -76,9 +76,14 @@ impl Cluster {
                 Ok(w) => break w,
                 // A worker restarted under its key is refused while a link
                 // to its previous process still answers; that link closes
-                // once the group finds the previous process gone.
+                // once the group finds the previous process gone. A member
+                // that has itself just started refuses joins until it is
+                // in the group, and the start does not try the next one.
                 Err(e)
-                    if format!("{e:?}").contains("Collision") && started.elapsed() < PATIENCE =>
+                    if ["Collision", "NotAnnounced"]
+                        .iter()
+                        .any(|r| format!("{e:?}").contains(r))
+                        && started.elapsed() < PATIENCE =>
                 {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
