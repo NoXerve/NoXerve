@@ -1457,8 +1457,8 @@ impl Worker {
     pub async fn drain(self, grace: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + grace;
         self.set_health(Health::Draining);
-        // Gossip reaches every member within a few protocol periods.
-        let spread = noxerve_membership::Config::default().probe_interval * 3;
+        // Gossip reaches every member within a few membership rounds.
+        let spread = crate::mesh::ROUND * 3;
         tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + spread)).await;
         let left = self.mesh().in_flight.idle(deadline).await;
         self.shutdown().await;

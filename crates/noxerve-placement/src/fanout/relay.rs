@@ -1,10 +1,8 @@
 //! Delivery and repair for broadcasts, as a sans-IO state machine.
 //!
 //! A [`Relay`] runs in every member. It pushes each message down the
-//! message's [broadcast tree](super), and repairs what the tree loses, in
-//! the style of Bimodal Multicast (Birman et al., 1999) and Plumtree
-//! (Leitão, Pereira and Rodrigues, 2007): the tree is the fast path, gossip
-//! is the safety net.
+//! message's [broadcast tree](super), and repairs what the tree loses:
+//! the tree is the fast path, gossip is the safety net.
 //!
 //! - **Push.** The sender numbers its messages `1, 2, 3...` and sends each to
 //!   its children in the tree for `(sender, seq)`; the sequence number is the
@@ -12,60 +10,71 @@
 //!   delivers it and forwards it to its own children, whoever it came from,
 //!   so a repaired member repairs its subtree too.
 //! - **Gaps.** A member that receives `seq` from a sender after `seq - 2` knows
-//!   that `seq - 1` is missing. It waits `gap_wait` for the tree to deliver
-//!   it, then pulls it.
+//!   that `seq - 1` is missing. It waits `gap_ticks` of its own ticks for
+//!   the tree to deliver it, then pulls it.
 //! - **Checks.** A digest lists, per sender, the highest sequence number a
-//!   member has delivered. `check_delay` after a member first delivers a message, it sends
-//!   its digest to its children in that message's tree, and after twice that
-//!   delay to its grandchildren. A child the copy did not reach learns of it
-//!   from its parent, and a member whose parent crashed learns of it from its
-//!   grandparent; either pulls it from the member that told it. Checks to the
-//!   same member are merged into one digest.
-//! - **Gossip.** As a safety net, for `digest_rounds` intervals after it last
+//!   member has delivered. `check_ticks` ticks after a member first
+//!   delivers a message, it sends its digest to its children in that
+//!   message's tree, and twice that many ticks after, to its grandchildren.
+//!   A child the copy did not reach learns of it from its parent, and a
+//!   member whose parent crashed learns of it from its grandparent; either
+//!   pulls it from the member that told it. Checks to the same member are
+//!   merged into one digest.
+//! - **Gossip.** As a safety net, for `digest_rounds` digests after it last
 //!   delivered something new, a member also sends its digest to one random
-//!   member every `digest_interval`. A member that learns of messages it
+//!   member every `digest_ticks` ticks. A member that learns of messages it
 //!   lacks pulls them from the digest's sender; a member that knows more
 //!   answers with its own digest, so the other side pulls. This finds what
 //!   both a parent and a grandparent failed to deliver, and the last message
 //!   of a burst, which no gap reveals.
 //! - **Pulls.** A missing message is pulled first from whoever revealed it,
-//!   or else from its parent in the tree, then from random members, every
-//!   `pull_timeout`, at most `pull_attempts` times; after that the relay
-//!   reports it [`Output::Lost`].
+//!   or else from its parent in the tree, then from random members. A pull
+//!   moves on to the next member when the one asked is reported
+//!   [unreachable](Relay::unreachable) or leaves the view, or after
+//!   `pull_ticks` ticks without an answer, at most `pull_attempts` times;
+//!   after that the relay reports it [`Output::Lost`].
 //! - **View changes.** [`Relay::set_view`] installs a new plan. Trees are
 //!   recomputed on the new view, and a pending pull whose target left the
 //!   view is sent again at once, to the member's parent in the new tree.
 //!
-//! The relay opens no sockets and reads no clock: the caller passes the
-//! time to every call and sends the messages it returns. Randomness comes
-//! from a seed. Every message is delivered at most once per member; messages
-//! from one sender may be delivered out of order.
+//! The relay opens no sockets and reads no clock: the caller calls
+//! [`Relay::tick`] at a pace of its choosing, a tick carrying no value,
+//! and sends the messages it returns. Every wait is a count of those
+//! ticks. Randomness comes from a seed. Every message is delivered at most
+//! once per member; messages from one sender may be delivered out of
+//! order.
 
 use super::{FanoutPlan, FanoutTree};
 use crate::WorkerId;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// A message's bytes, shared between the copies sent to several children.
 pub type Payload = Arc<[u8]>;
 
-/// Settings of a [`Relay`].
+/// Settings of a [`Relay`], in ticks of the relay's own loop and in
+/// counts. The defaults suit a loop that ticks every 25 ms or so; the
+/// caller picks the pace. A wait of `t` ticks lasts at least `t - 1` full
+/// ticks, as the first may come at once: a gap waits 50 to 75 ms at that
+/// pace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayConfig {
     /// Most children a member forwards a message to.
     pub fanout: usize,
-    /// How long a gap may stay open before the missing message is pulled.
-    pub gap_wait: Duration,
-    /// How long after delivering a message a member checks its children
-    /// (twice this for its grandchildren).
-    pub check_delay: Duration,
-    /// How long to wait for a pulled message before asking another member.
-    pub pull_timeout: Duration,
+    /// How many ticks a gap may stay open before the missing message is
+    /// pulled. Default 3.
+    pub gap_ticks: u32,
+    /// How many ticks after delivering a message a member checks its
+    /// children (twice as many for its grandchildren). Default 3.
+    pub check_ticks: u32,
+    /// How many ticks a pull waits for its answer before asking another
+    /// member, unless the member asked is reported unreachable or leaves
+    /// the view first. Default 5.
+    pub pull_ticks: u32,
     /// How many members are asked for a missing message before giving up.
     pub pull_attempts: u32,
-    /// Time between two digests.
-    pub digest_interval: Duration,
+    /// Ticks between two digests. Default 4.
+    pub digest_ticks: u32,
     /// How many digests a member sends after it last delivered something new.
     pub digest_rounds: u32,
     /// How many recent messages per sender are kept to answer pulls.
@@ -76,11 +85,11 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             fanout: 8,
-            gap_wait: Duration::from_millis(50),
-            check_delay: Duration::from_millis(50),
-            pull_timeout: Duration::from_millis(100),
+            gap_ticks: 3,
+            check_ticks: 3,
+            pull_ticks: 5,
             pull_attempts: 10,
-            digest_interval: Duration::from_millis(100),
+            digest_ticks: 4,
             digest_rounds: 10,
             retain: 1024,
         }
@@ -178,7 +187,8 @@ impl SenderLog {
 
 #[derive(Debug)]
 struct Pending {
-    due: Duration,
+    /// The tick at which it is pulled (again).
+    due: u64,
     attempts: u32,
     /// A member known to have the message.
     hint: Option<WorkerId>,
@@ -199,12 +209,14 @@ pub struct Relay {
     next_seq: u64,
     logs: BTreeMap<WorkerId, SenderLog>,
     pending: BTreeMap<(WorkerId, u64), Pending>,
-    /// Members to send a check digest to, and when.
-    checks: BTreeMap<WorkerId, Duration>,
+    /// Members to send a check digest to, and at which tick.
+    checks: BTreeMap<WorkerId, u64>,
     /// Digests still to send since the last new delivery.
     digests_left: u32,
-    next_digest: Duration,
-    trees: HashMap<(WorkerId, u64), FanoutTree>,
+    next_digest: u64,
+    /// The ticks run so far.
+    ticks: u64,
+    trees: BTreeMap<(WorkerId, u64), FanoutTree>,
 }
 
 /// Trees cached per relay; the cache is emptied when it fills up and on
@@ -227,8 +239,9 @@ impl Relay {
             pending: BTreeMap::new(),
             checks: BTreeMap::new(),
             digests_left: 0,
-            next_digest: Duration::ZERO,
-            trees: HashMap::new(),
+            next_digest: 0,
+            ticks: 0,
+            trees: BTreeMap::new(),
         }
     }
 
@@ -254,23 +267,23 @@ impl Relay {
 
     /// Broadcasts `payload`. Returns its sequence number and the outputs,
     /// which include delivering it to this member.
-    pub fn broadcast(&mut self, now: Duration, payload: Payload) -> (u64, Vec<Output>) {
+    pub fn broadcast(&mut self, payload: Payload) -> (u64, Vec<Output>) {
         let seq = self.next_seq;
         self.next_seq += 1;
         let mut out = Vec::new();
-        self.accept(now, self.me, self.me, seq, payload, &mut out);
+        self.accept(self.me, self.me, seq, payload, &mut out);
         (seq, out)
     }
 
     /// Handles a message from `from`.
-    pub fn receive(&mut self, now: Duration, from: WorkerId, message: Message) -> Vec<Output> {
+    pub fn receive(&mut self, from: WorkerId, message: Message) -> Vec<Output> {
         let mut out = Vec::new();
         match message {
             Message::Data {
                 sender,
                 seq,
                 payload,
-            } => self.accept(now, from, sender, seq, payload, &mut out),
+            } => self.accept(from, sender, seq, payload, &mut out),
             Message::Pull { sender, seqs } => {
                 if let Some(log) = self.logs.get(&sender) {
                     for seq in seqs {
@@ -299,7 +312,7 @@ impl Relay {
                     they_lack |= log.top() > known;
                 }
                 for &(sender, high) in &heads {
-                    self.learn(now, sender, high, Some(from));
+                    self.learn(sender, high, Some(from));
                 }
                 if they_lack && !reply {
                     out.push(Output::Send {
@@ -310,16 +323,18 @@ impl Relay {
                         },
                     });
                 }
-                self.pull_due(now, &mut out);
+                self.pull_due(&mut out);
             }
         }
         out
     }
 
-    /// Sends pulls and digests that are due.
-    pub fn tick(&mut self, now: Duration) -> Vec<Output> {
+    /// Runs one tick: sends the pulls, checks and digests that are due.
+    pub fn tick(&mut self) -> Vec<Output> {
+        self.ticks += 1;
+        let now = self.ticks;
         let mut out = Vec::new();
-        self.pull_due(now, &mut out);
+        self.pull_due(&mut out);
         let due: Vec<WorkerId> = self
             .checks
             .iter()
@@ -341,7 +356,7 @@ impl Relay {
         }
         if self.digests_left > 0 && now >= self.next_digest {
             self.digests_left -= 1;
-            self.next_digest = now + self.config.digest_interval;
+            self.next_digest = now + u64::from(self.config.digest_ticks.max(1));
             if let Some(to) = self.random_member() {
                 out.push(Output::Send {
                     to,
@@ -355,32 +370,54 @@ impl Relay {
         out
     }
 
-    /// When [`tick`](Self::tick) should be called next, if at all.
-    pub fn next_deadline(&self) -> Option<Duration> {
-        let pull = self.pending.values().map(|p| p.due).min();
-        let check = self.checks.values().min().copied();
-        let digest = (self.digests_left > 0).then_some(self.next_digest);
-        pull.into_iter().chain(check).chain(digest).min()
+    /// Whether ticks have nothing to do: no pull, check or digest waits.
+    /// A caller may stop ticking an idle relay until the next call that
+    /// hands it something.
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_empty() && self.checks.is_empty() && self.digests_left == 0
+    }
+
+    /// The ticks run so far.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
     }
 
     /// Installs the plan of a new view. Pulls waiting on a member that left
     /// are sent again at once.
-    pub fn set_view(&mut self, now: Duration, plan: FanoutPlan) -> Vec<Output> {
+    pub fn set_view(&mut self, plan: FanoutPlan) -> Vec<Output> {
         self.plan = plan;
         self.trees.clear();
+        let now = self.ticks;
         for p in self.pending.values_mut() {
             if p.last.is_some_and(|w| !self.plan.contains(w)) {
                 p.due = now;
             }
         }
         let mut out = Vec::new();
-        self.pull_due(now, &mut out);
+        self.pull_due(&mut out);
+        out
+    }
+
+    /// The caller could not reach `member`: its link closed or failed to
+    /// open, or membership suspects it. Pulls waiting on it are sent again
+    /// at once, to another member.
+    pub fn unreachable(&mut self, member: WorkerId) -> Vec<Output> {
+        let now = self.ticks;
+        for p in self.pending.values_mut() {
+            if p.last == Some(member) {
+                p.due = now;
+            }
+            if p.hint == Some(member) {
+                p.hint = None;
+            }
+        }
+        let mut out = Vec::new();
+        self.pull_due(&mut out);
         out
     }
 
     fn accept(
         &mut self,
-        now: Duration,
         from: WorkerId,
         sender: WorkerId,
         seq: u64,
@@ -391,7 +428,7 @@ impl Relay {
             return;
         }
         // Everything between the last known message and this one is missing.
-        self.learn(now, sender, seq.saturating_sub(1), None);
+        self.learn(sender, seq.saturating_sub(1), None);
         let log = self.logs.entry(sender).or_default();
         log.high = log.high.max(seq);
         log.mark(seq);
@@ -400,8 +437,9 @@ impl Relay {
             log.kept.pop_first();
         }
         self.pending.remove(&(sender, seq));
+        let now = self.ticks;
         if self.digests_left == 0 || self.next_digest < now {
-            self.next_digest = now + self.config.digest_interval;
+            self.next_digest = now + u64::from(self.config.digest_ticks.max(1));
         }
         self.digests_left = self.config.digest_rounds;
         out.push(Output::Deliver {
@@ -410,10 +448,8 @@ impl Relay {
             payload: payload.clone(),
         });
         let me = self.me;
-        let (near, far) = (
-            now + self.config.check_delay,
-            now + 2 * self.config.check_delay,
-        );
+        let check = u64::from(self.config.check_ticks.max(1));
+        let (near, far) = (now + check, now + 2 * check);
         let mut checks = Vec::new();
         let tree = self.tree(sender, seq);
         for &child in tree.children(me) {
@@ -438,7 +474,7 @@ impl Relay {
 
     /// Records that `sender` has sent up to `high`, and schedules pulls for
     /// what this member lacks. `hint` has those messages.
-    fn learn(&mut self, now: Duration, sender: WorkerId, high: u64, hint: Option<WorkerId>) {
+    fn learn(&mut self, sender: WorkerId, high: u64, hint: Option<WorkerId>) {
         if sender == self.me {
             return;
         }
@@ -449,8 +485,8 @@ impl Relay {
         let from = log.high.max(log.low).max(high.saturating_sub(MAX_GAP)) + 1;
         log.high = high;
         let due = match hint {
-            Some(_) => now,
-            None => now + self.config.gap_wait,
+            Some(_) => self.ticks,
+            None => self.ticks + u64::from(self.config.gap_ticks),
         };
         for seq in from..=high {
             if !log.has(seq) {
@@ -465,7 +501,8 @@ impl Relay {
         }
     }
 
-    fn pull_due(&mut self, now: Duration, out: &mut Vec<Output>) {
+    fn pull_due(&mut self, out: &mut Vec<Output>) {
+        let now = self.ticks;
         let due: Vec<(WorkerId, u64)> = self
             .pending
             .iter()
@@ -486,7 +523,7 @@ impl Relay {
             let p = self.pending.get_mut(&(sender, seq)).expect("pending");
             p.attempts += 1;
             p.last = Some(target);
-            p.due = now + self.config.pull_timeout;
+            p.due = now + u64::from(self.config.pull_ticks.max(1));
             batches.entry((target, sender)).or_default().push(seq);
         }
         for ((to, sender), seqs) in batches {
@@ -507,16 +544,26 @@ impl Relay {
         {
             return Some(hint);
         }
+        let last = p.last;
         if p.parent_asked != Some(epoch) {
             p.parent_asked = Some(epoch);
             let me = self.me;
             if let Some(parent) = self.tree(sender, seq).parent(me)
                 && parent != me
+                && Some(parent) != last
             {
                 return Some(parent);
             }
         }
-        self.random_member()
+        // Another member than the one asked last, if a few draws find one.
+        let mut pick = self.random_member();
+        for _ in 0..8 {
+            if pick != last {
+                break;
+            }
+            pick = self.random_member();
+        }
+        pick
     }
 
     fn tree(&mut self, sender: WorkerId, seq: u64) -> &FanoutTree {
@@ -579,8 +626,9 @@ mod tests {
         }
     }
 
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
+    /// Runs `n` ticks and returns everything they produced.
+    fn ticks(relay: &mut Relay, n: u32) -> Vec<Output> {
+        (0..n).flat_map(|_| relay.tick()).collect()
     }
 
     fn sends(out: &[Output]) -> Vec<(WorkerId, Message)> {
@@ -604,7 +652,7 @@ mod tests {
     fn broadcast_goes_to_the_senders_children() {
         let p = plan(1, 1..=10);
         let mut relay = Relay::new(1, p.clone(), config(), 7);
-        let (seq, out) = relay.broadcast(ms(0), Arc::from(&b"hi"[..]));
+        let (seq, out) = relay.broadcast(Arc::from(&b"hi"[..]));
         assert_eq!(seq, 1);
         assert!(matches!(
             out[0],
@@ -624,7 +672,7 @@ mod tests {
         let tree = p.tree(1, &1u64.to_be_bytes(), 2);
         let me = tree.children(1)[0];
         let mut relay = Relay::new(me, p, config(), 7);
-        let out = relay.receive(ms(1), 1, data(1, 1));
+        let out = relay.receive(1, data(1, 1));
         let delivered = out
             .iter()
             .filter(|o| matches!(o, Output::Deliver { .. }))
@@ -632,7 +680,7 @@ mod tests {
         assert_eq!(delivered, 1);
         let to: Vec<_> = sends(&out).into_iter().map(|(to, _)| to).collect();
         assert_eq!(to, tree.children(me));
-        assert!(relay.receive(ms(2), 5, data(1, 1)).is_empty());
+        assert!(relay.receive(5, data(1, 1)).is_empty());
     }
 
     #[test]
@@ -640,10 +688,13 @@ mod tests {
         let p = plan(1, 1..=10);
         let me = 4;
         let mut relay = Relay::new(me, p.clone(), config(), 7);
-        relay.receive(ms(0), 9, data(1, 3));
+        relay.receive(9, data(1, 3));
         assert_eq!(relay.missing(), 2);
-        assert!(sends(&relay.tick(ms(10))).is_empty(), "waits for the tree");
-        let pulls = sends(&relay.tick(ms(60)));
+        assert!(
+            sends(&ticks(&mut relay, 2)).is_empty(),
+            "waits for the tree"
+        );
+        let pulls = sends(&relay.tick());
         // Seqs 1 and 2 go to their own tree parents.
         let mut asked: Vec<_> = pulls
             .iter()
@@ -655,8 +706,8 @@ mod tests {
         asked.sort_unstable();
         let parent = |seq: u64| p.tree(1, &seq.to_be_bytes(), 2).parent(me).unwrap();
         assert_eq!(asked, vec![(1, parent(1)), (2, parent(2))]);
-        relay.receive(ms(70), parent(1), data(1, 1));
-        relay.receive(ms(70), parent(2), data(1, 2));
+        relay.receive(parent(1), data(1, 1));
+        relay.receive(parent(2), data(1, 2));
         assert_eq!(relay.missing(), 0);
         assert!(relay.has(1, 1) && relay.has(1, 2) && relay.has(1, 3));
     }
@@ -666,11 +717,10 @@ mod tests {
         let p = plan(1, 1..=10);
         let mut a = Relay::new(2, p.clone(), config(), 1);
         let mut b = Relay::new(3, p, config(), 2);
-        a.receive(ms(0), 1, data(1, 1));
+        a.receive(1, data(1, 1));
         // `a` gossips to someone; hand its digest to `b` instead.
         let heads = vec![(1, 1)];
         let out = b.receive(
-            ms(5),
             2,
             Message::Digest {
                 heads,
@@ -687,9 +737,9 @@ mod tests {
                 }
             )]
         );
-        let answer = sends(&a.receive(ms(6), 3, sends(&out)[0].1.clone()));
+        let answer = sends(&a.receive(3, sends(&out)[0].1.clone()));
         assert_eq!(answer, vec![(3, data(1, 1))]);
-        b.receive(ms(7), 2, answer[0].1.clone());
+        b.receive(2, answer[0].1.clone());
         assert!(b.has(1, 1));
     }
 
@@ -697,9 +747,8 @@ mod tests {
     fn a_member_that_knows_more_answers_a_digest() {
         let p = plan(1, 1..=10);
         let mut a = Relay::new(2, p, config(), 1);
-        a.receive(ms(0), 1, data(1, 1));
+        a.receive(1, data(1, 1));
         let out = sends(&a.receive(
-            ms(1),
             5,
             Message::Digest {
                 heads: vec![],
@@ -718,7 +767,6 @@ mod tests {
         );
         // An answer is never answered.
         let out = a.receive(
-            ms(2),
             5,
             Message::Digest {
                 heads: vec![],
@@ -732,18 +780,18 @@ mod tests {
     fn digests_stop_after_their_rounds() {
         let p = plan(1, 1..=10);
         let mut a = Relay::new(2, p, config(), 1);
-        assert_eq!(a.next_deadline(), None, "a quiet relay sleeps");
-        a.receive(ms(0), 1, data(1, 1));
+        assert!(a.is_idle(), "a quiet relay may sleep");
+        a.receive(1, data(1, 1));
         let mut digests = 0;
-        let mut now = ms(0);
-        while let Some(at) = a.next_deadline() {
-            now = now.max(at);
-            digests += sends(&a.tick(now))
+        while !a.is_idle() {
+            digests += sends(&a.tick())
                 .iter()
                 .filter(|(_, m)| matches!(m, Message::Digest { reply: false, .. }))
                 .count();
         }
         assert_eq!(digests, config().digest_rounds as usize);
+        let c = config();
+        assert!(a.ticks() >= u64::from(c.digest_rounds * c.digest_ticks) - 1);
     }
 
     #[test]
@@ -751,7 +799,7 @@ mod tests {
         let p = plan(1, 1..=20);
         let tree = p.tree(1, &1u64.to_be_bytes(), 2);
         let mut relay = Relay::new(1, p, config(), 7);
-        relay.broadcast(ms(0), Arc::from(&b"x"[..]));
+        relay.broadcast(Arc::from(&b"x"[..]));
         let checked = |out: Vec<Output>| -> Vec<WorkerId> {
             let mut to: Vec<_> = sends(&out)
                 .into_iter()
@@ -768,26 +816,28 @@ mod tests {
             .flat_map(|&c| tree.children(c).to_vec())
             .collect();
         grandchildren.sort_unstable();
-        assert!(checked(relay.tick(ms(49))).is_empty());
-        assert_eq!(checked(relay.tick(ms(50))), children);
-        assert_eq!(checked(relay.tick(ms(100))), grandchildren);
+        assert!(checked(ticks(&mut relay, 2)).is_empty());
+        assert_eq!(checked(relay.tick()), children);
+        assert!(checked(ticks(&mut relay, 2)).is_empty());
+        assert_eq!(checked(relay.tick()), grandchildren);
     }
 
     #[test]
     fn a_view_change_resends_pulls_to_the_new_parent() {
         let p1 = plan(1, 1..=10);
-        let me = 4;
+        // A member whose parent for (1, 1) is not the sender itself.
+        let tree = p1.tree(1, &1u64.to_be_bytes(), 2);
+        let me = (2..=10)
+            .find(|&w| tree.parent(w).is_some_and(|p| p != 1))
+            .expect("a member two levels down");
         let mut relay = Relay::new(me, p1.clone(), config(), 7);
-        relay.receive(ms(0), 9, data(1, 2));
-        let pulls = sends(&relay.tick(ms(60)));
+        relay.receive(9, data(1, 2));
+        let pulls = sends(&ticks(&mut relay, 3));
         let (old_parent, _) = pulls[0];
-        assert_eq!(
-            Some(old_parent),
-            p1.tree(1, &1u64.to_be_bytes(), 2).parent(me)
-        );
+        assert_eq!(Some(old_parent), tree.parent(me));
         // The parent dies; the new view leaves it out.
         let p2 = plan(2, (1..=10).filter(|&w| w != old_parent));
-        let out = sends(&relay.set_view(ms(70), p2.clone()));
+        let out = sends(&relay.set_view(p2.clone()));
         let new_parent = p2.tree(1, &1u64.to_be_bytes(), 2).parent(me).unwrap();
         assert_eq!(
             out,
@@ -805,18 +855,39 @@ mod tests {
     fn a_message_nobody_has_is_reported_lost() {
         let p = plan(1, 1..=10);
         let mut relay = Relay::new(4, p, config(), 7);
-        relay.receive(ms(0), 9, data(1, 2));
-        let mut now = ms(0);
+        relay.receive(9, data(1, 2));
         let mut lost = Vec::new();
-        while let Some(at) = relay.next_deadline() {
-            now = now.max(at);
-            for o in relay.tick(now) {
-                if let Output::Lost { sender, seq } = o {
-                    lost.push((sender, seq));
+        let mut pulls = 0;
+        while relay.missing() > 0 {
+            for o in relay.tick() {
+                match o {
+                    Output::Lost { sender, seq } => lost.push((sender, seq)),
+                    Output::Send {
+                        message: Message::Pull { .. },
+                        ..
+                    } => pulls += 1,
+                    _ => {}
                 }
             }
         }
         assert_eq!(lost, vec![(1, 1)]);
+        assert_eq!(pulls, config().pull_attempts);
         assert_eq!(relay.missing(), 0);
+    }
+
+    #[test]
+    fn a_pull_moves_on_at_once_when_its_member_is_unreachable() {
+        let p = plan(1, 1..=10);
+        let me = 4;
+        let mut relay = Relay::new(me, p, config(), 7);
+        relay.receive(9, data(1, 2));
+        let pulls = sends(&ticks(&mut relay, 3));
+        let (asked, _) = pulls[0];
+        let again = sends(&relay.unreachable(asked));
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_ne!(again[0].0, asked);
+        assert!(matches!(&again[0].1, Message::Pull { sender: 1, seqs } if seqs == &[1]));
+        // Others' pulls are not touched.
+        assert!(sends(&relay.unreachable(99)).is_empty());
     }
 }

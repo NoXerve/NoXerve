@@ -1,0 +1,236 @@
+//! A group of workers of one service on a [`Net`], which a test crashes,
+//! restarts, partitions and heals.
+//!
+//! A crash cuts the worker off before it stops, so the group hears no
+//! goodbye and must find out by itself, as when a process dies. A restart
+//! starts the worker again with the same peer key, so the same worker id,
+//! with its data directory (a process that restarts) or without one (a
+//! machine that lost its disk).
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use noxerve_runtime::{Worker, WorkerBuilder, WorkerId};
+
+use crate::net::{Net, Slot};
+
+/// How long a test waits for something before it fails. It only keeps a
+/// broken test from hanging: no test checks how long anything took.
+pub const PATIENCE: Duration = Duration::from_secs(180);
+
+type Build = Arc<dyn Fn(WorkerBuilder, usize) -> WorkerBuilder + Send + Sync>;
+
+/// The workers of one service on a test's net.
+pub struct Cluster {
+    /// The net they talk over.
+    pub net: Net,
+    service: String,
+    build: Build,
+    slots: Vec<Slot>,
+    workers: Vec<Option<Worker>>,
+    durable: bool,
+}
+
+impl Cluster {
+    /// Starts `n` workers of `service`, each built by `build(builder, i)`,
+    /// with data directories if `durable`, and waits until every one sees
+    /// all `n`.
+    pub async fn start(
+        service: &str,
+        n: usize,
+        durable: bool,
+        build: impl Fn(WorkerBuilder, usize) -> WorkerBuilder + Send + Sync + 'static,
+    ) -> Cluster {
+        let mut c = Cluster {
+            net: Net::new(),
+            service: service.to_string(),
+            build: Arc::new(build),
+            slots: Vec::new(),
+            workers: Vec::new(),
+            durable,
+        };
+        for _ in 0..n {
+            c.add().await;
+        }
+        c.until_views(&(0..n).collect::<Vec<_>>()).await;
+        c
+    }
+
+    /// Starts one more worker, which joins through the others, and returns
+    /// its index. It does not wait for the group to see it.
+    pub async fn add(&mut self) -> usize {
+        let slot = self.net.add();
+        let i = slot.index;
+        self.slots.push(slot);
+        self.workers.push(None);
+        self.boot(i).await;
+        i
+    }
+
+    async fn boot(&mut self, i: usize) {
+        let started = Instant::now();
+        let w = loop {
+            match (self.build)(self.builder(i), i).start().await {
+                Ok(w) => break w,
+                // A worker restarted under its key is refused while a link
+                // to its previous process still answers; that link closes
+                // once the group finds the previous process gone. A member
+                // that has itself just started refuses joins until it is
+                // in the group, and the start does not try the next one.
+                Err(e)
+                    if ["Collision", "NotAnnounced"]
+                        .iter()
+                        .any(|r| format!("{e:?}").contains(r))
+                        && started.elapsed() < PATIENCE =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => panic!("worker {i} does not start: {e}"),
+            }
+        };
+        self.workers[i] = Some(w);
+    }
+
+    fn builder(&self, i: usize) -> WorkerBuilder {
+        let slot = &self.slots[i];
+        let mut b = Worker::builder(self.service.clone())
+            .admit_any()
+            .key_file(&slot.key_file)
+            .listen(self.net.listen(i))
+            .advertise(slot.advertised.clone());
+        if self.durable {
+            b = b.data_dir(self.data_dir(i));
+        }
+        for (j, other) in self.slots.iter().enumerate() {
+            if j != i && self.workers[j].is_some() {
+                b = b.join(other.advertised.clone());
+            }
+        }
+        b
+    }
+
+    /// Worker `i`'s data directory.
+    pub fn data_dir(&self, i: usize) -> PathBuf {
+        self.net.dir().join(format!("{i}.d"))
+    }
+
+    /// Worker `i`; panics if it is down.
+    pub fn worker(&self, i: usize) -> &Worker {
+        self.workers[i].as_ref().expect("the worker is up")
+    }
+
+    /// Worker `i`, if it is up.
+    pub fn up(&self, i: usize) -> Option<&Worker> {
+        self.workers[i].as_ref()
+    }
+
+    /// The indexes of the workers that are up.
+    pub fn live(&self) -> Vec<usize> {
+        (0..self.workers.len())
+            .filter(|&i| self.workers[i].is_some())
+            .collect()
+    }
+
+    /// Worker `i`'s id; the same across restarts.
+    pub fn id(&self, i: usize) -> WorkerId {
+        noxerve_runtime::worker_id(
+            &noxerve_runtime::net::PeerKey::load(&self.slots[i].key_file)
+                .expect("the key")
+                .peer_id(),
+        )
+    }
+
+    /// The index of the worker with id `id`.
+    pub fn index_of(&self, id: WorkerId) -> Option<usize> {
+        (0..self.slots.len()).find(|&i| self.id(i) == id)
+    }
+
+    /// Number of workers ever started.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether no worker was started.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Crashes worker `i`: it is cut off, then stops, so no other worker
+    /// hears it go.
+    pub async fn crash(&mut self, i: usize) {
+        let w = self.workers[i].take().expect("the worker is up");
+        let sides = self.net.sides();
+        self.net.isolate(i);
+        w.shutdown().await;
+        // The process is gone; the net is as it was.
+        self.net.set_sides(sides);
+    }
+
+    /// Stops worker `i` cleanly: it tells the group it leaves.
+    pub async fn stop(&mut self, i: usize) {
+        let w = self.workers[i].take().expect("the worker is up");
+        w.shutdown().await;
+    }
+
+    /// Starts worker `i` again, with the same key; with its data directory
+    /// if `keep_data`, else with an empty one (or none, in a cluster
+    /// without data directories).
+    pub async fn restart(&mut self, i: usize, keep_data: bool) {
+        assert!(self.workers[i].is_none(), "worker {i} is up");
+        if !keep_data {
+            let _ = std::fs::remove_dir_all(self.data_dir(i));
+        }
+        self.boot(i).await;
+    }
+
+    /// Waits until each worker in `members` sees exactly `members` in its
+    /// view.
+    pub async fn until_views(&self, members: &[usize]) {
+        let ids: Vec<WorkerId> = {
+            let mut ids: Vec<WorkerId> = members.iter().map(|&i| self.id(i)).collect();
+            ids.sort_unstable();
+            ids
+        };
+        eventually(&format!("views of {members:?}"), || {
+            members
+                .iter()
+                .all(|&i| self.up(i).is_some_and(|w| w.peers() == ids))
+        })
+        .await;
+    }
+}
+
+/// Waits until `done` holds, checking it after each short pause; panics
+/// after [`PATIENCE`].
+pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let give_up = tokio::time::Instant::now() + PATIENCE;
+    while !done() {
+        assert!(
+            tokio::time::Instant::now() < give_up,
+            "gave up waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until `check` returns `Some`, running it after each short pause;
+/// panics after [`PATIENCE`].
+pub async fn eventually_async<T, F, Fut>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let give_up = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        if let Some(t) = check().await {
+            return t;
+        }
+        assert!(
+            tokio::time::Instant::now() < give_up,
+            "gave up waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

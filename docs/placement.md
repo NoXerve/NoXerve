@@ -108,35 +108,44 @@ There is no master, no master group and no designated coordinator. Two mechanism
 
 ### Gossip membership
 
-Membership is SWIM-style gossip (Das, Gupta and Motivala, 2002), with refinements from Lifeguard (Dadgar, Phillips and Currey, 2018) and HashiCorp's memberlist. The protocol is built and tested as a state machine in [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs); the runtime library runs it over the links between workers ([protocol.md, section 9.2](protocol.md#92-membership)).
+Membership is gossip with probes and suspicions. The protocol is built and tested as a state machine in [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs); the runtime library runs it over the links between workers ([protocol.md, section 9.2](protocol.md#92-membership)).
 
 Every worker runs one state machine. Members are identified by their `WorkerId` and carry a link address and a small metadata map, which holds the site of the member's node (section 4). No member has a special role.
 
-- **Probing.** Once per protocol period (1 s by default) each member pings one other member, taken from a shuffled round-robin list (two lists with sites, below). If no ack arrives within the probe timeout (500 ms, or the timeout learned for the target's site), it asks `k = 3` other members to ping the target for it. If no ack, direct or forwarded, arrives by the end of the probe (one period, or twice the timeout if that is longer), the prober suspects the target.
-- **Suspicion and refutation.** Every member has an incarnation number that only it raises. A suspected member that is alive refutes the suspicion with a higher incarnation; pings sent to a suspect carry the suspicion, so it learns of it quickly. A suspicion times out after `4 × max(1, log10 n)` periods once three other members have confirmed it by their own failed probes, and up to six times later while nobody does. When the timeout passes, a fully confirmed suspect is declared **dead**; any other suspect only after two probes of the member's own, sent out of turn, fail as well.
+**Time decides nothing.** A member runs in **rounds** of its own loop. The runtime library paces one round per second, but no rule depends on that pace: every wait is a count of the member's own rounds or of messages from other members, and no message carries a time or a duration.
+
+- **Heartbeats.** Every round, a member raises its heartbeat by one, and every message it sends carries its heartbeat. A message whose heartbeat is above the last one heard from its sender, at the same incarnation, is a **fresh heartbeat**: evidence that the sender made progress. Members measure how long anything took in their own rounds in which others made such progress, or in fresh heartbeats of the others, never in seconds.
+- **Rank probes.** Each round, a member pings one other member, taken from a shuffled round-robin list (two lists with sites, below). If no ack arrives before its next round (or within the rounds learned for the target's site), it asks `k = 3` helpers to ping the target for it. A helper forwards the ack, or answers with a **nack** once two rounds of its own passed without one. The target **misses** the probe only when two helpers answered with nacks and it did not: its answer ranks behind theirs. A probe whose helpers stay silent too ends **inconclusive** after `3` more rounds: it accuses nobody. So a member that is paused, overloaded or cut off, and hears nobody, accuses nobody.
+- **Observers and confirmations.** The **observers** of a member are the `K = 5` members that a fixed hash of both ids ranks first for it. Every member computes them alike, without messages. A member whose target missed a probe suspects it and sends the accusation to the target's observers, which probe it out of turn. A suspicion is **confirmed** once `H = 3` members have accused the same incarnation.
+- **Verdicts by the others' progress.** A suspicion becomes a **dead** verdict once the member holding it has run `4 × max(1, log10 n)` rounds of its own in which it heard a fresh heartbeat from a member other than the suspect, while the suspicion stood, and those heartbeats came from at least three distinct members. At most one fresh heartbeat counts per round, so a member that hears many messages decides no sooner than one that hears few. Without confirmations, the wait is up to six times longer, falling logarithmically with each confirmation, and the member also checks the suspect twice with probes of its own, out of turn. Hearing from the suspect starts the count again. The count is of others' progress, so a member whose own loop stalls holds no verdict over anyone while it stalls.
+- **Refutation.** Every member has an incarnation number that only it raises. A suspected member that is alive refutes the suspicion with a higher incarnation; pings sent to a suspect carry the suspicion, so it learns of it quickly.
 - **Dissemination.** Every change is a rumor piggybacked on pings and acks, at most 16 per message. Each member sends a rumor at most `4 × ceil(log10(n + 1))` times. Refutations go first, then other failure news (suspicions, deaths, departures), then the rest, so a burst of joins cannot delay failure news and a burst of failures cannot delay a refutation.
-- **Repair.** Pings and acks carry the sender's view digest. A member whose probe exchanges show a different digest for 5 s in a row exchanges full member lists with that peer. Each member also exchanges lists with one random member every 30 s, multiplied by `ceil(log2(n / 32))` above 32 members.
-- **Join and leave.** A newcomer joins through any member it can reach, trying the addresses it was given in turn. That member adds it, starts the rumor and sends back its full list. A member that leaves tells three members directly and the news spreads as a rumor; it is recorded as **left**, not dead.
+- **Repair.** Pings and acks carry the sender's view digest. A member whose probe exchanges show a different digest for 5 rounds in a row exchanges full member lists with that peer. Each member also exchanges lists with one random member every 30 rounds, multiplied by `ceil(log2(n / 32))` above 32 members.
+- **Join and leave.** A newcomer joins through any member it can reach, trying the addresses it was given in turn: the next one after a round without an answer, or at once when the link to one fails. That member adds it, starts the rumor and sends back its full list. A member that leaves tells three members directly and the news spreads as a rumor; it is recorded as **left**, not dead.
+- **Tombstones.** Records of dead and left members are kept until the member has observed 240 fresh heartbeats since, so that stale gossip cannot bring them back.
+- **Degraded.** A member that has heard no fresh heartbeat for 5 rounds, while others are in its view, is **degraded**: it is the one cut off, and says so (`is_degraded()`). It accuses nobody meanwhile, since its probes end inconclusive.
+- **Small groups.** With nobody but the target to compare with (a group of two), a member falls back to its own rounds: a target that missed three direct probes in a row is suspected, and the suspicion counts the member's own rounds as progress.
 - **Unreachable pairs.** Indirect probes already let a member that cannot reach another directly keep it alive: helpers ping it and forward the ack. The runtime library goes one step further for everything else: messages, calls and state for a member it cannot link to travel over a relayed link, through members that the unreachable member lists in its metadata as holding a direct link to it (section 2, relays). The list only orders candidate relays; it grants nothing.
 - **Views.** `view()` returns a `View` of every member that is alive or suspected (a suspicion is not a verdict, and dropping suspects would move placement on every lost packet). Its epoch is local: it increases by one whenever this worker's member set changes. `digest()` compares views across workers.
 
-A probe that fails directly and indirectly, and the refutation that follows:
+A probe that the target misses, and the refutation that follows:
 
 ```mermaid
 sequenceDiagram
     participant A as Member A
     participant B as Member B
     participant H as Helpers (k = 3)
-    participant O as Other members
-    A->>B: ping
-    Note over A: no ack within the probe timeout
-    A->>H: ping-req B
+    participant O as Observers of B
+    A->>B: ping (heartbeat 41)
+    Note over A: round 42: no ack
+    A->>H: ping-req B (heartbeat 42)
     H->>B: ping
-    Note over A: no ack by the end of the period
+    Note over H: two rounds of their own, no ack from B
+    H-->>A: nacks (fresh heartbeats)
+    Note over A: two nacks, no ack: B missed the probe
     A->>O: gossip: B suspect (incarnation 4), accused by A
-    O->>B: ping, carrying the suspicion
+    O->>B: pings out of turn, carrying the suspicion
     B->>O: ack, carrying: B alive (incarnation 5)
-    B->>O: gossip: B alive (incarnation 5)
     Note over O: the higher incarnation ends the suspicion
 ```
 
@@ -157,28 +166,27 @@ sequenceDiagram
 
 #### Slow members and distant sites
 
-Nodes differ: a Raspberry Pi runs next to servers, homes and data centres are tens of milliseconds apart, and some links lose packets. Two mechanisms keep membership accurate there. Both are on by default; `Config::uniform()` turns them off, for comparison.
+Nodes differ: a Raspberry Pi runs next to servers, homes and data centres are tens of milliseconds apart, and some links lose packets. Rank probes already keep a slow member from accusing healthy ones: its probes end inconclusive while it hears nobody. Two more mechanisms keep membership accurate there. Both are on by default; `Config::uniform()` turns them off, for comparison.
 
-**Local health awareness**, after Lifeguard (Dadgar, Phillips and Currey, 2018). A member that is slow itself, because its machine is overloaded or its process was paused, misses answers that did arrive and accuses healthy members. To prevent this, each member keeps a score of its own health, from 0 to 7 (`awareness_max = 8`), and multiplies its probe interval and probe timeouts by one more than the score.
+**Local health awareness.** A member that is slow itself, because its machine is overloaded or its process was paused, misses answers that did arrive. Each member therefore keeps a score of its own health, from 0 to 7 (`awareness_max = 8`). Each point makes it probe one round less often, wait one more round for a direct ack, and wait one more round for nacks before a probe ends inconclusive.
 
-- **Nacks.** A helper asked to probe indirectly answers with a nack if the target has not answered by the time the requester named in its request: halfway through the requester's indirect phase. A nack accuses nobody. It shows that the requester hears its helpers, so the failed probe was not the requester's fault.
-- **Raising and lowering the score.** A failed probe of a member of its own site raises the score by the number of helpers whose nack is missing, or by 1 if there was no helper to ask. A suspicion about itself that it refutes raises it by 1, and so does a missed deadline (below). Each answered probe lowers it by 1.
-- **Waiting once more.** A probe that is missing nacks from the prober's own site waits one more period, at the raised multiplier, before it accuses anyone: the answers may be waiting in the prober's own queue.
-- **Missed deadlines.** A `tick` more than 100 ms (`tick_tolerance`) after the deadline the member last announced means that its process was not running. The member then holds its verdicts (indirect probes, suspicions, deaths) for as long as the tick was late, up to one probe interval, so that the messages that arrived in the meantime are handled first. At most one hold starts per probe interval.
+- **Raising the score.** An inconclusive probe raises it by the number of helpers in the member's own site that did not answer, or by 1 if there was none. A suspicion about itself that it refutes raises it by 1.
+- **Lowering the score.** Each answered probe lowers it by 1.
+- **The driver rule.** The runtime library hands the state machine every message that arrived before it calls the next round. A member that was paused therefore hears the answers that waited in its queue before it looks for missing ones.
 
-The bounds: a member's probe interval and timeouts grow to at most 8 times their usual length. It delays an accusation by at most one extra period at its multiplier, and holds its verdicts for at most one probe interval at a time. Its score changes only how it probes others, never how others probe it.
+A member's score changes only how it probes others, never how others probe it.
 
 **Sites.** A member's metadata carries the site of its node under `SITE_KEY`; `node_meta` copies it from the node profile that the host states.
 
-- **Probing.** Each member keeps two shuffled round-robin lists, one for its own site and one for the other sites, and sends every fourth probe (`cross_site_share = 0.25`) to another site. Every member is still probed about once per period on average.
-- **Helpers.** An indirect probe asks helpers from the target's site, which reach the target over short links. When the target is in another site, one of the helpers comes from the prober's own site. Only helpers in the prober's own site count for its health, because a helper in another site may be cut off together with the target. For a target in another site, the missing nack of that one helper only makes the probe wait once more.
-- **Timeouts per site.** The direct-probe timeout for a site is learned from the round trips of answered probes, as TCP does (RFC 6298): `srtt + 4 × rttvar`, clamped to 200 ms to 1 s, and 500 ms before the first sample. Members without a site share one estimate. `site_timeouts` sets a fixed timeout for chosen sites instead.
-- **Confirmations across sites.** Members outside a site probe it only a quarter of the time, so a suspicion there would collect confirmations slowly and run into the longest suspicion timeout. A member that hears of a new suspicion of a member in another site therefore probes it out of turn with probability `(k + 1) / r`, where `r` is the number of members outside the suspect's site. That makes about four extra probes per suspicion in all, whatever the size of the cluster, and never a flood of pings at one member.
+- **Probing.** Each member keeps two shuffled round-robin lists, one for its own site and one for the other sites, and sends every fourth probe (`cross_site_share = 0.25`) to another site. Every member is still probed about once per round on average.
+- **Helpers.** An indirect probe asks helpers from the target's site, which reach the target over short links, and one from the prober's own site. Only helpers in the prober's own site count for its health, because a helper in another site may be cut off together with the target.
+- **Rounds per site.** How many rounds a direct ack takes is learned per site from the answered probes, late ones included, as TCP estimates round trips: `ceil(srtt + 4 × rttvar)` rounds, from 1 to 4. Members without a site share one estimate. `site_rounds` sets a fixed count for chosen sites instead.
+- **Confirmations across sites.** The observers of a member come from every site, and probe it out of turn when they hear that it is suspected, so a suspicion collects its confirmations at once even though members outside a site probe it only a quarter of the time.
 
-The bounds across sites, where `s` is the cross-site share and every period stretches by the prober's health multiplier:
+The bounds, in rounds of the members that observe, where `s` is the cross-site share:
 
-- **One member crashes.** Its own site detects it as it would without sites, within `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` periods. The verdict reaches the other sites within `ceil(1 / s)` periods more, carried by the probes that the members of the site send across. That is 16.8 s and 20.8 s with 51 members, and 26 s and 30 s with 1000.
-- **A whole site of `l` members fails, or is cut off.** Each of its members is probed from outside about `s` times per period. The probability that one of them goes unprobed from outside for `t` periods is about `e^(−s·t)`, so all of them are probed within `(ln l + 5) / s` periods with a probability of about 99%. From then on, the single-crash bound applies. For 17 of 51 members, the bound is 48 s. In the worst case, each member outside the site probes each member of it at least once every `2 × ceil(r / s)` periods (two rounds of its list of other sites, which has `r` members).
+- **One member crashes.** Every member drops it within `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` rounds: a probe and its helpers, the wait for the others' progress, then the spread of the verdict. The members of other sites drop it within `ceil(1 / s)` rounds more. That is 19 and 23 rounds with 50 members, and 28 and 32 with 1000.
+- **A whole site of `l` members fails, or is cut off.** Each of its members is probed from outside about `s` times per round. The probability that one of them goes unprobed from outside for `t` rounds is about `e^(−s·t)`, so all of them are probed within `(ln l + 5) / s` rounds with a probability of about 99%. From then on, the single-crash bound applies. For 17 of 51 members, the bound is 50 rounds.
 
 A slow member whose message handling stalls, probing a healthy member of its own site:
 
@@ -189,15 +197,15 @@ sequenceDiagram
     participant H as Helpers in S's site
     S->>T: ping
     T-->>S: ack, waiting in S's queue
-    Note over S: no ack within the probe timeout
-    S->>H: ping-req T, nack after 400 ms
+    Note over S: S's loop stalls; its next round comes late
+    Note over S: driver rule: S handles its queue first
+    Note over S: T answered: no ping-req, no suspicion
+    Note over S: had the ack been lost, S would ask helpers
+    S->>H: ping-req T
     H->>T: ping
     T-->>H: ack
-    H-->>S: forwarded acks, waiting in S's queue
-    Note over S: end of the probe: no ack, no nack
-    Note over S: health 0 to 3, so S waits once more (4 s)
-    Note over S: S handles its queue: T answered
-    Note over S: no suspicion; health 3 to 2
+    H-->>S: forwarded ack
+    Note over S: T answered; health falls by 1
 ```
 
 A probe across sites, of a member that has failed:
@@ -208,105 +216,108 @@ sequenceDiagram
     participant HA as Helper, site a
     participant HB as Helpers, site b
     participant B as Member B, site b
-    A->>B: ping, with the timeout learned for site b
-    Note over A: no ack within the timeout
+    A->>B: ping
+    Note over A: no ack within the rounds learned for site b
     A->>HB: ping-req B
     A->>HA: ping-req B
     HB->>B: ping, over a short link
     HA->>B: ping
+    HB-->>A: nacks after two of their rounds
     HA-->>A: nack
-    Note over A: A hears its own site: the failure is not A's
-    Note over A: end of the probe: A suspects B
+    Note over A: the helpers answer and B does not: B missed the probe
+    Note over A: A suspects B and tells B's observers
 ```
 
-**Sans-IO.** The state machine opens no sockets, starts no tasks and reads no clock. The runtime library drives it with `tick(now)` and `receive(now, from, message)`; both return the messages to send and the events (`Joined`, `Suspected`, `Recovered`, `Updated`, `Died`, `Left`, `Refuted`). `next_deadline()` says when to call `tick` next. Random choices come from a seed, so a run is fully determined by its inputs. Messages are serde types encoded as CBOR. **The wire format is provisional**: a protocol specification, with versioning and size limits, will replace it.
+**Sans-IO.** The state machine opens no sockets, starts no tasks and reads no clock. The runtime library drives it with `tick()`, once per round, and `receive(from, message)`; both queue the messages to send and the events (`Joined`, `Suspected`, `Recovered`, `Updated`, `Died`, `Left`, `Refuted`). `unreachable(address)` tells a joining member that the link to a seed failed. Random choices come from a seed, so a run is fully determined by its inputs. Messages are serde types encoded as CBOR. **The wire format is provisional**: a protocol specification, with versioning and size limits, will replace it. [`spec/vectors/membership.json`](../spec/vectors/membership.json) lists sequences of observations, with the verdict each one leads to.
 
-**Simulator results.** The crate includes a deterministic simulated network (seeded latency of 1 to 10 ms, optional loss, optional sites with their own latency between them, and optional slow members) that runs whole clusters in one thread, in virtual time. Its tests, each over several seeds, with 50 members:
+**Simulator results.** The crate includes a deterministic simulated network (seeded latency of 1 to 10 ms, optional loss, optional sites with their own latency between them, and optional slow, paused and isolated members) that runs whole clusters in one thread, in virtual time, with rounds of 1 s at a random phase for each member. Its tests, each over four seeds, with 50 members:
 
 | Test | Result |
 |---|---|
-| 50 members join, one every 100 ms, each through a random member already in | views identical 5 to 6 s after the last join |
-| a member crashes | dropped by every member in 10 to 11 s; the stated bound, `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` periods, is 16.8 s |
-| 10% of messages lost, 300 periods | no member declared dead; about 0.01 wrong suspicions per member per period, all refuted |
+| 50 members join, one every 100 ms, each through a random member already in | views identical 5.4 to 8.9 rounds after the last join |
+| a member crashes | dropped by every member in 11.7 to 14.1 rounds; the stated bound is 19 rounds |
+| 10% of messages lost, 300 rounds | no member declared dead; 47 to 55 wrong suspicions in all, about 0.0035 per member per round, all refuted |
 | a member is cut off until suspected, then reconnected | it refutes, every member sees it recover, nobody declares it dead |
-| a member leaves | every member records it as left within 4 s; no death verdict |
-| message load with 10, 50 and 150 members | 2.0 to 2.1 messages sent per member per period at every size |
+| a member leaves | every member records it as left within 2.9 to 3.3 rounds; no death verdict |
+| a member is paused for 20 rounds | it accuses nobody; the others suspect it, and it refutes |
+| a member is cut off for 40 rounds | it declares nobody dead and marks itself degraded; back in every view within 13 to 20 rounds of reconnecting |
+| 30 members, one in ten running its rounds 2, 4 or 8 times slower than the others and taking 25 ms per message, at 5% loss, for 300 rounds | none of the slow members declared dead; 0 to 2 wrong suspicions of them |
+| message load with 10, 50 and 150 members | 2.0 to 2.1 messages sent per member per round at every size |
 
-`noxerve-sim` runs the same scenarios with 1,000 members on every change and 5,000 nightly (`--members`; every member holds the full list, so a simulation needs memory and time in proportion to the square of its members). Times are counted in protocol periods. With seed 1:
+`noxerve-sim` runs the same scenarios with 1,000 members on every change and 5,000 nightly (`--members`; every member holds the full list, so a simulation needs memory and time in proportion to the square of its members). Times are counted in rounds of 1 s. With seed 1:
 
 | Metric | 1,000 members | 5,000 members | Limit |
 |---|---|---|---|
-| views converge after the last join, joins one every 20 ms | 27.5 periods | 33.5 periods | 20 per decimal digit of n: 60 and 74 |
-| a crash: dropped by every member after | 17.6 periods | 21.3 periods | the stated bound: 26 and 32.8 |
-| members wrongly declared dead at 10% loss, 60 periods | 0 | 0 | 0 |
-| wrong suspicions at 10% loss, all refuted, per member per period | 0.011 | 0.008 | – |
-| messages per member per period, steady / at 10% loss | 2.05 / 3.78 | 2.01 / 3.79 | 3 / 5 |
-| bytes per member per period, right after the joins | 4,430 | 3,966 | – |
+| views converge after the last join, joins one every 20 ms | 21.5 rounds | 27.5 rounds | 20 per decimal digit of n: 60 and 74 |
+| a crash: dropped by every member after | 17.7 rounds | 22.2 rounds | the stated bound: 28 and 35 |
+| a member leaves: dropped by every member after | 5.5 rounds | 6.4 rounds | `2 + 4 × ceil(log10 n)`: 14 and 18 |
+| members wrongly declared dead at 10% loss, 60 rounds | 0 | 0 | 0 |
+| wrong suspicions at 10% loss, all refuted, per member per round | 0.0052 | 0.0056 | – |
+| messages per member per round, steady / at 10% loss | 2.05 / 3.91 | 2.01 / 3.94 | 3 / 5 |
+| bytes per member per round, right after the joins | 4,724 | 4,788 | – |
 
-**Results on heterogeneous nodes and networks.** These tests run each scenario over four seeds, for 300 periods, once with the defaults ("on") and once with `Config::uniform()` ("off"). A slow member takes 5 to 10 times as long as the others to handle each message, and stalls for 0.5 to 2.5 s about every 10 s. Half of its stalls pause the whole process; the others stop only its message handling, so its timers keep firing while answers wait. The three sites have 1 ms of latency inside a site and 80 to 150 ms between sites. Counts are for the whole run, over all members.
+**Results on heterogeneous nodes and networks.** These tests run each scenario over four seeds, for 300 rounds, once with the defaults ("on") and once with `Config::uniform()` ("off"). A slow member takes 5 to 10 times as long as the others to handle each message, and stalls for 0.5 to 2.5 s about every 10 s. Half of its stalls pause the whole process; the others stop only its message handling, so its rounds keep coming while answers wait. The three sites have 1 ms of latency inside a site and 80 to 150 ms between sites. Counts are for the whole run, over all members.
 
 | Scenario | Metric | On | Off |
 |---|---|---|---|
-| 48 members in one site, one in eight slow | wrong suspicions of healthy members | 0 | 57 to 73 |
-| | wrong suspicions of slow members | 59 to 68 | 62 to 71 |
+| 48 members in one site, one in eight slow | wrong suspicions of healthy members | 0 | 0 |
+| | wrong suspicions of slow members | 0 to 6 | 0 to 3 |
 | | members wrongly declared dead | 0 | 0 |
-| | messages per member per period | 2.25 to 2.30 | 2.23 to 2.25 |
-| | a crash: dropped by every member after | 9.5 to 12.1 s | 10.5 to 11.0 s |
+| | messages per member per round | 2.11 to 2.13 | 2.12 to 2.13 |
+| | a crash: dropped by every member after | 11.9 to 13.0 rounds | 11.5 to 13.5 rounds |
 | 51 members in three sites, 2% loss | messages between sites | 24% | 68% |
-| | wrong suspicions | 0 to 2 | 4 to 8 |
+| | wrong suspicions | 0 to 2 | 0 |
 | | members wrongly declared dead | 0 | 0 |
-| | messages per member per period | 2.51 to 2.53 | 2.48 to 2.51 |
-| | a crash: dropped inside its site, and in the other sites, after | 9.6 to 11.6 s, 10.5 to 11.9 s | 11.5 to 12.6 s, 10.9 to 13.0 s |
-| | a whole site of 17 fails: dropped by everyone after | 19.6 to 25.8 s (bound 48 s) | 14.4 to 18.0 s |
-| 51 members in three sites, one in eight slow, 5% loss | wrong suspicions of healthy members | 11 to 23 | 114 to 147 |
-| | wrong suspicions of slow members | 60 to 67 | 87 to 101 |
+| | messages per member per round | 2.48 to 2.51 | 2.49 to 2.52 |
+| | a crash: dropped inside its site, and in the other sites, after | 10.8 to 12.4, 11.3 to 11.9 rounds | 11.6 to 14.1, 11.9 to 13.6 rounds |
+| | a whole site of 17 fails: dropped by everyone after | 21.7 to 27.5 rounds (bound 50) | 15.3 to 18.8 rounds |
+| 51 members in three sites, one in eight slow, 5% loss | wrong suspicions of healthy members | 2 to 8 | 4 to 11 |
+| | wrong suspicions of slow members | 2 to 10 | 5 to 16 |
 | | members wrongly declared dead | 0 | 0 |
-| | messages per member per period | 3.21 to 3.28 | 3.24 to 3.27 |
-| | messages between sites | 21% to 22% | 68% |
-| | a crash: dropped inside its site, and in the other sites, after | 9.8 to 13.5 s, 9.8 to 13.3 s | 8.6 to 10.8 s, 8.4 to 10.8 s |
+| | messages per member per round | 3.04 to 3.17 | 3.09 to 3.17 |
+| | messages between sites | 22% | 68% |
+| | a crash: dropped inside its site, and in the other sites, after | 11.2 to 13.4, 12.5 to 13.6 rounds | 10.2 to 12.4, 10.5 to 12.1 rounds |
 
-Slow members are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. What local health awareness removes is their accusations of healthy members. Site awareness keeps three quarters of the probe traffic inside sites and avoids false suspicions caused by slow links between sites. It costs a slower verdict when a whole site fails, because members outside the site probe it only a quarter of the time.
+Slow members are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. Site awareness keeps three quarters of the probe traffic inside sites. It costs a slower verdict when a whole site fails, because members outside the site probe it only a quarter of the time.
 
-`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 2,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 periods about every 10 periods. Times are counted in protocol periods. With seed 1:
+`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 2,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 rounds about every 10 rounds. Times are counted in rounds. With seed 1:
 
 | Metric | 1,000 on | 1,000 off | 2,000 on | 2,000 off | Limit (on) |
 |---|---|---|---|---|---|
-| views converge after the last join, joins one every 20 ms | 25 | 27 | 28.5 | 30 | 1.5 × that of membership: 90 and 100.5 |
-| wrong suspicions of healthy members per member per period | 0.0012 | 0.0089 | 0.0011 | 0.0081 | a quarter of off |
-| wrong suspicions of slow members per member per period | 0.0047 | 0.0047 | 0.0039 | 0.0042 | – |
-| wrong death verdicts, on running members, slow ones included | 0 | 0 | 0 | 11 | 0 |
-| messages per member per period | 3.24 | 3.24 | 3.25 | 3.21 | 4 |
+| views converge after the last join, joins one every 20 ms | 22.5 | 26 | 25 | 27.5 | 1.5 × that of membership: 90 and 100.5 |
+| wrong suspicions of healthy members per member per round | 0.0005 | 0.0003 | 0.0005 | 0.0004 | 0.003 |
+| wrong suspicions of slow members per member per round | 0.0009 | 0.0009 | 0.0006 | 0.0007 | – |
+| wrong death verdicts, on running members, slow ones included | 0 | 0 | 0 | 0 | 0 |
+| messages per member per round | 3.13 | 3.13 | 3.10 | 3.12 | 4 |
 | messages between sites | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other sites, 25%, + 5% |
-| a crash: dropped inside its site, and in the other sites, after | 25.7, 29.8 | 48.5, 49.3 | **47.5, 48.1** | 81.4, 77.8 | the stated bounds: 26 and 30 at 1,000; 31.2 and 35.2 at 2,000 |
-| a whole site fails: each of its members declared dead after | 59.3 | 66.2 | **102** | 119 | the stated bound: 69 at 1,000; 77.2 at 2,000 |
-| a whole site fails: all of it dropped by everyone after | 73.5 | 91.5 | 137 | 156 | 1.25 × off |
+| a crash: dropped inside its site, and in the other sites, after | 18.9, 18.6 | 18.2, 19.2 | 22.0, 22.7 | 21.1, 20.5 | the stated bounds: 28 and 32 at 1,000; 34 and 38 at 2,000 |
+| a whole site fails: each of its members declared dead after | 46.0 | 24.1 | 57.7 | 31.5 | 71 at 1,000; 80 at 2,000 |
+| a whole site fails: all of it dropped by everyone after | 52.5 | 45.5 | 76 | 62 | 83 at 1,000; 96 at 2,000 |
 
-When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the run without site awareness, with a quarter of slack. `--skip-heterogeneous` leaves this scenario out, as it simulates the cluster twice.
-
-Above 1,000 members, membership does not meet this scenario's bounds yet (in bold above). At 2,000 members, a crash takes half as long again as its bound to be dropped everywhere, and the members of a failed site are declared dead after 102 periods against a bound of 77. A single run at 3,000 members went further: with defaults, 4 death verdicts on running members were wrong, a crash was dropped everywhere after 55.7 and 59.5 periods (bounds 31.9 and 35.9), and the failed site's members were declared dead after 128 periods (bound 80); without local health awareness, site awareness and learned timeouts, 1,799 death verdicts were wrong. That run needed 14.6 GB of memory, close to what one CI machine has, so the nightly run stops at 2,000 here. It records this part as a baseline (`--report-only`) and does not fail on it; on every change, the 1,000-member run holds every limit.
+When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the bound for one site plus the spread of a verdict, `4 × ceil(log10 n)` rounds. The heterogeneous scenario simulates the cluster twice; `--skip-heterogeneous` leaves it out.
 
 #### Failure detection under stress
 
-Three scenarios push the failure detector further than the results above. They run with the defaults (`Config::default()`: SWIM with local health awareness, learned timeouts and confirmed suspicions) and have no limits: they are the baseline that membership must keep or improve as its timers become counts of rounds ([concepts.md](concepts.md), "Zero time").
+Three scenarios push the failure detector further than the results above. They run with the defaults (`Config::default()`) and have one limit only: every healthy member must drop a crashed member within 300 rounds.
 
-- **Starved observers.** One member in ten is starved of CPU: it takes 50 times as long as the others to handle each message, and stalls for 2 to 6 periods about every 5 periods; half of its stalls pause the whole process.
-- **Lossy and flapping links.** One member in a hundred loses 80% of the messages sent to it. Another one in a hundred has a link that is down for 2 periods and up for 3, over and over. All of them keep running, so every verdict against them is wrong.
-- **A uniformly slowed cluster.** Every latency and every handling time is 10 times longer, and then 100 times (100 ms to 1 s one way), while the timers stay as configured.
+- **Starved observers.** One member in ten is starved of CPU: it takes 50 times as long as the others to handle each message, and stalls for 2 to 6 rounds about every 5 rounds; half of its stalls pause the whole process.
+- **Lossy and flapping links.** One member in a hundred loses 80% of the messages sent to it. Another one in a hundred has a link that is down for 2 rounds and up for 3, over and over. All of them keep running, so every verdict against them is wrong.
+- **A uniformly slowed cluster.** Every latency and every handling time is 10 times longer, and then 100 times (100 ms to 1 s one way), while every member keeps its pace of one round per second.
 
-Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 periods, and then crashes one healthy member while the stress goes on. Times are counted in protocol periods after the crash; "every healthy member" leaves out the starved, lossy and flapping members, which hear less and drop it later. With seed 1:
+Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 rounds, and then crashes one healthy member while the stress goes on. Times are counted in rounds after the crash; "every healthy member" leaves out the starved, lossy and flapping members, which hear less and drop it later. With seed 1:
 
-| Scenario | Members | Wrong suspicions of healthy members, per member per period | Healthy members declared dead | Impaired members declared dead | Messages per member per period | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member | Dissemination: first verdict to every healthy member |
+| Scenario | Members | Wrong suspicions of healthy members, per member per round | Healthy members declared dead | Impaired members declared dead | Messages per member per round | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member | Dissemination: first verdict to every healthy member |
 |---|---|---|---|---|---|---|---|---|---|
-| starved observers | 1,000 | 0.0006 | 0 | 12 of 93 | 2.44 | 7.5 | 24.1 | 49.4 | 25.3 |
-| | 5,000 | 0.0007 | 0 | 258 of 510 | 2.53 | 1.4 | 62.2 | 129 | 66.6 |
-| lossy and flapping links | 1,000 | 0.0014 | 0 | 16 of 20 | 2.09 | 1.6 | 13.6 | 23.3 | 9.7 |
-| | 5,000 | 0.0012 | 0 | 72 of 100 | 2.09 | 1.8 | 33.4 | 84.8 | 51.4 |
-| slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 1.6 | 13.6 | 18.3 | 4.7 |
-| | 5,000 | 0 | 0 | – | 2.01 | 1.1 | 15.9 | 21.8 | 5.9 |
-| slowed ×100 | 1,000 | 0 | 0 | – | 10.2 | 7.3 | 19.3 | 24.0 | 4.7 |
-| | 5,000 | 0 | 0 | – | 10.2 | 9.2 | 24.0 | 29.4 | 5.4 |
+| starved observers | 1,000 | 0 | 0 | 11 of 93 | 2.57 | 2.5 | 13.9 | 28.7 | 14.8 |
+| | 5,000 | 0 | 0 | 151 of 510 | 2.51 | 5.1 | 19.9 | 74.2 | 54.3 |
+| lossy and flapping links | 1,000 | 0 | 0 | 1 of 20 | 2.23 | 3.3 | 14.9 | 19.2 | 4.3 |
+| | 5,000 | 0 | 0 | 56 of 100 | 2.31 | 2.4 | 16.8 | 44.6 | 27.8 |
+| slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 3.3 | 14.6 | 18.9 | 4.3 |
+| | 5,000 | 0 | 0 | – | 2.00 | 2.9 | 17.0 | 23.1 | 6.1 |
+| slowed ×100 | 1,000 | 0 | 0 | – | 2.24 | 6.5 | 18.4 | 25.5 | 7.1 |
+| | 5,000 | 0 | 0 | – | 2.23 | 8.8 | 25.2 | 33.5 | 8.3 |
 
-What the baseline shows: local health awareness and learned timeouts keep every healthy member alive in all three scenarios, and a uniform slowdown causes no wrong suspicion at all, though at ×100 each member sends five times the messages. The cost falls on the impaired members and on detection. Members that keep running but are starved, lossy or flapping are declared dead: half of the starved members at 5,000, and most of the lossy and flapping ones. Detection itself slows down. With starved members among the observers, a real crash reaches every healthy member only after 49 periods at 1,000 members and 129 at 5,000, against 18 to 29 in a cluster that is only slowed: the confirmations that turn a suspicion into a verdict come late, and the verdict then spreads through members that relay gossip late. Lossy and flapping members are the last to hear of it, after 45 periods at 1,000 members and 145 at 5,000. CI fails only if a crash takes more than 300 periods to reach every healthy member; the rest of the table is the baseline to compare with.
+No healthy member is wrongly suspected in any scenario. A uniform slowdown, even by 100 times, causes no wrong suspicion and hardly more messages: members wait for answers in rounds and for verdicts in the others' progress, so a slower network only makes everything take more rounds. The cost falls on the impaired members and on how fast a verdict spreads. Members that keep running but are starved, lossy or flapping are sometimes declared dead: one in eight of the starved members at 1,000 and three in ten at 5,000, and about half of the lossy and flapping ones at 5,000. With starved members among the observers, the first verdict on a real crash comes after 14 to 20 rounds, as in the other scenarios, but it reaches every healthy member only after 29 rounds at 1,000 and 74 at 5,000: a tenth of the members pass gossip on late.
 
 **Planned.**
 

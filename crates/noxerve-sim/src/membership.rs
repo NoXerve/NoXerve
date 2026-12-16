@@ -1,6 +1,7 @@
-//! Membership on a simulated network: joins, a crash, loss, and then
-//! heterogeneous nodes and networks. Every time is counted in protocol
-//! periods (one probe interval of the default configuration).
+//! Membership on a simulated network: joins, a crash, a leave, loss, and
+//! then heterogeneous nodes and networks. Each member's driver runs one
+//! round of its loop per second of virtual time, and every result is
+//! counted in rounds.
 
 use crate::Args;
 use crate::report::{Limit, Report};
@@ -8,13 +9,27 @@ use noxerve_membership::sim::{NetConfig, Sim, Slowness};
 use noxerve_membership::{Config, Rng};
 use std::time::Duration;
 
-/// `d` in protocol periods of `config`.
-pub fn periods(d: Duration, config: &Config) -> f64 {
-    d.as_secs_f64() / config.probe_interval.as_secs_f64()
+/// The pace of every member's loop in these scenarios.
+pub fn round() -> Duration {
+    NetConfig::default().round
+}
+
+/// `d` in rounds.
+pub fn rounds(d: Duration) -> f64 {
+    d.as_secs_f64() / round().as_secs_f64()
+}
+
+/// The detection bound, in rounds: four rounds to the first missed probe
+/// (one for the direct phase, up to three for the helpers' nacks), the
+/// progress a confirmed suspicion waits for (a crashed member is soon
+/// confirmed by its observers), in rounds with others' progress, then `4 × ceil(log10 n)` rounds for the verdict to reach everyone.
+pub fn crash_bound(config: &Config, n: u64) -> f64 {
+    let spread = 4.0 * (n as f64).log10().ceil();
+    4.0 + config.suspicion_rounds(n as usize) as f64 + spread
 }
 
 /// The longest a cluster of `n` members may take to converge after the
-/// last join, in periods: 20 per decimal digit of `n`.
+/// last join, in rounds: 20 per decimal digit of `n`.
 pub fn convergence_bound(n: u64) -> u32 {
     (20.0 * (n as f64).log10().max(1.0)).ceil() as u32
 }
@@ -22,7 +37,7 @@ pub fn convergence_bound(n: u64) -> u32 {
 /// Starts `n` members (ids `0..n`, `site(id)` for the site of each, if
 /// any), each joining through a random member already in, one every 20 ms,
 /// and runs until every view holds every member. Returns the simulator and
-/// how long that took after the last join, `None` past `limit` periods.
+/// how long that took after the last join, `None` past `limit` rounds.
 pub fn join_all(
     seed: u64,
     n: u64,
@@ -31,7 +46,7 @@ pub fn join_all(
     site: impl Fn(u64) -> Option<&'static str>,
     limit: u32,
 ) -> (Sim, Option<Duration>) {
-    let period = config.probe_interval;
+    let period = round();
     let mut sim = Sim::new(seed, net);
     for id in 0..n {
         match site(id) {
@@ -50,13 +65,13 @@ pub fn join_all(
 }
 
 /// Every member joins through a random member that is already in, one
-/// crashes, then 10% of all messages are lost.
+/// crashes, one leaves, then 10% of all messages are lost.
 pub fn membership(args: &Args, r: &mut Report) {
     const S: &str = "membership";
     let n = args.members();
     let config = Config::default();
-    let period = config.probe_interval;
-    let p = |d: Duration| periods(d, &config);
+    let period = round();
+    let p = rounds;
     let bound = convergence_bound(n);
     let (mut sim, converged) = join_all(
         args.seed,
@@ -70,7 +85,7 @@ pub fn membership(args: &Args, r: &mut Report) {
         S,
         format!("{n} joins, one every 20 ms: views converge after the last join"),
         p(converged.unwrap_or(period * (bound * 2 + 1))),
-        "periods",
+        "rounds",
         Limit::AtMost(bound as f64),
     );
 
@@ -81,14 +96,14 @@ pub fn membership(args: &Args, r: &mut Report) {
     let per_member = |now: u64, then: u64| (now - then) as f64 / (n * u64::from(steady)) as f64;
     r.add(
         S,
-        "messages per member per period",
+        "messages per member per round",
         per_member(sim.stats().messages, before.messages),
         "",
         Limit::AtMost(3.0),
     );
     r.add(
         S,
-        "bytes per member per period, right after the joins",
+        "bytes per member per round, right after the joins",
         per_member(sim.stats().bytes, before.bytes),
         "B",
         Limit::Report,
@@ -98,21 +113,39 @@ pub fn membership(args: &Args, r: &mut Report) {
     let mut rng = Rng::new(args.seed ^ 0xc4a5);
     let victim = rng.below(n);
     sim.crash(victim);
-    // Bound: two periods to the first failed probe, the shortest suspicion
-    // timeout (a crashed member is soon confirmed by many), then
-    // 4 × ceil(log10 n) periods for the verdict to reach everyone.
-    let spread = 4 * (n as f64).log10().ceil() as u32;
-    let crash_bound = config.suspicion_timeout(n as usize) + period * (2 + spread);
-    let detected = sim.run_until_true(crash_bound * 2, period / 10, |s| s.all_dropped(victim));
+    let bound = crash_bound(&config, n);
+    let limit = period.mul_f64(bound * 2.0);
+    let detected = sim.run_until_true(limit, period / 10, |s| s.all_dropped(victim));
     r.add(
         S,
         "a crash: dropped by every member after",
-        p(detected.unwrap_or(crash_bound * 2 + period)),
-        "periods",
-        Limit::AtMost(p(crash_bound)),
+        p(detected.unwrap_or(limit + period)),
+        "rounds",
+        Limit::AtMost(bound),
     );
 
-    // 10% of all messages are lost.
+    // One member leaves. Its announcement spreads as a rumor: the
+    // retransmissions of gossip, 4 × ceil(log10 n) rounds.
+    let leaving = loop {
+        let id = rng.below(n);
+        if id != victim {
+            break id;
+        }
+    };
+    sim.leave(leaving);
+    let bound = 2.0 + 4.0 * (n as f64).log10().ceil();
+    let limit = period.mul_f64(bound * 2.0);
+    let left = sim.run_until_true(limit, period / 10, |s| s.all_dropped(leaving));
+    r.add(
+        S,
+        "a member leaves: dropped by every member after",
+        p(left.unwrap_or(limit + period)),
+        "rounds",
+        Limit::AtMost(bound),
+    );
+
+    // 10% of all messages are lost, among the n - 2 members left.
+    let live = n - 2;
     let lossy = 60;
     sim.set_loss(0.10);
     let before = sim.stats().clone();
@@ -120,23 +153,23 @@ pub fn membership(args: &Args, r: &mut Report) {
     let after = sim.stats();
     r.add(
         S,
-        format!("10% loss, {lossy} periods: members wrongly declared dead"),
+        format!("10% loss, {lossy} rounds: members wrongly declared dead"),
         (after.false_deaths - before.false_deaths) as f64,
         "",
         Limit::AtMost(0.0),
     );
     r.add(
         S,
-        "10% loss: wrong suspicions per member per period",
+        "10% loss: wrong suspicions per member per round",
         (after.false_suspicions - before.false_suspicions) as f64
-            / ((n - 1) * u64::from(lossy)) as f64,
+            / (live * u64::from(lossy)) as f64,
         "",
         Limit::Report,
     );
     r.add(
         S,
-        "10% loss: messages per member per period",
-        (after.messages - before.messages) as f64 / ((n - 1) * u64::from(lossy)) as f64,
+        "10% loss: messages per member per round",
+        (after.messages - before.messages) as f64 / (live * u64::from(lossy)) as f64,
         "",
         // A lost ping or ack costs up to 12 more messages (ping-req, the
         // helpers' pings and acks, forwarded acks): about 2 + 0.19 × 12.
@@ -161,12 +194,12 @@ struct Hetero {
 /// One run of the heterogeneous scenario with `config`: `n` members in
 /// three sites (1 ms inside a site, 80 to 150 ms between sites), one member
 /// in eight slow (5 to 10 times the handling time, and a stall of 0.5 to
-/// 2.5 periods about every 10 periods), 5% of messages lost once the views
+/// 2.5 rounds about every 10 rounds), 5% of messages lost once the views
 /// converged. Then one healthy member crashes, and finally a whole site.
 fn hetero_run(args: &Args, config: &Config) -> Hetero {
     const SITES: [&str; 3] = ["a", "b", "c"];
     let n = args.members();
-    let period = config.probe_interval;
+    let period = round();
     let net = NetConfig {
         latency_min: Duration::from_millis(1),
         latency_max: Duration::from_millis(1),
@@ -261,7 +294,7 @@ fn hetero_run(args: &Args, config: &Config) -> Hetero {
 
 /// Membership on heterogeneous nodes and networks (see `hetero_run`), with
 /// the defaults (local health awareness, site-aware probing, learned
-/// timeouts) and with all three off. The limits apply to the defaults; the
+/// rounds) and with all three off. The limits apply to the defaults; the
 /// run without them is reported for comparison.
 pub fn heterogeneous(args: &Args, r: &mut Report) {
     const ON: &str = "heterogeneous";
@@ -270,24 +303,24 @@ pub fn heterogeneous(args: &Args, r: &mut Report) {
     let config = Config::default();
     let off = hetero_run(args, &Config::uniform());
     let on = hetero_run(args, &config);
-    let period = config.probe_interval;
-    let p = |d: Option<Duration>, limit: Duration| periods(d.unwrap_or(limit + period), &config);
+    let period = round();
+    let p = |d: Option<Duration>, limit: Duration| rounds(d.unwrap_or(limit + period));
 
-    // Bounds: the single-crash bound of the membership scenario, plus
-    // ceil(1 / share) periods for the verdict to cross sites. For a whole
-    // site of l members: (ln l + 5) / share periods until all of them were
-    // probed from outside, plus the single-crash bound, until each of them
-    // is declared dead by someone. Spreading hundreds of verdicts at once
-    // to everyone is limited by the gossip budget (16 updates per message)
-    // and the full-list repairs, with site awareness or without: that part
-    // is held to the run without it, with a quarter of slack.
+    // Bounds, in rounds: the single-crash bound of the membership scenario,
+    // plus ceil(1 / share) rounds for the verdict to cross sites. For a
+    // whole site of l members: (ln l + 5) / share rounds until all of them
+    // were probed from outside, plus the single-crash bound, until each of
+    // them is declared dead by someone. Every suspect's observers give
+    // their verdicts on their own and pass them on, so the last verdicts
+    // reach everyone within the spread of a single crash, 4 × ceil(log10 n)
+    // rounds, after that.
     let share = config.cross_site_share;
-    let spread = 4 * (n as f64).log10().ceil() as u32;
-    let crash_bound = config.suspicion_timeout(n as usize) + period * (2 + spread);
-    let cross_bound = crash_bound + period * (1.0 / share).ceil() as u32;
-    let site_bound = period.mul_f64(((n as f64 / 3.0).ln() + 5.0) / share) + crash_bound;
-    let site_all_bound = p(off.site_failure, period * 300) * 1.25;
+    let crash_bound = crash_bound(&config, n);
+    let cross_bound = crash_bound + (1.0 / share).ceil();
+    let site_bound = ((n as f64 / 3.0).ln() + 5.0) / share + crash_bound;
+    let site_all_bound = site_bound + 4.0 * (n as f64).log10().ceil();
     let converge_limit = period * convergence_bound(n) * 2;
+    let in_rounds = |b: f64| period.mul_f64(b);
 
     for (s, h) in [(OFF, &off), (ON, &on)] {
         let limited = |l: Limit| if s == ON { l } else { Limit::Report };
@@ -295,19 +328,19 @@ pub fn heterogeneous(args: &Args, r: &mut Report) {
             s,
             "views converge after the last join",
             p(h.converged, converge_limit),
-            "periods",
+            "rounds",
             limited(Limit::AtMost(1.5 * convergence_bound(n) as f64)),
         );
         r.add(
             s,
-            "wrong suspicions of healthy members per member per period",
+            "wrong suspicions of healthy members per member per round",
             h.healthy_suspicions,
             "",
-            limited(Limit::AtMost(off.healthy_suspicions / 4.0)),
+            limited(Limit::AtMost(0.003)),
         );
         r.add(
             s,
-            "wrong suspicions of slow members per member per period",
+            "wrong suspicions of slow members per member per round",
             h.slow_suspicions,
             "",
             Limit::Report,
@@ -321,7 +354,7 @@ pub fn heterogeneous(args: &Args, r: &mut Report) {
         );
         r.add(
             s,
-            "messages per member per period",
+            "messages per member per round",
             h.messages,
             "",
             limited(Limit::AtMost(4.0)),
@@ -336,29 +369,29 @@ pub fn heterogeneous(args: &Args, r: &mut Report) {
         r.add(
             s,
             "a crash: dropped by every member of its site after",
-            p(h.inside, cross_bound),
-            "periods",
-            limited(Limit::AtMost(periods(crash_bound, &config))),
+            p(h.inside, in_rounds(cross_bound)),
+            "rounds",
+            limited(Limit::AtMost(crash_bound)),
         );
         r.add(
             s,
             "a crash: dropped by every member of the other sites after",
-            p(h.across, cross_bound),
-            "periods",
-            limited(Limit::AtMost(periods(cross_bound, &config))),
+            p(h.across, in_rounds(cross_bound)),
+            "rounds",
+            limited(Limit::AtMost(cross_bound)),
         );
         r.add(
             s,
             "a whole site fails: each of its members declared dead after",
             p(h.site_detected, period * 300),
-            "periods",
-            limited(Limit::AtMost(periods(site_bound, &config))),
+            "rounds",
+            limited(Limit::AtMost(site_bound)),
         );
         r.add(
             s,
             "a whole site fails: all of it dropped by everyone after",
             p(h.site_failure, period * 300),
-            "periods",
+            "rounds",
             limited(Limit::AtMost(site_all_bound)),
         );
     }

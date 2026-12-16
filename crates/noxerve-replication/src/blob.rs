@@ -27,11 +27,17 @@
 //!   prefers sources it has not yet asked for that item, then those with the
 //!   fewest failures in a row, then the least busy, and spreads items over
 //!   equal sources.
-//! - **Retries.** A request unanswered after `timeout` counts as a failure
-//!   of its source and goes to another. A source that failed waits out a
-//!   back-off that doubles with every failure in a row. A source that
-//!   answered [`Missing`](BlobMessage::Missing), or sent an item that does
-//!   not match its hash, is not asked for that item again for `recheck`.
+//! - **Retries.** A request is **overdue** when its source answered
+//!   `overtaken` requests sent after it, when the caller reports the source
+//!   [unreachable](BlobStore::unreachable) (its link closed, or membership
+//!   suspects it), or, as a last resort, after `timeout_ticks` ticks of the
+//!   store without a piece of the answer. An overdue request counts as a
+//!   failure of its source and goes to another. A source that failed `f`
+//!   times in a row is skipped for `backoff_ticks × 2^(f-1)` ticks. A
+//!   source that answered [`Missing`](BlobMessage::Missing), or sent an
+//!   item that does not match its hash, is not asked for that item again
+//!   until `recheck_fetches` other items arrived, the view changed, or, as
+//!   a last resort, `recheck_ticks` ticks passed.
 //! - **Checks.** Every item is checked against its hash before it is
 //!   stored. A corrupt one is dropped and reported
 //!   ([`BlobEvent::Corrupt`]).
@@ -42,13 +48,15 @@
 //! references the blob, named by opaque bytes. Pins are per holder and per
 //! replica: a holder pins the blob on every replica of the set, and unpins
 //! it there when it drops its reference. Once the last holder has unpinned
-//! a blob, [`BlobStore::collect`] removes it after a grace period, and with
-//! it every item no remaining blob uses (chunks are shared between blobs
-//! with equal chunks). A pinned blob is never removed, and pinning it again
-//! within the grace period keeps it.
+//! a blob, [`BlobStore::collect`] removes it after a grace period of
+//! `grace_ticks` ticks, and with it every item no remaining blob uses
+//! (chunks are shared between blobs with equal chunks). A pinned blob is
+//! never removed, and pinning it again within the grace period keeps it.
 //!
-//! Nothing here reads a clock or sends a message: every call takes the
-//! caller's time, in one unit, and returns the messages to send.
+//! Nothing here reads a clock or sends a message: the caller calls
+//! [`BlobStore::tick`] at a pace of its choosing, a tick carrying no value,
+//! and sends the messages every call returns. Every wait is a count of
+//! ticks, answers or fetches.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -278,41 +286,52 @@ impl Storage for MemoryStorage {
     }
 }
 
-/// Timing and limits of a [`BlobStore`], in the caller's time unit.
+/// Limits of a [`BlobStore`], in ticks of the store's own loop and in
+/// counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlobConfig {
-    /// How long a request may go unanswered before it counts as a failure
-    /// of its source and goes to another.
-    pub timeout: u64,
-    /// The back-off after a source's first failure in a row; it doubles
-    /// with every further one.
-    pub backoff: u64,
-    /// The longest back-off.
-    pub max_backoff: u64,
-    /// How long a source that lacked an item, or sent it corrupt, is not
-    /// asked for that item again.
-    pub recheck: u64,
+    /// A request whose source answered this many requests sent after it,
+    /// with no piece of its own answer since, is overdue.
+    pub overtaken: u32,
+    /// The last resort: a request with no piece of its answer for this many
+    /// ticks is overdue.
+    pub timeout_ticks: u64,
+    /// The back-off after a source's first failure in a row, in ticks; it
+    /// doubles with every further one.
+    pub backoff_ticks: u64,
+    /// The longest back-off, in ticks.
+    pub max_backoff_ticks: u64,
+    /// A source that lacked an item, or sent it corrupt, is not asked for
+    /// that item again until this many other items arrived, or the view
+    /// changed.
+    pub recheck_fetches: u64,
+    /// The last resort: or until this many ticks passed.
+    pub recheck_ticks: u64,
     /// Most requests in flight in all.
     pub window: usize,
     /// Most requests in flight to one source.
     pub per_source: usize,
-    /// How long a blob nobody pins is kept before it may be collected.
-    pub grace: u64,
+    /// How many ticks a blob nobody pins is kept before it may be
+    /// collected.
+    pub grace_ticks: u64,
 }
 
 impl Default for BlobConfig {
-    /// In milliseconds: a 2 s timeout, back-off from 250 ms to 30 s, 5 s
-    /// before asking a source again for an item it lacked, 16 requests in
-    /// flight and 4 per source, and 10 minutes of grace.
+    /// For a loop that ticks every 100 ms: overdue after 4 later answers or
+    /// 20 ticks, back-off from 2 to 256 ticks, a lacking source asked again
+    /// after 16 other fetches or 50 ticks, 16 requests in flight and 4 per
+    /// source, and 6000 ticks of grace.
     fn default() -> Self {
         Self {
-            timeout: 2_000,
-            backoff: 250,
-            max_backoff: 30_000,
-            recheck: 5_000,
+            overtaken: 4,
+            timeout_ticks: 20,
+            backoff_ticks: 2,
+            max_backoff_ticks: 256,
+            recheck_fetches: 16,
+            recheck_ticks: 50,
             window: 16,
             per_source: 4,
-            grace: 600_000,
+            grace_ticks: 6_000,
         }
     }
 }
@@ -423,7 +442,8 @@ pub enum ItemState {
     Fetching {
         /// The source.
         from: WorkerId,
-        /// When it was asked.
+        /// The store's tick at which it was asked, or at which the last
+        /// piece of the answer arrived.
         since: u64,
     },
     /// Neither stored nor needed.
@@ -434,7 +454,7 @@ pub enum ItemState {
 struct Blob {
     manifest: Option<Manifest>,
     holders: BTreeSet<Holder>,
-    /// When the last holder unpinned it.
+    /// The store's tick at which the last holder unpinned it.
     idle_since: Option<u64>,
     sources: BTreeSet<WorkerId>,
     complete: bool,
@@ -446,8 +466,8 @@ struct Want {
     /// A manifest, rather than a chunk.
     manifest: bool,
     sources: BTreeSet<WorkerId>,
-    /// The source asked, and when.
-    asked: Option<(WorkerId, u64)>,
+    /// The request out for it, if any.
+    asked: Option<Asked>,
     /// Sources asked for it before.
     tried: BTreeSet<WorkerId>,
     /// The lowest position of the chunk in a blob that needs it, so that
@@ -455,11 +475,25 @@ struct Want {
     position: usize,
 }
 
+/// A request out to a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    from: WorkerId,
+    /// The tick it went out, or at which the last piece of its answer
+    /// arrived.
+    since: u64,
+    /// Its number among this store's requests.
+    order: u64,
+    /// Answers from the same source to requests sent after it, since it
+    /// went out or since the last piece of its answer.
+    overtaken: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Source {
     /// Failures in a row.
     failures: u32,
-    /// Not asked before this time.
+    /// Not asked before this tick.
     until: u64,
     in_flight: usize,
 }
@@ -474,8 +508,15 @@ pub struct BlobStore<S> {
     blobs: BTreeMap<BlobId, Blob>,
     wants: BTreeMap<Hash, Want>,
     sources: BTreeMap<WorkerId, Source>,
-    /// (source, item) pairs not to ask for, until the time given.
-    lacks: BTreeMap<(WorkerId, Hash), u64>,
+    /// (source, item) pairs not to ask for, until the count of fetched
+    /// items, or of ticks, reaches the numbers given.
+    lacks: BTreeMap<(WorkerId, Hash), (u64, u64)>,
+    /// The ticks run so far.
+    ticks: u64,
+    /// Items fetched so far.
+    fetched: u64,
+    /// Requests sent so far.
+    requests: u64,
     /// Whether pins, manifests or stored items changed since the wants
     /// were last brought up to date.
     dirty: bool,
@@ -493,8 +534,16 @@ impl<S: Storage> BlobStore<S> {
             wants: BTreeMap::new(),
             sources: BTreeMap::new(),
             lacks: BTreeMap::new(),
+            ticks: 0,
+            fetched: 0,
+            requests: 0,
             dirty: false,
         }
+    }
+
+    /// The ticks run so far.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
     }
 
     /// The worker this store belongs to.
@@ -589,14 +638,14 @@ impl<S: Storage> BlobStore<S> {
     /// Unpins `blob` for `holder`. Returns whether the holder had pinned
     /// it. Once nobody pins the blob, it is collected after the grace
     /// period.
-    pub fn unpin(&mut self, blob: BlobId, holder: &[u8], now: u64) -> bool {
+    pub fn unpin(&mut self, blob: BlobId, holder: &[u8]) -> bool {
         let Some(b) = self.blobs.get_mut(&blob) else {
             return false;
         };
         let had = b.holders.remove(holder);
         self.dirty = true;
         if had && b.holders.is_empty() {
-            b.idle_since = Some(now);
+            b.idle_since = Some(self.ticks);
         }
         had
     }
@@ -644,12 +693,9 @@ impl<S: Storage> BlobStore<S> {
             return ItemState::Have;
         }
         match self.wants.get(hash) {
-            Some(Want {
-                asked: Some((from, since)),
-                ..
-            }) => ItemState::Fetching {
-                from: *from,
-                since: *since,
+            Some(Want { asked: Some(a), .. }) => ItemState::Fetching {
+                from: a.from,
+                since: a.since,
             },
             Some(_) => ItemState::Want,
             None => ItemState::None,
@@ -690,15 +736,47 @@ impl<S: Storage> BlobStore<S> {
     }
 
     /// Notes that part of an answer from `from` to the request for `hash`
-    /// arrived: the request's timeout starts again, so a large item on a
+    /// arrived: the request's counts start again, so a large item on a
     /// slow link is not taken for a lost one.
-    pub fn touch(&mut self, from: WorkerId, hash: &Hash, now: u64) {
+    pub fn touch(&mut self, from: WorkerId, hash: &Hash) {
+        let now = self.ticks;
         if let Some(w) = self.wants.get_mut(hash)
-            && let Some((asked, since)) = &mut w.asked
-            && *asked == from
+            && let Some(a) = &mut w.asked
+            && a.from == from
         {
-            *since = (*since).max(now);
+            a.since = now;
+            a.overtaken = 0;
         }
+    }
+
+    /// The caller could not reach `source`: its link closed or failed to
+    /// open, or membership suspects it. Every request out to it is overdue
+    /// and goes to another source.
+    pub fn unreachable(&mut self, source: WorkerId) -> Vec<BlobOutput> {
+        let late: Vec<Hash> = self
+            .wants
+            .iter()
+            .filter(|(_, w)| w.asked.is_some_and(|a| a.from == source))
+            .map(|(h, _)| *h)
+            .collect();
+        if !late.is_empty() {
+            for h in &late {
+                self.unask(h, Some(source));
+            }
+            self.fail(source);
+        }
+        let mut out = Vec::new();
+        self.schedule(&mut out);
+        out
+    }
+
+    /// The view changed: every source may be asked again for the items it
+    /// lacked.
+    pub fn view_changed(&mut self) -> Vec<BlobOutput> {
+        self.lacks.clear();
+        let mut out = Vec::new();
+        self.schedule(&mut out);
+        out
     }
 
     /// Forgets the item stored under `hash`, which turned out to be lost or
@@ -719,18 +797,30 @@ impl<S: Storage> BlobStore<S> {
         self.dirty = true;
     }
 
-    /// Times out unanswered requests and sends new ones. Call it
-    /// regularly, for example every `timeout / 4`.
-    pub fn tick(&mut self, now: u64) -> Vec<BlobOutput> {
+    /// Runs one tick: moves on requests overdue for `timeout_ticks`, and
+    /// sends new ones. Call it at a steady pace, such as every 100 ms.
+    pub fn tick(&mut self) -> Vec<BlobOutput> {
+        self.ticks += 1;
         let mut out = Vec::new();
-        self.schedule(now, &mut out);
+        self.schedule(&mut out);
+        out
+    }
+
+    /// Sends the requests that can go out now, without counting a tick:
+    /// after pins or losses, so that fetches start at once.
+    pub fn poll(&mut self) -> Vec<BlobOutput> {
+        let mut out = Vec::new();
+        self.schedule(&mut out);
         out
     }
 
     /// Handles a message from `from`. Returns the messages to send and the
     /// events to report.
-    pub fn handle(&mut self, from: WorkerId, msg: BlobMessage, now: u64) -> Vec<BlobOutput> {
+    pub fn handle(&mut self, from: WorkerId, msg: BlobMessage) -> Vec<BlobOutput> {
         let mut out = Vec::new();
+        if let BlobMessage::Item { hash, .. } | BlobMessage::Missing(hash) = &msg {
+            self.overtake(from, hash);
+        }
         match msg {
             BlobMessage::Pin {
                 blob,
@@ -743,7 +833,7 @@ impl<S: Storage> BlobStore<S> {
                 }
             }
             BlobMessage::Unpin { blob, holder } => {
-                self.unpin(blob, &holder, now);
+                self.unpin(blob, &holder);
                 out.push(BlobOutput::Send(
                     from,
                     BlobMessage::Unpinned { blob, holder },
@@ -770,21 +860,21 @@ impl<S: Storage> BlobStore<S> {
                 };
                 out.push(BlobOutput::Send(from, reply));
             }
-            BlobMessage::Item { hash, bytes } => self.receive(from, hash, bytes, now, &mut out),
+            BlobMessage::Item { hash, bytes } => self.receive(from, hash, bytes, &mut out),
             BlobMessage::Missing(hash) => {
-                self.lacks.insert((from, hash), now + self.config.recheck);
+                self.lack(from, hash);
                 self.unask(&hash, Some(from));
             }
         }
-        self.schedule(now, &mut out);
+        self.schedule(&mut out);
         out
     }
 
-    /// Removes every blob nobody has pinned for the grace period, and the
-    /// items no remaining blob uses. Returns the blobs removed. Never
+    /// Removes every blob nobody has pinned for `grace_ticks` ticks, and
+    /// the items no remaining blob uses. Returns the blobs removed. Never
     /// removes a pinned blob or anything it uses.
-    pub fn collect(&mut self, now: u64) -> Vec<BlobId> {
-        let grace = self.config.grace;
+    pub fn collect(&mut self) -> Vec<BlobId> {
+        let (now, grace) = (self.ticks, self.config.grace_ticks);
         let gone: Vec<BlobId> = self
             .blobs
             .iter()
@@ -817,14 +907,7 @@ impl<S: Storage> BlobStore<S> {
 
     /// Takes in an item from `from`: stores it if it is wanted and matches
     /// its hash, or drops it.
-    fn receive(
-        &mut self,
-        from: WorkerId,
-        hash: Hash,
-        bytes: Vec<u8>,
-        now: u64,
-        out: &mut Vec<BlobOutput>,
-    ) {
+    fn receive(&mut self, from: WorkerId, hash: Hash, bytes: Vec<u8>, out: &mut Vec<BlobOutput>) {
         let Some(want) = self.wants.get(&hash) else {
             return;
         };
@@ -832,13 +915,13 @@ impl<S: Storage> BlobStore<S> {
             match Manifest::decode(&bytes) {
                 Ok(m) if m.id().0 == hash => Some(m),
                 _ => {
-                    self.corrupt(from, hash, now, out);
+                    self.corrupt(from, hash, out);
                     return;
                 }
             }
         } else {
             if chunk_hash(&bytes) != hash {
-                self.corrupt(from, hash, now, out);
+                self.corrupt(from, hash, out);
                 return;
             }
             None
@@ -846,6 +929,7 @@ impl<S: Storage> BlobStore<S> {
         self.unask(&hash, None);
         self.wants.remove(&hash);
         self.storage.put(hash, bytes);
+        self.fetched += 1;
         self.dirty = true;
         if let Some(s) = self.sources.get_mut(&from) {
             s.failures = 0;
@@ -858,22 +942,70 @@ impl<S: Storage> BlobStore<S> {
         }
     }
 
-    fn corrupt(&mut self, from: WorkerId, hash: Hash, now: u64, out: &mut Vec<BlobOutput>) {
+    fn corrupt(&mut self, from: WorkerId, hash: Hash, out: &mut Vec<BlobOutput>) {
         out.push(BlobOutput::Event(BlobEvent::Corrupt { from, hash }));
-        self.lacks.insert((from, hash), now + self.config.recheck);
+        self.lack(from, hash);
         self.unask(&hash, Some(from));
-        self.fail(from, now);
+        self.fail(from);
+    }
+
+    /// `from` lacks `hash`, or sent it corrupt: not asked for it again for
+    /// a while.
+    fn lack(&mut self, from: WorkerId, hash: Hash) {
+        let c = self.config;
+        self.lacks.insert(
+            (from, hash),
+            (
+                self.fetched + c.recheck_fetches,
+                self.ticks + c.recheck_ticks,
+            ),
+        );
+    }
+
+    /// `from` answered the request for `hash`: every request out to it
+    /// that was sent before is overtaken once more, and overdue once
+    /// overtaken `overtaken` times.
+    fn overtake(&mut self, from: WorkerId, hash: &Hash) {
+        let Some(order) = self
+            .wants
+            .get(hash)
+            .and_then(|w| w.asked)
+            .filter(|a| a.from == from)
+            .map(|a| a.order)
+        else {
+            return;
+        };
+        let limit = self.config.overtaken.max(1);
+        let mut late = Vec::new();
+        for (h, w) in &mut self.wants {
+            if let Some(a) = &mut w.asked
+                && a.from == from
+                && a.order < order
+            {
+                a.overtaken += 1;
+                if a.overtaken >= limit {
+                    late.push(*h);
+                }
+            }
+        }
+        if !late.is_empty() {
+            for h in &late {
+                self.unask(h, Some(from));
+            }
+            self.fail(from);
+        }
     }
 
     /// Counts a failure of `source` and starts its back-off.
-    fn fail(&mut self, source: WorkerId, now: u64) {
+    fn fail(&mut self, source: WorkerId) {
         let c = self.config;
+        let now = self.ticks;
         let s = self.sources.entry(source).or_default();
         s.failures = s.failures.saturating_add(1);
         let backoff = c
-            .backoff
+            .backoff_ticks
             .saturating_mul(1 << (s.failures - 1).min(32))
-            .min(c.max_backoff);
+            .min(c.max_backoff_ticks);
         s.until = now.saturating_add(backoff);
     }
 
@@ -883,7 +1015,7 @@ impl<S: Storage> BlobStore<S> {
         let Some(w) = self.wants.get_mut(hash) else {
             return;
         };
-        if let Some((from, _)) = w.asked
+        if let Some(Asked { from, .. }) = w.asked
             && only.is_none_or(|o| o == from)
         {
             w.asked = None;
@@ -951,27 +1083,30 @@ impl<S: Storage> BlobStore<S> {
         complete
     }
 
-    /// Times out requests, then asks sources for wanted items, manifests
-    /// first, up to the window.
-    fn schedule(&mut self, now: u64, out: &mut Vec<BlobOutput>) {
-        self.lacks.retain(|_, until| *until > now);
+    /// Moves on overdue requests, then asks sources for wanted items,
+    /// manifests first, up to the window.
+    fn schedule(&mut self, out: &mut Vec<BlobOutput>) {
+        let now = self.ticks;
+        let fetched = self.fetched;
+        self.lacks
+            .retain(|_, (fetches, ticks)| *fetches > fetched && *ticks > now);
         if std::mem::take(&mut self.dirty) {
             for id in self.refresh() {
                 out.push(BlobOutput::Event(BlobEvent::Complete(id)));
             }
         }
-        let timeout = self.config.timeout;
+        let timeout = self.config.timeout_ticks;
         let late: Vec<(Hash, WorkerId)> = self
             .wants
             .iter()
             .filter_map(|(h, w)| {
-                let (from, at) = w.asked?;
-                (now >= at.saturating_add(timeout)).then_some((*h, from))
+                let a = w.asked?;
+                (now >= a.since.saturating_add(timeout)).then_some((*h, a.from))
             })
             .collect();
         for (h, from) in late {
             self.unask(&h, Some(from));
-            self.fail(from, now);
+            self.fail(from);
         }
         let mut in_flight = self.wants.values().filter(|w| w.asked.is_some()).count();
         if in_flight >= self.config.window {
@@ -989,11 +1124,17 @@ impl<S: Storage> BlobStore<S> {
             if in_flight >= self.config.window {
                 break;
             }
-            let Some(source) = self.pick(&h, now) else {
+            let Some(source) = self.pick(&h) else {
                 continue;
             };
+            self.requests += 1;
             let w = self.wants.get_mut(&h).expect("wanted");
-            w.asked = Some((source, now));
+            w.asked = Some(Asked {
+                from: source,
+                since: now,
+                order: self.requests,
+                overtaken: 0,
+            });
             w.tried.insert(source);
             self.sources.entry(source).or_default().in_flight += 1;
             in_flight += 1;
@@ -1003,7 +1144,8 @@ impl<S: Storage> BlobStore<S> {
 
     /// The source to ask for `hash` now, if any is free: untried before
     /// tried, then fewest failures, then least busy, then spread by hash.
-    fn pick(&self, hash: &Hash, now: u64) -> Option<WorkerId> {
+    fn pick(&self, hash: &Hash) -> Option<WorkerId> {
+        let now = self.ticks;
         let w = self.wants.get(hash)?;
         let spread = u64::from_le_bytes(*hash.first_chunk::<8>()?);
         w.sources
@@ -1030,13 +1172,23 @@ mod tests {
 
     fn config() -> BlobConfig {
         BlobConfig {
-            timeout: 100,
-            backoff: 50,
-            max_backoff: 1_000,
-            recheck: 200,
+            overtaken: 3,
+            timeout_ticks: 10,
+            backoff_ticks: 2,
+            max_backoff_ticks: 64,
+            recheck_fetches: 4,
+            recheck_ticks: 30,
             window: 4,
             per_source: 2,
-            grace: 1_000,
+            grace_ticks: 100,
+        }
+    }
+
+    /// Runs `n` ticks of store `at`, delivering everything after each.
+    fn run(stores: &mut BTreeMap<WorkerId, BlobStore<MemoryStorage>>, at: WorkerId, n: usize) {
+        for _ in 0..n {
+            let out = stores.get_mut(&at).unwrap().tick();
+            pump(stores, at, out);
         }
     }
 
@@ -1074,7 +1226,6 @@ mod tests {
         stores: &mut BTreeMap<WorkerId, BlobStore<MemoryStorage>>,
         from: WorkerId,
         out: Vec<BlobOutput>,
-        now: u64,
     ) -> Vec<(WorkerId, BlobEvent)> {
         let mut queue: Vec<(WorkerId, WorkerId, BlobMessage)> = sends(&out)
             .into_iter()
@@ -1087,7 +1238,7 @@ mod tests {
             let Some(s) = stores.get_mut(&to) else {
                 continue;
             };
-            let out = s.handle(from, msg, now);
+            let out = s.handle(from, msg);
             seen.extend(events(&out).into_iter().map(|e| (to, e)));
             queue.extend(sends(&out).into_iter().map(|(t, m)| (to, t, m)));
         }
@@ -1157,9 +1308,8 @@ mod tests {
                 holder: b"w".to_vec(),
                 sources: vec![1, 2],
             },
-            0,
         );
-        let seen = pump(&mut stores, 2, pin, 0);
+        let seen = pump(&mut stores, 2, pin);
         assert!(seen.contains(&(2, BlobEvent::Complete(id))));
         assert!(seen.contains(&(
             1,
@@ -1182,7 +1332,7 @@ mod tests {
         let mut b = store(2);
         b.pin(id, Some(m.clone()), b"w", &[1]).unwrap();
         assert_eq!(b.progress(id), Some((0, 4)));
-        let out = b.tick(0);
+        let out = b.tick();
         let asked = sends(&out);
         assert_eq!(asked.len(), 2, "two per source");
         assert!(asked.iter().all(|(to, _)| *to == 1));
@@ -1196,17 +1346,13 @@ mod tests {
                 hash: h,
                 bytes: vec![0; 10],
             },
-            1,
         );
         assert_eq!(events(&out), vec![BlobEvent::Corrupt { from: 1, hash: h }]);
         assert!(!b.storage().contains(&h));
         assert_eq!(b.item(&h), ItemState::Want);
         // Deliver honestly from now on.
         let mut stores = BTreeMap::from([(1, a), (2, b)]);
-        for now in (0..2_000).step_by(50) {
-            let out = stores.get_mut(&2).unwrap().tick(now);
-            pump(&mut stores, 2, out, now);
-        }
+        run(&mut stores, 2, 200);
         assert_eq!(stores[&2].read(id), Some(d));
     }
 
@@ -1221,15 +1367,112 @@ mod tests {
         let mut b = store(2);
         b.pin(id, None, b"r", &[1, 3, 4]).unwrap();
         stores.insert(2, b);
-        for now in (0..3_000).step_by(25) {
-            let out = stores.get_mut(&2).unwrap().tick(now);
-            pump(&mut stores, 2, out, now);
+        for _ in 0..300 {
+            run(&mut stores, 2, 1);
             if stores[&2].is_complete(id) {
                 break;
             }
         }
         assert_eq!(stores[&2].read(id), Some(d));
-        assert!(stores[&2].sources[&4].failures > 0, "4 timed out");
+        assert!(stores[&2].sources[&4].failures > 0, "4 was overdue");
+    }
+
+    /// A source that answers later requests and not an earlier one has
+    /// overtaken it: the request is overdue without waiting for ticks.
+    #[test]
+    fn a_request_overtaken_by_later_answers_is_overdue() {
+        let d = data(8 * SMALL as usize, 3);
+        let mut a = store(1);
+        let m = a.put(&d, SMALL, b"w", &[]).unwrap();
+        let mut b = BlobStore::new(
+            2,
+            BlobConfig {
+                per_source: 8,
+                window: 8,
+                ..config()
+            },
+            MemoryStorage::new(),
+        );
+        b.pin(m.id(), Some(m.clone()), b"r", &[1]).unwrap();
+        let asked: Vec<Hash> = sends(&b.tick())
+            .into_iter()
+            .filter_map(|(_, msg)| match msg {
+                BlobMessage::Get(h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 8);
+        // 1 answers every request but the first.
+        let mut again = Vec::new();
+        for (i, h) in asked.iter().enumerate().skip(1) {
+            let out = b.handle(
+                1,
+                BlobMessage::Item {
+                    hash: *h,
+                    bytes: a.storage().get(h).unwrap(),
+                },
+            );
+            if i < 3 {
+                assert!(matches!(b.item(&asked[0]), ItemState::Fetching { .. }));
+            }
+            again.extend(sends(&out));
+        }
+        // Overdue after three later answers, and asked for again at once:
+        // the source answers, so it is not backing off.
+        assert_eq!(
+            again
+                .iter()
+                .filter(|m| **m == (1, BlobMessage::Get(asked[0])))
+                .count(),
+            1
+        );
+        assert_eq!(b.ticks(), 1, "no tick passed");
+        let Some(Asked { order, .. }) = b.wants[&asked[0]].asked else {
+            panic!("asked again");
+        };
+        assert_eq!(order, 9, "a new request");
+    }
+
+    #[test]
+    fn requests_to_an_unreachable_source_move_on_at_once() {
+        let d = data(2 * SMALL as usize, 5);
+        let mut a = store(1);
+        let m = a.put(&d, SMALL, b"w", &[]).unwrap();
+        let mut b = store(2);
+        b.pin(m.id(), Some(m.clone()), b"r", &[1, 3]).unwrap();
+        let first = sends(&b.tick());
+        let to: BTreeSet<WorkerId> = first.iter().map(|(to, _)| *to).collect();
+        assert_eq!(to.len(), 2, "{first:?}");
+        let out = b.unreachable(3);
+        assert!(
+            sends(&out).iter().all(|(to, _)| *to == 1),
+            "{:?}",
+            sends(&out)
+        );
+        assert_eq!(b.sources[&3].failures, 1);
+        assert!(b.unreachable(3).is_empty(), "nothing more to move");
+        assert_eq!(b.sources[&3].failures, 1);
+    }
+
+    #[test]
+    fn a_lacking_source_is_asked_again_after_other_fetches_or_a_view_change() {
+        let d = data(SMALL as usize, 6);
+        let mut a = store(1);
+        let m = a.put(&d, SMALL, b"w", &[]).unwrap();
+        let h = m.chunks()[0];
+        let mut b = store(2);
+        b.pin(m.id(), Some(m.clone()), b"r", &[1]).unwrap();
+        assert_eq!(sends(&b.tick()), vec![(1, BlobMessage::Get(h))]);
+        let out = b.handle(1, BlobMessage::Missing(h));
+        assert!(sends(&out).is_empty(), "the only source lacks it");
+        for _ in 0..10 {
+            assert!(sends(&b.tick()).is_empty(), "not asked again yet");
+        }
+        assert_eq!(sends(&b.view_changed()), vec![(1, BlobMessage::Get(h))]);
+        // Lacking again: asked again after the last resort.
+        b.handle(1, BlobMessage::Missing(h));
+        let at = (0..100).find(|_| !sends(&b.tick()).is_empty());
+        assert_eq!(at, Some(config().recheck_ticks as usize - 1));
     }
 
     #[test]
@@ -1242,7 +1485,7 @@ mod tests {
             Err(Error::ManifestMismatch)
         );
         b.pin(m.id(), None, b"r", &[1]).unwrap();
-        let out = b.tick(0);
+        let out = b.tick();
         assert_eq!(sends(&out), vec![(1, BlobMessage::Get(m.id().0))]);
         let out = b.handle(
             1,
@@ -1250,7 +1493,6 @@ mod tests {
                 hash: m.id().0,
                 bytes: other.encode(),
             },
-            1,
         );
         assert!(matches!(
             events(&out)[..],
@@ -1263,7 +1505,6 @@ mod tests {
                 hash: m.id().0,
                 bytes: m.encode(),
             },
-            2,
         );
         assert_eq!(b.manifest(m.id()), Some(&m));
         assert!(
@@ -1285,14 +1526,24 @@ mod tests {
         let a = s.put(&one, SMALL, b"x", &[]).unwrap().id();
         let b = s.put(&two, SMALL, b"y", &[]).unwrap().id();
         assert_eq!(s.storage().len(), 2 + 3, "two manifests, three chunks");
-        assert!(s.unpin(a, b"x", 100));
-        assert!(!s.unpin(a, b"x", 100), "already unpinned");
-        assert_eq!(s.collect(1_099), vec![]);
+        let grace = config().grace_ticks;
+        assert!(s.unpin(a, b"x"));
+        assert!(!s.unpin(a, b"x"), "already unpinned");
+        for _ in 0..grace - 1 {
+            s.tick();
+        }
+        assert_eq!(s.collect(), vec![]);
         // Pinned again within the grace period: kept.
         s.pin(a, None, b"z", &[]).unwrap();
-        assert_eq!(s.collect(5_000), vec![]);
-        s.unpin(a, b"z", 5_000);
-        assert_eq!(s.collect(6_000), vec![a]);
+        for _ in 0..grace * 2 {
+            s.tick();
+        }
+        assert_eq!(s.collect(), vec![]);
+        s.unpin(a, b"z");
+        for _ in 0..grace {
+            s.tick();
+        }
+        assert_eq!(s.collect(), vec![a]);
         assert_eq!(s.storage().len(), 1 + 2, "b's manifest and chunks");
         assert_eq!(s.read(b), Some(two));
         assert_eq!(s.read(a), None);
@@ -1303,7 +1554,7 @@ mod tests {
         Put { blob: usize, holder: u8 },
         Pin { blob: usize, holder: u8 },
         Unpin { blob: usize, holder: u8 },
-        Wait(u64),
+        Ticks(u64),
         Collect,
     }
 
@@ -1345,7 +1596,7 @@ mod tests {
             .pin(id, Some(m.clone()), b"h", &[a])
             .unwrap();
         // The first requests ask for the first chunks.
-        let out = stores.get_mut(&b).unwrap().tick(0);
+        let out = stores.get_mut(&b).unwrap().tick();
         let asked: Vec<Hash> = sends(&out)
             .into_iter()
             .filter_map(|(_, msg)| match msg {
@@ -1355,26 +1606,26 @@ mod tests {
             .collect();
         assert_eq!(asked, m.chunks()[..2].to_vec());
         // Progress keeps a slow request alive past its timeout.
-        stores.get_mut(&b).unwrap().touch(a, &asked[0], 90);
-        let out = stores.get_mut(&b).unwrap().tick(150);
+        let timeout = config().timeout_ticks;
+        let s = stores.get_mut(&b).unwrap();
+        for _ in 0..timeout - 1 {
+            s.tick();
+        }
+        s.touch(a, &asked[0]);
+        let out: Vec<_> = (0..timeout - 1).flat_map(|_| s.tick()).collect();
         assert!(
             !sends(&out).contains(&(a, BlobMessage::Get(asked[0]))),
             "a request that made progress is not sent again yet"
         );
-        let mut now = 200;
-        for _ in 0..40 {
-            let out = stores.get_mut(&b).unwrap().tick(now);
-            pump(&mut stores, b, out, now);
-            now += 10;
-        }
+        run(&mut stores, b, 60);
         assert_eq!(stores[&b].read(id).unwrap(), d);
         // A chunk lost from the storage is fetched again.
         let s = stores.get_mut(&b).unwrap();
         s.lost(&m.chunks()[7]);
         assert!(!s.is_complete(id));
         assert_eq!(s.item(&m.chunks()[7]), ItemState::None);
-        let out = s.tick(now);
-        let events = pump(&mut stores, b, out, now);
+        let out = s.tick();
+        let events = pump(&mut stores, b, out);
         assert!(events.contains(&(b, BlobEvent::Complete(id))));
         assert_eq!(stores[&b].read(id).unwrap(), d);
         // A lost manifest is stored again from memory.
@@ -1392,7 +1643,7 @@ mod tests {
             2 => (0..6usize, 0..3u8).prop_map(|(blob, holder)| Op::Put { blob, holder }),
             2 => (0..6usize, 0..3u8).prop_map(|(blob, holder)| Op::Pin { blob, holder }),
             3 => (0..6usize, 0..3u8).prop_map(|(blob, holder)| Op::Unpin { blob, holder }),
-            2 => (0..1_500u64).prop_map(Op::Wait),
+            2 => (0..150u64).prop_map(Op::Ticks),
             3 => Just(Op::Collect),
         ]
     }
@@ -1412,7 +1663,7 @@ mod tests {
         fn collection_never_removes_a_pinned_blob(
             ops in proptest::collection::vec(op(), 0..80),
         ) {
-            let grace = config().grace;
+            let grace = config().grace_ticks;
             let mut s = store(1);
             let manifests: Vec<Manifest> = (0..6)
                 .map(|k| Manifest::split(&blob_data(k), SMALL).unwrap().0)
@@ -1441,15 +1692,20 @@ mod tests {
                         known[blob] = true;
                     }
                     Op::Unpin { blob, holder } => {
-                        let had = s.unpin(manifests[blob].id(), &[holder], now);
+                        let had = s.unpin(manifests[blob].id(), &[holder]);
                         proptest::prop_assert_eq!(had, holders[blob].remove(&holder));
                         if had && holders[blob].is_empty() {
                             idle[blob] = Some(now);
                         }
                     }
-                    Op::Wait(dt) => now += dt,
+                    Op::Ticks(n) => {
+                        for _ in 0..n {
+                            s.tick();
+                        }
+                        now += n;
+                    }
                     Op::Collect => {
-                        let gone = s.collect(now);
+                        let gone = s.collect();
                         for (k, m) in manifests.iter().enumerate() {
                             let id = m.id();
                             let expired = idle[k].is_some_and(|t| now >= t + grace);

@@ -7,8 +7,10 @@
 //! message takes 1 to 20 ms, 5% are lost, each member's uplink sends one
 //! message at a time (a 64 KiB copy takes 524 µs, a control message 1 µs),
 //! and 5% of the members crash during the first 40 ms; membership removes
-//! them from the view 25 periods later. Times are reported in relay rounds
-//! (the relay's digest interval, 100 ms), and hops are counted by depth.
+//! them from the view 25 rounds of 1 s later. Each member ticks its relay
+//! every 25 ms, at a phase of its own, while the relay has anything to do.
+//! Times are reported in relay rounds (the relay's digest interval, 4 ticks
+//! or 100 ms), and hops are counted by depth.
 
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
@@ -99,7 +101,7 @@ fn count_forwards(tree: &FanoutTree, forwarded: &mut [u64]) {
 fn delivery(args: &Args, r: &mut Report) {
     const S: &str = "fan-out delivery";
     let n = args.members() as usize;
-    let round = RelayConfig::default().digest_interval.as_micros() as f64;
+    let round = (u64::from(RelayConfig::default().digest_ticks) * TICK_US) as f64;
     let rounds = |us: u64| us as f64 / round;
     let tree = deliver(args.seed, n, FANOUT, 0.05, 0.05);
     let direct = deliver(args.seed, n, n, 0.05, 0.05);
@@ -188,8 +190,10 @@ const DATA_TX_US: u64 = 524;
 const CONTROL_TX_US: u64 = 1;
 const LATENCY_US: (u64, u64) = (1_000, 20_000);
 const CRASH_WINDOW_US: u64 = 40_000;
-/// When membership drops the crashed members: 25 periods of 1 s.
+/// When membership drops the crashed members: 25 rounds of 1 s.
 const DETECTION_US: u64 = 25_000_000;
+/// The pace of every member's relay loop.
+const TICK_US: u64 = 25_000;
 const LIMIT_US: u64 = 120_000_000;
 const SENDER: WorkerId = 0;
 
@@ -248,6 +252,8 @@ struct Net {
     alive: Vec<bool>,
     uplink_free: Vec<u64>,
     tick_at: Vec<Option<u64>>,
+    /// Each member's ticks come at this offset into every `TICK_US`.
+    phase: Vec<u64>,
     delivered_at: Vec<Option<u64>>,
     rng: noxerve_membership::Rng,
     loss: f64,
@@ -262,10 +268,6 @@ impl Net {
             order: self.order,
             event,
         }));
-    }
-
-    fn now(&self) -> std::time::Duration {
-        std::time::Duration::from_micros(self.now)
     }
 
     fn handle(&mut self, who: WorkerId, outputs: Vec<Output>) {
@@ -311,12 +313,16 @@ impl Net {
                 }
             }
         }
-        if let Some(due) = self.relays[i].next_deadline() {
-            let due = (due.as_micros() as u64).max(self.now);
-            if self.tick_at[i].is_none_or(|t| due < t) {
-                self.tick_at[i] = Some(due);
-                self.push(due, Event::Tick(who));
-            }
+        // A relay with nothing to do needs no tick until its next input.
+        if self.tick_at[i].is_none() && !self.relays[i].is_idle() {
+            let phase = self.phase[i];
+            let next = if self.now < phase {
+                phase
+            } else {
+                phase + ((self.now - phase) / TICK_US + 1) * TICK_US
+            };
+            self.tick_at[i] = Some(next);
+            self.push(next, Event::Tick(who));
         }
     }
 }
@@ -342,12 +348,14 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
         alive: vec![true; n],
         uplink_free: vec![0; n],
         tick_at: vec![None; n],
+        phase: Vec::new(),
         delivered_at: vec![None; n],
         rng: noxerve_membership::Rng::new(seed),
         loss,
         out: Delivery::default(),
     };
 
+    net.phase = (0..n).map(|_| net.rng.below(TICK_US)).collect();
     // The members that crash, never the sender.
     let count = (n as f64 * crashes).round() as usize;
     let mut victims = std::collections::BTreeSet::new();
@@ -365,8 +373,7 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
     }
 
     let payload: Payload = Arc::from(&b"payload"[..]);
-    let now = net.now();
-    let (_, out) = net.relays[SENDER as usize].broadcast(now, payload);
+    let (_, out) = net.relays[SENDER as usize].broadcast(payload);
     net.handle(SENDER, out);
 
     while let Some(Reverse(Scheduled { at, event, .. })) = net.queue.pop() {
@@ -379,8 +386,7 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
                 if !net.alive[to as usize] {
                     continue;
                 }
-                let now = net.now();
-                let out = net.relays[to as usize].receive(now, from, message);
+                let out = net.relays[to as usize].receive(from, message);
                 net.handle(to, out);
             }
             Event::Tick(who) => {
@@ -389,16 +395,14 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
                     continue;
                 }
                 net.tick_at[i] = None;
-                let now = net.now();
-                let out = net.relays[i].tick(now);
+                let out = net.relays[i].tick();
                 net.handle(who, out);
             }
             Event::Crash(who) => net.alive[who as usize] = false,
             Event::View(plan) => {
                 for w in 0..n {
                     if net.alive[w] {
-                        let now = net.now();
-                        let out = net.relays[w].set_view(now, plan.clone());
+                        let out = net.relays[w].set_view(plan.clone());
                         net.handle(w as WorkerId, out);
                     }
                 }

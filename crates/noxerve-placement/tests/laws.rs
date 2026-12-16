@@ -487,9 +487,9 @@ proptest! {
 }
 
 /// A delivery to the relay under test: from whom, which message, and how
-/// long after the previous one.
+/// many ticks of the relay came before it.
 fn deliveries() -> impl Strategy<Value = Vec<(WorkerId, WorkerId, u64, u64)>> {
-    prop::collection::vec((2u64..7, 2u64..7, 1u64..6, 0u64..80), 0..40)
+    prop::collection::vec((2u64..7, 2u64..7, 1u64..6, 0u64..4), 0..40)
 }
 
 proptest! {
@@ -502,7 +502,6 @@ proptest! {
     fn relay_delivers_each_message_at_most_once(input in deliveries(), seed in any::<u64>()) {
         let config = RelayConfig { fanout: 2, ..RelayConfig::default() };
         let mut relay = Relay::new(1, FanoutPlan::new(&salt(), &View::new(1, 1..=6)), config, seed);
-        let mut now = Duration::ZERO;
         let mut delivered: BTreeMap<(WorkerId, u64), usize> = BTreeMap::new();
         let mut received = BTreeSet::new();
         let mut count = |out: Vec<Output>| {
@@ -512,14 +511,17 @@ proptest! {
                 }
             }
         };
-        for (from, sender, seq, wait) in input {
-            now += Duration::from_millis(wait);
-            count(relay.tick(now));
+        for (from, sender, seq, ticks) in input {
+            for _ in 0..ticks {
+                count(relay.tick());
+            }
             let payload: Arc<[u8]> = Arc::from(&[sender as u8, seq as u8][..]);
-            count(relay.receive(now, from, Message::Data { sender, seq, payload }));
+            count(relay.receive(from, Message::Data { sender, seq, payload }));
             received.insert((sender, seq));
         }
-        count(relay.tick(now + Duration::from_secs(60)));
+        while !relay.is_idle() {
+            count(relay.tick());
+        }
         prop_assert!(delivered.values().all(|&c| c == 1), "{:?}", delivered);
         prop_assert_eq!(delivered.keys().copied().collect::<BTreeSet<_>>(), received);
     }

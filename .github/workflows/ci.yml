@@ -323,11 +323,8 @@ jobs:
 
   # Nightly: 5,000 members and 10,000 nodes, one part per runner. The
   # heterogeneous scenario runs 2,000 members: it needs 14.6 GB at 3,000,
-  # close to the 16 GB of a runner, and more than that at 5,000. Above
-  # 1,000 members, membership does not meet that scenario's bounds yet
-  # (docs/placement.md), so the part records its results as a baseline and
-  # does not fail on them. Each part reports its peak memory, so the margin
-  # stays in view.
+  # close to the 16 GB of a runner, and more than that at 5,000. Each part
+  # reports its peak memory, so the margin stays in view.
   scale-nightly:
     name: Scale checks, ${{ matrix.members }} members (${{ matrix.only }})
     if: ${{ github.event_name == 'schedule' || inputs.nightly }}
@@ -339,7 +336,7 @@ jobs:
         include:
           - { only: "placement,routing,balance,fanout,relays", members: "5,000" }
           - { only: membership, members: "5,000" }
-          - { only: heterogeneous, members: "2,000", flags: --report-only }
+          - { only: heterogeneous, members: "2,000" }
           - { only: stress-starved, members: "5,000" }
           - { only: stress-lossy, members: "5,000" }
           - { only: stress-slowed, members: "5,000" }

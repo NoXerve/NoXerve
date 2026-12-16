@@ -1,5 +1,5 @@
 {
-  "about": "Epoch counters (docs/protocol.md, section 7.8). `order` lists epochs [number, maker, incarnation] from smallest to largest. Each `replica` case starts a replica at incarnation 9, fresh or without its state, sends it requests in order, each from worker `from`, and lists the answer to each and the recoveries the reply names, as [worker, incarnation]. A `recover` request carries the recovering replica's incarnation. Request ids are left out: a reply carries its request's.",
+  "about": "Epoch counters (docs/protocol.md, section 7.8). `order` lists epochs [number, maker, incarnation] from smallest to largest. Each `replica` case starts a replica at incarnation 9, fresh, without its state, or recovered from the epoch, ballot and promise other replicas reported, sends it requests in order, each from worker `from`, and lists the answer to each (`adopted` says the replica took its epoch from others when it recovered, and has not accepted one since) and the recoveries the reply names, as [worker, incarnation]. A `recover` request carries the recovering replica's incarnation. Request ids are left out: a reply carries its request's.",
   "order": [
     [
       0,
@@ -50,6 +50,7 @@
                 0,
                 0
               ],
+              "adopted": false,
               "epoch": [
                 0,
                 0,
@@ -78,6 +79,7 @@
                 0,
                 0
               ],
+              "adopted": false,
               "epoch": [
                 0,
                 0,
@@ -128,6 +130,7 @@
                 20,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 20,
@@ -236,6 +239,7 @@
                 10,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 2,
                 10,
@@ -320,6 +324,7 @@
                 10,
                 7
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 10,
@@ -369,6 +374,7 @@
                 20,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 20,
@@ -424,6 +430,7 @@
                 10,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 10,
@@ -530,6 +537,7 @@
                 10,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 10,
@@ -585,6 +593,7 @@
                 20,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 2,
                 20,
@@ -635,6 +644,7 @@
                 30,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 2,
                 20,
@@ -711,6 +721,7 @@
                 30,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 10,
@@ -766,6 +777,7 @@
                 10,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 10,
@@ -801,6 +813,7 @@
                 10,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 10,
@@ -836,6 +849,7 @@
                 10,
                 1
               ],
+              "adopted": false,
               "epoch": [
                 1,
                 10,
@@ -856,6 +870,168 @@
           ],
           "step": {
             "from": 10,
+            "request": {
+              "query": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a recovered replica reports its epoch adopted until it accepts one",
+      "start": {
+        "recovered": {
+          "accepted": [
+            1,
+            10,
+            1
+          ],
+          "epoch": [
+            1,
+            10,
+            1
+          ],
+          "promised": [
+            2,
+            20,
+            1
+          ]
+        }
+      },
+      "steps": [
+        {
+          "answer": {
+            "query": {
+              "accepted": [
+                1,
+                10,
+                1
+              ],
+              "adopted": true,
+              "epoch": [
+                1,
+                10,
+                1
+              ],
+              "promised": [
+                2,
+                20,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 30,
+            "request": {
+              "query": {}
+            }
+          }
+        },
+        {
+          "answer": {
+            "rejected": {
+              "above": [
+                2,
+                20,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  1,
+                  10,
+                  1
+                ],
+                "epoch": [
+                  1,
+                  10,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "promise": {
+              "accepted": [
+                1,
+                10,
+                1
+              ],
+              "adopted": true,
+              "epoch": [
+                1,
+                10,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 20,
+            "request": {
+              "prepare": {
+                "ballot": [
+                  3,
+                  20,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": "stored",
+          "recovered": [],
+          "step": {
+            "from": 20,
+            "request": {
+              "store": {
+                "ballot": [
+                  3,
+                  20,
+                  1
+                ],
+                "epoch": [
+                  1,
+                  10,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "query": {
+              "accepted": [
+                3,
+                20,
+                1
+              ],
+              "adopted": false,
+              "epoch": [
+                1,
+                10,
+                1
+              ],
+              "promised": [
+                3,
+                20,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 30,
             "request": {
               "query": {}
             }
