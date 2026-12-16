@@ -1,4 +1,5 @@
-//! `cargo noxerve pack`, `inspect` and `place`, as cargo runs them.
+//! `cargo noxerve pack`, `inspect`, `keygen`, `sign`, `verify`, `revoke` and
+//! `place`, as cargo runs them.
 
 use std::path::Path;
 use std::process::Command;
@@ -164,6 +165,172 @@ fn packs_inspects_and_places() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
+}
+
+/// The public key `keygen` printed.
+fn public_key(keygen_output: &str) -> String {
+    keygen_output
+        .strip_prefix("public key: ")
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn signs_verifies_and_revokes() {
+    let testdata = testdata();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("hello");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+    std::fs::copy(testdata.join("hello.toml"), src.join("manifest.toml")).unwrap();
+
+    let publisher = public_key(&cargo_noxerve(dir.path(), &["keygen", "publisher.key"]));
+    let revoker = public_key(&cargo_noxerve(dir.path(), &["keygen", "revoker.key"]));
+    let stranger = public_key(&cargo_noxerve(dir.path(), &["keygen", "stranger.key"]));
+    assert_eq!(publisher.len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("publisher.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // keygen never replaces a key.
+    assert!(
+        !run(dir.path(), &["keygen", "publisher.key"])
+            .status
+            .success()
+    );
+
+    // Unsigned at first.
+    let package = cargo_noxerve(dir.path(), &["pack", "hello", "-o", "dist"]);
+    let package = package.trim().to_string();
+    let shown = cargo_noxerve(dir.path(), &["inspect", &package]);
+    assert!(shown.contains("\nsigner: none (unsigned)\n"), "{shown}");
+    let out = run(dir.path(), &["verify", &package, "--publisher", &publisher]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refused (unsigned)"),
+        "{out:?}"
+    );
+
+    // pack --sign writes the signature next to the package.
+    let packed = cargo_noxerve(
+        dir.path(),
+        &["pack", "hello", "-o", "dist", "--sign", "publisher.key"],
+    );
+    assert_eq!(packed, format!("{package}\n{package}.sig\n"));
+    let shown = cargo_noxerve(dir.path(), &["inspect", &package]);
+    assert!(
+        shown.contains(&format!("\nsigner: {publisher}\n")),
+        "{shown}"
+    );
+    let digest = shown
+        .lines()
+        .find_map(|l| l.strip_prefix("digest: "))
+        .unwrap()
+        .to_string();
+    let verified = cargo_noxerve(dir.path(), &["verify", &package, "--publisher", &publisher]);
+    assert_eq!(verified, format!("{digest}\nsigned by {publisher}\n"));
+    let out = run(dir.path(), &["verify", &package, "--publisher", &stranger]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refused (unknown-publisher)"),
+        "{out:?}"
+    );
+
+    // sign replaces the signature.
+    let signed = cargo_noxerve(dir.path(), &["sign", &package, "--key", "stranger.key"]);
+    assert_eq!(signed, format!("{package}.sig\nsigned by {stranger}\n"));
+    cargo_noxerve(dir.path(), &["sign", &package, "--key", "publisher.key"]);
+
+    // A revocation list of the package.
+    let written = cargo_noxerve(
+        dir.path(),
+        &[
+            "revoke",
+            "--key",
+            "revoker.key",
+            "--epoch",
+            "1",
+            "--package",
+            &digest,
+            "-o",
+            "revocations.nxv",
+        ],
+    );
+    assert!(
+        written.ends_with(&format!(
+            "epoch 1: 1 package(s), 0 key(s), signed by {revoker}\n"
+        )),
+        "{written}"
+    );
+    let out = run(
+        dir.path(),
+        &[
+            "verify",
+            &package,
+            "--publisher",
+            &publisher,
+            "--revocations",
+            "revocations.nxv",
+            "--revoker",
+            &revoker,
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refused (package-revoked)"),
+        "{out:?}"
+    );
+    // A list signed by a key that is not a revocation key is refused.
+    let out = run(
+        dir.path(),
+        &[
+            "verify",
+            &package,
+            "--publisher",
+            &publisher,
+            "--revocations",
+            "revocations.nxv",
+            "--revoker",
+            &stranger,
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("revocation list refused"),
+        "{out:?}"
+    );
+    // A list that revokes only another key.
+    cargo_noxerve(
+        dir.path(),
+        &[
+            "revoke",
+            "--key",
+            "revoker.key",
+            "--epoch",
+            "2",
+            "--revoke-key",
+            &stranger,
+            "-o",
+            "revocations.nxv",
+        ],
+    );
+    let verified = cargo_noxerve(
+        dir.path(),
+        &[
+            "verify",
+            &package,
+            "--publisher",
+            &publisher,
+            "--revocations",
+            "revocations.nxv",
+            "--revoker",
+            &revoker,
+        ],
+    );
+    assert!(verified.ends_with("not revoked at epoch 2\n"), "{verified}");
 }
 
 fn noxerve_placement_salt(seed: &str) -> noxerve_placement::ClusterSalt {

@@ -48,6 +48,17 @@ Inside that boundary:
 
 The format and the check are specified in [protocol.md](protocol.md), section 14.
 
+## Packages
+
+- **Who published it.** A package's digest says what it contains; its signature says who published it. A publisher signs the digest (the BLAKE3 hash of the package's tar stream) with an Ed25519 key, in a signature file next to the package. A changed byte changes the digest, so the signature no longer matches.
+- **Trusted publishers.** The deployment's trust set has a package part, next to the credential issuers: publisher keys, whose signatures make a package trusted, and revocation keys, whose revocation lists a host accepts. Each role is its own list, so a key trusted in one role is not trusted in another. The trust set is the host's configuration, never something a package brings.
+- **Fail closed.** A host with a package trust set installs and starts only packages that a trusted publisher signed and that are not revoked. An unsigned package, a signature that does not verify or names another package, an unknown publisher, and a revoked package or publisher are refused, and a trust set without publishers admits nothing. Allowing unsigned packages is an explicit choice, for development, and even then a signature a package carries must be valid.
+- **Checked again before it runs.** A host checks an installed package again, with its current trust set and newest revocation list, before it starts a worker of it, so a revocation or a trust set change also covers packages installed earlier.
+- **Revocation by epoch, never by date.** A revocation key signs a list of revoked package digests and keys, numbered by an epoch that only grows. A host accepts a list only if it is newer than the newest it holds, stores it before it acts on it, and refuses older ones, so a host never goes back to a list that revoked less. Nothing in a list expires: a host that cannot get a newer list keeps the newest it has and goes on installing and starting what that list admits, without waiting.
+- **Leaked keys.** A leaked publisher key is revoked; its publisher signs its packages again with a new key, which signing allows without changing any package or digest. A leaked revocation key is removed from the trust set, and the lists it signed stop counting.
+
+The formats and the checks are specified in [protocol.md](protocol.md#87-signatures), sections 8.7 to 8.9.
+
 ## Destructive calls (planned)
 
 A call marked `destructive` in its service's call hints needs the user's answer, given outside the call itself (in the shell, or the AI tool's own confirmation), never a `confirm` flag that the caller sets.
@@ -57,5 +68,7 @@ A call marked `destructive` in its service's call hints needs the user's answer,
 - Placement is predictable from the group's placement seed. An attacker who controls a node can predict where keys and replicas will land. Defending against that needs verifiable randomness and Byzantine-tolerant agreement, which NoXerve does not attempt.
 - A relay learns who talks to whom through it, and the sizes and timing of their traffic, though not its content. It can delay or drop a stream; the ends then fail over to the next relay, for calls whose law allows it.
 - An attacker who controls a node can read the traffic of every worker on it. Isolation between workers on the same node relies on separate processes and the sandbox, not on encryption.
+- A signature says who published a package, not that the package is safe; the sandbox and the manifest limit what it can do. A publisher in the trust set may sign a package with any service id, including another publisher's.
+- Revocation reaches a host only when the host receives the list. Until then, the host admits what the newest list it holds admits.
 - A service manager's daemon starts worker processes on its node and decides which services run in kernel mode. It is as trusted as the node's operator.
 - A kernel-mode service sees every service its host's directory lists, and every function they export. Calls on behalf of a user carry no credential yet (see above), so which functions it calls is up to the service and the callee's own checks.

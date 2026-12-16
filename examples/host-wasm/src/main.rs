@@ -8,6 +8,10 @@
 //! host-wasm dist/org.noxerve.example.hello-0.1.0.nox --data /tmp/h3 --join quic://127.0.0.1:<port>
 //! ```
 //!
+//! With `--publisher <public key>`, a process installs the package only if
+//! that publisher signed it (`<package>.sig`, from `cargo noxerve sign`);
+//! without it, it also installs unsigned packages, as a development host.
+//!
 //! Each process installs the package into its data directory, keeps the
 //! worker's peer key there, hosts the component, and prints the join and
 //! leave events it sees. Three such processes form the service's group.
@@ -20,8 +24,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use noxerve_pkg::signing::{PackageTrust, from_hex};
 use noxerve_runtime::host::Host;
-use noxerve_runtime::packages::PackageStore;
+use noxerve_runtime::packages::{InstallPolicy, PackageStore};
 use noxerve_runtime::{Event, Gone, Wasm, Worker, WorkerChoice, worker_home};
 use tokio::io::AsyncBufReadExt;
 
@@ -40,6 +45,10 @@ struct Args {
     /// Join the service's group through the worker at this address.
     #[arg(long)]
     join: Option<String>,
+    /// Install the package only if this publisher signed it (its public
+    /// key, 64 hex digits). Repeat it for more.
+    #[arg(long, value_name = "PUBLIC_KEY")]
+    publisher: Vec<String>,
 }
 
 #[tokio::main]
@@ -54,7 +63,17 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let (installed, _) = PackageStore::new(&args.data).install(&args.package)?;
+    let policy = if args.publisher.is_empty() {
+        InstallPolicy::AllowUnsigned
+    } else {
+        let keys = args
+            .publisher
+            .iter()
+            .map(|k| from_hex(k).ok_or_else(|| format!("not a public key: {k}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        InstallPolicy::Signed(PackageTrust::new(keys, []))
+    };
+    let (installed, _) = PackageStore::new(&args.data, policy).install(&args.package)?;
     let service = installed.manifest.service.id.clone();
     let home = worker_home(&args.data, &service, WorkerChoice::Any)?;
     let host = Arc::new(Host::new(Some(&args.data.join("compiled")))?);

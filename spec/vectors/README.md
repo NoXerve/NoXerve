@@ -10,8 +10,9 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`fencing.json`](fencing.json) | section 7 | stamp order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
 | [`register.json`](register.json) | section 9.5 | a register replica's answers to queries, prepares and stores: promises, rejections, fencing |
 | [`blob.json`](blob.json) | sections 7.7 and 9.5 | chunk hashes, manifests and blob ids of fixed blobs; manifests a reader must refuse; `blob` frames byte for byte; how an item is cut into pieces |
+| [`signing.json`](signing.json) | sections 8.7 to 8.9 | publisher and revocation keys (RFC 8032 test keys); the signature file of the tiny package of `pkg.json`, byte for byte; revocation lists byte for byte; the install check with every result; lists a host accepts or refuses, one for every refusal reason |
 | [`credentials.json`](credentials.json) | section 14 | issuer keys and key ids; issued, attenuated and crafted credentials byte for byte; checks with their results, one for every refusal reason; target patterns |
-| [`pkg.json`](pkg.json) | sections 8 and 9.9 | a tiny package: its input files, the tar stream's size, hash and first header, the `.nox` digest, its service description as a value and in CBOR; accepted and refused manifests, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode |
+| [`pkg.json`](pkg.json) | sections 8 and 9.9 | a tiny package: its input files, the tar stream's size and first header, the digest (the tar stream's hash), its service description as a value and in CBOR; accepted and refused manifests, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode |
 
 ## How they are made and checked
 
@@ -26,6 +27,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `register.json` | `crates/noxerve-replication/tests/register_vectors.rs` |
 | `blob.json` | `crates/noxerve-runtime/tests/blob_vectors.rs` |
 | `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |
+| `signing.json` | `crates/noxerve-pkg/tests/signing_vectors.rs` |
 | `credentials.json` | `crates/noxerve-credential/tests/vectors.rs` |
 
 `cargo test` checks them. To regenerate one file, run its generator, for example:
@@ -43,6 +45,6 @@ The checks go further than comparing outputs:
 
 ## Notes
 
-- The package digest in `pkg.json` depends on the Zstandard encoder (`zstd_library`); the tar stream does not. An implementation with another encoder should match `tar_size`, `tar_blake3` and `first_header`, and may differ in `digest`.
+- The package digest in `pkg.json` is the hash of the tar stream, not of the compressed file, so an implementation with another Zstandard encoder matches it too.
 - `datatype.json` decode cases record what the reference decoder does with non-canonical input. Senders must produce the canonical `encode` bytes; matching the lenient decode cases is optional (specification, section 5.4).
 - Large values in JSON: member and node identifiers in `placement.json` stay below 2^53, and 128-bit weighted scores and 64-bit `h` values are hex strings, so that every JSON parser reads them exactly. `fencing.json` uses the full 64-bit range for stamps (up to 18446744073709551615); read it with a parser that keeps 64-bit integers.

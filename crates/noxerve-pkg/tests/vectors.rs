@@ -66,16 +66,15 @@ fn package_matches() {
         p["file_name"].as_str().unwrap()
     );
 
-    // The tar stream is fixed by the specification.
+    // The tar stream is fixed by the specification, and the digest is its
+    // hash, whatever compressed it.
     let tar = decompress(&package);
     assert_eq!(tar.len() as u64, p["tar_size"].as_u64().unwrap());
     assert_eq!(
         blake3::hash(&tar).to_hex().as_str(),
-        p["tar_blake3"].as_str().unwrap()
+        p["digest"].as_str().unwrap()
     );
     assert_eq!(hex(&tar[..512]), p["first_header"].as_str().unwrap());
-
-    // The archive's digest also depends on the zstd encoder.
     let info = inspect(&package).unwrap();
     assert_eq!(info.digest, p["digest"].as_str().unwrap());
     let entries: Vec<&str> = p["entries"]
@@ -391,16 +390,14 @@ exports = ["example:tiny/echo@0.1.0"]
         .collect();
 
     let out = json!({
-        "about": "Packages (docs/protocol.md, section 8). Packing `files` (paths and hex contents) gives an uncompressed tar stream of `tar_size` bytes whose BLAKE3 hash is `tar_blake3`, and a .nox file whose BLAKE3 hash is `digest`. The tar stream is fixed by the specification; `digest` also depends on the zstd encoder (`zstd_library`). `description` is the package's service description (section 9.9): its value in JSON and its NoxDataType bytes. `refused`: packages a packer refuses (section 8.5), with text the refusal contains. `manifests`: a case with `parsed` is valid and shows every field after defaults; a case without it is refused.",
+        "about": "Packages (docs/protocol.md, section 8). Packing `files` (paths and hex contents) gives a tar stream of `tar_size` bytes that starts with `first_header`, and whose BLAKE3 hash is the package digest, `digest`. The tar stream, and so the digest, is fixed by the specification and does not depend on the zstd encoder; the .nox file is compressed at `zstd_level`. `description` is the package's service description (section 9.9): its value in JSON and its NoxDataType bytes. `refused`: packages a packer refuses (section 8.5), with text the refusal contains. `manifests`: a case with `parsed` is valid and shows every field after defaults; a case without it is refused.",
         "package": {
             "files": files_json,
             "file_name": package.file_name().unwrap().to_str().unwrap(),
             "entries": info.files,
             "tar_size": tar.len(),
-            "tar_blake3": blake3::hash(&tar).to_hex().as_str(),
             "first_header": hex(&tar[..512]),
             "zstd_level": 19,
-            "zstd_library": "zstd 1.6.0 (zstd-sys 2.2.0+zstd.1.6.0)",
             "digest": info.digest,
             "description": { "value": to_json(&description), "data": hex(&description_data) },
         },

@@ -17,10 +17,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+noxerve-pkg.workspace = true
 noxerve-runtime.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal"] }
 
 [dev-dependencies]
-noxerve-pkg.workspace = true
 noxerve-placement.workspace = true
 tempfile = "3"

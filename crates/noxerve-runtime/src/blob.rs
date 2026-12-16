@@ -1496,7 +1496,7 @@ impl Items {
 /// Writes `bytes` to `path` through a temporary file of its own, synced
 /// and renamed, so that a crash leaves the old contents or the new ones,
 /// and two writes of the same file do not meet.
-fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(

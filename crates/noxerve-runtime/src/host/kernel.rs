@@ -1405,7 +1405,10 @@ mod tests {
         std::fs::write(src.join("manifest.toml"), HELLO_MANIFEST).unwrap();
         std::fs::write(src.join("service.wasm"), HELLO_WASM).unwrap();
         let package = noxerve_pkg::pack(&src, &dir.path().join("out")).unwrap();
-        let store = crate::packages::PackageStore::new(dir.path());
+        let store = crate::packages::PackageStore::new(
+            dir.path(),
+            crate::packages::InstallPolicy::AllowUnsigned,
+        );
         let (installed, _) = store.install(&package).unwrap();
         // No worker runs it: the description comes from the package alone.
         let directory = Services::new(vec![ServiceEntry {
@@ -1537,7 +1540,10 @@ imports = []
     #[test]
     fn the_package_store_refuses_undeclared_kernel_imports() {
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::packages::PackageStore::new(dir.path());
+        let store = crate::packages::PackageStore::new(
+            dir.path(),
+            crate::packages::InstallPolicy::AllowUnsigned,
+        );
         let shell = component(SHELL_WIT, "shell");
         let package = dir.path().join("shell.nox");
         write_package(

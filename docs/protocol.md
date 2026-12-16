@@ -11,7 +11,7 @@ This document specifies the bytes that NoXerve workers and clients exchange and 
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
 - fencing: stamps and quorums, and provisionally the lease and log messages (section 7);
-- packages: the `.nox` file and its manifest (section 8);
+- packages: the `.nox` file, its manifest, signatures, the package trust set and revocation lists (section 8);
 - frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, admission and joining, and relayed streams (section 9, version 0, provisional).
 - caller credentials: their format, attenuation and the offline check (section 14, version 0, provisional).
 
@@ -725,13 +725,15 @@ Packing MUST produce the following tar stream, so that the same inputs give the 
 
 ### 8.3 Compression and digest
 
-The tar stream is compressed with Zstandard at level 19 into a single frame, with no dictionary. The package **digest** is
+The tar stream is compressed with Zstandard at level 19 into a single frame, with no dictionary. The package **digest** is the BLAKE3 hash of the tar stream:
 
 ```text
-digest = BLAKE3(entire .nox file)
+digest = BLAKE3(tar stream)
 ```
 
-written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8.2; the compressed bytes, and therefore the digest, are reproducible only with the same Zstandard encoder and parameters (section 13). Vector `pkg.json` gives both the tar stream's hash and the package digest.
+where the tar stream is every byte that decompressing the whole `.nox` file gives, including any bytes after the end of the archive. It is written as 64 lowercase hexadecimal digits, and in text that names a package as `blake3:` followed by them.
+
+The digest names a package's contents, not its compression. The tar stream is fixed by section 8.2, so every packer that follows it gives the same digest for the same inputs, whatever Zstandard encoder, version or level it uses, and a package compressed again keeps its digest. A reader computes the digest while it decompresses the package. Package stores, signatures (section 8.7), revocation lists (section 8.9), hellos (section 9.1) and service descriptions (section 9.9) all name a package by this digest. Vector `pkg.json` gives the tar stream's size, its first header and the digest: the tiny package's tar stream is 11776 bytes, and its digest is `blake3:5c9a57979314a0889c77141097262ea93796ac15b7b7a17aaa8e93d218e3ba3f`.
 
 ### 8.4 The manifest
 
@@ -788,6 +790,107 @@ A host links the kernel interfaces into a component only if two things hold: the
 ### 8.6 Reading and unpacking
 
 A reader MUST refuse an entry whose path is absolute or has a component other than a normal name (`..`, `.`, a root or a drive prefix), and MUST refuse a package without `manifest.toml` or without the component the manifest names. Unpacking MUST NOT write outside the destination folder.
+
+### 8.7 Signatures
+
+A publisher signs a package with an Ed25519 key (RFC 8032), its **publisher key**. The signature is a separate file, the **signature file**, which travels with the package and is kept next to it under the package's name followed by `.sig` (`<id>-<version>.nox.sig`). It is 132 bytes:
+
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 4 | magic | `"NXS1"` |
+| 4 | 32 | publisher | the publisher key's public key |
+| 36 | 32 | digest | the package digest (section 8.3) |
+| 68 | 64 | signature | pure Ed25519 (RFC 8032, section 5.1.6) over `L_S \|\| digest` |
+
+```text
+L_S = "noxerve package v1: signature"    (29 bytes)
+```
+
+The label keeps a package signature from being taken for any other signature by the same key, such as a transcript of section 4.3.2 signed with a peer key.
+
+A verifier MUST verify Ed25519 signatures of this section and of section 8.9 by these strict rules: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation.
+
+**Why the digest is signed.** The signature covers the digest of the tar stream, not the compressed file, so it holds for every compression of the same contents and every implementation can check it from section 8.2 alone. The signature file names the publisher's whole public key, so a verifier looks the key up instead of trying candidates, and two keys never share a name.
+
+**Why the signature is a separate file.** The alternative, an entry inside the archive left out of the signed bytes, was rejected:
+
+- Signing changes neither the package nor its digest. A package is packed, pinned by digest, stored and copied between nodes the same way before and after it is signed, and a publisher that changes keys signs its packages again without changing any digest that names them.
+- The digest stays the hash of the whole tar stream. An entry left out of the signed bytes would make two archives that differ in that entry share a digest, and every reader would have to agree on which entry to leave out.
+- A `.nox` file stays an ordinary tar archive, with no entry that tools must skip.
+- A host can fetch the 132 bytes of a signature first, and refuse a package whose publisher it does not trust before it fetches the package.
+
+The cost is a second file: whoever copies a package copies its signature with it. A package without its signature file is unsigned.
+
+Example (vector `signing.json`): the RFC 8032 test 1 key, with the public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`, signs the tiny package of `pkg.json`; `signing.json` gives the signed message and the signature file byte for byte.
+
+### 8.8 Trust set and install policy
+
+The **package trust set** is the package part of a deployment's trust set, next to the credential issuers of section 14.5. It holds:
+
+- `publishers`: publisher public keys. A package that one of them signed is trusted.
+- `revokers`: the public keys of **revocation keys**, which sign revocation lists (section 8.9).
+
+Each role is a separate list, and a key is trusted only in the roles it is listed in: an issuer key signs no package, a publisher key signs no revocation list, and a revocation key signs no package, unless the trust set lists the key in that role too. A deployment MAY list one key in several roles. The lists are separate from the issuer keys because the two checks share nothing but the kind of key: a key that leaks from one role can then be used in no other, and checking a package needs no credential library. Like the issuer keys, the package trust set is part of the host's configuration, given by the program that runs it; it never comes from a package. How it reaches each host is outside this section.
+
+A host that installs packages runs with one of two **install policies**:
+
+- **Signed**, the policy of every host that has a package trust set. The host installs a package, and starts workers of an installed package, only if the check below admits it. It fails closed: a package without a signature, with a signature that fails, signed by a key outside `publishers`, or revoked is refused, and a trust set without publishers admits no package.
+- **Allow unsigned**, for development, which the program MUST choose explicitly. The host installs signed and unsigned packages. A package that has a signature file is still refused unless steps 2, 3 and 5 of the check pass; no trust set says whose signatures count, and the host accepts no revocation list.
+
+**The check.** A host checks the package with digest `d` and signature file `s`, given its package trust set and its newest revocation list `R` (section 8.9), by the steps below, in order. The first that fails gives the refusal, named as in the vectors.
+
+1. If there is no signature file, refuse with `unsigned`.
+2. If `s` is not 132 bytes or does not start with `"NXS1"`, refuse with `malformed`.
+3. If the digest of `s` is not `d`, refuse with `wrong-package`.
+4. If the publisher of `s` is not in `publishers`, refuse with `unknown-publisher`.
+5. If the signature does not verify (section 8.7), refuse with `bad-signature`.
+6. If `R` revokes the publisher's key, refuse with `publisher-revoked`.
+7. If `R` revokes `d`, refuse with `package-revoked`.
+8. Admit the package, signed by that publisher.
+
+A host MUST run the check when it installs a package, and again, with its current trust set and newest list, before it starts a worker of a package it installed earlier, so that a revocation or a change to the trust set also applies to packages installed before it. In the reference implementation, the runtime library's `PackageStore` runs the check in `install`, `get`, `find` and `list`.
+
+### 8.9 Revocation lists
+
+A **revocation list** names the package digests and the keys that a host no longer trusts. A revocation key signs it. Lists are ordered by an **epoch**, an unsigned 64-bit counter that grows with every new list, never by dates. A list is complete: a newer list replaces an older one whole, so it names everything revoked at its epoch, and a digest or key that a newer list leaves out is no longer revoked.
+
+| Size | Field | Value |
+|---|---|---|
+| 4 | magic | `"NXV1"` |
+| 8 | epoch | `u64be` |
+| 32 | signer | the revocation key's public key |
+| 4 | key count | `u32be(n)` |
+| `32 * n` | keys | revoked public keys |
+| 4 | digest count | `u32be(m)` |
+| `32 * m` | digests | revoked package digests |
+| 64 | signature | pure Ed25519 over `L_V \|\| body`, where `body` is every byte before the signature |
+
+```text
+L_V = "noxerve package v1: revocations"    (31 bytes)
+```
+
+Keys and digests are each in strictly ascending bytewise order, so each list has one encoding. A reader MUST refuse, as `malformed`, a list longer than 4194304 bytes (4 MiB), with another magic, whose counts do not account for its length exactly, or whose keys or digests are not strictly ascending.
+
+A revoked key is revoked in every package role: a host refuses the packages it signed (`publisher-revoked`) and the lists it signs (`revoker-revoked`). Revoking a publisher's key refuses every package that only it signed.
+
+**Accepting a list.** A host keeps the lists it has accepted. Its **newest list** is, among them, the one with the largest epoch whose signer is in `revokers`; a host without one revokes nothing. When a host receives a list `L`, it checks it by the steps below, in order:
+
+1. If `L` breaks the format above, refuse with `malformed`.
+2. If the signer of `L` is not in `revokers`, refuse with `unknown-revoker`.
+3. If the signature does not verify (section 8.7), refuse with `bad-signature`.
+4. If `L` is byte for byte the newest list, accept it again: nothing changes.
+5. If the newest list revokes the signer of `L`, refuse with `revoker-revoked`.
+6. If the epoch of `L` is smaller than the newest list's, or the host has no newest list and the epoch of `L` is 0, refuse with `stale`.
+7. If the epoch of `L` equals the newest list's, refuse with `conflict`: one epoch, two lists.
+8. Accept `L`: it is the host's newest list.
+
+A host MUST store a list it accepted durably before it uses it or reports it accepted, so that it never goes back to an older list, also across restarts. It then applies the list: it no longer starts workers of the packages that the check of section 8.8 now refuses, and SHOULD stop those that run.
+
+**No time.** A list carries no date, expiry or period of validity, and a host never ages it. Revocation takes effect at a host when the host receives the list. A host that cannot get a newer list keeps checking against the newest list it has, and goes on installing and starting what that list admits: nothing waits for a list, and no length of time without one changes what a host admits. A list proves itself by its signature, so a host MAY take it from any source, such as a peer, a URL or a folder, and SHOULD pass the newest list it has on to the hosts it shares packages with.
+
+**Changing the trust set.** When a deployment removes a key from `revokers`, the lists it signed no longer count, and a host's newest list is again the one with the largest epoch among those signed by keys still in `revokers`. A deployment whose revocation key leaked removes it this way, which also undoes a list it signed with an epoch too large for the deployment's other lists to pass. A publisher whose key leaked has it revoked, signs its packages again with a new key, and has the new key added to `publishers`.
+
+Example (vector `signing.json`): the RFC 8032 test 2 key, `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`, is the revocation key. Its list at epoch 2 revokes the tiny package, and its list at epoch 3 revokes the publisher's key; the file gives each list byte for byte, the checks of section 8.8 with and without them, and the lists a host refuses with each reason.
 
 ## 9. Frames between workers and clients (version 0, provisional)
 
@@ -1340,6 +1443,8 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) |
 | Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
 | Platform WIT | `noxerve:platform@0.1.0` | the contract between a hosted service and its host (sections 8.4, 8.5) |
+| Signature file | `"NXS1"` and the label `"noxerve package v1: signature"` | package signatures (section 8.7) |
+| Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Envelope | `version` 0 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
@@ -1364,6 +1469,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
 - The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
 - Kernel mode (section 8.5) lets a component describe and call every service of its deployment and manage its services. The package only asks for it; the host program grants it, and a host links the kernel interfaces into no other component. A component in kernel mode calls other services as a peer that is not a member of their group, so their admission and their own checks still apply to it.
+- A package's signature (section 8.7) says which publisher vouched for its contents. It does not make the package safe to run; the sandbox and the manifest's declarations limit what it can do. A host with a package trust set refuses unsigned packages and packages of publishers it does not trust (section 8.8). Revocation (section 8.9) takes effect at a host when the host receives the list; a host that receives no newer list keeps the protection of the newest list it has, and never less. A publisher in the trust set can sign a package with any service id (section 13).
 - A credential (section 14) is a bearer token: whoever holds it can present it. Credentials are short-lived, travel only over authenticated links, and can be bound to a peer ID. Revocation takes effect at a runtime when its copy of the trust set changes; until then only expiry limits a stolen credential.
 
 ## 12. Test vectors
@@ -1377,10 +1483,11 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
 | `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
-| `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
+| `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
+| `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
-The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs` and `crates/noxerve-runtime/tests/blob_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
+The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs` and `crates/noxerve-runtime/tests/blob_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
 
 ## 13. Open questions
 
@@ -1399,7 +1506,7 @@ The points below describe what the code does today where its behaviour looks acc
 11. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
 12. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
 13. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
-14. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
+14. **Publisher scope.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
 15. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts link and folder entries within the destination.
 16. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
 17. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
@@ -1511,7 +1618,7 @@ The **trust set** holds:
 - `revoked_issuers`: revoked issuer public keys. A credential signed by one is refused, also when the key is still among `issuers`;
 - `revoked`: revoked credential ids. A credential is refused if any id of its chain is revoked, so revoking a credential also revokes every credential derived from it, but not the credential it was derived from.
 
-The service that issues credentials publishes the trust set; how it reaches each runtime is outside this section.
+The service that issues credentials publishes the trust set; how it reaches each runtime is outside this section. The deployment's trust set also has a package part, with publisher and revocation keys in roles of their own (section 8.8).
 
 A **policy** is a list of allow rules `(principal, action, target)`. A request is allowed if any rule allows it; an empty policy allows nothing.
 

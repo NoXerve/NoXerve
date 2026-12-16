@@ -69,7 +69,9 @@ mod target;
 pub use check::{
     Allowed, Checker, DEFAULT_SKEW, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet,
 };
-pub use credential::{Claims, Credential, CredentialId, IssuerKey, Restrictions, key_id};
+pub use credential::{
+    Claims, Credential, CredentialId, IssuerKey, Restrictions, SigningKey, key_id, verify_signature,
+};
 pub use policy::{Action, CallHint, Policy, Principal, Request, Rule};
 pub use target::Target;
 
