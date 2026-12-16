@@ -344,6 +344,9 @@ pub struct Workers {
     /// Replicas per replicated record.
     #[serde(default = "three")]
     pub replicas: u32,
+    /// How the workers are placed on nodes.
+    #[serde(default)]
+    pub placement: Placement,
 }
 
 impl Default for Workers {
@@ -352,8 +355,25 @@ impl Default for Workers {
             min: 1,
             max: None,
             replicas: 3,
+            placement: Placement::default(),
         }
     }
+}
+
+/// `[workers] placement`: how a service's workers are placed on nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Placement {
+    /// Workers run on nodes that placement chooses among those that meet
+    /// `[needs]`, between `min` and `max` of them, and each call or piece
+    /// of state goes to the workers responsible for its key.
+    #[default]
+    Distributed,
+    /// One worker runs on every node whose profile meets `[needs]`, for a
+    /// service that wraps something that cannot be distributed, such as a
+    /// GPU or a device. A client reaches the worker on its own node, or one
+    /// picked by key.
+    PerNode,
 }
 
 fn one() -> u32 {
@@ -432,6 +452,13 @@ impl Manifest {
             && max < self.workers.min
         {
             return Err(Error::Manifest("workers.max is below workers.min".into()));
+        }
+        if self.workers.placement == Placement::PerNode && self.workers.max.is_some() {
+            return Err(Error::Manifest(
+                "a per-node service runs one worker on every node that meets [needs]; \
+                 it takes no workers.max"
+                    .into(),
+            ));
         }
         for name in self
             .interfaces
