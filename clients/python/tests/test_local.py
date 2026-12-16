@@ -296,3 +296,56 @@ def test_asyncio(group):
             assert not await lease.held()
 
     asyncio.run(main())
+
+
+def test_a_call_presents_a_caller_credential(group):
+    """A worker that trusts the issuer of the credentials in
+    spec/vectors/credentials.json checks the one each call presents."""
+    import json
+
+    from noxerve import CallFailed
+
+    vectors = json.loads((REPO / "spec" / "vectors" / "credentials.json").read_text())
+    issuer = next(i for i in vectors["issuers"] if i["name"] == "issuer-a")
+    creds = {c["name"]: bytes.fromhex(c["bytes"]) for c in vectors["credentials"]}
+    root = group["root"]
+    lines = Lines()
+    sock = os.path.join(root, "trusting.sock")
+    args = [group["exe"], "--data", os.path.join(root, "trusting"), "--socket", sock]
+    args += ["--trust", issuer["public_key"], "--trust-epoch", "7"]
+    trusting = Process("trusting", args, lines)
+    try:
+        lines.expect(lambda p, l: l.startswith("socket: "))
+        with Client.connect_unix(sock, call_credential=creds["alice"]) as c:
+            assert c.call(SERVICE, "jobs.caller") == {"subject": "alice", "groups": ["ops", "staff"]}
+            # Without a credential, only what is open to anyone.
+            c.present(None)
+            assert "worker" in c.call(SERVICE, "jobs.whoami")
+            with pytest.raises(CallFailed) as failed:
+                c.call(SERVICE, "jobs.caller")
+            assert failed.value.kind == "denied"
+            # An admission credential for another peer, another service and
+            # another action; bytes that are no credential.
+            for name in ["worker", "garbage", "alice-none"]:
+                c.present(creds[name])
+                with pytest.raises(CallFailed) as failed:
+                    c.call(SERVICE, "jobs.caller")
+                assert failed.value.kind == "denied", name
+            # Narrowed to reads by its holder: `jobs.caller` is read-only.
+            c.present(creds["alice-read"])
+            assert c.call(SERVICE, "jobs.caller")["subject"] == "alice"
+            # Raising the trust set's epoch past alice's own (8) revokes it,
+            # at once, without a clock.
+            c.present(creds["alice"])
+            trusting.proc.stdin.write("epoch 9\n")
+            trusting.proc.stdin.flush()
+            lines.expect(lambda p, l: l == "epoch 9")
+            with pytest.raises(CallFailed) as failed:
+                c.call(SERVICE, "jobs.caller")
+            assert failed.value.kind == "denied" and "epoch" in failed.value.message
+            # It never goes back.
+            trusting.proc.stdin.write("epoch 8\n")
+            trusting.proc.stdin.flush()
+            lines.expect(lambda p, l: l.startswith("refused: "))
+    finally:
+        trusting.stop()

@@ -15,8 +15,8 @@ const ISSUERS: [&str; 2] = [
     "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
 ];
 
-/// The time of the checks in the vectors.
-const NOW: u64 = 1_800_000_000;
+/// The revocation epoch of most checks in the vectors.
+const EPOCH: u64 = 7;
 
 fn key(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -26,10 +26,10 @@ fn key(hex: &str) -> [u8; 32] {
     out
 }
 
-fn checker() -> Checker {
+fn checker(epoch: u64) -> Checker {
     let t = |s: &str| Target::parse(s).unwrap();
     Checker::new(
-        TrustSet::new(ISSUERS.map(key)),
+        TrustSet::new(ISSUERS.map(key)).at_epoch(epoch),
         Policy::new(vec![
             Rule::group("ops", Action::Call, t("org.x.*")),
             Rule::group("staff", Action::Read, t("*")),
@@ -52,8 +52,21 @@ fuzz_target!(|data: &[u8]| {
         4 => Request::admit("org.x.kv").with_peer([which; 32]),
         _ => Request::call("org.y.files", "files.delete", CallHint::Destructive),
     };
-    let now = NOW + u64::from(which / 6) * 3_600;
-    let checked = checker().check(credential, &request, now);
+    let epoch = EPOCH + u64::from(which / 6) % 4;
+    let checker = checker(epoch);
+    let checked = checker.check(credential, &request);
+    // Verifying once and authorizing per request is the same check.
+    let split = checker
+        .verify(credential)
+        .and_then(|v| checker.authorize(&v, &request))
+        .and_then(|a| {
+            if checker.permits(&a, &request) {
+                Ok(a)
+            } else {
+                Err(Refusal::NotPermitted)
+            }
+        });
+    assert_eq!(checked, split);
     match Credential::from_bytes(credential) {
         Err(_) => assert!(
             matches!(checked, Err(Refusal::Malformed | Refusal::TooLarge)),

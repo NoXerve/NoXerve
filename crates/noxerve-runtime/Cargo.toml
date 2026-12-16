@@ -17,6 +17,7 @@ ciborium = "0.2"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 noxerve-net.workspace = true
+noxerve-credential.workspace = true
 noxerve-datatype.workspace = true
 noxerve-membership.workspace = true
 noxerve-pkg.workspace = true

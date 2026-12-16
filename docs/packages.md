@@ -35,6 +35,11 @@ imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its
 "example:hello/greet@0.1.0#[method]session.greet" = "once"        # never repeated
 "example:pay/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }
 
+[access]                # optional: who may call, by caller credential; default: anyone
+"*" = ["authenticated"]                                           # every other function
+"example:hello/greet@0.1.0#echo" = ["anyone"]                     # with or without one
+"example:pay/billing@1.0.0#charge" = ["group:billing"]            # or the deployment's policy
+
 [state.visitors]        # replicated state, opened in code by name
 kind = "map"            # map | register | blob (counter, set, lock, queue planned)
 key = "room-id"         # optional placement key for related work (not for a blob)
@@ -81,6 +86,8 @@ An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `o
 
 There is no default: a function without a law is refused, as are unknown laws and laws for functions the component does not export. The runtime library that hosts the service reads the laws from the package and retries or hedges a call only when the function's law allows it; nothing the caller sends overrides that. [sdk.md](sdk.md#declaring-laws) explains how a Rust service declares and uses them, and why they live here rather than in a file beside the WIT: the package carries the manifest, not the WIT sources, so the laws travel with the code they describe and are checked against the component in one place.
 
+`[access]` says who may call each function, by the caller credential a call presents: `anyone`, `authenticated`, `group:<name>` or `subject:<name>`, keyed as `[laws]` is, with `*` for every function without an entry. A call that no entry admits runs only if the deployment's policy allows it, and fails with `denied` otherwise; without `[access]`, every function is open to anyone. An entry for a function the component does not export is refused. See [sdk.md](sdk.md#who-may-call) and [protocol.md](protocol.md#149-credentials-on-calls).
+
 A manifest never names a node. `[needs]` is matched against each node's profile (planned: the host offering the node states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
 `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-node"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. A per-node service takes no `max`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
@@ -109,6 +116,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 - every interface it imports from another service is in `[interfaces].imports`;
 - it imports `wasi:sockets` only with `[capabilities].network`;
 - every function it exports has a law in `[laws]`, every law names a function it exports, and every `effect-key` names a parameter of its function. Each function without a law is named.
+- every entry of `[access]` other than `*` names a function it exports.
 
 `cargo noxerve inspect` prints the same lists, the mode, and the law of each function, marking the kernel interfaces it imports, so what a package can do is visible before it is installed. The runtime library's `PackageStore::install` makes the same checks.
 

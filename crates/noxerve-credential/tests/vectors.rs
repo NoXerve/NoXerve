@@ -13,9 +13,11 @@ use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, UnverifiedBiscuit};
 use noxerve_credential::*;
 use serde_json::{Value as Json, json};
 
-const NOW: u64 = 1_800_000_000;
-const SKEW: u64 = 60;
-const HOUR: u64 = 3600;
+/// The trust set's revocation epoch in most checks.
+const EPOCH: u64 = 7;
+/// The date of issue some credentials state, for people:
+/// 2027-01-15T08:00:00Z.
+const ISSUED: u64 = 1_800_000_000;
 
 /// RFC 8032, section 7.1, tests 1 and 2: the secret keys.
 const ISSUER_A: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
@@ -65,8 +67,8 @@ fn t(p: &str) -> Target {
 
 fn restrictions_json(r: &Restrictions) -> Json {
     let mut out = serde_json::Map::new();
-    if let Some(e) = r.expires {
-        out.insert("expires".into(), json!(e));
+    if let Some(e) = r.epoch {
+        out.insert("epoch".into(), json!(e));
     }
     if let Some(p) = &r.peers {
         out.insert(
@@ -117,7 +119,8 @@ fn make_all() -> Vec<Made> {
                 "issuer": by,
                 "subject": claims.subject,
                 "groups": claims.groups,
-                "expires": claims.expires,
+                "epoch": claims.epoch,
+                "issued": claims.issued,
                 "restrictions": restrictions_json(&claims.restrictions),
                 "next_key": hex(&next_key(next)),
             }}),
@@ -128,14 +131,16 @@ fn make_all() -> Vec<Made> {
         &mut out,
         "alice",
         "issuer-a",
-        Claims::new("alice", NOW + 8 * HOUR).groups(["ops", "staff"]),
+        Claims::new("alice", EPOCH + 1)
+            .groups(["ops", "staff"])
+            .issued(ISSUED),
         1,
     );
     issue(
         &mut out,
         "bob",
         "issuer-b",
-        Claims::new("bob", NOW + HOUR).restrictions(
+        Claims::new("bob", EPOCH).restrictions(
             Restrictions::none()
                 .targets([t("org.x.kv")])
                 .hints([CallHint::ReadOnly, CallHint::Idempotent]),
@@ -146,7 +151,7 @@ fn make_all() -> Vec<Made> {
         &mut out,
         "worker",
         "issuer-a",
-        Claims::new("worker-42", NOW + HOUR)
+        Claims::new("worker-42", EPOCH)
             .groups(["workers"])
             .restrictions(
                 Restrictions::none()
@@ -175,7 +180,7 @@ fn make_all() -> Vec<Made> {
         &mut out,
         "alice-read",
         "alice",
-        Restrictions::none().read_only().expires(NOW + 600),
+        Restrictions::none().read_only().epoch(EPOCH),
         4,
     );
     attenuate(
@@ -204,12 +209,12 @@ fn make_all() -> Vec<Made> {
         });
     };
     let block = BlockBuilder::new()
-        .code(r#"subject("root"); group("root"); time(2000-01-01T00:00:00Z);"#)
+        .code(r#"subject("root"); group("root"); epoch(0);"#)
         .unwrap();
     crafted(
         &mut out,
         "alice-forged-facts",
-        "alice, with an attenuation block that states subject(\"root\"), group(\"root\") and time(2000-01-01T00:00:00Z)",
+        "alice, with an attenuation block that states subject(\"root\"), group(\"root\") and epoch(0)",
         alice
             .append_with_key(&next(7), block)
             .unwrap()
@@ -223,6 +228,19 @@ fn make_all() -> Vec<Made> {
         "alice, with an attenuation block holding check if right(\"x\")",
         alice
             .append_with_key(&next(8), block)
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
+    let block = BlockBuilder::new()
+        .code("check if time($t), $t < 2100-01-01T00:00:00Z;")
+        .unwrap();
+    crafted(
+        &mut out,
+        "alice-timed",
+        "alice, with an attenuation block holding check if time($t), $t < 2100-01-01T00:00:00Z",
+        alice
+            .append_with_key(&next(11), block)
             .unwrap()
             .to_vec()
             .unwrap(),
@@ -342,6 +360,7 @@ fn trust_from(j: &Json) -> TrustSet {
             .collect()
     };
     TrustSet {
+        epoch: j["epoch"].as_u64().unwrap(),
         issuers: keys("issuers"),
         revoked_issuers: keys("revoked_issuers"),
         revoked: j["revoked"]
@@ -376,16 +395,8 @@ fn run(case: &Json, credentials: &Json) -> Result<Allowed, Refusal> {
         }
         None => vec![0; case["zeros"].as_u64().unwrap() as usize],
     };
-    let checker = Checker {
-        trust: trust_from(&case["trust"]),
-        policy: policy_from(&case["policy"]),
-        skew: case["skew"].as_u64().unwrap(),
-    };
-    checker.check(
-        &bytes,
-        &request_from(&case["request"]),
-        case["now"].as_u64().unwrap(),
-    )
+    let checker = Checker::new(trust_from(&case["trust"]), policy_from(&case["policy"]));
+    checker.check(&bytes, &request_from(&case["request"]))
 }
 
 #[test]
@@ -485,7 +496,7 @@ fn generate_vectors() {
     let other_get = Request::call("org.x.other", "store.get", CallHint::ReadOnly);
     let admit = Request::admit("org.x.kv");
 
-    // (name, credential, issuers, revoked issuers, revoked credentials, request, now)
+    // (name, credential, issuers, revoked issuers, revoked credentials, request, epoch)
     type Case<'a> = (
         &'a str,
         &'a str,
@@ -504,7 +515,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "a policy rule for the subject",
@@ -513,7 +524,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             Request::manage("org.x.kv"),
-            NOW,
+            EPOCH,
         ),
         (
             "no rule allows it",
@@ -522,7 +533,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             Request::manage("org.y.db"),
-            NOW,
+            EPOCH,
         ),
         (
             "read covers read-only calls anywhere",
@@ -531,7 +542,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             Request::call("org.y.db", "q.get", CallHint::ReadOnly),
-            NOW,
+            EPOCH,
         ),
         (
             "read does not cover other calls",
@@ -540,25 +551,34 @@ fn generate_vectors() {
             vec![],
             vec![],
             Request::call("org.y.db", "q.put", CallHint::Plain),
-            NOW,
+            EPOCH,
         ),
         (
-            "last second within the skew",
+            "an earlier epoch",
             "alice",
             a(),
             vec![],
             vec![],
             put.clone(),
-            NOW + 8 * HOUR + SKEW - 1,
+            0,
         ),
         (
-            "expired",
+            "the credential's own epoch",
             "alice",
             a(),
             vec![],
             vec![],
             put.clone(),
-            NOW + 8 * HOUR + SKEW,
+            EPOCH + 1,
+        ),
+        (
+            "its epoch revoked",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            EPOCH + 2,
         ),
         (
             "unknown issuer",
@@ -567,7 +587,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "issuer revoked",
@@ -576,7 +596,7 @@ fn generate_vectors() {
             vec!["issuer-a"],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "revoking a child leaves the parent",
@@ -585,7 +605,7 @@ fn generate_vectors() {
             vec![],
             vec!["alice-read"],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "read-only attenuation allows a read",
@@ -594,7 +614,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             get.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "read-only attenuation refuses a write",
@@ -603,16 +623,16 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
-            "attenuated expiry",
+            "an attenuated epoch",
             "alice-read",
             a(),
             vec![],
             vec![],
             get.clone(),
-            NOW + 600 + SKEW,
+            EPOCH + 1,
         ),
         (
             "revoking the parent revokes the child",
@@ -621,7 +641,7 @@ fn generate_vectors() {
             vec![],
             vec!["alice"],
             get.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "second attenuation, inside",
@@ -630,7 +650,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             get.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "second attenuation, outside",
@@ -639,7 +659,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             other_get.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "an empty target set allows nothing",
@@ -648,7 +668,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             get.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "hint restriction allows",
@@ -657,7 +677,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "hint restriction refuses",
@@ -666,7 +686,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             drop.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "hint restriction refuses requests without a hint",
@@ -675,7 +695,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             Request::manage("org.x.kv"),
-            NOW,
+            EPOCH,
         ),
         (
             "target restriction",
@@ -684,7 +704,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             other_get.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "admission from the bound peer",
@@ -693,7 +713,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             admit.clone().with_peer(WORKER_PEER),
-            NOW,
+            EPOCH,
         ),
         (
             "admission from another peer",
@@ -702,7 +722,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             admit.clone().with_peer([0x43; 32]),
-            NOW,
+            EPOCH,
         ),
         (
             "admission without a peer",
@@ -711,7 +731,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             admit.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "admission credential used for a call",
@@ -720,7 +740,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             get.clone().with_peer(WORKER_PEER),
-            NOW,
+            EPOCH,
         ),
         (
             "facts in attenuation blocks are not trusted",
@@ -729,16 +749,25 @@ fn generate_vectors() {
             vec![],
             vec![],
             Request::manage("org.y.db"),
-            NOW,
+            EPOCH,
         ),
         (
-            "a time fact in an attenuation block does not extend expiry",
+            "an epoch fact in an attenuation block does not undo a raise",
             "alice-forged-facts",
             a(),
             vec![],
             vec![],
             put.clone(),
-            NOW + 9 * HOUR,
+            EPOCH + 2,
+        ),
+        (
+            "no checker states a time",
+            "alice-timed",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            EPOCH,
         ),
         (
             "a foreign check",
@@ -747,7 +776,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "signed by another key",
@@ -756,7 +785,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "no root key id",
@@ -765,7 +794,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "tampered",
@@ -774,7 +803,7 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
         (
             "not a credential",
@@ -783,24 +812,23 @@ fn generate_vectors() {
             vec![],
             vec![],
             put.clone(),
-            NOW,
+            EPOCH,
         ),
     ];
     let mut checks: Vec<Json> = cases
         .into_iter()
-        .map(|(name, credential, issuers, revoked_issuers, revoked, request, now)| {
+        .map(|(name, credential, issuers, revoked_issuers, revoked, request, epoch)| {
             let mut case = json!({
                 "name": name,
                 "credential": credential,
                 "trust": {
+                    "epoch": epoch,
                     "issuers": issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
                     "revoked_issuers": revoked_issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
                     "revoked": revoked.iter().map(|c| id(c)).collect::<Vec<_>>(),
                 },
                 "policy": policy_json(&policy),
                 "request": request_json(&request),
-                "now": now,
-                "skew": SKEW,
             });
             case["expect"] = outcome(&run(&case, &file_credentials));
             case
@@ -810,11 +838,9 @@ fn generate_vectors() {
         "name": "too large",
         "credential": null,
         "zeros": MAX_CREDENTIAL_SIZE + 1,
-        "trust": { "issuers": [pk("issuer-a")], "revoked_issuers": [], "revoked": [] },
+        "trust": { "epoch": EPOCH, "issuers": [pk("issuer-a")], "revoked_issuers": [], "revoked": [] },
         "policy": policy_json(&policy),
         "request": request_json(&put),
-        "now": NOW,
-        "skew": SKEW,
     });
     too_large["expect"] = outcome(&run(&too_large, &file_credentials));
     checks.push(too_large);
@@ -850,7 +876,7 @@ fn generate_vectors() {
         .collect();
 
     let file = json!({
-        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. Each check gives a trust set (public keys and credential ids), a policy, a request, the time and the skew allowance in seconds since the Unix epoch, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name. A check without `credential` presents `zeros` zero bytes.",
+        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own. Each check gives a trust set (its revocation epoch, public keys and credential ids), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name. A check without `credential` presents `zeros` zero bytes.",
         "issuers": issuers,
         "credentials": credentials,
         "checks": checks,

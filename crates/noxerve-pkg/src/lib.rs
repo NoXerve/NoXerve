@@ -70,6 +70,101 @@ pub struct Manifest {
     /// (`[laws]`).
     #[serde(default)]
     pub laws: BTreeMap<String, FunctionLaw>,
+    /// Who may call each exported function, keyed as `[laws]` is, with `*`
+    /// for every function without an entry of its own (`[access]`).
+    /// Without either, a function is open to every admitted caller.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub access: BTreeMap<String, Vec<Who>>,
+}
+
+/// The `[access]` key that applies to every function without an entry of
+/// its own.
+pub const ACCESS_DEFAULT: &str = "*";
+
+/// One entry of an `[access]` list: who may call a function. A call is
+/// allowed if any entry of the function's list lets its caller in, or the
+/// deployment's own policy allows it; the runtime library checks before the
+/// function runs, and refuses with `denied`.
+///
+/// In the manifest each entry is text: `anyone`, `authenticated`,
+/// `group:<name>` or `subject:<name>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Who {
+    /// Every admitted caller, with or without a credential.
+    Anyone,
+    /// Every caller whose credential the trust set vouches for, whoever it
+    /// names.
+    Authenticated,
+    /// A caller whose credential puts it in this group.
+    Group(String),
+    /// A caller whose credential names this subject.
+    Subject(String),
+}
+
+impl Who {
+    /// Whether this entry lets in a caller: `None` for a caller without a
+    /// valid credential, or the subject and groups its credential names.
+    pub fn admits(&self, caller: Option<(&str, &[String])>) -> bool {
+        match (self, caller) {
+            (Who::Anyone, _) => true,
+            (_, None) => false,
+            (Who::Authenticated, Some(_)) => true,
+            (Who::Group(g), Some((_, groups))) => groups.iter().any(|x| x == g),
+            (Who::Subject(s), Some((subject, _))) => s == subject,
+        }
+    }
+}
+
+impl std::fmt::Display for Who {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Who::Anyone => f.write_str("anyone"),
+            Who::Authenticated => f.write_str("authenticated"),
+            Who::Group(g) => write!(f, "group:{g}"),
+            Who::Subject(s) => write!(f, "subject:{s}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Who {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let named = |name: &str, make: fn(String) -> Who| {
+            if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                Err(format!(
+                    "`{s}` names no {}",
+                    s.split(':').next().unwrap_or("")
+                ))
+            } else {
+                Ok(make(name.to_owned()))
+            }
+        };
+        match s {
+            "anyone" => Ok(Who::Anyone),
+            "authenticated" => Ok(Who::Authenticated),
+            _ => match s.split_once(':') {
+                Some(("group", name)) => named(name, Who::Group),
+                Some(("subject", name)) => named(name, Who::Subject),
+                _ => Err(format!(
+                    "unknown caller `{s}`: expected \"anyone\", \"authenticated\", \
+                     \"group:<name>\" or \"subject:<name>\""
+                )),
+            },
+        }
+    }
+}
+
+impl Serialize for Who {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Who {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 /// `[service]`.
@@ -568,18 +663,23 @@ impl Manifest {
         for (key, law) in &self.laws {
             self.check_law(key, law)?;
         }
+        for key in self.access.keys() {
+            if key != ACCESS_DEFAULT {
+                self.check_function_key("access", key)?;
+            }
+        }
         Ok(())
     }
 
-    /// Checks one `[laws]` entry against the manifest alone; [`pack`] also
-    /// checks it against the component's functions.
-    fn check_law(&self, key: &str, law: &FunctionLaw) -> Result<(), Error> {
-        let bad = |why: String| Err(Error::Manifest(format!("[laws] `{key}`: {why}")));
+    /// Checks a function key of `[laws]` or `[access]` against the
+    /// manifest alone.
+    fn check_function_key(&self, table: &str, key: &str) -> Result<(), Error> {
+        let bad = |why: String| Err(Error::Manifest(format!("[{table}] `{key}`: {why}")));
         match key.split_once('#') {
             Some((interface, function)) => {
                 if !self.interfaces.exports.iter().any(|e| e == interface) {
                     return bad(format!(
-                        "`{interface}` is not in [interfaces].exports; key a law as \
+                        "`{interface}` is not in [interfaces].exports; key it as \
                          `interface#function`, with the interface as exports lists it"
                     ));
                 }
@@ -588,12 +688,20 @@ impl Manifest {
                 }
             }
             None if !is_kebab(key) => {
-                return bad("key a law as `interface#function`, such as \
+                return bad("key it as `interface#function`, such as \
                      `example:notes/notes@0.1.0#get`"
                     .into());
             }
             None => {}
         }
+        Ok(())
+    }
+
+    /// Checks one `[laws]` entry against the manifest alone; [`pack`] also
+    /// checks it against the component's functions.
+    fn check_law(&self, key: &str, law: &FunctionLaw) -> Result<(), Error> {
+        let bad = |why: String| Err(Error::Manifest(format!("[laws] `{key}`: {why}")));
+        self.check_function_key("laws", key)?;
         if let Some(param) = &law.effect_key {
             if law.law != Law::Once {
                 return bad(format!(
@@ -616,6 +724,20 @@ impl Manifest {
             Some(i) => self.laws.get(&format!("{i}#{function}")),
             None => self.laws.get(function),
         }
+    }
+
+    /// Who may call `function`, keyed as [`Manifest::law_of`] keys it: its
+    /// own `[access]` entry, else the entry `*`, else every admitted caller.
+    pub fn access_of(&self, interface: Option<&str>, function: &str) -> Vec<Who> {
+        let key = match interface {
+            Some(i) => format!("{i}#{function}"),
+            None => function.to_owned(),
+        };
+        self.access
+            .get(&key)
+            .or_else(|| self.access.get(ACCESS_DEFAULT))
+            .cloned()
+            .unwrap_or_else(|| vec![Who::Anyone])
     }
 
     /// The canonical package file name.
@@ -1066,6 +1188,91 @@ world rich-service {
         let err = pack(source(&wrong_key, "service").path(), out.path()).unwrap_err();
         assert!(
             err.to_string().contains("not one of its parameters (name)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn access_names_who_may_call() {
+        let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n\
+                    [interfaces]\nexports=[\"example:x/api@1.0.0\"]\n[access]\n";
+        let open = Manifest::parse(base).unwrap();
+        assert_eq!(
+            open.access_of(Some("example:x/api@1.0.0"), "get"),
+            [Who::Anyone]
+        );
+        let m = Manifest::parse(&format!(
+            "{base}\"*\" = [\"authenticated\"]\n\
+             \"example:x/api@1.0.0#get\" = [\"anyone\"]\n\
+             \"example:x/api@1.0.0#purge\" = [\"group:admins\", \"subject:root\"]\n\
+             \"example:x/api@1.0.0#off\" = []\n\
+             ping = [\"group:ops\"]"
+        ))
+        .unwrap();
+        let api = Some("example:x/api@1.0.0");
+        assert_eq!(m.access_of(api, "get"), [Who::Anyone]);
+        assert_eq!(m.access_of(api, "put"), [Who::Authenticated]);
+        assert_eq!(
+            m.access_of(api, "purge"),
+            [Who::Group("admins".into()), Who::Subject("root".into())]
+        );
+        assert!(m.access_of(api, "off").is_empty());
+        assert_eq!(m.access_of(None, "ping"), [Who::Group("ops".into())]);
+
+        let ops = ["ops".to_owned()];
+        assert!(Who::Anyone.admits(None));
+        assert!(!Who::Authenticated.admits(None));
+        assert!(Who::Authenticated.admits(Some(("alice", &[]))));
+        assert!(Who::Group("ops".into()).admits(Some(("alice", &ops))));
+        assert!(!Who::Group("ops".into()).admits(Some(("alice", &[]))));
+        assert!(Who::Subject("alice".into()).admits(Some(("alice", &[]))));
+        assert!(!Who::Subject("bob".into()).admits(Some(("alice", &ops))));
+        for who in ["anyone", "authenticated", "group:ops", "subject:alice"] {
+            assert_eq!(who.parse::<Who>().unwrap().to_string(), who);
+        }
+
+        for (bad, why) in [
+            (
+                "\"example:x/api@1.0.0#get\" = [\"everyone\"]",
+                "unknown caller",
+            ),
+            (
+                "\"example:x/api@1.0.0#get\" = [\"group:\"]",
+                "names no group",
+            ),
+            (
+                "\"example:x/api@1.0.0#get\" = [\"subject:a b\"]",
+                "names no subject",
+            ),
+            (
+                "\"example:y/api@1.0.0#get\" = [\"anyone\"]",
+                "not in [interfaces].exports",
+            ),
+            ("\"api.get\" = [\"anyone\"]", "interface#function"),
+            ("\"example:x/api@1.0.0#get\" = \"anyone\"", "invalid type"),
+        ] {
+            let err = Manifest::parse(&format!("{base}{bad}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn pack_refuses_access_to_unknown_functions() {
+        let out = tempfile::tempdir().unwrap();
+        let known = format!(
+            "{MANIFEST_TEXT}\n[access]\n\"*\" = [\"authenticated\"]\n\
+             \"test:hello/greet@0.1.0#echo\" = [\"anyone\"]\n"
+        );
+        pack(source(&known, "service").path(), out.path()).unwrap();
+        let unknown =
+            format!("{MANIFEST_TEXT}\n[access]\n\"test:hello/greet@0.1.0#nope\" = [\"anyone\"]\n");
+        let err = pack(source(&unknown, "service").path(), out.path()).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "[access] names `test:hello/greet@0.1.0#nope`, which the component does not export"
+            ),
             "{err}"
         );
     }
