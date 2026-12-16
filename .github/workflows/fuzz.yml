@@ -1,5 +1,6 @@
-# Fuzzing, each night and on demand: every target in fuzz/ (cargo-fuzz,
-# libFuzzer) runs for about a minute, from corpora seeded from
+# Fuzzing, each night, on demand, and on a push that changes the fuzz
+# crate (which the workspace's CI does not build): every target in fuzz/
+# (cargo-fuzz, libFuzzer) runs for about a minute, from corpora seeded from
 # spec/vectors and the corpus of the night before. A crash fails the job
 # and uploads the input that caused it; reproduce it with
 #   cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>
@@ -8,6 +9,10 @@ name: Fuzz
 on:
   schedule:
     - cron: "41 2 * * *"
+  push:
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
   workflow_dispatch:
     inputs:
       seconds:
