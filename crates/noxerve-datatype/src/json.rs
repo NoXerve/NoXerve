@@ -1,4 +1,4 @@
-//! NoxDataType values to and from JSON, for tools such as `noxerve call`.
+//! NoxDataType values to and from JSON, for tools that show values to people.
 //!
 //! | NoxDataType | JSON |
 //! |---|---|

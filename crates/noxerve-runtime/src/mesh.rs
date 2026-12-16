@@ -1,5 +1,5 @@
 //! The mesh: one worker's links to its peers, admission, membership, call
-//! routing and callable tables. [`crate::Node`] is its public face.
+//! routing and callable tables. [`crate::Worker`] is its public face.
 //!
 //! Every connection, accepted or opened, becomes a [`Link`] with a reader
 //! and a writer task. The frames are those of [`crate::wire`]. Links to the
@@ -37,13 +37,13 @@ use noxerve_placement::{ClusterSalt, View, WorkerId};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
-use crate::node::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, Refused,
     RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
+use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 
 /// How long a call waits by default.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
@@ -204,7 +204,7 @@ impl Mesh {
         noxerve_placement::place(&self.salt, &self.view(), domain, key, k)
     }
 
-    /// The `k` workers responsible for `key`, as `node.place` answers.
+    /// The `k` workers responsible for `key`, as `group.place` answers.
     pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
         self.place_in(self.service.as_bytes(), key, k)
     }
@@ -1478,28 +1478,28 @@ mod tests {
     use super::*;
     use crate::client::{Client, Options};
     use crate::host::Host;
-    use crate::{Node, Wasm};
+    use crate::{Wasm, Worker};
     use noxerve_pkg::Manifest;
 
     const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
 
-    /// Starts a node that hosts the hello component on QUIC, joining
-    /// through `join`; returns its mesh, its node and its address.
+    /// Starts a worker that hosts the hello component on QUIC, joining
+    /// through `join`; returns its mesh, the worker and its address.
     async fn worker(
         host: &Arc<Host>,
         root: &std::path::Path,
         join: Option<&str>,
-    ) -> (Arc<Mesh>, Node, String) {
+    ) -> (Arc<Mesh>, Worker, String) {
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
         let wasm = Wasm::new(host.clone(), HELLO_WASM, manifest, "test", root).unwrap();
-        let mut builder = Node::builder("").wasm(wasm);
+        let mut builder = Worker::builder("").wasm(wasm);
         if let Some(addr) = join {
             builder = builder.join(addr);
         }
-        let node = builder.start().await.unwrap();
-        let at = node.addrs()[0].clone();
-        (node.mesh().clone(), node, at)
+        let worker = builder.start().await.unwrap();
+        let at = worker.addrs()[0].clone();
+        (worker.mesh().clone(), worker, at)
     }
 
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -1524,8 +1524,8 @@ mod tests {
     async fn two_workers_route_calls_lend_callables_and_replicate_state() {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(Host::new(None).unwrap());
-        let (a, node_a, at_a) = worker(&host, &dir.path().join("a"), None).await;
-        let (b, node_b, at_b) = worker(&host, &dir.path().join("b"), Some(&at_a)).await;
+        let (a, worker_a, at_a) = worker(&host, &dir.path().join("a"), None).await;
+        let (b, worker_b, at_b) = worker(&host, &dir.path().join("b"), Some(&at_a)).await;
         until("both see both", || {
             a.view().members().len() == 2 && b.view().members().len() == 2
         })
@@ -1640,7 +1640,7 @@ mod tests {
         assert_eq!(seen, Value::Int(a.me() as i64));
 
         c.close().await;
-        node_b.shutdown().await;
-        node_a.shutdown().await;
+        worker_b.shutdown().await;
+        worker_a.shutdown().await;
     }
 }

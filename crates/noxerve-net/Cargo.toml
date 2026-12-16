@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-net"
-description = "Peer-to-peer transport between NoXerve runtimes"
+description = "Links between NoXerve workers and clients: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

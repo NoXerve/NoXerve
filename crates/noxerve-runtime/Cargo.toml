@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-runtime"
-description = "The NoXerve runtime: the library inside every worker process, hosting one WebAssembly worker"
+description = "The NoXerve runtime library: a program embeds it to become a worker of a service (native Rust functions or a hosted WebAssembly component), or a client of one"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

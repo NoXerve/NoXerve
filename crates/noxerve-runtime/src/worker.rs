@@ -1,19 +1,20 @@
-//! Embedding a node: the API a program uses to become a worker of a service.
+//! Embedding a worker: the API a program uses to become a worker of a
+//! service.
 //!
-//! A program builds a [`Node`] with [`Node::builder`]: its peer key, its
+//! A program builds a [`Worker`] with [`Worker::builder`]: its peer key, its
 //! service, where it listens, which members it joins through, what it
 //! presents for admission, how it decides admission of others, and what
 //! answers calls. The calls are answered either by native Rust functions
 //! ([`Functions`]) or by a hosted WebAssembly component ([`Wasm`]).
 //!
 //! ```no_run
-//! use noxerve_runtime::{Decision, Event, Functions, Node, Reply, Role, Value};
+//! use noxerve_runtime::{Decision, Event, Functions, Worker, Reply, Role, Value};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let functions = Functions::new().add("greet.echo", |req| async move {
 //!     Ok(Reply::new(req.arg(0)?.clone()))
 //! });
-//! let node = Node::builder("org.example.greeter")
+//! let worker = Worker::builder("org.example.greeter")
 //!     .key_file("greeter.key")
 //!     .listen("quic://0.0.0.0:43100")
 //!     .join("quic://192.168.1.10:43100")
@@ -34,20 +35,20 @@
 //!     .functions(functions)
 //!     .start()
 //!     .await?;
-//! for peer in node.peers() {
-//!     if peer != node.id() {
-//!         let reply = node
+//! for peer in worker.peers() {
+//!     if peer != worker.id() {
+//!         let reply = worker
 //!             .call(peer, "greet.echo", vec![Value::Text("hi".into())], vec![])
 //!             .await?;
 //!         println!("{peer}: {:?}", reply.value);
 //!     }
 //! }
-//! node.shutdown().await;
+//! worker.shutdown().await;
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! Joining follows these steps. The node listens first. Then it tries the
+//! Joining follows these steps. The worker listens first. Then it tries the
 //! join addresses one at a time, in random order, so that newcomers spread
 //! over the members; an address that does not answer is skipped. The member
 //! that answers runs its program's admission decision on the newcomer's
@@ -76,7 +77,7 @@ use tokio::task::JoinHandle;
 use wasmtime::component::Component;
 
 use crate::callables::{CallableRef, Handle, Route};
-use crate::host::{Host, HostError, Worker, WorkerConfig};
+use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
@@ -125,10 +126,10 @@ pub enum Role {
     Client,
 }
 
-/// The admission decision a program gives a node.
+/// The admission decision a program gives a worker.
 pub(crate) type Admit = Arc<dyn Fn(&Presented<'_>) -> Decision + Send + Sync>;
 
-/// The event callback a program gives a node.
+/// The event callback a program gives a worker.
 pub(crate) type OnEvent = Arc<dyn Fn(&Event) + Send + Sync>;
 
 /// What the group knows about a worker.
@@ -168,11 +169,11 @@ pub enum Event {
     /// The view changed: who is in the group now.
     ViewChanged(View),
     /// The hosted WebAssembly worker failed while running a call. The
-    /// call's caller got an error; the node keeps serving.
+    /// call's caller got an error; the worker keeps serving.
     Fault(String),
 }
 
-/// Why a node could not join a group.
+/// Why a worker could not join a group.
 #[derive(Debug, thiserror::Error)]
 pub enum JoinError {
     /// A member answered and refused.
@@ -193,9 +194,9 @@ pub enum JoinError {
     },
 }
 
-/// What can go wrong while starting a node.
+/// What can go wrong while starting a worker.
 #[derive(Debug, thiserror::Error)]
-pub enum NodeError {
+pub enum WorkerError {
     /// A file could not be read or written.
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -208,7 +209,7 @@ pub enum NodeError {
     /// The WebAssembly worker could not be loaded or started.
     #[error("{0}")]
     Host(#[from] HostError),
-    /// The node could not join.
+    /// The worker could not join.
     #[error("{0}")]
     Join(#[from] JoinError),
     /// The configuration cannot work.
@@ -216,20 +217,20 @@ pub enum NodeError {
     Invalid(String),
 }
 
-impl From<serve::ServeError> for NodeError {
+impl From<serve::ServeError> for WorkerError {
     fn from(e: serve::ServeError) -> Self {
         match e {
-            serve::ServeError::Io(e) => NodeError::Io(e),
-            serve::ServeError::Key(e) => NodeError::Key(e),
-            serve::ServeError::Link(e) => NodeError::Link(e),
-            serve::ServeError::Invalid(e) => NodeError::Invalid(e),
+            serve::ServeError::Io(e) => WorkerError::Io(e),
+            serve::ServeError::Key(e) => WorkerError::Key(e),
+            serve::ServeError::Link(e) => WorkerError::Link(e),
+            serve::ServeError::Invalid(e) => WorkerError::Invalid(e),
         }
     }
 }
 
 /// A callable handle: a function value that can be passed in arguments
 /// and results to other workers and clients, and invoked with
-/// [`Node::invoke`]. It belongs to the worker that created it, which runs
+/// [`Worker::invoke`]. It belongs to the worker that created it, which runs
 /// its invocations. Dropping the last handle anywhere frees it.
 #[derive(Debug)]
 pub struct Callable(pub(crate) Handle);
@@ -249,8 +250,8 @@ impl Clone for Callable {
 
 /// A call or an invocation that a native function answers.
 pub struct Request {
-    /// The node that runs it, to call others or open state.
-    pub node: Node,
+    /// The worker that runs it, to call others or open state.
+    pub worker: Worker,
     /// The arguments, one per parameter; an invocation of a callable has
     /// one.
     pub args: Vec<Value>,
@@ -400,7 +401,7 @@ impl Functions {
     }
 }
 
-/// A WebAssembly component for a node to host, with its manifest. The
+/// A WebAssembly component for a worker to host, with its manifest. The
 /// manifest sets the service id, the declared state and the number of
 /// replicas.
 pub struct Wasm {
@@ -422,7 +423,7 @@ impl Wasm {
         manifest: Manifest,
         digest: impl Into<String>,
         root: impl Into<PathBuf>,
-    ) -> Result<Self, NodeError> {
+    ) -> Result<Self, WorkerError> {
         Ok(Wasm {
             component: host.compile(wasm)?,
             host,
@@ -438,7 +439,7 @@ impl Wasm {
         host: Arc<Host>,
         installed: &Installed,
         root: impl Into<PathBuf>,
-    ) -> Result<Self, NodeError> {
+    ) -> Result<Self, WorkerError> {
         let wasm = std::fs::read(installed.component())?;
         let mut w = Wasm::new(
             host,
@@ -462,8 +463,8 @@ enum Handler {
     Wasm(Box<Wasm>),
 }
 
-/// Builds a [`Node`]. See the [module documentation](self).
-pub struct NodeBuilder {
+/// Builds a [`Worker`]. See the [module documentation](self).
+pub struct WorkerBuilder {
     service: String,
     key: Option<PeerKey>,
     key_file: Option<PathBuf>,
@@ -480,15 +481,15 @@ pub struct NodeBuilder {
     handler: Option<Handler>,
 }
 
-impl NodeBuilder {
-    /// Uses `key` as the node's peer key.
+impl WorkerBuilder {
+    /// Uses `key` as the worker's peer key.
     pub fn key(mut self, key: PeerKey) -> Self {
         self.key = Some(key);
         self
     }
 
     /// Loads the peer key from `path`, or creates it there. Without a key
-    /// or key file, the node gets a new key, and so a new worker id, each
+    /// or key file, the worker gets a new key, and so a new worker id, each
     /// time it starts.
     pub fn key_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.key_file = Some(path.into());
@@ -503,7 +504,8 @@ impl NodeBuilder {
         self
     }
 
-    /// The group's placement seed, for a node that starts a group. A node
+    /// The group's placement seed, for a worker that starts a group. A
+    /// worker
     /// that joins takes the group's seed instead. By default, the service
     /// id.
     pub fn seed(mut self, seed: impl Into<Vec<u8>>) -> Self {
@@ -520,20 +522,21 @@ impl NodeBuilder {
     }
 
     /// Joins the group through the member at `addr`. Repeat for several;
-    /// any member will do. Without any, the node starts a group of its own.
+    /// any member will do. Without any, the worker starts a group of its
+    /// own.
     pub fn join(mut self, addr: impl Into<String>) -> Self {
         self.join.push(addr.into());
         self
     }
 
-    /// What the node presents for admission to every peer, such as a
+    /// What the worker presents for admission to every peer, such as a
     /// token. The bytes mean what the programs on both sides agree on.
     pub fn credential(mut self, credential: impl Into<Vec<u8>>) -> Self {
         self.credential = credential.into();
         self
     }
 
-    /// Adds `key = value` to the node's detail, which peers see.
+    /// Adds `key = value` to the worker's detail, which peers see.
     pub fn detail(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.detail.insert(key.into(), value.into());
         self
@@ -558,7 +561,7 @@ impl NodeBuilder {
         self
     }
 
-    /// Decides which peers may talk to this node, from what they present.
+    /// Decides which peers may talk to this worker, from what they present.
     /// It runs on every link, for workers and clients alike, when the
     /// peer's hello arrives. Without it, every peer is admitted.
     ///
@@ -571,7 +574,7 @@ impl NodeBuilder {
     }
 
     /// Calls `f` for each [`Event`], as it happens. It must not block.
-    /// [`Node::events`] gives a stream of them instead.
+    /// [`Worker::events`] gives a stream of them instead.
     pub fn on_event(mut self, f: impl Fn(&Event) + Send + Sync + 'static) -> Self {
         self.on_event = Some(Arc::new(f));
         self
@@ -591,9 +594,9 @@ impl NodeBuilder {
         self
     }
 
-    /// Starts the node: listens, joins (or starts a group), and serves
-    /// calls until [`Node::shutdown`].
-    pub async fn start(mut self) -> Result<Node, NodeError> {
+    /// Starts the worker: listens, joins (or starts a group), and serves
+    /// calls until [`Worker::shutdown`].
+    pub async fn start(mut self) -> Result<Worker, WorkerError> {
         let handler = self
             .handler
             .take()
@@ -601,8 +604,8 @@ impl NodeBuilder {
         if let Handler::Wasm(w) = &handler {
             let m = &w.manifest;
             if !self.service.is_empty() && self.service != m.service.id {
-                return Err(NodeError::Invalid(format!(
-                    "the node runs {}, but the component is {}",
+                return Err(WorkerError::Invalid(format!(
+                    "the worker runs {}, but the component is {}",
                     self.service, m.service.id
                 )));
             }
@@ -612,7 +615,7 @@ impl NodeBuilder {
             self.state = m.state.iter().map(|(n, s)| (n.clone(), s.kind)).collect();
         }
         if self.service.is_empty() {
-            return Err(NodeError::Invalid("a node needs a service id".into()));
+            return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
         let key = match (self.key.take(), &self.key_file) {
             (Some(key), _) => key,
@@ -628,12 +631,12 @@ impl NodeBuilder {
         for addr in &self.listen {
             let parsed: LinkAddr = addr
                 .parse()
-                .map_err(|e| NodeError::Invalid(format!("{addr}: {e}")))?;
+                .map_err(|e| WorkerError::Invalid(format!("{addr}: {e}")))?;
             listeners.push(serve::listen(key.clone(), &parsed).await?);
         }
         let member_addr = listeners[0].local_addr().to_string();
 
-        // Join through a member before starting: it admits this node and
+        // Join through a member before starting: it admits this worker and
         // gives it the group's seed.
         let mut seeds = Vec::new();
         let mut admitted = None;
@@ -683,42 +686,42 @@ impl NodeBuilder {
             stop: Mutex::new(Some(stop)),
             task: Mutex::new(None),
         });
-        let node = Node { inner };
+        let worker = Worker { inner };
         let task = match handler {
             Handler::Native(functions) => {
                 mesh.set_functions(functions.map.keys().cloned().collect());
-                tokio::spawn(run_native(node.clone(), functions, inbox, stopped))
+                tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
             Handler::Wasm(w) => {
-                let config = WorkerConfig {
+                let config = HostedConfig {
                     mesh: mesh.clone(),
                     inbox,
                     root: w.root.clone(),
                     assets: w.assets.clone(),
                 };
                 let w = *w;
-                let mut worker = Worker::spawn(&w.host, &w.component, w.manifest, config).await?;
-                worker.start().await?.map_err(|e| {
-                    NodeError::Invalid(format!("the component did not start: {e:?}"))
+                let mut hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
+                hosted.start().await?.map_err(|e| {
+                    WorkerError::Invalid(format!("the component did not start: {e:?}"))
                 })?;
-                mesh.set_functions(worker.functions());
-                let events = node.inner.events.clone();
+                mesh.set_functions(hosted.functions());
+                let events = worker.inner.events.clone();
                 let host = w.host;
                 tokio::spawn(async move {
-                    run_wasm(worker, events, stopped).await;
+                    run_wasm(hosted, events, stopped).await;
                     drop(host);
                 })
             }
         };
-        *node.inner.task.lock().expect("task lock") = Some(task);
+        *worker.inner.task.lock().expect("task lock") = Some(task);
         mesh.start(listeners, seeds);
-        Ok(node)
+        Ok(worker)
     }
 }
 
 /// Loads the peer key at `path`, or creates it there, readable by this
 /// account only.
-fn load_or_create_key(path: &Path) -> Result<PeerKey, NodeError> {
+fn load_or_create_key(path: &Path) -> Result<PeerKey, WorkerError> {
     if path.exists() {
         return Ok(PeerKey::load(path)?);
     }
@@ -733,7 +736,7 @@ fn load_or_create_key(path: &Path) -> Result<PeerKey, NodeError> {
 /// How long a member may take to answer a join.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Asks the members at `addrs`, in random order, to let this node join,
+/// Asks the members at `addrs`, in random order, to let this worker join,
 /// until one answers. Returns the address that admitted it, and its
 /// answer.
 async fn handshake(
@@ -800,7 +803,7 @@ async fn ask(key: &Arc<PeerKey>, addr: &str, hello: &wire::Hello) -> Result<Join
 struct Inner {
     mesh: Arc<Mesh>,
     events: Events,
-    /// A native node's callables, by local id.
+    /// A native worker's callables, by local id.
     native: Mutex<HashMap<u64, Function>>,
     next_local: AtomicU64,
     is_native: bool,
@@ -809,28 +812,28 @@ struct Inner {
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// A running node: one worker of a service, embedded in a program.
-/// Cloning it gives another handle to the same node.
+/// A running worker of a service, embedded in a program. Cloning it gives
+/// another handle to the same worker.
 #[derive(Clone)]
-pub struct Node {
+pub struct Worker {
     inner: Arc<Inner>,
 }
 
-impl std::fmt::Debug for Node {
+impl std::fmt::Debug for Worker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Node")
+        f.debug_struct("Worker")
             .field("worker", &self.id())
             .field("service", &self.service())
             .finish_non_exhaustive()
     }
 }
 
-impl Node {
-    /// Starts building a node of the service `service` (such as
+impl Worker {
+    /// Starts building a worker of the service `service` (such as
     /// `org.example.greeter`). For a hosted component, the service may be
     /// empty: the component's manifest names it.
-    pub fn builder(service: impl Into<String>) -> NodeBuilder {
-        NodeBuilder {
+    pub fn builder(service: impl Into<String>) -> WorkerBuilder {
+        WorkerBuilder {
             service: service.into(),
             key: None,
             key_file: None,
@@ -852,7 +855,7 @@ impl Node {
         &self.inner.mesh
     }
 
-    /// This node's worker id.
+    /// This worker's id.
     pub fn id(&self) -> WorkerId {
         self.mesh().me()
     }
@@ -966,7 +969,7 @@ impl Node {
     }
 
     /// Creates a callable that `f` answers, to lend to others in results
-    /// and arguments. Only a node with native functions has native
+    /// and arguments. Only a worker with native functions has native
     /// callables; a hosted component makes its own.
     pub fn callable<F, Fut>(&self, f: F) -> Result<Callable, Failure>
     where
@@ -976,7 +979,7 @@ impl Node {
         if !self.inner.is_native {
             return Err(Failure::new(
                 FailureKind::Invalid,
-                "a node that hosts a component creates callables in the component",
+                "a worker that hosts a component creates callables in the component",
             ));
         }
         let local_id = self.inner.next_local.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1028,7 +1031,7 @@ impl Node {
     fn open(&self, name: &str, kind: StateKind) -> Result<Store, Failure> {
         match self.mesh().state.kind(name) {
             Some(k) if k == kind => Ok(Store {
-                node: self.clone(),
+                worker: self.clone(),
                 name: name.to_string(),
             }),
             Some(k) => Err(Failure::new(
@@ -1070,14 +1073,14 @@ impl Node {
     }
 }
 
-/// A declared state object, opened with [`Node::map`] or
-/// [`Node::register`].
+/// A declared state object, opened with [`Worker::map`] or
+/// [`Worker::register`].
 ///
 /// A `map` is coordination-free: a write applies at once and spreads; the
 /// last writer wins per key. A `register` is a leaderless quorum register:
 /// a write is visible to every read that starts after it returns.
 pub struct Store {
-    node: Node,
+    worker: Worker,
     name: String,
 }
 
@@ -1085,7 +1088,7 @@ impl Store {
     /// The value under `key`, if any. Callables in it come back by name,
     /// and are invoked through their owner.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Reply>, Failure> {
-        let mesh = self.node.mesh();
+        let mesh = self.worker.mesh();
         let Some(stored) = mesh.state.get(mesh, &self.name, key).await? else {
             return Ok(None);
         };
@@ -1111,7 +1114,7 @@ impl Store {
         value: &Value,
         callables: Vec<Callable>,
     ) -> Result<(), Failure> {
-        let mesh = self.node.mesh();
+        let mesh = self.worker.mesh();
         let data = noxerve_datatype::Payload::encode(value, vec![(); callables.len()])
             .map_err(|e| Failure::new(FailureKind::Invalid, e.to_string()))?
             .data;
@@ -1134,15 +1137,15 @@ impl Store {
 
     /// Removes `key`.
     pub async fn remove(&self, key: &[u8]) -> Result<(), Failure> {
-        let mesh = self.node.mesh();
+        let mesh = self.worker.mesh();
         mesh.state.put(mesh, &self.name, key.to_vec(), None).await
     }
 }
 
-/// Runs a native node's jobs until it stops: each call and invocation in
+/// Runs a native worker's jobs until it stops: each call and invocation in
 /// its own task.
 async fn run_native(
-    node: Node,
+    worker: Worker,
     functions: Functions,
     mut inbox: mpsc::UnboundedReceiver<Job>,
     mut stopped: oneshot::Receiver<()>,
@@ -1180,7 +1183,7 @@ async fn run_native(
                 handles,
                 reply,
             } => {
-                let f = node
+                let f = worker
                     .inner
                     .native
                     .lock()
@@ -1203,7 +1206,8 @@ async fn run_native(
                 *count += i64::from(delta);
                 if *count <= 0 {
                     counts.remove(&local_id);
-                    node.inner
+                    worker
+                        .inner
                         .native
                         .lock()
                         .expect("native lock")
@@ -1214,7 +1218,7 @@ async fn run_native(
             Job::Closed(_) => continue,
         };
         let request = Request {
-            node: node.clone(),
+            worker: worker.clone(),
             args,
             callables: handles.into_iter().map(Callable).collect(),
         };
@@ -1225,23 +1229,23 @@ async fn run_native(
     }
 }
 
-/// Runs a hosted component's jobs, one at a time, until the node stops;
+/// Runs a hosted component's jobs, one at a time, until the worker stops;
 /// then calls `lifecycle.stop`.
-async fn run_wasm(mut worker: Worker, events: Events, mut stopped: oneshot::Receiver<()>) {
+async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Receiver<()>) {
     loop {
         let job = tokio::select! {
             biased;
             _ = &mut stopped => break,
-            job = worker.next_job() => match job {
+            job = hosted.next_job() => match job {
                 Some(job) => job,
                 None => break,
             },
         };
-        if let Err(e) = worker.run(job).await {
+        if let Err(e) = hosted.run(job).await {
             events.emit(Event::Fault(e.to_string()));
         }
     }
-    if let Err(e) = worker.stop().await {
+    if let Err(e) = hosted.stop().await {
         events.emit(Event::Fault(e.to_string()));
     }
 }

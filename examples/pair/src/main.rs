@@ -26,7 +26,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use noxerve_runtime::{
-    Decision, Detail, Event, Failure, Functions, Gone, Node, Reply, Request, Role, Value, WorkerId,
+    Decision, Detail, Event, Failure, Functions, Gone, Reply, Request, Role, Value, Worker,
+    WorkerId,
 };
 use tokio::io::AsyncBufReadExt;
 
@@ -65,7 +66,7 @@ async fn main() -> std::process::ExitCode {
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let secret = args.secret.into_bytes();
     let expected = secret.clone();
-    let mut builder = Node::builder(SERVICE)
+    let mut builder = Worker::builder(SERVICE)
         .listen(&args.listen)
         .credential(secret)
         .detail("name", &args.name)
@@ -88,10 +89,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(addr) = &args.join {
         builder = builder.join(addr);
     }
-    let node = builder.start().await?;
-    println!("worker: {}", node.id());
-    println!("listen: {}", node.addrs()[0]);
-    if let Some(admitted) = node.admitted() {
+    let worker = builder.start().await?;
+    println!("worker: {}", worker.id());
+    println!("listen: {}", worker.addrs()[0]);
+    if let Some(admitted) = worker.admitted() {
         println!(
             "joined through {}: {} worker(s) there",
             args.join.as_deref().unwrap_or_default(),
@@ -100,18 +101,18 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Events, and the exchange with each peer that joins.
-    let mut events = node.events();
-    let watcher = node.clone();
+    let mut events = worker.events();
+    let watcher = worker.clone();
     let name = args.name.clone();
     tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
             match event {
                 Event::Joined(peer) => {
                     println!("event: joined {} {}", peer.worker, detail(&peer.detail));
-                    let node = watcher.clone();
+                    let worker = watcher.clone();
                     let name = name.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = exchange(&node, &name, peer.worker).await {
+                        if let Err(e) = exchange(&worker, &name, peer.worker).await {
                             println!("exchange with {} failed: {e}", peer.worker);
                         }
                     });
@@ -135,7 +136,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     wait_for_quit().await;
-    node.shutdown().await;
+    worker.shutdown().await;
     println!("left the group");
     Ok(())
 }
@@ -174,39 +175,41 @@ fn text(v: &Value) -> String {
 /// What a worker does with a peer that joined: calls it, borrows its
 /// counter, shares a note and a topic, reads the peer's note, and says it
 /// is ready.
-async fn exchange(node: &Node, name: &str, peer: WorkerId) -> Result<(), Failure> {
-    let hello = node
+async fn exchange(worker: &Worker, name: &str, peer: WorkerId) -> Result<(), Failure> {
+    let hello = worker
         .call(peer, "pair.hello", vec![Value::Text(name.into())], vec![])
         .await?;
     println!("call {peer} pair.hello: {}", text(&hello.value));
 
-    let counter = node
+    let counter = worker
         .call(peer, "pair.counter", vec![], vec![])
         .await?
         .into_callable()?;
     let mut counts = Vec::new();
     for _ in 0..2 {
         counts.push(text(
-            &node.invoke(&counter, Value::Null, vec![]).await?.value,
+            &worker.invoke(&counter, Value::Null, vec![]).await?.value,
         ));
     }
     println!("invoke {}: {}", counter.name(), counts.join(", "));
 
     let note = format!("{name} was here");
-    node.map("notes")?
+    worker
+        .map("notes")?
         .put(name.as_bytes(), &Value::Text(note.clone()), vec![])
         .await?;
     println!("map notes[{name}] = {note:?}");
-    node.register("topic")?
+    worker
+        .register("topic")?
         .put(b"topic", &Value::Text(format!("set by {name}")), vec![])
         .await?;
 
     // The peer writes its note at the same time; wait a little for it.
-    let peer_name = node
+    let peer_name = worker
         .peer(peer)
         .and_then(|p| p.detail.get("name").cloned())
         .unwrap_or_default();
-    let notes = node.map("notes")?;
+    let notes = worker.map("notes")?;
     for _ in 0..50 {
         if let Some(r) = notes.get(peer_name.as_bytes()).await? {
             println!("map notes[{peer_name}] = {:?}", text(&r.value));
@@ -214,14 +217,14 @@ async fn exchange(node: &Node, name: &str, peer: WorkerId) -> Result<(), Failure
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    if let Some(r) = node.register("topic")?.get(b"topic").await? {
+    if let Some(r) = worker.register("topic")?.get(b"topic").await? {
         println!("register topic = {:?}", text(&r.value));
     }
 
     let mut ready = Detail::new();
     ready.insert("name".into(), name.into());
     ready.insert("status".into(), "ready".into());
-    node.update(Vec::new(), ready);
+    worker.update(Vec::new(), ready);
     Ok(())
 }
 
@@ -246,7 +249,7 @@ fn functions(name: String) -> Functions {
         .add("pair.counter", move |req| {
             let count = count.clone();
             async move {
-                let counter = req.node.callable(move |_| {
+                let counter = req.worker.callable(move |_| {
                     let count = count.clone();
                     async move {
                         let n = count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -261,7 +264,7 @@ fn functions(name: String) -> Functions {
             let me = ask_name.clone();
             async move {
                 let peer = req.int(0)? as WorkerId;
-                req.node
+                req.worker
                     .call(peer, "pair.hello", vec![Value::Text(me)], vec![])
                     .await
             }
@@ -271,27 +274,27 @@ fn functions(name: String) -> Functions {
         .add("pair.borrow", |req| async move {
             let peer = req.int(0)? as WorkerId;
             let counter = req
-                .node
+                .worker
                 .call(peer, "pair.counter", vec![], vec![])
                 .await?
                 .into_callable()?;
-            req.node.invoke(&counter, Value::Null, vec![]).await
+            req.worker.invoke(&counter, Value::Null, vec![]).await
         })
         // `pair.note(key)` reads the shared map; `pair.topic()` reads the
         // register.
         .add("pair.note", |req: Request| async move {
             let key = req.text(0)?.to_string();
-            let got = req.node.map("notes")?.get(key.as_bytes()).await?;
+            let got = req.worker.map("notes")?.get(key.as_bytes()).await?;
             Ok(got.unwrap_or_else(|| Reply::new(Value::Null)))
         })
         .add("pair.topic", |req: Request| async move {
-            let got = req.node.register("topic")?.get(b"topic").await?;
+            let got = req.worker.register("topic")?.get(b"topic").await?;
             Ok(got.unwrap_or_else(|| Reply::new(Value::Null)))
         })
         // `pair.peers()`: the workers in this worker's view.
         .add("pair.peers", |req: Request| async move {
             Ok(Reply::new(Value::List(
-                req.node
+                req.worker
                     .peers()
                     .into_iter()
                     .map(|w| Value::Int(w as i64))

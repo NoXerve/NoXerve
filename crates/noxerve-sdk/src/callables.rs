@@ -1,13 +1,14 @@
 //! Untyped callables: closures of this worker that anyone may hold and call.
 //!
-//! A callable handle names this worker and a local id. The node routes every
+//! A callable handle names this worker and a local id. The runtime library
+//! routes every
 //! call of the handle back here, to the platform's `callables.invoke`, which
 //! [`service!`](crate::service) implements with [`invoke`]: it runs the
 //! closure registered under that id. When no handle to an id remains
-//! anywhere, the node calls `callables.drop` and the closure is freed.
+//! anywhere, the host calls `callables.drop` and the closure is freed.
 //!
 //! Call a handle with [`call`]. A handle may name one of this worker's own
-//! callables, for instance one read back from declared state. The node
+//! callables, for instance one read back from declared state. The host
 //! cannot run such a call, because a component cannot be entered again
 //! while it is running; [`call`] runs the closure here instead.
 //!
@@ -68,27 +69,28 @@ pub fn invoke(local_id: u64, args: Payload) -> Result<Payload, Error> {
     f(args)
 }
 
-/// How the node answers a call of one of this worker's own callables: the
-/// error `invalid("own-callable:<local-id>")`. The runtime defines it as
+/// How the host answers a call of one of this worker's own callables: the
+/// error `invalid("own-callable:<local-id>")`. The runtime library defines
+/// it as
 /// `noxerve_runtime::host::OWN_CALLABLE`.
 const OWN_CALLABLE: &str = "own-callable:";
 
 /// Calls `callable` with `args`, wherever it lives, and returns its result.
 ///
 /// If the callable belongs to this worker, its closure runs here, directly.
-/// Such a call cannot pass callables in `args`: the node refuses it.
+/// Such a call cannot pass callables in `args`: the host refuses it.
 pub fn call(callable: &Callable, args: Payload) -> Result<Payload, Error> {
     call_through(args, |args| callable.call(args))
 }
 
-/// [`call`], with the node's `callable.call` as `node`.
+/// [`call`], with the host's `callable.call` as `host`.
 fn call_through(
     args: Payload,
-    node: impl FnOnce(Payload) -> Result<Payload, Error>,
+    host: impl FnOnce(Payload) -> Result<Payload, Error>,
 ) -> Result<Payload, Error> {
-    // Keep the data: the call moves `args` to the node.
+    // Keep the data: the call moves `args` to the host.
     let data = args.callables.is_empty().then(|| args.data.clone());
-    match node(args) {
+    match host(args) {
         Err(Error::Invalid(message)) => match (own_callable(&message), data) {
             (Some(local_id), Some(data)) => invoke(
                 local_id,
@@ -103,7 +105,7 @@ fn call_through(
     }
 }
 
-/// The local id in the node's answer for an own callable.
+/// The local id in the host's answer for an own callable.
 fn own_callable(message: &str) -> Option<u64> {
     message.strip_prefix(OWN_CALLABLE)?.parse().ok()
 }
@@ -151,9 +153,9 @@ mod tests {
             Value::Int(n) => Payload::encode(&Value::Int(2 * n)),
             _ => Err(Error::Invalid("not a number".into())),
         });
-        // The node answers that the callable is this worker's own.
-        let node = |_| Err(Error::Invalid(format!("{OWN_CALLABLE}{double}")));
-        let out = call_through(Payload::encode(&Value::Int(21)).unwrap(), node).unwrap();
+        // The host answers that the callable is this worker's own.
+        let host = |_| Err(Error::Invalid(format!("{OWN_CALLABLE}{double}")));
+        let out = call_through(Payload::encode(&Value::Int(21)).unwrap(), host).unwrap();
         assert_eq!(out.decode().unwrap(), Value::Int(42));
 
         // Any other answer is the result.

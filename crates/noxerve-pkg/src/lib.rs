@@ -154,7 +154,7 @@ pub struct Needs {
 }
 
 /// `[storage]`: where a worker may keep files. A service never chooses host
-/// paths: the node mounts each declared space at a fixed path inside the
+/// paths: the host mounts each declared space at a fixed path inside the
 /// sandbox (through WASI preopens) and enforces its size. Nothing else on
 /// the host is visible. The package's `assets/` is always mounted
 /// read-only at `/assets`.
@@ -167,7 +167,7 @@ pub struct Storage {
     /// `/data`: private to this worker, kept across restarts and upgrades.
     #[serde(default)]
     pub data: Option<Space>,
-    /// `/cache`: private to this worker; the node may empty it at any time.
+    /// `/cache`: private to this worker; the host may empty it at any time.
     #[serde(default)]
     pub cache: Option<Space>,
 }
@@ -190,7 +190,7 @@ impl Storage {
 }
 
 /// `[capabilities]`. Least privilege: declared up front, granted
-/// by the node, denied when absent. Calling other services is declared in
+/// by the host, denied when absent. Calling other services is declared in
 /// `[interfaces].imports` instead.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -202,7 +202,7 @@ pub struct Capabilities {
     /// service). Requires operator approval at install time.
     #[serde(default)]
     pub process: bool,
-    /// Privileged: manage the node (install, start and stop services,
+    /// Privileged: administer services (install, start and stop services,
     /// describe and call any service). Needed by NoxShell.
     #[serde(default)]
     pub admin: bool,
@@ -655,7 +655,7 @@ world bare {
         );
         assert!(
             i.imports
-                .contains(&"noxerve:platform/node@0.1.0".to_string())
+                .contains(&"noxerve:platform/group@0.1.0".to_string())
         );
     }
 

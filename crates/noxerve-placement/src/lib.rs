@@ -22,7 +22,7 @@
 //! Placement assumes everyone agrees on the membership. That agreement is the
 //! [`View`]: an epoch number plus the member list. Producing views is the job
 //! of membership (gossip), not of this crate. There is no coordinator or
-//! master group: every node computes every answer itself.
+//! master group: every worker computes every answer itself.
 
 #![forbid(unsafe_code)]
 
@@ -126,7 +126,7 @@ pub fn place(
     scored.into_iter().take(k).map(|(_, w)| w).collect()
 }
 
-/// What a node offers, as declared in its settings.
+/// What a node (a machine) offers, as its host states it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     /// Relative capacity; a node with weight 2 wins about twice as many keys

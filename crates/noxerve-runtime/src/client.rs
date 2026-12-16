@@ -40,9 +40,9 @@ use noxerve_datatype::Value;
 use noxerve_net::{Connection, LinkAddr, LinkError, PeerId, PeerKey};
 
 use crate::callables::CallableRef;
-use crate::node::Detail;
 use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, Reply, Target};
 pub use crate::wire::{FUNCTIONS, Failure, FailureKind, RefusedReason};
+use crate::worker::Detail;
 
 /// How a client connects.
 #[derive(Clone, Debug, Default)]

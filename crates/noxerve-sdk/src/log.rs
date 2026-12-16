@@ -1,4 +1,4 @@
-//! Logging through the node, with `format!`-style macros:
+//! Logging through the host, with `format!`-style macros:
 //! [`info!`](crate::info), [`warn!`](crate::warn),
 //! [`error!`](crate::error), [`debug!`](crate::debug) and
 //! [`trace!`](crate::trace).

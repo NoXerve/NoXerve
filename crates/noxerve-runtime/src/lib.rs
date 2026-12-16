@@ -8,7 +8,7 @@
 //! that is itself a worker. Each service is fully distributed: its workers
 //! speak the protocol to each other directly.
 //!
-//! * [`Node`]: a worker, embedded in a program: listening, admission,
+//! * [`Worker`]: a worker, embedded in a program: listening, admission,
 //!   joining, events, calls, callables, declared state, placement. Its
 //!   calls are answered by native Rust [`Functions`], or by a hosted
 //!   WebAssembly component ([`Wasm`]) that runs in wasmtime;
@@ -21,7 +21,7 @@
 //! * [`worker_home`]: a directory and peer key per worker, for hosts that
 //!   run several workers on one machine.
 //!
-//! See [`node`] for an example.
+//! See [`worker`] for an example.
 
 #![forbid(unsafe_code)]
 
@@ -29,20 +29,20 @@ mod callables;
 pub mod client;
 pub mod host;
 mod mesh;
-pub mod node;
 pub mod packages;
 mod replicas;
 mod serve;
 mod values;
 pub mod wire;
+pub mod worker;
 
 pub use callables::CallableRef;
-pub use node::{
-    Callable, Decision, Detail, Event, Functions, Gone, JoinError, Node, NodeBuilder, NodeError,
-    PeerInfo, Presented, Reply, Request, Role, Store, Wasm,
-};
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
+pub use worker::{
+    Callable, Decision, Detail, Event, Functions, Gone, JoinError, PeerInfo, Presented, Reply,
+    Request, Role, Store, Wasm, Worker, WorkerBuilder, WorkerError,
+};
 
 pub use noxerve_datatype as datatype;
 pub use noxerve_datatype::Value;

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use clap::Parser;
 use noxerve_runtime::host::Host;
 use noxerve_runtime::packages::PackageStore;
-use noxerve_runtime::{Event, Gone, Node, Wasm, WorkerChoice, worker_home};
+use noxerve_runtime::{Event, Gone, Wasm, Worker, WorkerChoice, worker_home};
 use tokio::io::AsyncBufReadExt;
 
 #[derive(Parser)]
@@ -60,7 +60,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let host = Arc::new(Host::new(Some(&args.data.join("compiled")))?);
     let wasm = Wasm::installed(host, &installed, &home.dir)?;
 
-    let mut builder = Node::builder(&service)
+    let mut builder = Worker::builder(&service)
         .key(home.key)
         .listen(&args.listen)
         .on_event(|event| match event {
@@ -79,17 +79,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(addr) = &args.join {
         builder = builder.join(addr);
     }
-    let node = builder.start().await?;
+    let worker = builder.start().await?;
     let m = &installed.manifest.service;
     println!(
         "service: {} {} (blake3:{})",
         m.id, m.version, installed.digest
     );
-    println!("worker: {}", node.id());
-    println!("listen: {}", node.addrs()[0]);
+    println!("worker: {}", worker.id());
+    println!("listen: {}", worker.addrs()[0]);
 
     wait_for_quit().await;
-    node.shutdown().await;
+    worker.shutdown().await;
     println!("left the group");
     Ok(())
 }

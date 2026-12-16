@@ -8,7 +8,7 @@ use proc_macro::{TokenStream, TokenTree};
 
 /// The platform interfaces a service imports. The service's bindings use the
 /// SDK's types for them, so values pass between the two without conversion.
-const PLATFORM_IMPORTS: [&str; 6] = ["types", "node", "peer", "state", "dynamic", "log"];
+const PLATFORM_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "dynamic", "log"];
 
 /// The version of `noxerve:platform` this SDK is built for.
 const PLATFORM_VERSION: &str = "0.1.0";

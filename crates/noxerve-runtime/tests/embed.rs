@@ -1,4 +1,4 @@
-//! The embedding API in one process: native nodes that admit each other
+//! The embedding API in one process: native workers that admit each other
 //! with a shared secret, join, call each other both ways, lend callables,
 //! share a map and a register, announce updates and leave; and a client
 //! that calls them.
@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use noxerve_runtime::client::{Client, ClientError, Connect};
 use noxerve_runtime::{
-    Decision, Event, FailureKind, Functions, Gone, JoinError, Node, NodeError, RefusedReason,
-    Reply, Role, Value,
+    Decision, Event, FailureKind, Functions, Gone, JoinError, RefusedReason, Reply, Role, Value,
+    Worker, WorkerError,
 };
 use tokio::sync::broadcast;
 
@@ -23,13 +23,13 @@ fn functions() -> Functions {
             let name = req.text(0)?;
             Ok(Reply::new(Value::Text(format!(
                 "hello, {name}, from worker {}",
-                req.node.id()
+                req.worker.id()
             ))))
         })
         .add("pair.counter", move |req| {
             let count = count.clone();
             async move {
-                let callable = req.node.callable(move |_| {
+                let callable = req.worker.callable(move |_| {
                     let count = count.clone();
                     async move {
                         Ok(Reply::new(Value::Int(
@@ -43,15 +43,15 @@ fn functions() -> Functions {
         // Invokes the callable it is given, wherever its owner is.
         .add("pair.apply", |req| async move {
             let callable = req.callable(0)?;
-            req.node.invoke(&callable, Value::Null, vec![]).await
+            req.worker.invoke(&callable, Value::Null, vec![]).await
         })
         .add("pair.whoami", |req| async move {
-            Ok(Reply::new(Value::Int(req.node.id() as i64)))
+            Ok(Reply::new(Value::Int(req.worker.id() as i64)))
         })
 }
 
-async fn node(name: &str, secret: &[u8], join: Option<&str>) -> Result<Node, NodeError> {
-    let mut b = Node::builder("org.example.pair")
+async fn worker(name: &str, secret: &[u8], join: Option<&str>) -> Result<Worker, WorkerError> {
+    let mut b = Worker::builder("org.example.pair")
         .credential(secret.to_vec())
         .detail("name", name)
         .map("notes")
@@ -105,17 +105,17 @@ async fn next(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_nodes_pair_call_lend_share_and_leave() {
-    let a = node("a", SECRET, None).await.unwrap();
+async fn native_workers_pair_call_lend_share_and_leave() {
+    let a = worker("a", SECRET, None).await.unwrap();
     let at = a.addrs()[0].clone();
     let mut events = a.events();
 
     // A wrong secret is refused, with the reason.
-    let refused = node("intruder", b"guess", Some(&at)).await.unwrap_err();
+    let refused = worker("intruder", b"guess", Some(&at)).await.unwrap_err();
     assert!(
         matches!(
             &refused,
-            NodeError::Join(JoinError::Refused {
+            WorkerError::Join(JoinError::Refused {
                 reason: RefusedReason::Denied,
                 message,
                 ..
@@ -124,7 +124,7 @@ async fn native_nodes_pair_call_lend_share_and_leave() {
         "{refused}"
     );
 
-    let b = node("b", SECRET, Some(&at)).await.unwrap();
+    let b = worker("b", SECRET, Some(&at)).await.unwrap();
     let admitted = b.admitted().expect("b joined through a");
     assert_eq!(admitted.worker, b.id());
     assert_eq!(admitted.members, vec![a.id()]);
@@ -191,7 +191,7 @@ async fn native_nodes_pair_call_lend_share_and_leave() {
         .callable(|req| async move {
             Ok(Reply::new(Value::Text(format!(
                 "b's own, on {}",
-                req.node.id()
+                req.worker.id()
             ))))
         })
         .unwrap();
