@@ -1377,7 +1377,7 @@ mod tests {
                 .iter()
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
-            leases: Default::default(),
+            holds: Default::default(),
             blobs: Default::default(),
             lending: Default::default(),
             credential: Vec::new(),

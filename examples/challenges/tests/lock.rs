@@ -1,6 +1,6 @@
-//! The lock and the classic pause bug: a holder that pauses past its lock
-//! and then writes is refused by fenced storage, and only by fenced
-//! storage.
+//! The lock and the classic pause bug: a holder that pauses until the
+//! others give up on it, and then writes, is refused by fenced storage, and
+//! only by fenced storage.
 #![cfg(unix)]
 
 use noxerve_example_challenges::cluster::Cluster;
@@ -19,11 +19,11 @@ async fn a_paused_holder_cannot_write_after_losing_the_lock() {
     let a = Lock::new(c.worker(0));
     let old = a.lock().await.unwrap();
 
-    // ...when it pauses: a long garbage collection. Nothing of it runs,
-    // so it renews nothing, and its lock runs out.
+    // ...when it pauses: a long garbage collection. Nothing of it reaches
+    // the others, and their membership declares it dead.
     c.net.isolate(0);
 
-    // Worker 1 takes the lock under a newer token, and writes.
+    // Worker 1 takes the lock under a newer epoch, and writes.
     let b = Lock::new(c.worker(1));
     let new = b.lock().await.unwrap();
     assert!(new.token > old.token);

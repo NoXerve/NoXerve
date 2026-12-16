@@ -1,4 +1,4 @@
-# The protocol checks, each night and on demand: the lease, epoch counter
+# The protocol checks, each night and on demand: the hold, epoch counter
 # and register models with a larger fault budget, and a sweep of the
 # simulation bus over fresh seeds, in shards. Every change already runs the
 # models at a smaller budget and a fixed set of seeds in the tests of ci.yml; these
@@ -41,11 +41,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: protocol
-      - name: Lease model, four faults
+      - name: Hold model, four faults
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "4"
-        run: cargo test --release --locked -p noxerve-check --test lease_model -- --nocapture
+        run: cargo test --release --locked -p noxerve-check --test hold_model -- --nocapture
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:

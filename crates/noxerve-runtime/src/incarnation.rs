@@ -36,7 +36,7 @@ pub(crate) fn take(data_dir: Option<&Path>) -> std::io::Result<Incarnation> {
             format!("{}: no incarnation is left", path.display()),
         )
     })?;
-    crate::lease::write_atomic(&path, format!("{next}\n").as_bytes())?;
+    crate::hold::write_atomic(&path, format!("{next}\n").as_bytes())?;
     Ok(next)
 }
 

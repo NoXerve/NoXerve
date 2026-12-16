@@ -82,8 +82,8 @@ use wasmtime::component::Component;
 use crate::blob::{Blob, BlobOptions, BlobRt};
 use crate::callables::{CallableRef, Handle, Route};
 use crate::credentials::{Access, Caller, Credentials};
+use crate::hold::{Hold, HoldOptions, HoldRt};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
-use crate::lease::{Lease, LeaseOptions, LeaseRt};
 use crate::lend::Lending;
 use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
@@ -649,7 +649,7 @@ pub struct WorkerBuilder {
     replicas: usize,
     loads: LoadConfig,
     state: BTreeMap<String, StateKind>,
-    leases: BTreeMap<String, LeaseOptions>,
+    holds: BTreeMap<String, HoldOptions>,
     blobs: BTreeMap<String, BlobOptions>,
     lend: Vec<String>,
     data_dir: Option<PathBuf>,
@@ -773,16 +773,17 @@ impl WorkerBuilder {
         self
     }
 
-    /// Declares the lease `name`, with the default [`LeaseOptions`]. See
-    /// [`crate::lease`].
-    pub fn lease(self, name: impl Into<String>) -> Self {
-        self.lease_with(name, LeaseOptions::default())
+    /// Declares the hold `name`, with the default [`HoldOptions`]. See
+    /// [`crate::hold`].
+    pub fn hold(self, name: impl Into<String>) -> Self {
+        self.hold_with(name, HoldOptions::default())
     }
 
-    /// Declares the lease `name`. Every worker of the service must declare
-    /// it with the same options.
-    pub fn lease_with(mut self, name: impl Into<String>, options: LeaseOptions) -> Self {
-        self.leases.insert(name.into(), options);
+    /// Declares the hold `name`. Every worker of the service must declare
+    /// it; the options count this worker's own rounds, and may differ from
+    /// worker to worker.
+    pub fn hold_with(mut self, name: impl Into<String>, options: HoldOptions) -> Self {
+        self.holds.insert(name.into(), options);
         self
     }
 
@@ -799,12 +800,12 @@ impl WorkerBuilder {
         self
     }
 
-    /// Lets the clients on this worker's node hold the declared lease
+    /// Lets the clients on this worker's node hold the declared hold
     /// `name` through this worker, over a Unix socket it listens on (see
-    /// [`crate::lend`]). The worker contends for the lease on behalf of one
+    /// [`crate::lend`]). The worker contends for the hold on behalf of one
     /// client at a time, and releases it when that client says so, closes
-    /// its connection, dies, or stops asking whether it holds the lease.
-    /// The program should not contend for a lease it lends.
+    /// its connection, dies, or stops asking whether it has the hold.
+    /// The program should not contend for a hold it lends.
     ///
     /// Local clients are identified by the kernel, which only Unix sockets
     /// offer here: on other systems, such as Windows, [`start`](Self::start)
@@ -815,11 +816,11 @@ impl WorkerBuilder {
     }
 
     /// Keeps the worker's durable state under `path`, created if needed:
-    /// each lease voter's state, and the state of each register replica it
+    /// each hold voter's state, and the state of each register replica it
     /// holds, written before every reply that follows from a change, so
     /// that both survive a restart, and the chunks and pins of its blobs.
-    /// Without it, the worker does not vote on leases (see
-    /// [`crate::lease`]), and its register replicas and blobs live in
+    /// Without it, the worker does not vote on holds (see
+    /// [`crate::hold`]), and its register replicas and blobs live in
     /// memory only. Give each worker a directory of its own, and keep it
     /// with the worker's peer key: it belongs to the worker id.
     pub fn data_dir(mut self, path: impl Into<PathBuf>) -> Self {
@@ -964,30 +965,30 @@ impl WorkerBuilder {
             ));
         }
         for name in &self.lend {
-            if !self.leases.contains_key(name) {
+            if !self.holds.contains_key(name) {
                 return Err(WorkerError::Invalid(format!(
-                    "the worker lends the lease {name}, which it does not declare"
+                    "the worker lends the hold {name}, which it does not declare"
                 )));
             }
             if cfg!(not(unix)) {
                 return Err(WorkerError::Invalid(format!(
-                    "lending the lease {name} to local clients needs Unix sockets, \
+                    "lending the hold {name} to local clients needs Unix sockets, \
                      which this system does not offer to the runtime library"
                 )));
             }
         }
-        for (name, options) in &self.leases {
+        for (name, options) in &self.holds {
             if self.state.contains_key(name) {
                 return Err(WorkerError::Invalid(format!(
-                    "{name} is declared as both a lease and a state object"
+                    "{name} is declared as both a hold and a state object"
                 )));
             }
             options
                 .check()
-                .map_err(|e| WorkerError::Invalid(format!("lease {name}: {e}")))?;
+                .map_err(|e| WorkerError::Invalid(format!("hold {name}: {e}")))?;
         }
         for (name, options) in &self.blobs {
-            if self.state.contains_key(name) || self.leases.contains_key(name) {
+            if self.state.contains_key(name) || self.holds.contains_key(name) {
                 return Err(WorkerError::Invalid(format!(
                     "{name} is declared as a blob and as another object"
                 )));
@@ -1044,16 +1045,16 @@ impl WorkerBuilder {
             .as_ref()
             .map(|a| a.members.clone())
             .unwrap_or_default();
-        let mut leases = BTreeMap::new();
-        for (name, options) in std::mem::take(&mut self.leases) {
-            let rt = LeaseRt::new(
+        let mut holds = BTreeMap::new();
+        for (name, options) in std::mem::take(&mut self.holds) {
+            let rt = HoldRt::new(
                 &name,
                 options,
                 (me, incarnation),
                 self.data_dir.as_deref(),
                 listed.clone(),
             )?;
-            leases.insert(name, Arc::new(rt));
+            holds.insert(name, rt);
         }
 
         let mut blobs = BTreeMap::new();
@@ -1066,7 +1067,7 @@ impl WorkerBuilder {
             .lend
             .iter()
             .filter_map(|name| {
-                let rt = leases.get(name)?.clone();
+                let rt = holds.get(name)?.clone();
                 Some((name.clone(), Arc::new(Lending::new(rt))))
             })
             .collect();
@@ -1084,7 +1085,7 @@ impl WorkerBuilder {
             replicas: self.replicas,
             loads: self.loads,
             state: self.state.clone(),
-            leases,
+            holds,
             blobs,
             lending,
             credential: self.credential.clone(),
@@ -1355,7 +1356,7 @@ impl Worker {
             replicas: 3,
             loads: LoadConfig::default(),
             state: BTreeMap::new(),
-            leases: BTreeMap::new(),
+            holds: BTreeMap::new(),
             blobs: BTreeMap::new(),
             lend: Vec::new(),
             data_dir: None,
@@ -1652,13 +1653,13 @@ impl Worker {
         self.open(name, StateKind::Register)
     }
 
-    /// Opens the declared lease `name`.
-    pub fn lease(&self, name: &str) -> Result<Lease, Failure> {
-        match self.mesh().leases.get(name) {
-            Some(rt) => Ok(Lease::new(self.mesh().clone(), rt.clone())),
+    /// Opens the declared hold `name`.
+    pub fn hold(&self, name: &str) -> Result<Hold, Failure> {
+        match self.mesh().holds.get(name) {
+            Some(rt) => Ok(Hold::new(self.mesh().clone(), rt.clone())),
             None => Err(Failure::new(
                 FailureKind::NotFound,
-                format!("no lease {name} is declared"),
+                format!("no hold {name} is declared"),
             )),
         }
     }

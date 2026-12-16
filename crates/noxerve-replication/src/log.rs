@@ -53,7 +53,7 @@
 //! the full log folds to, because the cut is a prefix of the fold order that
 //! no entry can ever join again:
 //!
-//! 1. The holder of the log's lease runs a [`Compactor`] under its fencing
+//! 1. The holder of the log's hold runs a [`Compactor`] under its fencing
 //!    token. It asks every replica of the set for an [`Ack`]: the replica's
 //!    marks, the last sequence number it appended itself, and its clock's
 //!    last counter, its **floor**. Every entry the replica appends later has
@@ -175,7 +175,7 @@ pub struct Range {
 /// at most `key`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Cut {
-    /// The fencing token of the lease holder that chose it.
+    /// The epoch of the holder of the hold that chose it.
     pub token: Stamp,
     /// The largest key in the snapshot, or above every key it holds.
     pub key: Key,
@@ -255,12 +255,12 @@ pub enum LogMessage {
         /// The answerer's cut, if newer than the asker's.
         cut: Option<Cut>,
     },
-    /// From the compacting lease holder: "send me your [`Ack`]".
+    /// From the compacting holder: "send me your [`Ack`]".
     Query(Stamp),
     /// The answer to a [`Query`](Self::Query), for the holder's
     /// [`Compactor`].
     Ack(Ack),
-    /// From the compacting lease holder: "compact below this cut".
+    /// From the compacting holder: "compact below this cut".
     /// Answered with [`Fetch`](Self::Fetch) by a replica that cannot.
     Cut(Cut),
     /// "Send me your snapshot and the entries after it." Carries the
@@ -625,8 +625,8 @@ fn marks_of(marks: &BTreeMap<WorkerId, u64>, writer: WorkerId) -> u64 {
     marks.get(&writer).copied().unwrap_or(0)
 }
 
-/// Chooses a compaction cut on the lease holder: collects an [`Ack`] from
-/// every replica of the set, under the holder's fencing token, and picks the
+/// Chooses a compaction cut on the hold's holder: collects an [`Ack`] from
+/// every replica of the set, under the holder's epoch, and picks the
 /// largest cut that no entry can still join.
 ///
 /// Any ack a replica ever sent stays a valid bound (marks only grow, and a
@@ -640,8 +640,8 @@ pub struct Compactor {
 }
 
 impl Compactor {
-    /// A compactor over the replica set `replicas`, for the lease holder's
-    /// fencing token `token`. The holder must be one of the replicas.
+    /// A compactor over the replica set `replicas`, for the holder of the
+    /// hold under epoch `token`. The holder must be one of the replicas.
     pub fn new(replicas: impl IntoIterator<Item = WorkerId>, token: Stamp) -> Result<Self, Error> {
         let replicas: BTreeSet<_> = replicas.into_iter().collect();
         if replicas.is_empty() {
@@ -654,7 +654,7 @@ impl Compactor {
         })
     }
 
-    /// The holder's fencing token.
+    /// The holder's epoch.
     pub fn token(&self) -> Stamp {
         self.token
     }
@@ -802,9 +802,9 @@ impl LogReplica {
         }
     }
 
-    /// On the lease holder: compacts this replica's log at the cut
+    /// On the holder of the hold: compacts this replica's log at the cut
     /// `compactor` chooses, if any. Returns the [`Cut`] message to send to
-    /// the other replicas. The caller must still hold the lease under the
+    /// the other replicas. The caller must still have the hold under the
     /// compactor's token. Refuses a token older than one this replica has
     /// seen.
     pub fn compact(&mut self, compactor: &Compactor) -> Result<Option<LogMessage>, Error> {

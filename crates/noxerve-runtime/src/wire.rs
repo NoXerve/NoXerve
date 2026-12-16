@@ -21,11 +21,11 @@
 //! | [`Frame::Reply`] | the answer to a call or an invocation |
 //! | [`Frame::Release`] | gives back references to a callable that the receiver lent |
 //! | [`Frame::State`] | replicates declared state between workers of one service |
-//! | [`Frame::Lease`] | runs a declared lease between workers of one service |
+//! | [`Frame::Hold`] | runs a declared hold between workers of one service |
 //! | [`Frame::Blob`] | pins, fetches and sends the blobs of a declared `blob` object between workers of one service |
-//! | [`Frame::LocalLease`] | a local client asks about a lease the worker lends |
-//! | [`Frame::LocalLeaseReply`] | the answer to a [`Frame::LocalLease`] |
-//! | [`Frame::LocalLeaseEvent`] | news of a lent lease, for a client that watches it |
+//! | [`Frame::LocalHold`] | a local client asks about a hold the worker lends |
+//! | [`Frame::LocalHoldReply`] | the answer to a [`Frame::LocalHold`] |
+//! | [`Frame::LocalHoldEvent`] | news of a lent hold, for a client that watches it |
 //! | [`Frame::RelayOpen`] | opens a relayed stream to a member the sender has no link to |
 //! | [`Frame::RelayOpened`] | the next hop's yes to a [`Frame::RelayOpen`], with the first credit for the stream's bytes |
 //! | [`Frame::RelayRefused`] | the next hop's no to a [`Frame::RelayOpen`], with the reason |
@@ -90,16 +90,16 @@ pub enum Frame {
     Release(Release),
     /// Replication of one declared state object.
     State(StateFrame),
-    /// A message of one declared lease.
-    Lease(LeaseFrame),
+    /// A message of one declared hold.
+    Hold(HoldFrame),
     /// A message of one declared `blob` object.
     Blob(BlobFrame),
-    /// A local client's request about a lease the worker lends.
-    LocalLease(LocalLease),
-    /// The answer to a [`LocalLease`].
-    LocalLeaseReply(LocalLeaseReply),
-    /// News of a lent lease, for a client that watches it.
-    LocalLeaseEvent(LocalLeaseEvent),
+    /// A local client's request about a hold the worker lends.
+    LocalHold(LocalHold),
+    /// The answer to a [`LocalHold`].
+    LocalHoldReply(LocalHoldReply),
+    /// News of a lent hold, for a client that watches it.
+    LocalHoldEvent(LocalHoldEvent),
     /// Opens a relayed stream: the receiver passes it on towards `to`, or
     /// ends it if it is `to`.
     RelayOpen(RelayOpen),
@@ -772,29 +772,29 @@ fn is_zero_tag(t: &RegisterTag) -> bool {
     *t == RegisterTag::default()
 }
 
-/// A message of the declared lease `name`, between workers of one service.
+/// A message of the declared hold `name`, between workers of one service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LeaseFrame {
-    /// The lease's name.
+pub struct HoldFrame {
+    /// The hold's name.
     pub name: String,
     /// The message.
-    pub message: LeaseMessage,
+    pub message: HoldMessage,
 }
 
-/// The messages of a lease.
+/// The messages of a hold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LeaseMessage {
+pub enum HoldMessage {
     /// From a candidate to a voter.
     Request {
         /// The voter set the candidate uses, sorted.
         voters: Vec<WorkerId>,
         /// The request.
-        request: LeaseRequest,
+        request: HoldRequest,
     },
     /// From a voter to a candidate: the answer to a request.
-    Reply(LeaseReply),
+    Reply(HoldReply),
     /// From a voter to a candidate: the request named a voter set other
     /// than the one this voter is pinned to, which is this one.
     Voters(Vec<WorkerId>),
@@ -803,22 +803,25 @@ pub enum LeaseMessage {
         /// The voter set the sender uses, sorted.
         voters: Vec<WorkerId>,
         /// The message.
-        message: LeasePeer,
+        message: HoldPeer,
     },
-    /// From the holder to every other member: it holds the lease under
-    /// `token`, or, with `holding` false, it stopped.
+    /// From the holder to every other member: it has the hold under
+    /// `token`, whose epoch orders holders, or, with `holding` false, it
+    /// stopped. A receiver that holds an older epoch stops.
     Holder {
-        /// The holder's token.
-        token: LeaseToken,
-        /// Whether it holds the lease.
+        /// The holder's token: its epoch.
+        token: HoldToken,
+        /// Whether it has the hold.
         holding: bool,
     },
 }
 
-/// A fencing token: a stamp.
+/// The epoch of a hold, as a stamp: a grant's is `(epoch, 0)`; a voter's
+/// stored newest epoch may carry a sequence, and the next grant takes the
+/// next epoch all the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LeaseToken {
+pub struct HoldToken {
     /// The stamp's epoch.
     pub epoch: u64,
     /// The stamp's sequence.
@@ -828,7 +831,7 @@ pub struct LeaseToken {
 /// A candidate's round: its incarnation and a counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LeaseRound {
+pub struct HoldRound {
     /// The candidate's incarnation (protocol.md, section 2.5).
     pub incarnation: u64,
     /// The round's number within the incarnation.
@@ -838,40 +841,40 @@ pub struct LeaseRound {
 /// A request from a candidate to a voter (protocol.md, section 7.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LeaseRequest {
-    /// "Would you grant me the lease now?"
+pub enum HoldRequest {
+    /// "Would you grant me the hold now?"
     PreVote {
         /// Matches the reply.
-        round: LeaseRound,
+        round: HoldRound,
         /// The candidate's state version.
         version: u64,
     },
-    /// "Grant me the lease under this token."
+    /// "Grant me the hold under this token."
     Grant {
         /// Matches the reply.
-        round: LeaseRound,
+        round: HoldRound,
         /// The new token.
-        token: LeaseToken,
+        token: HoldToken,
         /// The candidate's state version.
         version: u64,
     },
-    /// "Extend my lease."
-    Renew {
+    /// "Is my token still your newest, and mine?"
+    Confirm {
         /// Matches the reply.
-        round: LeaseRound,
+        round: HoldRound,
         /// The holder's token.
-        token: LeaseToken,
+        token: HoldToken,
         /// The holder's state version.
         version: u64,
     },
-    /// "I have stopped; drop my lease", and with a successor, "reserve it
+    /// "I have stopped; drop my hold", and with a successor, "reserve it
     /// for that member".
     Release {
         /// Matches the reply.
-        round: LeaseRound,
+        round: HoldRound,
         /// The holder's token.
-        token: LeaseToken,
-        /// The member the lease is handed to.
+        token: HoldToken,
+        /// The member the hold is handed to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         successor: Option<WorkerId>,
     },
@@ -880,63 +883,62 @@ pub enum LeaseRequest {
 /// A voter's reply (protocol.md, section 7.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LeaseReply {
+pub enum HoldReply {
     /// The answer to a pre-vote.
     PreVote {
         /// The request's round.
-        round: LeaseRound,
+        round: HoldRound,
         /// Why the voter would not grant now; absent if it would.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        refusal: Option<LeaseRefusal>,
-        /// The newest token the voter has voted for.
-        highest: LeaseToken,
+        refusal: Option<HoldRefusal>,
+        /// The newest token the voter has granted.
+        highest: HoldToken,
     },
-    /// The grant or renewal was accepted.
+    /// The grant was given, or the confirm answered.
     Granted {
         /// The request's round.
-        round: LeaseRound,
+        round: HoldRound,
         /// The token accepted.
-        token: LeaseToken,
+        token: HoldToken,
     },
     /// The release was applied.
     Released {
         /// The request's round.
-        round: LeaseRound,
+        round: HoldRound,
     },
     /// The request was refused.
     Refused {
         /// The request's round.
-        round: LeaseRound,
+        round: HoldRound,
         /// Why.
-        refusal: LeaseRefusal,
-        /// The newest token the voter has voted for.
-        highest: LeaseToken,
+        refusal: HoldRefusal,
+        /// The newest token the voter has granted.
+        highest: HoldToken,
     },
 }
 
 /// Why a voter said no.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LeaseRefusal {
-    /// The voter restarted less than one lease period ago, or keeps no
-    /// durable state.
-    Restarting,
+pub enum HoldRefusal {
+    /// The voter keeps no durable state it can vouch for.
+    Recovering,
     /// The candidate's state version is behind the voter's.
     Behind {
         /// The voter's version.
         version: u64,
     },
-    /// The voter's promise to another holder has not expired.
+    /// Another member has the hold, and its lifetime is not over.
     Held {
         /// That holder.
         holder: WorkerId,
     },
-    /// The lease is reserved for another member.
+    /// The hold is reserved for another member.
     Reserved {
         /// That member.
         successor: WorkerId,
     },
-    /// The token is not newer than the newest the voter has voted for.
+    /// The token is not newer than the newest the voter has granted.
     Stale,
     /// The token is no longer the voter's newest, or is another member's.
     Superseded,
@@ -945,7 +947,7 @@ pub enum LeaseRefusal {
 /// A message between candidates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LeasePeer {
+pub enum HoldPeer {
     /// "I am back, at this rank and state version."
     Back {
         /// The sender's rank.
@@ -953,10 +955,10 @@ pub enum LeasePeer {
         /// The sender's state version.
         version: u64,
     },
-    /// "A majority reserved the lease for you: ask now."
+    /// "A majority reserved the hold for you: ask now."
     TakeOver {
         /// The former holder's token.
-        token: LeaseToken,
+        token: HoldToken,
     },
 }
 
@@ -1047,38 +1049,39 @@ pub enum BlobMessage {
     Missing(#[serde(with = "plain_bytes")] Vec<u8>),
 }
 
-/// A local client's request about the lease `name`, which the receiving
+/// A local client's request about the hold `name`, which the receiving
 /// worker lends to the clients on its node (protocol.md, section 9.5.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LocalLease {
+pub struct LocalHold {
     /// Chosen by the client, unique among its open requests on this
     /// connection; the reply carries it back.
     pub id: u64,
-    /// The lease's name.
+    /// The hold's name.
     pub name: String,
     /// What the client asks.
-    pub op: LocalLeaseOp,
+    pub op: LocalHoldOp,
 }
 
-/// What a local client asks about a lent lease.
+/// What a local client asks about a lent hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LocalLeaseOp {
-    /// "Hold the lease for me." With a wait of 0, one attempt; otherwise
-    /// the worker contends until it holds the lease for this client or the
-    /// wait ends.
-    Acquire {
-        /// How long to wait, in milliseconds.
-        wait_ms: u64,
-    },
-    /// "Do I still hold it, and for how long?"
+pub enum LocalHoldOp {
+    /// "Take the hold for me": the worker contends until it holds the
+    /// hold for this client, or the client sends `release`, or its
+    /// connection closes.
+    Acquire,
+    /// "Try once to have the hold for me": one attempt.
+    Try,
+    /// "Do I still hold it?"
     Held,
+    /// "Do I still hold it? Ask a majority of the voters."
+    Confirm,
     /// "I have stopped acting; release it."
     Release,
     /// "I have stopped acting; hand it over to worker `to`."
     Handover {
-        /// The worker of the same service that takes the lease.
+        /// The worker of the same service that takes the hold.
         to: WorkerId,
     },
     /// "Who holds it?"
@@ -1087,80 +1090,76 @@ pub enum LocalLeaseOp {
     Watch,
 }
 
-/// The answer to a [`LocalLease`].
+/// The answer to a [`LocalHold`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LocalLeaseReply {
+pub struct LocalHoldReply {
     /// The request's id.
     pub id: u64,
     /// The answer, or why there is none.
-    pub result: Result<LocalLeaseAnswer, Failure>,
+    pub result: Result<LocalHoldAnswer, Failure>,
 }
 
-/// What a worker answers about a lent lease.
+/// What a worker answers about a lent hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LocalLeaseAnswer {
-    /// The client holds the lease under `token`, for `remaining-us`
-    /// microseconds: the time left before the worker's own deadline, read
-    /// when the worker sent this answer.
+pub enum LocalHoldAnswer {
+    /// The client has the hold under `token`.
     Held {
-        /// The fencing token.
-        token: LeaseToken,
-        /// Microseconds left before the worker's deadline.
-        remaining_us: u64,
+        /// The epoch.
+        token: HoldToken,
     },
-    /// The client does not hold the lease.
+    /// The client does not have the hold.
     NotHeld,
     /// The voters refused the attempt; the most telling reason.
-    Refused(LeaseRefusal),
+    Refused(HoldRefusal),
     /// Done.
     Done,
     /// The holder the worker knows of, if any.
-    Holder(Option<LocalLeaseHolder>),
+    Holder(Option<LocalHolder>),
 }
 
-/// A holder of a lease, as a worker knows it.
+/// A holder of a hold, as a worker knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LocalLeaseHolder {
+pub struct LocalHolder {
     /// The worker that holds it.
     pub worker: WorkerId,
     /// Its token.
-    pub token: LeaseToken,
+    pub token: HoldToken,
     /// Whether it holds it for the client that asked.
     #[serde(default)]
     pub yours: bool,
 }
 
-/// News of a lent lease, sent to a client that asked to watch it.
+/// News of a lent hold, sent to a client that asked to watch it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LocalLeaseEvent {
+pub struct LocalHoldEvent {
     /// The id of the client's `watch` request.
     pub id: u64,
-    /// The lease's name.
+    /// The hold's name.
     pub name: String,
     /// What happened.
-    pub event: LocalLeaseNews,
+    pub event: LocalHoldNews,
 }
 
-/// What happened to a lent lease.
+/// What happened to a lent hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum LocalLeaseNews {
-    /// The client that watches now holds the lease under the token.
-    Held(LeaseToken),
-    /// The client that watches no longer holds the lease it held under the
+pub enum LocalHoldNews {
+    /// The client that watches now has the hold under the token.
+    Held(HoldToken),
+    /// The client that watches no longer has the hold it held under the
     /// token.
-    Lost(LeaseToken),
-    /// A worker, or another client through this worker, holds the lease
+    Lost(HoldToken),
+    /// A worker, or another client through this worker, has the hold
     /// under the token.
     Holder {
         /// The worker.
         worker: WorkerId,
         /// The token.
-        token: LeaseToken,
+        token: HoldToken,
     },
 }
 
@@ -1405,9 +1404,9 @@ pub(crate) const META_NODE: &str = "node";
 /// The member metadata key of a worker's health.
 pub(crate) const META_HEALTH: &str = "health";
 /// The prefix of the membership metadata keys that hold the voter set a
-/// worker is pinned to, per lease: `lease.<name>`, worker ids separated by
+/// worker is pinned to, per hold: `hold.<name>`, worker ids separated by
 /// spaces.
-pub(crate) const META_LEASE: &str = "lease.";
+pub(crate) const META_HOLD: &str = "hold.";
 
 /// The membership metadata key of a worker's peer ID, in its text form.
 pub(crate) const META_PEER: &str = "peer";
@@ -1704,16 +1703,16 @@ mod tests {
                 },
             },
         }));
-        round_trip(Frame::Lease(LeaseFrame {
+        round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
-            message: LeaseMessage::Request {
+            message: HoldMessage::Request {
                 voters: vec![1, 2, 3],
-                request: LeaseRequest::Release {
-                    round: LeaseRound {
+                request: HoldRequest::Release {
+                    round: HoldRound {
                         incarnation: 7,
                         seq: 2,
                     },
-                    token: LeaseToken {
+                    token: HoldToken {
                         epoch: 1,
                         sequence: 4,
                     },
@@ -1721,100 +1720,130 @@ mod tests {
                 },
             },
         }));
-        round_trip(Frame::Lease(LeaseFrame {
+        round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
-            message: LeaseMessage::Reply(LeaseReply::Refused {
-                round: LeaseRound {
+            message: HoldMessage::Request {
+                voters: vec![1, 2, 3],
+                request: HoldRequest::Confirm {
+                    round: HoldRound {
+                        incarnation: 7,
+                        seq: 4,
+                    },
+                    token: HoldToken {
+                        epoch: 5,
+                        sequence: 0,
+                    },
+                    version: 3,
+                },
+            },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            message: HoldMessage::Holder {
+                token: HoldToken {
+                    epoch: 5,
+                    sequence: 0,
+                },
+                holding: true,
+            },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            message: HoldMessage::Reply(HoldReply::Refused {
+                round: HoldRound {
                     incarnation: 7,
                     seq: 3,
                 },
-                refusal: LeaseRefusal::Held { holder: 3 },
-                highest: LeaseToken::default(),
+                refusal: HoldRefusal::Held { holder: 3 },
+                highest: HoldToken::default(),
             }),
         }));
-        round_trip(Frame::Lease(LeaseFrame {
+        round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
-            message: LeaseMessage::Peer {
+            message: HoldMessage::Peer {
                 voters: vec![1, 2, 3],
-                message: LeasePeer::Back {
+                message: HoldPeer::Back {
                     rank: 0,
                     version: 0,
                 },
             },
         }));
-        round_trip(Frame::LocalLease(LocalLease {
+        round_trip(Frame::LocalHold(LocalHold {
             id: 1,
             name: "leader".into(),
-            op: LocalLeaseOp::Acquire { wait_ms: 30_000 },
+            op: LocalHoldOp::Acquire,
         }));
-        round_trip(Frame::LocalLease(LocalLease {
+        round_trip(Frame::LocalHold(LocalHold {
+            id: 6,
+            name: "leader".into(),
+            op: LocalHoldOp::Confirm,
+        }));
+        round_trip(Frame::LocalHold(LocalHold {
             id: 2,
             name: "leader".into(),
-            op: LocalLeaseOp::Handover { to: 7 },
+            op: LocalHoldOp::Handover { to: 7 },
         }));
-        round_trip(Frame::LocalLeaseReply(LocalLeaseReply {
+        round_trip(Frame::LocalHoldReply(LocalHoldReply {
             id: 1,
-            result: Ok(LocalLeaseAnswer::Held {
-                token: LeaseToken {
+            result: Ok(LocalHoldAnswer::Held {
+                token: HoldToken {
                     epoch: 2,
-                    sequence: 1,
+                    sequence: 0,
                 },
-                remaining_us: 1_800_000,
             }),
         }));
-        round_trip(Frame::LocalLeaseReply(LocalLeaseReply {
+        round_trip(Frame::LocalHoldReply(LocalHoldReply {
             id: 3,
-            result: Ok(LocalLeaseAnswer::Refused(LeaseRefusal::Held { holder: 4 })),
+            result: Ok(LocalHoldAnswer::Refused(HoldRefusal::Held { holder: 4 })),
         }));
-        round_trip(Frame::LocalLeaseReply(LocalLeaseReply {
+        round_trip(Frame::LocalHoldReply(LocalHoldReply {
             id: 4,
-            result: Ok(LocalLeaseAnswer::Holder(Some(LocalLeaseHolder {
+            result: Ok(LocalHoldAnswer::Holder(Some(LocalHolder {
                 worker: 4,
-                token: LeaseToken::default(),
+                token: HoldToken::default(),
                 yours: false,
             }))),
         }));
-        round_trip(Frame::LocalLeaseEvent(LocalLeaseEvent {
+        round_trip(Frame::LocalHoldEvent(LocalHoldEvent {
             id: 5,
             name: "leader".into(),
-            event: LocalLeaseNews::Holder {
+            event: LocalHoldNews::Holder {
                 worker: 4,
-                token: LeaseToken::default(),
+                token: HoldToken::default(),
             },
         }));
         assert!(decode(b"\xff").is_err());
     }
 
     #[test]
-    fn local_lease_frames_have_the_documented_form() {
+    fn local_hold_frames_have_the_documented_form() {
         use ciborium::cbor;
         // protocol.md, section 9.5.1.
-        let frame = Frame::LocalLease(LocalLease {
+        let frame = Frame::LocalHold(LocalHold {
             id: 1,
             name: "leader".into(),
-            op: LocalLeaseOp::Held,
+            op: LocalHoldOp::Held,
         });
         let mut expected = Vec::new();
         ciborium::into_writer(
-            &cbor!({"local-lease" => {"id" => 1, "name" => "leader", "op" => "held"}}).unwrap(),
+            &cbor!({"local-hold" => {"id" => 1, "name" => "leader", "op" => "held"}}).unwrap(),
             &mut expected,
         )
         .unwrap();
         assert_eq!(encode(&frame).unwrap().as_ref(), expected.as_slice());
-        let frame = Frame::LocalLeaseReply(LocalLeaseReply {
+        let frame = Frame::LocalHoldReply(LocalHoldReply {
             id: 1,
-            result: Ok(LocalLeaseAnswer::Held {
-                token: LeaseToken {
+            result: Ok(LocalHoldAnswer::Held {
+                token: HoldToken {
                     epoch: 2,
-                    sequence: 1,
+                    sequence: 0,
                 },
-                remaining_us: 5,
             }),
         });
         let mut expected = Vec::new();
         ciborium::into_writer(
-            &cbor!({"local-lease-reply" => {"id" => 1, "result" => {"Ok" => {"held" => {
-                "token" => {"epoch" => 2, "sequence" => 1}, "remaining-us" => 5}}}}})
+            &cbor!({"local-hold-reply" => {"id" => 1, "result" => {"Ok" => {"held" => {
+                "token" => {"epoch" => 2, "sequence" => 0}}}}}})
             .unwrap(),
             &mut expected,
         )

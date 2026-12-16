@@ -1,36 +1,46 @@
-//! A seeded simulation bus over the real lease, register and epoch counter
+//! A seeded simulation bus over the real hold, register and epoch counter
 //! state machines.
 //!
 //! One seed drives everything: the order of events, every delay, loss and
-//! duplicate, partitions, crashes, process pauses and clock rates. There
-//! are no threads, sockets or clocks; the bus keeps a queue of events in
-//! true time (microseconds) and hands each to a state machine.
+//! duplicate, partitions, crashes, process pauses, the pace of every
+//! member's rounds and membership's verdicts. There are no threads, sockets
+//! or clocks; the bus keeps a queue of events in true time (microseconds)
+//! and hands each to a state machine. No member reads true time.
 //!
 //! # Members
 //!
-//! - **Servers** (`1..=servers`) each run a [`LeaseVoter`], a
+//! - **Servers** (`1..=servers`) each run a [`HoldVoter`], a
 //!   [`RegisterReplica`] and an [`EpochReplica`]. The voter keeps its
 //!   [`VoterDurable`] across crashes and the register replica everything;
 //!   the epoch replica keeps its [`EpochDurable`], or loses it in some
 //!   crashes and recovers ([`Recovery`]) when it restarts. Only one server
 //!   at a time is without its epoch state.
-//! - **Clients** (`101..`) each run a [`LeaseCandidate`], a
+//! - **Clients** (`101..`) each run a [`HoldCandidate`], a
 //!   [`RegisterClient`] that reads and writes one register, and an
 //!   [`EpochClient`] that reads, increments and compares-and-sets one epoch
 //!   counter, one operation of each at a time. A client that holds the
-//!   lease sends effects to the sink. Its incarnation is its clock's boot.
-//! - **The sink** (`0`) is a [`SinkFence`] outside the group.
+//!   hold sends effects to the sink. Its incarnation counts its boots.
+//! - **The sink** (`0`) is a [`SinkFence`] outside the group. It answers a
+//!   refused effect with the newest token it has taken, which stops a
+//!   holder that a newer epoch superseded.
 //!
 //! # Faults
 //!
 //! Messages are lost, duplicated, delayed and so reordered. Partitions cut
 //! a group of members off from the rest, in both directions or in one.
-//! Members crash and restart; a restart is a new boot of a clock with a new
-//! offset and rate, within `±rho` of real time. Members pause: their clock
-//! runs on, but they handle nothing until the pause ends. A server loses
-//! its epoch and register state in some crashes, and recovers both from
-//! the others before it answers. A server's store fails now and then: the
-//! replica keeps its state as it was and sends no reply.
+//! Members crash and restart in a new incarnation. Members pause: they
+//! handle nothing until the pause ends. Each client runs its hold rounds
+//! at its own pace, which changes at random over a wide range. A server
+//! loses its epoch and register state in some crashes, and recovers both
+//! from the others before it answers. A server's store fails now and then:
+//! the replica keeps its state as it was and sends no reply.
+//!
+//! Membership's verdicts come from an oracle. A voter learns a client's
+//! current incarnation from each message the client sends it, as from the
+//! link's handshake, and that a crashed client is dead some time after the
+//! crash. During the fault phase the oracle is also wrong: it tells a voter
+//! that a live client is dead (and takes it back later), and tells a client
+//! that it is suspected.
 //!
 //! # Isolation mode
 //!
@@ -44,18 +54,24 @@
 //! After the fault phase, the bus picks a core: a majority of the servers,
 //! and every client. Crashed core members restart, partitions and pauses
 //! end, and the core's links stop losing messages; servers outside the
-//! core stay crashed. Some client must then hold the lease within a bound,
-//! a tenure that starts after healing must not end unless its holder gives
-//! the lease up, and every register operation must complete, or end in a
-//! conflict. So must every epoch counter operation. Both hold unless a
-//! server of the core is still without its state and too few others are in
-//! the core for it to recover.
+//! core stay crashed. Every voter of the core learns the truth about every
+//! client, the oracle is right from then on, and the clients' paces stay
+//! within a factor of two of each other. Some client must then hold the
+//! hold within a bound, a tenure that starts after healing must not end
+//! unless its holder gives the hold up, and every register operation must
+//! complete, or end in a conflict. So must every epoch counter operation.
+//! Both hold unless a server of the core is still without its state and
+//! too few others are in the core for it to recover.
 //!
 //! # Checks
 //!
-//! In true time, which no member reads: no two tenures overlap, tokens grow
-//! from tenure to tenure, every effect is sent inside its sender's tenure,
-//! and the sink never takes a token older than one it took. The register's
+//! Each epoch is acquired by one client at most; a tenure's epoch is newer
+//! than that of every tenure acquired before its holder started the
+//! attempt; every effect is sent inside its sender's tenure; and the sink
+//! never takes a token older than one it took. How long tenures overlap in
+//! true time (a holder that has not yet learned of a newer epoch) is
+//! measured and reported, never checked: the sink's fence is what stops
+//! that holder's effects. The register's
 //! history must be linearizable ([`crate::linearizable`]), and the epoch
 //! counter's history must keep the counter's laws
 //! ([`check_epochs`](crate::linearizable::check_epochs)); a recovered epoch
@@ -75,9 +91,9 @@ use noxerve_replication::epoch::{
     Epoch, EpochClient, EpochDurable, EpochOp, EpochOutcome, EpochReplica, EpochReply,
     EpochRequest, Recovery,
 };
-use noxerve_replication::lease::{
-    BootId, Instant, LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter,
-    Output, PeerMessage, SinkFence, StopReason, VoterDurable,
+use noxerve_replication::hold::{
+    HoldCandidate, HoldConfig, HoldEvent, HoldReply, HoldRequest, HoldVoter, Output, PeerMessage,
+    SinkFence, SinkRefusal, StopReason, Verdict, VoterDurable,
 };
 use noxerve_replication::register::{
     self, Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply,
@@ -120,20 +136,26 @@ impl Rng {
 /// The parameters of a run. Times are microseconds of true time.
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
-    /// Servers: lease voters and register replicas.
+    /// Servers: hold voters and register replicas.
     pub servers: usize,
-    /// Clients: lease candidates and register clients.
+    /// Clients: hold candidates and register clients.
     pub clients: usize,
     /// Length of the fault phase.
     pub faults: u64,
     /// Length of the liveness phase after it; 0 for none.
     pub settle: u64,
-    /// The lease, and the holder's margin.
-    pub lease: u64,
-    /// The holder's margin.
-    pub margin: u64,
-    /// Clock-rate error bound, in parts per million.
-    pub rho: u64,
+    /// The time between a client's hold rounds during the fault phase:
+    /// each client's pace changes at random within this range.
+    pub pace: (u64, u64),
+    /// The time between a client's hold rounds once healed.
+    pub pace_settled: (u64, u64),
+    /// Mean time between changes of some client's pace.
+    pub pace_every: u64,
+    /// Mean time between wrong verdicts during the fault phase.
+    pub verdict_every: u64,
+    /// How long membership takes to declare a crashed member dead, or to
+    /// take back a wrong verdict.
+    pub detect: (u64, u64),
     /// Message loss, per mille.
     pub loss: u64,
     /// Message duplication, per mille.
@@ -156,7 +178,7 @@ pub struct Params {
     pub pause_every: u64,
     /// How long a pause lasts.
     pub pause: (u64, u64),
-    /// After healing, some client must hold the lease within this time.
+    /// After healing, some client must have the hold within this time.
     pub progress: u64,
     /// Register stores that fail, per mille of the requests that change a
     /// replica.
@@ -170,15 +192,18 @@ pub struct Params {
 
 impl Params {
     /// The parameters checked on every change: 3 servers, 3 clients, 20 s of
-    /// faults and 10 s to settle, a lease of 1 s.
+    /// faults and 10 s to settle; hold rounds every 5 to 200 ms during the
+    /// faults, every 40 to 80 ms once healed.
     pub const DEFAULT: Params = Params {
         servers: 3,
         clients: 3,
         faults: 20_000_000,
         settle: 10_000_000,
-        lease: 1_000_000,
-        margin: 50_000,
-        rho: 20_000,
+        pace: (5_000, 200_000),
+        pace_settled: (40_000, 80_000),
+        pace_every: 1_000_000,
+        verdict_every: 1_500_000,
+        detect: (100_000, 1_500_000),
         loss: 50,
         duplicate: 20,
         delay: (200, 5_000),
@@ -226,32 +251,10 @@ fn client_id(i: usize) -> WorkerId {
     101 + i as WorkerId
 }
 
-/// A clock of one boot: `local = offset + (real − start) × rate / 10⁶`.
-#[derive(Clone, Copy, Debug)]
-struct Clock {
-    boot: BootId,
-    start: u64,
-    offset: u64,
-    rate: u64,
-}
-
-impl Clock {
-    fn local(&self, real: u64) -> Instant {
-        let elapsed = u128::from(real - self.start) * u128::from(self.rate) / 1_000_000;
-        Instant::new(self.boot, self.offset + elapsed as u64)
-    }
-
-    /// The first real time at which the clock reads `at` or more.
-    fn real(&self, at: u64) -> u64 {
-        let d = u128::from(at.saturating_sub(self.offset)) * 1_000_000;
-        self.start + d.div_ceil(u128::from(self.rate)) as u64
-    }
-}
-
 #[derive(Clone, Debug)]
 enum Msg {
-    Lease(LeaseRequest),
-    LeaseReply(LeaseReply),
+    Hold(HoldRequest),
+    HoldReply(HoldReply),
     Peer(PeerMessage),
     Register(Request<u64>),
     RegisterReply(Reply<u64>),
@@ -259,6 +262,8 @@ enum Msg {
     EpochReply(EpochReply),
     /// An effect of a holder: its token and the effect's id.
     Effect(Stamp, (WorkerId, u64)),
+    /// The sink refused an effect: the newest token it has taken.
+    Fenced(Stamp),
 }
 
 #[derive(Clone, Debug)]
@@ -269,7 +274,20 @@ enum Ev {
         msg: Msg,
     },
     Wake(WorkerId),
+    /// A client's next hold round.
+    Round(WorkerId),
     EpochWake(WorkerId),
+    /// Membership's verdict on a client's lifetime `boot` reaches a server.
+    Verdict {
+        server: WorkerId,
+        client: WorkerId,
+        boot: u64,
+        verdict: Verdict,
+    },
+    /// The oracle is wrong once.
+    WrongVerdict,
+    /// A client's pace changes.
+    Pace,
     Crash,
     Restart(WorkerId),
     Partition,
@@ -279,7 +297,12 @@ enum Ev {
 }
 
 struct Client {
-    candidate: LeaseCandidate,
+    candidate: HoldCandidate,
+    /// An attempt is under way, when it started, and the newest epoch
+    /// acquired by anyone then.
+    attempting: bool,
+    asked: u64,
+    floor: Option<Stamp>,
     register: RegisterClient,
     /// The operation in flight, its index in the history, and when it was
     /// last sent.
@@ -301,7 +324,12 @@ struct Client {
 }
 
 struct Node {
-    clock: Clock,
+    /// Counts the member's boots: its incarnation.
+    boot: u64,
+    /// The time between its hold rounds.
+    pace: u64,
+    /// The pending hold round, if any.
+    round: Option<u64>,
     up: bool,
     /// Never restarts: a server outside the core after healing.
     gone: bool,
@@ -309,7 +337,7 @@ struct Node {
     /// The pending wake-up, if any.
     wake: Option<u64>,
     /// A server's voter while it is up, and what the voter stored.
-    voter: Option<LeaseVoter>,
+    voter: Option<HoldVoter>,
     durable: VoterDurable,
     /// A server's replica: all of it is stored, unless the server loses
     /// its state.
@@ -335,35 +363,44 @@ struct Node {
 struct Tenure {
     holder: WorkerId,
     token: Stamp,
+    /// When the holder started the attempt, and when it acquired.
+    asked: u64,
     start: u64,
-    clock: Clock,
-    deadline: u64,
     /// When the holder stopped, crashed, or the run ended.
     stopped: Option<u64>,
-    /// The holder released the lease or handed it over.
-    planned: bool,
-    /// The holder stopped at once on a voter's refusal, not at its
-    /// deadline.
-    refused: bool,
+    /// Why it stopped; `None` if it crashed or the run ended.
+    reason: Option<StopReason>,
 }
 
 impl Tenure {
     fn end(&self) -> u64 {
-        let by_deadline = self.clock.real(self.deadline);
-        self.stopped.map_or(by_deadline, |s| s.min(by_deadline))
+        self.stopped.unwrap_or(u64::MAX)
+    }
+
+    /// The holder released the hold or handed it over.
+    fn planned(&self) -> bool {
+        matches!(
+            self.reason,
+            Some(StopReason::Released | StopReason::HandingOver { .. })
+        )
     }
 }
 
 /// What a run measured.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
-    /// Tenures of the lease.
+    /// Tenures of the hold.
     pub tenures: usize,
-    /// Share of the run the lease was held.
+    /// Share of the run in which some client had the hold.
     pub held: f64,
-    /// Share of the liveness phase, from the first tenure in it, the lease
+    /// Share of the liveness phase, from the first tenure in it, the hold
     /// was held.
     pub held_settled: f64,
+    /// The longest time two holders held at once in true time, each in its
+    /// own eyes, and the sum of all such times: a measure, not a check.
+    pub overlap: (u64, u64),
+    /// Effects the sink refused as older than the newest it took.
+    pub fenced: u64,
     /// Register operations completed, and in the history.
     pub ops: (usize, usize),
     /// Epoch counter operations completed, and in the history.
@@ -392,8 +429,7 @@ pub struct Bus {
     steps: u64,
     queue: BTreeMap<(u64, u64), Ev>,
     nodes: BTreeMap<WorkerId, Node>,
-    lease: LeaseConfig,
-    next_boot: BootId,
+    hold: HoldConfig,
     version: u64,
     /// The members on one side of the partition, and whether it is cut in
     /// one direction only (from them to the others).
@@ -401,6 +437,8 @@ pub struct Bus {
     healed: Option<u64>,
     sink: SinkFence<(WorkerId, u64)>,
     sink_newest: Option<Stamp>,
+    /// The newest epoch any client acquired.
+    acquired: Option<Stamp>,
     tenures: Vec<Tenure>,
     open: BTreeMap<WorkerId, usize>,
     acts: Vec<(u64, WorkerId, Stamp)>,
@@ -426,10 +464,10 @@ impl Bus {
     /// A run of `p` from `seed`, keeping its event log if `log`.
     pub fn new(p: Params, seed: u64, log: bool) -> Self {
         let servers: Vec<WorkerId> = (1..=p.servers as WorkerId).collect();
-        let lease = LeaseConfig::new(servers.clone(), p.lease, p.margin)
-            .and_then(|c| c.with_step(p.lease / 50).with_renew_every(p.lease / 4))
-            .map(|c| c.with_retry(p.lease / 30).with_resend(p.lease / 20))
-            .expect("valid lease timing");
+        let hold = HoldConfig::new(servers.clone())
+            .map(|c| c.with_step(2).with_retry(4).with_resend(2).with_attempt(10))
+            .and_then(|c| c.with_confirm(5, 40))
+            .expect("valid hold rounds");
         let register = RegisterConfig::majority(servers.clone()).expect("servers");
         let mut bus = Self {
             p,
@@ -441,13 +479,13 @@ impl Bus {
             steps: 0,
             queue: BTreeMap::new(),
             nodes: BTreeMap::new(),
-            lease,
-            next_boot: 1,
+            hold,
             version: 0,
             partition: None,
             healed: None,
             sink: SinkFence::new(),
             sink_newest: None,
+            acquired: None,
             tenures: Vec::new(),
             open: BTreeMap::new(),
             acts: Vec::new(),
@@ -466,9 +504,11 @@ impl Bus {
         };
         let clients = (0..p.clients).map(client_id);
         for id in servers.into_iter().chain(clients) {
-            let clock = bus.new_clock();
+            let pace = bus.rng.range(p.pace.0, p.pace.1);
             let node = Node {
-                clock,
+                boot: 1,
+                pace,
+                round: None,
                 up: true,
                 gone: false,
                 paused_until: 0,
@@ -498,6 +538,10 @@ impl Bus {
             let t = bus.rng.range(0, 2 * p.pause_every);
             bus.at(t, Ev::Pause);
         }
+        let t = bus.rng.range(0, 2 * p.pace_every);
+        bus.at(t, Ev::Pace);
+        let t = bus.rng.range(0, 2 * p.verdict_every);
+        bus.at(t, Ev::WrongVerdict);
         if p.settle > 0 {
             bus.at(p.faults, Ev::Heal);
         }
@@ -507,19 +551,6 @@ impl Bus {
     fn log(&mut self, line: std::fmt::Arguments) {
         if let Some(log) = &mut self.report.log {
             let _ = writeln!(log, "{} {line}", self.now);
-        }
-    }
-
-    fn new_clock(&mut self) -> Clock {
-        let boot = self.next_boot;
-        self.next_boot += 1;
-        Clock {
-            boot,
-            start: self.now,
-            offset: self.rng.range(0, 1 << 40),
-            rate: self
-                .rng
-                .range(1_000_000 - self.p.rho, 1_000_000 + self.p.rho),
         }
     }
 
@@ -533,16 +564,12 @@ impl Bus {
         self.steps
     }
 
-    fn local(&self, id: WorkerId) -> Instant {
-        self.nodes[&id].clock.local(self.now)
-    }
-
     fn is_client(id: WorkerId) -> bool {
         id > 100
     }
 
     fn servers(&self) -> Vec<WorkerId> {
-        self.lease.voters().to_vec()
+        self.hold.voters().to_vec()
     }
 
     fn members(&self) -> Vec<WorkerId> {
@@ -553,17 +580,19 @@ impl Bus {
         from[self.rng.next_u64() as usize % from.len()]
     }
 
-    /// Starts a member's process on its current clock.
+    /// Starts a member's process in its current incarnation.
     fn start(&mut self, id: WorkerId, register: &RegisterConfig) {
-        let now = self.local(id);
-        let (lease, config) = (self.p.lease, self.lease.clone());
+        let config = self.hold.clone();
         let rank = (id as usize).saturating_sub(101) as u32;
-        let boot = self.nodes[&id].clock.boot;
+        let boot = self.nodes[&id].boot;
         let node = self.nodes.get_mut(&id).unwrap();
         node.up = true;
         if Self::is_client(id) {
             node.client = Some(Client {
-                candidate: LeaseCandidate::new(id, config, rank, 1, now),
+                candidate: HoldCandidate::new(id, boot, config, rank),
+                attempting: false,
+                asked: 0,
+                floor: None,
                 register: RegisterClient::new(id, boot, register.clone(), 1),
                 op: None,
                 next_op: self.now,
@@ -575,14 +604,31 @@ impl Bus {
                 epoch_seen: Epoch::ZERO,
             });
             self.wake(id, self.now);
+            self.next_round(id);
             self.epoch_wake(id, self.now);
             return;
         }
-        if self.now == 0 {
-            node.voter = Some(LeaseVoter::new(lease, now));
-        } else {
-            node.voter = Some(LeaseVoter::recover(lease, node.durable, now));
+        node.voter = Some(HoldVoter::from_durable(node.durable));
+        // Membership tells the restarted server which clients are dead.
+        let down: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|&(&c, n)| Self::is_client(c) && !n.up)
+            .map(|(&c, n)| (c, n.boot))
+            .collect();
+        for (client, boot) in down {
+            let t = self.now + self.rng.range(self.p.detect.0, self.p.detect.1);
+            self.at(
+                t,
+                Ev::Verdict {
+                    server: id,
+                    client,
+                    boot,
+                    verdict: Verdict::Dead,
+                },
+            );
         }
+        let node = self.nodes.get_mut(&id).unwrap();
         if node.register_lost {
             node.replica = RegisterReplica::recovering(boot);
             let (rec, out) = register::Recovery::start(id, boot, register.clone(), 1);
@@ -648,6 +694,23 @@ impl Bus {
         }
     }
 
+    /// Schedules a client's next hold round, one pace from now.
+    fn next_round(&mut self, id: WorkerId) {
+        let node = self.nodes.get_mut(&id).unwrap();
+        let t = self.now + node.pace;
+        node.round = Some(t);
+        self.at(t, Ev::Round(id));
+    }
+
+    /// A client's hold round.
+    fn on_round(&mut self, id: WorkerId) {
+        let Some(c) = self.client(id) else { return };
+        let out = c.candidate.tick();
+        self.outputs(id, out);
+        self.next_round(id);
+        self.wake_client(id);
+    }
+
     fn cut(&self, from: WorkerId, to: WorkerId) -> bool {
         let Some((side, one_way)) = &self.partition else {
             return false;
@@ -701,52 +764,66 @@ impl Bus {
     fn outputs(&mut self, id: WorkerId, out: Vec<Output>) {
         for o in out {
             match o {
-                Output::Request(v, r) => self.send(id, v, Msg::Lease(r)),
+                Output::Request(v, r) => self.send(id, v, Msg::Hold(r)),
                 Output::Peer(to, m) => self.send(id, to, Msg::Peer(m)),
                 Output::Event(e) => self.event(id, e),
             }
         }
+        let (acquired, now) = (self.acquired, self.now);
+        let Some(c) = self.client(id) else { return };
+        let attempting = c.candidate.is_attempting();
+        if attempting && !c.attempting {
+            c.floor = acquired;
+            c.asked = now;
+        }
+        c.attempting = attempting;
     }
 
-    fn event(&mut self, id: WorkerId, e: LeaseEvent) {
+    fn event(&mut self, id: WorkerId, e: HoldEvent) {
         self.log(format_args!("{id} {e:?}"));
         match e {
-            LeaseEvent::Acquired { token, deadline } => {
+            HoldEvent::Acquired { token } => {
                 if self.open.contains_key(&id) {
                     self.errors.push(format!("{id} acquired while holding"));
                 }
-                let clock = self.nodes[&id].clock;
+                if let Some(t) = self.tenures.iter().find(|t| t.token == token) {
+                    self.errors.push(format!(
+                        "{id} acquired {token:?}, which {} acquired before",
+                        t.holder
+                    ));
+                }
+                let now = self.now;
+                let (floor, asked) = self.client(id).map_or((None, now), |c| (c.floor, c.asked));
+                if let Some(floor) = floor.filter(|&f| token <= f) {
+                    self.errors.push(format!(
+                        "{id} acquired {token:?}, not newer than {floor:?} acquired before its attempt"
+                    ));
+                }
+                self.acquired = self.acquired.max(Some(token));
                 self.open.insert(id, self.tenures.len());
                 self.tenures.push(Tenure {
                     holder: id,
                     token,
+                    asked,
                     start: self.now,
-                    clock,
-                    deadline: deadline.at,
                     stopped: None,
-                    planned: false,
-                    refused: false,
+                    reason: None,
                 });
             }
-            LeaseEvent::Renewed { token, deadline } => {
-                if let Some(&i) = self.open.get(&id) {
-                    if self.tenures[i].token != token {
-                        self.errors.push(format!("{id} renewed another token"));
-                    }
-                    self.tenures[i].deadline = deadline.at;
+            HoldEvent::Confirmed { token } => {
+                if let Some(&i) = self.open.get(&id)
+                    && self.tenures[i].token != token
+                {
+                    self.errors.push(format!("{id} confirmed another token"));
                 }
             }
-            LeaseEvent::Stopped { reason, .. } => {
+            HoldEvent::Stopped { reason, .. } => {
                 if let Some(i) = self.open.remove(&id) {
                     self.tenures[i].stopped = Some(self.now);
-                    self.tenures[i].planned = matches!(
-                        reason,
-                        StopReason::Released | StopReason::HandingOver { .. }
-                    );
-                    self.tenures[i].refused = reason == StopReason::Behind;
+                    self.tenures[i].reason = Some(reason);
                 }
             }
-            LeaseEvent::HandedOver { .. } => {}
+            HoldEvent::HandedOver { .. } | HoldEvent::Released { .. } => {}
         }
     }
 
@@ -784,6 +861,96 @@ impl Bus {
                     return;
                 }
                 self.on_wake(id);
+            }
+            Ev::Round(id) => {
+                let node = self.nodes.get_mut(&id).unwrap();
+                if node.round != Some(self.now) {
+                    return;
+                }
+                node.round = None;
+                if !node.up {
+                    return;
+                }
+                if node.paused_until > self.now {
+                    let t = node.paused_until;
+                    node.round = Some(t);
+                    self.at(t, Ev::Round(id));
+                    return;
+                }
+                self.on_round(id);
+            }
+            Ev::Verdict {
+                server,
+                client,
+                boot,
+                verdict,
+            } => {
+                // Only a verdict on the client's current lifetime, and only
+                // a true one: dead while it is down, alive while it is up.
+                let c = &self.nodes[&client];
+                if c.boot != boot || c.up != (verdict == Verdict::Alive) {
+                    return;
+                }
+                self.log(format_args!(
+                    "verdict {client}@{boot} {verdict:?} at {server}"
+                ));
+                if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
+                    v.verdict(client, verdict);
+                }
+            }
+            Ev::WrongVerdict => {
+                if self.healed.is_some() {
+                    return;
+                }
+                let t = self.now + self.rng.range(1, 2 * self.p.verdict_every);
+                self.at(t, Ev::WrongVerdict);
+                let clients: Vec<_> = self
+                    .members()
+                    .into_iter()
+                    .filter(|&c| Self::is_client(c) && self.nodes[&c].up)
+                    .collect();
+                if clients.is_empty() {
+                    return;
+                }
+                let client = self.pick(&clients);
+                if self.rng.chance(500) {
+                    // A false accusation, taken back later.
+                    let servers = self.servers();
+                    let server = self.pick(&servers);
+                    let boot = self.nodes[&client].boot;
+                    self.log(format_args!("accuse {client}@{boot} at {server}"));
+                    if let Some(v) = self.nodes.get_mut(&server).unwrap().voter.as_mut() {
+                        v.verdict(client, Verdict::Dead);
+                    }
+                    let t = self.now + self.rng.range(self.p.detect.0, self.p.detect.1);
+                    self.at(
+                        t,
+                        Ev::Verdict {
+                            server,
+                            client,
+                            boot,
+                            verdict: Verdict::Alive,
+                        },
+                    );
+                } else if self.nodes[&client].paused_until <= self.now {
+                    self.log(format_args!("suspect {client}"));
+                    let c = self.client(client).unwrap();
+                    let out = c.candidate.suspected();
+                    self.outputs(client, out);
+                    self.wake_client(client);
+                }
+            }
+            Ev::Pace => {
+                if self.healed.is_some() {
+                    return;
+                }
+                let t = self.now + self.rng.range(1, 2 * self.p.pace_every);
+                self.at(t, Ev::Pace);
+                let members = self.members();
+                let id = self.pick(&members);
+                let pace = self.rng.range(self.p.pace.0, self.p.pace.1);
+                self.log(format_args!("pace {id} {pace}"));
+                self.nodes.get_mut(&id).unwrap().pace = pace;
             }
             Ev::EpochWake(id) => {
                 let node = self.nodes.get_mut(&id).unwrap();
@@ -859,6 +1026,7 @@ impl Bus {
         }
         node.up = false;
         node.wake = None;
+        node.round = None;
         node.epoch_wake = None;
         node.paused_until = 0;
         node.voter = None;
@@ -891,6 +1059,23 @@ impl Bus {
         if let Some(i) = self.open.remove(&id) {
             self.tenures[i].stopped = Some(self.now);
         }
+        // Membership declares a crashed client dead, at each server in its
+        // own time.
+        if Self::is_client(id) {
+            let boot = self.nodes[&id].boot;
+            for server in self.servers() {
+                let t = self.now + self.rng.range(self.p.detect.0, self.p.detect.1);
+                self.at(
+                    t,
+                    Ev::Verdict {
+                        server,
+                        client: id,
+                        boot,
+                        verdict: Verdict::Dead,
+                    },
+                );
+            }
+        }
     }
 
     fn restart(&mut self, id: WorkerId) {
@@ -898,9 +1083,15 @@ impl Bus {
         if node.up || node.gone {
             return;
         }
-        let clock = self.new_clock();
-        self.nodes.get_mut(&id).unwrap().clock = clock;
-        self.log(format_args!("restart {id} boot {}", clock.boot));
+        let pace = match self.healed {
+            Some(_) => self.rng.range(self.p.pace_settled.0, self.p.pace_settled.1),
+            None => self.rng.range(self.p.pace.0, self.p.pace.1),
+        };
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.boot += 1;
+        node.pace = pace;
+        let boot = node.boot;
+        self.log(format_args!("restart {id} boot {boot}"));
         let register = RegisterConfig::majority(self.servers()).expect("servers");
         self.start(id, &register);
     }
@@ -909,7 +1100,7 @@ impl Bus {
     /// the core; the rest stay down.
     fn heal(&mut self) {
         let mut servers = self.servers();
-        let quorum = self.lease.quorum();
+        let quorum = self.hold.quorum();
         let size = self.rng.range(quorum as u64, servers.len() as u64) as usize;
         while servers.len() > size {
             let i = self.rng.next_u64() as usize % servers.len();
@@ -920,7 +1111,7 @@ impl Bus {
         self.log(format_args!("heal, core servers {servers:?}"));
         // A server of the core without its epoch state recovers from
         // `n + 1 − quorum` others of the core.
-        let n = self.lease.voters().len();
+        let n = self.hold.voters().len();
         let lost = servers
             .iter()
             .filter(|s| self.nodes[s].lost || self.nodes[s].register_lost)
@@ -935,33 +1126,67 @@ impl Bus {
                 self.restart(id);
             }
         }
+        // Paces within a factor of two, and membership right: every voter of
+        // the core knows every client alive, in its current lifetime.
+        let lifetimes: Vec<_> = self
+            .members()
+            .into_iter()
+            .filter(|&c| Self::is_client(c))
+            .map(|c| (c, self.nodes[&c].boot))
+            .collect();
+        for id in self.members() {
+            let pace = self.rng.range(self.p.pace_settled.0, self.p.pace_settled.1);
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.pace = pace;
+            if let Some(v) = node.voter.as_mut() {
+                for &(c, boot) in &lifetimes {
+                    v.verdict(c, Verdict::Alive);
+                    v.lifetime(c, boot);
+                }
+            }
+        }
     }
 
     fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg) {
         if let Msg::Effect(token, id) = msg {
-            let accepted = self.sink.accept(token, id).is_ok();
-            self.log(format_args!("sink {token:?} {id:?} {accepted}"));
-            if accepted {
-                if self.sink_newest.is_some_and(|n| token < n) {
-                    self.errors
-                        .push(format!("the sink took {token:?} after a newer token"));
+            let result = self.sink.accept(token, id);
+            self.log(format_args!("sink {token:?} {id:?} {result:?}"));
+            match result {
+                Ok(()) => {
+                    if self.sink_newest.is_some_and(|n| token < n) {
+                        self.errors
+                            .push(format!("the sink took {token:?} after a newer token"));
+                    }
+                    self.sink_newest = self.sink_newest.max(Some(token));
                 }
-                self.sink_newest = self.sink_newest.max(Some(token));
+                Err(SinkRefusal::Stale { newest }) => {
+                    self.report.fenced += 1;
+                    self.send(SINK, from, Msg::Fenced(newest));
+                }
+                Err(SinkRefusal::Duplicate) => {}
             }
             return;
         }
-        let now = self.local(to);
         let mutant = self.p.mutant;
+        // The link names the sender's lifetime.
+        let lifetime = self
+            .nodes
+            .get(&from)
+            .filter(|n| Self::is_client(from) && n.up)
+            .map(|n| n.boot);
         match msg {
-            Msg::Lease(r) => {
+            Msg::Hold(r) => {
                 let node = self.nodes.get_mut(&to).unwrap();
                 let Some(voter) = node.voter.as_mut() else {
                     return;
                 };
-                let reply = answer(mutant, voter, from, r, now);
+                if let Some(boot) = lifetime {
+                    voter.lifetime(from, boot);
+                }
+                let reply = answer(mutant, voter, from, &r);
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
-                self.send(to, from, Msg::LeaseReply(reply));
+                self.send(to, from, Msg::HoldReply(reply));
             }
             Msg::Register(r) => {
                 if let Request::Store { tag, value, .. } = &r {
@@ -983,15 +1208,21 @@ impl Bus {
                 }
                 self.send(to, from, Msg::RegisterReply(reply));
             }
-            Msg::LeaseReply(r) => {
+            Msg::HoldReply(r) => {
                 let Some(c) = self.client(to) else { return };
-                let out = c.candidate.handle(from, r, now);
+                let out = c.candidate.handle(from, r);
                 self.outputs(to, out);
                 self.wake_client(to);
             }
             Msg::Peer(m) => {
                 let Some(c) = self.client(to) else { return };
-                let out = c.candidate.handle_peer(from, m, now);
+                let out = c.candidate.handle_peer(from, m);
+                self.outputs(to, out);
+                self.wake_client(to);
+            }
+            Msg::Fenced(newest) => {
+                let Some(c) = self.client(to) else { return };
+                let out = c.candidate.observe(newest);
                 self.outputs(to, out);
                 self.wake_client(to);
             }
@@ -1203,28 +1434,27 @@ impl Bus {
         self.nodes.get_mut(&id)?.client.as_mut()
     }
 
-    /// Schedules a client's next wake-up from its timers.
+    /// Schedules a client's next wake-up for its register operation and
+    /// its effects.
     fn wake_client(&mut self, id: WorkerId) {
         let node = &self.nodes[&id];
         let Some(c) = &node.client else { return };
-        let lease = node.clock.real(c.candidate.next_wake().at);
         let register = match &c.op {
             Some((_, _, sent)) => sent + 100_000,
             None => c.next_op,
         };
-        let act = if c.candidate.holding(node.clock.local(self.now)).is_some() {
+        let act = if c.candidate.holding().is_some() {
             c.next_act
         } else {
             u64::MAX
         };
-        self.wake(id, lease.min(register).min(act));
+        self.wake(id, register.min(act));
     }
 
     fn on_wake(&mut self, id: WorkerId) {
         if !Self::is_client(id) {
             return;
         }
-        let now = self.local(id);
         let real = self.now;
         let healed = self.healed.is_some();
         let (version, chance) = (self.version, self.rng.next_u64() % 10_000);
@@ -1233,16 +1463,16 @@ impl Bus {
         let kind = self.rrng.next_u64() % 3;
         let index = self.history.len() as u64;
         let c = self.client(id).unwrap();
-        let mut out = c.candidate.tick(now);
+        let mut out = Vec::new();
         let mut effect = None;
-        if let Some(token) = c.candidate.holding(now)
+        if let Some(token) = c.candidate.holding()
             && real >= c.next_act
         {
             c.next_act = real + think;
             if !healed && chance < 20 && pick != id {
-                out.extend(c.candidate.hand_over(pick, now));
+                out.extend(c.candidate.hand_over(pick));
             } else if !healed && chance < 30 {
-                out.extend(c.candidate.release(now));
+                out.extend(c.candidate.release());
             } else {
                 effect = Some(token);
                 if chance < 500 {
@@ -1353,26 +1583,19 @@ impl Bus {
             .copied()
             .collect();
         tenures.sort_by_key(|t| t.start);
-        for pair in tenures.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if a.end() > b.start {
-                return Err(format!(
-                    "overlap: {} held {:?} until {}, {} holds {:?} from {}",
-                    a.holder,
-                    a.token,
-                    a.end(),
-                    b.holder,
-                    b.token,
-                    b.start
-                ));
-            }
-            if a.token >= b.token {
-                return Err(format!(
-                    "token went from {:?} ({}) to {:?} ({})",
-                    a.token, a.holder, b.token, b.holder
-                ));
+        // How long holders overlapped in true time: measured, not checked.
+        let (mut max, mut total) = (0, 0);
+        for (i, a) in tenures.iter().enumerate() {
+            for b in &tenures[i + 1..] {
+                if b.start >= a.end() {
+                    continue;
+                }
+                let o = a.end().min(b.end()) - b.start;
+                max = max.max(o);
+                total += o;
             }
         }
+        self.report.overlap = (max, total);
         for &(t, who, token) in &self.acts {
             let inside = self.tenures.iter().any(|x| {
                 x.holder == who
@@ -1411,22 +1634,22 @@ impl Bus {
                     ));
                 }
             }
-            // A tenure that starts once healed ends only when its holder
-            // gives the lease up, or with the run. Voters restarted at
-            // healing refuse for a lease period, so a tenure that starts in
-            // the first two may still run out, but no voter refuses it.
-            let settled = healed + 2 * self.p.lease;
-            let lost = |t: &&Tenure| t.start >= healed && !t.planned && t.end() < end;
+            // A tenure asked for once healed ends only when its holder gives
+            // the hold up, or with the run: no holder is superseded,
+            // suspected or left unconfirmed once membership is right. (A
+            // grant asked for before may complete after healing under an
+            // epoch already superseded, or with a majority that healing
+            // left out; its holder stops, and asks again.)
             if let Some(t) = tenures
                 .iter()
-                .filter(lost)
-                .find(|t| t.refused || t.start >= settled)
+                .find(|t| t.asked >= healed && !t.planned() && t.end() < end)
             {
                 return Err(format!(
-                    "liveness: {} lost the lease {:?} at {} after healing at {healed}",
+                    "liveness: {} lost the hold {:?} at {} after healing at {healed}: {:?}",
                     t.holder,
                     t.token,
-                    t.end()
+                    t.end(),
+                    t.reason
                 ));
             }
             // Every operation of a live client completes within 2 s.

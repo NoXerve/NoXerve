@@ -46,9 +46,6 @@ pub type WorkerId = u64;
 #[derive(Clone, PartialEq, Eq)]
 pub struct GroupSalt([u8; 32]);
 
-/// The same type as [`GroupSalt`], under the name the lease code still uses.
-pub type ClusterSalt = GroupSalt;
-
 impl GroupSalt {
     /// Derives a salt from arbitrary seed material.
     pub fn derive(seed_material: &[u8]) -> Self {
@@ -76,7 +73,7 @@ impl GroupSalt {
 
 impl std::fmt::Debug for GroupSalt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ClusterSalt(..)")
+        f.write_str("GroupSalt(..)")
     }
 }
 

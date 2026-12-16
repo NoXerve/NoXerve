@@ -1,6 +1,6 @@
-//! Checks `hello` frames, `map` entries and digests, and `register` and
-//! `epoch` frames against `spec/vectors/state.json` (see
-//! `spec/vectors/README.md`).
+//! Checks `hello` frames, `map` entries and digests, `register` and `epoch`
+//! frames, and hold frames, between workers and lent to local clients,
+//! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
 //! writes the file again from the current code.
@@ -10,9 +10,10 @@ use std::path::PathBuf;
 
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, MapEntry, Recovered,
-    RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, StateFrame,
-    StateMessage,
+    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldFrame, HoldMessage,
+    HoldPeer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldToken, LocalHold,
+    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId,
+    RegisterReply, RegisterRequest, RegisterTag, StateFrame, StateMessage,
 };
 use serde_json::{Value as Json, json};
 
@@ -43,6 +44,32 @@ const ID: RegisterId = RegisterId {
     op: 3,
     attempt: 1,
 };
+
+fn hold(message: HoldMessage) -> Frame {
+    Frame::Hold(HoldFrame {
+        name: "leader".to_string(),
+        message,
+    })
+}
+
+/// A hold request from a candidate that uses the voters 10, 20 and 30.
+fn ask(request: HoldRequest) -> Frame {
+    hold(HoldMessage::Request {
+        voters: vec![10, 20, 30],
+        request,
+    })
+}
+
+/// A candidate's round: its incarnation and the round's number in it.
+const ROUND: HoldRound = HoldRound {
+    incarnation: 7,
+    seq: 3,
+};
+
+/// A grant's token: an epoch, and sequence 0.
+fn grant(epoch: u64) -> HoldToken {
+    HoldToken { epoch, sequence: 0 }
+}
 
 fn epoch(number: u64, maker: u64, incarnation: u64) -> EpochValue {
     EpochValue {
@@ -273,6 +300,100 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 },
             ),
         ),
+        (
+            "hold pre-vote",
+            ask(HoldRequest::PreVote {
+                round: ROUND,
+                version: 2,
+            }),
+        ),
+        (
+            "hold grant under the next epoch",
+            ask(HoldRequest::Grant {
+                round: ROUND,
+                token: grant(5),
+                version: 2,
+            }),
+        ),
+        (
+            "hold confirm",
+            ask(HoldRequest::Confirm {
+                round: ROUND,
+                token: grant(5),
+                version: 2,
+            }),
+        ),
+        (
+            "hold release handing over to a successor",
+            ask(HoldRequest::Release {
+                round: ROUND,
+                token: grant(5),
+                successor: Some(20),
+            }),
+        ),
+        (
+            "hold reply granted",
+            hold(HoldMessage::Reply(HoldReply::Granted {
+                round: ROUND,
+                token: grant(5),
+            })),
+        ),
+        (
+            "hold reply refused: recovering",
+            hold(HoldMessage::Reply(HoldReply::Refused {
+                round: ROUND,
+                refusal: HoldRefusal::Recovering,
+                highest: HoldToken::default(),
+            })),
+        ),
+        (
+            "hold reply refused: held by a holder whose lifetime is not over",
+            hold(HoldMessage::Reply(HoldReply::Refused {
+                round: ROUND,
+                refusal: HoldRefusal::Held { holder: 10 },
+                highest: grant(5),
+            })),
+        ),
+        (
+            "hold reply refused: superseded",
+            hold(HoldMessage::Reply(HoldReply::Refused {
+                round: ROUND,
+                refusal: HoldRefusal::Superseded,
+                highest: grant(6),
+            })),
+        ),
+        (
+            "holder of the hold with its epoch",
+            hold(HoldMessage::Holder {
+                token: grant(5),
+                holding: true,
+            }),
+        ),
+        (
+            "hold peer back",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                message: HoldPeer::Back {
+                    rank: 1,
+                    version: 2,
+                },
+            }),
+        ),
+        (
+            "local-hold confirm",
+            Frame::LocalHold(LocalHold {
+                id: 4,
+                name: "leader".to_string(),
+                op: LocalHoldOp::Confirm,
+            }),
+        ),
+        (
+            "local-hold-reply held",
+            Frame::LocalHoldReply(LocalHoldReply {
+                id: 4,
+                result: Ok(LocalHoldAnswer::Held { token: grant(5) }),
+            }),
+        ),
     ]
 }
 
@@ -305,7 +426,7 @@ fn digest() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers (docs/protocol.md, sections 2.5, 9.1 and 9.5). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.5 and 9.5.1). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))

@@ -1,5 +1,5 @@
-//! Log compaction driven by a real lease: the holder of the log's lease
-//! chooses cuts under its fencing token. When the lease moves to another
+//! Log compaction driven by a real hold: the holder of the log's hold
+//! chooses cuts under its epoch. When the hold moves to another
 //! member, the new holder's cuts go on from the old ones, and cuts made
 //! under the old token are refused by replicas that have seen the new one.
 
@@ -7,11 +7,8 @@ use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
-use noxerve_replication::lease::{Instant, LeaseCandidate, LeaseConfig, LeaseVoter, Output};
+use noxerve_replication::hold::{HoldCandidate, HoldConfig, HoldVoter, Output, Verdict};
 use noxerve_replication::log::{Compactor, Entry, LogMessage, LogReplica};
-
-const LEASE: u64 = 1_000;
-const MARGIN: u64 = 100;
 
 fn fold(state: &mut Vec<u8>, e: &Entry) {
     state.extend(e.writer.to_le_bytes());
@@ -19,79 +16,73 @@ fn fold(state: &mut Vec<u8>, e: &Entry) {
     state.extend(&e.payload);
 }
 
-fn at(t: u64) -> Instant {
-    Instant::new(0, t)
-}
-
-/// Three workers, each a lease voter, a lease candidate and a log replica.
-/// Lease messages are delivered at once, except to and from workers that
+/// Three workers, each a hold voter, a hold candidate and a log replica.
+/// Hold messages are delivered at once, except to and from workers that
 /// are down.
 struct World {
-    voters: BTreeMap<WorkerId, LeaseVoter>,
-    cands: BTreeMap<WorkerId, LeaseCandidate>,
+    voters: BTreeMap<WorkerId, HoldVoter>,
+    cands: BTreeMap<WorkerId, HoldCandidate>,
     logs: BTreeMap<WorkerId, LogReplica>,
     down: Vec<WorkerId>,
 }
 
 impl World {
     fn new() -> Self {
-        let config = LeaseConfig::new([1, 2, 3], LEASE, MARGIN).unwrap();
+        let config = HoldConfig::new([1, 2, 3]).unwrap();
         Self {
-            voters: (1..=3)
-                .map(|v| (v, LeaseVoter::new(LEASE, at(0))))
-                .collect(),
+            voters: (1..=3).map(|v| (v, HoldVoter::new())).collect(),
             cands: (1..=3)
-                .map(|c| {
-                    (
-                        c,
-                        LeaseCandidate::new(c, config.clone(), c as u32 - 1, 1, at(0)),
-                    )
-                })
+                .map(|c| (c, HoldCandidate::new(c, 1, config.clone(), c as u32 - 1)))
                 .collect(),
             logs: (1..=3).map(|r| (r, LogReplica::new(r, fold))).collect(),
             down: Vec::new(),
         }
     }
 
-    fn run(&mut self, from: WorkerId, out: Vec<Output>, now: u64) {
+    fn run(&mut self, from: WorkerId, out: Vec<Output>) {
         let mut queue: Vec<(WorkerId, Output)> = out.into_iter().map(|o| (from, o)).collect();
         while let Some((from, o)) = queue.pop() {
             let (by, next) = match o {
                 Output::Request(v, req) if !self.down.contains(&v) => {
-                    let reply = self.voters.get_mut(&v).unwrap().handle(from, req, at(now));
-                    (
-                        from,
-                        self.cands.get_mut(&from).unwrap().handle(v, reply, at(now)),
-                    )
+                    let reply = self.voters.get_mut(&v).unwrap().handle(from, &req);
+                    (from, self.cands.get_mut(&from).unwrap().handle(v, reply))
                 }
-                Output::Peer(to, msg) if !self.down.contains(&to) => (
-                    to,
-                    self.cands
-                        .get_mut(&to)
-                        .unwrap()
-                        .handle_peer(from, msg, at(now)),
-                ),
+                Output::Peer(to, msg) if !self.down.contains(&to) => {
+                    (to, self.cands.get_mut(&to).unwrap().handle_peer(from, msg))
+                }
                 Output::Request(..) | Output::Peer(..) | Output::Event(_) => continue,
             };
             queue.extend(next.into_iter().map(|o| (by, o)));
         }
     }
 
-    fn advance(&mut self, from: u64, to: u64) {
-        for now in (from..to).step_by(10) {
+    /// `n` rounds of every worker that is up.
+    fn rounds(&mut self, n: usize) {
+        for _ in 0..n {
             for id in 1..=3 {
                 if !self.down.contains(&id) {
-                    let out = self.cands.get_mut(&id).unwrap().tick(at(now));
-                    self.run(id, out, now);
+                    let out = self.cands.get_mut(&id).unwrap().tick();
+                    self.run(id, out);
                 }
             }
         }
     }
 
-    fn holder(&self, now: u64) -> Option<(WorkerId, Stamp)> {
+    /// The members that believe they have the hold, and their tokens.
+    fn holders(&self) -> Vec<(WorkerId, Stamp)> {
         self.cands
             .iter()
-            .find_map(|(&id, c)| Some((id, c.holding(at(now))?)))
+            .filter_map(|(&id, c)| Some((id, c.holding()?)))
+            .collect()
+    }
+
+    /// Every voter that is up learns membership's verdict on `member`.
+    fn verdict(&mut self, member: WorkerId, verdict: Verdict) {
+        for (id, v) in &mut self.voters {
+            if !self.down.contains(id) {
+                v.verdict(member, verdict);
+            }
+        }
     }
 
     fn append(&mut self, writer: WorkerId, payload: &[u8]) {
@@ -137,11 +128,13 @@ impl World {
 }
 
 #[test]
-fn the_lease_holder_compacts_and_its_successor_goes_on() {
+fn the_hold_holder_compacts_and_its_successor_goes_on() {
     let mut w = World::new();
-    w.advance(0, 200);
-    let (first, token) = w.holder(200).expect("the rank-0 candidate holds the lease");
-    assert_eq!(first, 1);
+    w.rounds(4);
+    let [(first, token)] = w.holders()[..] else {
+        panic!("one holder")
+    };
+    assert_eq!(first, 1, "the rank-0 candidate has the hold");
     for (i, writer) in [1, 2, 3, 1, 2].into_iter().enumerate() {
         w.append(writer, &[i as u8]);
     }
@@ -157,11 +150,20 @@ fn the_lease_holder_compacts_and_its_successor_goes_on() {
     let LogMessage::Cut(c1) = cut else { panic!() };
     assert_eq!(c1.token, token);
 
-    // The holder goes down; after its lease runs out, worker 2 takes over
-    // under a newer token.
+    // The holder goes down; once membership declares it dead, worker 2
+    // takes over under a newer epoch.
     w.down.push(1);
-    w.advance(200, 3_000);
-    let (second, newer) = w.holder(3_000).expect("a new holder");
+    w.rounds(50);
+    assert!(
+        w.holders().iter().all(|&(id, _)| id == 1),
+        "no grant over a holder not declared dead"
+    );
+    w.verdict(1, Verdict::Dead);
+    w.rounds(20);
+    let holders: Vec<_> = w.holders().into_iter().filter(|&(id, _)| id != 1).collect();
+    let [(second, newer)] = holders[..] else {
+        panic!("one new holder: {holders:?}")
+    };
     assert_eq!(second, 2);
     assert!(newer > token);
     w.append(2, b"x");

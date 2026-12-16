@@ -64,7 +64,7 @@ use noxerve_replication::watch::MapBatch;
 use noxerve_replication::{Incarnation, Stamp};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::lease::hex;
+use crate::hold::hex;
 use crate::mesh::{Link, Mesh};
 use crate::watch::Watches;
 use crate::wire::{
@@ -102,7 +102,7 @@ type EpochReplies = mpsc::UnboundedSender<(WorkerId, epoch::EpochReply)>;
 /// before it fails.
 const PINNED_RUNS: usize = 3;
 
-/// Writes a file whole, durably: [`crate::lease::write_atomic`], or a
+/// Writes a file whole, durably: [`crate::hold::write_atomic`], or a
 /// test's stand-in.
 type Writer = Arc<dyn Fn(&Path, &[u8]) -> std::io::Result<()> + Send + Sync>;
 
@@ -252,7 +252,7 @@ impl Replicas {
             amnesia: AtomicBool::new(false),
             recovering: Mutex::new(HashSet::new()),
             dir: OnceLock::new(),
-            writer: Arc::new(|path: &Path, bytes: &[u8]| crate::lease::write_atomic(path, bytes)),
+            writer: Arc::new(|path: &Path, bytes: &[u8]| crate::hold::write_atomic(path, bytes)),
             universe: Mutex::new(BTreeSet::from([me])),
             pins: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
@@ -2042,7 +2042,7 @@ mod tests {
             if failing.load(Ordering::Relaxed) {
                 return Err(std::io::Error::other("disk full"));
             }
-            crate::lease::write_atomic(path, bytes)
+            crate::hold::write_atomic(path, bytes)
         });
         replicas.open_dir(&dir).unwrap();
         let k = ("r".to_string(), b"key".to_vec());

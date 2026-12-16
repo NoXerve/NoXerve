@@ -19,7 +19,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its root cluster by name and calls the root cluster's service manager. Zero time is being finished: leases, membership and blob collection still read local timers, and move to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced holds held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and has a hold through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its root cluster by name and calls the root cluster's service manager. Zero time is being finished: holds are fenced by epoch and membership counts rounds, with no clock; blob collection still waits a grace period counted in ticks, and moves to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -110,35 +110,35 @@ let worker = Worker::builder("org.example.echo")
     .await?;
 ```
 
-A lease lets one worker at a time act. Each grant carries a stamp, an epoch and a sequence number, that only grows from grant to grant, and the worker sends it with its effects:
+A hold grants epochs, each to one worker that acts for the group under it. Each grant names a newer epoch, which the worker sends with its effects, so that a sink refuses a former holder's:
 
 ```rust
 let worker = Worker::builder("org.example.jobs")
     .admit(admit)                         // the program's admission decision, as above
-    .data_dir("jobs-data")                // where this worker's lease voter keeps its state
-    .lease("scheduler")
+    .data_dir("jobs-data")                // where this worker's hold voter keeps its state
+    .hold("scheduler")
     .start()
     .await?;
-let lease = worker.lease("scheduler")?;
-lease.acquire().await?;                   // waits until this worker holds it
-while let Some(token) = lease.held() {    // `None` once its own deadline has passed
-    run_one_job(token).await?;
+let hold = worker.hold("scheduler")?;
+hold.acquire().await?;                   // waits until this worker has the hold
+while let Some(epoch) = hold.held() {    // `None` once it learns of a newer epoch
+    run_one_job(epoch).await?;
 }
 ```
 
-A worker can also lend its lease to programs on its node (`.lend("scheduler")`, with a `unix://` listen address). From Python, with [`clients/python`](clients/python):
+A worker can also lend its hold to programs on its node (`.lend("scheduler")`, with a `unix://` listen address). From Python, with [`clients/python`](clients/python):
 
 ```python
 from noxerve import Client
 
 c = Client.connect_unix("/run/jobs/worker.sock", key_file="me.key")
 print(c.call("org.example.jobs", "jobs.whoami"))   # the worker knows this process's uid and pid from the kernel
-with c.lease("scheduler", wait=30) as lease:      # raises if refused or not granted in time
-    while lease.held():                           # False once this process's own deadline passes
-        run_one_job(lease.token)
+with c.hold("scheduler") as hold:              # waits until granted
+    while hold.held():                           # asks the worker; False once the hold is lost
+        run_one_job(hold.token)
 ```
 
-The worker releases the lease as soon as the program's connection closes, so a killed program frees it at once, and when the program stops asking in time.
+The worker releases the hold as soon as the program's connection closes, so a killed program frees it at once, and when the program stops asking for a number of the worker's rounds.
 
 See [docs/architecture.md](docs/architecture.md#the-runtime-library) for the whole API, and [`examples/`](examples) for complete programs.
 
@@ -153,7 +153,7 @@ crates/
   noxerve-membership      leaderless gossip membership counted in rounds and heartbeats, sans-IO
   noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
   noxerve-placement       rendezvous placement, views, node profiles and needs, choosing by load
-  noxerve-replication     the coordination ladder: map (CRDT), log, blob, register (ABD), lease, stamps and quorums
+  noxerve-replication     the coordination ladder: map (CRDT), log, blob, register (ABD), hold, stamps and quorums
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack, signatures
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
@@ -161,12 +161,12 @@ crates/
   noxerve-bench           benchmarks of the hot paths, counted in instructions and held to a committed baseline
   cargo-noxerve           `cargo noxerve`: build tools for service authors (pack, inspect, place)
 clients/
-  python                  the client library for Python: calls and leases through a worker on the same node
+  python                  the client library for Python: calls and holds through a worker on the same node
 examples/
   hello                   a hosted service written with the SDK
   pair                    a worker written in Rust; run it twice and the two pair
-  lease                   workers that contend for a lease; kill the holder and another takes over
-  local                   workers that programs on their node call and hold a lease through, over Unix sockets
+  hold                   workers that contend for a hold; kill the holder and another takes over
+  local                   workers that programs on their node call and have a hold through, over Unix sockets
   host-wasm               a minimal host that runs one worker of a package
   challenges              classic distributed-systems problems, each solved with the runtime library and tested under crashes and partitions
 docs/                     design documentation
@@ -184,9 +184,9 @@ cargo install --path crates/cargo-noxerve    # adds `cargo noxerve`
 | Example | What it shows | Checked by |
 |---|---|---|
 | [`pair`](examples/pair) | two workers admit each other by a shared secret, call each other, lend a callable, and share a map and a register | [`tests`](examples/pair/tests) |
-| [`lease`](examples/lease) | three workers contend for one lease; kill the holder and another takes it under a larger stamp | [`tests`](examples/lease/tests) |
+| [`hold`](examples/hold) | three workers contend for one hold; kill the holder and another takes it under a newer epoch | [`tests`](examples/hold/tests) |
 | [`host-wasm`](examples/host-wasm) | three hosts run a WebAssembly service from its `.nox` package; a killed worker leaves every view and the rest keep serving | [`tests`](examples/host-wasm/tests) |
-| [`local`](examples/local) | programs on a node call a worker and hold a lease through it, over a Unix socket | [`test_local.py`](clients/python/tests/test_local.py) |
+| [`local`](examples/local) | programs on a node call a worker and have a hold through it, over a Unix socket | [`test_local.py`](clients/python/tests/test_local.py) |
 | [`challenges`](examples/challenges) | fifteen classic problems, from leader election and a linearizable store to sagas and rate limits, each kept under crashes, restarts and partitions | [`tests`](examples/challenges/tests) |
 
 Each example's README has the full commands and output.
