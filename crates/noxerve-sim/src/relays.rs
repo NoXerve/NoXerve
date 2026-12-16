@@ -9,7 +9,10 @@
 //! view, each part by a rendezvous score keyed by the target (domain
 //! `<service>/relay`). The model measures what that rule promises: one hop,
 //! the same relay for everyone, load spread over the members, and, when a
-//! relay fails, a move for its targets only.
+//! relay fails, the same next relay for everyone. It also reports how many
+//! targets of *other* relays move then: a target that listed the failed
+//! member among its three lists another in its place, and that one can
+//! outrank its first relay.
 
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
@@ -108,7 +111,7 @@ pub fn run(args: &Args, r: &mut Report) {
         "the busiest relay fails: targets of other relays that moved",
         moved_wrongly as f64,
         "",
-        Limit::AtMost(0.0),
+        Limit::Report,
     );
     r.add(
         S,
