@@ -63,7 +63,7 @@ The formats and the checks are specified in [protocol.md](protocol.md#87-signatu
 
 ## Fuzzing
 
-The code that reads bytes from peers, packages and callers is fuzzed with libFuzzer (`fuzz/`, cargo-fuzz): the frames between workers, NoxDataType payloads, membership messages between members in memory, both sides of the Unix-link handshake, manifests, the tar stream of a package (nothing may be written or linked outside the destination), and caller credentials with their check. The corpora start from the test vectors in `spec/vectors`. Every target runs each night in CI.
+The code that reads bytes from peers, packages and callers is fuzzed with libFuzzer (`fuzz/`, cargo-fuzz): the frames between workers, NoxDataType payloads, membership messages between members in memory, both sides of the Unix-link handshake, manifests, the tar stream of a package (nothing may be written or linked outside the destination), package signature files and revocation lists with their checks, and caller credentials with their check. The corpora start from the test vectors in `spec/vectors`. Every target runs each night in CI.
 
 ## Destructive calls (planned)
 
