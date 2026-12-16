@@ -136,9 +136,8 @@ pub(crate) struct MeshConfig {
     /// Metadata the runtime library announces besides the fixed entries,
     /// such as the worker's node.
     pub announced: BTreeMap<String, String>,
-    /// The program's admission decision; without one, every peer is
-    /// admitted.
-    pub admit: Option<Admit>,
+    /// The program's admission decision, asked on every link.
+    pub admit: Admit,
     /// Where events go.
     pub events: Events,
 }
@@ -157,7 +156,7 @@ pub(crate) struct Mesh {
     /// The calls and invocations this worker is running.
     pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
-    admit: Option<Admit>,
+    admit: Admit,
     events: Events,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     replicas: usize,
@@ -944,26 +943,21 @@ impl Mesh {
                     && hello.digest.as_deref() == Some(self.digest.as_str())
                     && hello.listen.is_some()
                     && link.worker != self.me;
-                let decision = match &self.admit {
-                    None => Decision::Allow,
-                    Some(admit) => {
-                        let role = match (&hello.service, &hello.listen) {
-                            (Some(service), Some(_)) => Role::Worker {
-                                service: service.clone(),
-                                same_group: member,
-                            },
-                            _ => Role::Client,
-                        };
-                        admit(&Presented {
-                            peer: link.peer,
-                            worker: link.worker,
-                            role: &role,
-                            credential: &hello.credential,
-                            detail: &hello.detail,
-                            local: link.local,
-                        })
-                    }
+                let role = match (&hello.service, &hello.listen) {
+                    (Some(service), Some(_)) => Role::Worker {
+                        service: service.clone(),
+                        same_group: member,
+                    },
+                    _ => Role::Client,
                 };
+                let decision = (self.admit)(&Presented {
+                    peer: link.peer,
+                    worker: link.worker,
+                    role: &role,
+                    credential: &hello.credential,
+                    detail: &hello.detail,
+                    local: link.local,
+                });
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
                     self.refuse(link, 0, RefusedReason::Denied, why);
@@ -2231,7 +2225,7 @@ mod tests {
     ) -> (Arc<Mesh>, Worker, String) {
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
         let wasm = Wasm::new(host.clone(), HELLO_WASM, manifest, "test", root).unwrap();
-        let mut builder = Worker::builder("").wasm(wasm);
+        let mut builder = Worker::builder("").admit_any().wasm(wasm);
         if let Some(addr) = join {
             builder = builder.join(addr);
         }

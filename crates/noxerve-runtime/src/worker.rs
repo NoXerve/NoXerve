@@ -731,7 +731,10 @@ impl WorkerBuilder {
 
     /// Decides which peers may talk to this worker, from what they present.
     /// It runs on every link, for workers and clients alike, when the
-    /// peer's hello arrives. Without it, every peer is admitted.
+    /// peer's hello arrives, after the link has proved the peer's ID.
+    ///
+    /// A worker needs an admission decision: [`start`](Self::start) fails
+    /// without this or [`admit_any`](Self::admit_any).
     ///
     /// Every member decides for itself, so the members of a group should
     /// decide alike: a member that refuses a peer that others admit cannot
@@ -739,6 +742,15 @@ impl WorkerBuilder {
     pub fn admit(mut self, f: impl Fn(&Presented<'_>) -> Decision + Send + Sync + 'static) -> Self {
         self.admit = Some(Arc::new(f));
         self
+    }
+
+    /// Admits every peer that proves a peer key, whatever it presents:
+    /// any process that can reach a listen address can join the group and
+    /// call its functions. Only for tests, examples, and closed networks
+    /// where reaching the worker is the permission. Anywhere else, decide
+    /// with [`admit`](Self::admit).
+    pub fn admit_any(self) -> Self {
+        self.admit(|_| Decision::Allow)
     }
 
     /// Calls `f` for each [`Event`], as it happens. It must not block.
@@ -805,6 +817,13 @@ impl WorkerBuilder {
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
+        let Some(admit) = self.admit.take() else {
+            return Err(WorkerError::Invalid(
+                "a worker needs an admission decision: give WorkerBuilder::admit, \
+                 or WorkerBuilder::admit_any for tests and closed networks"
+                    .into(),
+            ));
+        };
         for name in &self.lend {
             if !self.leases.contains_key(name) {
                 return Err(WorkerError::Invalid(format!(
@@ -928,7 +947,7 @@ impl WorkerBuilder {
                 .iter()
                 .map(|n| (crate::wire::META_NODE.to_string(), n.clone()))
                 .collect(),
-            admit: self.admit.take(),
+            admit,
             events: events.clone(),
         });
         if let Some(dir) = &self.data_dir {

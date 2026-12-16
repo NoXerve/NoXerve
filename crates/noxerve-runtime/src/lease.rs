@@ -10,7 +10,7 @@
 //! use noxerve_runtime::{LeaseEvent, Worker};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let worker = Worker::builder("org.example.jobs")
+//! let worker = Worker::builder("org.example.jobs").admit_any()
 //!     .key_file("jobs.key")
 //!     .data_dir("jobs-data")
 //!     .lease("scheduler")

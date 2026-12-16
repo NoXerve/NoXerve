@@ -1033,6 +1033,7 @@ mod tests {
     async fn start(key: PeerKey, join: Option<&Worker>) -> Member {
         let counts = Arc::new(Counts::default());
         let mut builder = Worker::builder("org.test.relay")
+            .admit_any()
             .key(key)
             .functions(functions(counts.clone()));
         if let Some(other) = join {
@@ -1153,7 +1154,7 @@ mod tests {
             .chunk_size(256 << 10)
             .timeout(Duration::from_millis(500));
         let start = async |key: PeerKey, join: Option<&Worker>, blobs: bool| {
-            let mut builder = Worker::builder("org.test.relay").key(key);
+            let mut builder = Worker::builder("org.test.relay").admit_any().key(key);
             if blobs {
                 builder = builder.blob_with("files", opts.clone());
             }

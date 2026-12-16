@@ -14,7 +14,7 @@
 //! use tokio::io::AsyncReadExt;
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let worker = Worker::builder("org.example.files")
+//! let worker = Worker::builder("org.example.files").admit_any()
 //!     .key_file("files.key")
 //!     .data_dir("files-data")
 //!     .blob("files")
