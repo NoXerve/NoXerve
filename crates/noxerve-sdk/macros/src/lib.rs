@@ -7,9 +7,13 @@ use std::path::{Path, PathBuf};
 
 use proc_macro::{Delimiter, TokenStream, TokenTree};
 
-/// The platform interfaces a service imports. The service's bindings use the
-/// SDK's types for them, so values pass between the two without conversion.
-const PLATFORM_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "dynamic", "log"];
+/// The platform interfaces a service may import: those of the user world,
+/// `service-worker`, and the kernel interfaces of `kernel-worker`. The
+/// service's bindings use the SDK's types for those its world imports, so
+/// values pass between the two without conversion.
+const PLATFORM_IMPORTS: [&str; 7] = [
+    "types", "group", "peer", "state", "log", "dynamic", "manage",
+];
 
 /// The version of `noxerve:platform` this SDK is built for.
 const PLATFORM_VERSION: &str = "0.1.0";
@@ -80,13 +84,14 @@ fn expand(input: TokenStream) -> Result<TokenStream, String> {
 
     let platform_wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wit");
     let platform_wit = platform_wit.canonicalize().unwrap_or(platform_wit);
-    let exported = exported_functions(&platform_wit, &crate_dir.join("wit"), &world)?;
+    let (exported, imported) = world_items(&platform_wit, &crate_dir.join("wit"), &world)?;
     // Problems with the laws do not stop the bindings, so that the law
     // error is the only one.
     let (laws, problems) = check_laws(&exported, manifest.get("laws"));
 
     let with: String = PLATFORM_IMPORTS
         .iter()
+        .filter(|i| imported.iter().any(|m| m == *i))
         .map(|i| {
             format!(
                 "\"noxerve:platform/{i}@{PLATFORM_VERSION}\": ::noxerve::__private::platform::{i},"
@@ -168,9 +173,14 @@ impl Exported {
     }
 }
 
-/// The functions `world` exports, outside the platform, from the platform
-/// WIT and the service's own `wit/` directory.
-fn exported_functions(platform: &Path, own: &Path, world: &str) -> Result<Vec<Exported>, String> {
+/// The functions `world` exports, outside the platform, and the platform
+/// interfaces it imports by short name, from the platform WIT and the
+/// service's own `wit/` directory.
+fn world_items(
+    platform: &Path,
+    own: &Path,
+    world: &str,
+) -> Result<(Vec<Exported>, Vec<String>), String> {
     let mut resolve = wit_parser::Resolve::default();
     resolve
         .push_dir(platform)
@@ -209,7 +219,17 @@ fn exported_functions(platform: &Path, own: &Path, world: &str) -> Result<Vec<Ex
             wit_parser::WorldItem::Type { .. } => {}
         }
     }
-    Ok(out)
+    let imported = resolve.worlds[world]
+        .imports
+        .values()
+        .filter_map(|item| match item {
+            wit_parser::WorldItem::Interface { id, .. } => resolve.id_of(*id),
+            _ => None,
+        })
+        .filter(|full| full.starts_with("noxerve:platform/"))
+        .map(|full| short_name(&full).to_string())
+        .collect();
+    Ok((out, imported))
 }
 
 /// `example:hello/greet@0.1.0` -> `greet`.
@@ -598,14 +618,29 @@ world = "nope"
         assert_eq!(manifest_world(&other), None);
     }
 
-    fn hello() -> Vec<Exported> {
+    fn hello_world() -> (Vec<Exported>, Vec<String>) {
         let wit = Path::new(env!("CARGO_MANIFEST_DIR"));
-        exported_functions(
+        world_items(
             &wit.join("../../../wit"),
             &wit.join("../../../examples/hello/wit"),
             "example:hello/service@0.1.0",
         )
         .unwrap()
+    }
+
+    fn hello() -> Vec<Exported> {
+        hello_world().0
+    }
+
+    #[test]
+    fn maps_only_the_platform_interfaces_the_world_imports() {
+        // The hello service is in user mode: its world imports the user
+        // world, and no kernel interface.
+        let (_, imported) = hello_world();
+        for i in ["types", "group", "peer", "state", "log"] {
+            assert!(imported.iter().any(|m| m == i), "{i}: {imported:?}");
+        }
+        assert!(!imported.iter().any(|m| m == "dynamic" || m == "manage"));
     }
 
     fn laws(text: &str) -> toml::Value {

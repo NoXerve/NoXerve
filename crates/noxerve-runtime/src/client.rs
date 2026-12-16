@@ -432,6 +432,26 @@ impl Client {
         }
     }
 
+    /// What the worker's service exports: its interfaces, their functions
+    /// with their types and laws, and the types they use (protocol.md,
+    /// section 9.9).
+    pub async fn describe(&mut self) -> Result<noxerve_pkg::Description, ClientError> {
+        let returned = self.call(crate::wire::DESCRIBE, Vec::new()).await?;
+        noxerve_pkg::Description::from_value(&returned.value).map_err(ClientError::Protocol)
+    }
+
+    /// Closes the session `session:<n>` that this connection opened, as
+    /// dropping its handle does; the worker also closes every session of
+    /// a connection when the connection closes.
+    pub async fn close_session(&mut self, session: &str) -> Result<(), ClientError> {
+        self.call(
+            crate::wire::DROP_SESSION,
+            vec![Value::Text(session.to_string())],
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Lists the members of the worker's group, as that worker knows them:
     /// each with its addresses, the node it runs on and its health. A
     /// client of a per-node service picks the worker on its own node from

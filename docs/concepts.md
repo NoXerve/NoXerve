@@ -96,7 +96,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **NoxDataType.** A value that may contain **callables**. A callable is a function of some worker that can be passed around as data and invoked from anywhere; it always runs on the worker that created it. See [datatype.md](datatype.md).
 
-**Dynamic call.** Calling a service by name with NoxDataType values (`dynamic.call`, `dynamic.session`), for shells, gateways and scripts that cannot know every interface at build time. Typed imports are the normal way.
+**Dynamic call.** Calling any service of the deployment by name with NoxDataType values (`dynamic.call`, `dynamic.session`), after reading what it exports (`dynamic.describe`, a **service description**: its functions with their types and laws). For shells, gateways and AI tools that cannot know every interface at build time, in kernel mode only. The runtime library chooses the worker, and the callee's law decides whether a call is sent again. Typed imports are the normal way.
 
 ## State and agreement
 
@@ -114,11 +114,11 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Permissions
 
-**Capability.** Something a hosted service is allowed to do, declared in its manifest and granted by its host. Calling another service is declared by importing its interface; files only in the fixed spaces declared under `[storage]` (`/data`, `/cache`, read-only `/assets`); reaching outside destinations, starting processes and administration are `[capabilities]`. Everything undeclared is denied. A native worker is not sandboxed: it has what its operating-system process has.
+**Capability.** Something a hosted service is allowed to do, declared in its manifest and granted by its host. Calling another service is declared by importing its interface; files only in the fixed spaces declared under `[storage]` (`/data`, `/cache`, read-only `/assets`); reaching outside destinations and starting processes are `[capabilities]`. Reaching across services by name is kernel mode, not a capability. Everything undeclared is denied. A native worker is not sandboxed: it has what its operating-system process has.
 
 **User** (planned). A person or account. Users are managed by an identity service. The **root** user may install packages, change the deployment and have kernel mode granted to services; normal users act within their permissions. Root is a user and kernel mode is a mode of a hosted service, as in Linux, where processes run by root still run in user mode.
 
-**Kernel mode** (planned). A mode a host grants to the WebAssembly services it trusts, such as a service manager or a shell: the host links privileged platform interfaces (`process`, `dynamic`, `manage`, `introspect` and others; see [architecture.md](architecture.md#kernel-world-kernel-worker)) into their components, and into no others. The runtime library provides the mechanism, standard WIT interfaces and a linker that offers them only to components the host marks as kernel mode; the host decides which services get it. Every other hosted service runs in **user mode**. Kernel mode is a set of granted interfaces, not a process: kernel-mode services are ordinary distributed packages.
+**Kernel mode.** A mode a host grants to the WebAssembly services it trusts, such as a service manager or a shell: the host links the kernel world's platform interfaces (`dynamic` and `manage`; later `process`, `introspect` and others; see [architecture.md](architecture.md#kernel-world-kernel-worker)) into their components, and into no others. The package asks for it with `[service] mode = "kernel"`; the host program grants it. The runtime library provides the mechanism, standard WIT interfaces and a linker that offers them only to granted components; the host decides which services get it. Every other hosted service runs in **user mode**. Kernel mode is a set of granted interfaces, not a process: kernel-mode services are ordinary distributed packages.
 
 ## Building blocks
 

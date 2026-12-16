@@ -56,9 +56,9 @@ use crate::lend::Lending;
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
-    self, Admitted, BlobFrame, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke,
-    LeaseFrame, LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS, Refused, RefusedReason,
-    Release, Reply, Returned, StateFrame, Target,
+    self, Admitted, BlobFrame, Call, DESCRIBE, DROP_SESSION, Desc, FUNCTIONS, Failure, FailureKind,
+    Frame, Hello, Invoke, LeaseFrame, LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS,
+    Refused, RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 
@@ -174,6 +174,8 @@ pub(crate) struct Mesh {
     next_link: AtomicU64,
     jobs: Counts,
     functions: OnceLock<Vec<String>>,
+    /// The service's description, for [`DESCRIBE`] requests.
+    description: OnceLock<Value>,
     /// The law of each function, by every name a call may use.
     laws: OnceLock<HashMap<String, Law>>,
     /// Functions that take or return a session, by every name a call may
@@ -236,6 +238,7 @@ impl Mesh {
             next_link: AtomicU64::new(0),
             jobs,
             functions: OnceLock::new(),
+            description: OnceLock::new(),
             laws: OnceLock::new(),
             pinned: OnceLock::new(),
             balance: Mutex::new(Balance {
@@ -310,6 +313,12 @@ impl Mesh {
         let _ = self.functions.set(functions);
         let _ = self.laws.set(laws.into_iter().collect());
         let _ = self.pinned.set(pinned.into_iter().collect());
+    }
+
+    /// Records the service's description, a NoxDataType value, for
+    /// [`DESCRIBE`] requests.
+    pub(crate) fn set_description(&self, description: Value) {
+        let _ = self.description.set(description);
     }
 
     /// Whether `function` takes or returns a session, and so runs on the
@@ -717,8 +726,10 @@ impl Mesh {
         let _ = self.jobs.send(Job::Closed(link.id));
     }
 
-    /// Opens a link to the worker listening at `addr`.
-    async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
+    /// Opens a link to the worker listening at `addr`, or gives the pooled
+    /// one: to a member, or to a worker of another service that a
+    /// kernel-mode worker calls.
+    pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
         let gate = self
             .dials
@@ -1258,12 +1269,27 @@ impl Mesh {
         if function == MEMBERS {
             return Ok((crate::nodes::members(self), vec![]));
         }
+        if function == DESCRIBE {
+            return match self.description.get() {
+                Some(d) => Ok((d.clone(), vec![])),
+                None => Err(Failure::new(
+                    FailureKind::Unavailable,
+                    "this worker has not started yet",
+                )),
+            };
+        }
         // Sessions stay with the clients that open them directly, and so
         // does what the kernel says about a client's process.
         let from = Origin {
             sessions: (!link.is_member()).then_some(link.id),
             local: link.local.filter(|_| !link.is_member()),
         };
+        if function == DROP_SESSION {
+            // The worker that holds the caller's sessions closes it.
+            return self
+                .call_local(function, args, handles, from, deadline)
+                .await;
+        }
         let Some(key) = key else {
             // A call runs here unless its sender lets this worker choose.
             // Even then, a call from another member runs here, so that a
@@ -1980,6 +2006,37 @@ impl Link {
         .await
     }
 
+    /// Calls `function` on a worker of another service, which may run it
+    /// on any worker of its group that it chooses by load (the `any` flag,
+    /// protocol.md section 9.3), unless the function takes or returns a
+    /// session. Retries on the peer's side follow the function's law.
+    pub(crate) async fn call_any(
+        self: &Arc<Self>,
+        function: &str,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Instant,
+    ) -> Answer {
+        let callables = self.export_all(handles);
+        let deadline_ms = remaining_ms(deadline);
+        self.request(
+            |id| {
+                Frame::Call(Call {
+                    id,
+                    function: function.to_string(),
+                    args,
+                    callables,
+                    key: None,
+                    deadline_ms,
+                    idempotent: false,
+                    any: true,
+                })
+            },
+            deadline,
+        )
+        .await
+    }
+
     /// Invokes a callable on the peer.
     pub(crate) async fn invoke(
         self: &Arc<Self>,
@@ -2382,6 +2439,24 @@ mod tests {
         assert_eq!(
             greeted.value,
             Value::Text(format!("hello, ada, from worker {}", a.me()))
+        );
+        // The client closes the session; then it is gone, and closing it
+        // again finds nothing.
+        c.close_session("session:1").await.unwrap();
+        let gone = c
+            .call(
+                "greet.[method]session.greet",
+                vec![Value::Text("session:1".into())],
+            )
+            .await;
+        assert!(gone.is_err(), "{gone:?}");
+        assert!(c.close_session("session:1").await.is_err());
+        // The worker describes its service.
+        let described = c.describe().await.unwrap();
+        assert_eq!(described.service, "org.noxerve.example.hello");
+        assert_eq!(
+            described.function("greet.echo").unwrap().1.law,
+            Some(Law::ReadOnly)
         );
         c.close().await;
         // The write reached B with A's delta, or reaches it by

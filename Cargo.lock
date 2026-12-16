@@ -1638,6 +1638,7 @@ name = "noxerve-pkg"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-datatype",
  "serde",
  "serde_json",
  "tar",
@@ -1684,12 +1685,15 @@ dependencies = [
  "noxerve-replication",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "wasmtime",
  "wasmtime-wasi",
+ "wit-component 0.264.0",
  "wit-parser 0.264.0",
+ "zstd",
 ]
 
 [[package]]

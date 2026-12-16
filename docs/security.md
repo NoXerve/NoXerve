@@ -28,6 +28,8 @@ Inside that boundary:
 - **Limits**: memory per worker from the manifest; CPU time by fuel or epoch interruption.
 - **Outbound reach.** A destination of `public` means globally routable addresses only. The address is checked on every connection and again on every redirect, and the socket is pinned to the address that was checked.
 - **Callables are capabilities.** Holding a callable is the permission to invoke it. A service can grant access to one function by handing out a callable, without granting access to the whole service.
+- **Kernel mode is granted, never taken.** A hosted service reaches across services by name (`dynamic`) or manages the deployment (`manage`) only in kernel mode. Its package asks, with `[service] mode = "kernel"`; its host program grants it, for example because root granted it in the deployment. The runtime library checks both before the component starts and links the kernel interfaces only into a granted component, so another component that imports them cannot be instantiated; packing and installing refuse a package that imports them without asking. The check is on the component's import list, once, at no cost per call. See [protocol.md, section 8.5](protocol.md#85-the-component).
+- **Kernel mode is not a way past other services.** A kernel-mode service calls another service as a peer outside that service's group: the callee's admission decides whether it is admitted, its functions run with their own checks, and the callee's laws decide whether a call is sent again. Sessions it opens stay on the worker that opened them, tied to its link.
 
 ## Programs outside the sandbox
 
@@ -62,3 +64,4 @@ A call marked `destructive` in its service's call hints needs the user's answer,
 - A relay learns who talks to whom through it, and the sizes and timing of their traffic, though not its content. It can delay or drop a stream; the ends then fail over to the next relay, for calls whose law allows it.
 - An attacker who controls a node can read the traffic of every worker on it. Isolation between workers on the same node relies on separate processes and the sandbox, not on encryption.
 - A service manager's daemon starts worker processes on its node and decides which services run in kernel mode. It is as trusted as the node's operator.
+- A kernel-mode service sees every service its host's directory lists, and every function they export. Calls on behalf of a user carry no credential yet (see above), so which functions it calls is up to the service and the callee's own checks.

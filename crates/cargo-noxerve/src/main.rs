@@ -4,8 +4,9 @@
 //!   the component) into a `.nox` package, after checking the component
 //!   against the manifest; it refuses a component that exports a function
 //!   without a law in `[laws]`;
-//! * `cargo noxerve inspect <package>`: shows a package's manifest, the law of
-//!   each exported function, files and digest;
+//! * `cargo noxerve inspect <package>`: shows a package's manifest, its mode
+//!   (a component imports the kernel interfaces only in kernel mode), the
+//!   law of each exported function, files and digest;
 //! * `cargo noxerve place <key>`: shows which workers placement picks for a
 //!   key, as every worker computes it.
 //!
@@ -112,6 +113,7 @@ fn inspect(package: &Path) -> Result<(), Error> {
     let s = &info.manifest.service;
     println!("{} {} ({})", s.id, s.version, s.name);
     println!("world:  {}", s.world);
+    println!("mode:   {}", s.mode);
     println!("digest: blake3:{}", info.digest);
     println!("exports:");
     for e in &info.interfaces.exports {
@@ -119,7 +121,12 @@ fn inspect(package: &Path) -> Result<(), Error> {
     }
     println!("imports:");
     for i in &info.interfaces.imports {
-        println!("  {i}");
+        let kernel = if noxerve_pkg::component::is_kernel_interface(i) {
+            " (kernel)"
+        } else {
+            ""
+        };
+        println!("  {i}{kernel}");
     }
     if !info.manifest.state.is_empty() {
         println!("state:");
