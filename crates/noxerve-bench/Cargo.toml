@@ -1,0 +1,32 @@
+[package]
+name = "noxerve-bench"
+description = "Benchmarks of NoXerve's hot paths, counted in instructions, and their comparison with a committed baseline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# The instruction-count benchmarks: Gungraun runs them under Valgrind's
+# Callgrind, so they need Linux, Valgrind and `gungraun-runner` of the same
+# version (see benches/instructions.rs). Off by default, so that the
+# workspace builds and lints everywhere without them.
+instructions = ["dep:gungraun"]
+
+[dependencies]
+noxerve-datatype.workspace = true
+noxerve-placement.workspace = true
+noxerve-replication.workspace = true
+noxerve-runtime.workspace = true
+serde_json = "1"
+gungraun = { version = "=0.20.1", optional = true }
+
+[[bench]]
+name = "instructions"
+harness = false
+required-features = ["instructions"]

@@ -148,7 +148,8 @@ crates/
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
-  noxerve-sim             placement, routing and membership simulations at 1,000 members
+  noxerve-sim             scale simulations, deterministic by seed: placement, balance, fan-out, relays, membership and failure detection under stress
+  noxerve-bench           benchmarks of the hot paths, counted in instructions and held to a committed baseline
   cargo-noxerve           `cargo noxerve`: build tools for service authors (pack, inspect, place)
 clients/
   python                  the client library for Python: calls and leases through a worker on the same node
