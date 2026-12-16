@@ -18,18 +18,22 @@
 //! of the same service and package form a group: membership frames from any
 //! other peer are ignored. Changes reach the program as [`Event`]s.
 //!
-//! Calls are routed here. A call with a key goes to the worker that
-//! placement ranks first for it, forwarded once if that is another worker.
-//! The worker itself runs one call at a time; the mesh hands calls to it as
-//! [`Job`]s and keeps forwarding, membership and replication going
-//! meanwhile.
+//! Calls are routed here, by load as this worker sees it
+//! ([`noxerve_placement::balance`]). A call with a key goes to the first
+//! worker in placement's ranking that is not overloaded (bounded loads). A
+//! call from a client without a key goes to the cheapest of two workers
+//! drawn from the view and this one (the power of two choices). Either is
+//! forwarded once if it goes to another worker, and a forwarded call runs
+//! where it arrives. The worker itself runs one call at a time; the mesh
+//! hands calls to it as [`Job`]s and keeps forwarding, membership and
+//! replication going meanwhile.
 //!
 //! A member that this worker cannot link to directly is reached through
 //! other members: see [`relay`].
 
 mod relay;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -41,6 +45,7 @@ use noxerve_net::{
     Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey, QuicLink,
 };
 use noxerve_pkg::Law;
+use noxerve_placement::balance::{LoadConfig, Loads, Rng};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
@@ -104,6 +109,8 @@ pub(crate) struct MeshConfig {
     /// How many replicas each piece of declared state has, at most
     /// (`[workers] replicas`).
     pub replicas: usize,
+    /// How the worker weighs load when it routes calls.
+    pub loads: LoadConfig,
     /// The declared state objects and their kinds.
     pub state: BTreeMap<String, noxerve_pkg::StateKind>,
     /// The declared leases.
@@ -150,6 +157,12 @@ pub(crate) struct Mesh {
     functions: OnceLock<Vec<String>>,
     /// The law of each function, by every name a call may use.
     laws: OnceLock<HashMap<String, Law>>,
+    /// Functions that take or return a session, by every name a call may
+    /// use: they run on the worker the client is connected to.
+    pinned: OnceLock<HashSet<String>>,
+    /// What this worker knows of the load of each worker, from the calls
+    /// it routes, and the draws of the power of two choices.
+    balance: Mutex<Balance>,
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
     pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
@@ -202,6 +215,11 @@ impl Mesh {
             jobs,
             functions: OnceLock::new(),
             laws: OnceLock::new(),
+            pinned: OnceLock::new(),
+            balance: Mutex::new(Balance {
+                loads: Loads::new(config.loads),
+                rng: Rng::new(random_u64()),
+            }),
             quic: OnceLock::new(),
             state: Replicas::new(me, config.state),
             leases: config.leases,
@@ -256,12 +274,25 @@ impl Mesh {
         &self.jobs
     }
 
-    /// Records the worker's functions, for [`FUNCTIONS`] requests, and the
-    /// law of each, by every name a call may use. Routing reads the laws:
-    /// they, not the caller, decide whether a call may be sent again.
-    pub fn set_functions(&self, functions: Vec<String>, laws: Vec<(String, Law)>) {
+    /// Records the worker's functions, for [`FUNCTIONS`] requests, the law
+    /// of each, by every name a call may use, and those that take or
+    /// return a session. Routing reads the laws: they, not the caller,
+    /// decide whether a call may be sent again.
+    pub fn set_functions(
+        &self,
+        functions: Vec<String>,
+        laws: Vec<(String, Law)>,
+        pinned: Vec<String>,
+    ) {
         let _ = self.functions.set(functions);
         let _ = self.laws.set(laws.into_iter().collect());
+        let _ = self.pinned.set(pinned.into_iter().collect());
+    }
+
+    /// Whether `function` takes or returns a session, and so runs on the
+    /// worker its client is connected to.
+    fn is_pinned(&self, function: &str) -> bool {
+        self.pinned.get().is_some_and(|p| p.contains(function))
     }
 
     /// The law of `function` as this worker's service declares it: `once`
@@ -718,6 +749,11 @@ impl Mesh {
                 guard.as_ref().expect("membership runs").view()
             };
             *self.view.write().expect("view lock") = view.clone();
+            self.balance
+                .lock()
+                .expect("balance lock")
+                .loads
+                .retain(|w| view.contains(w));
             let mut changed = false;
             for event in &out.events {
                 let emitted = match *event {
@@ -915,7 +951,15 @@ impl Mesh {
                 tokio::spawn(async move {
                     let deadline = Instant::now() + Duration::from_millis(call.deadline_ms);
                     let answer = mesh
-                        .run_call(&link, call.function, call.args, handles, call.key, deadline)
+                        .run_call(
+                            &link,
+                            call.function,
+                            call.args,
+                            handles,
+                            call.key,
+                            call.any,
+                            deadline,
+                        )
                         .await;
                     link.reply(call.id, answer);
                 });
@@ -1096,8 +1140,9 @@ impl Mesh {
 
     // ----- calls -----------------------------------------------------------
 
-    /// Runs a call that arrived on `link`: here, or with a key on the
-    /// worker placement picks.
+    /// Runs a call that arrived on `link`: with a key on the worker
+    /// responsible for it, with `any` on a worker chosen by load, and
+    /// otherwise here.
     #[allow(clippy::too_many_arguments)]
     async fn run_call(
         self: &Arc<Self>,
@@ -1106,6 +1151,7 @@ impl Mesh {
         args: Vec<Value>,
         handles: Vec<Handle>,
         key: Option<Vec<u8>>,
+        any: bool,
         deadline: Instant,
     ) -> Answer {
         if function == FUNCTIONS {
@@ -1122,19 +1168,33 @@ impl Mesh {
             local: link.local.filter(|_| !link.is_member()),
         };
         let Some(key) = key else {
+            // A call runs here unless its sender lets this worker choose.
+            // Even then, a call from another member runs here, so that a
+            // call is forwarded at most once; so does a call from a local
+            // client, whose process the kernel named to this worker only,
+            // and one that takes or returns a session, which stays with
+            // the client's connection.
+            if !any || link.is_member() || from.local.is_some() || self.is_pinned(&function) {
+                return self
+                    .call_local(function, args, handles, from, deadline)
+                    .await;
+            }
             return self
-                .call_local(function, args, handles, from, deadline)
+                .route_any(function, args, handles, deadline, from, true)
                 .await;
         };
         self.route(function, args, handles, key, deadline, from)
             .await
     }
 
-    /// Runs a call on the worker placement picks for `key`: here, or
-    /// forwarded once. If the function's law allows it (`read-only` or
-    /// `idempotent`), a failed attempt is tried on the next workers
-    /// placement ranks. A `once` function is sent to one worker only,
-    /// whatever the caller's hint says.
+    /// Runs a call on the worker responsible for `key`: here, or
+    /// forwarded once. That is the first worker in placement's ranking
+    /// whose load, as this worker sees it, stays within the bound (bounded
+    /// loads); with no worker overloaded, the first in rank. If the
+    /// function's law allows it (`read-only` or `idempotent`), a failed
+    /// attempt is tried on the next workers of that order. A `once`
+    /// function is sent to one worker only, whatever the caller's hint
+    /// says.
     pub(crate) async fn route(
         self: &Arc<Self>,
         function: String,
@@ -1144,37 +1204,133 @@ impl Mesh {
         deadline: Instant,
         from: Origin,
     ) -> Answer {
-        let view = self.view();
-        let ranked = self.place(&key, view.members().len());
+        let order = self.key_order(&key, true);
         let repeat = self.law(&function).may_repeat();
-        let tries = if repeat { ranked.len().min(3) } else { 1 };
+        let tries = if repeat { order.len().min(3) } else { 1 };
         let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
         let mut handles = Some(handles);
-        for (i, &target) in ranked.iter().take(tries).enumerate() {
+        for (i, &target) in order.iter().take(tries).enumerate() {
             let more = i + 1 < tries;
-            // Callables in the arguments go to the first worker tried; a
-            // retry passes copies.
-            let these = if more {
-                handles
-                    .as_ref()
-                    .map(|h| h.iter().map(Handle::duplicate).collect())
-            } else {
-                handles.take()
-            }
-            .unwrap_or_default();
-            let answer = if target == self.me {
-                self.call_local(function.clone(), args.clone(), these, from, deadline)
-                    .await
-            } else {
-                self.call_member(target, &function, args.clone(), these, deadline, repeat)
-                    .await
-            };
+            let these = take_handles(&mut handles, more);
+            let answer = self
+                .attempt(target, &function, &args, these, from, deadline, repeat)
+                .await;
             match answer {
                 Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
                 other => return other,
             }
         }
         Err(last)
+    }
+
+    /// Runs a call without a key on one worker chosen by load: the
+    /// cheapest, by calls in flight and latency, of two workers drawn from
+    /// the view and, when `here` is true, this one (the power of two
+    /// choices). Forwarded once if that is another worker. If the
+    /// function's law allows it, a failed attempt is tried on a new choice
+    /// among the workers not tried yet; a `once` function is sent to one
+    /// worker only.
+    pub(crate) async fn route_any(
+        self: &Arc<Self>,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Instant,
+        from: Origin,
+        here: bool,
+    ) -> Answer {
+        let repeat = self.law(&function).may_repeat();
+        let tries = if repeat { 3 } else { 1 };
+        let mut tried: Vec<WorkerId> = Vec::new();
+        let mut last = Failure::new(FailureKind::Unavailable, "no other worker in the view");
+        let mut handles = Some(handles);
+        for i in 0..tries {
+            let Some(target) = self.choose_any(here, &tried) else {
+                return Err(last);
+            };
+            tried.push(target);
+            let more = i + 1 < tries;
+            let these = take_handles(&mut handles, more);
+            let answer = self
+                .attempt(target, &function, &args, these, from, deadline, repeat)
+                .await;
+            match answer {
+                Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
+                other => return other,
+            }
+        }
+        Err(last)
+    }
+
+    /// Where a call with `key` goes, and its retries: placement's full
+    /// ranking over the view (without this worker unless `here`), the
+    /// first worker within the load bound first, then the rest in rank
+    /// order.
+    pub(crate) fn key_order(&self, key: &[u8], here: bool) -> Vec<WorkerId> {
+        let view = self.view();
+        let mut ranked = self.place(key, view.members().len());
+        if !here {
+            ranked.retain(|&w| w != self.me);
+        }
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .bounded_order(&ranked)
+    }
+
+    /// Where a call without a key goes: the power of two choices over the
+    /// view's workers not in `tried`, with this worker as a third
+    /// candidate when `here` is true; this worker is left out otherwise.
+    pub(crate) fn choose_any(&self, here: bool, tried: &[WorkerId]) -> Option<WorkerId> {
+        let members: Vec<WorkerId> = self
+            .view()
+            .members()
+            .iter()
+            .copied()
+            .filter(|w| !tried.contains(w) && (here || *w != self.me))
+            .collect();
+        let local = (here && !tried.contains(&self.me)).then_some(self.me);
+        let now = self.now();
+        let mut guard = self.balance.lock().expect("balance lock");
+        let Balance { loads, rng } = &mut *guard;
+        loads.choose(&members, local, now, rng)
+    }
+
+    /// One attempt of a routed call on `target`, this worker or another,
+    /// counted in what this worker knows of `target`'s load.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attempt(
+        self: &Arc<Self>,
+        target: WorkerId,
+        function: &str,
+        args: &[Value],
+        handles: Vec<Handle>,
+        from: Origin,
+        deadline: Instant,
+        repeat: bool,
+    ) -> Answer {
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .begin(target);
+        let started = Instant::now();
+        let answer = if target == self.me {
+            self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
+                .await
+        } else {
+            self.call_member(target, function, args.to_vec(), handles, deadline, repeat)
+                .await
+        };
+        let ok = !matches!(&answer, Err(f) if f.is_retryable());
+        let now = self.now();
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .end(target, now, started.elapsed(), ok);
+        answer
     }
 
     /// Hands a call to this worker.
@@ -1235,9 +1391,24 @@ impl Mesh {
             ));
         }
         let deadline = Instant::now() + CALL_DEADLINE;
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .begin(target);
+        let started = Instant::now();
         let repeat = self.law(function).may_repeat();
-        self.call_member(target, function, args, handles, deadline, repeat)
-            .await
+        let answer = self
+            .call_member(target, function, args, handles, deadline, repeat)
+            .await;
+        let ok = !matches!(&answer, Err(f) if f.is_retryable());
+        let now = self.now();
+        self.balance
+            .lock()
+            .expect("balance lock")
+            .loads
+            .end(target, now, started.elapsed(), ok);
+        answer
     }
 
     /// Calls `function` on every other worker in the view, all at once.
@@ -1389,6 +1560,26 @@ impl Mesh {
             .sum();
         (links.len(), exports, imports)
     }
+}
+
+/// What a worker knows of load, and its source of random draws.
+struct Balance {
+    loads: Loads,
+    rng: Rng,
+}
+
+/// The handles for one attempt of a call: copies when more attempts may
+/// follow, the originals for the last one. Callables in the arguments go to
+/// the first worker tried; a retry passes copies.
+fn take_handles(handles: &mut Option<Vec<Handle>>, more: bool) -> Vec<Handle> {
+    if more {
+        handles
+            .as_ref()
+            .map(|h| h.iter().map(Handle::duplicate).collect())
+    } else {
+        handles.take()
+    }
+    .unwrap_or_default()
 }
 
 /// Where a call that this worker runs came from.
@@ -1604,6 +1795,7 @@ impl Link {
                     key,
                     deadline_ms,
                     idempotent,
+                    any: false,
                 })
             },
             deadline,

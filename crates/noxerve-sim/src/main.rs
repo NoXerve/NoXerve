@@ -6,9 +6,11 @@
 //! status 1, so CI catches regressions. Results are printed as Markdown and
 //! can be written as JSON.
 //!
-//! Scenarios cover placement and membership, the latter also on
-//! heterogeneous nodes and networks. Routing and state will add their own
-//! as they are built.
+//! Scenarios cover placement, load-aware call routing and membership, the
+//! latter also on heterogeneous nodes and networks. State will add its own
+//! as it is built.
+
+mod balance;
 
 use clap::Parser;
 use noxerve_membership::sim::{NetConfig, Sim, Slowness};
@@ -47,6 +49,12 @@ struct Args {
     /// Scale the time limits, for slow machines (2.0 = twice as lenient).
     #[arg(long, default_value_t = 1.0)]
     time_factor: f64,
+    /// Workers in the call routing scenarios (one group of one service).
+    #[arg(long, default_value_t = 16)]
+    workers: usize,
+    /// Calls simulated in each call routing scenario.
+    #[arg(long, default_value_t = 200_000)]
+    calls: usize,
     /// Skip the heterogeneous membership scenario (three distant sites,
     /// slow members, loss), which simulates the members twice.
     #[arg(long)]
@@ -409,6 +417,109 @@ fn weights_and_needs(args: &Args, r: &mut Report) {
     );
 }
 
+/// Load-aware call routing in one group: a hot key, one slow worker, and
+/// keys spread evenly. Each runs without and with load (see
+/// [`balance`]). Times are virtual: each worker serves one call at a time,
+/// with exponential service times of mean 1 ms (10 ms for the slow
+/// worker), 0.1 ms per link hop, and Poisson arrivals at half the group's
+/// capacity, each at a random worker.
+fn balancing(args: &Args, r: &mut Report) {
+    use balance::{Routing, Workload, run};
+    let n = args.workers.max(2);
+    let start = Instant::now();
+    let even = Workload {
+        workers: n,
+        service_ns: vec![1e6; n],
+        rate: 0.5 * n as f64 * 1000.0,
+        calls: args.calls,
+        keyed: true,
+        hot_share: 0.0,
+        seed: args.seed,
+    };
+    let hot = Workload {
+        hot_share: 0.1,
+        ..even.clone()
+    };
+    let mut slow_service = vec![1e6; n];
+    slow_service[0] = 1e7;
+    let slow = Workload {
+        service_ns: slow_service,
+        // Half of what the group can serve: 15 fast workers and one at a
+        // tenth of their speed.
+        rate: 0.5 * ((n - 1) as f64 + 0.1) * 1000.0,
+        keyed: false,
+        ..even.clone()
+    };
+    for (scenario, work) in [
+        ("routing: hot key", &hot),
+        ("routing: slow worker", &slow),
+        ("routing: even keys", &even),
+    ] {
+        let before = run(work, Routing::WithoutLoad);
+        let after = run(work, Routing::WithLoad);
+        for (when, o) in [("without load", &before), ("with load", &after)] {
+            r.add(
+                scenario,
+                format!("busiest worker / mean, {when}"),
+                o.busiest,
+                "×",
+                Limit::Report,
+            );
+            r.add(
+                scenario,
+                format!("longest queue, {when}"),
+                o.longest_queue as f64,
+                "calls",
+                Limit::Report,
+            );
+            r.add(
+                scenario,
+                format!("p50 latency, {when}"),
+                o.p50_ms,
+                "ms",
+                Limit::Report,
+            );
+            r.add(
+                scenario,
+                format!("p99 latency, {when}"),
+                o.p99_ms,
+                "ms",
+                Limit::Report,
+            );
+        }
+        if work.keyed {
+            r.add(
+                scenario,
+                "keyed calls off their first rank, with load",
+                after.off_first_rank,
+                "",
+                Limit::Report,
+            );
+        }
+        // Load must help where one worker is overloaded, and cost little
+        // where none is.
+        let limit = if work.hot_share > 0.0 || work.service_ns[0] > 1e6 {
+            Limit::AtMost(before.p99_ms / 2.0)
+        } else {
+            Limit::AtMost(before.p99_ms * 1.25)
+        };
+        r.add(
+            scenario,
+            "p99 latency with load (limit from without)",
+            after.p99_ms,
+            "ms",
+            limit,
+        );
+    }
+    r.add(
+        "routing",
+        "run time, all runs (wall clock)",
+        start.elapsed().as_secs_f64(),
+        "s",
+        Limit::AtMost(60.0 * args.time_factor * (args.calls as f64 / 200_000.0).max(1.0)),
+    );
+}
+
 /// Membership on a simulated network: every member joins through a random
 /// member that is already in, one crashes, then 10% of all messages are
 /// lost. Times are virtual (one protocol period is 1 s); only "run time"
@@ -759,6 +870,7 @@ fn main() {
     load_balance(&args, &mut report);
     churn(&args, &mut report);
     weights_and_needs(&args, &mut report);
+    balancing(&args, &mut report);
     membership(&args, &mut report);
     if !args.skip_heterogeneous {
         heterogeneous(&args, &mut report);

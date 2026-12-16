@@ -109,6 +109,19 @@ interface peer {
     /// Calls one peer.
     call: func(target: worker-id, function: string, args: payload) -> result<payload, error>;
 
+    /// Calls one other worker of the current view, which the runtime
+    /// library chooses by load: the cheaper of two workers drawn at random,
+    /// by calls in flight and latency. Sent to one worker; the host never
+    /// repeats it.
+    call-any: func(function: string, args: payload) -> result<payload, error>;
+
+    /// Calls the other worker responsible for `key`: the first worker of
+    /// placement's ranking, this one left out, whose load stays within the
+    /// bound, then the rest in rank order. `attempt` n takes the worker at
+    /// position n of that order, so that a retry goes to the next. Sent to
+    /// one worker; the host never repeats it.
+    call-key: func(key: list<u8>, attempt: u32, function: string, args: payload) -> result<payload, error>;
+
     /// Calls every other worker in the current view, all at once, and
     /// collects the replies.
     broadcast: func(function: string, args: payload) -> list<tuple<worker-id, result<payload, error>>>;

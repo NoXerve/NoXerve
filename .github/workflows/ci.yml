@@ -15,9 +15,9 @@ name: CI
 on:
   push:
     branches: [master]
-    paths-ignore: ["**.md", "docs/**", "LICENSE", ".gitignore"]
+    paths-ignore: ["**.md", "docs/**", "imgs/**", "LICENSE", ".gitignore"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "LICENSE", ".gitignore"]
+    paths-ignore: ["**.md", "docs/**", "imgs/**", "LICENSE", ".gitignore"]
   # Nightly: the scale checks at 10,000 nodes.
   schedule:
     - cron: "17 3 * * *"

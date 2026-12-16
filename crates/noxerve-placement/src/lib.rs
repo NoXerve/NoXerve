@@ -19,6 +19,12 @@
 //! message key, and [`fanout::relay`] delivers and repairs broadcasts along
 //! it.
 //!
+//! The [`balance`] module adds load to the choice of a worker for one call:
+//! rendezvous hashing with bounded loads for a call with a key, which keeps
+//! the ranking's first member unless it is overloaded, and the power of two
+//! choices over a peak-EWMA cost for a call without one. Each caller
+//! decides from the load it observes itself.
+//!
 //! Placement assumes everyone agrees on the membership. That agreement is the
 //! [`View`]: an epoch number plus the member list. Producing views is the job
 //! of membership (gossip), not of this crate. There is no coordinator or
@@ -26,6 +32,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod balance;
 pub mod fanout;
 
 /// Identifies a worker: derived from its peer ID, unique across a deployment.

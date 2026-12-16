@@ -16,7 +16,7 @@ A service declares what it is, and never how to run it. The runtime library deci
 
 | The service declares | The runtime library decides, and the service never sees |
 |---|---|
-| the interfaces it exports and imports | which worker answers each call, and whether that worker is local or remote |
+| the interfaces it exports and imports | which worker answers each call, by key and by load, and whether that worker is local or remote |
 | the state it keeps, and the kind of each part | where the copies of that state live |
 | what a node must offer to run it (`[needs]`) | which nodes exist, and how they are configured |
 | how far it may scale (`[workers] min` and `max`) | how many workers run, on which nodes, and when they start, stop or move |
@@ -73,7 +73,7 @@ No node, process or committee is special. Nothing is provisioned as a scheduler,
   <img width="1000" src="imgs/how-it-fits.svg" alt="Three nodes (machines) run service X as four workers and service Y as two; node A runs two workers of service X. Each worker is its own process: the worker on top of the NoXerve runtime library that its program embeds, on the node's operating system. Workers talk peer-to-peer: shared memory on the same node, QUIC with mutual TLS between nodes."/>
 </p>
 
-A service scales by its workers: here service X runs as four workers, two of them on node A, and service Y as two. A node may run any number of workers of a service, and every service has workers on more than one node, so losing a node loses no service. Every worker of a service is alike, and calls to the service go to whichever worker placement picks.
+A service scales by its workers: here service X runs as four workers, two of them on node A, and service Y as two. A node may run any number of workers of a service, and every service has workers on more than one node, so losing a node loses no service. Every worker of a service is alike, and calls to the service go to whichever worker placement picks, or to a less loaded one when that worker is overloaded; each caller balances its own calls, so there is no load balancer either.
 
 Each node is a machine. Each worker on it is one process: the worker's code on top of the runtime library that its program embeds, with its own peer ID and links. A crash takes down one worker only. Workers of a service talk to each other directly, over whatever link they share: a Unix socket (later shared memory) on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
 
@@ -139,12 +139,12 @@ crates/
   noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory
   noxerve-membership      leaderless gossip membership (SWIM with Lifeguard), sans-IO
   noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
-  noxerve-placement       rendezvous placement, views, node profiles and needs
+  noxerve-placement       rendezvous placement, views, node profiles and needs, choosing by load
   noxerve-replication     the coordination ladder: map (CRDT), register (ABD), stamps and quorums
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
-  noxerve-sim             membership simulations at 1,000 members
+  noxerve-sim             placement, routing and membership simulations at 1,000 members
   cargo-nox               `cargo nox`: build tools for service authors (pack, inspect, place)
 clients/
   python                  the client library for Python: calls and leases through a worker on the same node

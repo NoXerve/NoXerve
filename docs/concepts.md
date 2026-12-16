@@ -73,7 +73,9 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **Session.** A connection between a client and a worker that has state of its own, declared as a WIT `resource`. Opening it is the resource's constructor, whose arguments say who connects and why; the service may refuse. Its methods are the calls, and dropping the handle closes it.
 
-**Peer call.** A call from a worker to another member of its group (`peer.call` in the WIT, `Worker::call` in the runtime library), or to all of them (`peer.broadcast`, `Worker::broadcast`).
+**Peer call.** A call from a worker to another member of its group: a named one (`peer.call` in the WIT, `Worker::call` in the runtime library), the one responsible for a key (`peer.call-key`, `Worker::call_key`), any one (`peer.call-any`, `Worker::call_any`), or all of them (`peer.broadcast`, `Worker::broadcast`).
+
+**Load-aware routing.** How the runtime library picks the worker that runs one call, from what the caller observes itself: its own calls in flight to each worker and a peak-EWMA latency (one that jumps to a slow answer at once and comes down slowly). A call with a key goes to the first worker placement ranks for it, or the next in rank when that one is overloaded (**bounded loads**); a call that any worker may answer goes to the cheaper of two workers drawn at random, with the caller's own worker as a third candidate (**two choices**). There is no balancer: each caller balances its own calls, and the choice decides which worker runs a call, never how many. See [placement.md](placement.md#choosing-by-load).
 
 **NoxDataType.** A value that may contain **callables**. A callable is a function of some worker that can be passed around as data and invoked from anywhere; it always runs on the worker that created it. See [datatype.md](datatype.md).
 

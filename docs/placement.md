@@ -1,8 +1,8 @@
 # Placement and membership
 
-NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
+NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key, and which worker runs a call given load), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
 
-Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views, placement and broadcast trees) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
+Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views, placement, choosing by load and broadcast trees) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
 
 ## 1. Views: who exists
 
@@ -45,7 +45,26 @@ Placement must stay put when membership changes, never pick the same member twic
 
 ### Failure handling
 
-If the first member for a key does not answer, a caller tries the next one in the list. For example, if the list is `[4, 3, 8, 6]` and worker 6 fails, callers use 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
+If the worker chosen for a key does not answer, a caller tries the next one in the list. For example, if the list is `[4, 3, 8, 6]` and worker 6 fails, callers use 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
+
+### Choosing by load
+
+Placement says who is responsible for a key; load says whether that worker should take one more call now. Every caller decides that for itself, from what it observes, with no balancer and no message ([`balance.rs`](../crates/noxerve-placement/src/balance.rs), specified in [protocol.md, section 6.9](protocol.md#69-choosing-by-load)). For each worker, a caller's `Loads` holds its own calls in flight there and a peak EWMA of their latency: a slow answer raises the estimate at once, fast answers bring it down slowly, a failure counts as a 1 s sample, and an estimate with no new samples decays toward zero, so a worker that was slow is tried again later.
+
+- **With a key: rendezvous hashing with bounded loads** (Mirrokni, Thorup and Zadimoghaddam, 2018). The caller walks the key's full ranking and takes the first worker whose calls in flight stay within ⌈c × mean⌉ once the new call is counted; c is 1.25 by default. When no worker is overloaded, that is the first in rank, so the key keeps its worker and that worker's caches. A hot key spills over to the next workers in its own ranking, in order, and comes back when the load falls.
+- **Without a key: the power of two choices** (Mitzenmacher, 2001). The caller draws two workers of the view at random and takes the one with the lower (calls in flight + 1) × latency. When the call may run on the caller's own worker, that worker is a third candidate whose latency has no link in it, so an idle worker runs its own calls and a busy or slow one passes them on.
+
+Both choices are pure functions of the observations, the ranking and a seeded random source, so they are tested as laws: with equal load bounded loads returns exactly the first rank, no worker that takes calls goes above ⌈c × mean⌉, and two choices never picks a worker outside the view ([`tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs)). Where the runtime library applies them, and why a client's own connection is not a per-call choice, is in [architecture.md](architecture.md#how-a-call-travels).
+
+**Measured.** `noxerve-sim` simulates one group of 16 workers, each serving one call at a time with exponential service times of mean 1 ms, 0.1 ms per link hop, and Poisson arrivals at half the group's capacity, each at a random worker: 200,000 calls per run, seed 1, each scenario run without load (first rank for a key, the arrival worker otherwise) and with load. In the hot-key scenario, one key carries 10% of the calls, more than its first worker can serve. In the slow-worker scenario, one worker serves at a tenth of the others' speed and calls carry no key.
+
+| Scenario | Longest queue, without → with load | p50 latency | p99 latency | Keyed calls off their first rank |
+|---|---|---|---|---|
+| hot key | 6,200 → 14 calls | 1.82 → 1.60 ms | 5,782 → 10.4 ms | 9.2% |
+| slow worker | 9,678 → 12 calls | 1.45 → 1.49 ms | 80,823 → 8.4 ms | – |
+| even keys | 15 → 11 calls | 1.57 → 1.47 ms | 9.31 → 8.05 ms | 6.2% |
+
+Without load, the hot key's worker and the slow worker receive more than they can serve, so their queues, and the tail latency, grow for as long as the run lasts; the numbers above are for this run's length. With load, both stay bounded. With keys spread evenly, 6.2% of keyed calls leave their first rank, briefly, while a caller has a call in flight to it; the tail still shortens. CI runs these scenarios on every run and fails if the p99 latency with load is not at most half of that without it where one worker is overloaded, or more than 1.25 times it where none is.
 
 ### Broadcast trees
 

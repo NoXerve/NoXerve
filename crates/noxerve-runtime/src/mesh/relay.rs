@@ -1130,6 +1130,54 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn keyed_calls_and_calls_by_load_go_through_relays() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+
+        // A key that placement gives to C, called on A.
+        let key = (0..)
+            .map(|i| format!("k{i}").into_bytes())
+            .find(|k| a.worker.place(k, 1) == [c.worker.id()])
+            .unwrap();
+        until("a's keyed call reaches c", async || {
+            let got = a.worker.call_key(&key, "t.whoami", vec![], vec![]).await;
+            got.ok().map(|r| r.value) == Some(expected.clone())
+        })
+        .await;
+        assert!(pooled(&a, &c).unwrap().relayed);
+
+        // A call that any worker may answer, chosen by load: with B busy as
+        // A sees it, the choice is C, reached through B.
+        let mesh = a.worker.mesh().clone();
+        for _ in 0..50 {
+            mesh.balance.lock().unwrap().loads.begin(b.worker.id());
+        }
+        for _ in 0..3 {
+            let deadline = Instant::now() + CALL_DEADLINE;
+            let got = mesh
+                .route_any(
+                    "t.whoami".into(),
+                    vec![],
+                    vec![],
+                    deadline,
+                    Origin::default(),
+                    false,
+                )
+                .await;
+            assert_eq!(got.unwrap().0, expected);
+        }
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn calls_fail_over_to_the_next_relay_by_their_law() {
         let [ka, kc, k1, k2, k3] = keys();
         forbid_direct(ka.peer_id(), kc.peer_id());

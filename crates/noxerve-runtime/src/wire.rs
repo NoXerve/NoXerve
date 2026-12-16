@@ -221,6 +221,12 @@ pub struct Call {
     /// (`read-only` or `idempotent`) allows it, whatever this says.
     #[serde(default, skip_serializing_if = "is_false")]
     pub idempotent: bool,
+    /// Without a key: the sender lets the receiver run the call on any
+    /// worker of its group, which the receiver chooses by load and
+    /// forwards the call to once. Without it, a call without a key runs on
+    /// the receiver.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub any: bool,
 }
 
 /// An invocation of a callable.
@@ -1153,6 +1159,7 @@ mod tests {
             key: Some(b"k".to_vec()),
             deadline_ms: 10_000,
             idempotent: true,
+            any: true,
         }));
         round_trip(Frame::Reply(Reply {
             id: 3,
