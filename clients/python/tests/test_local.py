@@ -262,15 +262,29 @@ def test_a_client_that_stops_asking_loses_the_lease(group):
 
 
 def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
-    """A client that waits no longer than it chose makes the worker stop
-    contending for it."""
+    """A client that waits no longer than it chose leaves the worker's
+    queue; the holder, which keeps asking, keeps the lease."""
     from noxerve import LeaseTimeout
 
-    w = group["workers"]
-    with Client.connect_unix(w["w1"]["socket"]) as a, Client.connect_unix(w["w2"]["socket"]) as b:
+    w1 = group["workers"]["w1"]["socket"]
+    with Client.connect_unix(w1) as a, Client.connect_unix(w1) as b:
         with a.lease(LEASE) as lease:
-            with pytest.raises(LeaseTimeout):
-                b.lease(LEASE, wait=0.5)
+            outcome: list = []
+
+            def wait_briefly():
+                try:
+                    b.lease(LEASE, wait=0.5)
+                    outcome.append("held")
+                except LeaseTimeout:
+                    outcome.append("gave up")
+
+            waiting = threading.Thread(target=wait_briefly)
+            waiting.start()
+            # The holder keeps asking while the other waits.
+            while waiting.is_alive():
+                assert lease.held()
+                time.sleep(0.02)
+            assert outcome == ["gave up"]
             assert lease.held()
         # Released: b is granted it, under a newer epoch.
         with b.lease(LEASE) as taken:

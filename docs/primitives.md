@@ -223,7 +223,7 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **What the runtime library may do:** move the lease to another worker when membership declares its holder dead, or hand it over on purpose.
 - **Rules it enforces:** S4 and S6: safe under any minority of failures, any pace, pause or clock step; each epoch has one holder, and epochs only grow; the holder keeps the lease until a newer epoch supersedes it, and learns it is behind and stops: from its confirm rounds, from the new holder, or from a sink's refusal.
 - **Built from:** [quorum system](foundations.md#r4-quorum-system), [stamp order](foundations.md#r3-stamp-order), [effect keys](foundations.md#r8-effect-keys), [placement](foundations.md#r5-placement) (succession).
-- **Today:** state kind `lease`, run by the runtime library between native workers, with each voter's state stored in the worker's data directory; leases for hosted components are planned. Succession, grants, holding, planned handover and the voters' stored state are in [replication.md](replication.md#lease-leaderless-quorum).
+- **Today:** state kind `lease`, run by the runtime library between workers that run their own functions, with each voter's state stored in the worker's data directory; leases for hosted components are planned. Succession, grants, holding, planned handover and the voters' stored state are in [replication.md](replication.md#lease-leaderless-quorum).
 - **Terms:** *lease*, *holder*, *epoch*, *fencing token*, *confirm*, *succession order*.
 
 ### Lock and queue (planned)

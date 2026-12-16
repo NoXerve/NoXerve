@@ -19,7 +19,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its deployment by name and calls the deployment's service manager. Zero time is being finished: leases, membership and blob collection still read local timers, and move to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its deployment by name and calls the deployment's service manager. Zero time is being finished: leases are fenced by epoch with no clock; membership and blob collection still read local timers, and move to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -110,7 +110,7 @@ let worker = Worker::builder("org.example.echo")
     .await?;
 ```
 
-A lease lets one worker at a time act. Each grant carries a fencing token that only grows, which the worker sends with its effects:
+A lease names one worker that acts for the group. Each grant carries a fencing token with a newer epoch, which the worker sends with its effects, so that a sink refuses a former holder's:
 
 ```rust
 let worker = Worker::builder("org.example.jobs")
@@ -121,7 +121,7 @@ let worker = Worker::builder("org.example.jobs")
     .await?;
 let lease = worker.lease("scheduler")?;
 lease.acquire().await?;                   // waits until this worker holds it
-while let Some(token) = lease.held() {    // `None` once its own deadline has passed
+while let Some(token) = lease.held() {    // `None` once it learns of a newer epoch
     run_one_job(token).await?;
 }
 ```
@@ -133,12 +133,12 @@ from noxerve import Client
 
 c = Client.connect_unix("/run/jobs/worker.sock", key_file="me.key")
 print(c.call("org.example.jobs", "jobs.whoami"))   # the worker knows this process's uid and pid from the kernel
-with c.lease("scheduler", wait=30) as lease:      # raises if refused or not granted in time
-    while lease.held():                           # False once this process's own deadline passes
+with c.lease("scheduler") as lease:              # waits until granted
+    while lease.held():                           # asks the worker; False once the lease is lost
         run_one_job(lease.token)
 ```
 
-The worker releases the lease as soon as the program's connection closes, so a killed program frees it at once, and when the program stops asking in time.
+The worker releases the lease as soon as the program's connection closes, so a killed program frees it at once, and when the program stops asking for a number of the worker's rounds.
 
 See [docs/architecture.md](docs/architecture.md#the-runtime-library) for the whole API, and [`examples/`](examples) for complete programs.
 
@@ -182,7 +182,7 @@ cargo install --path crates/cargo-noxerve    # adds `cargo noxerve`
 | Example | What it shows | Checked by |
 |---|---|---|
 | [`pair`](examples/pair) | two workers admit each other by a shared secret, call each other, lend a callable, and share a map and a register | [`tests`](examples/pair/tests) |
-| [`lease`](examples/lease) | three workers contend for one lease; kill the holder and another takes it under a larger token | [`tests`](examples/lease/tests) |
+| [`lease`](examples/lease) | three workers contend for one lease; kill the holder and another takes it under a newer epoch | [`tests`](examples/lease/tests) |
 | [`host-wasm`](examples/host-wasm) | three hosts run a WebAssembly service from its `.nox` package; a killed worker leaves every view and the rest keep serving | [`tests`](examples/host-wasm/tests) |
 | [`local`](examples/local) | programs on a node call a worker and hold a lease through it, over a Unix socket | [`test_local.py`](clients/python/tests/test_local.py) |
 

@@ -187,7 +187,9 @@ impl Lending {
                     self.changed.notify_waiters();
                     return Ok(LocalLeaseAnswer::NotHeld);
                 }
-                if st.lessee == Some(link.id) {
+                // A lending of this client that is being released ends
+                // first; then this client waits its turn like any other.
+                if st.lessee == Some(link.id) && !st.releasing {
                     return match st.lent {
                         Some(_) => Ok(self.answer(mesh, &mut st, link.id)),
                         None => Err(Failure::new(
