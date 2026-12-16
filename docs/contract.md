@@ -10,7 +10,7 @@ Status: design. Guarantees G2 and G10 depend on parts that are planned; see [roa
 
 - **Node.** A machine.
 - **Worker.** An operating-system process that embeds the runtime library and runs the service's code.
-- **Declaration.** The service's exported and imported interfaces; its state and the kind of each part (for example `map`, `register`, `lease`); its needs (`[needs]`: the features and amounts a node must offer); and its scale bounds (`[workers] min` and `max`).
+- **Declaration.** The service's exported and imported interfaces; its state and the kind of each part (for example `map`, `register`, `hold`); its needs (`[needs]`: the features and amounts a node must offer); and its scale bounds (`[workers] min` and `max`).
 - **Eligible node.** A node whose stated profile meets the service's `[needs]`.
 - **Placement.** Which worker serves each call; on which nodes workers and copies of state live; how many workers run; and when each starts, stops or moves.
 - **Placement transparency.** No interface lets the service name a node, an address, a number of workers per node or a moment to act; and the service gives the same results under every placement, except that a call may fail by its deadline.
@@ -45,7 +45,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | E1 | Workers and nodes fail only by stopping. An admitted worker follows the protocol. |
 | E2 | Messages may be delayed, lost or reordered, but the links are eventually stable for long enough for workers that are up to reach each other, directly or through other workers that relay for them. |
 | E3 | Enough eligible nodes exist for the load, up to `[workers] max`. |
-| E4 | For state that needs a quorum (`register`, `lease`), a majority of the workers holding it are up and can reach each other. |
+| E4 | For state that needs a quorum (`register`, `hold`), a majority of the workers holding it are up and can reach each other. |
 
 **Guarantees: safety.** These hold always, under any pattern of failures and delays.
 
@@ -56,7 +56,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | G3 | A call not declared idempotent is never sent to a second worker. |
 | G4 | No call waits past its deadline: it returns a result or fails by then. |
 | G5 | Workers that share the same view of their group agree on which worker is responsible for each key, and a call with that key goes to it unless its caller sees it overloaded, then to the next in the same ranking. |
-| G6 | Declared state keeps the semantics of its kind: a `register` behaves as a single copy; copies of a `map` that received the same updates hold the same value; a `lease` accepts writes from at most one holder at a time. |
+| G6 | Declared state keeps the semantics of its kind: a `register` behaves as a single copy; copies of a `map` that received the same updates hold the same value; a `hold` has at most one holder per epoch, its epochs only grow, and a fenced sink takes a holder's effects in epoch order, never an older epoch after a newer one. |
 | G11 | The runtime library repeats, reorders, regroups or runs at once only operations whose declared laws allow it, so a result never depends on how many times, in what order, in what grouping or how concurrently the parts of an operation ran. G3 is the case of repetition. |
 
 **Guarantees: liveness.** These hold eventually, whenever E2–E4 hold.

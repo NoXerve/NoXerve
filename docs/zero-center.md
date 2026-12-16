@@ -21,7 +21,7 @@ Different state needs different amounts of agreement. NoXerve always uses the **
 |---|---|---|---|---|
 | 1 | **Computed** | none | yes | placement, replica sets, which worker handles a key |
 | 2 | **Coordination-free** (CRDTs) | gossip, in the background | yes | state kinds `map` (last writer wins per key) and `log` (one log per writer); later `counter`, `set` |
-| 3 | **Leaderless quorum** | one or two round trips to a majority | no | keyed state with `linearizable` (`register` today) and holds (`lease` today); the epoch counter that fences each key |
+| 3 | **Leaderless quorum** | one or two round trips to a majority | no | keyed state with `linearizable` (`register` today) and holds (the kind `hold`); the epoch counter that fences each key |
 | 4 | **Leaderless consensus** | a consensus round on a majority | no | state kind `queue` (planned) |
 
 ```mermaid
@@ -45,7 +45,7 @@ flowchart TD
 
 **Rung 2: coordination-free.** A CRDT (conflict-free replicated data type) accepts writes on any replica and merges replicas in any order to the same result. A `map` entry carries a tag of (counter, writer id, incarnation), where the counter is the writer's Lamport counter; on merge, the higher tag wins. No wall clock enters the tag (see [platform.md](platform.md)).
 
-**Rung 3: leaderless quorum.** A `register` gives linearizable reads and writes without a leader, as in the ABD algorithm (Attiya, Bar-Noy and Dolev, 1995). A write asks a majority for the highest tag, then stores the value with a higher tag on a majority; a tag is a (epoch, sequence) stamp and the writer. A read collects a majority, takes the highest tag, and writes it back to a majority before it returns, so a later read cannot see an older value. The epoch that fences a key's operations comes from an epoch counter on the same replicas, run the same way, so every worker shares it. A hold (planned) is such an epoch counter whose increments name their holder: at most one holder per epoch.
+**Rung 3: leaderless quorum.** A `register` gives linearizable reads and writes without a leader, as in the ABD algorithm (Attiya, Bar-Noy and Dolev, 1995). A write asks a majority for the highest tag, then stores the value with a higher tag on a majority; a tag is a (epoch, sequence) stamp and the writer. A read collects a majority, takes the highest tag, and writes it back to a majority before it returns, so a later read cannot see an older value. The epoch that fences a key's operations comes from an epoch counter on the same replicas, run the same way, so every worker shares it. A hold is such an epoch counter whose increments name their holder: at most one holder per epoch.
 
 **Rung 4: leaderless consensus.** A queue needs every replica to agree on one order of operations. This needs consensus. NoXerve will use a leaderless protocol (EPaxos and CASPaxos are candidates), so that any replica can propose. This is planned, not built.
 
@@ -76,7 +76,7 @@ Gossip means two workers may briefly hold different views. Rendezvous placement 
 
 **The log carries the fact; a call only wakes the reader.** No state that must not be lost travels only inside a call. To hand work to another worker, write it into declared state (a `map` entry, later a `queue`), then call the worker to tell it to look. If the call is lost, the reader still finds the work the next time it reads.
 
-**An epoch on every hold.** Every hold carries an epoch that only grows from holder to holder. A replica or resource refuses a request with an older epoch than one it has already taken. A holder that was paused or cut off and still believes it holds is stopped this way, with no clock ([foundations.md, section 10](foundations.md#10-holds-and-fences)). Today's `lease` fences with a `Stamp`, an epoch and a sequence number (see [replication.md](replication.md)).
+**An epoch on every hold.** Every hold carries an epoch that only grows from holder to holder. A replica or resource refuses a request with an older epoch than one it has already taken. A holder that was paused or cut off and still believes it holds is stopped this way, with no clock ([foundations.md, section 10](foundations.md#10-holds-and-fences)). Today's `hold` fences with a `Stamp`, an epoch and a sequence number (see [replication.md](replication.md)).
 
 ## What "center" does not mean
 
@@ -90,7 +90,7 @@ The node's own operating system kernel handles interrupts, schedules threads and
 | Quorum checks (`2w > n`, `r + w > n`) and stamp fencing | built: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | State kinds declared in the manifest | built: parsed and checked by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) |
 | Gossip membership | built and run by the runtime library over links: [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs), simulated at 1,000 workers |
-| `map` (CRDT), `register` (ABD), epoch counters and `lease` (fenced quorum) replication | built and run by the runtime library between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs), [`noxerve-runtime`](../crates/noxerve-runtime/src/lease.rs) |
+| `map` (CRDT), `register` (ABD), epoch counters and `hold` (fenced quorum) replication | built and run by the runtime library between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs), [`noxerve-runtime`](../crates/noxerve-runtime/src/hold.rs) |
 | `log` (coordination-free) replication | built as a state machine, not yet run by the runtime library: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | `counter`, `set`, `queue`, holds | planned (later) |
 

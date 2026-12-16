@@ -8,7 +8,8 @@ from typing import Hashable
 
 @dataclass(frozen=True, order=True)
 class Token:
-    """A fencing token: a stamp, larger for every new grant of a lease.
+    """The epoch of a hold, as a stamp: ``(epoch, 0)`` for a grant, with
+    a newer epoch for every grant.
 
     Send it with every effect of the holder, so that a :class:`SinkFence` can
     refuse the effects of a former holder. Tokens compare by epoch, then
@@ -46,9 +47,12 @@ class SinkFence:
 
     It takes each effect id at most once, and refuses effects whose token is
     older than the newest it has seen, so a former holder that kept running
-    cannot act through it. Effect ids should come from the request an effect
-    answers, so that a new holder redoing unanswered work produces the same
-    ids. Taken ids are kept for good.
+    cannot act through it. A new holder first raises the fence of every sink
+    it will read or write (:meth:`raise_to`), then reads: whatever it reads
+    then comes after every effect of an older epoch that the sink will ever
+    take. Effect ids should come from the request an effect answers, so that
+    a new holder redoing unanswered work produces the same ids. Taken ids are
+    kept for good.
     """
 
     def __init__(self):
@@ -63,6 +67,14 @@ class SinkFence:
     def __len__(self) -> int:
         """The number of effect ids taken."""
         return len(self._taken)
+
+    def raise_to(self, token: Token) -> None:
+        """Raises the fence to `token` without taking an effect: from now on,
+        effects under older tokens are refused. Raises :class:`Stale` for a
+        token older than the newest seen."""
+        if self._newest is not None and token < self._newest:
+            raise Stale(self._newest)
+        self._newest = token
 
     def accept(self, token: Token, effect: Hashable) -> None:
         """Takes the effect `effect` under `token`, or raises :class:`Stale` or

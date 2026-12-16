@@ -50,7 +50,7 @@ use noxerve_replication::watch::MapBatch;
 use noxerve_replication::{Incarnation, Stamp};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::lease::hex;
+use crate::hold::hex;
 use crate::mesh::{Link, Mesh};
 use crate::watch::Watches;
 use crate::wire::{
@@ -657,7 +657,7 @@ impl Replicas {
             },
         };
         let path = root.join(hex(name.as_bytes())).join(hex(key));
-        match crate::lease::write_atomic(&path, &wire::to_cbor(&durable)) {
+        match crate::hold::write_atomic(&path, &wire::to_cbor(&durable)) {
             Ok(()) => true,
             Err(e) => {
                 // Forget the change, so that memory never runs ahead of

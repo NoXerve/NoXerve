@@ -31,8 +31,8 @@ use noxerve_replication::epoch::{
     self, Epoch, EpochClient, EpochDurable, EpochOp, EpochOutcome, EpochReplica, EpochReply,
     EpochRequest, Recovery,
 };
+use noxerve_replication::hold::{SinkFence, SinkRefusal};
 use noxerve_replication::lamport::Clock;
-use noxerve_replication::lease::{SinkFence, SinkRefusal};
 use noxerve_replication::log::{self, Log};
 use noxerve_replication::map::{self, Delta, Map, MapReplica};
 use noxerve_replication::register::{self, RegisterReplica, Reply, Request, RequestId};

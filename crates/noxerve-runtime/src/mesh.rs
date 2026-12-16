@@ -46,21 +46,21 @@ use noxerve_net::{
 };
 use noxerve_pkg::Law;
 use noxerve_placement::balance::{LoadConfig, Loads, Rng};
-use noxerve_placement::{ClusterSalt, View, WorkerId};
+use noxerve_placement::{GroupSalt, View, WorkerId};
 use noxerve_replication::Incarnation;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
-use crate::lease::LeaseRt;
+use crate::hold::HoldRt;
 use crate::lend::Lending;
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, BlobFrame, Call, DESCRIBE, DROP_SESSION, Desc, FUNCTIONS, Failure, FailureKind,
-    Frame, Hello, Invoke, LeaseFrame, LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS,
-    Refused, RefusedReason, Release, Reply, Returned, StateFrame, Target,
+    Frame, Hello, HoldFrame, Invoke, LocalHold, LocalHoldAnswer, LocalHoldReply, MEMBERS, Refused,
+    RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 
@@ -131,11 +131,11 @@ pub(crate) struct MeshConfig {
     pub loads: LoadConfig,
     /// The declared state objects and their kinds.
     pub state: BTreeMap<String, noxerve_pkg::StateKind>,
-    /// The declared leases.
-    pub leases: BTreeMap<String, Arc<LeaseRt>>,
+    /// The declared holds.
+    pub holds: BTreeMap<String, Arc<HoldRt>>,
     /// The declared `blob` objects.
     pub blobs: BTreeMap<String, Arc<BlobRt>>,
-    /// The leases this worker lends to local clients.
+    /// The holds this worker lends to local clients.
     pub lending: BTreeMap<String, Arc<Lending>>,
     /// What this worker presents for admission.
     pub credential: Vec<u8>,
@@ -165,7 +165,7 @@ pub(crate) struct Mesh {
     service: String,
     digest: String,
     seed: Vec<u8>,
-    salt: ClusterSalt,
+    salt: GroupSalt,
     credential: Vec<u8>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
@@ -202,7 +202,7 @@ pub(crate) struct Mesh {
     balance: Mutex<Balance>,
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
-    pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
+    pub(crate) holds: BTreeMap<String, Arc<HoldRt>>,
     pub(crate) blobs: BTreeMap<String, Arc<BlobRt>>,
     lending: BTreeMap<String, Arc<Lending>>,
     pub(crate) relays: relay::Relays,
@@ -232,7 +232,7 @@ impl Mesh {
             key: config.key,
             service: config.service,
             digest: config.digest,
-            salt: ClusterSalt::derive(&config.seed),
+            salt: GroupSalt::derive(&config.seed),
             seed: config.seed,
             credential: config.credential,
             detail: Mutex::new(config.detail),
@@ -265,7 +265,7 @@ impl Mesh {
             }),
             quic: OnceLock::new(),
             state: Replicas::new(me, config.incarnation, config.state),
-            leases: config.leases,
+            holds: config.holds,
             blobs: config.blobs,
             lending: config.lending,
             relays: relay::Relays::new(config.relay_limits),
@@ -300,13 +300,8 @@ impl Mesh {
     }
 
     /// The placement salt.
-    pub(crate) fn salt(&self) -> &ClusterSalt {
+    pub(crate) fn salt(&self) -> &GroupSalt {
         &self.salt
-    }
-
-    /// The membership view's epoch.
-    pub(crate) fn epoch(&self) -> u64 {
-        self.view.read().expect("view lock").epoch()
     }
 
     /// How many replicas a piece of state has in the current view.
@@ -408,7 +403,7 @@ impl Mesh {
             &self.addrs.lock().expect("addrs lock"),
             &self.detail.lock().expect("detail lock"),
         );
-        meta.extend(self.leases.values().filter_map(|l| l.advert()));
+        meta.extend(self.holds.values().filter_map(|l| l.advert()));
         meta.insert(wire::META_PEER.into(), self.key.peer_id().to_string());
         let via = self.relays.via();
         if !via.is_empty() {
@@ -581,8 +576,8 @@ impl Mesh {
                 m.tick();
             }
         });
-        for lease in self.leases.values() {
-            let task = tokio::spawn(lease.clone().drive(Arc::downgrade(self)));
+        for hold in self.holds.values() {
+            let task = tokio::spawn(hold.clone().drive(Arc::downgrade(self)));
             self.tasks
                 .lock()
                 .expect("tasks lock")
@@ -633,8 +628,8 @@ impl Mesh {
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
-        for lease in self.leases.values() {
-            lease.stop();
+        for hold in self.holds.values() {
+            hold.stop();
         }
         let out = {
             let mut guard = self.membership.lock().expect("membership lock");
@@ -877,6 +872,9 @@ impl Mesh {
                 .retain(|w| view.contains(w));
             let mut changed = false;
             for event in &out.events {
+                for hold in self.holds.values() {
+                    hold.member_event(self, event);
+                }
                 let emitted = match *event {
                     MemberEvent::Joined(id) => self.peer_info(id).map(|info| {
                         self.reported
@@ -1034,6 +1032,12 @@ impl Mesh {
                     detail: &hello.detail,
                     local: link.local,
                 });
+                // The hold voters learn which lifetime of the worker runs.
+                if member && let Some(incarnation) = hello.incarnation {
+                    for hold in self.holds.values() {
+                        hold.lifetime(link.worker, incarnation);
+                    }
+                }
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
                     self.refuse(link, 0, RefusedReason::Denied, why);
@@ -1197,11 +1201,11 @@ impl Mesh {
                     self.state.receive(self, link, name, message);
                 }
             }
-            Frame::Lease(LeaseFrame { name, message }) => {
+            Frame::Hold(HoldFrame { name, message }) => {
                 if link.is_member()
-                    && let Some(lease) = self.leases.get(&name)
+                    && let Some(hold) = self.holds.get(&name)
                 {
-                    lease.receive(self, link, message);
+                    hold.receive(self, link, message);
                 }
             }
             Frame::Blob(BlobFrame { name, message }) => {
@@ -1211,18 +1215,18 @@ impl Mesh {
                     blob.receive(self, link, message);
                 }
             }
-            Frame::LocalLease(request) => {
+            Frame::LocalHold(request) => {
                 let mesh = self.clone();
                 let link = link.clone();
                 tokio::spawn(async move {
-                    let result = mesh.local_lease(&link, &request).await;
-                    let _ = link.post(&Frame::LocalLeaseReply(LocalLeaseReply {
+                    let result = mesh.local_hold(&link, &request).await;
+                    let _ = link.post(&Frame::LocalHoldReply(LocalHoldReply {
                         id: request.id,
                         result,
                     }));
                 });
             }
-            Frame::LocalLeaseReply(_) | Frame::LocalLeaseEvent(_) => {}
+            Frame::LocalHoldReply(_) | Frame::LocalHoldEvent(_) => {}
             frame @ (Frame::RelayOpen(_)
             | Frame::RelayOpened(_)
             | Frame::RelayRefused(_)
@@ -1232,23 +1236,23 @@ impl Mesh {
         }
     }
 
-    /// Answers a client's request about a lease this worker lends: only a
+    /// Answers a client's request about a hold this worker lends: only a
     /// client on this node, whose process the kernel named.
-    async fn local_lease(
+    async fn local_hold(
         self: &Arc<Self>,
         link: &Arc<Link>,
-        request: &LocalLease,
-    ) -> Result<LocalLeaseAnswer, Failure> {
+        request: &LocalHold,
+    ) -> Result<LocalHoldAnswer, Failure> {
         if link.is_member() || link.local.is_none() {
             return Err(Failure::new(
                 FailureKind::Denied,
-                "a lease is lent only to clients on this node, over a Unix socket",
+                "a hold is lent only to clients on this node, over a Unix socket",
             ));
         }
         let Some(lending) = self.lending.get(&request.name) else {
             return Err(Failure::new(
                 FailureKind::NotFound,
-                format!("this worker lends no lease {}", request.name),
+                format!("this worker lends no hold {}", request.name),
             ));
         };
         lending.handle(self, link, request.id, request.op).await
@@ -1803,8 +1807,8 @@ impl Mesh {
         });
     }
 
-    /// Sends a lease frame to worker `to` of this service.
-    pub(crate) fn send_lease(self: &Arc<Self>, to: WorkerId, frame: LeaseFrame) {
+    /// Sends a hold frame to worker `to` of this service.
+    pub(crate) fn send_hold(self: &Arc<Self>, to: WorkerId, frame: HoldFrame) {
         let pooled = self
             .pool
             .lock()
@@ -1813,13 +1817,13 @@ impl Mesh {
             .filter(|l| !l.is_closed())
             .cloned();
         if let Some(link) = pooled {
-            let _ = link.post(&Frame::Lease(frame));
+            let _ = link.post(&Frame::Hold(frame));
             return;
         }
         let mesh = self.clone();
         tokio::spawn(async move {
             if let Ok(link) = mesh.member_link(to).await {
-                let _ = link.post(&Frame::Lease(frame));
+                let _ = link.post(&Frame::Hold(frame));
             }
         });
     }

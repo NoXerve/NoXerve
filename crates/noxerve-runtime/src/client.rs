@@ -35,7 +35,7 @@
 //! closes, the worker gives them up.
 //!
 //! A client on the worker's node, connected over a Unix socket, can also
-//! hold a lease that the worker lends ([`Client::lease`], see
+//! have a hold that the worker lends ([`Client::hold`], see
 //! [`crate::lend`]).
 
 use std::collections::VecDeque;
@@ -46,10 +46,10 @@ use noxerve_datatype::Value;
 use noxerve_net::{Connection, LinkAddr, LinkError, PeerId, PeerKey};
 
 use crate::callables::CallableRef;
-use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, LocalLease, Reply, Target};
+use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, LocalHold, Reply, Target};
 pub use crate::wire::{
-    FUNCTIONS, Failure, FailureKind, LeaseRefusal, LeaseToken, LocalLeaseAnswer, LocalLeaseEvent,
-    LocalLeaseHolder, LocalLeaseNews, LocalLeaseOp, RefusedReason,
+    FUNCTIONS, Failure, FailureKind, HoldRefusal, HoldToken, LocalHoldAnswer, LocalHoldEvent,
+    LocalHoldNews, LocalHoldOp, LocalHolder, RefusedReason,
 };
 use crate::worker::Detail;
 
@@ -155,7 +155,7 @@ pub struct Client {
     conn: Box<dyn Connection>,
     next_id: u64,
     hello: Option<Hello>,
-    events: VecDeque<LocalLeaseEvent>,
+    events: VecDeque<LocalHoldEvent>,
     /// The caller credential calls present, and whether the worker has
     /// its bytes, as number [`CREDENTIAL_NUMBER`].
     credential: Option<Vec<u8>>,
@@ -321,8 +321,8 @@ impl Client {
         }
     }
 
-    /// The next frame that is not a hello or a refusal. Lease news is kept
-    /// for [`lease_event`](Self::lease_event), and returned too.
+    /// The next frame that is not a hello or a refusal. Hold news is kept
+    /// for [`hold_event`](Self::hold_event), and returned too.
     async fn next_frame(&mut self) -> Result<Frame, ClientError> {
         loop {
             let bytes = self.conn.recv().await?.ok_or(ClientError::Closed)?;
@@ -344,9 +344,9 @@ impl Client {
                         message: refused.message,
                     });
                 }
-                Frame::LocalLeaseEvent(event) => {
+                Frame::LocalHoldEvent(event) => {
                     self.events.push_back(event.clone());
-                    return Ok(Frame::LocalLeaseEvent(event));
+                    return Ok(Frame::LocalHoldEvent(event));
                 }
                 other => return Ok(other),
             }
@@ -387,29 +387,27 @@ impl Client {
         }
     }
 
-    /// Asks the worker about the lease `name` that it lends to the clients
+    /// Asks the worker about the hold `name` that it lends to the clients
     /// on its node, and waits for the answer. Only a client connected over
     /// a Unix socket may ask; see [`crate::lend`] and protocol.md, section
     /// 9.5.1.
     ///
-    /// The answer to [`LocalLeaseOp::Acquire`] and [`LocalLeaseOp::Held`]
-    /// gives the time left before the worker's own deadline, read when the
-    /// worker answered. A client that acts under the lease takes its own
-    /// deadline as the time it sent the request, plus that time, minus a
-    /// margin of its own, on its monotonic clock.
-    pub async fn lease(
+    /// [`LocalHoldOp::Acquire`] waits until the worker has the hold for
+    /// this client: to give up, drop the future and ask
+    /// [`LocalHoldOp::Release`]. A client that has the hold sends its
+    /// token with every effect, and asks [`LocalHoldOp::Held`] or
+    /// [`LocalHoldOp::Confirm`] often enough that the worker keeps it.
+    pub async fn hold(
         &mut self,
         name: &str,
-        op: LocalLeaseOp,
-    ) -> Result<LocalLeaseAnswer, ClientError> {
+        op: LocalHoldOp,
+    ) -> Result<LocalHoldAnswer, ClientError> {
         let id = self.next();
         let wait = match op {
-            LocalLeaseOp::Acquire { wait_ms } => {
-                Duration::from_millis(wait_ms).max(crate::mesh::CALL_DEADLINE)
-            }
-            _ => crate::mesh::CALL_DEADLINE,
-        } + Duration::from_secs(2);
-        let frame = Frame::LocalLease(LocalLease {
+            LocalHoldOp::Acquire => None,
+            _ => Some(crate::mesh::CALL_DEADLINE + Duration::from_secs(2)),
+        };
+        let frame = Frame::LocalHold(LocalHold {
             id,
             name: name.to_string(),
             op,
@@ -419,12 +417,15 @@ impl Client {
             .await?;
         let answer = async {
             loop {
-                if let Frame::LocalLeaseReply(reply) = self.next_frame().await?
+                if let Frame::LocalHoldReply(reply) = self.next_frame().await?
                     && reply.id == id
                 {
                     return reply.result.map_err(ClientError::Failed);
                 }
             }
+        };
+        let Some(wait) = wait else {
+            return answer.await;
         };
         match tokio::time::timeout(wait, answer).await {
             Ok(answer) => answer,
@@ -432,9 +433,9 @@ impl Client {
         }
     }
 
-    /// The next news of a lease this client watches
-    /// ([`LocalLeaseOp::Watch`]), waiting for it if none has arrived.
-    pub async fn lease_event(&mut self) -> Result<LocalLeaseEvent, ClientError> {
+    /// The next news of a hold this client watches
+    /// ([`LocalHoldOp::Watch`]), waiting for it if none has arrived.
+    pub async fn hold_event(&mut self) -> Result<LocalHoldEvent, ClientError> {
         loop {
             if let Some(event) = self.events.pop_front() {
                 return Ok(event);

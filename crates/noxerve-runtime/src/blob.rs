@@ -104,7 +104,7 @@ use noxerve_replication::blob::{
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
-use crate::lease::hex;
+use crate::hold::hex;
 use crate::mesh::{Link, Mesh};
 use crate::wire::{self, BlobFrame, Failure, FailureKind, Frame};
 
@@ -1543,7 +1543,7 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     written?;
-    crate::lease::sync_dir(dir)
+    crate::hold::sync_dir(dir)
 }
 
 fn hash32(bytes: &[u8]) -> Option<Hash> {

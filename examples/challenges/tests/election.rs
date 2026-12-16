@@ -4,16 +4,16 @@
 
 use noxerve_example_challenges::cluster::{Cluster, eventually};
 use noxerve_example_challenges::election::{self, Leader, Sink};
-use noxerve_runtime::{LeaseError, Refusal};
+use noxerve_runtime::{HoldError, Refusal, SinkRefusal};
 
 const SERVICE: &str = "org.example.challenges.election";
 
 /// Offers job `job` to every live worker; returns the indexes of those
-/// that acted on it.
+/// whose effect the sink took.
 fn offer(c: &Cluster, leaders: &[Option<Leader>], job: u64) -> Vec<usize> {
     c.live()
         .into_iter()
-        .filter(|&i| leaders[i].as_ref().and_then(|l| l.act(job)).is_some())
+        .filter(|&i| matches!(leaders[i].as_ref().and_then(|l| l.act(job)), Some(Ok(()))))
         .collect()
 }
 
@@ -70,8 +70,9 @@ async fn one_acting_leader_through_crashes_and_partitions() {
         assert!(offer(&c, &leaders, job).len() <= 1);
     }
 
-    // The leader is cut off: the majority side elects another, and the
-    // cut-off one stops acting before then.
+    // The leader is cut off: once their membership declares it dead, the
+    // majority side elects another under a newer epoch. The cut-off one may
+    // still believe it leads for a while; the sink refuses its effects.
     let current = until_led(&c, &leaders, &mut job, |_| true).await;
     let others: Vec<usize> = (0..3).filter(|&i| i != current).collect();
     c.net.partition(&[&[current], &others]);
@@ -81,7 +82,7 @@ async fn one_acting_leader_through_crashes_and_partitions() {
         let acting = offer(&c, &leaders, job);
         assert!(
             acting.len() <= 1,
-            "two leaders acted on job {job}: {acting:?}"
+            "the sink took job {job} from two leaders: {acting:?}"
         );
     }
     c.net.heal();
@@ -90,7 +91,13 @@ async fn one_acting_leader_through_crashes_and_partitions() {
 
     let sink = sink.lock().unwrap();
     election::check(&sink).unwrap();
-    assert!(sink.refused.is_empty(), "{:?}", sink.refused);
+    // Whatever the sink refused came from a leader of an older epoch.
+    for (effect, refusal) in &sink.refused {
+        assert!(
+            matches!(refusal, SinkRefusal::Stale { newest } if *newest > effect.token),
+            "{effect:?}: {refusal:?}"
+        );
+    }
     let terms: std::collections::BTreeSet<_> = sink.taken.iter().map(|e| e.token).collect();
     assert!(terms.len() >= 3, "a new term after each fault: {terms:?}");
     assert_ne!(first, second);
@@ -99,9 +106,9 @@ async fn one_acting_leader_through_crashes_and_partitions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_data_directories_nobody_votes() {
     let c = Cluster::start(SERVICE, 3, false, |b, _| election::declare(b)).await;
-    let lease = c.worker(0).lease(election::LEASE).unwrap();
-    match lease.try_acquire().await {
-        Err(LeaseError::Refused(Refusal::Restarting)) | Err(LeaseError::Timeout) => {}
+    let hold = c.worker(0).hold(election::HOLD).unwrap();
+    match hold.try_acquire().await {
+        Err(HoldError::Refused(Refusal::Recovering)) | Err(HoldError::NoMajority) => {}
         other => panic!("{other:?}"),
     }
 }

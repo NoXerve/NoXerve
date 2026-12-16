@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-example-local"
-description = "Example: a native worker that lets programs on its node call it and hold a lease through it over a Unix socket"
+description = "Example: a worker that lets programs on its node call it and have a hold through it over a Unix socket"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

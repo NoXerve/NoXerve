@@ -23,7 +23,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Zero center.** No worker, process or address is special: there is no master, coordinator, registry, leader or name service. Any worker can start a group and any worker can admit others. A worker joins through the addresses it is given, so it is given several.
 
-**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: Lamport counters, epochs and incarnations. A process's clock only paces its own loop and is never compared with another process's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, and a worker's starts are told apart by its incarnation, not by a clock. Membership counts rounds of each worker's own loop and fresh heartbeats of the others, and the fan-out relay, the blob store and watches count ticks, answers and heartbeats. Leases still read local timers, and blob collection still waits a grace period counted in ticks; moving them to counters is under way ([roadmap](roadmap.md)).
+**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: Lamport counters, epochs and incarnations. A process's clock only paces its own loop and is never compared with another process's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, a hold's authority is its epoch, held until a newer epoch supersedes it, and a worker's starts are told apart by its incarnation, not by a clock. Membership counts rounds of each worker's own loop and fresh heartbeats of the others, and the fan-out relay, the blob store and watches count ticks, answers and heartbeats. Blob collection still waits a grace period counted in ticks; moving it to counters is under way ([roadmap](roadmap.md)).
 
 **No planned downtime.** Installing, updating, restarting and scaling a service never stop it from serving. Unplanned failures are survived up to the limits in [updates.md](updates.md#the-goal): coordination-free state needs one live worker, quorum state a majority.
 
@@ -161,7 +161,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Holds and fences
 
-**Hold** (planned). The right of one worker at a time to act, named by an epoch, which lasts until a newer epoch exists; today the `lease` ([definition](foundations.md#10-holds-and-fences)).
+**Hold.** The right of one worker at a time to act, named by an epoch, which lasts until a newer epoch exists; the state kind `hold` ([definition](foundations.md#10-holds-and-fences)).
 
 **Holder.** The worker an epoch of a hold names ([definition](foundations.md#10-holds-and-fences)).
 

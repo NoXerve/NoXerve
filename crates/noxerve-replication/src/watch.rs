@@ -180,7 +180,7 @@ pub struct LogBatch {
     pub synced: bool,
     /// Per writer, a sequence number up to which every replica of the set
     /// holds the writer's entries: the marks of the replica's cut, which
-    /// the lease holder chose from every replica's ack.
+    /// the holder of the hold chose from every replica's ack.
     pub stable: Option<BTreeMap<WorkerId, u64>>,
 }
 

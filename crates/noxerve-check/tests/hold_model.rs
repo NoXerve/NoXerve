@@ -1,14 +1,14 @@
-//! Model checks of the lease with Stateright, over the real voter and
+//! Model checks of the hold with Stateright, over the real voter and
 //! candidate.
 //!
 //! The bounds: three voters, two candidates, faults during the first three
-//! ticks and a run of twelve, three clock-rate assignments. The fault budget
-//! is 3 here; `NOXERVE_MODEL_FAULTS` changes it (the nightly run uses 4).
+//! rounds and fourteen more after them. The fault budget is 3 here;
+//! `NOXERVE_MODEL_FAULTS` changes it (the nightly run uses 4).
 
 use std::time::Instant;
 
 use noxerve_check::Mutant;
-use noxerve_check::lease_model::{LeaseModel, World};
+use noxerve_check::hold_model::{HoldModel, World};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 const CALM_BY: u64 = 3;
@@ -25,7 +25,7 @@ fn threads() -> usize {
 }
 
 /// The steps of a path, one line each, with the state after it.
-fn trace(m: &LeaseModel, path: Path<World, noxerve_check::lease_model::Action>) -> String {
+fn trace(m: &HoldModel, path: Path<World, noxerve_check::hold_model::Action>) -> String {
     let mut out = String::new();
     for (state, action) in path.into_vec() {
         out += &format!("{}\n", m.describe(&state));
@@ -37,13 +37,12 @@ fn trace(m: &LeaseModel, path: Path<World, noxerve_check::lease_model::Action>) 
 }
 
 #[test]
-fn the_lease_is_safe_and_live() {
-    let m = LeaseModel::new(CALM_BY, faults(), 1);
-    assert!(m.rho_bound() >= 1.0, "the clocks must be within the bound");
+fn the_hold_is_safe_and_live() {
+    let m = HoldModel::new(CALM_BY, faults());
     let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_bfs().join();
     eprintln!(
-        "lease model, {} faults: {} states ({} unique), depth {}, {:.1?}",
+        "hold model, {} faults: {} states ({} unique), depth {}, {:.1?}",
         m.faults,
         c.state_count(),
         c.unique_state_count(),
@@ -51,11 +50,11 @@ fn the_lease_is_safe_and_live() {
         start.elapsed()
     );
     let failed: Vec<_> = [
-        "one holder at a time",
-        "tokens grow from tenure to tenure",
+        "each epoch has one holder",
+        "epochs grow from tenure to tenure",
         "the sink never takes an older token",
-        "calm leads to a holder",
-        "a holder keeps the lease while calm",
+        "once calm, some candidate holds",
+        "once calm, no holder is superseded unless declared dead",
     ]
     .into_iter()
     .filter_map(|name| Some((name, c.discovery(name)?)))
@@ -71,17 +70,17 @@ fn the_lease_is_safe_and_live() {
     );
 }
 
+/// A planted bug: a voter answers a grant before it stores it, and the
+/// write is lost. Two candidates then hold one epoch: the safety
+/// properties are not vacuous.
 #[test]
-fn a_clock_outside_the_bound_breaks_safety() {
-    // Clocks 30% off, where the lease's timing covers 14%: the voters'
-    // fast, the first candidate's slow. Two lost renewals are enough.
-    let m = LeaseModel {
+fn an_answer_before_the_store_is_found() {
+    let m = HoldModel {
+        mutant: Mutant::AnswerBeforeStore,
         liveness: false,
-        clocks: LeaseModel::new(CALM_BY, 2, 3).clocks[1..2].to_vec(),
-        ..LeaseModel::new(CALM_BY, 2, 3)
+        ..HoldModel::new(CALM_BY, 1)
     };
-    assert!(m.rho_bound() < 3.0);
-    let name = "one holder at a time";
+    let name = "each epoch has one holder";
     let c = m
         .clone()
         .checker()
@@ -89,22 +88,21 @@ fn a_clock_outside_the_bound_breaks_safety() {
         .finish_when(HasDiscoveries::AnyOf([name].into()))
         .spawn_bfs()
         .join();
-    let path = c.discovery(name).expect("two holders at once");
-    eprintln!("{name}, clocks 30% off:\n{}", trace(&m, path));
+    let path = c.discovery(name).expect("one epoch, two holders");
+    eprintln!("{name}, answered before stored:\n{}", trace(&m, path));
 }
 
-/// A planted bug: a voter that missed a grant refuses the holder's renewals,
-/// and any refused renewal stops the holder, so the lease is lost with
-/// nothing failed. Planted back in the voter's adapter, it
-/// must be found; without it, `the_lease_is_safe_and_live` passes.
+/// A planted bug: a voter that missed a grant refuses the holder's
+/// confirms, and any refused confirm stops the holder, so the hold is lost
+/// with nothing failed. Planted back in the voter's adapter, it
+/// must be found; without it, `the_hold_is_safe_and_live` passes.
 #[test]
 fn the_missed_grant_bug_is_found() {
-    let m = LeaseModel {
+    let m = HoldModel {
         mutant: Mutant::MissedGrant,
-        clocks: LeaseModel::new(CALM_BY, 1, 1).clocks[..1].to_vec(),
-        ..LeaseModel::new(CALM_BY, 1, 1)
+        ..HoldModel::new(CALM_BY, 1)
     };
-    let name = "a holder keeps the lease while calm";
+    let name = "once calm, no holder is superseded unless declared dead";
     let c = m
         .clone()
         .checker()
@@ -115,5 +113,5 @@ fn the_missed_grant_bug_is_found() {
     let path = c.discovery(name).expect("the planted bug is found");
     let trace = trace(&m, path);
     eprintln!("{name}, with the missed-grant bug:\n{trace}");
-    assert!(trace.contains("LOSE") && trace.contains("Renew"));
+    assert!(trace.contains("LOSE") && trace.contains("Confirm"));
 }

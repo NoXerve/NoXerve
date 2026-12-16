@@ -10,7 +10,7 @@ This document specifies the bytes that NoXerve workers and clients exchange and 
 - frames and links: QUIC, Unix sockets, and relayed links through other workers (sections 3 and 4);
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
-- fencing: stamps and quorums, and provisionally the lease and log messages (section 7);
+- fencing: stamps and quorums, and provisionally the hold and log messages (section 7);
 - packages: the `.nox` file, its manifest, signatures, the package trust set and revocation lists (section 8);
 - frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, admission and joining, and relayed streams (section 9, version 0, provisional).
 - caller credentials: their format, attenuation and the offline check (section 14, version 0, provisional).
@@ -79,7 +79,7 @@ An **incarnation** names one start of a worker's process: an unsigned 64-bit int
 - With a data directory, it reads the last incarnation it stored there (0 if none), adds one, and stores the result on stable storage, synced, before it uses it. The reference implementation keeps it as decimal text in the file `incarnation`, and refuses to start if the file is damaged or the counter would overflow.
 - Without one, it takes 64 bits from a cryptographically secure random source.
 
-Incarnations from a data directory grow from start to start; random ones are only distinct with overwhelming probability. Incarnations keep the tags, request ids and lease rounds of one start apart from those of every other start (sections 7.5, 7.6, 7.8, 9.5), with no clock. They are not membership incarnations (section 9.2), which a worker raises to refute a suspicion.
+Incarnations from a data directory grow from start to start; random ones are only distinct with overwhelming probability. Incarnations keep the tags, request ids and hold rounds of one start apart from those of every other start (sections 7.5, 7.6, 7.8, 9.5), with no clock. They are not membership incarnations (section 9.2), which a worker raises to refute a suspicion.
 
 ## 3. Frames
 
@@ -529,7 +529,7 @@ and the choice is the first `m` of `ranked` with `f(m) < cap`, where `c ≥ 1` i
 
 ### 7.1 Stamps
 
-A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps are ordered lexicographically: first by `epoch`, then by `sequence`. `(2, 0)` is newer than `(1, 2^64 - 1)`. For leases the whole stamp fences the holder (section 7.5).
+A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps are ordered lexicographically: first by `epoch`, then by `sequence`. `(2, 0)` is newer than `(1, 2^64 - 1)`. For holds the whole stamp fences the holder (section 7.5).
 
 ### 7.2 Applying a write
 
@@ -557,19 +557,21 @@ An implementation MUST refuse an invalid configuration. The reference implementa
 
 Section 9.5 defines the messages that read and write replicas.
 
-### 7.5 Leases (version 0, provisional)
+### 7.5 Holds (version 0, provisional)
 
-This section and the next are provisional. They fix the fields of the messages and the rules for handling them. Section 9.5 gives the encoding of the lease messages between workers; the log's encoding is not defined yet. They may change before version 1, and no test vectors cover them yet.
+This section and the next are provisional. They fix the fields of the messages and the rules for handling them. Section 9.5 gives the encoding of the hold messages between workers, and `spec/vectors/state.json` fixes some of them byte for byte; the log's encoding is not defined yet. They may change before version 1.
 
-A **lease** is held by a majority of a fixed set of `n` **voters**; `q = floor(n / 2) + 1`. The workers that may hold it are **candidates**. A lease has four parameters, in the unit of the clocks below: `lease`, `margin`, `step` and `renew_every`, with `0 < margin < lease` and `0 < renew_every < lease - margin`.
+A **hold** grants **epochs**, each to at most one worker, its **holder**. A majority of a fixed set of `n` **voters** grants them; `q = floor(n / 2) + 1`. The workers that may have the hold are **candidates**. No clock decides anything: no message carries a time or a duration, and no worker compares its clock with another's. A worker's only notion of time is its own **round**, a step of its own loop, at a pace it chooses. A candidate has four parameters, all counts of its own rounds: `step`, `retry`, `confirm_every` and `stop_after`, with `0 < confirm_every < stop_after` or `stop_after = 0`. Workers MAY run with different values.
 
-**Clocks.** Every worker reads a monotonic clock. A reading is a pair `(boot, at)`: `boot` is the worker's incarnation (section 2.5), which changes at every restart, and `at` is the clock's value. Readings with different `boot` values MUST NOT be compared. Clocks are not synchronized; the lease is safe if every clock's rate is within `±ρ` of real time, where
+**Epochs.** A hold's epoch travels as a stamp (section 7.1), in the fields named `token`. A grant names `(e + 1, 0)`, where `e` is the largest epoch among the `highest` stamps a candidate has seen in replies and the epochs it asked for before. The epoch alone names a holder's time with the hold. These hold under any pace, pause, loss or clock step:
 
-```text
-ρ <= margin / (2 * lease - margin)
-```
+1. epochs are unique and grow from holder to holder;
+2. each epoch has at most one holder;
+3. a sink that fences by epoch (below) takes effects in epoch order, and never an older epoch after a newer one.
 
-**Tokens.** A fencing token is a stamp (section 7.1). A candidate makes a new token from `h`, the largest stamp it has seen in replies, and the epoch `e` of its view: `(max(e, h.epoch), h.sequence + 1)`.
+They do not keep two workers from acting at the same instant: a holder that has not yet learned of a newer epoch still acts, and only a sink's fence refuses those effects. A service whose effects must not overlap sends them to fenced sinks.
+
+**Lifetimes.** A **lifetime** is one start of a worker: its worker id and its incarnation (section 2.5). Each voter takes **verdicts** on candidates from its membership (section 9.2): `alive`, `suspect` or `dead`, and learns each candidate's current incarnation from the link it sends on (its `hello`, section 9.1). A holder's lifetime is **over** for a voter once its membership declared the holder dead, or once it has heard from the same worker in another incarnation. A suspected holder is alive.
 
 **Rounds.** Requests and replies carry a round `(incarnation, seq)`: the candidate's incarnation (section 2.5) and a counter of its rounds within that incarnation, which every candidate of one start numbers on from the last.
 
@@ -579,7 +581,7 @@ A **lease** is held by a majority of a fixed set of `n` **voters**; `q = floor(n
 |---|---|
 | `pre-vote` | round, version |
 | `grant` | round, token, version |
-| `renew` | round, token, version |
+| `confirm` | round, token, version |
 | `release` | round, token, successor (optional worker) |
 
 From a voter to a candidate:
@@ -591,7 +593,7 @@ From a voter to a candidate:
 | `released` | round |
 | `refused` | round, refusal, highest |
 
-A refusal is one of `restarting`, `behind` (with the voter's version), `held` (with the holder), `reserved` (with the successor), `stale` and `superseded`. `version` is the sender's state version; `highest` is the voter's newest granted token.
+A refusal is one of `recovering`, `behind` (with the voter's version), `held` (with the holder), `reserved` (with the successor), `stale` and `superseded`. `version` is the sender's state version; `highest` is the voter's newest granted token.
 
 Between candidates:
 
@@ -600,30 +602,38 @@ Between candidates:
 | `back` | rank, version |
 | `take-over` | token |
 
-**Voter state.** A voter keeps durable state: `highest` (a stamp, initially `(0, 0)`), `holder` (a worker or none) and `version` (initially 0). It MUST store a change to them before it sends the reply that follows from it. It also keeps state that a restart loses: `promise-until`, `reserved` (a worker and a time) and `quiet-until`.
+**Voter state.** A voter keeps durable state: `highest` (a stamp, initially `(0, 0)`), `holder` (a lifetime or none), `released` (a boolean, initially false), `reserved` (a worker or none, kept only with `released`) and `version` (initially 0). It also keeps, without storing them, the verdicts and the newest incarnation it knows of each candidate. A voter MUST decide without changing its state, store the state that follows from its decision, and only then take it in memory and send its reply. A voter whose write fails MUST keep its old state and send nothing.
 
-**Voter rules.** For a request from candidate `c` with version `v`, at reading `(b, t)`:
+**Voter rules.** For a request from candidate `c` with version `v`, in a round of incarnation `i`:
 
-1. If `b` differs from the voter's boot, the voter has restarted: it MUST forget `promise-until` and `reserved`, and set `quiet-until = t + lease`. A voter restarted with stored durable state does the same.
-2. The **check** for a new grant fails with `restarting` if `t < quiet-until`; with `behind` if `v < version`; with `held` if `t < promise-until` and `holder != c`; with `reserved` if a reservation for a worker other than `c` lasts beyond `t`.
-3. `pre-vote`: reply with the result of the check and `highest`. A pre-vote MUST NOT change any state.
-4. `grant` with token `T`: if `T = highest` and `holder = c`, handle it as `renew`. Otherwise refuse if the check fails, and with `stale` if `T <= highest`. To grant, set `highest = T`, `holder = c`, `version = max(version, v)`, `promise-until = t + lease`, drop the reservation, and reply `granted`.
-5. `renew` with token `T`: if `T > highest`, the voter missed the grant of `T`, which a majority gave without it: handle it as `grant`. Otherwise refuse with `superseded` unless `T = highest` and `holder = c`; with `behind` if `v < version`; with `superseded` if a reservation is set. Otherwise set `promise-until = t + lease` and `version = max(version, v)`, and reply `granted`. A renewal of the holder of record is accepted while restarting.
-6. `release` with token `T` and successor `s`: refuse with `superseded` unless `T = highest` and `holder = c`. If a promise is set, drop it, and if `s` is given, reserve the lease for `s` until `t + lease`. Reply `released`.
+1. The **check** for a new grant, of epoch `T` if the request names one, fails with `behind` if `v < version`; with `reserved` if `released`, `reserved` names a worker other than `c`, that worker is not declared dead, and the request names no `T` or `T <= (highest.epoch + 1, 0)`; with `held` if not `released`, `holder` is a lifetime of a worker other than `c`, and that lifetime is not over. A reservation is made at `highest` and binds the next epoch only: a token past it shows that the next epoch was asked for, which takes a majority of pre-votes, so the reservation was used or passed over at other voters.
+2. `pre-vote`: reply with the result of the check and `highest`. A pre-vote MUST NOT change any state.
+3. `grant` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. Otherwise refuse if the check fails, and with `stale` if `T <= highest`. To grant, set `highest = T`, `holder = (c, i)`, `released = false`, no reservation, `version = max(version, v)`, and reply `granted`.
+4. `confirm` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. If `T > highest`, the voter missed the grant of `T`, which a majority gave without it: handle it as `grant`. Otherwise refuse with `superseded`.
+5. `release` with epoch `T` and successor `s`: if `T = highest` and `holder = (c, i)`, set `released = true` and `reserved = s`, and reply `released`. If `T > highest` and the check passes, take the epoch as released: set `highest = T`, `holder = (c, i)`, `released = true`, `reserved = s`, and reply `released`, so that a late grant of `T` finds it used. Otherwise refuse with `superseded`.
+6. The epoch of record, again: refuse with `superseded` if `released`, with `behind` if `v < version`; otherwise set `version = max(version, v)` and reply `granted`.
 
-**Candidate rules.** A candidate has a rank `r` from the succession order: the workers of the view ranked by section 6.4 with domain `"noxerve lease"` and the lease's name as key, `r = 0` first.
+A voter that restarts with its stored state goes on at once. A voter that has no stored state it can vouch for MUST answer every request with `recovering`: it would have forgotten `highest`, and could grant an epoch granted before.
 
-1. A candidate MUST wait `r * step` after it starts, and `retry + r * step` after a failed attempt, before it starts an attempt; `retry` is local.
-2. An attempt sends `pre-vote` to every voter. With `q` replies without a refusal, the candidate sends `grant` with a new token to every voter; the round starts at the reading `t0` taken when it sends them. If more than `n - q` voters refuse, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder.
-3. With `q` replies `granted` with its token, the candidate holds the lease until its **deadline** `t0 + lease - margin`, on its own clock. If the deadline has already passed, it does not hold the lease, and it SHOULD send `release` to the voters that granted.
-4. A holder MUST NOT act at or after its deadline, and MUST NOT act under a reading of another boot. It starts a renewal round every `renew_every`; with `q` replies `granted`, the deadline becomes `t1 + lease - margin`, where `t1` is the reading taken when that round started. A refusal of a renewal with `behind` and a version above the holder's own MUST make it stop at once: its state is behind. Every other refusal counts against the round, whatever its `highest`; without `q` replies `granted`, the deadline stays where it is, and the holder stops when it passes.
+**Candidate rules.** A candidate has a rank `r` from the succession order: the workers of the view ranked by section 6.4 with domain `"noxerve hold"` and the hold's name as key, `r = 0` first. Every wait below is a count of its own rounds.
+
+1. A candidate MUST wait `r * step` rounds after it starts, and `retry + r * step` after a failed attempt, before it starts an attempt.
+2. An attempt sends `pre-vote` to every voter. A reply that refuses with `reserved` counts as without a refusal when the candidate knows an epoch newer than the reply's `highest`, since its grant will name an epoch past the reserved one. With `q` replies without a refusal, the candidate sends `grant` with a new epoch (section 7.5, epochs) to every voter. If more than `n - q` voters refuse, or one refuses with `behind` and a version above the candidate's own, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder. An attempt that fails after the candidate asked for an epoch MUST release that epoch (rule 7), so that no voter keeps a grant for it. A candidate whose program no longer wants the hold gives up an attempt under way the same way, and sends no `back`; if such an attempt wins anyway, it releases the hold at once.
+3. With `q` replies `granted` with its epoch, the candidate has the hold. It SHOULD announce its epoch to the other workers.
+4. A holder starts a **confirm** round, sending `confirm` with its epoch to every voter, every `confirm_every` rounds, and whenever its program asks. With `q` replies `granted`, the round succeeds. The holder MUST stop holding when:
+   - more than `n - q` voters refuse a confirm round (`superseded`);
+   - a voter refuses with `behind` and a version above the holder's own: its state is behind;
+   - it learns of an epoch newer than its own, from another holder's announcement or from a sink's refusal;
+   - its membership tells it that its own lifetime was suspected; it then starts a new attempt at once, which can only hold a newer epoch;
+   - `stop_after > 0` rounds pass without a successful confirm round. This rule is local and serves liveness: a holder cut off from the voters stops on its own.
 5. Replies to other rounds, repeated replies and replies from workers that are not voters MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
-6. To release or hand over the lease, the holder MUST stop acting first, then send `release` (with the successor, for a handover) to every voter. With `q` replies `released`, it sends `take-over` to the successor, which starts an attempt at once.
-7. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the lease over to it.
+6. A holder that stops MUST release its epoch (rule 7).
+7. To release or hand over the hold, the holder MUST stop acting first, then send `release` (with the successor, for a handover) to every voter. With `q` replies `released`, it sends `take-over` to the successor, which starts an attempt at once.
+8. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the hold over to it. A candidate that does not have the hold and receives `back` SHOULD release the last epoch it asked for, so that no voter keeps it for a lifetime that no longer holds.
 
-**Why the deadline is enough.** A holder's deadline comes from a round that `q` voters granted. Each of them received the round's request after `t0` (or `t1`), and promises the lease to nobody else for `lease` from then, on its own clock. With clock rates within `ρ`, every such promise ends after the holder's deadline in real time. Any `q` voters include one of them, so no other candidate gathers `q` grants before the holder's deadline has passed, and a holder that cannot renew stops at that deadline. A refusal can only make a holder stop sooner; stopping at once is needed only when the holder's state is behind, never to keep two holders apart. A newer `highest` in a refusal does not show that another candidate holds the lease: a rival's attempt that failed may have left its token at a voter outside the holder's majority.
+**Why each epoch has one holder.** A voter grants an epoch only if it is newer than every epoch it has granted, and stores it before it answers. Two candidates that have one epoch would each have `q` grants of it, and any two sets of `q` voters share a voter, which would have granted the same epoch twice. Epochs grow from holder to holder for the same reason: a candidate that starts an attempt after an epoch was granted reads `highest` from `q` voters, one of which granted that epoch, and asks for a newer one. Neither argument needs a clock, a bound on message delay or a correct verdict. A wrong verdict can only let a newer epoch begin while an older holder still acts; the sink's fence refuses the older holder's effects, and its refusal makes that holder stop.
 
-**Sink fence.** A receiver of a holder's effects keeps the newest token it has seen and the ids of the effects it has taken. It MUST refuse an effect whose token is older than the newest, and an effect whose id it has taken; otherwise it takes the effect and keeps its token if newer. Effect ids SHOULD be derived from the request an effect answers, so that a new holder redoing unanswered work produces the same ids.
+**Sink fence.** A receiver of a holder's effects keeps the newest epoch it has seen and the ids of the effects it has taken. It MUST refuse an effect whose epoch is older than the newest, and an effect whose id it has taken; otherwise it takes the effect and keeps its epoch if newer. A new holder SHOULD first **raise** the fence of each sink it will read or write to its epoch, which refuses older epochs from then on without taking an effect, and only then read: what it reads then comes after every effect of an older epoch the sink will ever take. A refusal SHOULD name the newest epoch, which the former holder takes in (candidate rule 4). Effect ids SHOULD be derived from the request an effect answers, so that a new holder redoing unanswered work produces the same ids.
 
 ### 7.6 Logs (version 0, provisional)
 
@@ -648,7 +658,7 @@ A `pull` names, for each such writer, the first gap: from `mark + 1` to one less
 
 **Fold.** Readers fold, for each writer, the entries `1..=mark`, sorted by `(counter, writer, seq)`, smallest first. Replicas with the same digest MUST produce the same sequence.
 
-**Compaction.** A replica MAY replace the entries at or below a **cut** with a **snapshot**. Keys `(counter, writer, seq)` are ordered as in the fold. A cut is `(token, key, marks, hash)`: the stamp (section 7.5) of the holder of the log's lease, a key, per writer the largest `seq` the snapshot holds (writers with none left out), and the BLAKE3 hash of the snapshot's state. The snapshot holds exactly the entries whose key is at most the cut's key. Its state is the result of a fold function, supplied by the service and the same on every replica, applied in fold order to those entries, starting from the empty byte string; for a later cut, it starts from the previous snapshot's state and takes the entries between the two cuts. A snapshot is `(cut, state)`. A replica's high-water mark for a writer counts the entries in its snapshot.
+**Compaction.** A replica MAY replace the entries at or below a **cut** with a **snapshot**. Keys `(counter, writer, seq)` are ordered as in the fold. A cut is `(token, key, marks, hash)`: the epoch (section 7.5) of the holder of the log's hold, a key, per writer the largest `seq` the snapshot holds (writers with none left out), and the BLAKE3 hash of the snapshot's state. The snapshot holds exactly the entries whose key is at most the cut's key. Its state is the result of a fold function, supplied by the service and the same on every replica, applied in fold order to those entries, starting from the empty byte string; for a later cut, it starts from the previous snapshot's state and takes the entries between the two cuts. A snapshot is `(cut, state)`. A replica's high-water mark for a writer counts the entries in its snapshot.
 
 Compaction adds these messages:
 
@@ -988,11 +998,11 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `reply` | `id`, `result` (section 9.3) | the side that received a `call` or `invoke` |
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
 | `state` | `name`, `message` (section 9.5) | workers of the same group |
-| `lease` | `name`, `message` (section 9.5) | workers of the same group |
+| `hold` | `name`, `message` (section 9.5) | workers of the same group |
 | `blob` | `name`, `message` (section 9.5) | workers of the same group |
-| `local-lease` | `id`, `name`, `op` (section 9.5.1) | a local client, to the worker it is connected to |
-| `local-lease-reply` | `id`, `result` (section 9.5.1) | the worker, answering a `local-lease` |
-| `local-lease-event` | `id`, `name`, `event` (section 9.5.1) | the worker, to a local client that watches a lease |
+| `local-hold` | `id`, `name`, `op` (section 9.5.1) | a local client, to the worker it is connected to |
+| `local-hold-reply` | `id`, `result` (section 9.5.1) | the worker, answering a `local-hold` |
+| `local-hold-event` | `id`, `name`, `event` (section 9.5.1) | the worker, to a local client that watches a hold |
 | `relay-open` | `stream`, `to`, `from`, `hops`, `deadline-ms` (section 9.8) | a worker that opens a relayed stream, and each relay on its way |
 | `relay-opened` | `stream` (section 9.8) | the next hop, accepting a `relay-open` |
 | `relay-refused` | `stream`, `reason`, `message` (section 9.8) | the next hop, refusing a `relay-open` |
@@ -1011,7 +1021,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 | `incarnation` | unsigned integer, optional | the sending worker's incarnation (section 2.5); absent for a client |
 
-On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `lease` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
+On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -1030,7 +1040,7 @@ Each worker runs one membership state machine (`noxerve-membership`, described i
 
 - The worker id is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
 - The worker address is the address at which other workers reach the worker, in the text form of section 4.1. It is the address the worker advertises, if it advertises one, and otherwise its first listener's address as the listener reports it (with a port of 0 resolved). A worker whose first listener is bound to an unspecified address (`0.0.0.0` or `[::]`) MUST advertise another address, since no peer can dial an unspecified one; the reference implementation refuses to start without one. An advertised address uses the first listener's link, and the worker must be reachable there: it may differ from the bound address because of the unspecified address, a NAT or a published port. The hello's `listen` field carries the same worker address.
-- The membership metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three workers that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, one entry `lease.<name>` for each lease whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5), `node` (the node the worker runs on, as its host names it, when the host says), and `health` (`degraded` or `draining`; absent while the worker serves as usual). A reader MUST treat a `health` value it does not know as `degraded`. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update. A change to `via` or `lease.<name>` spreads the same way, but is not reported as an update.
+- The membership metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three workers that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, one entry `hold.<name>` for each hold whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5), `node` (the node the worker runs on, as its host names it, when the host says), and `health` (`degraded` or `draining`; absent while the worker serves as usual). A reader MUST treat a `health` value it does not know as `degraded`. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update. A change to `via` or `hold.<name>` spreads the same way, but is not reported as an update.
 
 The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Nack`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`heartbeat`, `seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. Every variant has `heartbeat` first: the sender's round count, an unsigned integer that it raises by one every round. No field carries a time or a duration. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it. [`spec/vectors/membership.json`](../spec/vectors/membership.json) lists sequences of messages and rounds with the verdicts they lead to.
 
@@ -1235,7 +1245,7 @@ An operation sends its current phase again to the replicas that have not answere
 | answer `{"rejected": {...}}` | `above` |
 | answer `{"stored": {}}`, `{"recovering": {}}` | |
 
-**Lease.** A declared lease (section 7.5) named `name` is carried by `lease` frames: `{"lease": {"name": name, "message": message}}`, between workers of the group. Every worker runs a voter, and a candidate while its program contends for the lease.
+**Hold.** A declared hold (section 7.5) named `name` is carried by `hold` frames: `{"hold": {"name": name, "message": message}}`, between workers of the group. Every worker runs a voter, and a candidate while its program contends for the hold.
 
 | `message` | Fields | Sent by | Answer |
 |---|---|---|---|
@@ -1243,31 +1253,33 @@ An operation sends its current phase again to the replicas that have not answere
 | `{"reply": reply}` | a voter's reply | a voter | none |
 | `{"voters": [id, ...]}` | the voter set the voter is pinned to | a voter whose pin differs from the request's set | none |
 | `{"peer": {...}}` | `voters`; `message` | a candidate, to another | none |
-| `{"holder": {...}}` | `token`; `holding`: a boolean | the holder, to every other worker, when it acquires, renews or stops | none |
+| `{"holder": {...}}` | `token`: the holder's epoch, which orders holders; `holding`: a boolean | the holder, to every other worker, when it acquires or stops | none |
 
-The messages of section 7.5 are encoded as follows. A token is a map of `epoch` and `sequence`; a round is a map of `incarnation` and `seq`.
+The messages of section 7.5 are encoded as follows. An epoch, in a `token` field, is a map of `epoch` and `sequence`; a round is a map of `incarnation` and `seq`.
 
 | Message | Encoding |
 |---|---|
-| request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"renew": {round, token, version}}`, `{"release": {round, token, successor}}`, with `successor` absent when there is none |
+| request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"confirm": {round, token, version}}`, `{"release": {round, token, successor}}`, with `successor` absent when there is none |
 | reply | `{"pre-vote": {round, refusal, highest}}`, with `refusal` absent when the voter would grant; `{"granted": {round, token}}`; `{"released": {round}}`; `{"refused": {round, refusal, highest}}` |
-| refusal | `"restarting"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `{"reserved": {"successor": id}}`, `"stale"`, `"superseded"` |
+| refusal | `"recovering"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `{"reserved": {"successor": id}}`, `"stale"`, `"superseded"` |
 | peer message | `{"back": {rank, version}}`, `{"take-over": {token}}` |
 
 Answers go back over the link the request came in on. A worker ignores a `request` whose `voters` does not contain it.
 
-**Voter set.** The voters of a lease are the first `k` workers of its succession order (section 7.5) in the view of the worker that chooses them, sorted. `k` is a parameter of the lease; by default it is `min(5, n)` for a view of `n` workers, minus one if that is even. The set is **pinned**: it does not follow later views.
+**Voter set.** The voters of a hold are the first `k` workers of its succession order (section 7.5) in the view of the worker that chooses them, sorted. `k` is a parameter of the hold; by default it is `min(5, n)` for a view of `n` workers, minus one if that is even. The set is **pinned**: it does not follow later views.
 
 1. A voter that has not pinned a set pins the request's `voters` when it first grants, and stores the pin with its durable state, before the reply leaves.
 2. A voter pinned to a set answers a request that names another set with `voters` and its own set, and changes nothing.
 3. A candidate uses, in this order: the set its own voter is pinned to; a set that another worker advertises in its metadata (section 9.2), the one most workers advertise if they differ; or, if it contends and knows none, a set it chooses from its view. It chooses only once its view holds the workers listed in the `admitted` frame it joined with, and at least `k` workers when `k` is set. It SHOULD take a set a voter answers with.
 4. Every worker advertises the set its voter is pinned to.
 
-**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage and store a change before the reply that follows from it leaves. A worker that cannot store state MUST answer every request as a voter that is restarting: with a `pre-vote` reply or a `refused` reply whose refusal is `restarting` and whose `highest` is `(0, 0)`. A worker that starts with stored state has a new incarnation and starts its quiet period (section 7.5, voter rule 1).
+**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage, and store a change before the reply that follows from it leaves; a voter whose write fails keeps its old state and sends no reply. A worker that cannot store state MUST answer every request with `recovering`: with a `pre-vote` reply or a `refused` reply whose refusal is `recovering` and whose `highest` is `(0, 0)`. A worker that starts with stored state votes at once. A stored state that does not say whether its holder released counts as released, with no reservation; a stored `highest` may carry a sequence, and the next grant takes the next epoch all the same.
 
-**Clocks and timing.** Readings are microseconds of a monotonic clock since the worker started; the boot is the worker's incarnation (section 2.5). The reference implementation uses a lease of 2 s, a margin of 200 ms and a step of a tenth of the lease unless the program sets them; renewals every third of a lease, a new attempt half a lease after a failed one, and unanswered requests sent again every twentieth of a lease. Every worker of a group MUST run a lease with the same `lease`, `margin`, `step` and `k`.
+**Verdicts.** A voter takes its verdicts from membership (section 9.2): a worker that joined or came back is alive, a suspected one is alive, one that died or left is dead, and, once the worker has run long enough to have heard the group, a worker that membership does not know is dead. It learns a worker's incarnation from the `hello` of each link the worker opens (section 9.1). A worker that membership tells it was suspected, and that refuted the suspicion, stops having the hold and asks again (section 7.5, candidate rule 4).
 
-A `holder` frame lets the others know who holds the lease; a worker believes it for one lease period after it arrives. It plays no part in safety.
+**Rounds.** Each worker runs its hold's rounds at a pace of its own. The reference implementation runs a round every 100 ms unless the program sets another pace, with `step` 2, `retry` 4, `confirm_every` 5 and `stop_after` 20, and sends unanswered requests again every 2 rounds. Workers of a group MAY run with different paces and counts; they MUST use the same `k`.
+
+A `holder` frame lets the others know who has the hold, until the holder announces that it stopped or a newer epoch is announced. A worker that holds an older epoch than the one announced stops (section 7.5, candidate rule 4). Neither the frame nor its loss can break the properties of section 7.5.
 
 **Blob.** A declared `blob` object `name` (section 7.7) is carried by `blob` frames: `{"blob": {"name": name, "message": message}}`, between workers of the group. A blob's replica set is
 
@@ -1298,86 +1310,75 @@ The reference implementation asks with a deadline of 2 s, uses the timings of se
 
 **Values.** The value of a map entry or a register is the CBOR encoding of a stored value: a map of `data` (bytes: the NoxDataType data of section 5.1) and `callables` (an array of `[owner, local-id]` pairs, absent when empty). In a register, null stands for a removed value.
 
-#### 9.5.1 Leases lent to local clients (version 0, provisional)
+#### 9.5.1 Holds lent to local clients (version 0, provisional)
 
-A worker MAY **lend** a lease it declares to the clients on its own node, so that a program that is not a worker can hold the lease through it. A client is **local** when its link is a Unix-socket link (section 4.3) and the worker learned the client's process from the operating system (section 9.7, local identity). The worker answers a request from any other peer, workers of its group included, with the failure `denied`, and a request about a lease it does not lend with `not-found`.
+A worker MAY **lend** a hold it declares to the clients on its own node, so that a program that is not a worker can have the hold through it. A client is **local** when its link is a Unix-socket link (section 4.3) and the worker learned the client's process from the operating system (section 9.7, local identity). The worker answers a request from any other peer, workers of its group included, with the failure `denied`, and a request about a hold it does not lend with `not-found`.
 
-The worker is the lease's candidate (section 7.5); the voters see only the worker, never the client. The worker holds the lease for one client at a time, the **lessee**, and keeps its own deadline as any holder does. The client keeps a deadline of its own, derived from the worker's, by the rule below.
+The worker is the hold's candidate (section 7.5); the voters see only the worker, never the client. The worker has the hold for one client at a time, the **lessee**. Whether the client has the hold is what the worker last answered; neither side reads a clock to decide it.
 
-**Frames.** A client sends `local-lease` requests; the worker answers each with one `local-lease-reply` that carries the same `id`. The client chooses `id`, unique among its requests still open on the connection, calls and invocations included.
+**Frames.** A client sends `local-hold` requests; the worker answers each with one `local-hold-reply` that carries the same `id`. The client chooses `id`, unique among its requests still open on the connection, calls and invocations included.
 
 | Frame | Fields |
 |---|---|
-| `local-lease` | `id`: unsigned integer; `name`: the lease's name; `op`: the operation |
-| `local-lease-reply` | `id`; `result`: `{"Ok": answer}` or `{"Err": failure}`, with `failure` as in section 9.1 |
-| `local-lease-event` | `id`: the id of the client's `watch` request; `name`; `event` |
+| `local-hold` | `id`: unsigned integer; `name`: the hold's name; `op`: the operation |
+| `local-hold-reply` | `id`; `result`: `{"Ok": answer}` or `{"Err": failure}`, with `failure` as in section 9.1 |
+| `local-hold-event` | `id`: the id of the client's `watch` request; `name`; `event` |
 
 | `op` | The client asks | Answers |
 |---|---|---|
-| `{"acquire": {"wait-ms": w}}` | hold the lease for this client, waiting up to `w` milliseconds; with `w = 0`, make one attempt | `held`; `refused`; the failure `timeout` |
-| `"held"` | whether this client holds the lease, and for how long | `held`; `"not-held"` |
-| `"release"` | this client has stopped acting under the lease; release it | `"done"`; `"not-held"` |
-| `{"handover": {"to": id}}` | this client has stopped acting; hand the lease over to worker `id` of the same group (section 7.5, candidate rule 6) | `"done"`; `"not-held"`; the failure `timeout` |
-| `"holder"` | who holds the lease, as the worker knows it | `holder` |
-| `"watch"` | send this connection the lease's news | `"done"`, then `local-lease-event` frames until the connection closes |
+| `"acquire"` | have the hold for this client; the worker contends until it has the hold for it, the client sends `release`, or its connection closes | `held`; `"not-held"` if the client sent `release` meanwhile |
+| `"try"` | make one attempt for this client | `held`; `refused`; `"not-held"` if another client holds it or waits first |
+| `"held"` | whether this client has the hold | `held`; `"not-held"` |
+| `"confirm"` | whether this client has the hold, after a confirm round of the worker (section 7.5, candidate rule 4) | `held`; `"not-held"` |
+| `"release"` | this client has stopped acting under the hold, or stops waiting for it; release it | `"done"`; `"not-held"` |
+| `{"handover": {"to": id}}` | this client has stopped acting; hand the hold over to worker `id` of the same group (section 7.5, candidate rule 7) | `"done"`; `"not-held"`; the failure `unavailable` |
+| `"holder"` | who has the hold, as the worker knows it | `holder` |
+| `"watch"` | send this connection the hold's news | `"done"`, then `local-hold-event` frames until the connection closes |
 
 | Answer | Meaning |
 |---|---|
-| `{"held": {"token": t, "remaining-us": r}}` | this client holds the lease under token `t` (a map of `epoch` and `sequence`, section 9.5); `r` is the number of microseconds left before the worker's own deadline, read when the worker built this answer |
-| `"not-held"` | this client does not hold the lease |
+| `{"held": {"token": t}}` | this client has the hold under epoch `t` (a map of `epoch` and `sequence`, section 9.5) |
+| `"not-held"` | this client does not have the hold |
 | `{"refused": refusal}` | the voters refused the attempt; `refusal` is encoded as in section 9.5, the most telling of the voters' refusals |
 | `"done"` | the request was carried out |
-| `{"holder": h}` | `h` is null, or a map of `worker` (the holder's worker id), `token` and `yours` (a boolean: the worker holds the lease for the client that asked) |
+| `{"holder": h}` | `h` is null, or a map of `worker` (the holder's worker id), `token` and `yours` (a boolean: the worker has the hold for the client that asked) |
 
 | `event` | Meaning |
 |---|---|
-| `{"held": t}` | the client that watches now holds the lease under `t` |
-| `{"lost": t}` | the client that watches no longer holds the lease it held under `t` |
-| `{"holder": {"worker": id, "token": t}}` | worker `id` holds the lease under `t`, for itself or for one of its clients |
+| `{"held": t}` | the client that watches now has the hold under `t` |
+| `{"lost": t}` | the client that watches no longer has the hold it held under `t` |
+| `{"holder": {"worker": id, "token": t}}` | worker `id` has the hold under `t`, for itself or for one of its clients |
 
 **Worker rules.**
 
-1. The worker lends the lease to one client at a time. It takes requests to acquire in the order they arrive; a client whose turn has not come within its wait gets `timeout`.
-2. Every lending is a grant of its own. When a lending ends, the worker MUST release the lease to the voters (section 7.5, candidate rule 6) before it acquires the lease for the next client, so that each lessee holds a token larger than every token before it. It MUST NOT pass a token from one client to another.
-3. In a `held` answer, `r = D - t`, where `D` is the worker's own deadline (section 7.5, candidate rules 3 and 4) and `t` is the worker's reading taken when it builds the answer. The worker answers `"not-held"` once it has passed `D` or stopped holding the lease.
-4. The worker keeps `T = t + r`, the end of the last deadline it told the lessee. If `T` passes without a newer `held` answer, the client has stopped asking: the worker MUST end the lending and release the lease.
-5. When the lessee's connection closes, because the client closed it or because its process ended and the operating system closed the socket, the worker MUST end the lending and release the lease at once.
-6. When the worker loses the lease (its deadline passed, or a voter showed its state behind, section 7.5, candidate rule 4), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the lease again for that client.
-7. A lease the worker holds while it lends it to no client, such as one handed over to it while no client waits, it releases, unless a client is waiting; then that client becomes the lessee.
+1. The worker lends the hold to one client at a time. It takes requests to acquire in the order they arrive. A `release` from a client still waiting ends its wait: its `acquire` is answered `"not-held"`, and the `release` `"done"`.
+2. Every lending is a grant of its own. When a lending ends, the worker MUST release the hold to the voters (section 7.5, candidate rule 7) before it acquires the hold for the next client, so that each lessee holds a newer epoch than every lessee before it. It MUST NOT pass a token from one client to another.
+3. The worker answers `held` while it has the hold for the client under the epoch it lent, and `"not-held"` once it stopped holding it.
+4. Every question from the lessee (`held`, `confirm`) is a sign of life. If `stop_after` of the worker's own rounds (section 9.5) pass without one, the client has stopped asking: the worker MUST end the lending and release the hold.
+5. When the lessee's connection closes, because the client closed it or because its process ended and the operating system closed the socket, the worker MUST end the lending and release the hold at once.
+6. When the worker stops having the hold (section 7.5, candidate rule 4), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the hold again for that client.
+7. A hold the worker holds while it lends it to no client, such as one handed over to it while no client waits, it releases, unless a client is waiting; then that client becomes the lessee.
 
-**Client rules.** The client derives its own deadline from the worker's, on its own monotonic clock:
-
-```text
-s = the client's clock, read before it sends the `acquire` or `held` request
-r = remaining-us of the answer to that request
-deadline = s + r - m
-```
-
-where `m >= 0` is the client's own safety margin. The client MUST NOT act under the lease at or after its deadline, and MUST stop at once when an answer is `"not-held"` or an event is `lost`. It MUST take `s` from the request whose answer it uses, never from a later one. It sends `t` with every effect, for the sink fence (section 7.5).
-
-The rule is safe because the worker reads `t` after the client read `s`: the request's trip, the worker's work and the answer's trip all lie between `s` and the moment `r` reaches the client, so they come out of `r` and never add to it. In real time, `s + r` is no later than the worker's deadline `D`, and so the client stops no later than the worker would; section 7.5 makes the worker's deadline safe. The margin `m` covers what the rule cannot: a difference between the rates of the two clocks (both run on the same node), and the time between the client's last check of its deadline and the effect it then sends. The reference client uses `m` = 100 ms and asks again at most every 200 ms while it checks its deadline.
-
-A client that stops asking loses the lease when `T` passes (worker rule 4); its own deadline has passed before then. A client SHOULD ask well before its deadline, so that renewals by the worker carry over.
+**Client rules.** The client MUST stop acting under the hold at once when an answer is `"not-held"` or an event is `lost`, and sends `t` with every effect, for the sink fence (section 7.5). It SHOULD ask the worker before every action, which also keeps the lending alive (worker rule 4). Before an effect on a sink that cannot check tokens, it MAY ask `confirm`, which narrows the time in which a newer holder may exist unknown to the worker; it cannot close it. A client that waits only so long sends `release` when it gives up.
 
 ```mermaid
 sequenceDiagram
     participant P as client process
     participant W as worker
     participant V as voters
-    Note over P: s0 = clock
-    P->>W: local-lease acquire, wait 30000 ms
-    W->>V: pre-vote, grant (section 7.5)
-    V-->>W: granted, token t
-    Note over W: r0 = D - now
-    W-->>P: held, token t, remaining r0
-    Note over P: deadline = s0 + r0 - m
-    Note over P: s1 = clock
-    P->>W: local-lease held
-    W-->>P: held, token t, remaining r1
-    Note over P: deadline = s1 + r1 - m
+    P->>W: local-hold acquire
+    W->>V: pre-vote, grant (5, 0) (section 7.5)
+    V-->>W: granted
+    W-->>P: held, epoch (5, 0)
+    P->>W: local-hold held
+    W-->>P: held, epoch (5, 0)
+    P->>W: local-hold confirm
+    W->>V: confirm (5, 0)
+    V-->>W: granted
+    W-->>P: held, epoch (5, 0)
     Note over P: the process dies; the system closes its socket
-    W->>V: release (section 7.5, candidate rule 6)
-    Note over W: the next client's turn: a new grant, a larger token
+    W->>V: release (5, 0) (section 7.5, candidate rule 7)
+    Note over W: the next client's turn: a new grant, a newer epoch
 ```
 
 ### 9.6 The shared-memory link (to be specified)
@@ -1394,7 +1395,7 @@ This section will define the link between two worker processes on the same node 
 
 and the receiver closes the link after it; a peer that receives `refused` closes the link too, and its open requests on it fail. Each side decides about the other, on every link, so admission is mutual and needs no agreement between workers. A worker MUST have an admission decision: the reference implementation does not start a worker whose program gives none. A program that means to admit every peer says so explicitly (`admit_any` in the reference implementation), which fits tests, examples and closed networks where reaching a worker is the permission, and nothing else.
 
-**Local identity.** On a Unix-socket link (section 4.3), the side that accepted the connection asks the operating system who the process at the other end is, when the connection is set up: its effective user id, its effective group id and, where the system reports it, its process id. Linux answers with `SO_PEERCRED`; macOS with `getpeereid` for the user and group and `LOCAL_PEEREPID` for the process. The admission decision sees this identity next to the credential and the detail, and a worker MUST take a local client's identity only from there, never from anything the client sends. A call from that connection carries the identity to the worker's program when the worker runs it itself; a call the worker forwards to another worker does not carry it, since only the operating system of the node can vouch for it. A process id names a process only while it runs, so a worker ties what it grants a local client to the connection, not to the process id. Links of other kinds have no local identity. The reference implementation offers local identity on Linux, macOS and the other systems with Unix sockets; on Windows, which would need named pipes, it has none, and a worker there cannot lend a lease (section 9.5.1).
+**Local identity.** On a Unix-socket link (section 4.3), the side that accepted the connection asks the operating system who the process at the other end is, when the connection is set up: its effective user id, its effective group id and, where the system reports it, its process id. Linux answers with `SO_PEERCRED`; macOS with `getpeereid` for the user and group and `LOCAL_PEEREPID` for the process. The admission decision sees this identity next to the credential and the detail, and a worker MUST take a local client's identity only from there, never from anything the client sends. A call from that connection carries the identity to the worker's program when the worker runs it itself; a call the worker forwards to another worker does not carry it, since only the operating system of the node can vouch for it. A process id names a process only while it runs, so a worker ties what it grants a local client to the connection, not to the process id. Links of other kinds have no local identity. The reference implementation offers local identity on Linux, macOS and the other systems with Unix sockets; on Windows, which would need named pipes, it has none, and a worker there cannot lend a hold (section 9.5.1).
 
 **Joining.** A newcomer listens first, so that its hello can carry its `listen` address. Then it tries the worker addresses it was given, in a random order, so that newcomers spread over the workers. On each it opens a link, sends its hello and
 
@@ -1637,9 +1638,9 @@ The points below describe what the code does today where its behaviour looks acc
 23. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
 24. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
 25. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
-26. **Choosing a lease's voter set.** Two workers that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Workers that see the same view choose the same set; a worker that joins later learns the pinned set from the metadata.
-27. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
-28. **Lease parameters.** Nothing checks that the workers of a group run a lease with the same parameters.
+26. **Choosing a hold's voter set.** Two workers that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Workers that see the same view choose the same set; a worker that joins later learns the pinned set from the metadata.
+27. **Moving a hold's voter set.** A pinned set never changes, so a hold whose voters have mostly left the group can no longer be granted.
+28. **Hold parameters.** Nothing checks that the workers of a group run a hold with the same parameters.
 29. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Workers do not report their load to each other, so a caller cannot see the load that other callers put on a worker, and a worker's own load counts only the calls it chose to run itself.
 30. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to that worker id (section 2.4): 63 bits. A worker that gossiped another worker's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
 31. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
