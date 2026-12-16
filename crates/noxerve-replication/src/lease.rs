@@ -89,7 +89,7 @@ pub struct RoundId {
 }
 
 /// The voters and timing of one lease.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeaseConfig {
     voters: Vec<WorkerId>,
     lease: u64,
@@ -221,7 +221,7 @@ pub fn succession(salt: &ClusterSalt, view: &View, name: &[u8]) -> Vec<WorkerId>
 
 /// A request from a candidate to a voter. Provisional: the wire format is
 /// defined by the protocol specification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LeaseRequest {
     /// "Would you grant me the lease now?" Changes nothing on the voter.
     PreVote {
@@ -273,7 +273,7 @@ impl LeaseRequest {
 }
 
 /// Why a voter said no.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
     /// The voter restarted less than one lease period ago.
     Restarting,
@@ -301,7 +301,7 @@ pub enum Refusal {
 
 /// A voter's reply. Provisional: the wire format is defined by the protocol
 /// specification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LeaseReply {
     /// The answer to a pre-vote.
     PreVote {
@@ -348,7 +348,7 @@ impl LeaseReply {
 }
 
 /// A message between candidates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PeerMessage {
     /// From a candidate to the holder named in its refusals: "I am back,
     /// at this rank and state version". The holder yields if the sender
@@ -433,7 +433,7 @@ pub enum Output {
 // ---------------------------------------------------------------------------
 
 /// The part of a voter's state that must survive restarts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct VoterDurable {
     /// The newest token the voter has voted for.
     pub highest: Stamp,
@@ -444,7 +444,7 @@ pub struct VoterDurable {
 }
 
 /// One voter of a lease.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeaseVoter {
     lease: u64,
     durable: VoterDurable,
@@ -659,7 +659,7 @@ impl LeaseVoter {
 // Candidate
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Round {
     id: RoundId,
     started: u64,
@@ -682,7 +682,7 @@ impl Round {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum State {
     /// Not holding; the next attempt starts at `next`.
     Idle { next: u64 },
@@ -709,7 +709,7 @@ enum State {
 }
 
 /// One member that may hold the lease.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeaseCandidate {
     id: WorkerId,
     config: LeaseConfig,
@@ -1290,7 +1290,7 @@ pub enum SinkRefusal {
 /// Effect ids should come from the request an effect answers, so that a new
 /// holder redoing unanswered work produces the same ids. Taken ids are kept
 /// for good.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SinkFence<K> {
     newest: Option<Stamp>,
     taken: BTreeSet<K>,
