@@ -141,8 +141,8 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 ```
 
 - **`distributed`** (the default): workers run on nodes chosen by placement, and each call or piece of state goes to the workers responsible for its key.
-- **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client chooses the node: this node, a named node, or one picked by key over the nodes.
-- **A single global instance** is a per-node service whose `[needs]` match exactly one node.
+- **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client reaches the worker on its own node, or one picked by key.
+- **A single instance**: `[workers] max = 1` with a `lease`. The runtime library places it and moves it when its node fails.
 
 ### Kernel mode and user mode (planned)
 
@@ -181,17 +181,31 @@ NoXerve has no boot, because nothing of NoXerve runs by itself. What runs on a n
 
 NoXerve defines the parts every service manager needs (planned): the kernel interfaces (`process`, `manage`), the deployment files (`deployment.toml`, `deployment.lock` and generations; see [packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)), so that shells, AI tools and other services work with any service manager. A service manager is never in the path of calls: workers call each other directly, so while it restarts on a node every worker there keeps serving, and only control actions wait. It has no master copy: its workers are placed by placement, and its deployment state is replicated state fenced by epochs.
 
-### Worker-native services (planned)
+### What a service declares, and what the runtime library decides
 
-A service is a set of cooperating workers, and it can grow that set from its own code. The planned platform interface `workers` offers:
+A service's developer states **what**; the runtime library decides **who, where, when and how**. The developer never names a node and knows nothing about how the nodes are configured.
+
+| The developer declares (what) | The runtime library decides |
+|---|---|
+| interfaces it exports and imports | who answers each call: the worker placement picks for the key, and another if it fails |
+| state and its kind | where each replica lives, and how replicas agree |
+| `[needs]`: abstract features and amounts | which nodes qualify, from the profiles their hosts state |
+| `[workers] min` and `max` | how many workers run now, where, and when to start, stop or move them |
+| the service rules it follows | how it keeps running through failures, slow nodes, distant sites and updates |
+
+### Scaling and spawning (planned)
+
+The runtime library keeps each service between `[workers] min` and `max`. When load rises it starts workers, and when load falls it stops them, on nodes whose profiles meet `[needs]`. Which nodes, and which member of the group asks for them, are computed choices over the shared view and load, so no scheduler exists. The host offering each chosen node, for example a service manager's daemon, starts the worker process.
+
+A service can also ask for workers from its code, through the planned platform interface `workers`:
 
 | Function | Does |
 |---|---|
-| `spawn(where, count, args)` | starts `count` more workers of this service: on this node, on a named node, or anywhere, with placement choosing nodes that meet `[needs]` |
+| `spawn(count, args)` | asks for `count` more workers of this service; the runtime library places them on nodes that meet `[needs]` |
 | `stop` | stops workers this service spawned |
 | `list` | lists the service's workers |
 
-Spawned workers run the same component and receive `args` in `lifecycle.start`. Spawning respects `[workers] max`. The service manager's daemon on each chosen node starts the processes.
+Spawned workers run the same component and receive `args` in `lifecycle.start`. Spawning respects `[workers] max`. There is no way to name a node.
 
 None of this is built yet: the manifest does not accept `placement` today, and neither `noxerve:platform/process` nor `workers` is in the WIT.
 

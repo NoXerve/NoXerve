@@ -22,16 +22,17 @@
 
 The protocol and the runtime library follow these principles:
 
-1. **Distributed for scalability and self-adoption, not decentralization for its own sake.** No node is provisioned as a special controller, because that is what blocks a cluster from growing, shrinking and recovering by itself.
-2. **State facts, not configuration.** A program states facts to the runtime library (which addresses to listen on, a member to join through, what it presents for admission), and a host states facts about its node (capacity, site, features; planned). Placement, replicas and every other role are computed.
-3. **Distribute by deterministic computation.** When every worker can compute an answer from shared inputs, it does not ask anyone.
-4. **No DNS.** Services are found by id, not by DNS names.
-5. **Event-based.** Everything a service sees is a call or an event.
-6. **Build an ecosystem.** Services are self-contained packages, installed by declaration; base services (files, database, shell, logging, auth) are services too.
-7. **Light enough for small computers.** A Raspberry Pi should be able to be a node.
-8. **One worker per process.** Each worker is its own operating-system process, which embeds the runtime library, with its own peer key and links, so a crash takes down one worker only.
-9. **Zero center.** No node, process or committee is special, and no role is held by a single process. Agreement uses the weakest correct form: computed, coordination-free, leaderless quorum, leaderless consensus. A leader may only be a speed-up. No single failure, or failure of a minority, blocks the system. See [zero-center.md](zero-center.md).
-10. **Platform independence.** The runtime library is designed to need only a clock, randomness, a task executor, a way to send frames to a neighbour, and memory. Storage is optional, every transport is an optional link driver, and the design assumes no operating system. See [platform.md](platform.md).
-11. **Use published mechanisms; invent only where there is a gap.** NoXerve builds on rendezvous hashing, SWIM gossip, CRDTs, ABD quorums, fencing tokens and CapTP semantics, and adds what they lack: storable callables that cross nodes, and the way the pieces fit together.
-12. **One implementation, any language.** Hosted services are WebAssembly components, so one host built on the runtime library runs services written in any language.
-13. **A protocol and a library, no program.** NoXerve ships no daemon and no command. Every program that runs (a service manager's daemon, a shell, a native worker) belongs to a service built on NoXerve, and embeds the runtime library.
+1. **Services declare what; the runtime library decides who, where, when and how.** A service's developer states only what the service is and needs: its interfaces, its state, the features a worker needs (such as a GPU), and how far it may grow. A developer never names a node, an address, a number of workers per node or a moment to act, and knows nothing about how the nodes are configured. The runtime library decides which workers run, on which nodes, when to start more, when to stop or move them, and how they reach each other, on any node whose profile meets the needs, whatever the nodes are and however they change. In return the service follows the [service rules](updates.md#the-rules-every-service-follows); as long as it does, the runtime library must keep it running and scale it under any node conditions.
+2. **Distributed for scalability and self-adoption, not decentralization for its own sake.** No node is provisioned as a special controller, because that is what blocks a cluster from growing, shrinking and recovering by itself.
+3. **State facts, not configuration.** A program states facts to the runtime library (which addresses to listen on, a member to join through, what it presents for admission), and a host states facts about its node (capacity, site, features; planned). Placement, replicas and every other role are computed.
+4. **Distribute by deterministic computation.** When every worker can compute an answer from shared inputs, it does not ask anyone.
+5. **No DNS.** Services are found by id, not by DNS names.
+6. **Event-based.** Everything a service sees is a call or an event.
+7. **Build an ecosystem.** Services are self-contained packages, installed by declaration; base services (files, database, shell, logging, auth) are services too.
+8. **Light enough for small computers.** A Raspberry Pi should be able to be a node.
+9. **One worker per process.** Each worker is its own operating-system process, which embeds the runtime library, with its own peer key and links, so a crash takes down one worker only.
+10. **Zero center.** No node, process or committee is special, and no role is held by a single process. Agreement uses the weakest correct form: computed, coordination-free, leaderless quorum, leaderless consensus. A leader may only be a speed-up. No single failure, or failure of a minority, blocks the system. See [zero-center.md](zero-center.md).
+11. **Platform independence.** The runtime library is designed to need only a clock, randomness, a task executor, a way to send frames to a neighbour, and memory. Storage is optional, every transport is an optional link driver, and the design assumes no operating system. See [platform.md](platform.md).
+12. **Use published mechanisms; invent only where there is a gap.** NoXerve builds on rendezvous hashing, SWIM gossip, CRDTs, ABD quorums, fencing tokens and CapTP semantics, and adds what they lack: storable callables that cross nodes, and the way the pieces fit together.
+13. **One implementation, any language.** Hosted services are WebAssembly components, so one host built on the runtime library runs services written in any language.
+14. **A protocol and a library, no program.** NoXerve ships no daemon and no command. Every program that runs (a service manager's daemon, a shell, a native worker) belongs to a service built on NoXerve, and embeds the runtime library.

@@ -21,7 +21,7 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **Worker process.** The operating-system process a worker runs in. The rule is one worker per process, so a crash takes down one worker only and every worker is a full peer.
 
-**Host.** A program that embeds the runtime library and runs a service's WebAssembly component in it as a worker, in a sandbox with only what the component's manifest declares. A service manager's daemon is the usual host: it runs each worker it places on its node in a worker process of its own, which it starts. The `examples/host-wasm` program is a minimal host.
+**Host.** A program that embeds the runtime library and runs a service's WebAssembly component in it as a worker, in a sandbox with only what the component's manifest declares. A host that **offers its node** (planned) also states the node's profile and starts worker processes when the runtime library asks it to; a service manager's daemon, such as NoxSystem's `noxsysd`, is the usual one. The `examples/host-wasm` program is a minimal host.
 
 **Client.** A program that calls the workers of a service without being one of them. It connects to any worker over a link, presents a credential, makes calls, and holds the callables and sessions it gets back. A shell is a client; so is a worker of one service when it calls another service (planned). The client side is part of the runtime library.
 
@@ -51,13 +51,15 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **Event.** What a worker's program learns about its group: a member joined, updated its addresses or detail, or left (by leaving or by failing); the view changed.
 
-**Needs.** What a node must offer to run a service's workers, declared under `[needs]` in the manifest: `features` (such as `gpu`) and `at-least` amounts (such as `ram-mb`). Placement only considers nodes that meet them.
+**Needs.** What a node must offer to run a service's workers, declared under `[needs]` in the manifest: `features` (such as `gpu`) and `at-least` amounts (such as `ram-mb`). Needs are abstract: they never name a node. Placement only considers nodes that meet them.
 
 **Placement mode** (planned). `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-node"`.
 
-**Per-node service** (planned). A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client chooses the node: this node, a named node, or one picked by key over the nodes. A single global instance is a per-node service whose `[needs]` match one node. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+**Per-node service** (planned). A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client reaches the worker on its own node, or one picked by key. A service that must run as a single instance declares `[workers] max = 1` and holds a `lease`; the runtime library places it and moves it when its node fails. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
-**Spawn** (planned). A service starts more of its own workers from its code through the platform interface `workers`: `spawn(where, count, args)`, `stop` and `list`. `where` is this node, a named node, or anywhere, with placement choosing nodes that meet `[needs]`. The host that runs the service (a service manager's daemon) starts the processes.
+**Scaling** (planned). The runtime library keeps a service between `[workers] min` and `max`, starting workers when load rises and stopping them when it falls, on nodes that meet `[needs]`. The decision is a computed choice over the group's shared view and load, so no scheduler makes it.
+
+**Spawn** (planned). A service may also ask for more of its own workers from its code, through the platform interface `workers`: `spawn(count, args)`, `stop` and `list`. It says how many, never where: the runtime library picks nodes that meet `[needs]` by placement and asks the host offering each node to start the process.
 
 ## Calls and values
 

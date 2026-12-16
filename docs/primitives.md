@@ -172,11 +172,11 @@ The cost of the safety net is control messages: about 11 digests per member per 
 
 ### Spawn
 
-- **Use it when:** a service needs more workers than it has: more capacity, or a worker on a particular node.
+- **Use it when:** a service knows it needs more workers than it has, before load shows it. Usually it needs nothing: the runtime library scales the service between `[workers] min` and `max` by itself.
 - **Limits:** within `[workers] min` and `max`, and only on nodes whose profile meets `[needs]`.
 - **Properties:** spawned workers run the same component, receive their arguments in `lifecycle.start`, and join the group like any other member.
-- **Terms:** *spawn*, *where* (this node, a named node, or anywhere).
-- **How it works:** `spawn(where, count, args)`, `stop` and `list` in the planned `workers` interface. On each chosen node, the service manager's daemon starts the process.
+- **Terms:** *spawn*, *scaling*. A service says how many, never where.
+- **How it works:** `spawn(count, args)`, `stop` and `list` in the planned `workers` interface. The runtime library places the new workers on nodes that meet `[needs]`, and the host offering each chosen node starts the process.
 
 # Patterns
 

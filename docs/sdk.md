@@ -216,6 +216,10 @@ noxerve::warn!("{} retries left", n);
 
 `noxerve::platform` holds the raw bindings of the platform imports: `types`, `group` (this worker's id, its peers, placement), `peer` (calls to other members of the group), `state`, `dynamic` (calls by service name) and `log`.
 
+## What you decide, and what you don't
+
+You declare **what** the service is: its interfaces, its state, its `[needs]` and how far it may grow (`[workers] min` and `max`). You never decide **who, where, when or how**: which worker answers a call, which node a worker runs on, when more workers start, or how they reach each other. The SDK has no way to name a node, and you need to know nothing about the nodes. The runtime library makes those choices and keeps the service running and scaled under any node conditions, as long as the service follows the rules below.
+
 ## The service rules
 
 [updates.md](updates.md) lists the rules a service follows so that updates and failures never interrupt it. Some of what the SDK does for them is still planned.

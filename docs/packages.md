@@ -45,7 +45,7 @@ network = ["api.example.com:443"] # outside destinations
 process = false                   # spawn processes on the node (privileged)
 admin = false                     # administration: install, describe, call anything (shells)
 
-[workers]
+[workers]        # how far the service may grow; the runtime library decides how many run, and where
 min = 1          # default 1
 max = 8          # default unbounded
 replicas = 3     # replicas per replicated record, default 3
@@ -56,7 +56,7 @@ memory-mb = 64   # per worker, default 64
 
 Unknown keys are rejected, so typos fail loudly.
 
-`[needs]` is matched against each node's profile (planned: the host states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
+A manifest never names a node. `[needs]` is matched against each node's profile (planned: the host offering the node states it). Placement only considers nodes that meet it; see [placement.md](placement.md#4-profiles-needs-weights-and-sites).
 
 Planned: `[workers] placement` chooses between `"distributed"` (the default: workers anywhere, work placed by key) and `"per-node"` (one worker on every node whose profile meets `[needs]`), for services that wrap something that cannot be distributed, such as a GPU or a device. The manifest does not accept this key yet. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 

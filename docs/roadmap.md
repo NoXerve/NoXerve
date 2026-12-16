@@ -49,9 +49,11 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
 - [ ] Placement wired to node profiles and service needs, with the profile stated by the host
-- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"`; clients choose the node of a per-node service (this node, a named node, or by key)
+- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"`; a client reaches the worker of a per-node service on its own node, or one picked by key
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`, for kernel-mode service managers
-- [ ] Worker-native services: the `workers` interface (`spawn(where, count, args)`, `stop`, `list`), respecting `[workers] max`
+- [ ] Hosts that offer their node: a host states its node's profile and starts worker processes when the runtime library asks (the protocol for starting a worker on another node)
+- [ ] Scaling: the runtime library keeps each service between `[workers] min` and `max` from load, on nodes that meet `[needs]`, decided by computed choice
+- [ ] The `workers` interface (`spawn(count, args)`, `stop`, `list`), respecting `[workers] max`; no way to name a node
 - [ ] End-to-end test with three nodes
 
 ## M3: declarative install
