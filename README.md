@@ -85,6 +85,7 @@ use noxerve_runtime::{Decision, Functions, Reply, Worker};
 let worker = Worker::builder("org.example.echo")
     .key_file("echo.key")
     .listen("quic://0.0.0.0:43100")
+    .advertise("quic://192.168.1.11:43100") // the address the others dial
     .join("quic://192.168.1.10:43100")    // any member; leave out to start a group
     .credential(b"s3cret".to_vec())
     .admit(|peer| match peer.credential {

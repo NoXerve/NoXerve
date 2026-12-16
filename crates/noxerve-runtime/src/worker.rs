@@ -17,6 +17,7 @@
 //! let worker = Worker::builder("org.example.greeter")
 //!     .key_file("greeter.key")
 //!     .listen("quic://0.0.0.0:43100")
+//!     .advertise("quic://192.168.1.11:43100")
 //!     .join("quic://192.168.1.10:43100")
 //!     .credential(b"the shared secret".to_vec())
 //!     .detail("name", "office")
@@ -517,6 +518,7 @@ pub struct WorkerBuilder {
     digest: String,
     seed: Option<Vec<u8>>,
     listen: Vec<String>,
+    advertise: Option<String>,
     join: Vec<String>,
     credential: Vec<u8>,
     detail: Detail,
@@ -567,6 +569,20 @@ impl WorkerBuilder {
     /// first is the member address. By default, `quic://127.0.0.1:0`.
     pub fn listen(mut self, addr: impl Into<String>) -> Self {
         self.listen.push(addr.into());
+        self
+    }
+
+    /// Advertises `addr` as the member address: the address other workers
+    /// dial to reach this one, gossiped to the group and sent in every
+    /// hello. Use it when the first listener is bound to an address that
+    /// others cannot dial, such as `quic://0.0.0.0:43100`, or when they
+    /// reach the worker through another address (a NAT, a published port).
+    /// A port of 0 stands for the port the first listener got. It must use
+    /// the first listener's link. By default, the member address is the
+    /// first listener's own address, which then must not be unspecified
+    /// (`0.0.0.0` or `[::]`).
+    pub fn advertise(mut self, addr: impl Into<String>) -> Self {
+        self.advertise = Some(addr.into());
         self
     }
 
@@ -744,7 +760,7 @@ impl WorkerBuilder {
                 .map_err(|e| WorkerError::Invalid(format!("{addr}: {e}")))?;
             listeners.push(serve::listen(key.clone(), &parsed).await?);
         }
-        let member_addr = listeners[0].local_addr().to_string();
+        let member_addr = member_address(&listeners[0].local_addr(), self.advertise.as_deref())?;
 
         // Join through a member before starting: it admits this worker and
         // gives it the group's seed.
@@ -853,7 +869,7 @@ impl WorkerBuilder {
             }
         };
         *worker.inner.task.lock().expect("task lock") = Some(task);
-        mesh.start(listeners, seeds);
+        mesh.start(listeners, member_addr, seeds);
         Ok(worker)
     }
 }
@@ -870,6 +886,48 @@ fn load_or_create_key(path: &Path) -> Result<PeerKey, WorkerError> {
     let key = PeerKey::generate()?;
     key.save(path)?;
     Ok(key)
+}
+
+/// The member address of a worker whose first listener is bound to
+/// `bound`: `advertise` if given (with a port of 0 replaced by the bound
+/// port), else `bound`, which others must be able to dial.
+fn member_address(bound: &LinkAddr, advertise: Option<&str>) -> Result<String, WorkerError> {
+    let Some(advertise) = advertise else {
+        if let LinkAddr::Quic { host, .. } = bound
+            && host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified())
+        {
+            return Err(WorkerError::Invalid(format!(
+                "the worker listens on {bound}, which other workers cannot dial: \
+                 advertise the address they reach it at"
+            )));
+        }
+        return Ok(bound.to_string());
+    };
+    let parsed: LinkAddr = advertise
+        .parse()
+        .map_err(|e| WorkerError::Invalid(format!("{advertise}: {e}")))?;
+    match (parsed, bound) {
+        (LinkAddr::Quic { host, port }, LinkAddr::Quic { port: bound_port, .. }) => {
+            if host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified())
+            {
+                return Err(WorkerError::Invalid(format!(
+                    "the advertised address {advertise} is unspecified; other workers cannot dial it"
+                )));
+            }
+            let port = if port == 0 { *bound_port } else { port };
+            Ok(LinkAddr::Quic { host, port }.to_string())
+        }
+        (parsed, bound) if std::mem::discriminant(&parsed) == std::mem::discriminant(bound) => {
+            Ok(parsed.to_string())
+        }
+        (_, bound) => Err(WorkerError::Invalid(format!(
+            "the advertised address {advertise} is not of the first listener's link ({bound})"
+        ))),
+    }
 }
 
 /// How long a member may take to answer a join.
@@ -979,6 +1037,7 @@ impl Worker {
             digest: String::new(),
             seed: None,
             listen: Vec::new(),
+            advertise: None,
             join: Vec::new(),
             credential: Vec::new(),
             detail: Detail::new(),

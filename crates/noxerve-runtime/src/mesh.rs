@@ -376,12 +376,16 @@ impl Mesh {
 
     /// Starts serving `listeners`: accepts connections, runs membership
     /// (joining through `join`, or starting a group of its own), and keeps
-    /// the state replicas in sync. The first listener's address is the
-    /// member address; the others are advertised next to it. Returns at
-    /// once; the work runs in tasks.
-    pub(crate) fn start(self: &Arc<Self>, listeners: Vec<Box<dyn Listener>>, join: Vec<String>) {
-        let mut addrs = listeners.iter().map(|l| l.local_addr().to_string());
-        let addr = addrs.next().expect("at least one listener");
+    /// the state replicas in sync. `addr` is the member address, which the
+    /// first listener serves; the other listeners' addresses are advertised
+    /// next to it. Returns at once; the work runs in tasks.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        listeners: Vec<Box<dyn Listener>>,
+        addr: String,
+        join: Vec<String>,
+    ) {
+        let addrs = listeners.iter().skip(1).map(|l| l.local_addr().to_string());
         *self.addrs.lock().expect("addrs lock") = addrs.collect();
         let _ = self.listen.set(addr.clone());
         let mut membership = Membership::new(

@@ -67,6 +67,7 @@ let functions = Functions::new().add("greet.echo", |req| async move {
 let worker = Worker::builder("org.example.greeter")
     .key_file("greeter.key")                 // its peer key, created if missing
     .listen("quic://0.0.0.0:43100")          // also unix:///path; repeat for more
+    .advertise("quic://192.168.1.11:43100")  // the address the others dial
     .join("quic://192.168.1.10:43100")       // any member will do
     .credential(b"the shared secret".to_vec())
     .detail("name", "office")
@@ -91,6 +92,7 @@ let worker = Worker::builder("org.example.greeter")
 | a peer key (or a path to one) | the worker's identity; its worker id derives from it |
 | a service id | which group it belongs to; a hosted component's manifest names it |
 | listen addresses | `quic://` or `unix://` link addresses |
+| an advertised address | the address the other workers dial, when it differs from the first listen address: a socket bound to `0.0.0.0` or `[::]`, a NAT, a published port |
 | join addresses | members to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |

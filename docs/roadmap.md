@@ -25,6 +25,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown)
 - [x] Joining through any member: addresses tried in random order, the answer carries the worker id, the member's view and the group's placement seed
 - [x] Events for the program: joined, updated, left or failed, view changed
+- [x] An advertised member address next to the listen addresses, for workers bound to `0.0.0.0` or `[::]`, behind a NAT or on a published port
 - [x] The client library (`client::Client`): connect to any worker of a service, present a credential, call it, hold callables and sessions, invoke callables
 - [x] Callables: native closures and a component's own callables, `callables.drop` when the last handle is gone
 - [x] Unix-socket and QUIC links between worker processes, with a pool of links that opens them again when needed
