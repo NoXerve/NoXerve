@@ -1,0 +1,5 @@
+# Text files are checked out with LF line endings on every OS, Windows
+# included: tests compare files and embedded text byte for byte.
+* text=auto eol=lf
+*.wasm binary
+*.png binary

@@ -606,6 +606,11 @@ impl LeaseVoter {
             } => {
                 let result = if self.of_record(from, token) {
                     self.renewable(version)
+                } else if token > highest {
+                    // A grant that a majority gave without this voter: the
+                    // renewal asks for the same promise, under the same
+                    // checks as a grant that arrives late.
+                    self.check(from, version, at)
                 } else {
                     Err(Refusal::Superseded)
                 };
@@ -1143,9 +1148,7 @@ impl LeaseCandidate {
                 ..
             } => {
                 let token = *token;
-                if !ok {
-                    // A voter refused a renewal: a newer token exists, or the
-                    // holder fell behind. Stop at once.
+                if supersedes(&reply, token) {
                     out.extend(self.stop(token, StopReason::Superseded, at));
                 } else if yes >= quorum {
                     *deadline = (*deadline).max(started + self.config.hold());
@@ -1242,6 +1245,25 @@ impl LeaseCandidate {
     /// to ask once a majority has reserved it. Does nothing unless holding.
     pub fn hand_over(&mut self, successor: WorkerId, now: Instant) -> Vec<Output> {
         self.give_up(Some(successor), now)
+    }
+}
+
+/// Whether a voter's reply to a renewal of `token` means the holder must
+/// stop at once: the voter voted for a newer token, or the holder's state
+/// is behind. Other refusals come from a voter outside the majority that
+/// granted `token`: it missed the grant and cannot give it now (it
+/// restarted, or keeps an older promise), or it voted for the same token in
+/// a rival's attempt, which cannot have won since a majority gave the token
+/// to this holder. They count against the round, and the holder stops at
+/// its deadline if no majority renews.
+fn supersedes(reply: &LeaseReply, token: Stamp) -> bool {
+    match *reply {
+        LeaseReply::Refused {
+            refusal: Refusal::Behind { .. },
+            ..
+        } => true,
+        LeaseReply::Refused { highest, .. } => highest > token,
+        _ => false,
     }
 }
 
@@ -2001,6 +2023,143 @@ mod tests {
             }
         )));
         assert!(w.holders(400).is_empty());
+    }
+
+    #[test]
+    fn a_voter_that_missed_the_grant_takes_the_renewal_as_the_grant() {
+        let mut w = World::new(&[(10, 0)]);
+        w.down.insert(3);
+        w.advance(0, 20);
+        let (_, t) = w.holders(20)[0];
+        assert_eq!(w.voters[&3].0.durable().highest, Stamp::default());
+        // Voter 3 is reachable again before the first renewal.
+        w.down.clear();
+        w.take_events();
+        w.advance(20, 2_000);
+        assert_eq!(w.holders(2_000), vec![(10, t)]);
+        assert!(
+            !w.take_events()
+                .iter()
+                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. })),
+            "the holder kept the lease"
+        );
+        let d = w.voters[&3].0.durable();
+        assert_eq!((d.highest, d.holder), (t, Some(10)));
+
+        // A renewal is not a grant where the voter's own check fails: a
+        // live promise to another member.
+        let mut v = LeaseVoter::new(L, at(0));
+        let grant = |round, token| LeaseRequest::Grant {
+            round,
+            token,
+            version: 0,
+        };
+        v.handle(20, grant(r(1), token(1, 1)), at(0));
+        let renew = LeaseRequest::Renew {
+            round: r(2),
+            token: token(1, 2),
+            version: 0,
+        };
+        assert!(matches!(
+            v.handle(10, renew.clone(), at(10)),
+            LeaseReply::Refused {
+                refusal: Refusal::Held { holder: 20 },
+                ..
+            }
+        ));
+        assert!(matches!(
+            v.handle(10, renew, at(L)),
+            LeaseReply::Granted { .. }
+        ));
+        // Nor is one under a token that is not newer than the voter's.
+        assert!(matches!(
+            v.handle(
+                20,
+                LeaseRequest::Renew {
+                    round: r(3),
+                    token: token(1, 1),
+                    version: 0
+                },
+                at(L)
+            ),
+            LeaseReply::Refused {
+                refusal: Refusal::Superseded,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_holder_keeps_the_lease_when_a_voter_that_missed_the_grant_refuses() {
+        let mut w = World::new(&[(10, 0)]);
+        w.down.insert(3);
+        w.advance(0, 20);
+        let (_, t) = w.holders(20)[0];
+        // Voter 3 restarts without the grant, and refuses to promise
+        // anything for one lease period: the holder renews with 1 and 2.
+        w.voters.get_mut(&3).unwrap().0 =
+            LeaseVoter::recover(L, VoterDurable::default(), Instant::new(1, 20));
+        w.voters.get_mut(&3).unwrap().1 = 1;
+        w.down.clear();
+        w.take_events();
+        w.advance(20, 3_000);
+        assert_eq!(w.holders(3_000), vec![(10, t)]);
+        assert!(
+            !w.take_events()
+                .iter()
+                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. }))
+        );
+
+        // A voter outside the majority voted for the same token in a rival's
+        // attempt, which failed: it refuses every renewal, and the holder
+        // keeps the lease with the others.
+        let mut w = World::new(&[(10, 0)]);
+        w.down.insert(3);
+        w.advance(0, 20);
+        let (_, t) = w.holders(20)[0];
+        let v3 = &mut w.voters.get_mut(&3).unwrap().0;
+        let grant = LeaseRequest::Grant {
+            round: r(1),
+            token: t,
+            version: 0,
+        };
+        assert!(matches!(
+            v3.handle(11, grant, at(20)),
+            LeaseReply::Granted { .. }
+        ));
+        let release = LeaseRequest::Release {
+            round: r(2),
+            token: t,
+            successor: None,
+        };
+        v3.handle(11, release, at(20));
+        w.down.clear();
+        w.take_events();
+        w.advance(20, 3_000);
+        assert_eq!(w.holders(3_000), vec![(10, t)]);
+        assert!(
+            !w.take_events()
+                .iter()
+                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. }))
+        );
+
+        // A refusal under a newer token still stops it.
+        let reply = |highest| LeaseReply::Refused {
+            round: r(1),
+            refusal: Refusal::Superseded,
+            highest,
+        };
+        assert!(supersedes(&reply(token(t.epoch, t.sequence + 1)), t));
+        assert!(!supersedes(&reply(t), t));
+        assert!(!supersedes(&reply(token(0, 0)), t));
+        assert!(supersedes(
+            &LeaseReply::Refused {
+                round: r(1),
+                refusal: Refusal::Behind { version: 1 },
+                highest: token(0, 0),
+            },
+            t
+        ));
     }
 
     #[test]
