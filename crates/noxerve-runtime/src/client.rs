@@ -1,23 +1,61 @@
-//! The client side: how a tool calls a worker over a link.
+//! The client side: how a program that is not a worker calls one, such as
+//! a shell, or the client of a service manager.
 //!
-//! A client speaks the envelope of [`crate::wire`]: it sends a hello that
-//! names no service, then calls and invocations, and waits for each reply
-//! in turn. A worker answers any call; with a key, the call runs on the
-//! worker that placement picks for that key, which may be another one.
+//! A client connects to any worker of a service over a link
+//! ([`Client::connect`]). It speaks the envelope of [`crate::wire`]: it
+//! sends a hello that names no service, with the credential and detail the
+//! worker's admission decision may ask for, then calls and invocations,
+//! and waits for each reply in turn. A worker answers any call; with a key,
+//! the call runs on the worker that placement picks for that key, which may
+//! be another one.
+//!
+//! ```no_run
+//! use noxerve_runtime::Value;
+//! use noxerve_runtime::client::{Client, Connect};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut client = Client::connect("quic://192.168.1.10:43100", &Connect::default()).await?;
+//! let greeter = client.call("greet.greeter", vec![]).await?;
+//! let greeting = client
+//!     .invoke(&greeter.callables[0], Value::Null, &[], std::time::Duration::from_secs(5))
+//!     .await?;
+//! println!("{:?}", greeting.value);
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A session that a worker's function returns (a resource handle of its
+//! interface) is written `session:<n>` and stays valid on this connection.
 //!
 //! The callables in a result are lent to the client on this connection,
 //! however many workers they came through. The client can invoke them or
 //! pass them back in arguments while the connection is open; when it
 //! closes, the worker gives them up.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use noxerve_datatype::Value;
-use noxerve_net::{Connection, LinkError};
+use noxerve_net::{Connection, LinkAddr, LinkError, PeerId, PeerKey};
 
 use crate::callables::CallableRef;
 use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, Reply, Target};
-pub use crate::wire::{FUNCTIONS, Failure, FailureKind};
+pub use crate::wire::{FUNCTIONS, Failure, FailureKind, RefusedReason};
+use crate::worker::Detail;
+
+/// How a client connects.
+#[derive(Clone, Debug, Default)]
+pub struct Connect {
+    /// Only connect to the worker with this peer ID.
+    pub peer: Option<PeerId>,
+    /// The client's peer key. Without one, each connection gets a new key.
+    pub key: Option<Arc<PeerKey>>,
+    /// What the client presents for admission.
+    pub credential: Vec<u8>,
+    /// Facts about the client, for the worker's admission decision.
+    pub detail: Detail,
+}
 
 /// A callable that a worker lent to this client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +115,17 @@ pub enum ClientError {
     /// The worker's answer does not follow the protocol.
     #[error("protocol: {0}")]
     Protocol(String),
+    /// The address cannot be used.
+    #[error("{0}")]
+    Address(String),
+    /// The worker refused this client.
+    #[error("refused ({reason}): {message}")]
+    Refused {
+        /// Why.
+        reason: RefusedReason,
+        /// The worker's message.
+        message: String,
+    },
     /// The call failed.
     #[error("{0}")]
     Failed(Failure),
@@ -93,13 +142,44 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client on an open connection. Sends the hello.
+    /// Connects to the worker at `addr`, such as `quic://10.0.0.5:43100` or
+    /// `unix:///run/greeter.sock`.
+    pub async fn connect(addr: &str, options: &Connect) -> Result<Self, ClientError> {
+        let parsed: LinkAddr = addr
+            .parse()
+            .map_err(|e| ClientError::Address(format!("{addr}: {e}")))?;
+        let key = match &options.key {
+            Some(key) => key.clone(),
+            None => Arc::new(PeerKey::generate().map_err(|e| ClientError::Address(e.to_string()))?),
+        };
+        let conn = crate::serve::connect(key, &parsed, options.peer)
+            .await
+            .map_err(|e| match e {
+                crate::serve::ServeError::Link(e) => ClientError::Link(e),
+                other => ClientError::Address(other.to_string()),
+            })?;
+        Self::with(conn, options.credential.clone(), options.detail.clone()).await
+    }
+
+    /// A client on an open connection, presenting nothing. Sends the hello.
     pub async fn new(conn: Box<dyn Connection>) -> Result<Self, ClientError> {
+        Self::with(conn, Vec::new(), Detail::new()).await
+    }
+
+    /// A client on an open connection, presenting `credential` and
+    /// `detail`. Sends the hello.
+    pub async fn with(
+        conn: Box<dyn Connection>,
+        credential: Vec<u8>,
+        detail: Detail,
+    ) -> Result<Self, ClientError> {
         let hello = Frame::Hello(Hello {
             version: wire::VERSION,
             service: None,
             digest: None,
             listen: None,
+            credential,
+            detail,
         });
         conn.send(wire::encode(&hello).map_err(ClientError::Failed)?)
             .await?;
@@ -209,6 +289,12 @@ impl Client {
                         )));
                     }
                     self.hello = Some(hello);
+                }
+                Frame::Refused(refused) => {
+                    return Err(ClientError::Refused {
+                        reason: refused.reason,
+                        message: refused.message,
+                    });
                 }
                 Frame::Reply(Reply { id: got, result }) if got == id => {
                     let returned = result.map_err(ClientError::Failed)?;

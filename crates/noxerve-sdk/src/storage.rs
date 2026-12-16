@@ -1,6 +1,7 @@
 //! The storage spaces a manifest declares, at their fixed paths.
 //!
-//! A service never chooses a path on the node. The runtime mounts each
+//! A service never chooses a path on the node (the machine). The host
+//! mounts each
 //! declared space at a fixed path in the sandbox (see docs/packages.md):
 //!
 //! | Space | Declared by | Kept |

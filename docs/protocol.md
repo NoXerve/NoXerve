@@ -1,10 +1,10 @@
 # NoXerve protocol, version 0 (draft)
 
-Status: draft. This document specifies what the code defines today. Section 9, the frames that runtimes exchange on a link, is version 0 and provisional: it describes the reference implementation and will change. Sections marked "to be specified" are reserved.
+Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, is version 0 and provisional: it describes the reference implementation and will change. Sections marked "to be specified" are reserved.
 
 ## 1. Introduction
 
-This document specifies the bytes that NoXerve runtimes exchange and the results they compute in agreement, precisely enough that a second, independent implementation interoperates with the first and computes identical placements. It covers:
+This document specifies the bytes that NoXerve workers and clients exchange and the results workers compute in agreement, precisely enough that a second, independent implementation interoperates with the first and computes identical placements. It covers:
 
 - identities: peer keys, peer IDs and worker ids (section 2);
 - frames and links: QUIC and Unix sockets (sections 3 and 4);
@@ -12,9 +12,9 @@ This document specifies the bytes that NoXerve runtimes exchange and the results
 - placement: salts, scores and rankings (section 6);
 - fencing: stamps and quorums, and provisionally the lease and log messages (section 7);
 - packages: the `.nox` file and its manifest (section 8);
-- frames between runtimes: the envelope, membership, calls and their routing, callables across workers, and replicated state (section 9, version 0, provisional).
+- frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, and admission and joining (section 9, version 0, provisional).
 
-The shared-memory link is reserved (section 9.6). The reference implementation is the Rust workspace in this repository; test vectors generated from it are in [`spec/vectors/`](../spec/vectors/README.md) (section 12).
+The shared-memory link is reserved (section 9.6). The reference implementation is the runtime library (`noxerve-runtime`) and the crates it builds on, in this repository; test vectors generated from it are in [`spec/vectors/`](../spec/vectors/README.md) (section 12).
 
 ### 1.1 Conventions
 
@@ -31,7 +31,7 @@ Notation:
 
 ### 1.2 Terms
 
-A **node** is a host. A **worker** is one running instance of a service, in its own operating-system process, on its own copy of the NoXerve runtime. Each worker has its own **peer key** and **peer ID**. Two workers talk over a **link**; a link carries **frames** between them. The **connecting side** of a link opens it, the **accepting side** listens for it.
+A **node** is a machine. A **worker** is one running instance of a service, in its own operating-system process; the process implements this protocol, usually by embedding the runtime library. A **client** is a process that calls workers without being one. The workers of one service that have joined each other form a **group**; each is a **member** of it. Each worker and each client has its own **peer key** and **peer ID**. Two of them talk over a **link**; a link carries **frames** between them. [concepts.md](concepts.md) defines the other terms. The **connecting side** of a link opens it, the **accepting side** listens for it.
 
 ## 2. Identities
 
@@ -67,7 +67,7 @@ worker_id = u64be-decode(peer_id[0..8]) & 0x7fffffffffffffff
 
 That is, the first 8 bytes of the peer ID read as a big-endian unsigned integer, with the most significant bit cleared, so that every worker id also fits a signed 64-bit integer (the NoxDataType `Int` of section 5.1, and the integers of most languages). The peer ID above has the worker id `0x6c31041268f47160`, in decimal `7796016907071811936`.
 
-A runtime MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any deployment size.
+A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any deployment size.
 
 ## 3. Frames
 
@@ -104,7 +104,7 @@ A link address names a link driver and where to reach a worker through it:
 | `quic://HOST:PORT` | QUIC over UDP (section 4.2). `HOST` is an IPv4 address, a DNS name, or an IPv6 address in brackets (`quic://[::1]:43100`). `PORT` is a decimal number from 0 to 65535 and is REQUIRED. `HOST` MUST NOT be empty or contain `/`, `?`, `#` or `@`; an IPv6 address MUST be in brackets. |
 | `unix:///PATH` | A Unix domain socket at the absolute path `/PATH` (section 4.3). The path is taken literally, without percent-decoding. |
 
-Any other scheme is invalid. The canonical form writes an IPv6 host in brackets and everything else as given. Link addresses appear in settings (`join`, `[links.<kind>]`), not in frames.
+Any other scheme is invalid. The canonical form writes an IPv6 host in brackets and everything else as given. Link addresses are what programs give the runtime library (listen and join addresses) and what workers announce (`listen` in the hello, member addresses in membership).
 
 ### 4.2 The QUIC link
 
@@ -141,7 +141,7 @@ The reference implementation issues a certificate with the subject alternative n
 
 The connecting side MAY name an **expected peer ID**. If it does, and the accepting side's certificate yields another peer ID, the connecting side MUST fail the handshake.
 
-Each side then asks its **admission hook** whether the authenticated peer may hold a connection. If the hook refuses, the side MUST fail the TLS handshake (the reference implementation aborts it from the certificate verifier, which sends a TLS alert). In this version the hook admits every authenticated peer; admission credentials plug in here. Which peers take part in membership is decided after the handshake, by their hello (section 9.1).
+Each side then asks its **admission hook** whether the authenticated peer may hold a connection. If the hook refuses, the side MUST fail the TLS handshake (the reference implementation aborts it from the certificate verifier, which sends a TLS alert). The reference implementation's hook admits every authenticated peer. Admission by credential is decided after the handshake, on the peer's hello (section 9.7), and so is which peers take part in membership (section 9.1).
 
 #### 4.2.4 The frame stream
 
@@ -350,17 +350,17 @@ Senders SHOULD NOT nest containers more than 127 deep.
 
 ### 5.5 Semantics
 
-A callable always belongs to the worker that created it. Its runtime keeps, per peer, a table of the callables its worker lends and a table of the callables it borrows; calling a borrowed callable sends the call to the owner's runtime. Section 9.4 defines the messages that do this.
+A callable always belongs to the worker that created it. Each worker keeps, per peer, a table of the callables it lends and a table of the callables it borrows; calling a borrowed callable sends the call to the owner's runtime. Section 9.4 defines the messages that do this.
 
 ## 6. Placement
 
-Placement answers "which members are responsible for this key?" by computation. Every runtime with the same inputs MUST compute the same result. Two implementations that follow this section compute identical results bit for bit.
+Placement answers "which members are responsible for this key?" by computation. Every worker with the same inputs MUST compute the same result. Two implementations that follow this section compute identical results bit for bit.
 
 ### 6.1 Inputs
 
 | Input | Type |
 |---|---|
-| `salt` | 32 bytes, the same for every runtime of a deployment |
+| `salt` | 32 bytes, the same for every member of a group |
 | member and node identifiers | unsigned 64-bit integers; a member is a worker, named by its worker id (section 2.4) |
 | `domain` | a byte string that separates independent uses, such as `"task"` or `"service"` |
 | `key` | a byte string |
@@ -374,7 +374,7 @@ A **view** is an epoch (an unsigned 64-bit integer) and a set of distinct member
 salt = BLAKE3-derive-key("noxerve 2026 cluster salt", seed)
 ```
 
-where `seed` is the deployment seed: the reference runtime uses the UTF-8 bytes of the `deployment-seed` setting. A deployment MAY instead distribute 32 salt bytes directly. Example: the seed `"lab"` gives `fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67`.
+where `seed` is the group's placement seed. The worker that starts a group takes the seed its program gives it; the reference implementation uses the service id's UTF-8 bytes when the program gives none. A newcomer takes the seed from the member that admits it (section 9.7), so every member derives the same salt. Example: the seed `"lab"` gives `fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67`.
 
 ### 6.3 Score
 
@@ -647,9 +647,9 @@ A packer MUST refuse to pack, and a reader MUST refuse to install, a package tha
 
 A reader MUST refuse an entry whose path is absolute or has a component other than a normal name (`..`, `.`, a root or a drive prefix), and MUST refuse a package without `manifest.toml` or without the component the manifest names. Unpacking MUST NOT write outside the destination folder.
 
-## 9. Frames between runtimes (version 0, provisional)
+## 9. Frames between workers and clients (version 0, provisional)
 
-This section describes the frames that runtimes, and clients, exchange on the links of section 4: one envelope for every kind of message, membership, calls and their routing, callables across workers, and replicated state. It is **version 0 and provisional**: it records what the reference implementation does, so that the parts fit together, and it will change before version 1. The reference implementation defines every frame in one place, [`crates/noxerve-runtime/src/wire.rs`](../crates/noxerve-runtime/src/wire.rs).
+This section describes the frames that workers and clients exchange on the links of section 4: one envelope for every kind of message, membership, calls and their routing, callables across workers, replicated state, and admission and joining. It is **version 0 and provisional**: it records what the reference implementation does, so that the parts fit together, and it will change before version 1. The reference implementation defines every frame in one place, [`crates/noxerve-runtime/src/wire.rs`](../crates/noxerve-runtime/src/wire.rs).
 
 The timeouts and intervals given here are the reference implementation's local choices (section 10, rule 7).
 
@@ -659,7 +659,10 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Kind | Fields | Sent by |
 |---|---|---|
-| `hello` | `version`, `service`, `digest`, `listen` | each side, as its first frame |
+| `hello` | `version`, `service`, `digest`, `listen`, `credential`, `detail` | each side, as its first frame |
+| `join` | `id` (section 9.7) | a newcomer, to the member it contacts |
+| `admitted` | `id`, `worker`, `epoch`, `members`, `seed` (section 9.7) | the member, admitting the newcomer |
+| `refused` | `id`, `reason`, `message` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
 | `membership` | one membership message (section 9.2) | workers of the same group |
 | `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent` (section 9.3) | clients and workers |
 | `invoke` | `id`, `target`, `args`, `callables`, `deadline-ms` (section 9.4) | clients and workers |
@@ -675,8 +678,10 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's listen address, a link address (section 4.1); absent for a client |
+| `credential` | byte string, optional | what the sender presents for admission (section 9.7); absent means empty |
+| `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 
-A receiver treats the peer as a **member** of its group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A runtime MUST ignore `membership` and `state` frames from a peer that is not a member, and MUST refuse invocations by name from it (section 9.4). Calls and invocations of exported callables are accepted from any peer.
+On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership` and `state` frames from a peer that is not a member, and MUST refuse invocations by name from it (section 9.4). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -695,24 +700,24 @@ Each worker runs one membership state machine (`noxerve-membership`, described i
 
 - The member identifier is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
 - The member address is the worker's listen address in the text form of section 4.1, as the listener reports it (with a port of 0 resolved).
-- The member metadata is the map `{"service": <service id>, "digest": <package digest>}`.
+- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), and one entry `detail.<key>` for each entry of the worker's detail. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update.
 
 The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it.
 
 Sending:
 
 - A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both.
-- A join request, which names an address but no member, goes over a new link to that address. The newcomer tries the addresses it was given (`--join`, and `join` in the settings) in turn.
+- A membership join request, which names an address but no member, goes over a new link to that address: the address of the member that admitted the newcomer (section 9.7).
 - A message that answers a worker not yet in the member list (the `Sync` that answers a `Join`) goes back over the link the request came in on.
-- If a link cannot be opened within 3 seconds, the message is dropped, and the runtime does not dial that address again for 500 ms. Membership tolerates lost messages.
+- If a link cannot be opened within 3 seconds, the message is dropped, and the worker does not dial that address again for 500 ms. Membership tolerates lost messages.
 
-The runtime calls the state machine's `tick` from a timer, at the deadline the state machine asks for and at least every 250 ms. The **view** that placement and the platform interface use (`node.peers`, `node.place`) is the state machine's view: every member that is alive or suspected. Its epoch is local to each worker (section 6.1). When a member is declared dead or leaves, the runtime closes its pooled link to it.
+The worker calls the state machine's `tick` from a timer, at the deadline the state machine asks for and at least every 250 ms. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every member that is alive or suspected. Its epoch is local to each worker (section 6.1). When a member is declared dead or leaves, the worker closes its pooled link to it.
 
 With the default timing (a protocol period of one second), a crashed worker leaves every other member's view within `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` periods of `n` members: 10 seconds for three workers. A worker that stops normally announces that it leaves, and the others record it as left at once.
 
 ### 9.3 Calls and their routing
 
-A `call` asks the receiving runtime to call `function` of its worker:
+A `call` asks the receiving worker to run its function `function`:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -724,7 +729,7 @@ A `call` asks the receiving runtime to call `function` of its worker:
 | `deadline-ms` | unsigned integer | see section 9.1 |
 | `idempotent` | boolean, default false | the caller declares the call safe to repeat |
 
-The runtime converts each argument to the parameter's WIT type and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime itself, with the list of the worker's functions as text values.
+A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values.
 
 **Routing.** A call without `key` runs on the receiving worker. A call with `key` runs on the worker that placement ranks first for the key:
 
@@ -732,7 +737,7 @@ The runtime converts each argument to the parameter's WIT type and the result ba
 ranked = place(salt, view, service_id, key, number of members in the view)
 ```
 
-with the deployment's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `node.place` gives the service. If `ranked[0]` is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
+with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. If `ranked[0]` is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
 
 **Retries.** If the forwarded call fails with `unavailable` or `timeout`, and the call is `idempotent`, the receiver tries the next worker in `ranked`, up to three workers in all, while the deadline allows. A call that is not marked idempotent is never repeated: its failure goes back to the caller. Without per-function hints (planned), only the caller can mark a call idempotent.
 
@@ -740,13 +745,13 @@ with the deployment's salt (section 6.2), the receiver's current view, and the s
 
 **Sessions.** A function that returns a session (a WIT resource other than `callable`) to a client connected directly to the worker returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. When the connection closes, its sessions are dropped, which tells the worker that the holder is gone.
 
-The worker runs one call or invocation at a time, in the order they arrive. While its own outgoing call waits for a reply, it runs nothing else; the runtime meanwhile keeps forwarding, answering membership and replicating state.
+A hosted component runs one call or invocation at a time, in the order they arrive. While its own outgoing call waits for a reply, it runs nothing else; its host meanwhile keeps forwarding, answering membership and replicating state. A native worker of the reference implementation runs each call in a task of its own, so its calls run concurrently.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant W2 as Worker 2 (runtime)
-    participant W1 as Worker 1 (runtime)
+    participant W2 as Worker 2
+    participant W1 as Worker 1
     participant G1 as Worker 1 (wasm)
     C->>W2: call greet.greeter, key "ada", deadline 10000 ms
     Note over W2: place(salt, view, service, "ada") ranks worker 1 first
@@ -767,7 +772,7 @@ sequenceDiagram
 
 ### 9.4 Callables across workers
 
-A callable always belongs to the worker that created it, and is named by that worker's id and the **local id** the worker gave it. Between two runtimes, or a runtime and a client, a callable travels as a **descriptor** in the `callables` table next to a value. Each side keeps, per connection:
+A callable always belongs to the worker that created it, and is named by that worker's id and the **local id** the worker gave it. Between two workers, or a worker and a client, a callable travels as a **descriptor** in the `callables` table next to a value. Each side keeps, per connection:
 
 - an **export table**: the callables it lent on this connection, by **export id**, each with the number of times it sent that export;
 - an **import table**: the callables it borrowed on this connection, by the peer's export id, each with the number of times it received that export.
@@ -789,11 +794,11 @@ A callable always belongs to the worker that created it, and is named by that wo
 | `{"export": e}` | entry `e` of the receiver's export table on this connection |
 | `{"named": local-id}` | the receiving worker's own callable `local-id`. Only members of the group (section 9.1) may invoke by name; others get `denied`. |
 
-`args` is one NoxDataType value and `callables` its table. The receiver runs its worker's `callables.invoke(local-id, args)` for its own callable, or forwards the invocation along the proxy, and answers with a `reply`. A callable that the owner has dropped, or a target the receiver does not know, fails with `not-found`.
+`args` is one NoxDataType value and `callables` its table. The receiver runs its own callable (a host calls its component's `callables.invoke(local-id, args)`), or forwards the invocation along the proxy, and answers with a `reply`. A callable that the owner has dropped, or a target the receiver does not know, fails with `not-found`.
 
 **Releasing.** When a side holds no more references to a borrowed callable, it removes the import entry and sends `release` with the export id and the number of receptions it recorded. The exporter subtracts `count` from the entry's sendings and removes the entry when that reaches zero. Counting receptions, as CapTP does, keeps a `release` that crosses a new sending of the same export from removing an entry that is still in use. When a connection closes, both of its tables are emptied: the exporter drops its entries, and invocations of the importer's handles fail with `unavailable`.
 
-**Dropping.** A runtime counts its references to each of its worker's own callables: one for each export entry, one for each handle it took from the worker or gave back to it, and one, never given back, for each value stored in replicated state. When the count of a callable falls to zero, the runtime calls the worker's `callables.drop(local-id)`. Handles that the worker created and kept for itself are not counted.
+**Dropping.** A worker counts its references to each of its own callables: one for each export entry, one for each handle its program or component holds that came from the worker, and one, never given back, for each value stored in replicated state. When the count of a callable falls to zero, the worker frees it: a host calls the component's `callables.drop(local-id)`. Handles that a component created and kept for itself are not counted.
 
 **Named callables.** A value stored in replicated state keeps each callable by name, `(owner, local-id)`. A worker that reads it gets `named` handles, which it invokes by name over a link to the owner. A worker that calls a handle to one of its own callables gets the answer `invalid("own-callable:<local-id>")` and runs the callable itself (the SDK does this).
 
@@ -844,7 +849,43 @@ The client's epoch is the larger of its view's epoch and the largest epoch it wa
 
 ### 9.6 The shared-memory link (to be specified)
 
-This section will define the link between two worker processes on the same node that share memory: how the two processes set up the shared region and authenticate each other (with a handshake like section 4.3.1), the layout of the region and its rings, how frames are written, signalled and released, the frame limits, how either side detects that the other has gone, and when a runtime falls back to the Unix-socket link.
+This section will define the link between two worker processes on the same node that share memory: how the two processes set up the shared region and authenticate each other (with a handshake like section 4.3.1), the layout of the region and its rings, how frames are written, signalled and released, the frame limits, how either side detects that the other has gone, and when a worker falls back to the Unix-socket link.
+
+### 9.7 Admission and joining
+
+**Admission.** When a peer's hello arrives, the receiver decides whether the peer may talk to it, from the peer ID the link proved, the hello's `credential` and `detail`, and whether the peer is a worker (its hello has `service` and `listen`) or a client. The decision is the program's: the protocol carries the credential and does not interpret it. A refused peer gets
+
+```text
+{"refused": {"id": 0, "reason": "denied", "message": <why>}}
+```
+
+and the receiver closes the link after it; a peer that receives `refused` closes the link too, and its open requests on it fail. Each side decides about the other, on every link, so admission is mutual and needs no agreement between members. The reference implementation admits every peer when the program gives no decision.
+
+**Joining.** A newcomer listens first, so that its hello can carry its `listen` address. Then it tries the member addresses it was given, in a random order, so that newcomers spread over the members. On each it opens a link, sends its hello and
+
+```text
+{"join": {"id": <id>}}
+```
+
+and waits for the answer, 5 seconds at most in the reference implementation. An address that cannot be reached or does not answer in time is skipped; when none answers, joining fails. The member answers with one of:
+
+| Answer | Fields | Meaning |
+|---|---|---|
+| `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the member's view; `seed`: the group's placement seed, a byte string (section 6.2) | the newcomer may join |
+| `refused` | `id`; `reason`; `message`: text for people | the newcomer may not join; it does not try other addresses |
+
+The reasons:
+
+| `reason` | When |
+|---|---|
+| `denied` | the member's admission decision refused the newcomer, or the newcomer runs another service or package |
+| `collision` | another live link from a member with the same worker id is open: two processes hold the same peer key |
+| `not-announced` | the member cannot tell the group: it has not joined a group yet, or it has left |
+| `unknown` | any other reason |
+
+An admitted newcomer derives the salt from `seed`, closes the link, and joins the group's gossip membership (section 9.2) through the member that admitted it. The other members learn about it from gossip, and each runs its own admission when the newcomer first opens a link to it. The newcomer's view fills in from membership; the `members` of the answer are informational.
+
+A worker announces new addresses or a new detail by setting new membership metadata (section 9.2), and leaves by announcing that it leaves. Both reach the other members by gossip, which report them to their programs as events.
 
 ## 10. Versioning and extension
 
@@ -857,17 +898,17 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Unix header | `"NXU1"` | the Unix handshake and frames (sections 3, 4.3) |
 | Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) |
 | Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
-| Platform WIT | `noxerve:platform@0.1.0` | the service-runtime contract (sections 8.4, 8.5) |
+| Platform WIT | `noxerve:platform@0.1.0` | the contract between a hosted service and its host (sections 8.4, 8.5) |
 | Envelope | `version` 0 in the hello | the frames of section 9 |
 
 Rules:
 
 1. A change to the bytes of a link's handshake, header or framing MUST come with a new ALPN ID or header, and for the Unix link new labels. A side MUST refuse an ALPN ID or header it does not know; it MUST NOT guess.
 2. A link MAY offer several ALPN IDs to let peers of different versions meet; the connection then follows the version TLS negotiated.
-3. A frame names its kind by the single key of its CBOR map (section 9.1). In version 0, a frame that does not decode ends the connection; a runtime that receives a hello with another version takes no part in membership or state with that peer.
-4. Any change to the salt or score functions of section 6 changes almost every placement, so it MUST come with a new salt context string, and all runtimes that place work together MUST use the same one.
+3. A frame names its kind by the single key of its CBOR map (section 9.1). In version 0, a frame that does not decode ends the connection; a worker that receives a hello with another version takes no part in membership or state with that peer.
+4. Any change to the salt or score functions of section 6 changes almost every placement, so it MUST come with a new salt context string, and all workers that place work together MUST use the same one.
 5. NoxDataType receivers refuse unknown kind names (section 5.4), so a new kind MUST NOT be sent to a peer that has not shown it understands it. Peers will show it with a higher envelope version in their hello (section 9.1).
-6. Manifest readers refuse unknown keys (section 8.4), so a manifest that uses a new key is readable only by runtimes that know it. New keys MUST be optional, with defaults that behave as a runtime that does not know the key.
+6. Manifest readers refuse unknown keys (section 8.4), so a manifest that uses a new key is readable only by implementations that know it. New keys MUST be optional, with defaults that behave as a runtime that does not know the key.
 7. Values in this document marked as the reference implementation's local choices (timeouts, keep-alive intervals) MAY differ between implementations.
 
 ## 11. Security considerations
@@ -909,7 +950,7 @@ The points below describe what the code does today where its behaviour looks acc
 10. **Duplicate nodes in `place_on`.** The reference implementation removes duplicate node identifiers only when they end up next to each other after sorting, so the same identifier with two different weights can appear twice in the result.
 11. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
 12. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
-13. **Deployment seed.** The settings describe the seed as "hex or any text", but the salt is always derived from the setting's UTF-8 bytes; hex is not decoded.
+13. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
 14. **Equal stamps.** A write with the stamp the replica already holds is refused, even when it repeats the same write from the same writer, so an idempotent retry fails as stale.
 15. **Freshest ties.** Between replies with equal stamps, the last one in input order wins, not the one with the larger writer identifier that the planned register protocol needs.
 16. **Unattainable quorums.** A configuration with `w > n` or `r > n` is accepted (for example `n = 3, w = 5, r = 5`), and `majority(0)` gives `w = r = 1`.
@@ -919,7 +960,7 @@ The points below describe what the code does today where its behaviour looks acc
 20. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
 21. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
 22. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
-23. **Joining without admission.** Any peer that sends a matching hello takes part in membership and state (section 9.1); nothing yet checks that it may.
+23. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
 24. **Sessions across workers.** Sessions are returned only to clients connected directly to the worker (section 9.3); a session cannot be passed to another worker.
 25. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 26. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.

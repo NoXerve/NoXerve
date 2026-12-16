@@ -1,76 +1,185 @@
 # Architecture
 
-## Nodes and workers
+## The protocol and the runtime library
 
-**A service** is a WebAssembly component. It contains only its own logic: the functions it offers, what it does when called, the callables it hands out. It never opens a socket to another service, never chooses where it runs, and never stores data outside what its runtime gives it.
+NoXerve is two things:
 
-**A node** is a host: one machine in the deployment, one node per machine. The `[node]` table of its `settings.toml` is the node's profile (weight, site, features, amounts), which placement uses. A node runs as many workers as placement assigns to it.
+1. **The protocol**: what workers and clients say to each other, specified in [protocol.md](protocol.md), with the platform interfaces in [WIT](../wit/noxerve.wit) and test vectors in `spec/vectors/`.
+2. **The runtime library**: the Rust library that implements the protocol (`noxerve-runtime`). A program embeds it to become a worker of a service, or a client of one.
 
-**A worker** is one running instance of a service. Each worker is its own operating-system process, which contains:
+NoXerve ships no daemon, no command for people and no process that runs on every machine. Every program that runs belongs to a service built on NoXerve, and embeds the runtime library:
 
-- its own copy of the **NoXerve runtime**, the Rust library: links, membership, placement, call routing, NoxDataType tables, declared state;
-- **wasmtime**, the WebAssembly engine inside the runtime, which runs the worker in a sandbox, with the limits and capabilities its manifest grants;
-- the **worker** itself.
+- a **service manager's daemon**, such as NoxSystem's `noxsysd`, which the operating system starts on each node. It is a worker of the service manager's own group, and the **host** of the workers it places on its node;
+- a **shell's client**, such as NoxShell's `noxshell`, which calls services for people;
+- **any program that is itself a worker** of its own service, written natively in Rust.
 
-<p align="center"><img width="640" src="../imgs/worker-process.svg" alt="One worker process: the worker, its WIT interfaces, wasmtime with WASI, the NoXerve runtime and its links, on the node's operating system."/></p>
+```mermaid
+flowchart TB
+    subgraph A["Node A (a machine)"]
+        sysdA["noxsysd<br/>(service manager's daemon)<br/>embeds the runtime library"]
+        wA["worker of service X<br/>(hosted by noxsysd)"]
+        appA["a native program,<br/>worker of service Y<br/>embeds the runtime library"]
+    end
+    subgraph B["Node B (a machine)"]
+        sysdB["noxsysd<br/>embeds the runtime library"]
+        wB["worker of service X<br/>(hosted by noxsysd)"]
+        shell["noxshell<br/>(a client)<br/>embeds the runtime library"]
+    end
+    sysdA <-- "protocol: the service manager's group" --> sysdB
+    wA <-- "protocol: X's group" --> wB
+    shell -- "protocol: calls" --> wB
+```
 
-Each worker process has its own peer key and its own links, so every worker is a peer, including workers on the same node. Workers never share a process, and a crash takes down one worker only. The runtime is the `noxerve-runtime` crate.
+Each service is fully distributed by itself: its workers speak the protocol to each other directly, over links between their processes, with nothing in between. The service manager places and starts workers, but it is never in the path of their calls.
 
-One worker on each node is planned to belong to the node's **init service** ([below](#booting-a-node-and-managing-services-planned)), which starts and stops the other worker processes there. Every worker process, the init service's included, is a stack like the one above. Workers talk peer-to-peer over whichever link they share: shared memory (or a Unix socket) between two worker processes on the same node, QUIC with mutual TLS between nodes. Shared memory is pairwise between two worker processes; there is no hub or daemon on a node. There is no third layer. No worker runs a scheduler, a registry or a broker, and no node, worker or group of them coordinates the others. Together, the workers form a service system: an operating system that runs on the network. See [zero-center.md](zero-center.md) for the rule and [platform.md](platform.md) for what the runtime needs from a node.
+## Nodes, workers and hosts
 
-### Why one process per worker
+**A node** is a machine. Its profile (capacity, site, features, amounts) is what placement weighs (planned: the host states it, see [placement.md](placement.md#4-profiles-needs-weights-and-sites)). A node runs any number of worker processes.
 
-- **A crash takes down one worker only.** A fault in wasmtime, in the runtime or in the platform interfaces serving one worker does not stop any other.
+**A service** is code that a group of workers runs. It contains only its own logic: the functions it offers, what it does when called, the callables it hands out. It never chooses where it runs. A service is either shipped as a `.nox` package, a WebAssembly component plus its manifest, or built into a native program.
+
+**A worker** is one running instance of a service, in its own operating-system process. It has its own peer key, its own links and its own view, so every worker is a full peer, even next to other workers on the same node. A worker answers calls in one of two ways:
+
+- **Native**: the program embeds the runtime library and registers its own functions with it. This is the native way to write a worker in Rust; no WebAssembly is involved. The `examples/pair` program is one.
+- **Hosted**: a **host**, a program that embeds the runtime library, loads a service's WebAssembly component and runs it in wasmtime, in a sandbox with only what its manifest declares. A service manager's daemon is the usual host; the `examples/host-wasm` program is a minimal one.
+
+In both cases the runtime library does the same work for the worker: links, admission, membership, placement, call routing, callable tables and declared state. Hosting WebAssembly is one capability of the library, not the only one.
+
+<p align="center"><img width="640" src="../imgs/worker-process.svg" alt="One worker process of a hosted service: the component, its WIT interfaces, wasmtime with WASI, the NoXerve runtime library that the host embeds, and its links, on the node's operating system."/></p>
+
+### Why one worker per process
+
+- **A crash takes down one worker only.** A fault in wasmtime, in the runtime library or in the platform interfaces serving one worker does not stop any other.
 - **Every worker is a full peer.** It has its own peer key, its own links and its own view, so the distributed protocols treat all workers alike, whether they share a node or not.
 
-The cost is memory: one runtime and one engine per worker process. Compiled components are cached on disk and mapped from there, so worker processes that run the same service share the compiled code through the operating system's page cache.
+The cost is memory: one copy of the library and one engine per worker process. Compiled components are cached on disk and mapped from there, so worker processes that run the same service share the compiled code through the operating system's page cache. A host that runs several workers on a node starts a worker process for each.
 
-### Distributed core, local edges
+## The runtime library
 
-NoXerve itself is fully distributed: nothing in the core is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a legacy system that runs as a single instance. Each of these is wrapped in a service that is **deliberately not distributed**, and other services use it through its interface like any other service. The interactions are designed on top. The edge may be local; the core never is.
+A program builds a worker with `noxerve_runtime::Worker::builder` and starts it:
+
+```rust
+use noxerve_runtime::{Decision, Event, Functions, Reply, Worker};
+
+let functions = Functions::new().add("greet.echo", |req| async move {
+    Ok(Reply::new(req.arg(0)?.clone()))
+});
+let worker = Worker::builder("org.example.greeter")
+    .key_file("greeter.key")                 // its peer key, created if missing
+    .listen("quic://0.0.0.0:43100")          // also unix:///path; repeat for more
+    .join("quic://192.168.1.10:43100")       // any member will do
+    .credential(b"the shared secret".to_vec())
+    .detail("name", "office")
+    .map("visitors")                          // declared state
+    .admit(|p| {
+        if p.credential == b"the shared secret" {
+            Decision::Allow
+        } else {
+            Decision::Deny("wrong secret".into())
+        }
+    })
+    .on_event(|e| if let Event::Joined(peer) = e { println!("{} joined", peer.worker) })
+    .functions(functions)                     // or .wasm(component) to host one
+    .start()
+    .await?;
+```
+
+| The program gives | What it is |
+|---|---|
+| a peer key (or a path to one) | the worker's identity; its worker id derives from it |
+| a service id | which group it belongs to; a hosted component's manifest names it |
+| listen addresses | `quic://` or `unix://` link addresses |
+| join addresses | members to join through; without any, the worker starts a group |
+| a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
+| an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |
+| an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed |
+| native functions, or a WebAssembly component | what answers calls |
+| declared state | `map` and `register` objects; a component's manifest declares them |
+
+| The program calls | Does |
+|---|---|
+| `call(worker, function, args, callables)` | calls one member, this one included |
+| `call_key(key, ...)` | calls the member placement picks for `key` |
+| `broadcast(function, ...)` | calls every other member at once |
+| `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
+| `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove` |
+| `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member, placement |
+| `update(addrs, detail)` | announces new addresses or detail |
+| `shutdown()` | leaves the group, tells the others and stops |
+
+The client side is in the same library: `noxerve_runtime::client::Client::connect` connects to any worker of a service over a link, presents a credential, calls functions, holds the callables and sessions it gets back, and invokes callables. A shell and a service manager's command are built on it.
+
+**Joining.** The worker listens first. Then it tries its join addresses in random order, so newcomers spread over the members, and skips those that do not answer. The member that answers runs its program's admission decision on the newcomer's credential and detail, then admits it with what it needs to start (its worker id, the member's view and the group's placement seed) or refuses it with a reason: denied, collision, not announced, or unknown. An admitted newcomer joins the group's gossip membership through that member. See [protocol.md, section 9.7](protocol.md#97-admission-and-joining).
+
+```mermaid
+sequenceDiagram
+    participant N as Newcomer
+    participant M as Member (any)
+    participant O as Other members
+    N->>M: hello (service, digest, listen, credential, detail)
+    Note over M: admission decision of M's program
+    N->>M: join
+    M-->>N: admitted (worker id, view, placement seed)
+    N->>M: membership join
+    M-->>N: membership sync (every member)
+    M-)O: gossip: the newcomer joined
+    N->>O: hello (each member decides admission for itself)
+```
+
+Admission is local: every member decides about every peer that opens a link to it, with no agreement step, so it scales with the group. The members of a group should decide alike: a member that refuses a peer the others admit cannot reach it, and suspects it.
+
+### Distributed protocol, local edges
+
+The protocol is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a system that runs as a single instance. Each of these is wrapped in a service that is **deliberately not distributed**, and other services use it through its interface like any other service. The edge may be local; the protocol never is.
 
 A service chooses how its workers are placed (planned):
 
 ```toml
 [workers]
 placement = "distributed"   # default: workers anywhere, work placed by key
-# placement = "per-host"    # one worker on every node whose profile meets [needs]
+# placement = "per-node"    # one worker on every node whose profile meets [needs]
 ```
 
 - **`distributed`** (the default): workers run on nodes chosen by placement, and each call or piece of state goes to the workers responsible for its key.
-- **`per-host`**: one worker runs on every node whose profile meets `[needs]`. A client chooses the node: this node, a named node, or one picked by key over the nodes.
-- **A single global instance** is a per-host service whose `[needs]` match exactly one node.
+- **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client chooses the node: this node, a named node, or one picked by key over the nodes.
+- **A single global instance** is a per-node service whose `[needs]` match exactly one node.
 
 ### Kernel mode and user mode (planned)
 
-NoXerve is a service system that runs on the network, and like an operating system it has two modes. As in Linux, where some processes run in kernel mode, some services run in **kernel mode**:
+Hosted services run in one of two modes. As in Linux, where some processes run in kernel mode, some hosted services run in **kernel mode**:
 
-- **Kernel-mode services** are privileged services, such as a node's init service, a service manager, a shell, an identity service, or base services others build on. NoXerve depends on none of them in particular: the deployment decides which services run in kernel mode and grants them privileged platform interfaces, such as `noxerve:platform/process` to start worker processes, or the interfaces that change the deployment itself.
-- **User-mode services** are everything else. They see only the platform interfaces every service gets and the interfaces of other services they declare.
+- **Kernel-mode services** are services that a host trusts, such as a service manager, a shell, an identity service, or base services others build on. The host links privileged platform interfaces into their components: `process` to start worker processes, `dynamic` to call any service by name, `manage` to change the deployment, and the others in [primitives.md](primitives.md#kernel-world-kernel-worker).
+- **User-mode services** are every other hosted service. They see only the platform interfaces every service gets and the interfaces of other services they declare.
 
-Kernel mode is a service mode, not a user: the root user (planned, see [concepts.md](concepts.md)) is who may grant it, just as in Linux, where processes run by root still run in user mode.
+Who does what:
 
-<p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node running three worker processes: two in user mode, with the runtime's kernel features off, and a system service in kernel mode, with them on."/></p>
+- **The protocol** defines the kernel interfaces as standard WIT interfaces, in a `kernel-worker` world next to the `service-worker` world.
+- **The runtime library** provides the mechanism: its linker offers the kernel interfaces only to components that its host marks as kernel mode. A component that imports one without it does not start.
+- **The host**, typically a service manager's daemon, decides which services it marks as kernel mode, for example those that root granted it in the deployment.
+
+Kernel mode is a mode of a hosted service, not a user: the root user (planned, see [concepts.md](concepts.md)) is who may grant it, just as in Linux, where processes run by root still run in user mode. A native worker is not sandboxed at all: it has whatever its operating-system process has, and kernel mode does not apply to it.
+
+<p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node running three worker processes: two in user mode and a system service in kernel mode. The host that runs them links the kernel interfaces only into the kernel-mode service's component."/></p>
 
 Some mechanisms are **reserved for kernel mode**, so that these services can do their job more efficiently. User-mode services never get them:
 
-- **Direct access to the runtime.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
-- **Zero-copy local data.** They can share memory regions with their runtime and with other worker processes on the same node, for example to hand a file or a frame to another service without copying it.
+- **Direct access to the runtime library.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
+- **Zero-copy local data.** They can share memory regions with their host and with other worker processes on the same node, for example to hand a file or a frame to another service without copying it.
 - **Fewer checks per call.** Calls into them skip per-call metering and capability checks, and they get higher limits and scheduling priority.
 - **Ahead-of-time code.** They can ship precompiled for known targets, so they start at once.
 
-**How a worker runs in kernel mode.** There is no separate kernel process and no separate kernel runtime. Every worker process runs one worker on its own NoXerve runtime with wasmtime. The kernel features are built into every runtime but are switched off, just as a CPU's privileged instructions exist on every core but only work in kernel mode. When the deployment grants a service kernel mode, the runtimes of that service's worker processes switch the features on for it. Each worker is still its own process, so a crash still takes down one worker only.
+Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other, so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
 
-Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other (an init service is per-host), so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
+### Starting services: the service manager's job
 
-### Booting a node and managing services (planned)
+NoXerve has no boot, because nothing of NoXerve runs by itself. What runs on a node, and when, is decided by programs built on it:
 
-NoXerve provides mechanisms; services provide policy. As the Linux kernel starts one `init` program and leaves the rest to it, a node starts one service and leaves the rest to services. NoXerve depends on no particular service.
+1. **The operating system** starts a service manager's daemon at boot, as it starts any system service (systemd, launchd). NoxSystem's daemon is `noxsysd`.
+2. **The daemon** embeds the runtime library. It joins the group of the service manager's daemons on the other nodes, and agrees with them, through the service manager's own replicated state, on which services should run where.
+3. **The daemon hosts the workers** it places on its node: it installs their packages and runs each worker in a worker process of its own, which it starts (for example, its own program started again for that one worker). It decides which services run in kernel mode.
+4. **People** use the service manager's command (NoxSystem's `noxsys`) and a shell (NoxShell's `noxshell`), which are clients.
 
-1. **Boot.** The operating system's service manager (systemd, launchd) starts one worker process: the node's **init service**, named in the node's configuration (`init = "<package>"`), in kernel mode. It is per-host, so every node runs one of its workers.
-2. **Processes.** The init service starts, stops and watches the node's other worker processes through `noxerve:platform/process`, granted only with `[capabilities].process`. A worker process is never a child that exits with the process that started it, so the init service can restart, or be replaced, while the workers keep serving.
-3. **Management.** NoXerve defines a service management interface in WIT (install, start, stop, status, apply, roll back), the deployment files (`deployment.toml`, `deployment.lock` and generations; see [packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)). A **service manager** is any kernel-mode service that implements them. A service manager ships its own command for people (as systemd ships `systemctl`); shells, AI tools and other services use the interface, so they work with any manager. The `noxerve` command itself stays local and low-level: it packs and installs packages, starts one worker on this node (`noxerve run`) and calls services. Usually the init service is also the service manager.
-4. **No center.** A service manager is a service like any other: its workers are placed by placement, its deployment state is replicated state fenced by epochs, and no copy is the master. It is never in the data path: workers call each other directly, so while it restarts on a node every worker there keeps serving, and only control actions wait.
+NoXerve defines the parts every service manager needs (planned): the kernel interfaces (`process`, `manage`), the deployment files (`deployment.toml`, `deployment.lock` and generations; see [packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)), so that shells, AI tools and other services work with any service manager. A service manager is never in the path of calls: workers call each other directly, so while it restarts on a node every worker there keeps serving, and only control actions wait. It has no master copy: its workers are placed by placement, and its deployment state is replicated state fenced by epochs.
 
 ### Worker-native services (planned)
 
@@ -82,7 +191,7 @@ A service is a set of cooperating workers, and it can grow that set from its own
 | `stop` | stops workers this service spawned |
 | `list` | lists the service's workers |
 
-Spawned workers run the same component and receive `args` in `lifecycle.start`. Spawning respects `[workers] max`. On each node, the actual process is started by the init service.
+Spawned workers run the same component and receive `args` in `lifecycle.start`. Spawning respects `[workers] max`. The service manager's daemon on each chosen node starts the processes.
 
 None of this is built yet: the manifest does not accept `placement` today, and neither `noxerve:platform/process` nor `workers` is in the WIT.
 
@@ -90,43 +199,47 @@ None of this is built yet: the manifest does not accept `placement` today, and n
 
 ```mermaid
 flowchart TB
-    svc["worker<br/>(service component, its own WIT interfaces)"]
-    subgraph rt["NoXerve runtime (this process's own copy)"]
-        engine["wasmtime<br/>sandbox, limits, capabilities"]
+    svc["the worker's code<br/>native functions, or a hosted component<br/>with its own WIT interfaces"]
+    subgraph rt["NoXerve runtime library (embedded in this process)"]
+        engine["wasmtime, for a hosted component<br/>sandbox, limits, capabilities"]
+        admit["admission<br/>(the program's decision)"]
         calls["call routing<br/>NoxDataType tables"]
         place["placement<br/>(computed)"]
         member["membership<br/>(gossip)"]
         state["declared state<br/>(map, register, ...)"]
-        links["link drivers<br/>shared memory, Unix socket, QUIC"]
+        links["link drivers<br/>Unix socket, QUIC"]
     end
-    svc -- "WIT: noxerve:platform" --> engine
+    svc -- "Rust API, or WIT: noxerve:platform" --> calls
+    svc -.-> engine
     engine --> calls
     calls --> place
     calls --> links
     state --> place
     state --> links
     member --> links
+    admit --> links
     place --> member
 ```
 
-The runtime:
+The runtime library:
 
-- implements the `noxerve:platform` WIT interfaces that the worker imports (its peer ID and peers, peer calls, replicated state, dynamic calls, logging) and routes calls to other services' declared interfaces;
+- answers the peers that open links, after the program's admission decision;
 - keeps the NoxDataType import and export tables, so a callable created by one worker can be invoked from any other worker;
-- computes placement and takes part in gossip membership with the runtimes of the other workers;
-- replicates the declared state its worker holds.
+- computes placement and takes part in gossip membership with the other members;
+- replicates the declared state its worker holds;
+- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, peer calls, replicated state, dynamic calls, logging).
 
 ## The WIT boundary
 
-Every service has two contracts, both in WIT:
+A hosted service has two contracts, both in WIT:
 
-1. **Its own interfaces**, declared in its own WIT package and listed in `manifest.toml`. This is its API: typed functions and sessions (resources). Activities import them and get typed proxies. See [`examples/hello/wit/hello.wit`](../examples/hello/wit/hello.wit).
+1. **Its own interfaces**, declared in its own WIT package and listed in `manifest.toml`. This is its API: typed functions and sessions (resources). Clients import them and get typed proxies. See [`examples/hello/wit/hello.wit`](../examples/hello/wit/hello.wit).
 2. **The platform**, [`wit/noxerve.wit`](../wit/noxerve.wit). The service's world includes `noxerve:platform/service-worker@0.1.0`:
 
 | Imported by the service | Purpose |
 |---|---|
-| `node` | `my-id` (this worker's peer ID), `peers`, `place` |
-| `peer` | `call` one peer, `broadcast` to all, by `interface.function` |
+| `group` | `my-id` (this worker's id), `peers`, `place` |
+| `peer` | `call` one member, `broadcast` to all, by `interface.function` |
 | `state` | `store`: the replicated objects declared under `[state.<name>]` |
 | `dynamic` | `describe`, `call` and `session` by name with NoxDataType values, for shells and gateways |
 | `log` | structured logging |
@@ -137,7 +250,7 @@ Every service has two contracts, both in WIT:
 | `lifecycle.start` / `stop` | lifecycle |
 | `callables.invoke` | someone invoked an untyped callable this worker created |
 | `callables.drop` | the last handle to such a callable is gone |
-| its own interfaces | everything activities call |
+| its own interfaces | everything clients call |
 
 ```wit
 world service {
@@ -147,12 +260,11 @@ world service {
 }
 ```
 
-Because the contracts are WIT, a service can be written in any language with Component Model tooling, and a client in another language calls it with compile-time-checked types. The runtime does not know or care which language either uses. A component carries the WIT of everything it imports and exports, so `noxerve inspect` reads it back, and `noxerve pack` refuses a component that exports or imports anything the manifest does not declare.
-
+Because the contracts are WIT, a service can be written in any language with Component Model tooling, and a client in another language calls it with compile-time-checked types. The host does not know or care which language either uses. A component carries the WIT of everything it imports and exports, so `cargo nox inspect` reads it back, and `cargo nox pack` refuses a component that exports or imports anything the manifest does not declare.
 
 ## Everything is declared
 
-A service states what it is and what it needs in its manifest, and the runtimes work out the rest:
+A hosted service states what it is and what it needs in its manifest, and its host and the runtime library work out the rest:
 
 | Manifest table | Declares |
 |---|---|
@@ -162,22 +274,22 @@ A service states what it is and what it needs in its manifest, and the runtimes 
 | `[storage]` | the fixed file spaces it may use |
 | `[capabilities]` | outside network, processes, administration |
 
-Installing is planned to be declarative too: a deployment file pinned by hash, which every node converges on. See [packages.md](packages.md).
+Installing is planned to be declarative too: a deployment file pinned by hash, which a service manager's daemons converge on. See [packages.md](packages.md).
 
 ## How a call travels
 
-Every call between processes is a frame on a link: a client's call to a worker, a worker's call to another worker of its service, and an invocation of a callable. The frames are defined in [protocol.md, section 9](protocol.md#9-frames-between-runtimes-version-0-provisional).
+Every call between processes is a frame on a link: a client's call to a worker, a worker's call to another member of its group, and an invocation of a callable. The frames are defined in [protocol.md, section 9](protocol.md#9-frames-between-workers-and-clients-version-0-provisional).
 
-**Joining.** A worker starts with the addresses of one or more workers of its service (`noxerve run <service> --join <link-addr>`, or `join` in the settings) and joins through any of them; no worker is special. Its runtime greets every peer with a hello that names the service and its package digest, so only workers of the same service and package form a group. The runtimes then run gossip membership over their links, with a timer driving the protocol periods. The result is the **view**: the workers each runtime considers alive. `node.peers` and `node.place` read it, and a crashed worker leaves every view within a bound that grows with the logarithm of the group's size (10 seconds for three workers).
+**The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The members run gossip membership over their links, with a timer driving the protocol periods. The result is each member's **view**: the members it considers alive. `peers()` and `place()` (`group.peers` and `group.place` for a component) read it, and a crashed worker leaves every view within a bound that grows with the logarithm of the group's size (10 seconds for three workers).
 
-**Choosing the worker.** A call that carries a key runs on the worker that placement ranks first for that key, over the receiving runtime's view, with the service id as the domain. If that is another worker, the receiving runtime forwards the call once, over a pooled link to that worker, and passes its reply back. A call without a key runs where it arrives. Every call has a deadline, and the time left travels with each hop. Only a call marked idempotent is tried again, on the next worker in placement order, when its worker cannot be reached or does not answer in time.
+**Choosing the worker.** A call that carries a key runs on the member that placement ranks first for that key, over the receiving worker's view, with the service id as the domain. If that is another member, the receiving worker forwards the call once, over a pooled link to that member, and passes its reply back. A call without a key runs where it arrives. Every call has a deadline, and the time left travels with each hop. Only a call marked idempotent is tried again, on the next member in placement order, when its worker cannot be reached or does not answer in time.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant R2 as Runtime of worker 2
-    participant R1 as Runtime of worker 1
-    participant W1 as Worker 1 (wasm)
+    participant R2 as Worker 2 (runtime library)
+    participant R1 as Worker 1 (runtime library)
+    participant W1 as Worker 1's component
     C->>R2: call greet.greeter, key "ada"
     Note over R2: placement ranks worker 1 first for "ada"
     R2->>R1: call greet.greeter (forwarded once, remaining deadline)
@@ -195,26 +307,26 @@ sequenceDiagram
     R2-->>C: reply
 ```
 
-**Callables.** A callable always belongs to the worker that created it. When one crosses a link, the sending runtime adds it to that connection's export table and the receiving runtime to its import table; a runtime that passes on a callable it borrowed lends it as a proxy, and invocations follow the chain back to the owner. When the last holder on a connection lets go, its runtime releases the import, counting what it received so that a release never overtakes a new loan. When no table, handle or stored value refers to a callable any more, the owner's runtime calls the worker's `callables.drop`.
+**Callables.** A callable always belongs to the worker that created it. When one crosses a link, the sending side adds it to that connection's export table and the receiving side to its import table; a worker that passes on a callable it borrowed lends it as a proxy, and invocations follow the chain back to the owner. When the last holder on a connection lets go, its side releases the import, counting what it received so that a release never overtakes a new loan. When no table, handle or stored value refers to a callable any more, the owner frees it: a native worker drops its closure, and a host calls its component's `callables.drop`.
 
-**Sessions.** A function that returns a session to a client returns it as an opaque handle that stays valid while the client's connection is open; the session's methods run on the worker that holds it.
+**Sessions.** A function of a hosted component that returns a session to a client returns it as an opaque handle that stays valid while the client's connection is open; the session's methods run on the worker that holds it.
 
-**Peer calls.** A worker calls another worker of its service with `peer.call`, which sends the same call frame to that worker without a key, and `peer.broadcast`, which sends it to every other worker in the view at once.
+**Peer calls.** A worker calls another member of its group with `call` (`peer.call` for a component), which sends the same call frame to that member without a key, and `broadcast` (`peer.broadcast`), which sends it to every other member in the view at once.
 
-**State.** A write to declared state is not a call to a particular worker. The runtime applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, and a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch. See [replication.md](replication.md).
+**State.** A write to declared state is not a call to a particular worker. The runtime library applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, and a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch. See [replication.md](replication.md).
 
-A worker runs one call or invocation at a time. While it waits for the reply to its own outgoing call, its runtime keeps forwarding calls, answering membership and replicating state.
+A hosted component runs one call or invocation at a time. While it waits for the reply to its own outgoing call, its host keeps forwarding calls, answering membership and replicating state. A native worker runs each call in a task of its own.
 
 ### Calls to other services (planned)
 
-A worker of service A calls a function on a worker of service B in the same way. A imports the interface `example:kv/store` and B exports it; each runtime encodes and decodes the arguments, and callables and resource handles in them become entries in the runtimes' tables, so they keep working on the other side:
+A worker of service A calls a function on a worker of service B in the same way: as a client of B. A imports the interface `example:kv/store` and B exports it; each side encodes and decodes the arguments, and callables and resource handles in them become entries in the two sides' tables, so they keep working on the other side:
 
 ```mermaid
 sequenceDiagram
-    participant A as Worker of A (wasm)
-    participant NA as Runtime of A (same process)
-    participant NB as Runtime of B (same process)
-    participant B as Worker of B (wasm)
+    participant A as Worker of A (component)
+    participant NA as A's host (same process)
+    participant NB as B's host (same process)
+    participant B as Worker of B (component)
     A->>NA: put(k, v) on its import of example:kv/store
     Note over NA: pick B's worker by placement<br/>(a session stays with its worker)<br/>export callables and handles in the arguments
     NA->>NB: the call, on their link
@@ -231,5 +343,5 @@ A call is a notification, not a store of record. If losing the call would lose d
 
 ### Fast paths (planned)
 
-- **Same node**: two worker processes on one node connect through a pairwise shared-memory link, with a Unix-socket link as the fallback. No network stack and no encryption are involved, and no hub or daemon sits between them.
+- **Same node**: two worker processes on one node connect through a pairwise shared-memory link, with a Unix-socket link as the fallback. No network stack and no encryption are involved, and nothing sits between them.
 - **Co-location**: work and state with the same placement key land on the same node, so most calls for one key stay on shared-memory links.

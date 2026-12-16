@@ -1,9 +1,9 @@
 //! A minimal NoXerve service, declared in `wit/hello.wit`.
 //!
 //! * `echo` and `whoami` are plain typed functions.
-//! * `session` is a Session: an activity opens one with a name, and the
+//! * `session` is a Session: a client opens one with a name, and the
 //!   service keeps per-connection state (a greeting counter) until the
-//!   activity drops its handle. Each name is also recorded in `visitors`,
+//!   client drops its handle. Each name is also recorded in `visitors`,
 //!   the replicated map declared in `manifest.toml`.
 //! * `greeter` returns an untyped *callable*: a function of this worker that
 //!   the caller can keep, pass to other workers or store in replicated state,
@@ -74,7 +74,7 @@ impl Guest for Hello {
     }
 }
 
-/// One open session. Dropped when the activity drops its handle.
+/// One open session. Dropped when the client drops its handle.
 struct Session {
     name: String,
     count: Cell<u32>,

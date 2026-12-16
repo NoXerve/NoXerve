@@ -1,6 +1,6 @@
 //! Deterministic, coordinator-free placement.
 //!
-//! Every runtime that holds the same [`ClusterSalt`] and the same [`View`]
+//! Every worker that holds the same [`ClusterSalt`] and the same [`View`]
 //! computes the same answer to "which workers are responsible for this key?"
 //! without sending a single message.
 //!
@@ -22,18 +22,18 @@
 //! Placement assumes everyone agrees on the membership. That agreement is the
 //! [`View`]: an epoch number plus the member list. Producing views is the job
 //! of membership (gossip), not of this crate. There is no coordinator or
-//! master group: every node computes every answer itself.
+//! master group: every worker computes every answer itself.
 
 #![forbid(unsafe_code)]
 
 pub mod fanout;
 
-/// Identifies a worker across a deployment.
+/// Identifies a worker: derived from its peer ID, unique across a deployment.
 pub type WorkerId = u64;
 
-/// A per-deployment secret salt shared by every runtime.
+/// A group's placement salt, shared by every member.
 ///
-/// Two deployments with different salts place the same keys differently. It is
+/// Two groups with different salts place the same keys differently. It is
 /// not a security boundary.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClusterSalt([u8; 32]);
@@ -71,7 +71,7 @@ impl std::fmt::Debug for ClusterSalt {
 
 /// An agreed membership: which workers exist, as of which epoch.
 ///
-/// Every deterministic computation takes a view as input, so two runtimes
+/// Every deterministic computation takes a view as input, so two workers
 /// that disagree can at least tell that they disagree (different epochs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -126,7 +126,7 @@ pub fn place(
     scored.into_iter().take(k).map(|(_, w)| w).collect()
 }
 
-/// What a node offers, as declared in its settings.
+/// What a node (a machine) offers, as its host states it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     /// Relative capacity; a node with weight 2 wins about twice as many keys

@@ -12,7 +12,7 @@
 //! (WIT has no recursive types and no way to embed a handle inside bytes).
 //!
 //! The semantics of callables follow object-capability RPC (CapTP,
-//! Cap'n Proto): the runtime keeps import/export tables per peer, routes
+//! Cap'n Proto): the runtime library keeps import/export tables per peer, routes
 //! calls to the owner, and releases a callable when no holder is left.
 //!
 //! With the `json` feature, the `json` module converts values to and from
@@ -55,7 +55,7 @@ pub enum Value {
 
 /// An encoded value plus the callable handles it refers to.
 ///
-/// `H` is whatever the host uses as a handle (a WIT resource, a runtime
+/// `H` is whatever the host uses as a handle (a WIT resource, a
 /// table id, ...).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Payload<H> {

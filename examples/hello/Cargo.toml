@@ -6,7 +6,8 @@ license = "Apache-2.0"
 publish = false
 
 # Build with: cargo build --release --target wasm32-wasip2
-# then:       noxerve pack . (after copying the .wasm to ./service.wasm)
+# then:       cargo nox pack . (after copying the .wasm to ./service.wasm),
+#             or `make example` from the repository's root
 
 [lib]
 crate-type = ["cdylib"]

@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. Carrying those messages between workers is the runtime's job and is not wired yet; see [roadmap.md](roadmap.md).
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map` and `register` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)); carrying `log` and `lease` messages is planned.
 
 ## Declaring state
 
@@ -59,7 +59,7 @@ A `map` is a delta-state CRDT (conflict-free replicated data type). Any replica 
 
 **Merge.** For each key, the entry with the larger tag wins. Two entries with the same tag come from the same write and are equal; should they ever differ, the larger value wins, so merge stays a total, deterministic rule. Merge is commutative, associative and idempotent, so replicas that have received the same writes hold the same map, whatever the order, duplication or batching of delivery.
 
-**Deltas.** A local `put` or `remove` returns a **delta**: a small map with only the changed entry, which the runtime sends to the other replicas of the set. A delta that is lost is repaired by anti-entropy.
+**Deltas.** A local `put` or `remove` returns a **delta**: a small map with only the changed entry, which the runtime library sends to the other replicas of the set. A delta that is lost is repaired by anti-entropy.
 
 **Anti-entropy.** A replica's keys are split into 64 buckets by a hash of the key. A replica's **digest** holds one 128-bit value per bucket: the XOR of the BLAKE3 hashes of the bucket's entries (key, tag and value), kept up to date on every change. Two replicas exchange digests and send each other the entries of the buckets that differ:
 
@@ -75,7 +75,7 @@ sequenceDiagram
     Note over B: merges them: A and B now hold the same map
 ```
 
-If the digests are equal, B does not answer. A digest needs nothing remembered about peers and works whatever was lost, duplicated or merged before, so any replica can sync with any other at any time. Which peer to sync with, and how often, is the runtime's choice.
+If the digests are equal, B does not answer. A digest needs nothing remembered about peers and works whatever was lost, duplicated or merged before, so any replica can sync with any other at any time. Which peer to sync with, and how often, is the runtime library's choice.
 
 **Removals and tombstones.** `remove` writes a **tombstone**: an entry with a tag and no value. It wins over older writes to the key that arrive later, exactly as a value would. Tombstones are kept for good. Dropping one is safe only once no replica can still deliver an older write for that key, and knowing that needs every replica of the set to confirm it has merged the tombstone. That is agreement among all replicas, which a coordination-free map neither has nor may wait for. A tombstone costs its key and its tag; it holds no value.
 
@@ -87,7 +87,7 @@ Code: [`log`](../crates/noxerve-replication/src/log.rs).
 
 A `log` is one append-only log per writer. A worker appends only to its own log, so writers never contend and an append never waits for anyone. Each entry carries its writer, a sequence number (1, 2, 3 and so on, per writer), the writer's HLC timestamp and opaque payload bytes.
 
-**Deltas.** An append returns a delta holding the new entry, which the runtime sends to the other replicas. A replica that receives an entry past a gap in a writer's log asks the sender for the missing entries with a `Pull`.
+**Deltas.** An append returns a delta holding the new entry, which the runtime library sends to the other replicas. A replica that receives an entry past a gap in a writer's log asks the sender for the missing entries with a `Pull`.
 
 **Anti-entropy.** A replica's **high-water mark** for a writer is the largest sequence number up to which it holds every entry of that writer. Its digest is the list of its marks, one per writer. Two replicas exchange digests and send each other the entries above the other's marks, as `map` replicas do with buckets.
 
@@ -135,7 +135,7 @@ sequenceDiagram
 
 **Epochs and fencing.** Every request carries the client's epoch: the epoch of the membership view it used to find the replica set. A replica remembers the largest epoch it has seen and answers a request with an older one with `Fenced`. The client adopts the newer epoch and repeats the current phase in it. A query phase starts over. A store phase keeps its tag, because some replicas may already hold the value, and storing it under a second tag could make it reappear after a newer write. A tag carries the epoch in which it was made, so a tag made in a later epoch is larger than every tag made in an earlier one.
 
-**Lost messages.** An operation never gives up on its own. When replies are overdue, the runtime calls `resend`, which sends the current phase again to the replicas that have not answered. Replicas handle repeated requests the same way every time. A call's deadline, and failing it with `unavailable`, belong to the runtime.
+**Lost messages.** An operation never gives up on its own. When replies are overdue, the runtime library calls `resend`, which sends the current phase again to the replicas that have not answered. Replicas handle repeated requests the same way every time. A call's deadline, and failing it with `unavailable`, belong to the runtime library.
 
 **Failures.** An operation completes as long as a quorum is up and messages eventually get through. With majority quorums that is `f = ⌊(n − 1) / 2⌋` failed replicas: one of three, two of five. With fewer replicas up, operations wait; they never return a wrong value.
 
@@ -151,7 +151,7 @@ A `lease` lets at most one member act at a time. It is held by a majority of a f
 
 **The holder stops first.** The holder's deadline is `lease − margin`, counted on its own monotonic clock from the *start* of the round that granted or last renewed the lease. Every voter of that round received the request after the round started, so its promise outlasts the holder's deadline, as long as clock rates do not drift apart too far: with rates within `±ρ` of real time, the condition is `ρ ≤ margin / (2 × lease − margin)` (`LeaseConfig::max_drift_ppm`). For a lease of 1 s and a margin of 50 ms, that is 2.56%. The holder renews in a new round every `renew_every`, and stops at once if a voter refuses a renewal.
 
-**Voters stay honest.** A voter's newest granted token, its holder and the state version are durable: the runtime stores them before replying. Its promises are not: a voter that restarts (a new boot id on its clock) refuses every new grant for one lease period, until every promise it might have made has expired. It still accepts renewals from the holder it last voted for, which promise nothing to anyone new.
+**Voters stay honest.** A voter's newest granted token, its holder and the state version are durable: the runtime library stores them before replying. Its promises are not: a voter that restarts (a new boot id on its clock) refuses every new grant for one lease period, until every promise it might have made has expired. It still accepts renewals from the holder it last voted for, which promise nothing to anyone new.
 
 **Planned handover.** The holder stops acting, then asks the voters to drop its lease and reserve it for a named successor. A voter that holds a reservation grants only to that successor, at once and without waiting for an expiry. Once a majority has reserved it, the former holder tells the successor to ask (`TakeOver`). There is no overlap, because the holder stopped before any voter could grant, and no gap, because the successor need not wait. Releasing without a successor works the same way.
 
@@ -264,7 +264,7 @@ Two rules are enforced: writes need a majority (`2w > n`), and reads overlap wri
 
 ## Planned
 
-- **Wiring into the runtime:** carrying `map`, `log`, `register` and `lease` messages between workers, timers for `resend` and lease ticks, deadlines, storing a lease voter's durable state, and anti-entropy scheduling over the replica set.
+- **Running `log` and `lease` in the runtime library:** carrying their messages between workers, timers for lease ticks, and storing a lease voter's durable state.
 - **`log` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
 - **`log` compaction:** a snapshot plus a compaction point per writer. Compacting needs a cut that no writer can still append below, and knowing that needs every writer to confirm it, as dropping a `map` tombstone does; a lease holder can choose the cut.
 - **Bounded memory in the `SinkFence`:** today it keeps every effect id it has taken.

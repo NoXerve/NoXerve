@@ -1,14 +1,15 @@
-//! The node's package store: installed `.nox` packages, addressed by the
-//! BLAKE3 digest of the package file.
+//! A package store: installed `.nox` packages, addressed by the BLAKE3
+//! digest of the package file, for a host that installs packages (such as
+//! a service manager's daemon).
 //!
-//! Under the data directory:
+//! Under the host's data directory:
 //!
 //! ```text
 //! packages/<digest>/package.nox   the package, byte for byte
 //! packages/<digest>/files/        its contents: manifest.toml, the component, assets/
 //! ```
 //!
-//! A package is verified as `noxerve inspect` verifies it (its manifest,
+//! A package is verified as `cargo nox inspect` verifies it (its manifest,
 //! and its component against the manifest) before it is stored. A package
 //! directory appears in one rename, so a reader never sees half of one, and
 //! installing the same package again changes nothing.
@@ -27,7 +28,7 @@ pub enum StoreError {
     #[error("{0}")]
     Package(#[from] noxerve_pkg::Error),
     /// No installed package matches.
-    #[error("no installed package matches `{0}`; `noxerve install <file.nox>` installs one")]
+    #[error("no installed package matches `{0}`; `PackageStore::install` installs one")]
     NotFound(String),
     /// Several installed packages match.
     #[error("`{selector}` matches several installed packages; name one by digest:\n  {}", .matches.join("\n  "))]
@@ -67,7 +68,7 @@ impl Installed {
     }
 }
 
-/// The package store of one node.
+/// A package store in one data directory.
 #[derive(Clone, Debug)]
 pub struct PackageStore {
     root: PathBuf,

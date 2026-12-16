@@ -1,8 +1,9 @@
 /// The NoXerve platform interface.
 ///
-/// This package is the language-agnostic contract between the NoXerve runtime
-/// (the host side, one copy in every worker process) and the services it runs (WebAssembly components written in any
-/// language that targets the Component Model).
+/// This package is the language-agnostic contract between a host (a program
+/// that embeds the NoXerve runtime library and runs a component) and the
+/// services it hosts (WebAssembly components written in any language that
+/// targets the Component Model).
 ///
 /// NoXerve is declarative: a service declares its own API in its own WIT
 /// package and exports it next to the `service-worker` world below, e.g.
@@ -11,7 +12,7 @@
 /// package example:chat@1.0.0;
 ///
 /// interface chat {
-///     resource session {               // a Session: one per connected activity
+///     resource session {               // a Session: one per connected client
 ///         constructor(token: string);  // opening it; the service may refuse
 ///         send: func(text: string) -> result<_, string>;
 ///     }                                // dropping the handle closes it
@@ -23,19 +24,19 @@
 /// }
 /// ```
 ///
-/// Activities (clients) import `example:chat/chat` and get typed proxies. The
-/// node routes every call, peer-to-peer, to a worker of the service. The
+/// Clients import `example:chat/chat` and get typed proxies. The runtime
+/// library routes every call, peer-to-peer, to a worker of the service. The
 /// manifest lists the same interfaces under `[interfaces]`, and the imports
 /// double as the permission list.
 ///
 /// This package only holds what every service needs: lifecycle, information
-/// about the node and its peers, replicated state, logging, untyped callables
+/// about this worker and its group, replicated state, logging, untyped callables
 /// and a dynamic escape hatch for shells and gateways.
 package noxerve:platform@0.1.0;
 
 /// Shared types.
 interface types {
-    /// Identifies a worker across the whole deployment: the first 8 bytes of
+    /// Identifies a worker, to every other worker: the first 8 bytes of
     /// the worker's peer ID, big-endian, with the top bit cleared, so that it
     /// also fits a signed 64-bit integer.
     type worker-id = u64;
@@ -59,11 +60,11 @@ interface types {
     /// An untyped function handle: a NoxDataType callable. Typed handles are
     /// resources declared in a service's own WIT; this one exists for values
     /// whose shape is only known at run time, such as callables stored in
-    /// replicated state. The node remembers which worker created it and
+    /// replicated state. The runtime library remembers which worker created it and
     /// routes every call back to that worker, wherever the handle travels.
     resource callable {
         /// Wraps one of this worker's own functions. `local-id` is chosen by
-        /// the guest; the node calls `callables.invoke(local-id, ..)` on this
+        /// the guest; the host calls `callables.invoke(local-id, ..)` on this
         /// worker when anyone invokes the handle.
         constructor(local-id: u64);
         /// Invokes the callable, wherever it lives.
@@ -79,8 +80,8 @@ interface types {
     }
 }
 
-/// This worker, and where things live.
-interface node {
+/// This worker, its group, and where things live.
+interface group {
     use types.{worker-id};
 
     /// This worker's id.
@@ -97,7 +98,7 @@ interface node {
 }
 
 /// Calling other workers of the same service. `function` names one of this
-/// service's own exports as `interface.function`; the node converts the
+/// service's own exports as `interface.function`; the host converts the
 /// NoxDataType arguments to its declared types. The value of `args` is a
 /// list with one value per parameter, in order, and its callables go with
 /// it. A call to a worker that is not in the current view fails with
@@ -154,7 +155,7 @@ interface dynamic {
     }
 }
 
-/// Structured logging through the node.
+/// Structured logging through the host.
 interface log {
     /// Severity.
     enum level { trace, debug, info, warn, error }
@@ -188,7 +189,7 @@ interface callables {
 /// The base world of every NoXerve service. A service includes it and adds
 /// its own exports (and imports of other services' interfaces).
 world service-worker {
-    import node;
+    import group;
     import peer;
     import state;
     import dynamic;

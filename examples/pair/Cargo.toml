@@ -1,0 +1,21 @@
+[package]
+name = "noxerve-example-pair"
+description = "Example: a native Rust program that embeds the NoXerve runtime library; run it twice and the two processes pair"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pair"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+noxerve-runtime.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal"] }

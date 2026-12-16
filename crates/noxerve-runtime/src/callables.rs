@@ -10,9 +10,9 @@
 //! sent an export, the importer gives back what it received, and an entry
 //! goes when the count is zero or the connection closes.
 //!
-//! Within a worker process, the runtime counts its references to each of
+//! Within a worker process, the runtime library counts its references to each of
 //! the worker's own callables (one per export entry, one per handle the
-//! worker holds that came from the runtime). When none is left, the
+//! worker holds that came from the runtime library). When none is left, the
 //! worker's `callables.drop` runs.
 
 use std::collections::HashMap;
@@ -44,7 +44,7 @@ impl std::fmt::Display for CallableRef {
     }
 }
 
-/// A callable handle as the runtime holds it: in the worker's resource
+/// A callable handle as the runtime library holds it: in the worker's resource
 /// table, in a value on its way somewhere, or in an export table.
 #[derive(Debug)]
 pub struct Handle {
@@ -109,7 +109,7 @@ impl Handle {
         }
     }
 
-    /// Makes sure an own handle holds a reference: the runtime counts every
+    /// Makes sure an own handle holds a reference: the runtime library counts every
     /// own handle that leaves the worker.
     pub(crate) fn counted(mut self, counts: &Counts) -> Self {
         if let Route::Own(r @ None) = &mut self.route {
@@ -129,7 +129,7 @@ impl Handle {
     }
 }
 
-/// Where the runtime reports references to the worker's own callables.
+/// Where the runtime library reports references to the worker's own callables.
 pub(crate) type Counts = mpsc::UnboundedSender<Job>;
 
 /// One counted reference to one of this worker's own callables.
@@ -174,7 +174,7 @@ impl Drop for OwnRef {
 }
 
 /// A borrowed callable: entry `export` of the peer's export table on
-/// `link`. When the last reference goes, the runtime gives back everything
+/// `link`. When the last reference goes, the runtime library gives back everything
 /// it received of it.
 #[derive(Debug)]
 pub(crate) struct ImportRef {

@@ -36,7 +36,7 @@ sequenceDiagram
 2. **Health gate.** B workers report healthy through the `health` export. Until enough of them do, the update waits.
 3. **Grow B to a majority.** If capacity would drop below what the service needs, surge workers are started first.
 4. **Flip.** A fenced quorum write moves the service's **serving epoch** from A to B. Routing sends new calls to B. Because only one version can hold a majority, A and B can never both be the authority over replicated state.
-5. **Drain A.** A finishes in-flight calls. Sessions are handed off to B where the service supports it; otherwise they close and the SDK reconnects the activity to a B worker.
+5. **Drain A.** A finishes in-flight calls. Sessions are handed off to B where the service supports it; otherwise they close and the client library reconnects the client to a B worker.
 6. **Finish.** The remaining A workers are replaced with B.
 7. **Roll back by itself.** If B's health drops at any step, every worker of the service manager sees it in the replicated state and returns to the previous generation. Nobody has to decide.
 
@@ -44,7 +44,7 @@ sequenceDiagram
 
 A service manager is never in the data path: workers call each other directly. While it is restarting on a node, the workers there keep serving; only control actions on that node (start, stop, apply) wait.
 
-- **On one node:** version B of the init service starts next to A and takes over supervision of the running worker processes. They are not children that exit with A, so nothing restarts. Then A exits. The operating system's service manager always starts the current generation's init service from a fixed path, and the previous generation stays on disk for rollback.
+- **On one node:** version B of the service manager's daemon starts next to A and takes over supervision of the running worker processes. They are not children that exit with A, so nothing restarts. Then A exits. The operating system always starts the current generation's daemon from a fixed path, and the previous generation stays on disk for rollback.
 - **Across nodes:** the same majority cutover, node by node in placement order. The deployment state lives in the service manager's own quorum, so B takes over the deployment only once B holds a majority. If B misbehaves, A's majority still holds the previous generation.
 
 ## The rules every service follows
@@ -54,16 +54,16 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 | Rule | Why | Enforced by |
 |---|---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | Any worker can be replaced at any time. | The sandbox: there is nowhere else to write. |
-| **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state; change in two steps (expand, then contract). | During cutover, A and B run side by side. | `pack` compares the WIT and state declarations with the previous version. |
+| **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state; change in two steps (expand, then contract). | During cutover, A and B run side by side. | `cargo nox pack` compares the WIT and state declarations with the previous version (planned). |
 | **Idempotent by default.** Calls that are not idempotent are declared so, as call hints in the manifest (planned). | Calls are retried on another worker when one dies. | The SDK retries only idempotent calls. |
-| **Export `health` and `drain`.** | Cutover needs to know when B is ready and when A is done. | Required exports, checked by `pack`. |
+| **Export `health` and `drain`.** | Cutover needs to know when B is ready and when A is done. | Required exports, checked by `cargo nox pack` (planned). |
 | **Deadlines on every call.** | A stuck worker must not hold others. | SDK default. |
-| **No singletons.** Never assume this is the only worker; use declared locks and registers. | Workers come and go in parallel. | Review, and `noxerve test --chaos`. |
+| **No singletons.** Never assume this is the only worker; use declared locks and registers. | Workers come and go in parallel. | Review, and chaos tests (planned). |
 | **Start and stop fast,** within the limits the manifest declares. | Waves wait for them. | The service manager stops a worker that overruns. |
 | **Quorum holders last.** Nodes that hold quorums for leases and registers are switched last, one at a time, and never while only a bare majority answers. | Losing one more voter mid-update would stop the quorum. | The service manager's wave order. |
-| **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | `noxerve test --chaos`. |
+| **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | Chaos tests (planned). |
 
-`noxerve test --chaos` runs a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before deployment.
+Chaos tests (planned) will run a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before deployment.
 
 ## What this needs from the platform
 
@@ -71,6 +71,6 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 - a per-service serving epoch, written by fenced quorum;
 - `health` and `drain` in the lifecycle exports;
 - session handoff, or automatic reconnect in the SDK;
-- `noxerve:platform/process` for the init service, and supervision handoff: worker processes outlive the process that started them;
+- `noxerve:platform/process` for a kernel-mode service manager, and supervision handoff: worker processes outlive the daemon that started them;
 - the service management interface, so shells and tools work with any service manager;
 - surge capacity: `[workers] surge` in the manifest.

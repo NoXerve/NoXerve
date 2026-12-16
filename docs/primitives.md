@@ -17,9 +17,9 @@ Every primitive and pattern is described the same way:
 
 | Layer | Members | Status |
 |---|---|---|
-| Primitive, layer 0 | [Call](#call), [stream](#stream), [event](#event) | calls built within a worker process; streams and events planned |
-| Primitive, layer 1 | [Peer call](#peer-call) | in the WIT; routing between workers planned |
-| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lease and queue](#lease-and-queue) | group and state kinds `map`, `log`, `register` and `lease` in progress (built as sans-IO state machines, not yet wired to links); broadcast trees and repair built, not yet wired to links; lock and queue planned |
+| Primitive, layer 0 | [Call](#call), [stream](#stream), [event](#event) | calls built, between processes; streams and events planned |
+| Primitive, layer 1 | [Peer call](#peer-call) | built |
+| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lease and queue](#lease-and-queue) | group, direct broadcast and state kinds `map` and `register` built; state kinds `log` and `lease`, and broadcast trees and repair, built as state machines, not yet used by the runtime library; queue planned |
 | Primitive, layer 3 | [Computed choice](#computed-choice), [spawn](#spawn) | computed choice built; spawn planned |
 | Pattern | [Pool](#pool), [room](#room) | planned |
 
@@ -33,7 +33,7 @@ Every primitive and pattern is described the same way:
 - **Limits:** request and response only; a long result is a [stream](#stream).
 - **Properties:** typed by WIT; carries [NoxDataType](datatype.md) values, so callables and sessions travel as arguments and results; has a deadline; retried on another worker only if the function is idempotent.
 - **Terms:** *function*, *session* (a call target with state of its own, a WIT `resource`), *callable* (a function passed as a value).
-- **How it works:** the caller's runtime routes the call to a worker of the service over a link. Many calls share one connection as separate streams.
+- **How it works:** the runtime library sends the call to a worker of the service over a link, and routes it on to the worker placement picks when the call has a key. Many calls share one connection.
 
 ### Stream
 
@@ -49,7 +49,7 @@ Every primitive and pattern is described the same way:
 - **Limits:** no result; delivery is best effort unless the event is written to shared state.
 - **Properties:** a service sees everything as a call or an event; events from one sender arrive in order.
 - **Terms:** *event*, *subscription*.
-- **How it works:** an export the runtime calls (planned).
+- **How it works:** an export that a host calls, or a callback that a native worker registers (planned). The runtime library already reports membership events (joined, updated, left, view changed) to the program that embeds it.
 
 ## Layer 1: one to one
 
@@ -59,7 +59,7 @@ Every primitive and pattern is described the same way:
 - **Limits:** the target may be gone; the caller handles the error, or picks another target with [computed choice](#computed-choice).
 - **Properties:** a [call](#call) between two workers of the same service, addressed by peer ID.
 - **Terms:** *peer* (another worker of the same service), *target*.
-- **How it works:** `peer.call(target, function, args)` in `noxerve:platform/peer`.
+- **How it works:** `Worker::call(target, function, args, callables)` in the runtime library, and `peer.call(target, function, args)` in `noxerve:platform/peer` for a hosted component.
 
 ## Layer 2: groups
 
@@ -67,15 +67,15 @@ Every primitive and pattern is described the same way:
 
 - **Use it when:** workers exchange data often, manage the same entities, or share a goal; or one worker must tell all the others something.
 - **Limits:** a small group can keep connections open between all its members; a large one cannot. A broadcast to a large group takes about `log_f(n)` hops. Delivery is eventual and unordered: members deliver a message at different times, and one sender's messages may arrive out of order. A member that both its parent and its grandparent fail to reach depends on gossip, so it receives the message with high probability, not certainty, unless a later message from the same sender reveals the gap. A message that no reachable member holds any more is reported lost.
-- **Properties:** every member sees the same member list, from membership; members join and leave without anyone's permission. A broadcast has no master and no fixed root: the sender of each message is the root of that message's tree. No member forwards more than `f` copies of a message, the load spreads evenly over many messages, and each member delivers each message at most once.
+- **Properties:** every member sees the same member list, from membership; a newcomer joins through any member, which decides admission for itself, and members leave without anyone's permission. A broadcast has no master and no fixed root: the sender of each message is the root of that message's tree. No member forwards more than `f` copies of a message, the load spreads evenly over many messages, and each member delivers each message at most once.
 - **Terms:** *member*, *view* (the member list with its epoch), *fan-out* (`f`, the most children a member forwards to), *tree*, *digest*, *pull*.
-- **How it works:** the workers of a service are a group, and membership gossip keeps the view. `peer.broadcast` sends along a fan-out tree that is a [computed choice](#computed-choice) keyed by the sender and the message, so every member derives the same tree from the same view and forwards to its own children. A group of at most `f + 1` members gets a star: the sender sends to every member directly. Members repair what the tree loses with digests and pulls. The tree and the repair are built as a sans-IO state machine in [`noxerve-placement`](../crates/noxerve-placement/src/fanout.rs); wiring them to links is planned.
+- **How it works:** the workers of a service are a group, and membership gossip keeps the view. Today `broadcast` (`peer.broadcast` for a component) sends the call to every other member directly. Planned: it sends along a fan-out tree that is a [computed choice](#computed-choice) keyed by the sender and the message, so every member derives the same tree from the same view and forwards to its own children. A group of at most `f + 1` members gets a star: the sender sends to every member directly. Members repair what the tree loses with digests and pulls. The tree and the repair are built as a sans-IO state machine in [`noxerve-placement`](../crates/noxerve-placement/src/fanout.rs); the runtime library does not use them yet.
 
 #### The tree
 
 Each message gets its own tree, computed by every member without a message:
 
-1. **Rank.** Every member other than the sender gets a rendezvous score for the message, keyed by the deployment salt, the sender and the message key (the sender's sequence number). Members are sorted by score, highest first; the sender goes first.
+1. **Rank.** Every member other than the sender gets a rendezvous score for the message, keyed by the group's salt, the sender and the message key (the sender's sequence number). Members are sorted by score, highest first; the sender goes first.
 2. **Lay out.** The sorted list is read as an implicit `f`-ary heap: the member at position `i` forwards to the members at positions `f·i + 1` to `f·i + f`.
 
 Why this layout:
@@ -167,8 +167,8 @@ The cost of the safety net is control messages: about 11 digests per member per 
 - **Use it when:** members must agree on a choice (who owns a key, who runs a job, which replicas hold a value) and the inputs are already shared.
 - **Limits:** members agree only while they share the same view; during a view change, two members may briefly choose differently, so the result is fenced by the view's epoch.
 - **Properties:** costs no messages; deterministic; stable: when one member joins or leaves, only the keys it wins or loses move; respects node weights, needs and sites.
-- **Terms:** *key*, *salt* (the per-deployment secret that makes the choice unpredictable from outside), *domain* (the service, so different services choose independently).
-- **How it works:** rendezvous hashing over the view: `node.place(key, k)`. See [placement.md](placement.md).
+- **Terms:** *key*, *salt* (derived from the group's placement seed, so groups with different seeds choose differently), *domain* (the service, so different services choose independently).
+- **How it works:** rendezvous hashing over the view: `place(key, k)` in the runtime library, `group.place(key, k)` for a hosted component. See [placement.md](placement.md).
 
 ### Spawn
 
@@ -176,7 +176,7 @@ The cost of the safety net is control messages: about 11 digests per member per 
 - **Limits:** within `[workers] min` and `max`, and only on nodes whose profile meets `[needs]`.
 - **Properties:** spawned workers run the same component, receive their arguments in `lifecycle.start`, and join the group like any other member.
 - **Terms:** *spawn*, *where* (this node, a named node, or anywhere).
-- **How it works:** `spawn(where, count, args)`, `stop` and `list` in the planned `workers` interface. On each node, the init service starts the process.
+- **How it works:** `spawn(where, count, args)`, `stop` and `list` in the planned `workers` interface. On each chosen node, the service manager's daemon starts the process.
 
 # Patterns
 
@@ -193,31 +193,31 @@ Patterns are composed from the primitives above. They add no new mechanism, so a
 
 ### Room
 
-- **Use it when:** several activities (clients) take part in one shared thing: a chat, a document, a game.
-- **Limits:** each activity is connected to one worker at a time; members of the room on other workers are reached through the group.
-- **Properties:** activities join by opening a session; the room survives any worker, because its state is shared state; when its worker goes, an activity reconnects to another.
+- **Use it when:** several clients take part in one shared thing: a chat, a document, a game.
+- **Limits:** each client is connected to one worker at a time; members of the room on other workers are reached through the group.
+- **Properties:** clients join by opening a session; the room survives any worker, because its state is shared state; when its worker goes, a client reconnects to another.
 - **Terms:** *room*, *participant*.
-- **How it works:** a session per activity, a `map` for the room's state, and [broadcast](#group-and-broadcast) to tell participants on other workers. An SDK helper (planned).
+- **How it works:** a session per client, a `map` for the room's state, and [broadcast](#group-and-broadcast) to tell participants on other workers. An SDK helper (planned).
 
 # User mode and kernel mode
 
-NoXerve's interfaces (WIT package `noxerve:platform`) come in two worlds. Every service gets the user world; root grants the kernel world to a few services ([kernel mode](architecture.md#kernel-mode-and-user-mode-planned)). A user primitive reaches only the service's own interfaces, workers, group and state. A kernel primitive reaches across services or into the platform.
+NoXerve's interfaces (WIT package `noxerve:platform`) come in two worlds. These worlds apply to hosted services. Every hosted service gets the user world; its host links the kernel world only into a few services it marks as kernel mode ([kernel mode](architecture.md#kernel-mode-and-user-mode-planned)). A user primitive reaches only the service's own interfaces, workers, group and state. A kernel primitive reaches across services or into the platform.
 
 ## User world: `service-worker`
 
-Imported by every service:
+Imported by every hosted service:
 
 | Interface | Functions | Status |
 |---|---|---|
 | `types` | `payload`, `callable`, `error` | built |
-| `node` | `my-id`, `peers`, `place`, over its own service's view | built |
-| `peer` | `call`, `broadcast`, to its own service's workers | in the WIT; routing in progress |
-| `state` | `store`: its own declared state (`map`, `register`, later `lock`, `queue`) | built within a worker; replication in progress |
+| `group` | `my-id`, `peers`, `place`, over its own group's view | built |
+| `peer` | `call`, `broadcast`, to the other members of its group | built |
+| `state` | `store`: its own declared state (`map`, `register`, later `lock`, `queue`) | built, replicated between members |
 | `log` | structured logging | built |
 | `workers` | `spawn`, `stop`, `list`, its own workers | planned |
 | streams and events | WASI 0.3 streams; event exports | planned |
 
-Implemented by every service: `lifecycle` (`start`, `stop`, later `health`, `drain`) and `callables` (`invoke`, `drop`).
+Implemented by every hosted service: `lifecycle` (`start`, `stop`, later `health`, `drain`) and `callables` (`invoke`, `drop`).
 
 Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
 
@@ -228,19 +228,21 @@ The user world plus:
 | Interface | Allows | Used by | Status |
 |---|---|---|---|
 | `dynamic` | `describe`, `call` and `session` on any service by name, on behalf of a user | shells, gateways, AI tools | in the WIT; moves from the user world to the kernel world |
-| `process` | starting, stopping and watching any worker process on its node | the init service | planned |
+| `process` | starting, stopping and watching any worker process on its node | a service manager | planned |
 | `manage` | changing the desired state, installing packages, generations | a service manager | planned |
 | `introspect` | any service's view, the routing table, link statistics; sending frames on a link directly | monitoring, debugging, a service manager | planned |
 | `shm` | mapping zero-copy memory regions with other worker processes on its node | file and data services | planned |
 | `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
-| `exec` | starting a host program in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that hosts native programs | planned |
+| `exec` | starting a native program in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that hosts native programs | planned |
 | `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
 
 ## How the boundary is enforced
 
 A WebAssembly component lists its imports in its binary, so the boundary is checked before anything runs, at no cost per call:
 
-1. `noxerve pack` and `install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. The deployment refuses it unless root granted kernel mode.
-2. The runtime links kernel interfaces only into workers of services that hold kernel mode. Anywhere else those imports cannot be satisfied, so the component does not start.
+1. `cargo nox pack` and the runtime library's `PackageStore::install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. A service manager refuses it unless root granted kernel mode.
+2. The runtime library's linker links kernel interfaces only into components that their host marks as kernel mode. Anywhere else those imports cannot be satisfied, so the component does not start.
+
+Both steps are planned. The protocol defines the interfaces, the runtime library provides the mechanism, and the host (a service manager's daemon) decides which services it marks.
 
 No kernel primitive adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `manage` and `privilege` change the deployment only through quorum-replicated state, so no single worker holds that power alone.

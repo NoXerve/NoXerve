@@ -1,61 +1,98 @@
 # Concepts
 
-**Deployment.** Every node that shares a deployment seed and can reach the others. One deployment can run many services.
+Every term below has one meaning, and the other documents use it in that meaning only. Each entry says who acts: the **protocol**, the **runtime library**, the **program** that embeds it (a host, a native worker or a client), or a **service** built on top.
 
-**Node.** A host: one machine in the deployment, one node per machine. A node runs as many workers as placement assigns to it, each in its own process. Its facts for placement (`weight`, `site`, `features`, `amounts`) are the node's profile, declared in its `settings.toml` under `[node]`. Every node runs the same software; none is special. See [placement.md](placement.md#4-profiles-needs-weights-and-sites).
+## What NoXerve is
 
-**Worker.** One running instance of a service. Each worker is its own operating-system process, on top of its own copy of the NoXerve runtime, with its own peer key and its own links. Every worker is therefore a peer, even next to other workers on the same node. Workers never share a process, so a crash takes down one worker only. A service with five workers has five worker processes, on up to five nodes. Workers of the same service cooperate; the runtime tells its worker its peer ID and its peers.
+**Protocol.** What workers and clients say to each other: peer keys and IDs, links and frames, admission and joining, NoxDataType payloads, placement, state replication, and the `.nox` package format. It is specified in [protocol.md](protocol.md), with the platform interfaces in [WIT](../wit/noxerve.wit) and test vectors in `spec/vectors/`. Anything that follows the protocol can take part, in any language.
 
-**Peer key and peer ID.** Every worker process has its own key pair, its **peer key**, and is known to the other workers by the **peer ID** derived from its public key. Links are authenticated with the peer key, and membership views, placement and replica sets list peer IDs (`WorkerId` in code). A peer key identifies a worker, not a person: users are a separate concept.
+**Runtime library.** The Rust library that implements the protocol, the `noxerve-runtime` crate. A program embeds it to become a worker of a service, or a client of one. The runtime library never runs by itself: NoXerve ships no daemon, no command and no process of its own. It contains links, admission, membership, placement, call routing, callable tables, declared state, and wasmtime for hosting WebAssembly components. See [architecture.md](architecture.md#the-runtime-library).
 
-**User** (planned). A person or account. Users are managed by an identity service, a kernel-mode service. The **root** user can install packages, change the deployment and grant kernel mode; normal users act within their permissions. Root is a user and kernel mode is a service mode, as in Linux, where processes run by root still run in user mode.
+NoXerve is these two things only. Everything that runs is a program that embeds the runtime library: a service manager's daemon, a shell, or any program that is itself a worker.
 
-**Placement mode** (planned). `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-host"`.
+## Machines and programs
 
-**Per-host service** (planned). A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a legacy single-instance system. Declared with `[workers] placement = "per-host"`, it runs one worker on every node whose profile meets its `[needs]`. A client chooses the node: this node, a named node, or one picked by key over the nodes. A single global instance is a per-host service whose `[needs]` match one node. NoXerve's core stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-core-local-edges).
+**Node.** A machine: a computer, a virtual machine or a container that runs worker processes. A node is never a NoXerve process. Its **profile** (relative capacity, site, features such as a GPU, amounts such as RAM) is what placement weighs; the host on the node states it (planned, [placement.md](placement.md#4-profiles-needs-weights-and-sites)). No node is special.
 
-**Init service** (planned). The one service a node starts by itself, named in the node's configuration, as the Linux kernel starts `init`. It runs in kernel mode, one worker on every node, and starts the node's other worker processes through `noxerve:platform/process`. NoXerve does not depend on which service it is. See [architecture.md](architecture.md#booting-a-node-and-managing-services-planned).
+**Worker.** One running instance of a service, and one member of its group. A worker has its own peer key, its own links and its own view. It answers calls in one of two ways:
 
-**Service manager** (planned). A kernel-mode service that implements NoXerve's service management interface: it installs, starts, stops, updates and rolls back services, following the deployment files ([packages.md](packages.md#planned)) and the update procedure ([updates.md](updates.md)). Usually a node's init service is also its service manager. NoXerve defines the interface, the files and the rules, not the manager: any service that implements them can be one. The NoXerve project's own is [NoxSystem](https://github.com/NoXerve/NoxSystem).
+- a **native worker** is a program that embeds the runtime library and answers calls with its own functions, registered with the library;
+- a **hosted worker** is a service's WebAssembly component that a host runs.
 
-**Node profile.** What a node offers and does, which follows from its settings, never from a role it is given. The `[node]` table states its facts for placement (weight, site, features, amounts). A **Full** node runs workers and holds replicated state. A **Host** node runs workers but holds no replicated state. A **Client** node runs no workers and only uses services. Nodes on microcontrollers (Embedded, Leaf) are a future possibility; see [platform.md](platform.md#small-devices).
+**Worker process.** The operating-system process a worker runs in. The rule is one worker per process, so a crash takes down one worker only and every worker is a full peer.
 
-**Link.** A transport between two workers, provided by an optional driver: shared memory (with a Unix socket as the fallback) between workers on the same node, QUIC with mutual TLS between nodes, others later. Shared memory is pairwise between two worker processes, never a hub or daemon. The core adds whatever a link lacks (framing, retries, encryption). See [platform.md](platform.md).
+**Host.** A program that embeds the runtime library and runs a service's WebAssembly component in it as a worker, in a sandbox with only what the component's manifest declares. A service manager's daemon is the usual host: it runs each worker it places on its node in a worker process of its own, which it starts. The `examples/host-wasm` program is a minimal host.
 
-**Service.** A WebAssembly component plus a `manifest.toml`, shipped as a `.nox` package. Identified by a reverse-DNS id such as `org.noxerve.file`. A service is what developers write.
+**Client.** A program that calls the workers of a service without being one of them. It connects to any worker over a link, presents a credential, makes calls, and holds the callables and sessions it gets back. A shell is a client; so is a worker of one service when it calls another service (planned). The client side is part of the runtime library.
+
+**Service manager.** A service built on NoXerve, not part of it, that installs, places, starts, stops and updates other services on a set of nodes. It usually has a per-node daemon, started by the operating system (systemd, launchd), which embeds the runtime library, joins the manager's own group and hosts the workers it places; and a command for people, which is a client. NoXerve's own is [NoxSystem](https://github.com/NoXerve/NoxSystem): the daemon `noxsysd` and the command `noxsys`. NoXerve depends on no particular service manager.
+
+**Shell.** A client for people: it calls any service by name and shows the results. NoXerve's own is [NoxShell](https://github.com/NoXerve/NoxShell) (`noxshell`), built on the client side of the runtime library.
+
+**Deployment.** The nodes and services that one operator runs together, usually under one service manager. Deployment files (planned) are the service manager's, see [packages.md](packages.md#planned).
+
+## Services and groups
+
+**Service.** Code that a group of workers runs, identified by a reverse-DNS id such as `org.noxerve.file`. A service is shipped as a `.nox` package (a WebAssembly component plus its `manifest.toml`) for hosts to run, or built into a native program. Services are what developers write.
+
+**Peer key and peer ID.** Every worker and client has a key pair, its **peer key**, and is known by the **peer ID** derived from its public key. Links prove the peer ID of each side. A worker's **worker id** (`WorkerId` in code) is derived from its peer ID. A peer key identifies a process, not a person: users are a separate concept.
+
+**Peer.** The other side of a link: a worker or a client, known by its peer ID. The members of a group are peers of each other.
+
+**Group.** The workers of one service, with the same package digest (or build identity), that have admitted and joined each other. A service has one group. A group has no leader and no fixed member: any member can admit a newcomer.
+
+**Member.** A worker in a group, as gossip membership reports it: alive or suspected, not yet declared failed or gone.
+
+**View.** One member's list of the group's members, at an **epoch** (a version number). Membership produces it by gossip; two members may briefly hold different views and can tell from the epoch. Every deterministic computation (placement, replica sets) takes a view as input. `peers()` in the runtime library and `group.peers` in the WIT return it.
+
+**Admission.** A worker's own decision, made by its program, about each peer that opens a link to it: allow or deny, from the peer's peer ID, the **credential** it presents (bytes whose meaning the programs agree on, such as a shared secret or a signed token) and its **detail** (facts such as a name). The runtime library asks the program on every link, for workers and clients alike; a denied peer gets the reason and the link closes. Every member decides for itself, with no agreement step. See [protocol.md](protocol.md#97-admission-and-joining).
+
+**Joining.** A newcomer contacts members at the addresses it was given, in random order, until one answers. That member admits it and answers with what the newcomer needs (its worker id, the member's view, the group's placement seed), or refuses it with a reason: denied, collision (another live process holds the same worker id), not announced (the member is not in a group now) or unknown. The newcomer then joins the group's gossip membership through that member.
+
+**Event.** What a worker's program learns about its group: a member joined, updated its addresses or detail, or left (by leaving or by failing); the view changed.
 
 **Needs.** What a node must offer to run a service's workers, declared under `[needs]` in the manifest: `features` (such as `gpu`) and `at-least` amounts (such as `ram-mb`). Placement only considers nodes that meet them.
 
-**Interface.** A service's API, declared in its own WIT package (for example `example:chat/chat@1.0.0`) and listed in the manifest under `[interfaces]`. Functions, records, errors and sessions are all typed. NoXerve is declarative: the contract is written once, and code, bindings in every language, permissions and tooling follow from it. `pack` refuses a component whose interfaces differ from the manifest.
+**Placement mode** (planned). `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-node"`.
 
-**Activity.** Any client of a service: another service, a command-line tool, a browser page. An activity *imports* the service's interface and gets a typed proxy. Which worker answers is decided by placement; every worker of a service should give the same answer.
+**Per-node service** (planned). A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client chooses the node: this node, a named node, or one picked by key over the nodes. A single global instance is a per-node service whose `[needs]` match one node. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
-**Session.** A connection between an activity and a service that has state of its own, declared as a WIT `resource`. Opening it is the resource's constructor, whose arguments say who connects and why; the service may refuse. Its methods are the calls, and dropping the handle closes it.
+**Spawn** (planned). A service starts more of its own workers from its code through the platform interface `workers`: `spawn(where, count, args)`, `stop` and `list`. `where` is this node, a named node, or anywhere, with placement choosing nodes that meet `[needs]`. The host that runs the service (a service manager's daemon) starts the processes.
 
-**Spawn** (planned). A service starts more of its own workers from its code through the platform interface `workers`: `spawn(where, count, args)`, `stop` and `list`. `where` is this node, a named node, or anywhere, with placement choosing nodes that meet `[needs]`. Spawned workers run the same component and get `args` in `lifecycle.start`; spawning respects `[workers] max`.
+## Calls and values
 
-**Peer call.** A call from a worker to another worker of the same service (`peer.call`), or to all of them (`peer.broadcast`).
+**Link.** A transport between two processes, provided by an optional driver: a Unix socket (and later shared memory) between processes on the same node, QUIC with mutual TLS between nodes, others later. Links are pairwise; nothing sits between the two sides. See [platform.md](platform.md).
 
-**State.** A replicated object declared in the manifest under `[state.<name>]` and opened in code by that name. Its `kind` (`map`, `log`, `register`, `lease`, later `counter`, `set`, `lock`, `queue`) picks the weakest coordination that is correct for it. Values may contain callables. See [replication.md](replication.md).
+**Interface.** A service's API, declared in its own WIT package (for example `example:chat/chat@1.0.0`) and listed in the manifest under `[interfaces]`. Functions, records, errors and sessions are all typed. The contract is written once, and code, bindings in every language, permissions and tooling follow from it. `cargo nox pack` refuses a component whose interfaces differ from the manifest.
 
-**Coordination ladder.** The four forms of agreement, weakest first: computed, coordination-free (CRDTs), leaderless quorum, leaderless consensus. NoXerve always uses the weakest that is correct. See [zero-center.md](zero-center.md).
+**Session.** A connection between a client and a worker that has state of its own, declared as a WIT `resource`. Opening it is the resource's constructor, whose arguments say who connects and why; the service may refuse. Its methods are the calls, and dropping the handle closes it.
+
+**Peer call.** A call from a worker to another member of its group (`peer.call` in the WIT, `Worker::call` in the runtime library), or to all of them (`peer.broadcast`, `Worker::broadcast`).
+
+**NoxDataType.** A value that may contain **callables**. A callable is a function of some worker that can be passed around as data and invoked from anywhere; it always runs on the worker that created it. See [datatype.md](datatype.md).
 
 **Dynamic call.** Calling a service by name with NoxDataType values (`dynamic.call`, `dynamic.session`), for shells, gateways and scripts that cannot know every interface at build time. Typed imports are the normal way.
 
-**NoxDataType**: a value that may contain **callables**. A callable is a function of some worker that can be passed around as data and invoked from anywhere. See [datatype.md](datatype.md).
+## State and agreement
 
-**View.** The list of members (peer IDs) at a given **epoch** (version). Every deterministic computation (placement, replica sets) takes a view as input. Views spread by gossip; two workers may briefly hold different views and can tell from the epoch. See [placement.md](placement.md).
+**State.** A replicated object a service declares (under `[state.<name>]` in a manifest, or with the runtime library's builder) and opens by name. Its `kind` (`map`, `register`, `log`, `lease`, later `blob`, `counter`, `set`, `queue`) picks the weakest coordination that is correct for it. Values may contain callables. See [replication.md](replication.md).
+
+**Coordination ladder.** The four forms of agreement, weakest first: computed, coordination-free (CRDTs), leaderless quorum, leaderless consensus. The protocol always uses the weakest that is correct. See [zero-center.md](zero-center.md).
 
 **Fencing token.** A stamp carried by every lease and lock, larger for every grant. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
 
-**Capability.** Something a service is allowed to do, declared in its manifest. Calling another service is declared by importing its interface; files only in the fixed spaces declared under `[storage]` (`/data`, `/cache`, read-only `/assets`); reaching outside destinations, spawning processes and administration (`admin`) are `[capabilities]`. Everything undeclared is denied.
+## Permissions
 
-**NoXerve runtime.** The Rust library inside every worker process, never a process of its own: each worker process runs on its own copy. It is a lightweight core component for communication between workers, and between activities and services. It contains links, membership, placement, call routing, NoxDataType tables, declared state, and wasmtime, which runs the worker. The implementation is the `noxerve-runtime` crate.
+**Capability.** Something a hosted service is allowed to do, declared in its manifest and granted by its host. Calling another service is declared by importing its interface; files only in the fixed spaces declared under `[storage]` (`/data`, `/cache`, read-only `/assets`); reaching outside destinations, starting processes and administration are `[capabilities]`. Everything undeclared is denied. A native worker is not sandboxed: it has what its operating-system process has.
 
-**Kernel mode** (planned). As in Linux, where some processes run in kernel mode, some services run in kernel mode: privileged services, such as a node's init service, a service manager, a shell or an identity service, with privileged platform interfaces the deployment grants. Which services get kernel mode is the deployment's choice; NoXerve depends on none of them. A kernel-mode worker runs on the same runtime as any other worker, with the runtime's kernel features switched on for it. Some mechanisms are reserved for kernel mode so these services can do their job more efficiently: direct access to the runtime's view, routes and links, zero-copy shared memory between worker processes on one node, and calls without per-call metering. Every other service runs in **user mode**. Kernel mode is a set of granted interfaces, not a central process: kernel-mode services are ordinary distributed packages.
+**User** (planned). A person or account. Users are managed by an identity service. The **root** user may install packages, change the deployment and have kernel mode granted to services; normal users act within their permissions. Root is a user and kernel mode is a mode of a hosted service, as in Linux, where processes run by root still run in user mode.
 
-**Primitive.** A building block NoXerve itself provides, as an interface in `noxerve:platform`: call, stream, event, peer call, group and broadcast, shared state, lock and queue, computed choice, spawn. Primitives cannot be built from one another. See [primitives.md](primitives.md).
+**Kernel mode** (planned). A mode a host grants to the WebAssembly services it trusts, such as a service manager or a shell: the host links privileged platform interfaces (`process`, `dynamic`, `manage`, `introspect` and others; see [primitives.md](primitives.md#kernel-world-kernel-worker)) into their components, and into no others. The runtime library provides the mechanism, standard WIT interfaces and a linker that offers them only to components the host marks as kernel mode; the host decides which services get it. Every other hosted service runs in **user mode**. Kernel mode is a set of granted interfaces, not a process: kernel-mode services are ordinary distributed packages.
+
+## Building blocks
+
+**Primitive.** A building block the protocol and the runtime library provide, as an interface in `noxerve:platform`: call, stream, event, peer call, group and broadcast, shared state, lock and queue, computed choice, spawn. Primitives cannot be built from one another. See [primitives.md](primitives.md).
 
 **Pattern.** A composition of primitives, such as a pool or a room. The SDK offers common patterns; a service can compose its own.
 
-**Base services.** Services that other services build on (planned): distributed files, a database, a shell, logging, identity and permissions, monitoring, HTTP. They are ordinary packages, and NoXerve depends on none of them in particular.
+**Base services** (planned). Services that other services build on: distributed files, a database, logging, identity and permissions, monitoring, HTTP. They are ordinary services, each in its own repository, and NoXerve depends on none of them.

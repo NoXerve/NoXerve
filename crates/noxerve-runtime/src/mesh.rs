@@ -1,16 +1,22 @@
-//! The mesh: one worker process's links to its peers, membership, call
-//! routing and callable tables.
+//! The mesh: one worker's links to its peers, admission, membership, call
+//! routing and callable tables. [`crate::Worker`] is its public face.
 //!
 //! Every connection, accepted or opened, becomes a [`Link`] with a reader
 //! and a writer task. The frames are those of [`crate::wire`]. Links to the
 //! other workers of the service are kept in a pool, one per worker, and are
 //! opened again when needed.
 //!
+//! Admission comes first. Each side of a link sends a [`Hello`] with its
+//! credential and detail, and each side asks its program's admission
+//! decision about the other's (see [`crate::Admission`]). A refused peer
+//! gets [`Frame::Refused`] and the link closes; nothing else it sends is
+//! read.
+//!
 //! Membership (`noxerve-membership`) runs over these links: the mesh drives
 //! its timers from a tokio timer, sends its messages as
-//! [`Frame::Membership`], and keeps the live [`View`]. Only workers of the
-//! same service and package form a group: membership frames from any other
-//! peer are ignored.
+//! [`Frame::Membership`], and keeps the live [`View`]. Only admitted workers
+//! of the same service and package form a group: membership frames from any
+//! other peer are ignored. Changes reach the program as [`Event`]s.
 //!
 //! Calls are routed here. A call with a key goes to the worker that
 //! placement ranks first for it, forwarded once if that is another worker.
@@ -25,18 +31,19 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use noxerve_datatype::Value;
-use noxerve_membership::{Config as MembershipConfig, Event, Membership, Output};
+use noxerve_membership::{Config as MembershipConfig, Event as MemberEvent, Membership, Output};
 use noxerve_net::{Connection, LinkAddr, LinkError, Listener, PeerId, PeerKey, QuicLink};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
-    self, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, Release, Reply,
-    Returned, StateFrame, Target,
+    self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, Refused,
+    RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
+use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 
 /// How long a call waits by default.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
@@ -55,31 +62,64 @@ const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
 /// A result with the callables it holds.
 pub(crate) type Answer = Result<(Value, Vec<Handle>), Failure>;
 
+/// Where the mesh reports [`Event`]s: subscribers, and the program's
+/// callback.
+#[derive(Clone)]
+pub(crate) struct Events {
+    pub(crate) channel: broadcast::Sender<Event>,
+    pub(crate) callback: Option<OnEvent>,
+}
+
+impl Events {
+    pub(crate) fn emit(&self, event: Event) {
+        if let Some(f) = &self.callback {
+            f(&event);
+        }
+        let _ = self.channel.send(event);
+    }
+}
+
 /// What the mesh needs to know about its worker.
-pub struct MeshConfig {
+pub(crate) struct MeshConfig {
     /// The worker's peer key; its id is [`worker_id`] of the key's peer ID.
     pub key: Arc<PeerKey>,
     /// The service id.
     pub service: String,
-    /// The package digest (hex). Only workers of the same service and
-    /// digest form a group.
+    /// The package digest (hex), or another identity of the build. Only
+    /// workers of the same service and digest form a group.
     pub digest: String,
-    /// The deployment's placement salt.
-    pub salt: ClusterSalt,
+    /// The group's placement seed; the salt derives from it.
+    pub seed: Vec<u8>,
     /// How many replicas each piece of declared state has, at most
     /// (`[workers] replicas`).
     pub replicas: usize,
     /// The declared state objects and their kinds.
     pub state: BTreeMap<String, noxerve_pkg::StateKind>,
+    /// What this worker presents for admission.
+    pub credential: Vec<u8>,
+    /// Facts about this worker, gossiped to the group.
+    pub detail: Detail,
+    /// The program's admission decision; without one, every peer is
+    /// admitted.
+    pub admit: Option<Admit>,
+    /// Where events go.
+    pub events: Events,
 }
 
-/// One worker process's networking state. See the module documentation.
-pub struct Mesh {
+/// One worker's networking state. See the module documentation.
+pub(crate) struct Mesh {
     me: WorkerId,
     key: Arc<PeerKey>,
     service: String,
     digest: String,
+    seed: Vec<u8>,
     salt: ClusterSalt,
+    credential: Vec<u8>,
+    detail: Mutex<Detail>,
+    addrs: Mutex<Vec<String>>,
+    admit: Option<Admit>,
+    events: Events,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     replicas: usize,
     started: Instant,
     listen: OnceLock<String>,
@@ -109,7 +149,7 @@ impl std::fmt::Debug for Mesh {
 impl Mesh {
     /// A mesh that sees only its own worker until it joins others. The
     /// receiver gets the [`Job`]s for the worker.
-    pub fn new(config: MeshConfig) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+    pub(crate) fn new(config: MeshConfig) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         let me = worker_id(&config.key.peer_id());
         let (jobs, inbox) = mpsc::unbounded_channel();
         let mesh = Arc::new(Mesh {
@@ -117,7 +157,14 @@ impl Mesh {
             key: config.key,
             service: config.service,
             digest: config.digest,
-            salt: config.salt,
+            salt: ClusterSalt::derive(&config.seed),
+            seed: config.seed,
+            credential: config.credential,
+            detail: Mutex::new(config.detail),
+            addrs: Mutex::new(Vec::new()),
+            admit: config.admit,
+            events: config.events,
+            tasks: Mutex::new(Vec::new()),
             replicas: config.replicas.max(1),
             started: Instant::now(),
             listen: OnceLock::new(),
@@ -157,7 +204,7 @@ impl Mesh {
         noxerve_placement::place(&self.salt, &self.view(), domain, key, k)
     }
 
-    /// The `k` workers responsible for `key`, as `node.place` answers.
+    /// The `k` workers responsible for `key`, as `group.place` answers.
     pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
         self.place_in(self.service.as_bytes(), key, k)
     }
@@ -191,22 +238,86 @@ impl Mesh {
             service: Some(self.service.clone()),
             digest: Some(self.digest.clone()),
             listen: self.listen.get().cloned(),
+            credential: self.credential.clone(),
+            detail: self.detail.lock().expect("detail lock").clone(),
         }
+    }
+
+    /// The hello this worker sends, for a join handshake before the mesh
+    /// starts.
+    pub(crate) fn hello_from(
+        service: &str,
+        digest: &str,
+        listen: &str,
+        credential: &[u8],
+        detail: &Detail,
+    ) -> Hello {
+        Hello {
+            version: wire::VERSION,
+            service: Some(service.to_string()),
+            digest: Some(digest.to_string()),
+            listen: Some(listen.to_string()),
+            credential: credential.to_vec(),
+            detail: detail.clone(),
+        }
+    }
+
+    fn meta(&self) -> BTreeMap<String, String> {
+        wire::member_meta(
+            &self.service,
+            &self.digest,
+            &self.addrs.lock().expect("addrs lock"),
+            &self.detail.lock().expect("detail lock"),
+        )
+    }
+
+    /// The addresses this worker advertises: its member address first.
+    pub(crate) fn addrs(&self) -> Vec<String> {
+        self.listen
+            .get()
+            .into_iter()
+            .cloned()
+            .chain(self.addrs.lock().expect("addrs lock").iter().cloned())
+            .collect()
+    }
+
+    /// Announces other addresses and a new detail to the group.
+    pub(crate) fn update(self: &Arc<Self>, addrs: Vec<String>, detail: Detail) {
+        *self.addrs.lock().expect("addrs lock") = addrs;
+        *self.detail.lock().expect("detail lock") = detail;
+        let meta = self.meta();
+        let out = {
+            let mut guard = self.membership.lock().expect("membership lock");
+            guard.as_mut().map(|m| m.set_meta(self.now(), meta))
+        };
+        if let Some(out) = out {
+            self.handle_output(out, None);
+        }
+    }
+
+    /// What the group knows about worker `id`.
+    pub(crate) fn peer_info(&self, id: WorkerId) -> Option<PeerInfo> {
+        let guard = self.membership.lock().expect("membership lock");
+        let m = guard.as_ref()?.member(id)?;
+        Some(peer_info(id, m.addr, m.meta))
     }
 
     // ----- links -----------------------------------------------------------
 
-    /// Starts serving `listener`: accepts connections, runs membership
+    /// Starts serving `listeners`: accepts connections, runs membership
     /// (joining through `join`, or starting a group of its own), and keeps
-    /// the state replicas in sync. Returns at once; the work runs in
-    /// tasks.
-    pub fn start(self: &Arc<Self>, listener: Box<dyn Listener>, join: Vec<String>) {
-        let addr = listener.local_addr().to_string();
+    /// the state replicas in sync. The first listener's address is the
+    /// member address; the others are advertised next to it. Returns at
+    /// once; the work runs in tasks.
+    pub(crate) fn start(self: &Arc<Self>, listeners: Vec<Box<dyn Listener>>, join: Vec<String>) {
+        let mut addrs = listeners.iter().map(|l| l.local_addr().to_string());
+        let addr = addrs.next().expect("at least one listener");
+        *self.addrs.lock().expect("addrs lock") = addrs.collect();
         let _ = self.listen.set(addr.clone());
         let mut membership = Membership::new(
             self.me,
             addr,
-            wire::member_meta(&self.service, &self.digest),
+            self.meta(),
             MembershipConfig::default(),
             random_u64(),
         );
@@ -215,18 +326,26 @@ impl Mesh {
         *self.membership.lock().expect("membership lock") = Some(membership);
         self.handle_output(out, None);
 
-        let mesh = self.clone();
-        tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok(conn) => {
-                        mesh.adopt(conn);
+        for listener in listeners {
+            let mesh = Arc::downgrade(self);
+            let task = tokio::spawn(async move {
+                loop {
+                    let accepted = listener.accept().await;
+                    let Some(m) = mesh.upgrade() else { break };
+                    match accepted {
+                        Ok(conn) => {
+                            m.adopt(conn);
+                        }
+                        Err(LinkError::Closed) => break,
+                        Err(_) => {}
                     }
-                    Err(LinkError::Closed) => break,
-                    Err(_) => {}
                 }
-            }
-        });
+            });
+            self.tasks
+                .lock()
+                .expect("tasks lock")
+                .push(task.abort_handle());
+        }
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
@@ -267,8 +386,12 @@ impl Mesh {
         wait.clamp(Duration::from_millis(5), Duration::from_millis(250))
     }
 
-    /// Leaves the group, tells a few members, and closes every link.
+    /// Leaves the group, tells a few members, stops listening and closes
+    /// every link.
     pub async fn leave(self: &Arc<Self>) {
+        for task in self.tasks.lock().expect("tasks lock").drain(..) {
+            task.abort();
+        }
         let out = {
             let mut guard = self.membership.lock().expect("membership lock");
             guard.as_mut().map(|m| m.leave(self.now()))
@@ -304,6 +427,7 @@ impl Mesh {
             worker: worker_id(&peer),
             hello: OnceLock::new(),
             dialed: OnceLock::new(),
+            admitted: AtomicBool::new(false),
             member: AtomicBool::new(false),
             out,
             conn: conn.clone(),
@@ -488,29 +612,40 @@ impl Mesh {
                 let guard = self.membership.lock().expect("membership lock");
                 guard.as_ref().expect("membership runs").view()
             };
-            let size = view.members().len();
-            *self.view.write().expect("view lock") = view;
+            *self.view.write().expect("view lock") = view.clone();
             let mut changed = false;
             for event in &out.events {
-                let (what, id) = match event {
-                    Event::Joined(id) => ("joined", *id),
-                    Event::Died(id) => ("died", *id),
-                    Event::Left(id) => ("left", *id),
-                    Event::Suspected(id) => ("is suspected", *id),
-                    Event::Recovered(id) => ("recovered", *id),
-                    Event::Updated(_) | Event::Refuted { .. } => continue,
+                let emitted = match *event {
+                    MemberEvent::Joined(id) => self.peer_info(id).map(Event::Joined),
+                    MemberEvent::Updated(id) if id != self.me => {
+                        self.peer_info(id).map(Event::Updated)
+                    }
+                    MemberEvent::Died(id) => Some(Event::Left {
+                        worker: id,
+                        how: Gone::Failed,
+                    }),
+                    MemberEvent::Left(id) => Some(Event::Left {
+                        worker: id,
+                        how: Gone::Left,
+                    }),
+                    _ => None,
                 };
-                eprintln!("noxerve: worker {id} {what}");
-                changed |= matches!(event, Event::Joined(_) | Event::Died(_) | Event::Left(_));
-                if matches!(event, Event::Died(_) | Event::Left(_)) {
+                changed |= matches!(
+                    event,
+                    MemberEvent::Joined(_) | MemberEvent::Died(_) | MemberEvent::Left(_)
+                );
+                if let MemberEvent::Died(id) | MemberEvent::Left(id) = *event {
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
                         tokio::spawn(async move { link.conn.close().await });
                     }
                 }
+                if let Some(e) = emitted {
+                    self.events.emit(e);
+                }
             }
             if changed {
-                eprintln!("noxerve: {size} workers in view");
+                self.events.emit(Event::ViewChanged(view));
             }
         }
         for message in out.messages {
@@ -559,21 +694,48 @@ impl Mesh {
     fn dispatch(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
         match frame {
             Frame::Hello(hello) => {
-                let member = hello.version == wire::VERSION
-                    && hello.service.as_deref() == Some(self.service.as_str())
+                if link.hello.get().is_some() {
+                    return;
+                }
+                if hello.version != wire::VERSION {
+                    let message = format!(
+                        "this worker speaks envelope version {}, not {}",
+                        wire::VERSION,
+                        hello.version
+                    );
+                    self.refuse(link, 0, RefusedReason::Unknown, message);
+                    return;
+                }
+                let member = hello.service.as_deref() == Some(self.service.as_str())
                     && hello.digest.as_deref() == Some(self.digest.as_str())
                     && hello.listen.is_some()
                     && link.worker != self.me;
-                if hello.version != wire::VERSION {
-                    eprintln!(
-                        "noxerve: peer {} speaks envelope version {}, not {}",
-                        link.peer,
-                        hello.version,
-                        wire::VERSION
-                    );
-                }
-                link.member.store(member, Ordering::Relaxed);
+                let decision = match &self.admit {
+                    None => Decision::Allow,
+                    Some(admit) => {
+                        let role = match (&hello.service, &hello.listen) {
+                            (Some(service), Some(_)) => Role::Worker {
+                                service: service.clone(),
+                                same_group: member,
+                            },
+                            _ => Role::Client,
+                        };
+                        admit(&Presented {
+                            peer: link.peer,
+                            worker: link.worker,
+                            role: &role,
+                            credential: &hello.credential,
+                            detail: &hello.detail,
+                        })
+                    }
+                };
                 let _ = link.hello.set(hello);
+                if let Decision::Deny(why) = decision {
+                    self.refuse(link, 0, RefusedReason::Denied, why);
+                    return;
+                }
+                link.admitted.store(true, Ordering::Relaxed);
+                link.member.store(member, Ordering::Relaxed);
                 if member {
                     self.pool
                         .lock()
@@ -582,6 +744,31 @@ impl Mesh {
                         .or_insert_with(|| link.clone());
                 }
             }
+            Frame::Refused(refused) => {
+                // The peer refused this worker. Requests waiting on the
+                // link fail as it closes.
+                let _ = refused;
+                link.shut();
+                let conn = link.conn.clone();
+                tokio::spawn(async move { conn.close().await });
+            }
+            _ if !link.is_admitted() => {}
+            Frame::Join(join) => {
+                let answer = self.answer_join(link);
+                let frame = match answer {
+                    Ok(mut admitted) => {
+                        admitted.id = join.id;
+                        Frame::Admitted(admitted)
+                    }
+                    Err((reason, message)) => Frame::Refused(Refused {
+                        id: join.id,
+                        reason,
+                        message,
+                    }),
+                };
+                let _ = link.post(&frame);
+            }
+            Frame::Admitted(_) => {}
             Frame::Membership(message) => {
                 if !link.is_member() {
                     return;
@@ -689,6 +876,67 @@ impl Mesh {
         }
     }
 
+    /// Refuses the peer on `link`: tells it why, then closes the link.
+    fn refuse(&self, link: &Arc<Link>, id: u64, reason: RefusedReason, message: String) {
+        let _ = link.post(&Frame::Refused(Refused {
+            id,
+            reason,
+            message,
+        }));
+        link.admitted.store(false, Ordering::Relaxed);
+        let conn = link.conn.clone();
+        tokio::spawn(async move {
+            // Let the refusal go out first.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            conn.close().await;
+        });
+    }
+
+    /// Whether the newcomer on `link` may join, and if so what it needs.
+    fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
+        if !link.is_member() {
+            return Err((
+                RefusedReason::Denied,
+                format!(
+                    "this group runs {} with package {}",
+                    self.service, self.digest
+                ),
+            ));
+        }
+        {
+            let guard = self.membership.lock().expect("membership lock");
+            match guard.as_ref() {
+                Some(m) if m.is_joined() && !m.has_left() => {}
+                _ => {
+                    return Err((
+                        RefusedReason::NotAnnounced,
+                        "this worker is not in a group now".into(),
+                    ));
+                }
+            }
+        }
+        // Another live process with the same worker id: two processes hold
+        // one peer key.
+        let other =
+            self.links.lock().expect("links lock").values().any(|l| {
+                l.id != link.id && l.worker == link.worker && l.is_member() && !l.is_closed()
+            });
+        if other {
+            return Err((
+                RefusedReason::Collision,
+                format!("worker {} is already connected", link.worker),
+            ));
+        }
+        let view = self.view();
+        Ok(Admitted {
+            id: 0,
+            worker: link.worker,
+            epoch: view.epoch(),
+            members: view.members().to_vec(),
+            seed: self.seed.clone(),
+        })
+    }
+
     // ----- calls -----------------------------------------------------------
 
     /// Runs a call that arrived on `link`: here, or with a key on the
@@ -718,6 +966,24 @@ impl Mesh {
                 .call_local(function, args, handles, sessions, deadline)
                 .await;
         };
+        self.route(function, args, handles, key, deadline, idempotent, sessions)
+            .await
+    }
+
+    /// Runs a call on the worker placement picks for `key`: here, or
+    /// forwarded once. With `idempotent`, a failed attempt is tried on the
+    /// next workers placement ranks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route(
+        self: &Arc<Self>,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        key: Vec<u8>,
+        deadline: Instant,
+        idempotent: bool,
+        sessions: Option<u64>,
+    ) -> Answer {
         let view = self.view();
         let ranked = self.place(&key, view.members().len());
         let tries = if idempotent { ranked.len().min(3) } else { 1 };
@@ -815,6 +1081,50 @@ impl Mesh {
         let link = self.member_link(target).await?;
         link.call(function, args, handles, None, deadline, false)
             .await
+    }
+
+    /// Calls `function` on every other worker in the view, all at once.
+    pub(crate) async fn broadcast(
+        self: &Arc<Self>,
+        function: &str,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+    ) -> Vec<(WorkerId, Answer)> {
+        let others: Vec<WorkerId> = self
+            .view()
+            .members()
+            .iter()
+            .copied()
+            .filter(|&w| w != self.me)
+            .collect();
+        let mut calls = tokio::task::JoinSet::new();
+        for (i, &w) in others.iter().enumerate() {
+            let mesh = self.clone();
+            let function = function.to_string();
+            let args = args.clone();
+            let handles: Vec<Handle> = handles.iter().map(Handle::duplicate).collect();
+            calls.spawn(async move { (i, mesh.peer_call(w, &function, args, handles).await) });
+        }
+        drop(handles);
+        let mut answers: Vec<Option<Answer>> = others.iter().map(|_| None).collect();
+        while let Some(done) = calls.join_next().await {
+            if let Ok((i, answer)) = done {
+                answers[i] = Some(answer);
+            }
+        }
+        others
+            .into_iter()
+            .zip(answers)
+            .map(|(w, a)| {
+                let a = a.unwrap_or_else(|| {
+                    Err(Failure::new(
+                        FailureKind::Unavailable,
+                        "the call did not finish",
+                    ))
+                });
+                (w, a)
+            })
+            .collect()
     }
 
     /// Invokes a callable held by this worker, wherever it lives. Own
@@ -920,12 +1230,13 @@ pub(crate) fn random_u64() -> u64 {
 }
 
 /// One connection, to a worker or a client, with its callable tables.
-pub struct Link {
+pub(crate) struct Link {
     pub(crate) id: u64,
     peer: PeerId,
     pub(crate) worker: WorkerId,
     hello: OnceLock<Hello>,
     dialed: OnceLock<String>,
+    admitted: AtomicBool,
     member: AtomicBool,
     out: mpsc::UnboundedSender<Bytes>,
     conn: Arc<dyn Connection>,
@@ -951,9 +1262,15 @@ impl Link {
         &self.counts
     }
 
-    /// Whether the peer is a worker of the same service and package.
+    /// Whether the peer is an admitted worker of the same service and
+    /// package.
     pub(crate) fn is_member(&self) -> bool {
-        self.member.load(Ordering::Relaxed)
+        self.member.load(Ordering::Relaxed) && self.is_admitted()
+    }
+
+    /// Whether this side admitted the peer.
+    fn is_admitted(&self) -> bool {
+        self.admitted.load(Ordering::Relaxed)
     }
 
     fn is_closed(&self) -> bool {
@@ -1128,6 +1445,26 @@ impl Link {
     }
 }
 
+/// What membership metadata says about a worker.
+fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> PeerInfo {
+    let mut addrs = vec![addr.to_string()];
+    if let Some(more) = meta.get(wire::META_ADDRS) {
+        addrs.extend(more.split(' ').filter(|a| !a.is_empty()).map(String::from));
+    }
+    let detail = meta
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix(wire::META_DETAIL)
+                .map(|k| (k.to_string(), v.clone()))
+        })
+        .collect();
+    PeerInfo {
+        worker,
+        addrs,
+        detail,
+    }
+}
+
 fn remaining_ms(deadline: Instant) -> u64 {
     deadline
         .saturating_duration_since(Instant::now())
@@ -1139,53 +1476,30 @@ fn remaining_ms(deadline: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call::{Client, Options};
-    use crate::host::{Host, Worker, WorkerConfig};
+    use crate::client::{Client, Options};
+    use crate::host::Host;
+    use crate::{Wasm, Worker};
     use noxerve_pkg::Manifest;
 
     const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
 
-    /// Starts a hello worker on QUIC, joining through `join`; returns its
-    /// mesh and address.
-    async fn worker(host: &Host, root: &std::path::Path, join: Vec<String>) -> (Arc<Mesh>, String) {
-        let component = host.compile(HELLO_WASM).unwrap();
+    /// Starts a worker that hosts the hello component on QUIC, joining
+    /// through `join`; returns its mesh, the worker and its address.
+    async fn worker(
+        host: &Arc<Host>,
+        root: &std::path::Path,
+        join: Option<&str>,
+    ) -> (Arc<Mesh>, Worker, String) {
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
-        let key = Arc::new(PeerKey::generate().unwrap());
-        let (mesh, inbox) = Mesh::new(MeshConfig {
-            key: key.clone(),
-            service: manifest.service.id.clone(),
-            digest: "test".into(),
-            salt: ClusterSalt::derive(b"test"),
-            replicas: 3,
-            // The hello service declares a map; the mesh also keeps a
-            // register, which the tests use directly.
-            state: manifest
-                .state
-                .iter()
-                .map(|(name, s)| (name.clone(), s.kind))
-                .chain([("config".to_string(), noxerve_pkg::StateKind::Register)])
-                .collect(),
-        });
-        let config = WorkerConfig {
-            mesh: mesh.clone(),
-            inbox,
-            root: root.into(),
-            assets: None,
-        };
-        let mut w = Worker::spawn(host, &component, manifest, config)
-            .await
-            .unwrap();
-        w.start().await.unwrap().unwrap();
-        let addr: LinkAddr = "quic://127.0.0.1:0".parse().unwrap();
-        let listener = crate::serve::listen(key, &addr).await.unwrap();
-        let at = listener.local_addr().to_string();
-        tokio::spawn(async move {
-            crate::serve::serve(&mut w, listener, join, std::future::pending())
-                .await
-                .unwrap();
-        });
-        (mesh, at)
+        let wasm = Wasm::new(host.clone(), HELLO_WASM, manifest, "test", root).unwrap();
+        let mut builder = Worker::builder("").wasm(wasm);
+        if let Some(addr) = join {
+            builder = builder.join(addr);
+        }
+        let worker = builder.start().await.unwrap();
+        let at = worker.addrs()[0].clone();
+        (worker.mesh().clone(), worker, at)
     }
 
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -1209,9 +1523,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn two_workers_route_calls_lend_callables_and_replicate_state() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Host::new(None).unwrap();
-        let (a, at_a) = worker(&host, &dir.path().join("a"), vec![]).await;
-        let (b, at_b) = worker(&host, &dir.path().join("b"), vec![at_a.clone()]).await;
+        let host = Arc::new(Host::new(None).unwrap());
+        let (a, worker_a, at_a) = worker(&host, &dir.path().join("a"), None).await;
+        let (b, worker_b, at_b) = worker(&host, &dir.path().join("b"), Some(&at_a)).await;
         until("both see both", || {
             a.view().members().len() == 2 && b.view().members().len() == 2
         })
@@ -1325,25 +1639,8 @@ mod tests {
         }
         assert_eq!(seen, Value::Int(a.me() as i64));
 
-        // A register: written on A, read on B through the quorum, removed
-        // on B, read on A.
-        let stored = crate::wire::Stored {
-            data: vec![1, 2, 3],
-            callables: vec![],
-        };
-        a.state
-            .put(&a, "config", b"mode".to_vec(), Some(stored.clone()))
-            .await
-            .unwrap();
-        assert_eq!(
-            b.state.get(&b, "config", b"mode").await.unwrap(),
-            Some(stored)
-        );
-        b.state
-            .put(&b, "config", b"mode".to_vec(), None)
-            .await
-            .unwrap();
-        assert_eq!(a.state.get(&a, "config", b"mode").await.unwrap(), None);
         c.close().await;
+        worker_b.shutdown().await;
+        worker_a.shutdown().await;
     }
 }

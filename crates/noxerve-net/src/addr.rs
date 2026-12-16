@@ -21,7 +21,7 @@ use crate::LinkError;
 ///   node, set up over a Unix domain socket at the absolute path `/path`.
 ///
 /// `Display` writes the same form back, so an address survives a round trip
-/// through a settings file.
+/// through text, such as a program's arguments.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LinkAddr {

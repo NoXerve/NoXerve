@@ -1,6 +1,6 @@
 [package]
-name = "noxerve-cli"
-description = "The noxerve command-line tool"
+name = "cargo-nox"
+description = "Build tools for NoXerve services: cargo nox pack, inspect and place"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,18 +11,13 @@ authors.workspace = true
 workspace = true
 
 [[bin]]
-name = "noxerve"
+name = "cargo-nox"
 path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-noxerve-datatype = { workspace = true, features = ["json"] }
-noxerve-net.workspace = true
 noxerve-pkg.workspace = true
 noxerve-placement.workspace = true
-noxerve-runtime.workspace = true
-serde_json = "1.0.157"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
 [dev-dependencies]
 tempfile = "3"

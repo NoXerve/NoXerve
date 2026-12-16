@@ -1,6 +1,8 @@
 # The Rust SDK
 
-The `noxerve-sdk` crate is what a service written in Rust builds on. Services import it as `noxerve`. It runs on the guest side, inside the worker's WebAssembly component, and builds for `wasm32-wasip2`.
+The `noxerve-sdk` crate is what a service written in Rust builds on. Services import it as `noxerve`. It runs on the guest side, inside the worker's WebAssembly component, and builds for `wasm32-wasip2`. A host, a program that embeds the runtime library (`noxerve-runtime`), runs the component.
+
+This SDK is for services shipped as WebAssembly packages. A program written in Rust can also be a worker natively, with no WebAssembly: it embeds the runtime library and registers its functions directly. See [architecture.md](architecture.md#the-runtime-library).
 
 A service author writes two things: the service's API, as a WIT interface, and plain Rust that implements it. The SDK generates the bindings, implements the platform exports every service needs, and wraps the platform imports in small helpers.
 
@@ -87,12 +89,12 @@ impl Guest for Notes {
 }
 ```
 
-Build the component and pack it:
+Build the component and pack it with `cargo nox` (install it once with `cargo install --path crates/cargo-nox` from the NoXerve repository):
 
 ```sh
 cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/notes.wasm service.wasm
-noxerve pack . -o dist
+cargo nox pack . -o dist
 ```
 
 [`examples/hello`](../examples/hello) is a longer example, with a session and a callable.
@@ -134,7 +136,7 @@ Both methods default to doing nothing, so `impl noxerve::Service for Hello {}` i
 
 ### Callables
 
-A callable is a closure of this worker that anyone can hold, pass on, store in replicated state and call later. The node routes every call back to this worker. Here it reaches `callables.invoke`, which runs the closure registered under the handle's local id.
+A callable is a closure of this worker that anyone can hold, pass on, store in replicated state and call later. The runtime library routes every call back to this worker. Here it reaches `callables.invoke`, which runs the closure registered under the handle's local id.
 
 | Function | What it does |
 |---|---|
@@ -157,7 +159,7 @@ fn greeter() -> noxerve::Callable {
 
 A closure may register more callables. A callable lives only as long as the worker that created it.
 
-Call a handle with `callables::call` rather than `callable.call`. A worker may hold a handle to one of its own callables, for instance one read back from state. The node cannot run that call, because a component cannot be entered again while it is running: it answers that the callable is the worker's own, and `callables::call` runs the closure in place. Such a call cannot pass callables in its arguments.
+Call a handle with `callables::call` rather than `callable.call`. A worker may hold a handle to one of its own callables, for instance one read back from state. The host cannot run that call, because a component cannot be entered again while it is running: it answers that the callable is the worker's own, and `callables::call` runs the closure in place. Such a call cannot pass callables in its arguments.
 
 ### Values and payloads
 
@@ -196,7 +198,7 @@ Each function returns the fixed path of a space (see [packages.md](packages.md))
 
 ### Logging
 
-`info!`, `warn!`, `error!`, `debug!` and `trace!` take `format!` arguments and write one line through the node's `log` interface:
+`info!`, `warn!`, `error!`, `debug!` and `trace!` take `format!` arguments and write one line through the platform's `log` interface:
 
 ```rust
 noxerve::warn!("{} retries left", n);
@@ -212,7 +214,7 @@ noxerve::warn!("{} retries left", n);
 
 ### Everything else
 
-`noxerve::platform` holds the raw bindings of the platform imports: `types`, `node`, `peer` (calls to other workers of the same service), `state`, `dynamic` (calls by service name) and `log`.
+`noxerve::platform` holds the raw bindings of the platform imports: `types`, `group` (this worker's id, its peers, placement), `peer` (calls to other members of the group), `state`, `dynamic` (calls by service name) and `log`.
 
 ## The service rules
 
@@ -221,7 +223,7 @@ noxerve::warn!("{} retries left", n);
 | Rule | How the SDK helps |
 |---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | `State` and `storage::data()` are the two places to keep data, and both refuse what the manifest does not declare. Memory, sessions and callables last only as long as the worker. |
-| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `pack` compares versions (planned). |
+| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo nox pack` compares versions (planned). |
 | **Idempotent by default.** | Write each function so that running it twice is harmless: `put` a whole value instead of reading, changing and writing it back. The SDK will retry only idempotent calls (planned). |
 | **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
 | **Deadlines on every call.** | Planned: a default deadline on every call made through the SDK. |
@@ -231,6 +233,6 @@ noxerve::warn!("{} retries left", n);
 
 ## How the SDK is built
 
-- `crates/noxerve-sdk` (the library `noxerve`) and `crates/noxerve-sdk/macros` (`noxerve-sdk-macros`) form a workspace of their own. They are not members of the host workspace, because the SDK only means something inside a component. Their unit tests also run on the host: `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --workspace`.
-- The SDK reads the platform WIT from `wit/` at the repository root, the same file the runtime is built from, so the two cannot drift apart.
-- `make testdata` rebuilds `examples/hello` with the SDK and refreshes the component that the runtime's tests run.
+- `crates/noxerve-sdk` (the library `noxerve`) and `crates/noxerve-sdk/macros` (`noxerve-sdk-macros`) form a workspace of their own. They are not members of the main workspace, because the SDK only means something inside a component. Their unit tests also run natively: `cargo test --manifest-path crates/noxerve-sdk/Cargo.toml --workspace`.
+- The SDK reads the platform WIT from `wit/` at the repository root, the same file the runtime library is built from, so the two cannot drift apart.
+- `make testdata` rebuilds `examples/hello` with the SDK and refreshes the component that the runtime library's tests run.

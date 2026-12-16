@@ -11,7 +11,7 @@
 //!
 //! Every replica is a plain state machine that takes messages and returns
 //! messages. Nothing here opens a socket, spawns a task or reads a clock;
-//! the runtime carries the messages and owns the timers.
+//! the runtime library carries the messages and owns the timers.
 //!
 //! The building blocks shared by the quorum rungs live at the top level: a
 //! [`Stamp`] (epoch, sequence) orders writes and fences clients working from

@@ -1,0 +1,111 @@
+//! `host-wasm`: an example program that embeds the NoXerve runtime library
+//! and hosts one WebAssembly worker of a `.nox` package, as a service
+//! manager's daemon does for the services it places, in miniature.
+//!
+//! ```text
+//! host-wasm dist/org.noxerve.example.hello-0.1.0.nox --data /tmp/h1
+//! host-wasm dist/org.noxerve.example.hello-0.1.0.nox --data /tmp/h2 --join quic://127.0.0.1:<port>
+//! host-wasm dist/org.noxerve.example.hello-0.1.0.nox --data /tmp/h3 --join quic://127.0.0.1:<port>
+//! ```
+//!
+//! Each process installs the package into its data directory, keeps the
+//! worker's peer key there, hosts the component, and prints the join and
+//! leave events it sees. Three such processes form the service's group.
+//! A process leaves the group when its standard input closes, on the line
+//! `quit`, or on Ctrl-C.
+//!
+//! This is an example of the embedding API, not a tool to run services.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::Parser;
+use noxerve_runtime::host::Host;
+use noxerve_runtime::packages::PackageStore;
+use noxerve_runtime::{Event, Gone, Wasm, Worker, WorkerChoice, worker_home};
+use tokio::io::AsyncBufReadExt;
+
+#[derive(Parser)]
+#[command(about = "Example: host one WebAssembly worker of a package")]
+struct Args {
+    /// The .nox package.
+    package: PathBuf,
+    /// Where to keep the installed package, the worker's peer key and its
+    /// files.
+    #[arg(long, default_value = "host-data")]
+    data: PathBuf,
+    /// Where to listen.
+    #[arg(long, default_value = "quic://127.0.0.1:0")]
+    listen: String,
+    /// Join the service's group through the worker at this address.
+    #[arg(long)]
+    join: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run(Args::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let (installed, _) = PackageStore::new(&args.data).install(&args.package)?;
+    let service = installed.manifest.service.id.clone();
+    let home = worker_home(&args.data, &service, WorkerChoice::Any)?;
+    let host = Arc::new(Host::new(Some(&args.data.join("compiled")))?);
+    let wasm = Wasm::installed(host, &installed, &home.dir)?;
+
+    let mut builder = Worker::builder(&service)
+        .key(home.key)
+        .listen(&args.listen)
+        .on_event(|event| match event {
+            Event::Joined(peer) => println!("event: joined {}", peer.worker),
+            Event::Updated(peer) => println!("event: updated {}", peer.worker),
+            Event::Left { worker, how } => match how {
+                Gone::Left => println!("event: left {worker}"),
+                Gone::Failed => println!("event: failed {worker}"),
+            },
+            Event::ViewChanged(view) => {
+                println!("event: {} worker(s) in view", view.members().len());
+            }
+            Event::Fault(e) => println!("event: fault {e}"),
+        })
+        .wasm(wasm);
+    if let Some(addr) = &args.join {
+        builder = builder.join(addr);
+    }
+    let worker = builder.start().await?;
+    let m = &installed.manifest.service;
+    println!(
+        "service: {} {} (blake3:{})",
+        m.id, m.version, installed.digest
+    );
+    println!("worker: {}", worker.id());
+    println!("listen: {}", worker.addrs()[0]);
+
+    wait_for_quit().await;
+    worker.shutdown().await;
+    println!("left the group");
+    Ok(())
+}
+
+/// Completes when standard input closes or says `quit`, or on Ctrl-C.
+async fn wait_for_quit() {
+    let stdin = async {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim() == "quit" {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = stdin => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}

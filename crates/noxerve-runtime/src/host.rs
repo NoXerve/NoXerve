@@ -1,7 +1,7 @@
 //! Hosting one worker: the wasmtime engine, the platform imports
 //! (`noxerve:platform`), and dynamic calls into the worker's own exports.
 //!
-//! Each worker is its own process, so a [`Worker`] owns its whole wasmtime
+//! Each worker is its own process, so a [`Hosted`] owns its whole wasmtime
 //! store. Several workers never share a process. The platform imports
 //! reach other workers through the worker's [`Mesh`].
 
@@ -45,22 +45,22 @@ mod bindings {
 }
 
 use bindings::noxerve::platform::types::{Error as WitError, Payload as WitPayload};
-use bindings::noxerve::platform::{dynamic, log, node, peer, state, types};
+use bindings::noxerve::platform::{dynamic, group, log, peer, state, types};
 
 pub use bindings::noxerve::platform::types::Error as CallError;
 
 /// How often the engine's epoch advances. A running worker yields to the
-/// node's other tasks at every tick.
+/// process's other tasks at every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
-/// How the node answers a worker that calls one of its own callables
+/// How the host answers a worker that calls one of its own callables
 /// through `callable.call`: the error `invalid("own-callable:<local-id>")`.
 ///
-/// The node cannot run the call itself, because a component cannot be
+/// The host cannot run the call itself, because a component cannot be
 /// entered again while it is running. The worker's SDK recognizes this
 /// answer and runs its own closure directly (see the SDK's
-/// `callables::call`). The node gives it only when the arguments hold no
-/// callables, since those were moved to the node with the call.
+/// `callables::call`). The host gives it only when the arguments hold no
+/// callables, since those were moved to the host with the call.
 pub const OWN_CALLABLE: &str = "own-callable:";
 
 /// How a session handle that a client holds is written in values:
@@ -141,7 +141,8 @@ impl From<CallError> for Failure {
     }
 }
 
-/// The engine and the platform imports. One per node process.
+/// The engine and the platform imports. One per process is enough: it
+/// can host any number of components.
 pub struct Host {
     engine: Engine,
     linker: Linker<WorkerState>,
@@ -150,8 +151,8 @@ pub struct Host {
 
 impl Host {
     /// Creates the engine. With `cache_dir`, compiled components are cached
-    /// there, so a node that restarts, or another node of the same service
-    /// on this machine, skips compilation.
+    /// there, so a process that restarts, or another process on the same
+    /// machine, skips compilation.
     pub fn new(cache_dir: Option<&Path>) -> Result<Self, HostError> {
         let mut config = Config::new();
         config.wasm_component_model(true);
@@ -200,7 +201,7 @@ impl Drop for Host {
 }
 
 /// Where a worker runs and what it can reach.
-pub struct WorkerConfig {
+pub(crate) struct HostedConfig {
     /// The worker's mesh: its id, view, links and replicated state.
     pub mesh: Arc<Mesh>,
     /// The jobs the mesh gives the worker, from [`Mesh::new`].
@@ -213,7 +214,7 @@ pub struct WorkerConfig {
 }
 
 /// The per-worker data the platform imports work on.
-pub struct WorkerState {
+pub(crate) struct WorkerState {
     wasi: WasiCtx,
     table: ResourceTable,
     limits: StoreLimits,
@@ -312,7 +313,7 @@ impl types::HostCallable for WorkerState {
                 format!("{OWN_CALLABLE}{}", name.local_id)
             } else {
                 "this callable belongs to the calling worker, which cannot pass it \
-                 callables through the node; call the function directly"
+                 callables through the host; call the function directly"
                     .into()
             })));
         }
@@ -326,7 +327,7 @@ impl types::HostCallable for WorkerState {
     }
 }
 
-impl node::Host for WorkerState {
+impl group::Host for WorkerState {
     async fn my_id(&mut self) -> wasmtime::Result<WorkerId> {
         Ok(self.me)
     }
@@ -396,30 +397,9 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
-        // Every member directly, all at once.
-        let mut calls = tokio::task::JoinSet::new();
-        for (i, &w) in others.iter().enumerate() {
-            let mesh = self.mesh.clone();
-            let function = function.clone();
-            let args = args.clone();
-            let handles: Vec<Handle> = handles.iter().map(Handle::duplicate).collect();
-            calls.spawn(async move { (i, mesh.peer_call(w, &function, args, handles).await) });
-        }
-        drop(handles);
-        let mut answers: Vec<Option<Answer>> = others.iter().map(|_| None).collect();
-        while let Some(done) = calls.join_next().await {
-            if let Ok((i, answer)) = done {
-                answers[i] = Some(answer);
-            }
-        }
-        let mut out = Vec::with_capacity(others.len());
-        for (w, answer) in others.into_iter().zip(answers) {
-            let answer = answer.unwrap_or_else(|| {
-                Err(Failure::new(
-                    FailureKind::Unavailable,
-                    "the call did not finish",
-                ))
-            });
+        let answers = self.mesh.broadcast(&function, args, handles).await;
+        let mut out = Vec::with_capacity(answers.len());
+        for (w, answer) in answers {
             out.push((w, self.answer(answer)?));
         }
         Ok(out)
@@ -586,7 +566,7 @@ pub struct Reply {
 }
 
 /// One running worker.
-pub struct Worker {
+pub(crate) struct Hosted {
     store: Store<WorkerState>,
     instance: Instance,
     bindings: bindings::ServiceWorker,
@@ -595,7 +575,7 @@ pub struct Worker {
     mesh: Arc<Mesh>,
     inbox: mpsc::UnboundedReceiver<Job>,
     backlog: VecDeque<Job>,
-    /// How many references the runtime holds to each of this worker's
+    /// How many references the runtime library holds to each of this worker's
     /// callables, by local id.
     counts: BTreeMap<u64, i64>,
     /// Sessions that clients hold, by connection, then by number.
@@ -603,7 +583,7 @@ pub struct Worker {
     next_session: u64,
 }
 
-impl Worker {
+impl Hosted {
     /// Instantiates `component` as the worker described by `config`, with
     /// only what `manifest` grants: its declared storage spaces, its state
     /// objects and its memory limit. `lifecycle.start` is not called yet.
@@ -611,7 +591,7 @@ impl Worker {
         host: &Host,
         component: &Component,
         manifest: Manifest,
-        config: WorkerConfig,
+        config: HostedConfig,
     ) -> Result<Self, HostError> {
         let wasi = sandbox(&manifest.storage, &config.root, config.assets.as_deref())?;
         let limits = StoreLimitsBuilder::new()
@@ -652,18 +632,15 @@ impl Worker {
     }
 
     /// This worker's id.
+    #[cfg(test)]
     pub fn id(&self) -> WorkerId {
         self.store.data().me
     }
 
     /// The worker's mesh.
+    #[cfg(test)]
     pub fn mesh(&self) -> &Arc<Mesh> {
         &self.mesh
-    }
-
-    /// The manifest this worker runs under.
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
     }
 
     /// Calls `lifecycle.start`.
@@ -732,8 +709,9 @@ impl Worker {
         Ok(())
     }
 
-    /// Applies the references the runtime took or gave back, without
+    /// Applies the references the runtime library took or gave back, without
     /// waiting, and keeps other jobs for later.
+    #[cfg(test)]
     pub async fn settle(&mut self) -> Result<(), HostError> {
         while let Ok(job) = self.inbox.try_recv() {
             match job {
@@ -759,6 +737,7 @@ impl Worker {
 
     /// Invokes one of this worker's callables, as if a holder of the
     /// handle had called it.
+    #[cfg(test)]
     pub async fn invoke(
         &mut self,
         local_id: u64,
@@ -770,7 +749,7 @@ impl Worker {
             .map(|r| r.value))
     }
 
-    /// [`Worker::invoke`], with the callables `args` refers to.
+    /// [`Hosted::invoke`], with the callables `args` refers to.
     pub async fn invoke_with(
         &mut self,
         local_id: u64,
@@ -819,6 +798,7 @@ impl Worker {
     /// `function` is `interface.function`, where `interface` is either the
     /// short name (`greet`) or the full name (`example:hello/greet@0.1.0`)
     /// of one of the interfaces the manifest declares under `[interfaces]`.
+    #[cfg(test)]
     pub async fn call(&mut self, function: &str, args: &[Val]) -> Result<Vec<Val>, HostError> {
         let func = self.func(function)?;
         let mut results = vec![Val::Bool(false); func.ty(&self.store).results().len()];
@@ -834,12 +814,13 @@ impl Worker {
     /// Callables in the result become [`Value::Callable`] entries of the
     /// reply. Other handles, such as sessions, cannot be returned this way:
     /// the worker drops them and the call fails with [`HostError::Types`].
+    #[cfg(test)]
     pub async fn call_value(&mut self, function: &str, args: &[Value]) -> Result<Reply, HostError> {
         self.call_with(function, args.to_vec(), Vec::new(), None)
             .await
     }
 
-    /// [`Worker::call_value`], with the callables the arguments refer to
+    /// [`Hosted::call_value`], with the callables the arguments refer to
     /// (for parameters of type `callable`). With `sessions`, the number of
     /// a client's connection, sessions in the result are kept for that
     /// connection and written `session:<n>`, and arguments may name them.
@@ -1013,8 +994,8 @@ impl Worker {
         Ok(())
     }
 
-    /// Reads a callable handle that a call returned. The runtime holds it
-    /// from now on; dropping it gives it back (see [`Worker::release`]).
+    /// Reads a callable handle that a call returned. The runtime library holds it
+    /// from now on; dropping it gives it back (see [`Hosted::release`]).
     pub fn callable(&mut self, value: Val) -> Result<Handle, HostError> {
         let Val::Resource(any) = value else {
             return Err(HostError::Wasm(wasmtime::format_err!(
@@ -1031,14 +1012,15 @@ impl Worker {
         Ok(handle.counted(self.mesh.counts()))
     }
 
-    /// Gives back a handle that [`Worker::callable`] took. Once the runtime
+    /// Gives back a handle that [`Hosted::callable`] took. Once the runtime library
     /// holds no reference to one of this worker's callables, the worker's
     /// `callables.drop` frees it.
     ///
-    /// The runtime counts the handles it holds: those it took from the
+    /// The runtime library counts the handles it holds: those it took from the
     /// worker, those in export tables of its connections, and those it gave
     /// the worker back. Handles the worker made itself and kept are not
     /// counted.
+    #[cfg(test)]
     pub async fn release(&mut self, callable: Handle) -> Result<(), HostError> {
         drop(callable);
         self.settle().await
@@ -1046,6 +1028,7 @@ impl Worker {
 
     /// Drops a resource handle (a session, for instance) that a call
     /// returned, which tells the worker that its holder is gone.
+    #[cfg(test)]
     pub async fn drop_handle(&mut self, value: Val) -> Result<(), HostError> {
         if let Val::Resource(any) = value {
             any.resource_drop_async(&mut self.store).await?;
@@ -1119,14 +1102,13 @@ fn sandbox(storage: &Storage, root: &Path, assets: Option<&Path>) -> Result<Wasi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::MeshConfig;
+    use crate::mesh::{Events, MeshConfig};
     use noxerve_net::PeerKey;
-    use noxerve_placement::ClusterSalt;
 
     const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
 
-    async fn hello(root: &Path) -> Worker {
+    async fn hello(root: &Path) -> Hosted {
         let host = Host::new(None).unwrap();
         let component = host.compile(HELLO_WASM).unwrap();
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
@@ -1134,21 +1116,28 @@ mod tests {
             key: Arc::new(PeerKey::generate().unwrap()),
             service: manifest.service.id.clone(),
             digest: "test".into(),
-            salt: ClusterSalt::derive(b"test"),
+            seed: b"test".to_vec(),
             replicas: 3,
             state: manifest
                 .state
                 .iter()
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
+            credential: Vec::new(),
+            detail: Default::default(),
+            admit: None,
+            events: Events {
+                channel: tokio::sync::broadcast::channel(16).0,
+                callback: None,
+            },
         });
-        let config = WorkerConfig {
+        let config = HostedConfig {
             mesh,
             inbox,
             root: root.into(),
             assets: None,
         };
-        Worker::spawn(&host, &component, manifest, config)
+        Hosted::spawn(&host, &component, manifest, config)
             .await
             .unwrap()
     }
@@ -1371,7 +1360,7 @@ mod tests {
             callables: vec![],
         };
 
-        // The worker calls a handle to its own callable 5: the node cannot
+        // The worker calls a handle to its own callable 5: the host cannot
         // enter the worker again, so it tells the SDK to run it.
         let own = types::HostCallable::new(state, 5).await.unwrap();
         let answer = types::HostCallable::call(state, own, empty())
@@ -1383,7 +1372,7 @@ mod tests {
         );
 
         // With callables in the arguments, it refuses: they went to the
-        // node with the call.
+        // host with the call.
         let own = types::HostCallable::new(state, 5).await.unwrap();
         let arg = types::HostCallable::new(state, 6).await.unwrap();
         let mut args = empty();

@@ -1,6 +1,6 @@
-//! Links between NoXerve runtimes: how one worker sends a frame to another.
+//! Links between NoXerve workers and clients: how one sends a frame to another.
 //!
-//! The runtime's core assumes only one thing about the network: it can send
+//! The runtime library assumes only one thing about the network: it can send
 //! a bounded byte frame to a neighbour and receive frames back. Every way of
 //! doing that is a **link driver**, which implements [`Link`] and declares
 //! what it provides in [`LinkProperties`]. See `docs/platform.md`.
@@ -48,7 +48,7 @@ pub use unix::UnixLink;
 /// The default largest frame a driver accepts: 1 MiB.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 1 << 20;
 
-/// What a link driver provides. The core adds only what is missing.
+/// What a link driver provides. The runtime library adds only what is missing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkProperties {
     /// Frames are not lost while the connection is up.
