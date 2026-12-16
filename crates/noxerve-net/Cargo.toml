@@ -3,6 +3,7 @@ name = "noxerve-net"
 description = "Links between NoXerve workers and clients: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -22,6 +23,7 @@ noxerve-placement.workspace = true
 async-trait = "0.1"
 blake3 = "1"
 bytes = "1"
+ed25519-dalek = "3"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 pem = "3"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

@@ -6,8 +6,16 @@
 <p align="center"><b>NoXerve: a self-organizing service system for clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
-<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b><br/>
-<sub><a href="docs/concepts.md#what-the-properties-mean">What each property guarantees, and when</a></sub></p>
+<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b></p>
+
+<p align="center">
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"/></a>
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/fuzz.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/fuzz.yml/badge.svg?branch=master" alt="Fuzz"/></a>
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/protocol.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/protocol.yml/badge.svg?branch=master" alt="Protocol checks"/></a>
+  <a href="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml?query=branch%3Amaster+event%3Apush"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FNoXerve%2FNoXerve%2Fbadge-data%2Fcoverage.json" alt="Coverage"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"/></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/MSRV-1.97-blue?logo=rust" alt="Minimum supported Rust: 1.97"/></a>
+</p>
 
 ---
 

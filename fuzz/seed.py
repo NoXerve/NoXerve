@@ -54,6 +54,8 @@ def unix_handshake():
     # Raw: the vectors' messages, to either side.
     write("unix_handshake", bytes([2]) + bytes.fromhex(m["1_connecting_hello"] + m["3_connecting_signature"]))
     write("unix_handshake", bytes([3]) + bytes.fromhex(m["2_accepting_hello"] + m["4_status"]))
+    # Raw: message 2 under a key of small order, which must never complete.
+    write("unix_handshake", bytes([3 | 4 | 32]) + bytes.fromhex(unix["small_order_key"]["2_accepting_hello"] + "00"))
     # An honest peer with the vectors' key, both sides admitting.
     for flags in (4, 5, 4 | 1 | 8 | 32, 1 | 4 | 32):
         write("unix_handshake", bytes([flags, 0xff, 0xff, 0]) + seed)

@@ -40,6 +40,8 @@ A **node** is a machine. A **worker** is one running instance of a service, in i
 
 A worker's peer key is an Ed25519 key pair (RFC 8032). Each worker process MUST have its own peer key. The public key is the 32-byte encoding of RFC 8032, section 5.1.5.
 
+A verifier MUST verify the Ed25519 signatures that this specification has it check itself, by peer keys and by the keys of section 8, by these **strict rules**: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation. A key of small order belongs to no one: with `R` of small order and `S = 0`, the check of RFC 8032 accepts a signature by it for about one message in four, so without these rules anyone could complete a handshake under such a key (vector `net.json`, `unix.small_order_key`). A key that a worker generates is never of small order.
+
 Storing the key is local to a node and not part of the protocol. The reference implementation stores it as a PKCS#8 document (RFC 5958, RFC 8410) in PEM form with the label `PRIVATE KEY`, with file permissions `0600` on Unix; it reads PKCS#8 v1 and v2, PEM or DER.
 
 ### 2.2 Peer ID
@@ -142,7 +144,7 @@ The certificate MUST be self-signed with the worker's peer key:
 
 1. `subjectPublicKeyInfo.algorithm` is id-Ed25519 (OID 1.3.101.112, RFC 8410), and the subject public key is the worker's 32-byte Ed25519 public key;
 2. `signatureAlgorithm` is id-Ed25519;
-3. `signatureValue` is a valid Ed25519 signature over the DER bytes of `tbsCertificate`, made with that same key.
+3. `signatureValue` is a valid Ed25519 signature over the DER bytes of `tbsCertificate`, made with that same key, under the strict rules of section 2.1, which refuse a key of small order.
 
 A verifier MUST check these three conditions, MUST refuse a certificate whose DER encoding has trailing bytes, and MUST NOT check anything else in the certificate: names, validity dates, extensions and key usage are ignored, and there is no certificate authority. The peer's ID is then `BLAKE3(subject public key)` (section 2.2). TLS 1.3's `CertificateVerify` proves that the peer holds the private key.
 
@@ -261,13 +263,13 @@ Each challenge MUST be 32 bytes from a cryptographically secure random source, f
 The connecting side, after reading message 2:
 
 1. MUST check that the header is `"NXU1"`;
-2. MUST verify `sig_A` over `T_A` with `A_pub`;
+2. MUST verify `sig_A` over `T_A` with `A_pub`, by the strict rules of section 2.1;
 3. derives the accepting side's peer ID `BLAKE3(A_pub)`; if it named an expected peer ID, the two MUST be equal;
 4. asks its admission hook about that peer ID.
 
 If any step fails, it MUST close the socket without sending message 3. Otherwise it sends message 3 and reads message 4. A status of `0x00` establishes the connection; `0x01` means it was not admitted; any other value is a protocol error. In both error cases it MUST close the socket.
 
-The accepting side, after reading message 1, MUST check the header and close the socket if it is not `"NXU1"`. After reading message 3, it MUST verify `sig_C` over `T_C` with `C_pub` and close the socket without sending message 4 if the signature is invalid. It then derives `BLAKE3(C_pub)`, asks its admission hook, and sends `0x00` (the connection is established) or `0x01` (followed by closing the socket).
+The accepting side, after reading message 1, MUST check the header and close the socket if it is not `"NXU1"`. After reading message 3, it MUST verify `sig_C` over `T_C` with `C_pub`, by the strict rules of section 2.1, and close the socket without sending message 4 if the signature is invalid. It then derives `BLAKE3(C_pub)`, asks its admission hook, and sends `0x00` (the connection is established) or `0x01` (followed by closing the socket).
 
 The whole handshake MUST complete within a timeout; the reference implementation uses 10 seconds on both sides.
 
@@ -880,7 +882,7 @@ L_S = "noxerve package v1: signature"    (29 bytes)
 
 The label keeps a package signature from being taken for any other signature by the same key, such as a transcript of section 4.3.2 signed with a peer key.
 
-A verifier MUST verify Ed25519 signatures of this section and of section 8.9 by these strict rules: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation.
+A verifier MUST verify Ed25519 signatures of this section and of section 8.9 by the strict rules of section 2.1.
 
 **Why the digest is signed.** The signature covers the digest of the tar stream, not the compressed file, so it holds for every compression of the same contents and every implementation can check it from section 8.2 alone. The signature file names the publisher's whole public key, so a verifier looks the key up instead of trying candidates, and two keys never share a name.
 
@@ -1612,38 +1614,38 @@ The points below describe what the code does today where its behaviour looks acc
 
 1. **Frame size negotiation.** `M` is local and not negotiated (section 3.2). A sender with a larger `M` than its peer breaks the connection by sending a frame the peer refuses.
 2. **Unix link errors.** After an oversized frame, the Unix link stops reading but does not shut the socket down or tell the peer (section 4.3.5). A failed signature check closes the socket without a status byte, so the peer cannot tell why. On refusal the connecting side's error names its own peer ID.
-1. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
-2. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
-3. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
-4. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
-5. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
-6. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
-7. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
-8. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
-9. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
-10. **Publisher scope.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
-11. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts folder entries within the destination, and refuses link, device and every other kind of entry.
-12. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
-13. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
-14. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
-15. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
-16. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
-17. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
-18. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
-19. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
-20. **Trust set distribution.** How the trust set and the policy reach each runtime is not specified (section 14.5): the program that embeds a runtime library sets them. Two workers of a group that hold different epochs disagree about a credential until both have the newer one.
-21. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
-22. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
-23. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
-24. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
-25. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
-26. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
-27. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
-28. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
-29. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
-30. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
-31. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
-32. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
+3. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
+4. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
+5. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
+6. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
+7. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
+8. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
+9. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
+10. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
+11. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
+12. **Publisher scope.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
+13. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts folder entries within the destination, and refuses link, device and every other kind of entry.
+14. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
+15. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
+16. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
+17. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
+18. **Local admission.** Each member decides admission on its own (section 9.7). Members whose decisions differ about one peer cannot all reach it: a member that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the members of a group decide alike.
+19. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
+20. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
+21. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
+22. **Trust set distribution.** How the trust set and the policy reach each runtime is not specified (section 14.5): the program that embeds a runtime library sets them. Two workers of a group that hold different epochs disagree about a credential until both have the newer one.
+23. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
+24. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
+25. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
+26. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
+27. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
+28. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
+29. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
+30. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
+31. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
+32. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
+33. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
+34. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
 
 ## 14. Caller credentials (version 0, provisional)
 
