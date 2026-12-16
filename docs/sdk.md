@@ -355,7 +355,32 @@ noxerve::warn!("{} retries left", n);
 
 ### Everything else
 
-`noxerve::platform` holds the raw bindings of the platform imports `types`, `group` (this worker's id, its peers, placement), `state` and `log`. The raw `peer` and `dynamic` imports are not part of the SDK's API, because their calls carry neither a deadline nor a law: calls to other workers go through [function handles](#calls).
+`noxerve::platform` holds the raw bindings of the platform imports `types`, `group` (this worker's id, its peers, placement), `state` and `log`. The raw `peer` import is not part of the SDK's API, because its calls carry neither a deadline nor a law: calls to other workers go through [function handles](#calls).
+
+### Kernel mode
+
+`noxerve::kernel` holds the bindings of the kernel interfaces, for a service in kernel mode only (see [packages.md](packages.md#kernel-mode)): its world includes `noxerve:platform/kernel-worker@0.1.0`, and its manifest says `mode = "kernel"`. `service!` maps the platform interfaces that the world imports, so the same macro builds both kinds of service.
+
+```rust
+use noxerve::kernel::{dynamic, manage};
+
+// Every service of the deployment, and what one of them exports.
+for s in dynamic::services()? {
+    noxerve::info!("{} {} exports {:?}", s.id, s.version, s.exports);
+}
+let description = dynamic::describe("org.noxerve.example.hello")?.decode()?;
+
+// A call by name: the arguments are a list, one value per parameter.
+let hi = noxerve::Value::Text("hi".into());
+let args = noxerve::Payload::encode(&noxerve::Value::List(vec![hi]))?;
+let returned = dynamic::call("org.noxerve.example.hello", "greet.echo", args)?;
+let echoed = returned.value.decode()?;
+
+// The deployment, through its service manager.
+let deployment = manage::status()?;
+```
+
+These calls are not typed by the callee's laws in the SDK, unlike [function handles](#calls): the host reads the callee's law from its description and sends a call again only when the law allows it, and it ends every call by its own deadline. A session the callee returns comes back as a `dynamic::Session`; dropping it closes the session.
 
 ## What you decide, and what you don't
 
@@ -400,7 +425,7 @@ Exclusive effects need a lease token, which a fenced sink asks for; leases are n
 ## Planned
 
 - **Effect keys.** A `once` function that names an `effect-key` will have each key taken once by the callee's runtime library, which makes caller retries of it safe. Today the key is checked against the function's parameters, and the function is treated as `once`.
-- **Deadlines in the platform interface.** `peer.call`, `peer.broadcast`, callable invocations and dynamic calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
+- **Deadlines in the platform interface.** `peer.call`, `peer.broadcast`, callable invocations and `dynamic` calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
 - **Concurrent calls.** An asynchronous platform interface, so that the calls of a scope run at once, a hedge's second copy goes out while the first is running, and an error in one call of a scope cancels the others.
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.

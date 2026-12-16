@@ -4,6 +4,13 @@
 //! Each worker is its own process, so a [`Hosted`] owns its whole wasmtime
 //! store. Several workers never share a process. The platform imports
 //! reach other workers through the worker's [`Mesh`].
+//!
+//! The host links one of two worlds into a component. Every component gets
+//! the user world, `service-worker`. The kernel world, `kernel-worker`,
+//! adds the kernel interfaces (`dynamic`, `manage`; see [`kernel`]) and is
+//! linked only into a component whose manifest declares kernel mode and
+//! whose host program granted it ([`crate::kernel::Kernel`]). Anywhere else
+//! those imports have no definition, and the component does not start.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -26,26 +33,33 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use crate::callables::{Handle, Route};
 use crate::mesh::{Answer, Mesh};
 use crate::serve::Job;
-use crate::wire::{Failure, FailureKind, Stored};
+use crate::wire::{DROP_SESSION, Failure, FailureKind, Stored};
 
 pub use crate::callables::CallableRef;
 
+mod kernel;
+
+pub use kernel::SessionRef;
+
+/// The bindings of the kernel world, which includes the user world: one
+/// set of types serves both, and the user linker takes only the user
+/// world's interfaces from it.
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit",
-        world: "noxerve:platform/service-worker",
+        world: "noxerve:platform/kernel-worker",
         imports: { default: async | trappable },
         exports: { default: async },
         with: {
             "noxerve:platform/types.callable": crate::callables::Handle,
             "noxerve:platform/state.store": super::StoreRef,
-            "noxerve:platform/dynamic.session": super::SessionRef,
+            "noxerve:platform/dynamic.session": super::kernel::SessionRef,
         },
     });
 }
 
 use bindings::noxerve::platform::types::{Error as WitError, Payload as WitPayload};
-use bindings::noxerve::platform::{dynamic, group, log, peer, state, types};
+use bindings::noxerve::platform::{group, log, peer, state, types};
 
 pub use bindings::noxerve::platform::types::Error as CallError;
 
@@ -73,11 +87,6 @@ pub struct StoreRef {
     name: String,
 }
 
-/// An open `dynamic.session` handle. Not reachable yet: dynamic sessions
-/// need calls to other services.
-#[derive(Debug)]
-pub struct SessionRef;
-
 /// Errors from hosting.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -101,6 +110,11 @@ pub enum HostError {
         /// What does not fit.
         reason: String,
     },
+    /// The component, its manifest and its host program disagree about
+    /// kernel mode: it imports a kernel interface or declares kernel mode
+    /// without the grant, or was granted kernel mode it does not declare.
+    #[error("{0}")]
+    KernelMode(String),
 }
 
 impl HostError {
@@ -109,6 +123,7 @@ impl HostError {
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
             HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
+            HostError::KernelMode(_) => FailureKind::Denied,
             _ => FailureKind::Failed,
         };
         Failure::new(kind, self.to_string())
@@ -145,7 +160,11 @@ impl From<CallError> for Failure {
 /// can host any number of components.
 pub struct Host {
     engine: Engine,
-    linker: Linker<WorkerState>,
+    /// The user world, `service-worker`, for every component.
+    user: Linker<WorkerState>,
+    /// The kernel world, `kernel-worker`, for components granted kernel
+    /// mode only.
+    kernel: Linker<WorkerState>,
     ticking: Arc<AtomicBool>,
 }
 
@@ -165,9 +184,16 @@ impl Host {
         }
         let engine = Engine::new(&config)?;
 
-        let mut linker = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
-        bindings::ServiceWorker::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
+        let mut user = Linker::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_async(&mut user)?;
+        types::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        group::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        peer::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        state::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        log::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        let mut kernel = Linker::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_async(&mut kernel)?;
+        bindings::KernelWorker::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
 
         // Advance the epoch so running guests yield regularly.
         let ticking = Arc::new(AtomicBool::new(true));
@@ -183,7 +209,8 @@ impl Host {
 
         Ok(Self {
             engine,
-            linker,
+            user,
+            kernel,
             ticking,
         })
     }
@@ -211,6 +238,8 @@ pub(crate) struct HostedConfig {
     pub root: PathBuf,
     /// The package's read-only assets, if it has any.
     pub assets: Option<PathBuf>,
+    /// The grant of kernel mode from the host program, if it gave one.
+    pub kernel: Option<crate::kernel::Kernel>,
 }
 
 /// The per-worker data the platform imports work on.
@@ -222,6 +251,8 @@ pub(crate) struct WorkerState {
     service: String,
     mesh: Arc<Mesh>,
     declared: BTreeMap<String, StateKind>,
+    /// What the kernel interfaces keep, in kernel mode only.
+    kernel: Option<kernel::KernelState>,
 }
 
 impl WasiView for WorkerState {
@@ -558,55 +589,6 @@ impl state::HostStore for WorkerState {
     }
 }
 
-fn not_routed(what: &str) -> WitError {
-    WitError::Unavailable(format!(
-        "{what}: calls to other services are not routed yet"
-    ))
-}
-
-impl dynamic::Host for WorkerState {
-    async fn describe(&mut self, service_id: String) -> wasmtime::Result<Result<String, WitError>> {
-        Ok(Err(not_routed(&service_id)))
-    }
-
-    async fn call(
-        &mut self,
-        service_id: String,
-        _function: String,
-        args: WitPayload,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.take_callables(args.callables)?;
-        Ok(Err(not_routed(&service_id)))
-    }
-}
-
-impl dynamic::HostSession for WorkerState {
-    async fn open(
-        &mut self,
-        service_id: String,
-        _resource: String,
-        args: WitPayload,
-    ) -> wasmtime::Result<Result<Resource<SessionRef>, WitError>> {
-        self.take_callables(args.callables)?;
-        Ok(Err(not_routed(&service_id)))
-    }
-
-    async fn call(
-        &mut self,
-        _session: Resource<SessionRef>,
-        method: String,
-        args: WitPayload,
-    ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.take_callables(args.callables)?;
-        Ok(Err(not_routed(&method)))
-    }
-
-    async fn drop(&mut self, session: Resource<SessionRef>) -> wasmtime::Result<()> {
-        self.table.delete(session)?;
-        Ok(())
-    }
-}
-
 impl log::Host for WorkerState {
     async fn write(&mut self, level: log::Level, message: String) -> wasmtime::Result<()> {
         eprintln!("[{level:?}] {}#{}: {message}", self.service, self.me);
@@ -629,7 +611,7 @@ pub struct Reply {
 pub(crate) struct Hosted {
     store: Store<WorkerState>,
     instance: Instance,
-    bindings: bindings::ServiceWorker,
+    bindings: bindings::KernelWorker,
     component: Component,
     manifest: Manifest,
     mesh: Arc<Mesh>,
@@ -653,6 +635,12 @@ impl Hosted {
         manifest: Manifest,
         config: HostedConfig,
     ) -> Result<Self, HostError> {
+        check_mode(&host.engine, component, &manifest, config.kernel.is_some())?;
+        let linker = if config.kernel.is_some() {
+            &host.kernel
+        } else {
+            &host.user
+        };
         let wasi = sandbox(&manifest.storage, &config.root, config.assets.as_deref())?;
         let limits = StoreLimitsBuilder::new()
             .memory_size(manifest.limits.memory_mb as usize * 1024 * 1024)
@@ -669,13 +657,15 @@ impl Hosted {
                 .iter()
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
+            kernel: config.kernel.map(kernel::KernelState::new),
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
         store.epoch_deadline_async_yield_and_update(1);
 
-        let instance = host.linker.instantiate_async(&mut store, component).await?;
-        let bindings = bindings::ServiceWorker::new(&mut store, &instance)?;
+        let instance = linker.instantiate_async(&mut store, component).await?;
+        // Both worlds export the same interfaces.
+        let bindings = bindings::KernelWorker::new(&mut store, &instance)?;
         Ok(Self {
             store,
             instance,
@@ -736,6 +726,16 @@ impl Hosted {
             Job::Call {
                 function,
                 args,
+                sessions,
+                reply,
+                ..
+            } if function == DROP_SESSION => {
+                let answer = self.drop_session(&args, sessions).await;
+                let _ = reply.send(answer);
+            }
+            Job::Call {
+                function,
+                args,
                 handles,
                 sessions,
                 reply,
@@ -768,6 +768,32 @@ impl Hosted {
             }
         }
         Ok(())
+    }
+
+    /// Closes the session that `args` names, `session:<n>`, on the client
+    /// connection `sessions`: its holder dropped it.
+    async fn drop_session(&mut self, args: &[Value], sessions: Option<u64>) -> Answer {
+        let not_found =
+            || Failure::new(FailureKind::NotFound, "no such session on this connection");
+        let [Value::Text(text)] = args else {
+            return Err(Failure::new(
+                FailureKind::Invalid,
+                format!("{DROP_SESSION} takes one session, `{SESSION}<n>`"),
+            ));
+        };
+        let n: u64 = text
+            .strip_prefix(SESSION)
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(not_found)?;
+        let session = sessions
+            .and_then(|c| self.sessions.get_mut(&c))
+            .and_then(|t| t.remove(&n))
+            .ok_or_else(not_found)?;
+        session
+            .resource_drop_async(&mut self.store)
+            .await
+            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?;
+        Ok((Value::Null, Vec::new()))
     }
 
     /// Applies the references the runtime library took or gave back, without
@@ -1183,6 +1209,42 @@ impl Hosted {
     }
 }
 
+/// Checks kernel mode before a component starts: a component imports a
+/// kernel interface only in kernel mode, a package that declares kernel
+/// mode runs only with the grant, and the grant goes only to a package
+/// that declares it.
+fn check_mode(
+    engine: &Engine,
+    component: &Component,
+    manifest: &Manifest,
+    granted: bool,
+) -> Result<(), HostError> {
+    let id = &manifest.service.id;
+    let declared = manifest.service.mode == noxerve_pkg::Mode::Kernel;
+    let kernel_imports: Vec<String> = component
+        .component_type()
+        .imports(engine)
+        .map(|(name, _)| name.to_string())
+        .filter(|name| noxerve_pkg::component::is_kernel_interface(name))
+        .collect();
+    match (declared, granted) {
+        (true, true) => Ok(()),
+        (false, true) => Err(HostError::KernelMode(format!(
+            "the host grants kernel mode to {id}, whose manifest does not declare \
+             `mode = \"kernel\"`"
+        ))),
+        (true, false) => Err(HostError::KernelMode(format!(
+            "{id} declares kernel mode, which its host program did not grant \
+             (`Wasm::kernel`)"
+        ))),
+        (false, false) if kernel_imports.is_empty() => Ok(()),
+        (false, false) => Err(HostError::KernelMode(format!(
+            "{id} imports {}, kernel interfaces, without kernel mode",
+            kernel_imports.join(", ")
+        ))),
+    }
+}
+
 /// Whether a value of type `t` holds a handle other than a `callable`.
 fn holds_session(t: &Type, callable: ResourceType) -> bool {
     match t {
@@ -1241,13 +1303,18 @@ mod tests {
     use crate::mesh::{Events, MeshConfig};
     use noxerve_net::PeerKey;
 
-    const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
-    const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
+    pub(super) const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
+    pub(super) const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
 
-    async fn hello(root: &Path) -> Hosted {
+    /// Hosts the hello component as the service `manifest` describes,
+    /// with the grant `kernel`.
+    pub(super) async fn spawn_with(
+        root: &Path,
+        manifest: Manifest,
+        kernel: Option<crate::kernel::Kernel>,
+    ) -> Result<Hosted, HostError> {
         let host = Host::new(None).unwrap();
         let component = host.compile(HELLO_WASM).unwrap();
-        let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
         let (mesh, inbox) = Mesh::new(MeshConfig {
             key: Arc::new(PeerKey::generate().unwrap()),
             service: manifest.service.id.clone(),
@@ -1277,10 +1344,14 @@ mod tests {
             inbox,
             root: root.into(),
             assets: None,
+            kernel,
         };
-        Hosted::spawn(&host, &component, manifest, config)
-            .await
-            .unwrap()
+        Hosted::spawn(&host, &component, manifest, config).await
+    }
+
+    async fn hello(root: &Path) -> Hosted {
+        let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
+        spawn_with(root, manifest, None).await.unwrap()
     }
 
     #[test]

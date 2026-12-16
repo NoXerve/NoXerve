@@ -3,17 +3,42 @@
 //! A component is self-describing: it carries the WIT of everything it
 //! imports and exports. Packing compares that with the manifest's
 //! `[interfaces]`, so the declaration and the code can never drift apart,
-//! and checks that `[laws]` gives every exported function exactly one law.
+//! checks that `[laws]` gives every exported function exactly one law, and
+//! that only a kernel-mode service imports a kernel interface.
 
 use std::collections::BTreeMap;
 
-use crate::{Error, Manifest};
+use crate::{Error, Manifest, Mode};
 
 /// The interface namespace every node provides.
 pub const PLATFORM: &str = "noxerve:platform/";
 
 /// The platform interfaces every service must export.
 pub const REQUIRED_EXPORTS: [&str; 2] = ["lifecycle", "callables"];
+
+/// The platform interfaces of the user world, `service-worker`, that a
+/// service may import.
+pub const USER_IMPORTS: [&str; 5] = ["types", "group", "peer", "state", "log"];
+
+/// The platform interfaces that only the kernel world, `kernel-worker`,
+/// imports. A component imports them only if its manifest declares
+/// `mode = "kernel"`, and its host links them only if its host program
+/// granted it kernel mode.
+pub const KERNEL_IMPORTS: [&str; 2] = ["dynamic", "manage"];
+
+/// The interface's name inside `noxerve:platform`, without the version:
+/// `noxerve:platform/dynamic@0.1.0` gives `dynamic`. `None` outside the
+/// platform.
+pub fn platform_interface(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(PLATFORM)?;
+    Some(rest.split_once('@').map_or(rest, |(n, _)| n))
+}
+
+/// Whether `name` (`namespace:package/interface@version`) is a kernel
+/// interface of the platform.
+pub fn is_kernel_interface(name: &str) -> bool {
+    platform_interface(name).is_some_and(|i| KERNEL_IMPORTS.contains(&i))
+}
 
 /// The interfaces a component imports and exports, by fully qualified name
 /// (`namespace:package/interface@version`), sorted.
@@ -93,8 +118,38 @@ impl Interfaces {
     /// * Network sockets (`wasi:sockets`) need `[capabilities].network`.
     /// * Every exported function has a law in `[laws]`, every law names an
     ///   exported function, and an effect key names one of its parameters.
+    /// * Platform imports are those of the user world, and the kernel
+    ///   interfaces only with `[service] mode = "kernel"`; the only
+    ///   platform exports are `lifecycle` and `callables`.
     pub fn check(&self, manifest: &Manifest) -> Result<(), Error> {
         let mut problems = Vec::new();
+
+        for i in &self.imports {
+            let Some(name) = platform_interface(i) else {
+                continue;
+            };
+            if KERNEL_IMPORTS.contains(&name) {
+                if manifest.service.mode != Mode::Kernel {
+                    problems.push(format!(
+                        "imports `{i}`, a kernel interface, without kernel mode; declare \
+                         `mode = \"kernel\"` in [service], which its host must also grant"
+                    ));
+                }
+            } else if !USER_IMPORTS.contains(&name) {
+                problems.push(format!(
+                    "imports `{i}`, which the platform's worlds do not offer"
+                ));
+            }
+        }
+        for e in &self.exports {
+            if let Some(name) = platform_interface(e)
+                && !REQUIRED_EXPORTS.contains(&name)
+            {
+                problems.push(format!(
+                    "exports `{e}`; a service exports only lifecycle and callables of the platform"
+                ));
+            }
+        }
 
         for required in REQUIRED_EXPORTS {
             let prefix = format!("{PLATFORM}{required}@");

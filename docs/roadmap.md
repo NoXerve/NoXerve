@@ -35,9 +35,11 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Callable import and export tables between worker processes (proxying); release counting so that a release never overtakes a new loan
 - [x] Examples that pair: `examples/pair` (native, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
 - [ ] Grant declared `[capabilities]` (today no hosted component gets sockets, even with `network` declared)
-- [ ] Sessions held by other workers (today a session is returned only to a client connected directly to its worker), and sessions for native workers
-- [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `cargo noxerve pack` and the runtime library's linker enforce the boundary, and the host marks which components run in kernel mode
-- [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
+- [ ] Sessions passed on to other workers (today a session is returned only to the peer whose connection opened it, a client or a kernel-mode service), and sessions for native workers
+- [x] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus the kernel interfaces `dynamic` and `manage`); `[service] mode = "kernel"` in the manifest asks for kernel mode; `cargo noxerve pack` and `PackageStore::install` refuse a kernel import without it; the host program grants kernel mode (`Wasm::kernel`), and the runtime library links the kernel world only into granted components that declare it
+- [x] The `dynamic` interface: list the deployment's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
+- [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which a deployment's service manager implements and kernel-mode services call; tested against a test double
+- [ ] Caller credentials on `dynamic` and `manage` calls, on behalf of the user a shell or AI tool acts for
 - [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
 - [ ] Caller credentials on every call: the runtime library carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
 - [ ] Issued admission credentials (signed by an existing member) as an option next to the program's own decision
