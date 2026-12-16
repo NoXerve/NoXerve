@@ -44,8 +44,12 @@ fn testdata() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../noxerve-runtime/testdata")
 }
 
+/// The hello component's manifest, with LF line endings whatever the
+/// checkout has: the tests edit it line by line.
 fn hello_manifest() -> String {
-    std::fs::read_to_string(testdata().join("hello.toml")).unwrap()
+    std::fs::read_to_string(testdata().join("hello.toml"))
+        .unwrap()
+        .replace("\r\n", "\n")
 }
 
 const ECHO: &str = "\"example:hello/greet@0.1.0#echo\" = \"read-only\"\n";

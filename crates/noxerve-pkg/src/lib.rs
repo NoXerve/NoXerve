@@ -585,8 +585,11 @@ pub struct Inspection {
 /// into `out_dir`, returning the path of the new package. Refuses a
 /// component whose interfaces differ from the manifest's declaration.
 pub fn pack(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Error> {
+    // CRLF line endings (a Windows checkout) are packed as LF, so that one
+    // source makes the same package on every OS. TOML reads both alike.
     let manifest_text = std::fs::read_to_string(source_dir.join(MANIFEST))
-        .map_err(|e| Error::Manifest(format!("reading {MANIFEST}: {e}")))?;
+        .map_err(|e| Error::Manifest(format!("reading {MANIFEST}: {e}")))?
+        .replace("\r\n", "\n");
     let manifest = Manifest::parse(&manifest_text)?;
     let component_path = source_dir.join(&manifest.service.component);
     if !component_path.is_file() {
@@ -607,7 +610,11 @@ pub fn pack(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Error> {
     let encoder = zstd::Encoder::new(std::fs::File::create(&out)?, 19)?;
     let mut tar = tar::Builder::new(encoder);
     for rel in &files {
-        let data = std::fs::read(source_dir.join(rel))?;
+        let data = if rel == MANIFEST {
+            manifest_text.as_bytes().to_vec()
+        } else {
+            std::fs::read(source_dir.join(rel))?
+        };
         let mut header = tar::Header::new_gnu();
         header.set_size(data.len() as u64);
         header.set_mode(0o644);
@@ -1000,5 +1007,17 @@ world bare {
             .unwrap()
             .digest;
         assert_eq!(da, db);
+    }
+
+    #[test]
+    fn a_crlf_manifest_packs_as_its_lf_form() {
+        let lf = source(MANIFEST_TEXT, "service");
+        let crlf = source(&MANIFEST_TEXT.replace('\n', "\r\n"), "service");
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let ia = inspect(&pack(lf.path(), a.path()).unwrap()).unwrap();
+        let ib = inspect(&pack(crlf.path(), b.path()).unwrap()).unwrap();
+        assert_eq!(ia.digest, ib.digest);
+        assert_eq!(ia.manifest, ib.manifest);
     }
 }
