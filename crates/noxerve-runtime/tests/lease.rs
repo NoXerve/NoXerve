@@ -125,10 +125,44 @@ impl Recorder {
     }
 }
 
-fn holders(leases: &[Lease]) -> Vec<usize> {
-    (0..leases.len())
-        .filter(|&i| leases[i].held().is_some())
-        .collect()
+/// The worker that holds the lease once it has kept it for 1.5 s, several
+/// renewals, and its token. Before that, the lease may only move to a worker
+/// of an earlier rank.
+async fn settled(leases: &[Lease], rank: impl Fn(usize) -> usize) -> (usize, Token) {
+    let start = Instant::now();
+    let mut current: Option<(usize, Token, Instant)> = None;
+    loop {
+        // The polls are one after the other, so a handover between two of
+        // them shows both holders; the newer token is the holder now. The
+        // recorder checks that tenures do not overlap.
+        let held = (0..leases.len())
+            .filter_map(|i| Some((i, leases[i].held()?)))
+            .max_by_key(|&(_, t)| t);
+        if let Some((i, t)) = held {
+            match current {
+                Some((j, u, since)) if (j, u) == (i, t) => {
+                    if since.elapsed() >= Duration::from_millis(1_500) {
+                        return (i, t);
+                    }
+                }
+                Some((j, u, _)) => {
+                    assert!(
+                        t > u && rank(i) < rank(j),
+                        "worker {j} (rank {}) lost {u:?}, then worker {i} (rank {}) held {t:?}",
+                        rank(j),
+                        rank(i)
+                    );
+                    current = Some((i, t, Instant::now()));
+                }
+                None => current = Some((i, t, Instant::now())),
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the lease never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn one_holder_at_a_time(n: usize) {
@@ -146,12 +180,20 @@ async fn one_holder_at_a_time(n: usize) {
         let lease = lease.clone();
         contenders.spawn(async move { lease.acquire().await });
     }
-    let first = contenders.join_next().await.unwrap().unwrap().unwrap();
-    tokens.push(first);
+    contenders.join_next().await.unwrap().unwrap().unwrap();
     contenders.abort_all();
-    let holder = holders(&leases);
-    assert_eq!(holder.len(), 1, "{holder:?}");
-    let a = holder[0];
+    let order = succession(
+        &ClusterSalt::derive(SERVICE.as_bytes()),
+        &workers[0].view(),
+        LEASE.as_bytes(),
+    );
+    let index = |w: WorkerId| ids.iter().position(|&i| i == w).unwrap();
+    let rank = |i: usize| order.iter().position(|&w| w == ids[i]).unwrap();
+    // The first to win need not rank first: under load, a worker that
+    // ranks earlier can ask after it, and the holder then hands the lease
+    // over to it. Only such handovers may move the lease before it settles.
+    let (a, first) = settled(&leases, &rank).await;
+    tokens.push(first);
     for (i, lease) in leases.iter().enumerate() {
         if i != a {
             assert_eq!(lease.release().await, Err(LeaseError::NotHeld));
@@ -165,12 +207,6 @@ async fn one_holder_at_a_time(n: usize) {
     // Roles by succession rank, so that no contender ranks before the
     // holder (it would ask the holder to hand the lease over): `b` ranks
     // last, `c` is the best-ranked of the rest.
-    let order = succession(
-        &ClusterSalt::derive(SERVICE.as_bytes()),
-        &workers[0].view(),
-        LEASE.as_bytes(),
-    );
-    let index = |w: WorkerId| ids.iter().position(|&i| i == w).unwrap();
     let b = index(order[n - 1]);
     assert_ne!(a, b, "the worker ranked last won");
     let c = index(*order.iter().find(|&&w| w != ids[a] && w != ids[b]).unwrap());
@@ -180,9 +216,6 @@ async fn one_holder_at_a_time(n: usize) {
         leases[b].holder() == Some((ids[a], first))
     })
     .await;
-    // It keeps the lease across several renewals.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert_eq!(leases[a].held(), Some(first));
 
     // A release lets the next contender take it, sooner than an expiry.
     let next = {
@@ -249,10 +282,15 @@ async fn one_holder_at_a_time(n: usize) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let tenures = recorder.check();
-    let seen: Vec<Token> = tenures.iter().map(|t| t.1).collect();
+    assert!(tenures.len() >= tokens.len(), "{tenures:?}");
+    let (early, late) = tenures.split_at(tenures.len() - tokens.len());
+    let seen: Vec<Token> = late.iter().map(|t| t.1).collect();
     assert_eq!(seen, tokens);
-    let owners: Vec<usize> = tenures.iter().map(|t| t.0).collect();
+    let owners: Vec<usize> = late.iter().map(|t| t.0).collect();
     assert_eq!(owners, vec![a, b, c, d]);
+    for pair in tenures[..=early.len()].windows(2) {
+        assert!(rank(pair[1].0) < rank(pair[0].0), "{tenures:?}");
+    }
     for w in workers {
         w.shutdown().await;
     }
