@@ -3,6 +3,7 @@ name = "noxerve-example-host-wasm"
 description = "Example: a program that embeds the NoXerve runtime library and hosts one WebAssembly worker of a package"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

@@ -1,0 +1,63 @@
+# The protocol checks, each night and on demand: the lease model with a
+# larger fault budget, and a sweep of the simulation bus over fresh seeds,
+# in shards. Every change already runs the model at a smaller budget and a
+# fixed set of seeds in the tests of ci.yml; these checks have a workflow
+# of their own so that their status badge shows them alone. A failing seed
+# reproduces with NOXERVE_SIM_SEEDS=<seed>..<seed + 1>; add it to the
+# regressions in crates/noxerve-check/tests/bus.rs.
+name: Protocol checks
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: protocol-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: short
+
+jobs:
+  protocol:
+    name: Protocol checks (${{ matrix.check }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [model, seeds 0, seeds 1, seeds 2, seeds 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: protocol
+      - name: Lease model, four faults
+        if: ${{ matrix.check == 'model' }}
+        env:
+          NOXERVE_MODEL_FAULTS: "4"
+        run: cargo test --release --locked -p noxerve-check --test lease_model -- --nocapture
+      - name: Simulation bus, 50,000 seeds
+        if: ${{ matrix.check != 'model' }}
+        # Seeds of this night and shard: day number × 10⁶ + shard × 50,000.
+        run: |
+          shard="${{ matrix.check }}"; shard="${shard#seeds }"
+          start=$(( $(date -u +%s) / 86400 * 1000000 + shard * 50000 ))
+          echo "seeds $start..$(( start + 50000 ))"
+          NOXERVE_SIM_SEEDS="$start..$(( start + 50000 ))" NOXERVE_SIM_FAILED="$PWD/failed-seeds.txt" \
+            cargo test --release --locked -p noxerve-check --test bus seeds_pass -- --nocapture
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && matrix.check != 'model' }}
+        with:
+          name: failed-seeds-${{ github.run_number }}-${{ strategy.job-index }}
+          path: failed-seeds.txt
+          if-no-files-found: ignore
+          retention-days: 90

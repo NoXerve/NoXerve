@@ -3,6 +3,7 @@ name = "noxerve-net"
 description = "Links between NoXerve workers and clients: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

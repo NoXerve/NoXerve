@@ -3,6 +3,7 @@ name = "noxerve-example-pair"
 description = "Example: a native Rust program that embeds the NoXerve runtime library; run it twice and the two processes pair"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

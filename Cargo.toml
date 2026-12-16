@@ -9,6 +9,9 @@ exclude = ["examples/hello", "crates/noxerve-sdk"]
 [workspace.package]
 version = "0.1.0-dev"
 edition = "2024"
+# The oldest Rust release that builds and tests the workspace; CI checks it
+# (the msrv job of ci.yml), and the README's MSRV badge names it.
+rust-version = "1.97"
 license = "Apache-2.0"
 repository = "https://github.com/NoXerve/NoXerve"
 authors = ["The NoXerve Authors"]

@@ -3,7 +3,10 @@
 # of the examples (separate processes over QUIC) run on Linux, macOS and
 # Windows, and the Python client library's tests on Linux and macOS; the
 # example's component is the same on every OS, so it is built once, on
-# Linux.
+# Linux. The workspace is also built and tested with the oldest Rust
+# release it supports, the rust-version of Cargo.toml, and on pushes to
+# master its tests run under cargo-llvm-cov for the coverage badge. The
+# nightly protocol checks have a workflow of their own, protocol.yml.
 #
 # Caching: Swatinem/rust-cache keeps ~/.cargo and the compiled dependencies
 # (not the workspace's own crates, which change every commit). Caches are
@@ -18,8 +21,7 @@ on:
     paths-ignore: ["**.md", "docs/**", "imgs/**", "LICENSE", ".gitignore"]
   pull_request:
     paths-ignore: ["**.md", "docs/**", "imgs/**", "LICENSE", ".gitignore"]
-  # Nightly: the scale checks at 10,000 nodes, and the protocol checks at
-  # larger bounds.
+  # Nightly: the scale checks at 10,000 nodes.
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -27,10 +29,6 @@ on:
       nodes:
         description: Nodes for the scale checks
         default: "1000"
-      protocol:
-        description: Also run the nightly protocol checks
-        type: boolean
-        default: false
 
 # A newer push to the same branch cancels the run it replaces.
 concurrency:
@@ -114,6 +112,126 @@ jobs:
           NOXERVE_LOCAL_BIN="$PWD/target/debug/local" python -m pytest -v clients/python
         timeout-minutes: 10
 
+  # The oldest Rust release the workspace supports: the rust-version of
+  # Cargo.toml, as its first patch release. The README's MSRV badge must
+  # name the same release.
+  msrv:
+    name: Minimum supported Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version
+        id: msrv
+        run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+          badge="$(grep -o 'badge/MSRV-[0-9.]*' README.md | sed 's|badge/MSRV-||')"
+          echo "Cargo.toml: $version, README badge: $badge"
+          if [ -z "$version" ] || [ "$badge" != "$version" ]; then
+            echo "::error file=README.md::the MSRV badge must name the rust-version of Cargo.toml"
+            exit 1
+          fi
+          case "$version" in *.*.*) ;; *) version="$version.0" ;; esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      - name: Tests
+        run: >
+          cargo test --workspace --locked
+          --exclude noxerve-example-pair --exclude noxerve-example-lease
+          --exclude noxerve-example-host-wasm
+
+  # Line coverage of the workspace's tests, on pushes to master and on
+  # demand: the report as an artifact, and the total for the badge.
+  coverage:
+    name: Coverage
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+      # The tests of the check job. The programs that the end-to-end tests
+      # start and the test harnesses of crates/noxerve-check and
+      # crates/noxerve-sim are not counted.
+      - name: Tests under coverage
+        run: >
+          cargo llvm-cov --no-report --workspace --locked
+          --exclude noxerve-example-pair --exclude noxerve-example-lease
+          --exclude noxerve-example-host-wasm
+      - name: Report
+        env:
+          IGNORE: "(examples|crates/noxerve-check|crates/noxerve-sim)/"
+        run: |
+          cargo llvm-cov report --ignore-filename-regex "$IGNORE" --lcov --output-path lcov.info
+          cargo llvm-cov report --ignore-filename-regex "$IGNORE" --html --output-dir coverage
+          cargo llvm-cov report --ignore-filename-regex "$IGNORE" --json --summary-only --output-path summary.json
+          percent="$(jq '.data[0].totals.lines.percent' summary.json)"
+          # A shields.io endpoint file (https://shields.io/badges/endpoint-badge).
+          jq -n --argjson p "$percent" '{
+            schemaVersion: 1, label: "coverage", message: "\($p * 10 | round / 10)%",
+            color: (if $p >= 80 then "brightgreen" elif $p >= 70 then "green"
+                    elif $p >= 60 then "yellowgreen" elif $p >= 50 then "yellow" else "orange" end)
+          }' > coverage.json
+          cat coverage.json
+          printf '### Coverage\n\n%.1f%% of lines, without examples, noxerve-check and noxerve-sim\n' "$percent" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ github.run_number }}
+          path: |
+            lcov.info
+            summary.json
+            coverage.json
+            coverage/html
+          if-no-files-found: error
+          retention-days: 30
+
+  # Publishes the total for the README's badge: the orphan branch
+  # badge-data holds one commit with coverage.json, replaced on each push
+  # to master. This job alone may write to the repository, and runs on
+  # master only.
+  coverage-badge:
+    name: Coverage badge
+    needs: coverage
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-${{ github.run_number }}
+          path: report
+      - name: Replace badge-data with the new total
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir badge-data && cp report/coverage.json badge-data/ && cd badge-data
+          git init -q -b badge-data
+          git add coverage.json
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Coverage of $GITHUB_SHA"
+          git push -q --force \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            badge-data
+
   example:
     name: SDK and example package (wasm32-wasip2)
     runs-on: ubuntu-latest
@@ -180,48 +298,4 @@ jobs:
         with:
           name: scale-${{ github.run_number }}
           path: scale.json
-          retention-days: 90
-
-  # The lease model with a larger fault budget, and a sweep of the
-  # simulation bus over fresh seeds each night, in shards. Every change
-  # already runs the model at a smaller budget and a fixed set of seeds in
-  # the tests above. A failing seed reproduces with
-  # NOXERVE_SIM_SEEDS=<seed>..<seed + 1>; add it to the regressions in
-  # crates/noxerve-check/tests/bus.rs.
-  protocol:
-    name: Protocol checks (${{ matrix.check }})
-    if: ${{ github.event_name == 'schedule' || inputs.protocol }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [model, seeds 0, seeds 1, seeds 2, seeds 3]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: protocol
-          save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Lease model, four faults
-        if: ${{ matrix.check == 'model' }}
-        env:
-          NOXERVE_MODEL_FAULTS: "4"
-        run: cargo test --release --locked -p noxerve-check --test lease_model -- --nocapture
-      - name: Simulation bus, 50,000 seeds
-        if: ${{ matrix.check != 'model' }}
-        # Seeds of this night and shard: day number × 10⁶ + shard × 50,000.
-        run: |
-          shard="${{ matrix.check }}"; shard="${shard#seeds }"
-          start=$(( $(date -u +%s) / 86400 * 1000000 + shard * 50000 ))
-          echo "seeds $start..$(( start + 50000 ))"
-          NOXERVE_SIM_SEEDS="$start..$(( start + 50000 ))" NOXERVE_SIM_FAILED="$PWD/failed-seeds.txt" \
-            cargo test --release --locked -p noxerve-check --test bus seeds_pass -- --nocapture
-      - uses: actions/upload-artifact@v4
-        if: ${{ failure() && matrix.check != 'model' }}
-        with:
-          name: failed-seeds-${{ github.run_number }}-${{ strategy.job-index }}
-          path: failed-seeds.txt
-          if-no-files-found: ignore
           retention-days: 90
