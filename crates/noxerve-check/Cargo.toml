@@ -1,0 +1,19 @@
+[package]
+name = "noxerve-check"
+description = "Protocol checks for NoXerve: a Stateright model of the lease and a seeded simulation bus, both over the real state machines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+noxerve-placement.workspace = true
+noxerve-replication.workspace = true
+# Leads-to properties and fairness are on the master branch only, after the
+# 0.31.0 release: pinned to a commit.
+stateright = { git = "https://github.com/stateright/stateright", rev = "82a0b9433b314999f80e02574ff8bef6229533e8" }
