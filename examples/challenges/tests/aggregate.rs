@@ -70,7 +70,10 @@ async fn answers_are_exact_or_say_what_is_missing() {
         N as u64 + parts[3].stats().count,
         "overlapping parts double count"
     );
-    assert!(parts[3].stats().count > 0, "worker 3 takes a part of its own");
+    assert!(
+        parts[3].stats().count > 0,
+        "worker 3 takes a part of its own"
+    );
 
     // A worker crashes and the others have not noticed yet: its part is
     // missing, and the answer says so.
