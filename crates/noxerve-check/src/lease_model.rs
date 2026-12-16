@@ -64,6 +64,10 @@ pub const SINK: WorkerId = 0;
 /// Local clock units per tick at the nominal rate.
 pub const PER_TICK: u64 = 10;
 
+/// Ticks enough to acquire the lease from any state once calm: a stale
+/// promise runs out (a lease), then a retry, a pre-vote and a grant.
+const ACQUIRE: u64 = 7;
+
 /// A message in flight.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Msg {
@@ -276,7 +280,7 @@ pub struct LeaseModel {
 impl LeaseModel {
     /// Three voters and two candidates; a lease of four ticks of which the
     /// holder uses three, renewed every two; faults during the first
-    /// `calm_by` ticks, at most `faults` of them; a run of `calm_by + 9`
+    /// `calm_by` ticks, at most `faults` of them; a run of `calm_by + 12`
     /// ticks. Clocks run at the nominal rate or `rho` local
     /// units per tick off it (`±10%` for `rho = 1`), in the assignments most
     /// likely to break the lease: the voters' fast and one candidate's slow.
@@ -305,7 +309,7 @@ impl LeaseModel {
                 },
             ],
             calm_by,
-            horizon: calm_by + 9,
+            horizon: calm_by + 12,
             faults,
             mutant: Mutant::None,
             liveness: true,
@@ -690,9 +694,11 @@ impl Model for LeaseModel {
         ];
         if self.liveness {
             properties.extend([
+                // From any calm moment that leaves time to acquire the
+                // lease: a holder may stop, but another follows.
                 Property::leads_to(
                     "calm leads to a holder",
-                    |_, w: &World| w.calm,
+                    |m: &Self, w: &World| w.calm && w.time + ACQUIRE <= m.horizon,
                     |m: &Self, w: &World| !m.holders(w).is_empty(),
                 ),
                 Property::leads_to(
