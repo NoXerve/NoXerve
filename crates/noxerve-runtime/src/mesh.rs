@@ -33,8 +33,8 @@
 
 mod relay;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -49,15 +49,16 @@ use noxerve_placement::balance::{LoadConfig, Loads, Rng};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::lease::LeaseRt;
 use crate::lend::Lending;
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
-    self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, LeaseFrame,
-    LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS, Refused, RefusedReason, Release, Reply,
-    Returned, StateFrame, Target,
+    self, Admitted, BlobFrame, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke,
+    LeaseFrame, LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS, Refused, RefusedReason,
+    Release, Reply, Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 
@@ -74,6 +75,15 @@ const DIAL_BACKOFF: Duration = Duration::from_millis(500);
 
 /// The largest frame the mesh sends.
 const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
+
+/// The most bytes a link's bulk queue holds; a large item beyond it is
+/// refused, and its asker goes to another source.
+const MAX_BULK: usize = 32 << 20;
+
+/// On a relayed link, bulk frames wait while the direct link to the next
+/// relay has more than this many bytes queued, so that the relay link's
+/// other traffic does not wait behind them.
+const RELAY_WINDOW: usize = 256 << 10;
 
 /// A result with the callables it holds.
 pub(crate) type Answer = Result<(Value, Vec<Handle>), Failure>;
@@ -115,6 +125,8 @@ pub(crate) struct MeshConfig {
     pub state: BTreeMap<String, noxerve_pkg::StateKind>,
     /// The declared leases.
     pub leases: BTreeMap<String, Arc<LeaseRt>>,
+    /// The declared `blob` objects.
+    pub blobs: BTreeMap<String, Arc<BlobRt>>,
     /// The leases this worker lends to local clients.
     pub lending: BTreeMap<String, Arc<Lending>>,
     /// What this worker presents for admission.
@@ -172,6 +184,7 @@ pub(crate) struct Mesh {
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
     pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
+    pub(crate) blobs: BTreeMap<String, Arc<BlobRt>>,
     lending: BTreeMap<String, Arc<Lending>>,
     pub(crate) relays: relay::Relays,
     /// What the program last heard about each member, so that it hears of
@@ -231,6 +244,7 @@ impl Mesh {
             quic: OnceLock::new(),
             state: Replicas::new(me, config.state),
             leases: config.leases,
+            blobs: config.blobs,
             lending: config.lending,
             relays: relay::Relays::new(),
             reported: Mutex::new(HashMap::new()),
@@ -529,6 +543,13 @@ impl Mesh {
                 .expect("tasks lock")
                 .push(task.abort_handle());
         }
+        for blob in self.blobs.values() {
+            let task = tokio::spawn(blob.clone().drive(Arc::downgrade(self)));
+            self.tasks
+                .lock()
+                .expect("tasks lock")
+                .push(task.abort_handle());
+        }
         for lending in self.lending.values() {
             let task = tokio::spawn(lending.clone().drive(Arc::downgrade(self)));
             self.tasks
@@ -609,7 +630,9 @@ impl Mesh {
         hop: Option<relay::Hop>,
     ) -> Arc<Link> {
         let conn: Arc<dyn Connection> = Arc::from(conn);
-        let (out, mut outbox) = mpsc::unbounded_channel::<Bytes>();
+        let (out, outbox) = mpsc::unbounded_channel::<Bytes>();
+        let (bulk, bulk_box) = mpsc::unbounded_channel::<Bulk>();
+        let queues = Arc::new(Queues::default());
         let id = self.next_link.fetch_add(1, Ordering::Relaxed) + 1;
         let peer = conn.peer_id();
         let link = Arc::new(Link {
@@ -626,6 +649,8 @@ impl Mesh {
             admitted: AtomicBool::new(false),
             member: AtomicBool::new(false),
             out,
+            bulk,
+            queues: queues.clone(),
             conn: conn.clone(),
             next_request: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
@@ -640,14 +665,21 @@ impl Mesh {
             .insert(id, link.clone());
         let _ = link.post(&Frame::Hello(self.hello()));
 
-        let writer = conn.clone();
-        tokio::spawn(async move {
-            while let Some(bytes) = outbox.recv().await {
-                if writer.send(bytes).await.is_err() {
-                    break;
-                }
-            }
+        // On a relayed link, bulk frames wait for the direct link they
+        // travel over.
+        let pressure: Option<Pressure> = hop.map(|h| {
+            let mesh = Arc::downgrade(self);
+            Box::new(move || {
+                mesh.upgrade().is_some_and(|m| {
+                    m.pool
+                        .lock()
+                        .expect("pool lock")
+                        .get(&h.via)
+                        .is_some_and(|l| l.queues.main.load(Ordering::Relaxed) > RELAY_WINDOW)
+                })
+            }) as Pressure
         });
+        tokio::spawn(write_loop(conn.clone(), outbox, bulk_box, queues, pressure));
         let mesh = Arc::downgrade(self);
         let reader = link.clone();
         tokio::spawn(async move {
@@ -1080,6 +1112,13 @@ impl Mesh {
                     && let Some(lease) = self.leases.get(&name)
                 {
                     lease.receive(self, link, message);
+                }
+            }
+            Frame::Blob(BlobFrame { name, message }) => {
+                if link.is_member()
+                    && let Some(blob) = self.blobs.get(&name)
+                {
+                    blob.receive(self, link, message);
                 }
             }
             Frame::LocalLease(request) => {
@@ -1590,6 +1629,27 @@ impl Mesh {
         });
     }
 
+    /// Sends a blob frame to worker `to` of this service.
+    pub(crate) fn send_blob(self: &Arc<Self>, to: WorkerId, frame: BlobFrame) {
+        let pooled = self
+            .pool
+            .lock()
+            .expect("pool lock")
+            .get(&to)
+            .filter(|l| !l.is_closed())
+            .cloned();
+        if let Some(link) = pooled {
+            let _ = link.post(&Frame::Blob(frame));
+            return;
+        }
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            if let Ok(link) = mesh.member_link(to).await {
+                let _ = link.post(&Frame::Blob(frame));
+            }
+        });
+    }
+
     fn anti_entropy(self: &Arc<Self>) {
         let others: Vec<WorkerId> = self
             .view()
@@ -1695,6 +1755,9 @@ pub(crate) struct Link {
     admitted: AtomicBool,
     member: AtomicBool,
     out: mpsc::UnboundedSender<Bytes>,
+    /// Large items, sent a frame at a time whenever `out` is empty.
+    bulk: mpsc::UnboundedSender<Bulk>,
+    queues: Arc<Queues>,
     conn: Arc<dyn Connection>,
     next_request: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
@@ -1759,9 +1822,54 @@ impl Link {
                 ),
             ));
         }
-        self.out
-            .send(bytes)
-            .map_err(|_| Failure::new(FailureKind::Unavailable, "the link closed"))
+        let size = bytes.len();
+        self.queues.main.fetch_add(size, Ordering::Relaxed);
+        self.out.send(bytes).map_err(|_| {
+            self.queues.main.fetch_sub(size, Ordering::Relaxed);
+            Failure::new(FailureKind::Unavailable, "the link closed")
+        })
+    }
+
+    /// Queues the frames of one large item on the bulk queue. They go out
+    /// in order, one at a time, whenever no other frame waits, so that the
+    /// item does not hold up calls on the link. They are dropped, unsent,
+    /// if the first cannot go out by `start_by`. Fails if a frame is too
+    /// large, the bulk queue is full or the link is closed.
+    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Instant) -> Result<(), Failure> {
+        let mut pieces = VecDeque::with_capacity(frames.len());
+        let mut bytes = 0;
+        for frame in frames {
+            let encoded = wire::encode(frame)?;
+            if encoded.len() > MAX_FRAME {
+                return Err(Failure::new(
+                    FailureKind::Failed,
+                    format!(
+                        "a piece takes {} bytes; a frame holds {MAX_FRAME}",
+                        encoded.len()
+                    ),
+                ));
+            }
+            bytes += encoded.len();
+            pieces.push_back(encoded);
+        }
+        let queued = self.queues.bulk.fetch_add(bytes, Ordering::Relaxed);
+        if queued + bytes > MAX_BULK {
+            self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                "the link's bulk queue is full",
+            ));
+        }
+        self.bulk
+            .send(Bulk {
+                pieces,
+                start_by,
+                bytes,
+            })
+            .map_err(|_| {
+                self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+                Failure::new(FailureKind::Unavailable, "the link closed")
+            })
     }
 
     fn resolve(self: &Arc<Self>, desc: &Desc) -> Result<Handle, Failure> {
@@ -1919,6 +2027,86 @@ impl Link {
 }
 
 /// What membership metadata says about a worker.
+/// The bytes waiting on a link's two queues.
+#[derive(Debug, Default)]
+pub(crate) struct Queues {
+    /// In the main queue.
+    pub(crate) main: AtomicUsize,
+    /// In the bulk queue.
+    pub(crate) bulk: AtomicUsize,
+}
+
+/// One large item on a link's bulk queue, as frames.
+pub(crate) struct Bulk {
+    pieces: VecDeque<Bytes>,
+    /// Dropped if its first frame cannot go out by then.
+    start_by: Instant,
+    bytes: usize,
+}
+
+/// Whether bulk frames should wait: the link they travel over is busy.
+type Pressure = Box<dyn Fn() -> bool + Send>;
+
+/// Sends a link's frames: every frame of the main queue first, in order,
+/// and between them the frames of one bulk item after another, one frame
+/// at a time. A frame of the main queue waits for at most one bulk frame.
+async fn write_loop(
+    conn: Arc<dyn Connection>,
+    mut main: mpsc::UnboundedReceiver<Bytes>,
+    mut bulk: mpsc::UnboundedReceiver<Bulk>,
+    queues: Arc<Queues>,
+    pressure: Option<Pressure>,
+) {
+    use tokio::sync::mpsc::error::TryRecvError;
+    let mut current: VecDeque<Bytes> = VecDeque::new();
+    let take = |frame: Bytes| {
+        queues.main.fetch_sub(frame.len(), Ordering::Relaxed);
+        frame
+    };
+    loop {
+        let frame = match main.try_recv() {
+            Ok(frame) => take(frame),
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) if current.is_empty() => {
+                tokio::select! {
+                    biased;
+                    frame = main.recv() => match frame {
+                        Some(frame) => take(frame),
+                        None => break,
+                    },
+                    item = bulk.recv() => {
+                        let Some(item) = item else { break };
+                        if Instant::now() > item.start_by {
+                            queues.bulk.fetch_sub(item.bytes, Ordering::Relaxed);
+                        } else {
+                            current = item.pieces;
+                        }
+                        continue;
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) if pressure.as_ref().is_some_and(|busy| busy()) => {
+                tokio::select! {
+                    biased;
+                    frame = main.recv() => match frame {
+                        Some(frame) => take(frame),
+                        None => break,
+                    },
+                    () = tokio::time::sleep(Duration::from_millis(2)) => continue,
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                let piece = current.pop_front().expect("a bulk item in progress");
+                queues.bulk.fetch_sub(piece.len(), Ordering::Relaxed);
+                piece
+            }
+        };
+        if conn.send(frame).await.is_err() {
+            break;
+        }
+    }
+}
+
 fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> PeerInfo {
     PeerInfo::from_meta(worker, addr, meta)
 }
@@ -1957,6 +2145,79 @@ mod tests {
     use crate::host::Host;
     use crate::{Wasm, Worker};
     use noxerve_pkg::Manifest;
+
+    /// A connection that takes a millisecond per frame and records them.
+    struct Slow {
+        peer: PeerId,
+        sent: Mutex<Vec<Bytes>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connection for Slow {
+        fn peer_id(&self) -> PeerId {
+            self.peer
+        }
+        async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.sent.lock().unwrap().push(frame);
+            Ok(())
+        }
+        async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
+            std::future::pending().await
+        }
+        async fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn bulk_frames_give_way_to_other_frames() {
+        let conn = Arc::new(Slow {
+            peer: PeerKey::generate().unwrap().peer_id(),
+            sent: Mutex::new(Vec::new()),
+        });
+        let (out, main) = mpsc::unbounded_channel();
+        let (bulk, bulk_box) = mpsc::unbounded_channel();
+        let queues = Arc::new(Queues::default());
+        let piece = Bytes::from_static(b"piece");
+        let item = |n: usize, start_by: Instant| Bulk {
+            pieces: std::iter::repeat_n(piece.clone(), n).collect(),
+            start_by,
+            bytes: n * piece.len(),
+        };
+        let soon = Instant::now() + Duration::from_secs(5);
+        // One item that is too late to start, then one of 40 pieces.
+        bulk.send(item(10, Instant::now() - Duration::from_millis(1)))
+            .unwrap();
+        bulk.send(item(40, soon)).unwrap();
+        queues.bulk.store(50 * piece.len(), Ordering::Relaxed);
+        let writer = tokio::spawn(write_loop(
+            conn.clone(),
+            main,
+            bulk_box,
+            queues.clone(),
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        queues.main.fetch_add(4, Ordering::Relaxed);
+        out.send(Bytes::from_static(b"call")).unwrap();
+        for _ in 0..500 {
+            if conn.sent.lock().unwrap().len() == 41 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sent = conn.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            41,
+            "the late item was sent, or a frame is missing"
+        );
+        let at = sent.iter().position(|f| f.as_ref() == b"call").unwrap();
+        assert!(at < 30, "the call waited behind {at} pieces");
+        assert_eq!(queues.main.load(Ordering::Relaxed), 0);
+        assert_eq!(queues.bulk.load(Ordering::Relaxed), 0);
+        drop((out, bulk));
+        writer.await.unwrap();
+    }
 
     const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
