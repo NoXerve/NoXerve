@@ -239,6 +239,9 @@ struct Settings {
     resend_after: u64,
     crashes: usize,
     epoch_changes: usize,
+    /// Share of operations, in percent, that are writes; reads take 30,
+    /// and compare-and-sets the rest.
+    writes: u64,
 }
 
 struct Sim {
@@ -260,6 +263,7 @@ struct Sim {
     swapped: usize,
     mismatched: usize,
     conflicts: usize,
+    write_conflicts: usize,
 }
 
 const CLIENT_BASE: u64 = 1000;
@@ -273,7 +277,7 @@ impl Sim {
             seq: 0,
             queue: BTreeMap::new(),
             replicas: (0..s.replicas)
-                .map(|_| (RegisterReplica::new(), true))
+                .map(|_| (RegisterReplica::new(1), true))
                 .collect(),
             clients: (0..s.clients)
                 .map(|i| Client {
@@ -291,6 +295,7 @@ impl Sim {
             swapped: 0,
             mismatched: 0,
             conflicts: 0,
+            write_conflicts: 0,
             s,
         };
         for c in 0..sim.s.clients {
@@ -353,11 +358,12 @@ impl Sim {
         let pick = self.rng.below(100);
         let client = &mut self.clients[c];
         client.left -= 1;
-        let ((op, out), action) = if pick < 40 {
+        let writes = self.s.writes;
+        let ((op, out), action) = if pick < writes {
             let v = self.next_value;
             self.next_value += 1;
             (client.client.write(v), Action::Write(v))
-        } else if pick < 70 {
+        } else if pick < writes + 30 + (40 - writes) {
             let v = self.next_value;
             self.next_value += 1;
             let expected = client.last;
@@ -398,7 +404,7 @@ impl Sim {
             Event::ToReplica { to, from, request } => {
                 let (replica, up) = &mut self.replicas[to as usize - 1];
                 if *up {
-                    let reply = replica.handle(request);
+                    let reply = replica.handle(from as u64, &[], request);
                     self.send(|| Event::ToClient {
                         to: from,
                         from: to,
@@ -442,7 +448,8 @@ impl Sim {
                             self.swapped += 1;
                         }
                         (Outcome::Written { .. }, Action::Write(v)) => *last = Some(*v),
-                        (Outcome::Conflict, _) => self.conflicts += 1,
+                        (Outcome::Conflict, Action::Cas { .. }) => self.conflicts += 1,
+                        (Outcome::Conflict, _) => self.write_conflicts += 1,
                         (o, a) => panic!("{o:?} ends {a:?}"),
                     }
                     let client = &mut self.clients[to];
@@ -455,10 +462,10 @@ impl Sim {
                 }
             }
             Event::Timer { client, op } => {
-                if let Some((running, _)) = &self.clients[client].running
+                if let Some((running, _)) = &mut self.clients[client].running
                     && running.id().op == op
                 {
-                    let out = running.resend();
+                    let out = running.tick();
                     self.send_requests(client, out);
                     self.at(self.s.resend_after, Event::Timer { client, op });
                 }
@@ -478,16 +485,30 @@ impl Sim {
     }
 }
 
-#[test]
-fn linearizable_and_live_with_a_minority_crashed() {
+/// What a sweep of seeds counted.
+#[derive(Debug, Default)]
+struct Counts {
+    fenced: usize,
+    swapped: usize,
+    mismatched: usize,
+    conflicts: usize,
+    write_conflicts: usize,
+}
+
+/// Runs the seeds of `NOXERVE_SIM_SEEDS` (default 300) with `writes`
+/// percent of writes, and checks each for linearizability and completion.
+fn sweep(writes: u64) -> Counts {
     // More seeds: NOXERVE_SIM_SEEDS=10000 cargo test ...
     let seeds = std::env::var("NOXERVE_SIM_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(300);
-    let mut fenced = 0;
-    let (mut swapped, mut mismatched, mut conflicts) = (0, 0, 0);
-    for seed in 0..seeds {
+    let first: u64 = std::env::var("NOXERVE_SIM_FIRST")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut counts = Counts::default();
+    for seed in first..first + seeds {
         let replicas = if seed % 2 == 0 { 3 } else { 5 };
         let mut sim = Sim::new(
             seed,
@@ -502,6 +523,7 @@ fn linearizable_and_live_with_a_minority_crashed() {
                 // f = ⌊(n − 1) / 2⌋.
                 crashes: ((replicas - 1) / 2) as usize,
                 epoch_changes: (seed % 4) as usize,
+                writes,
             },
         );
         sim.run(1_000_000);
@@ -515,18 +537,41 @@ fn linearizable_and_live_with_a_minority_crashed() {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        fenced += sim.fenced;
-        swapped += sim.swapped;
-        mismatched += sim.mismatched;
-        conflicts += sim.conflicts;
+        counts.fenced += sim.fenced;
+        counts.swapped += sim.swapped;
+        counts.mismatched += sim.mismatched;
+        counts.conflicts += sim.conflicts;
+        counts.write_conflicts += sim.write_conflicts;
     }
-    assert!(fenced > 0, "no operation was ever fenced");
+    eprintln!("{writes}% writes: {counts:?}");
+    counts
+}
+
+#[test]
+fn linearizable_and_live_with_a_minority_crashed() {
+    let c = sweep(40);
+    assert!(c.fenced > 0, "no operation was ever fenced");
     assert!(
-        swapped > 0 && mismatched > 0,
-        "compare-and-sets: {swapped} swapped, {mismatched} found another value"
+        c.swapped > 0 && c.mismatched > 0,
+        "compare-and-sets: {} swapped, {} found another value",
+        c.swapped,
+        c.mismatched
     );
-    eprintln!(
-        "compare-and-sets: {swapped} swapped, {mismatched} mismatched; {conflicts} conflicts"
+}
+
+/// Compare-and-sets alone, contending for one key, as a counter or a rate
+/// limiter runs them: every one is decided, swapped or mismatched, unless
+/// two or more other rounds replaced values after its first store.
+#[test]
+fn contending_compare_and_sets_are_decided() {
+    let c = sweep(0);
+    assert_eq!(c.write_conflicts, 0);
+    let decided = c.swapped + c.mismatched;
+    assert!(
+        c.conflicts * 50 <= decided,
+        "{} of {} compare-and-sets in conflict",
+        c.conflicts,
+        decided + c.conflicts
     );
 }
 
@@ -544,6 +589,7 @@ fn no_progress_without_a_majority() {
             resend_after: 50,
             crashes: 0,
             epoch_changes: 0,
+            writes: 40,
         },
     );
     sim.replicas[0].1 = false;

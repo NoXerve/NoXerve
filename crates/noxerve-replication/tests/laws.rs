@@ -35,7 +35,7 @@ use noxerve_replication::lamport::Clock;
 use noxerve_replication::lease::{SinkFence, SinkRefusal};
 use noxerve_replication::log::{self, Log};
 use noxerve_replication::map::{self, Delta, Map, MapReplica};
-use noxerve_replication::register::{self, RegisterReplica, Reply, Request, RequestId};
+use noxerve_replication::register::{self, Answer, RegisterReplica, Request, RequestId};
 use noxerve_replication::{Error, Quorum, Replica, Stamp, freshest};
 use proptest::prelude::*;
 
@@ -1176,22 +1176,23 @@ proptest! {
         s in stamp(),
         writer in 1u64..4,
     ) {
-        let mut r = RegisterReplica::new();
+        let mut r = RegisterReplica::new(1);
         let store = |epoch, stamp, writer| Request::Store {
             id: RequestId { op: writer, ..RequestId::default() },
             epoch,
             tag: register::Tag { stamp, writer, ..register::Tag::default() },
             value: Some(value_of(writer, stamp)),
+            lineage: Vec::new(),
         };
         for (e, st, w) in earlier {
-            r.handle(store(e, st, w));
+            r.handle(9, &[1, 2, 3], store(e, st, w));
         }
-        let first = r.handle(store(epoch, s, writer));
+        let first = r.handle(9, &[1, 2, 3], store(epoch, s, writer));
         let once = r.clone();
-        let second = r.handle(store(epoch, s, writer));
+        let second = r.handle(9, &[1, 2, 3], store(epoch, s, writer));
         prop_assert_eq!(&r, &once);
         prop_assert_eq!(&first, &second);
-        let answered = matches!(first, Reply::Stored { .. } | Reply::Fenced { .. });
+        let answered = matches!(first.answer, Answer::Stored | Answer::Fenced { .. });
         prop_assert!(answered, "{:?}", first);
     }
 }
