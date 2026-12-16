@@ -1212,6 +1212,7 @@ name = "noxerve-placement"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "proptest",
 ]
 
 [[package]]

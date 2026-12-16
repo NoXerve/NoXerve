@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 blake3 = "1.8.9"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

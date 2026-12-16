@@ -14,12 +14,19 @@
 //! a node with weight 2 wins about twice as many keys as one with weight 1.
 //! [`prefer_site`] moves same-site nodes to the front of a ranking.
 //!
+//! The [`fanout`] module computes broadcast trees the same way: every member
+//! derives the same tree for a message from the view, the sender and a
+//! message key, and [`fanout::relay`] delivers and repairs broadcasts along
+//! it.
+//!
 //! Placement assumes everyone agrees on the membership. That agreement is the
 //! [`View`]: an epoch number plus the member list. Producing views is the job
 //! of membership (gossip), not of this crate. There is no coordinator or
 //! master group: every node computes every answer itself.
 
 #![forbid(unsafe_code)]
+
+pub mod fanout;
 
 /// Identifies a worker across a deployment.
 pub type WorkerId = u64;
