@@ -65,7 +65,9 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 ## Calls and values
 
-**Link.** A transport between two processes, provided by an optional driver: a Unix socket (and later shared memory) between processes on the same node, QUIC with mutual TLS between nodes, others later. Links are pairwise; nothing sits between the two sides. See [platform.md](platform.md).
+**Link.** A transport between two processes, provided by an optional driver: a Unix socket (and later shared memory) between processes on the same node, QUIC with mutual TLS between nodes, others later. A direct link is pairwise; nothing sits between the two sides. See [platform.md](platform.md).
+
+**Relay.** A member of a group that passes bytes between two other members that have no direct link to each other, such as one behind a NAT or a device that talks only to its hub. The two ends run an end-to-end encrypted, mutually authenticated session through it, a **relayed link**, and decide admission themselves; the relay sees only which members the stream joins. A path has at most two relays, chosen by placement scores keyed by the destination; when one fails, the next takes over, and a call is sent again only if its function's law allows it. Services never see relays. See [protocol.md](protocol.md#44-the-relayed-link).
 
 **Interface.** A service's API, declared in its own WIT package (for example `example:chat/chat@1.0.0`) and listed in the manifest under `[interfaces]`. Functions, records, errors and sessions are all typed. The contract is written once, and code, bindings in every language, permissions and tooling follow from it. `cargo nox pack` refuses a component whose interfaces differ from the manifest.
 

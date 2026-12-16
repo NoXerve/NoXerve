@@ -53,6 +53,10 @@ The same scores also lay out broadcasts. For a message from a sender, every memb
 
 `FanoutPlan` hashes every member once per view; a tree then costs one keyed hash and a sort per message. With sites (`FanoutPlan::with_sites`), the best-ranked member of each site is its head: the heads form their own small tree under the sender, and each head roots a heap over its site, so a message crosses between sites once per site. The code is in [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs); its laws, the repair of lost copies and the measurements are in [foundations.md](foundations.md#r6-fan-out-tree).
 
+### Relays
+
+Rendezvous scores also choose relays. When a worker cannot open a link to a member `d` of its group, it reaches `d` through another member that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the members of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every member ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few members, and when one fails, every member moves to the same next one. Each member lists at most three such members, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per member, never a routing table.
+
 ## 3. Agreement without a coordinator
 
 There is no master, no master group and no designated coordinator. Two mechanisms replace them: gossip membership, and the coordination ladder. The full rule is in [zero-center.md](zero-center.md).
@@ -68,6 +72,7 @@ Every worker runs one state machine. Members are identified by their `WorkerId` 
 - **Dissemination.** Every change is a rumor piggybacked on pings and acks, at most 16 per message. Each member sends a rumor at most `4 × ceil(log10(n + 1))` times. Refutations go first, then other failure news (suspicions, deaths, departures), then the rest, so a burst of joins cannot delay failure news and a burst of failures cannot delay a refutation.
 - **Repair.** Pings and acks carry the sender's view digest. A member whose probe exchanges show a different digest for 5 s in a row exchanges full member lists with that peer. Each member also exchanges lists with one random member every 30 s, multiplied by `ceil(log2(n / 32))` above 32 members.
 - **Join and leave.** A newcomer joins through any member it can reach, trying the addresses it was given in turn. That member adds it, starts the rumor and sends back its full list. A member that leaves tells three members directly and the news spreads as a rumor; it is recorded as **left**, not dead.
+- **Unreachable pairs.** Indirect probes already let a member that cannot reach another directly keep it alive: helpers ping it and forward the ack. The runtime library goes one step further for everything else: messages, calls and state for a member it cannot link to travel over a relayed link, through members that the unreachable member lists in its metadata as holding a direct link to it (section 2, relays). The list only orders candidate relays; it grants nothing.
 - **Views.** `view()` returns a `View` of every member that is alive or suspected (a suspicion is not a verdict, and dropping suspects would move placement on every lost packet). Its epoch is local: it increases by one whenever this worker's member set changes. `digest()` compares views across workers.
 
 A probe that fails directly and indirectly, and the refutation that follows:

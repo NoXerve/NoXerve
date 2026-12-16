@@ -46,6 +46,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Membership on heterogeneous nodes and networks: Lifeguard's local health awareness with nacks, site-aware probing with per-site learned timeouts; simulated with slow members and three distant, lossy sites
 - [x] Membership run over links by the runtime library: a timer driving the protocol, only admitted workers of the same service and package in one group, `peers` and `place` (`group.peers` and `group.place` for a component) on the live view
 - [x] Routing calls and callables between nodes over QUIC (proxying; no third-party handoff)
+- [x] Relayed links: members that cannot link directly reach each other through one or two members that link to both, with TLS 1.3 end to end inside the relayed stream, admission at the ends, relays ranked by rendezvous score keyed by the destination after a small `via` hint in membership, a hop limit, caps on relayed streams, and failover to the next relay for calls whose law allows a repeat; tested with refused direct links, a killed relay, a relay that changes bytes and the hop limit
 - [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
@@ -112,6 +113,8 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Base services: distributed files, logging, a database (each in its own repository)
 - [ ] Home-lab deployment: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
+- [ ] Moving a relayed link back to a direct one once a direct link opens again
+- [ ] Store and forward for members that are offline: a per-recipient `log` with a time to live, placed by rendezvous
 - [ ] WASI 0.3 streams for yielding data
 - [ ] Recursive groups, following Astrolabe's zones
 - [ ] Optional OCI publishing of packages
