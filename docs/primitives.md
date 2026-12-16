@@ -140,11 +140,10 @@ The cost of the safety net is control messages: about 11 digests per member per 
 ### Shared state
 
 - **Use it when:** members must see the same data.
-- **Limits:** a `map` merges concurrent writes, last writer wins per key; a `log` keeps every entry until compaction, which is planned; a `register` needs a majority of its replicas up.
+- **Limits:** a `map` merges concurrent writes, last writer wins per key; a `log` is compacted only while every replica of its set answers; a `register` needs a majority of its replicas up.
 - **Properties:** declared in the manifest and opened by name; values may hold callables; no owner, no leader.
 - **Terms:** *state kind*, *replica*, *stamp* (an epoch and a sequence number that fence old writers).
-- **How it works:** see [replication.md](replication.md). `map` is coordination-free; `register` is a leaderless quorum (ABD); `log` is coordination-free: one append-only log per writer, and readers fold all writers' logs by (time, writer, sequence), an order that does not depend on how entries arrived, so no two writers ever contend. `map`, `register` and `log` are built as sans-IO state machines, not yet wired to links. Planned kind:
-  - `blob`: large immutable objects addressed by their hash, replicated by placement.
+- **How it works:** see [replication.md](replication.md). `map` is coordination-free; `register` is a leaderless quorum (ABD); `log` is coordination-free: one append-only log per writer, and readers fold all writers' logs by (time, writer, sequence), an order that does not depend on how entries arrived, so no two writers ever contend. `blob` is coordination-free: large immutable objects addressed by their BLAKE3 hash, cut into 1 MiB chunks that replicas pull from each other and check, and kept while a holder pins them. `map`, `register`, `log` (with compaction below a cut chosen by a lease holder) and `blob` are built as sans-IO state machines, not yet wired to links.
 - **Typed, labelled, observable (planned):** a state declaration can name a WIT record type as its schema and a validator function that runs before each write commits; each record can carry an access label, checked against the caller's credential on every read; and members can subscribe to changes as events. NoXerve checks types and labels, never what records mean.
 
 ### Lease and queue

@@ -554,6 +554,62 @@ A `pull` names, for each such writer, the first gap: from `mark + 1` to one less
 
 **Fold.** Readers fold, for each writer, the entries `1..=mark`, sorted by `(time, writer, seq)`, smallest first. Replicas with the same digest MUST produce the same sequence.
 
+**Compaction.** A replica MAY replace the entries at or below a **cut** with a **snapshot**. Keys `(time, writer, seq)` are ordered as in the fold. A cut is `(token, key, marks, hash)`: the fencing token (section 7.5) of the holder of the log's lease, a key, per writer the largest `seq` the snapshot holds (writers with none left out), and the BLAKE3 hash of the snapshot's state. The snapshot holds exactly the entries whose key is at most the cut's key. Its state is the result of a fold function, supplied by the service and the same on every replica, applied in fold order to those entries, starting from the empty byte string; for a later cut, it starts from the previous snapshot's state and takes the entries between the two cuts. A snapshot is `(cut, state)`. A replica's high-water mark for a writer counts the entries in its snapshot.
+
+Compaction adds these messages:
+
+| Message | Fields | Answer |
+|---|---|---|
+| `query` | token | `ack`, unless the replica has seen a newer token in a `query` or a `cut` |
+| `ack` | token, marks, appended, floor | none |
+| `cut` | token, key, marks, hash | `fetch` if the replica cannot apply the cut |
+| `fetch` | marks, cut key (optional) | `install` |
+| `install` | snapshot, entries | none |
+
+`appended` is the largest `seq` the replica appended itself; `floor` is the largest timestamp its clock has issued or received. A digest also carries the key of the sender's cut, if any, and a `repair` carries the answerer's cut if it is newer than the asker's.
+
+The holder chooses a cut only with an `ack` under its token from every replica of the set. For each writer `w` that appears in the acks or in the holder's log, and each replica, let `A` be the smallest of the acked marks for `w`. The bound of `w` is `(floor, M, M)` from `w`'s own ack if `w` is a replica and that ack's `appended <= A`; otherwise it is `(t, M, M)`, where `t` is the time of `w`'s entry `A`, and there is no cut if `A = 0` or the holder does not hold that entry. `M` is `2^64 - 1`. There is no cut either if the holder's own mark for some writer is below `A`. The cut's key is the smallest bound, and MUST be larger than the key of the holder's current cut. Its marks are, per writer, the largest `seq` whose key is at most the cut's key. The holder applies the cut to its own log and sends `cut` to the other replicas.
+
+A replica MUST ignore a `cut` whose token is older than the newest token it has seen, or whose key is not larger than its own cut's. Otherwise it applies the cut if it holds every entry `1..=marks[w]` of every writer, the entries it holds up to those marks have keys at or below the cut's key, the next entry it holds of each writer has a larger key, and folding the entries gives the cut's hash. Otherwise it MUST NOT change its log, and answers `fetch`. A replica that receives `install` MUST check the snapshot's state against the cut's hash, and installs a snapshot whose cut is newer than its own: it drops the entries up to the cut's marks, and raises its marks to at least them.
+
+Once a replica has a cut, it MUST ignore every entry with `seq <= marks[writer]`, and every entry whose key is at or below the cut's key. On applying or installing a cut, its clock MUST take in the cut's time. A writer MUST NOT append an entry whose key is at or below its cut's key. A replica answers a `digest` with `install` (its snapshot and the entries above the asker's marks), instead of `repair`, if the asker's mark for some writer is below the cut's; it does the same for the answerer's marks in a `repair`. A `pull` is answered only with entries held, never from a snapshot.
+
+### 7.7 Blobs (version 0, provisional)
+
+This section is provisional, like sections 7.5 and 7.6: it fixes the fields of the messages and the rules for handling them, but not their encoding.
+
+**Chunks and manifests.** A blob is a byte string of `size` bytes, cut into chunks of `chunk_size` bytes, the last of which may be shorter; `1 <= chunk_size <= 2^20`, and writers SHOULD use `2^20` (1 MiB). An empty blob has no chunks. A chunk's hash is its BLAKE3 hash. The manifest is these bytes:
+
+```text
+size        8 bytes, unsigned, little-endian
+chunk_size  4 bytes, unsigned, little-endian
+hashes      ceil(size / chunk_size) chunk hashes of 32 bytes, in order
+```
+
+A manifest with a `chunk_size` outside the range, or another number of hashes, MUST be refused. The **blob id** is the BLAKE3 hash, in key-derivation mode with the context `"noxerve 2026 blob manifest"`, of the manifest's bytes.
+
+**Items.** A replica stores **items** by hash: a manifest under its blob's id, a chunk under its own hash. Before it stores an item it asked for under a hash, it MUST check it: a manifest must be valid and its blob id must be that hash; a chunk's hash must be that hash. An item that fails the check MUST be dropped.
+
+**Messages.**
+
+| Message | Fields | Answer |
+|---|---|---|
+| `pin` | blob id, manifest (optional), holder, sources | `pinned`, unless the manifest's blob id is not the blob id given |
+| `unpin` | blob id, holder | `unpinned` |
+| `pinned` | blob id, holder | none |
+| `unpinned` | blob id, holder | none |
+| `get` | hash | `item` if the replica stores an item under the hash, else `missing` |
+| `item` | hash, bytes | none |
+| `missing` | hash | none |
+
+A holder is an opaque byte string, naming whatever references the blob; sources is a list of members, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a holder resends them until it gets the answer.
+
+**Pins.** A replica keeps, per blob, its set of holders and its sources. A blob with at least one holder is **pinned**. A replica fetches the manifest of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last holder unpins a blob, the replica notes the time. After a grace period with no holder, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
+
+**Fetching.** A replica asks for an item with `get`, from one source at a time, and SHOULD limit its requests in flight, in all and per source. A request unanswered within a timeout counts as a failure of the source; the item MAY then be asked of another source. A replica SHOULD back off from a source after a failure, doubling the back-off with every failure in a row, and SHOULD prefer sources it has not yet asked for the item, then those with fewer failures in a row. After `missing`, or an item that fails its check, it SHOULD NOT ask that source for that item again for a while. A replica answers `get` from what it stores, whether or not it pins the blob.
+
+The reference implementation uses a timeout of 2 s, back-offs from 250 ms to 30 s, 5 s before asking a source again for an item, 16 requests in flight and 4 per source, and a grace period of 10 minutes.
+
 ## 8. Packages
 
 A service ships as one **package** file named `<id>-<version>.nox`, where `<id>` and `<version>` are the manifest's `service.id` and `service.version`.

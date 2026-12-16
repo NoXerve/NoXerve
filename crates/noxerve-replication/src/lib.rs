@@ -4,7 +4,10 @@
 //! - [`map`]: coordination-free. A delta-state CRDT map, last writer wins
 //!   per key by hybrid logical clock ([`hlc`]).
 //! - [`log`]: coordination-free. One append-only log per writer, folded by
-//!   readers in one deterministic order.
+//!   readers in one deterministic order, and compacted into a snapshot below
+//!   a cut that the holder of a [`lease`] chooses.
+//! - [`blob`]: coordination-free. Large immutable objects addressed by
+//!   their BLAKE3 hash, cut into chunks that replicas pull from each other.
 //! - [`register`]: leaderless quorum. A multi-writer atomic register (ABD).
 //! - [`lease`]: leaderless quorum. A lease held by a majority of voters,
 //!   with fencing tokens, succession by placement and planned handover.
@@ -19,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blob;
 pub mod hlc;
 pub mod ladder;
 pub mod lease;
@@ -90,6 +94,52 @@ pub enum Error {
         margin: u64,
         /// The time between renewal rounds.
         renew_every: u64,
+    },
+    /// A log compaction needs at least one replica.
+    #[error("the replica set is empty")]
+    NoReplicas,
+    /// An entry at or below a log's compaction cut that the snapshot does
+    /// not hold: it is refused, and a writer refuses to append it.
+    #[error("entry at or below the compaction cut")]
+    BelowCut,
+    /// This replica lacks entries that a cut's snapshot holds; it must
+    /// fetch the snapshot instead of compacting.
+    #[error("writer {writer}: marked up to {mark}, but the cut holds up to {cut}")]
+    BehindCut {
+        /// The writer.
+        writer: WorkerId,
+        /// This replica's high-water mark for it.
+        mark: u64,
+        /// The cut's mark for it.
+        cut: u64,
+    },
+    /// This replica's entries disagree with a cut: an entry it holds above
+    /// the cut's marks sorts at or below the cut, or the cut is older than
+    /// the replica's own.
+    #[error("the entries disagree with the compaction cut")]
+    CutMismatch,
+    /// A snapshot whose state does not have the cut's hash.
+    #[error("the snapshot does not match the cut's hash")]
+    SnapshotMismatch,
+    /// Bytes that do not decode as a blob manifest.
+    #[error("malformed blob manifest")]
+    BadManifest,
+    /// A manifest that does not hash to the blob id it was given for.
+    #[error("the manifest does not match the blob id")]
+    ManifestMismatch,
+    /// A chunk size of 0 or above the largest allowed.
+    #[error("chunk size {size}: need 1 to {max} bytes")]
+    ChunkSize {
+        /// The size given.
+        size: u32,
+        /// The largest allowed.
+        max: u32,
+    },
+    /// A chunk whose bytes do not hash to the hash the manifest lists.
+    #[error("chunk {index} does not match its hash")]
+    CorruptChunk {
+        /// The chunk's position in the manifest.
+        index: usize,
     },
     /// The write is older than what this replica already holds.
     #[error("stale write {got:?}, replica is at {current:?}")]
