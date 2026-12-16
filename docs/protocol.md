@@ -752,8 +752,9 @@ written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8
 | `capabilities.process` | boolean | `false` | |
 | `capabilities.admin` | boolean | `false` | |
 | `workers.min` | unsigned 32-bit integer | 1 | |
-| `workers.max` | unsigned 32-bit integer | unbounded | at least `workers.min` |
+| `workers.max` | unsigned 32-bit integer | unbounded | at least `workers.min`; absent when `workers.placement` is `per-node` |
 | `workers.replicas` | unsigned 32-bit integer | 3 | at least 1 |
+| `workers.placement` | string | `"distributed"` | `distributed` or `per-node` |
 | `limits.memory-mb` | unsigned 32-bit integer | 64 | |
 | `laws.<function>` | string, or table of `law` (string) and `effect-key` (string) | none | the law: `read-only`, `idempotent` or `once`; `effect-key` only with `once`, a parameter name; `<function>` as below |
 
@@ -816,7 +817,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `version` | unsigned integer | the envelope version: 0 |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
-| `listen` | text, optional | the sender's listen address, a link address (section 4.1); absent for a client |
+| `listen` | text, optional | the sender's member address: the link address (section 4.1) at which other workers reach it; absent for a client |
 | `credential` | byte string, optional | what the sender presents for admission (section 9.7); absent means empty |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 
@@ -838,19 +839,21 @@ A frame that does not decode ends the connection. When a connection ends, every 
 Each worker runs one membership state machine (`noxerve-membership`, described in [placement.md](placement.md#gossip-membership)), and carries its messages as `membership` frames:
 
 - The member identifier is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
-- The member address is the worker's listen address in the text form of section 4.1, as the listener reports it (with a port of 0 resolved).
-- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three members that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, and one entry `lease.<name>` for each lease whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5). A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it to their programs as an update. A change to other entries (`via`, `lease.<name>`) spreads the same way, but is not reported as an update.
+- The member address is the address at which other workers reach the worker, in the text form of section 4.1. It is the address the worker advertises, if it advertises one, and otherwise its first listener's address as the listener reports it (with a port of 0 resolved). A worker whose first listener is bound to an unspecified address (`0.0.0.0` or `[::]`) MUST advertise another address, since no peer can dial an unspecified one; the reference implementation refuses to start without one. An advertised address uses the first listener's link, and the worker must be reachable there: it may differ from the bound address because of the unspecified address, a NAT or a published port. The hello's `listen` field carries the same member address.
+- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three members that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, one entry `lease.<name>` for each lease whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5), `node` (the node the worker runs on, as its host names it, when the host says), and `health` (`degraded` or `draining`; absent while the worker serves as usual). A reader MUST treat a `health` value it does not know as `degraded`. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update. A change to `via` or `lease.<name>` spreads the same way, but is not reported as an update.
 
 The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it.
 
 Sending:
 
-- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both.
+- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both. The newest link a member worker opens replaces the pooled one: after a restart with the same peer key, the older link leads to a process that is gone. The worker then calls `functions` (section 9.3) on the replaced link, and closes it if no reply comes within 1 second. Two relayed links between the same pair are the exception: both ends keep the one opened by the smaller peer ID (section 9.8).
 - A membership join request, which names an address but no member, goes over a new link to that address: the address of the member that admitted the newcomer (section 9.7).
 - A message that answers a worker not yet in the member list (the `Sync` that answers a `Join`) goes back over the link the request came in on.
 - If a link cannot be opened within 3 seconds, the message is dropped, and the worker does not dial that address again for 500 ms. Membership tolerates lost messages.
 
 The worker calls the state machine's `tick` from a timer, at the deadline the state machine asks for and at least every 250 ms. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every member that is alive or suspected. Its epoch is local to each worker (section 6.1). When a member is declared dead or leaves, the worker closes its pooled link to it.
+
+**Restarting with the same key.** A worker that starts again with the same peer key has the same worker id and starts at incarnation 0, while the others may remember its earlier life at a higher incarnation, alive, suspected, dead or left. The member list it receives when it joins names that earlier life; the worker takes the next incarnation above it, as for a refutation, and its alive update at that incarnation brings it back into every view, with its new address and metadata. Records of dead and left members are kept for 120 seconds, so that older gossip cannot revive them; a restarted worker is admitted again within that time as after it.
 
 With the default timing (a protocol period of one second), a crashed worker leaves every other member's view within `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` periods of `n` members: 10 seconds for three workers. A worker that stops normally announces that it leaves, and the others record it as left at once.
 
@@ -861,7 +864,7 @@ A `call` asks the receiving worker to run its function `function`:
 | Field | Type | Meaning |
 |---|---|---|
 | `id` | unsigned integer | see section 9.1 |
-| `function` | text | `interface.function`, with the interface's short (`greet`) or full (`example:hello/greet@0.1.0`) name; or `functions` |
+| `function` | text | `interface.function`, with the interface's short (`greet`) or full (`example:hello/greet@0.1.0`) name; or `functions` or `members` |
 | `args` | array of NoxDataType values | the arguments, one per parameter, in order |
 | `callables` | array of descriptors, optional | the table that the arguments' callable indices refer to (section 9.4) |
 | `key` | byte string, optional | route by placement, as below |
@@ -869,7 +872,7 @@ A `call` asks the receiving worker to run its function `function`:
 | `idempotent` | boolean, default false | a hint: the sender believes the call is safe to repeat. It never decides a retry |
 | `any` | boolean, default false | without `key`: any worker of the group may run the call, and the receiver chooses one by load |
 
-A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values.
+A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's members, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the member address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it.
 
 **Routing.** A call with `key` runs on the worker responsible for the key:
 
@@ -877,11 +880,13 @@ A host converts each argument to the parameter's WIT type of its component and t
 ranked = place(salt, view, service_id, key, number of members in the view)
 ```
 
-with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. The receiver chooses by bounded loads over `ranked` (section 6.9), which is `ranked[0]` unless that worker is overloaded as the receiver sees it. A call without `key` runs on the receiving worker, unless it has `any` set and comes from a peer that is not a member of the group; the receiver then chooses among the members of its view and itself by two choices (section 6.9). It still runs a call with `any` itself when the function takes or returns a session (below), or when the caller is a local client (section 9.7), whose process only the receiver knows. If the chosen worker is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key` and without `any`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
+with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. The receiver chooses by bounded loads over `ranked` (section 6.9), which is `ranked[0]` unless that worker is overloaded as the receiver sees it. Health comes before load: the receiver then moves the members whose `health` (section 9.2) is `degraded` behind the others, and those that are `draining` behind all, keeping the bounded-loads order within each part; it reads its own health from what it announces. A call without `key` runs on the receiving worker, unless it has `any` set and comes from a peer that is not a member of the group; the receiver then chooses among the members of its view and itself by two choices (section 6.9), over the healthiest of them only: the serving ones if any, else the degraded ones, else the draining ones. It still runs a call with `any` itself when the function takes or returns a session (below), or when the caller is a local client (section 9.7), whose process only the receiver knows. If the chosen worker is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key` and without `any`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
 
 **Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries another worker, up to three workers in all, while the deadline allows: for a call with `key`, the next in the order of section 6.9; for a call with `any`, a new choice by two choices among the workers not tried yet. A `once` function is never repeated: it goes to exactly one worker, whichever load chose, and its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A worker with functions of its own program states their laws when it registers them, and a function registered without one is `once`.
 
 **Relays.** A call to another worker goes over a relayed link (section 9.8) when the caller has no direct one. If that link ends while the call waits for its reply, because a relay failed, the call is sent again to the same worker through the next relay when the function's law is `read-only` or `idempotent`, up to three attempts in all, while the deadline allows; a `once` call fails with `unavailable` and is not sent again. This holds for calls with `key`, calls with `any` and peer calls alike, before any retry on another worker. The callee's law decides, as for every retry: a call goes over one path at a time, and only a call that may repeat is ever sent over a second one.
+
+**Draining.** A worker about to leave announces `health = draining`, waits for the group to hear it (the reference runtime waits three protocol periods), keeps answering the calls it gets until those it runs have finished or its grace time ends, and then leaves (section 9.2). Keyed calls and calls with `any` go elsewhere meanwhile, as do `peer.call-any` and `peer.call-key`; calls sent to it directly still run.
 
 **Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service, directly or through relays. `peer.call-any(function, args)` sends it to another member that the host chooses by two choices, and `peer.call-key(key, attempt, function, args)` to the member at position `attempt` (modulo the length) of the bounded-loads order for `key` (section 6.9), computed over the view without the calling worker, which cannot run its own exports while it waits. The host sends each of the three once; the SDK repeats them by the function's law. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
 
@@ -960,7 +965,7 @@ k = min([workers] replicas, number of members in the view)
 | `{"map-repair": {...}}` | `delta`: entries in the buckets that differ; `digest`: the answerer's digest | `map-delta` with what the answerer lacks, or nothing |
 | `{"map-get": {...}}` | `id`, `key` | `map-got` |
 | `{"map-got": {...}}` | `id`, `entry`: the entry, tombstones included, or null | none |
-| `{"register-request": {...}}` | `key`, `request` | `register-reply` |
+| `{"register-request": {...}}` | `key`, `request` | `register-reply`, or nothing (below) |
 | `{"register-reply": {...}}` | `key`, `reply` | none |
 
 Answers go back over the link the message came in on.
@@ -980,10 +985,23 @@ A worker applies a write to its own copy and sends the delta to the other worker
 | Message | Fields |
 |---|---|
 | request `{"query": {...}}` | `id` (`op`, `attempt`), `epoch` |
+| request `{"prepare": {...}}` | `id`, `epoch`, `ballot`: a tag |
 | request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`), `value` (bytes or null) |
-| reply `{"query": {...}}` | `id`, `tag`, `value` |
+| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is `(0, 0, 0)` |
+| reply `{"promise": {...}}` | `id`, `tag`, `value` |
+| reply `{"rejected": {...}}` | `id`, `above`: a tag |
 | reply `{"stored": {...}}` | `id` |
 | reply `{"fenced": {...}}` | `id`, `epoch` |
+
+A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. Tags are ordered by `epoch`, then `sequence`, then `writer`. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+
+1. `query`: answers with its tag, value and promise.
+2. `prepare`: if `ballot` is above both its promise and its tag, promises it and answers `promise` with its tag and value; otherwise answers `rejected` with the larger of its promise and its tag.
+3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`.
+
+A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store` of the new value, or of the value found if it differs from the expected one, under the ballot. An operation whose phase gets `rejected` goes on as such a round, with a ballot above every tag and promise seen, unless that would store its own value a second time after another value came (then it fails with `failed`: it may or may not have taken effect). The vectors in `spec/vectors/register.json` give a replica's answers.
+
+A worker with a data directory MUST store a replica's epoch, promise, tag and value on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts; a replica that cannot store a change sends no reply. A worker without one keeps its replicas in memory.
 
 The client's epoch is the larger of its view's epoch and the largest epoch it was fenced with. An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds.
 
@@ -1139,7 +1157,7 @@ The reasons:
 | `reason` | When |
 |---|---|
 | `denied` | the member's admission decision refused the newcomer, or the newcomer runs another service or package |
-| `collision` | another live link from a member with the same worker id is open: two processes hold the same peer key |
+| `collision` | another link from a member with the same worker id is open and answers a `functions` call within 1 second: two live processes hold the same peer key. A link that does not answer leads to an earlier process of the same worker that is gone: the member closes it and goes on with the join |
 | `not-announced` | the member cannot tell the group: it has not joined a group yet, or it has left |
 | `unknown` | any other reason |
 

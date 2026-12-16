@@ -1,7 +1,7 @@
 //! Runs the register in a deterministic simulated network (random delays,
 //! loss, duplication, crashed replicas, concurrent clients, epoch changes)
-//! and checks every history for linearizability and every operation for
-//! completion.
+//! with reads, writes and compare-and-sets, and checks every history for
+//! linearizability and every operation for completion.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -19,6 +19,13 @@ enum Action {
     Write(u64),
     /// The value returned; `None` means the register was never written.
     Read(Option<u64>),
+    /// A compare-and-set of `expected` to `new`, and what it found: `None`
+    /// if it swapped (or did not complete), else the value it found.
+    Cas {
+        expected: Option<u64>,
+        new: u64,
+        found: Option<Option<u64>>,
+    },
 }
 
 /// One operation of a history. Times are positions in one global order of
@@ -38,7 +45,7 @@ fn linearizable(history: &[HistOp]) -> bool {
     let ops: Vec<HistOp> = history
         .iter()
         .copied()
-        .filter(|o| o.response.is_some() || matches!(o.action, Action::Write(_)))
+        .filter(|o| o.response.is_some() || !matches!(o.action, Action::Read(_)))
         .collect();
     assert!(ops.len() <= 128, "history too long for the checker");
     let mut seen = HashSet::new();
@@ -70,6 +77,21 @@ fn search(
             Action::Write(v) => Some(v),
             Action::Read(r) if r == value => value,
             Action::Read(_) => continue,
+            // Swapped, or did not complete and takes effect now.
+            Action::Cas {
+                expected,
+                new,
+                found: None,
+            } if expected == value => Some(new),
+            // Did not complete, and finds another value: no effect.
+            Action::Cas { found: None, .. } if ops[i].response.is_none() => value,
+            Action::Cas { found: None, .. } => continue,
+            Action::Cas {
+                expected,
+                found: Some(f),
+                ..
+            } if f == value && f != expected => value,
+            Action::Cas { .. } => continue,
         };
         if search(ops, done | (1 << i), next, seen) {
             return true;
@@ -114,6 +136,34 @@ fn checker_accepts_concurrent_and_rejects_stale_reads() {
     ]));
     // A value nobody wrote.
     assert!(!linearizable(&[op(0, Some(1), Read(Some(7)))]));
+    let cas = |expected, new, found| Cas {
+        expected,
+        new,
+        found,
+    };
+    // Two compare-and-sets from the same value: only one may swap.
+    assert!(!linearizable(&[
+        op(0, Some(1), Write(1)),
+        op(2, Some(5), cas(Some(1), 2, None)),
+        op(3, Some(6), cas(Some(1), 3, None)),
+    ]));
+    assert!(linearizable(&[
+        op(0, Some(1), Write(1)),
+        op(2, Some(5), cas(Some(1), 2, None)),
+        op(3, Some(6), cas(Some(1), 3, Some(Some(2)))),
+        op(7, Some(8), Read(Some(2))),
+    ]));
+    // A mismatch must report the value then held.
+    assert!(!linearizable(&[
+        op(0, Some(1), Write(1)),
+        op(2, Some(3), cas(Some(5), 2, Some(None))),
+    ]));
+    // A compare-and-set that did not complete may have swapped.
+    assert!(linearizable(&[
+        op(0, Some(1), Write(1)),
+        op(2, None, cas(Some(1), 2, None)),
+        op(3, Some(4), Read(Some(2))),
+    ]));
     // An incomplete write may have taken effect, or not.
     assert!(linearizable(&[
         op(0, None, Write(1)),
@@ -174,6 +224,9 @@ struct Client {
     client: RegisterClient,
     running: Option<(Operation<u64>, usize)>,
     left: usize,
+    /// The last value this client read or wrote, which its compare-and-sets
+    /// expect.
+    last: Option<u64>,
 }
 
 struct Settings {
@@ -202,6 +255,11 @@ struct Sim {
     next_value: u64,
     /// Operations that were fenced at least once.
     fenced: usize,
+    /// Operations that ended, and how compare-and-sets ended.
+    ended: usize,
+    swapped: usize,
+    mismatched: usize,
+    conflicts: usize,
 }
 
 const CLIENT_BASE: u64 = 1000;
@@ -222,12 +280,17 @@ impl Sim {
                     client: RegisterClient::new(CLIENT_BASE + i as u64, config.clone(), 1),
                     running: None,
                     left: s.ops_per_client,
+                    last: None,
                 })
                 .collect(),
             history: Vec::new(),
             order: 0,
             next_value: 1,
             fenced: 0,
+            ended: 0,
+            swapped: 0,
+            mismatched: 0,
+            conflicts: 0,
             s,
         };
         for c in 0..sim.s.clients {
@@ -287,13 +350,25 @@ impl Sim {
 
     fn start(&mut self, c: usize) {
         let invoke = self.tick();
-        let write = self.rng.percent(50);
+        let pick = self.rng.below(100);
         let client = &mut self.clients[c];
         client.left -= 1;
-        let ((op, out), action) = if write {
+        let ((op, out), action) = if pick < 40 {
             let v = self.next_value;
             self.next_value += 1;
             (client.client.write(v), Action::Write(v))
+        } else if pick < 70 {
+            let v = self.next_value;
+            self.next_value += 1;
+            let expected = client.last;
+            (
+                client.client.compare_and_set(expected, v),
+                Action::Cas {
+                    expected,
+                    new: v,
+                    found: None,
+                },
+            )
         } else {
             (client.client.read(), Action::Read(None))
         };
@@ -344,10 +419,31 @@ impl Sim {
                 if let Some(outcome) = outcome {
                     let response = self.tick();
                     self.fenced += usize::from(fenced);
+                    self.ended += 1;
                     let h = &mut self.history[idx];
-                    h.response = Some(response);
-                    if let Outcome::Read { value, .. } = outcome {
-                        h.action = Action::Read(value);
+                    // A conflict may or may not have taken effect: the
+                    // operation stays open forever.
+                    if outcome != Outcome::Conflict {
+                        h.response = Some(response);
+                    }
+                    let last = &mut self.clients[to].last;
+                    match (outcome, &mut h.action) {
+                        (Outcome::Read { value, .. }, a) => {
+                            *a = Action::Read(value);
+                            *last = value;
+                        }
+                        (Outcome::Mismatch { value, .. }, Action::Cas { found, .. }) => {
+                            *found = Some(value);
+                            *last = value;
+                            self.mismatched += 1;
+                        }
+                        (Outcome::Swapped { .. }, Action::Cas { new, .. }) => {
+                            *last = Some(*new);
+                            self.swapped += 1;
+                        }
+                        (Outcome::Written { .. }, Action::Write(v)) => *last = Some(*v),
+                        (Outcome::Conflict, _) => self.conflicts += 1,
+                        (o, a) => panic!("{o:?} ends {a:?}"),
                     }
                     let client = &mut self.clients[to];
                     client.client.observe_epoch(epoch);
@@ -378,7 +474,7 @@ impl Sim {
 
     fn all_done(&self) -> bool {
         self.history.len() == self.s.clients * self.s.ops_per_client
-            && self.history.iter().all(|h| h.response.is_some())
+            && self.ended == self.history.len()
     }
 }
 
@@ -390,6 +486,7 @@ fn linearizable_and_live_with_a_minority_crashed() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(300);
     let mut fenced = 0;
+    let (mut swapped, mut mismatched, mut conflicts) = (0, 0, 0);
     for seed in 0..seeds {
         let replicas = if seed % 2 == 0 { 3 } else { 5 };
         let mut sim = Sim::new(
@@ -419,8 +516,18 @@ fn linearizable_and_live_with_a_minority_crashed() {
                 .join("\n")
         );
         fenced += sim.fenced;
+        swapped += sim.swapped;
+        mismatched += sim.mismatched;
+        conflicts += sim.conflicts;
     }
     assert!(fenced > 0, "no operation was ever fenced");
+    assert!(
+        swapped > 0 && mismatched > 0,
+        "compare-and-sets: {swapped} swapped, {mismatched} found another value"
+    );
+    eprintln!(
+        "compare-and-sets: {swapped} swapped, {mismatched} mismatched; {conflicts} conflicts"
+    );
 }
 
 #[test]
@@ -442,6 +549,7 @@ fn no_progress_without_a_majority() {
     sim.replicas[0].1 = false;
     sim.replicas[2].1 = false;
     sim.run(20_000);
+    assert_eq!(sim.ended, 0);
     assert!(sim.history.iter().all(|h| h.response.is_none()));
     // Safety holds all the same.
     assert!(linearizable(&sim.history));

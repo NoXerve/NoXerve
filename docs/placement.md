@@ -37,7 +37,7 @@ Placement is used at two levels:
 1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). A service manager's daemon on each chosen node starts a worker process for the service (planned).
 2. **Which workers of a service handle a key**: `place` over the service's workers. Workers reach this through `place` in the runtime library, and hosted components through `group.place` in [the WIT](../wit/noxerve.wit).
 
-This is the default placement mode, `distributed`. A per-node service (planned, `[workers] placement = "per-node"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+This is the default placement mode, `distributed`. A per-node service (`[workers] placement = "per-node"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 ### Why rendezvous hashing
 

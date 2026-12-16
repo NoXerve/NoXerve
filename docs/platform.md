@@ -54,6 +54,7 @@ Addresses name their link explicitly. The program gives the runtime library link
 ```rust
 Worker::builder("org.example.greeter")
     .listen("quic://[::]:43100")
+    .advertise("quic://[2001:db8::11]:43100")
     .listen("unix:///run/greeter.sock")
     .join("quic://192.168.1.10:43100")
 ```

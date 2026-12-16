@@ -11,7 +11,7 @@ NoXerve has zero center: no node, process or group of them that the rest depends
 
 ## Distributed protocol, local edges
 
-The protocol is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-node service, planned), and other services use it through its interface like any other service. If that node is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the protocol never is. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+The protocol is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a system that runs as a single instance. Each is wrapped in a service that is deliberately not distributed (a per-node service), and other services use it through its interface like any other service. If that node is down, the thing it wraps is unavailable, which is a fact about the hardware, not a center in the design. The edge may be local; the protocol never is. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 ## The coordination ladder
 

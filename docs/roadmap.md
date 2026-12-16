@@ -25,6 +25,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown)
 - [x] Joining through any member: addresses tried in random order, the answer carries the worker id, the member's view and the group's placement seed
 - [x] Events for the program: joined, updated, left or failed, view changed
+- [x] An advertised member address next to the listen addresses, for workers bound to `0.0.0.0` or `[::]`, behind a NAT or on a published port
+- [x] The signal that a worker's first view is complete (`view_complete`, `ViewComplete`): the join answered, every listed member seen, gossip settled for one period
+- [x] Rejoining with the same peer key after a restart: links to the earlier process close when they stop answering, and membership takes the restarted worker back with a higher incarnation
 - [x] The client library (`client::Client`): connect to any worker of a service, present a credential, call it, hold callables and sessions, invoke callables
 - [x] Callables: native closures and a component's own callables, `callables.drop` when the last handle is gone
 - [x] Unix-socket and QUIC links between worker processes, with a pool of links that opens them again when needed
@@ -50,10 +53,12 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Relayed links: members that cannot link directly reach each other through one or two members that link to both, with TLS 1.3 end to end inside the relayed stream, admission at the ends, relays ranked by rendezvous score keyed by the destination after a small `via` hint in membership, a hop limit, caps on relayed streams, and failover to the next relay for calls whose law allows a repeat; tested with refused direct links, a killed relay, a relay that changes bytes and the hop limit
 - [ ] Load reported by members in membership, so that a caller also sees the load other callers put on a worker
 - [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
+- [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
+- [x] Register compare-and-set, as a round of single-value Paxos over the same replicas (checked for linearizability in the simulated network with reads and writes), and register replicas kept in the worker's data directory across restarts
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
 - [ ] Placement wired to node profiles and service needs, with the profile stated by the host
-- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"`; a client reaches the worker of a per-node service on its own node, or one picked by key
+- [x] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"` in the manifest; the host names each worker's node, the group gossips it, and a client finds the worker of a per-node service on its own node through `members`, or calls one picked by key
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`, for kernel-mode service managers
 - [ ] Hosts that offer their node: a host states its node's profile and starts worker processes when the runtime library asks (the protocol for starting a worker on another node)
 - [ ] Scaling: the runtime library keeps each service between `[workers] min` and `max` from load, on nodes that meet `[needs]`, decided by computed choice
@@ -72,6 +77,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 ## M4: no planned downtime ([updates.md](updates.md))
 
 - [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
+- [x] Health in membership (serving, degraded, draining): keyed calls prefer healthier workers; a draining worker finishes its calls, then leaves
 - [ ] `health` and `drain` lifecycle exports; `cargo nox pack` requires them
 - [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo nox pack` refuse a function without one, and the callee's law alone decides retries
 - [ ] Effect keys: a `once` function's key taken once by the callee, so that callers may retry it

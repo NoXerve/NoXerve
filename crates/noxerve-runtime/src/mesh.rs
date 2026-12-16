@@ -56,7 +56,7 @@ use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, LeaseFrame,
-    LocalLease, LocalLeaseAnswer, LocalLeaseReply, Refused, RefusedReason, Release, Reply,
+    LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS, Refused, RefusedReason, Release, Reply,
     Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
@@ -121,6 +121,9 @@ pub(crate) struct MeshConfig {
     pub credential: Vec<u8>,
     /// Facts about this worker, gossiped to the group.
     pub detail: Detail,
+    /// Metadata the runtime library announces besides the fixed entries,
+    /// such as the worker's node.
+    pub announced: BTreeMap<String, String>,
     /// The program's admission decision; without one, every peer is
     /// admitted.
     pub admit: Option<Admit>,
@@ -138,6 +141,9 @@ pub(crate) struct Mesh {
     salt: ClusterSalt,
     credential: Vec<u8>,
     detail: Mutex<Detail>,
+    announced: Mutex<BTreeMap<String, String>>,
+    /// The calls and invocations this worker is running.
+    pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
     admit: Option<Admit>,
     events: Events,
@@ -197,6 +203,8 @@ impl Mesh {
             seed: config.seed,
             credential: config.credential,
             detail: Mutex::new(config.detail),
+            announced: Mutex::new(config.announced),
+            in_flight: Default::default(),
             addrs: Mutex::new(Vec::new()),
             admit: config.admit,
             events: config.events,
@@ -338,7 +346,7 @@ impl Mesh {
         }
     }
 
-    fn meta(&self) -> BTreeMap<String, String> {
+    pub(crate) fn meta(&self) -> BTreeMap<String, String> {
         let mut meta = wire::member_meta(
             &self.service,
             &self.digest,
@@ -351,7 +359,30 @@ impl Mesh {
         if !via.is_empty() {
             meta.insert(wire::META_VIA.into(), via);
         }
+        meta.extend(self.announced.lock().expect("announced lock").clone());
         meta
+    }
+
+    /// What this worker announces under the metadata key `key`, if anything.
+    pub(crate) fn announced(&self, key: &str) -> Option<String> {
+        self.announced
+            .lock()
+            .expect("announced lock")
+            .get(key)
+            .cloned()
+    }
+
+    /// Announces `value` under the metadata key `key` (removes it, with
+    /// `None`), and gossips the new metadata.
+    pub(crate) fn announce(self: &Arc<Self>, key: &str, value: Option<String>) {
+        {
+            let mut announced = self.announced.lock().expect("announced lock");
+            match value {
+                Some(v) => announced.insert(key.to_string(), v),
+                None => announced.remove(key),
+            };
+        }
+        self.publish_meta();
     }
 
     /// Gossips this worker's metadata again, after a change that the
@@ -412,6 +443,15 @@ impl Mesh {
         }
     }
 
+    /// Runs `f` on the membership state machine, once it runs.
+    pub(crate) fn with_membership<R>(&self, f: impl FnOnce(&Membership) -> R) -> Option<R> {
+        self.membership
+            .lock()
+            .expect("membership lock")
+            .as_ref()
+            .map(f)
+    }
+
     /// What the group knows about worker `id`.
     pub(crate) fn peer_info(&self, id: WorkerId) -> Option<PeerInfo> {
         let guard = self.membership.lock().expect("membership lock");
@@ -423,12 +463,16 @@ impl Mesh {
 
     /// Starts serving `listeners`: accepts connections, runs membership
     /// (joining through `join`, or starting a group of its own), and keeps
-    /// the state replicas in sync. The first listener's address is the
-    /// member address; the others are advertised next to it. Returns at
-    /// once; the work runs in tasks.
-    pub(crate) fn start(self: &Arc<Self>, listeners: Vec<Box<dyn Listener>>, join: Vec<String>) {
-        let mut addrs = listeners.iter().map(|l| l.local_addr().to_string());
-        let addr = addrs.next().expect("at least one listener");
+    /// the state replicas in sync. `addr` is the member address, which the
+    /// first listener serves; the other listeners' addresses are advertised
+    /// next to it. Returns at once; the work runs in tasks.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        listeners: Vec<Box<dyn Listener>>,
+        addr: String,
+        join: Vec<String>,
+    ) {
+        let addrs = listeners.iter().skip(1).map(|l| l.local_addr().to_string());
         *self.addrs.lock().expect("addrs lock") = addrs.collect();
         let _ = self.listen.set(addr.clone());
         let mut membership = Membership::new(
@@ -909,19 +953,22 @@ impl Mesh {
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => {
-                let answer = self.answer_join(link);
-                let frame = match answer {
-                    Ok(mut admitted) => {
-                        admitted.id = join.id;
-                        Frame::Admitted(admitted)
-                    }
-                    Err((reason, message)) => Frame::Refused(Refused {
-                        id: join.id,
-                        reason,
-                        message,
-                    }),
-                };
-                let _ = link.post(&frame);
+                let mesh = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move {
+                    let frame = match mesh.answer_join(&link).await {
+                        Ok(mut admitted) => {
+                            admitted.id = join.id;
+                            Frame::Admitted(admitted)
+                        }
+                        Err((reason, message)) => Frame::Refused(Refused {
+                            id: join.id,
+                            reason,
+                            message,
+                        }),
+                    };
+                    let _ = link.post(&frame);
+                });
             }
             Frame::Admitted(_) => {}
             Frame::Membership(message) => {
@@ -1094,7 +1141,7 @@ impl Mesh {
     }
 
     /// Whether the newcomer on `link` may join, and if so what it needs.
-    fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
+    async fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
         if !link.is_member() {
             return Err((
                 RefusedReason::Denied,
@@ -1116,17 +1163,28 @@ impl Mesh {
                 }
             }
         }
-        // Another live process with the same worker id: two processes hold
-        // one peer key.
-        let other =
-            self.links.lock().expect("links lock").values().any(|l| {
+        // Another link from the same worker id: a process that held the
+        // key before and restarted, or a second live process with the same
+        // key. Only a link that still answers is a collision; the others
+        // lead to a process that is gone, and close.
+        let others: Vec<Arc<Link>> = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .filter(|l| {
                 l.id != link.id && l.worker == link.worker && l.is_member() && !l.is_closed()
-            });
-        if other {
-            return Err((
-                RefusedReason::Collision,
-                format!("worker {} is already connected", link.worker),
-            ));
+            })
+            .cloned()
+            .collect();
+        for other in others {
+            if answers(&other).await {
+                return Err((
+                    RefusedReason::Collision,
+                    format!("worker {} is already connected", link.worker),
+                ));
+            }
+            other.conn.close().await;
         }
         let view = self.view();
         Ok(Admitted {
@@ -1160,6 +1218,9 @@ impl Mesh {
                 Value::List(names.into_iter().map(Value::Text).collect()),
                 vec![],
             ));
+        }
+        if function == MEMBERS {
+            return Ok((crate::nodes::members(self), vec![]));
         }
         // Sessions stay with the clients that open them directly, and so
         // does what the kernel says about a client's process.
@@ -1272,11 +1333,13 @@ impl Mesh {
         if !here {
             ranked.retain(|&w| w != self.me);
         }
-        self.balance
+        let order = self
+            .balance
             .lock()
             .expect("balance lock")
             .loads
-            .bounded_order(&ranked)
+            .bounded_order(&ranked);
+        crate::nodes::by_health(self, order)
     }
 
     /// Where a call without a key goes: the power of two choices over the
@@ -1291,6 +1354,7 @@ impl Mesh {
             .filter(|w| !tried.contains(w) && (here || *w != self.me))
             .collect();
         let local = (here && !tried.contains(&self.me)).then_some(self.me);
+        let (members, local) = crate::nodes::healthiest(self, members, local);
         let now = self.now();
         let mut guard = self.balance.lock().expect("balance lock");
         let Balance { loads, rng } = &mut *guard;
@@ -1342,6 +1406,7 @@ impl Mesh {
         from: Origin,
         deadline: Instant,
     ) -> Answer {
+        let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Call {
@@ -1364,6 +1429,7 @@ impl Mesh {
         handles: Vec<Handle>,
         deadline: Instant,
     ) -> Answer {
+        let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Invoke {
@@ -1854,21 +1920,25 @@ impl Link {
 
 /// What membership metadata says about a worker.
 fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> PeerInfo {
-    let mut addrs = vec![addr.to_string()];
-    if let Some(more) = meta.get(wire::META_ADDRS) {
-        addrs.extend(more.split(' ').filter(|a| !a.is_empty()).map(String::from));
+    PeerInfo::from_meta(worker, addr, meta)
+}
+
+/// How long a link that may lead to a process that is gone has to answer.
+const ALIVE_CHECK: Duration = Duration::from_secs(1);
+
+/// Whether the peer on `link` still answers: a `functions` call, which its
+/// runtime library answers itself.
+async fn answers(link: &Arc<Link>) -> bool {
+    if link.is_closed() {
+        return false;
     }
-    let detail = meta
-        .iter()
-        .filter_map(|(k, v)| {
-            k.strip_prefix(wire::META_DETAIL)
-                .map(|k| (k.to_string(), v.clone()))
-        })
-        .collect();
-    PeerInfo {
-        worker,
-        addrs,
-        detail,
+    let deadline = Instant::now() + ALIVE_CHECK;
+    match link
+        .call(FUNCTIONS, Vec::new(), Vec::new(), None, deadline, true)
+        .await
+    {
+        Ok(_) => true,
+        Err(f) => !matches!(f.kind, FailureKind::Timeout | FailureKind::Unavailable),
     }
 }
 

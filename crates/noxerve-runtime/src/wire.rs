@@ -50,6 +50,10 @@ pub const VERSION: u32 = 0;
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
 
+/// The request name that lists the members of a worker's view, with the
+/// node each runs on and its addresses.
+pub const MEMBERS: &str = "members";
+
 /// One frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -401,7 +405,7 @@ pub struct MapEntry {
 }
 
 /// A register tag: stamp, then writer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct RegisterTag {
     /// The stamp's epoch.
@@ -433,6 +437,16 @@ pub enum RegisterRequest {
         /// The client's epoch.
         epoch: u64,
     },
+    /// "Promise to store nothing older than `ballot`, and tell me what you
+    /// hold": the first phase of a round of Paxos, for a compare-and-set.
+    Prepare {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The ballot.
+        ballot: RegisterTag,
+    },
     /// "Hold this value unless you hold a newer one."
     Store {
         /// The request.
@@ -461,6 +475,27 @@ pub enum RegisterReply {
         /// Its value, if it was ever written.
         #[serde(default, with = "opt_bytes")]
         value: Option<Vec<u8>>,
+        /// The largest ballot it promised; absent means none.
+        #[serde(default, skip_serializing_if = "is_zero_tag")]
+        promised: RegisterTag,
+    },
+    /// The replica promised the ballot; the tag and value it holds.
+    Promise {
+        /// The request.
+        id: RegisterId,
+        /// Its tag.
+        tag: RegisterTag,
+        /// Its value, if it was ever written.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+    },
+    /// The replica refuses a prepare or a store: it holds or promised
+    /// `above`.
+    Rejected {
+        /// The request.
+        id: RegisterId,
+        /// The larger of its tag and its promise.
+        above: RegisterTag,
     },
     /// The replica holds that tag or a newer one.
     Stored {
@@ -474,6 +509,10 @@ pub enum RegisterReply {
         /// The replica's epoch.
         epoch: u64,
     },
+}
+
+fn is_zero_tag(t: &RegisterTag) -> bool {
+    *t == RegisterTag::default()
 }
 
 /// A message of the declared lease `name`, between workers of one service.
@@ -996,6 +1035,11 @@ pub(crate) const META_DIGEST: &str = "digest";
 pub(crate) const META_ADDRS: &str = "addrs";
 /// The prefix of the membership metadata keys that hold a worker's detail.
 pub(crate) const META_DETAIL: &str = "detail.";
+/// The member metadata key of the node a worker runs on, as its host names
+/// it.
+pub(crate) const META_NODE: &str = "node";
+/// The member metadata key of a worker's health.
+pub(crate) const META_HEALTH: &str = "health";
 /// The prefix of the membership metadata keys that hold the voter set a
 /// worker is pinned to, per lease: `lease.<name>`, worker ids separated by
 /// spaces.
@@ -1070,7 +1114,7 @@ mod plain_bytes {
 }
 
 /// `Option<Vec<u8>>` as null or a CBOR byte string.
-mod opt_bytes {
+pub(crate) mod opt_bytes {
     use serde::de::{Deserializer, Error, Visitor};
     use serde::ser::Serializer;
 

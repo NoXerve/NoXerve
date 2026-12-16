@@ -432,6 +432,16 @@ impl Client {
         }
     }
 
+    /// Lists the members of the worker's group, as that worker knows them:
+    /// each with its addresses, the node it runs on and its health. A
+    /// client of a per-node service picks the worker on its own node from
+    /// it; for work tied to a key it sets [`Options::key`] instead, and the
+    /// worker it calls passes the call on.
+    pub async fn members(&mut self) -> Result<Vec<crate::PeerInfo>, ClientError> {
+        let returned = self.call(crate::wire::MEMBERS, Vec::new()).await?;
+        crate::nodes::members_of(returned.value).map_err(ClientError::Protocol)
+    }
+
     /// Closes the connection. The worker gives up the callables and
     /// sessions it lent on it.
     pub async fn close(self) {

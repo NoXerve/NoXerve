@@ -67,6 +67,7 @@ let functions = Functions::new().add("greet.echo", |req| async move {
 let worker = Worker::builder("org.example.greeter")
     .key_file("greeter.key")                 // its peer key, created if missing
     .listen("quic://0.0.0.0:43100")          // also unix:///path; repeat for more
+    .advertise("quic://192.168.1.11:43100")  // the address the others dial
     .join("quic://192.168.1.10:43100")       // any member will do
     .credential(b"the shared secret".to_vec())
     .detail("name", "office")
@@ -91,13 +92,15 @@ let worker = Worker::builder("org.example.greeter")
 | a peer key (or a path to one) | the worker's identity; its worker id derives from it |
 | a service id | which group it belongs to; a hosted component's manifest names it |
 | listen addresses | `quic://` or `unix://` link addresses |
+| a node name | the node the worker runs on, as its host names it; required for a per-node service |
+| an advertised address | the address the other workers dial, when it differs from the first listen address: a socket bound to `0.0.0.0` or `[::]`, a NAT, a published port |
 | join addresses | members to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |
-| an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed |
+| an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
 | native functions, or a WebAssembly component | what answers calls |
 | declared state | `map` and `register` objects, and leases; a component's manifest declares the objects |
-| a data directory | where the worker keeps durable state: each lease voter's |
+| a data directory | where the worker keeps durable state: each lease voter's, and each register replica's |
 
 | The program calls | Does |
 |---|---|
@@ -106,15 +109,27 @@ let worker = Worker::builder("org.example.greeter")
 | `call_any(function, ...)` | calls one member, this one included, chosen by load |
 | `broadcast(function, ...)` | calls every other member at once |
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
-| `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove` |
+| `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`; a register also has `compare_and_set` |
 | `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
-| `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member, placement |
+| `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member (its addresses, detail, node and health), placement |
+| `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest member on a node |
+| `health()`, `set_health(health)` | how this worker says it is doing: serving, degraded or draining. Keyed calls, and calls chosen by load, go to serving members first, then degraded ones, then draining ones |
+| `drain(grace)` | announces draining, waits for the group to hear it and for the calls it runs to finish (at most `grace`), then leaves |
+| `view_complete()` | waits until the first view is complete (below) |
 | `update(addrs, detail)` | announces new addresses or detail |
 | `shutdown()` | leaves the group, tells the others and stops |
 
 The client side is in the same library: `noxerve_runtime::client::Client::connect` connects to any worker of a service over a link, presents a credential, calls functions, holds the callables and sessions it gets back, and invokes callables. A shell and a service manager's command are built on it.
 
 **Joining.** The worker listens first. Then it tries its join addresses in random order, so newcomers spread over the members, and skips those that do not answer. The member that answers runs its program's admission decision on the newcomer's credential and detail, then admits it with what it needs to start (its worker id, the member's view and the group's placement seed) or refuses it with a reason: denied, collision, not announced, or unknown. An admitted newcomer joins the group's gossip membership through that member. See [protocol.md, section 9.7](protocol.md#97-admission-and-joining).
+
+**The first view.** Right after joining, a worker's view fills in as gossip arrives. A program that decides from the view, such as a service manager that places work on the nodes it sees, waits for `view_complete()`, or the `ViewComplete` event, which come once per worker. The view is complete when all of these hold:
+
+1. The member the worker joined through answered with its member list. A worker that starts a group has nothing to wait for: its view is complete at once.
+2. Every worker named in the join answer is in the view, or the worker learned that it died or left.
+3. The view's member set then stayed the same for one protocol period of membership: 1 second by default.
+
+**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its lease voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. The member it joins through checks the links it still has to that worker id: a link that does not answer within a second leads to the process that is gone, and is closed; only one that answers is a collision of two live processes. The member list the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
 
 ```mermaid
 sequenceDiagram
@@ -137,7 +152,7 @@ Admission is local: every member decides about every peer that opens a link to i
 
 The protocol is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a system that runs as a single instance. Each of these is wrapped in a service that is **deliberately not distributed**, and other services use it through its interface like any other service. The edge may be local; the protocol never is.
 
-A service chooses how its workers are placed (planned):
+A service chooses how its workers are placed:
 
 ```toml
 [workers]
@@ -146,7 +161,9 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 ```
 
 - **`distributed`** (the default): workers run on nodes chosen by placement, and each call or piece of state goes to the workers responsible for its key.
-- **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client reaches the worker on its own node, or one picked by key.
+- **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client reaches the worker on its own node, or one picked by key. The manifest takes no `[workers] max`: the eligible nodes decide how many run.
+
+For a per-node service, the host that starts a worker names the node it runs on (`node(name)` on the worker builder), and the runtime library announces it to the group; a hosted per-node component does not start without it. Service code never names a node. A client asks any worker for the group's `members`, each with its node, its addresses and its health, and connects to the one on its own node (`on_node(name)` does the same inside the group). For work tied to a key, a client calls any worker with the key, and placement picks the worker as for any service. Which nodes get a worker is the host's part: one on every node whose profile meets `[needs]` (`Needs::met_by` in `noxerve-placement`).
 - **A single instance**: `[workers] max = 1` with a `lease`. The runtime library places it and moves it when its node fails.
 
 ### Kernel mode and user mode (planned)
@@ -193,7 +210,7 @@ Imported by every hosted service:
 | `workers` | `spawn`, `stop`, `list`, its own workers | planned |
 | streams and events | WASI 0.3 streams; event exports | planned |
 
-Implemented by every hosted service: `lifecycle` (`start`, `stop`, later `health`, `drain`) and `callables` (`invoke`, `drop`).
+Implemented by every hosted service: `lifecycle` (`start`, `stop`; later `health` and `drain`, which the runtime library's `set_health` and `drain` will call) and `callables` (`invoke`, `drop`).
 
 Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
 

@@ -497,15 +497,28 @@ impl Mesh {
     pub(crate) fn pool_member(&self, link: &Arc<Link>) {
         let opener = |l: &Link| if l.opened { self.key.peer_id() } else { l.peer };
         let mut pool = self.pool.lock().expect("pool lock");
-        let keep = match pool.get(&link.worker) {
-            Some(old) if Arc::ptr_eq(old, link) => true,
-            Some(old) if !old.is_closed() => {
-                !(old.relayed && link.relayed && opener(link) < opener(old))
+        let replace = match pool.get(&link.worker) {
+            Some(old) if Arc::ptr_eq(old, link) => false,
+            // Two relayed links between the same pair: both ends keep the
+            // one the smaller peer ID opened.
+            Some(old) if old.relayed && link.relayed && !old.is_closed() => {
+                opener(link) < opener(old)
             }
-            _ => false,
+            // Otherwise the newest link serves the worker: after a restart
+            // with the same key, the old link leads to a process that is
+            // gone. It closes once it stops answering.
+            _ => true,
         };
-        if !keep {
-            pool.insert(link.worker, link.clone());
+        if replace {
+            let old = pool.insert(link.worker, link.clone());
+            drop(pool);
+            if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, link) && !o.is_closed()) {
+                tokio::spawn(async move {
+                    if !super::answers(&old).await {
+                        old.conn.close().await;
+                    }
+                });
+            }
         }
     }
 
