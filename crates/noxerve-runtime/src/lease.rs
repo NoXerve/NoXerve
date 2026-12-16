@@ -504,6 +504,12 @@ impl Lease {
             let mut st = self.rt.lock();
             st.contend = false;
             if LeaseRt::holding(&st).is_none() {
+                // An attempt still under way is given up, so that it
+                // cannot win a lease this worker no longer wants.
+                if let Some(c) = st.candidate.as_mut() {
+                    let out = c.abandon();
+                    self.rt.run(&self.mesh, &mut st, out);
+                }
                 return Err(LeaseError::NotHeld);
             }
             let c = st.candidate.as_mut().expect("a holder has a candidate");
@@ -965,6 +971,10 @@ impl LeaseRt {
                         );
                     }
                 }
+                // A worker that no longer contends does not claim the
+                // lease from a holder that ranks later, though an attempt
+                // of its own may still be under way.
+                Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {}
                 Output::Peer(to, message) => {
                     if to == self.me {
                         if let Some(c) = st.candidate.as_mut() {
@@ -982,7 +992,15 @@ impl LeaseRt {
                         );
                     }
                 }
-                Output::Event(event) => self.event(mesh, st, event),
+                Output::Event(event) => {
+                    let unwanted = matches!(event, MachineEvent::Acquired { .. }) && !st.contend;
+                    self.event(mesh, st, event);
+                    // An attempt that began while the worker contended won
+                    // after it stopped: it lets the lease go at once.
+                    if unwanted && let Some(c) = st.candidate.as_mut() {
+                        queue.extend(c.release());
+                    }
+                }
             }
         }
         self.after(st);

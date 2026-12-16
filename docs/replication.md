@@ -537,7 +537,7 @@ while let Some(token) = lease.held() {
 | `observe(token)` | takes in a token learned elsewhere, such as the newest one a sink names when it refuses an effect; a newer one makes this worker stop |
 | `watch()` | a stream of `Held(token)`, `Confirmed(token)`, `Lost(token, reason)` and `Holder(worker, token)` |
 | `holder()` | the holder this worker knows of: itself, or the worker that last announced the newest epoch, until it announces that it stopped |
-| `release()` | stops contending, stops acting and releases the lease; the next contender is granted the next epoch at once |
+| `release()` | stops contending, gives up an attempt under way, stops acting and releases the lease; the next contender is granted the next epoch at once |
 | `handover(worker)` | stops acting and reserves the lease for `worker`, which takes it at once and contends from then on |
 
 `Lost` says why: `Superseded` (a newer epoch), `Behind` (a newer state version), `Suspected` (this worker's lifetime was suspected; it asks again), `Unconfirmed` (no confirm for `stop_after` rounds), `Released`, `HandedOver`, or `Stopped` (the worker stops). `SinkFence` is exported next to them, for the programs that receive a holder's effects. The holder announces its epoch to every other member in a `holder` frame; a receiver that holds an older epoch stops.

@@ -1506,6 +1506,29 @@ impl LeaseCandidate {
     pub fn hand_over(&mut self, successor: WorkerId) -> Vec<Output> {
         self.give_up(Some(successor))
     }
+
+    /// Gives up an attempt under way, for a member that no longer wants
+    /// the lease: after a grant was asked for, it releases the token, so
+    /// that no voter keeps a grant of it and a late grant finds it used.
+    /// Does nothing while holding or releasing.
+    pub fn abandon(&mut self) -> Vec<Output> {
+        let then = self.after_failure();
+        let token = match std::mem::replace(&mut self.state, State::Idle { wait: then }) {
+            State::PreVote { .. } => None,
+            State::Grant { token, .. } => Some(token),
+            other => {
+                self.state = other;
+                return Vec::new();
+            }
+        };
+        match token {
+            Some(token) => {
+                let last = self.last_token(token);
+                self.start_release(last, None, then)
+            }
+            None => Vec::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

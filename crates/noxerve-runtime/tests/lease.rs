@@ -94,6 +94,18 @@ async fn next<T>(
     }
 }
 
+/// One attempt that a majority of the voters answers: an attempt that too
+/// few answered within its rounds (a cold start, a slow disk) decides
+/// nothing, and is made again.
+async fn try_once(lease: &Lease) -> Result<Token, LeaseError> {
+    loop {
+        match lease.try_acquire().await {
+            Err(LeaseError::NoMajority) => {}
+            other => return other,
+        }
+    }
+}
+
 /// Polls every lease's `held()` in turn and keeps what it sees, in order.
 struct Recorder {
     seen: Arc<Mutex<Vec<(usize, Token)>>>,
@@ -202,7 +214,7 @@ async fn one_holder_per_epoch(n: usize) {
     // however long; once it released, the next attempt is granted a newer
     // epoch at once.
     assert_eq!(
-        leases[b].try_acquire().await,
+        try_once(&leases[b]).await,
         Err(LeaseError::Refused(Refusal::Held { holder: ids[a] }))
     );
     assert!(leases[b].held().is_none());
@@ -217,7 +229,7 @@ async fn one_holder_per_epoch(n: usize) {
         .await,
         (first, LostReason::Released)
     );
-    let second = leases[b].try_acquire().await.unwrap();
+    let second = try_once(&leases[b]).await.unwrap();
     assert!(second > first && second.sequence == 0);
     tokens.push(second);
     until("the recorder sees the second tenure", || {
@@ -340,7 +352,7 @@ async fn voters_keep_their_state_across_restarts() {
     for l in &leases {
         assert_eq!(l.voters().as_ref(), Some(&voters), "the pin is stored");
     }
-    let after = leases[1].try_acquire().await.unwrap();
+    let after = try_once(&leases[1]).await.unwrap();
     assert!(after.epoch > before.epoch, "{after:?} after {before:?}");
     for w in workers {
         w.shutdown().await;
@@ -351,7 +363,7 @@ async fn voters_keep_their_state_across_restarts() {
 async fn workers_without_a_data_directory_do_not_vote() {
     let dir = tempfile::tempdir().unwrap();
     let workers = group(dir.path(), 3, &options(), false).await;
-    let refused = workers[0].lease(LEASE).unwrap().try_acquire().await;
+    let refused = try_once(&workers[0].lease(LEASE).unwrap()).await;
     assert_eq!(refused, Err(LeaseError::Refused(Refusal::Recovering)));
     for w in workers {
         w.shutdown().await;

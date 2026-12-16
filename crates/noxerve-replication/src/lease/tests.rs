@@ -808,6 +808,53 @@ fn a_release_takes_a_token_before_a_late_grant_can() {
 }
 
 #[test]
+fn an_abandoned_attempt_leaves_no_grant_behind() {
+    // 10 asks for a grant; voters 1 and 2 grant it, but before their
+    // replies arrive, 10 no longer wants the lease.
+    let mut c = LeaseCandidate::new(10, 1, config(), 0);
+    let mut voters: BTreeMap<WorkerId, LeaseVoter> = [1, 2, 3]
+        .into_iter()
+        .map(|v| (v, LeaseVoter::new()))
+        .collect();
+    let mut out = c.tick();
+    while !c.is_attempting() || out.is_empty() {
+        out = c.tick();
+    }
+    // Pre-votes: every voter would grant.
+    for o in out {
+        if let Output::Request(v, req) = o {
+            let reply = voters.get_mut(&v).unwrap().handle(10, &req);
+            let next = c.handle(v, reply);
+            for n in next {
+                if let Output::Request(v, req @ LeaseRequest::Grant { .. }) = n
+                    && v != 3
+                {
+                    voters.get_mut(&v).unwrap().handle(10, &req);
+                }
+            }
+        }
+    }
+    assert_eq!(voters[&1].holding().map(|h| h.worker), Some(10));
+    let release = c.abandon();
+    assert!(c.is_releasing() && !c.is_attempting());
+    for o in release {
+        if let Output::Request(v, req) = o {
+            assert!(matches!(req, LeaseRequest::Release { token: t, .. } if t == token(1)));
+            voters.get_mut(&v).unwrap().handle(10, &req);
+        }
+    }
+    // No voter keeps a grant for 10; voter 3, which never saw the grant,
+    // takes the token as used.
+    for v in voters.values() {
+        assert_eq!(v.holding(), None);
+        assert_eq!(v.durable().highest, token(1));
+    }
+    // An idle or holding candidate has nothing to abandon.
+    let mut idle = LeaseCandidate::new(20, 1, config(), 0);
+    assert!(idle.abandon().is_empty());
+}
+
+#[test]
 fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
     // 20's grant round reached voters 2 and 3 but no reply came back; it
     // gave the round up, and its releases were lost too.
