@@ -235,8 +235,8 @@ sequenceDiagram
 | Test | Result |
 |---|---|
 | 50 members join, one every 100 ms, each through a random member already in | views identical 5.4 to 8.9 rounds after the last join |
-| a member crashes | dropped by every member in 9.2 to 10.6 rounds; the stated bound is 19 rounds |
-| 10% of messages lost, 300 rounds | no member declared dead; 47 to 64 wrong suspicions in all, about 0.004 per member per round, all refuted |
+| a member crashes | dropped by every member in 11.7 to 14.1 rounds; the stated bound is 19 rounds |
+| 10% of messages lost, 300 rounds | no member declared dead; 47 to 55 wrong suspicions in all, about 0.0035 per member per round, all refuted |
 | a member is cut off until suspected, then reconnected | it refutes, every member sees it recover, nobody declares it dead |
 | a member leaves | every member records it as left within 2.9 to 3.3 rounds; no death verdict |
 | a member is paused for 20 rounds | it accuses nobody; the others suspect it, and it refutes |
@@ -244,19 +244,17 @@ sequenceDiagram
 | 30 members, one in ten running its rounds 2, 4 or 8 times slower than the others and taking 25 ms per message, at 5% loss, for 300 rounds | none of the slow members declared dead; 0 to 2 wrong suspicions of them |
 | message load with 10, 50 and 150 members | 2.0 to 2.1 messages sent per member per round at every size |
 
-`noxerve-sim` runs the same scenarios with 1,000 members on every change and 5,000 nightly (`--members`; every member holds the full list, so a simulation needs memory and time in proportion to the square of its members). Times are counted in protocol periods. With seed 1:
+`noxerve-sim` runs the same scenarios with 1,000 members on every change and 5,000 nightly (`--members`; every member holds the full list, so a simulation needs memory and time in proportion to the square of its members). Times are counted in rounds of 1 s. With seed 1:
 
-| Metric | 1000 members |
-|---|---|
-| views converge after 1000 joins, one every 20 ms | 21.5 rounds after the last join |
-| a crash is detected by every member | 11.2 rounds (bound 28) |
-| a member leaves: dropped by every member | 5.4 rounds (bound 14) |
-| members wrongly declared dead at 10% loss, 60 rounds | 0 |
-| wrong suspicions at 10% loss, all refuted | 0.0056 per member per round |
-| messages per member per round, steady / at 10% loss | 2.05 / 3.9 |
-| bytes per member per round, right after the joins | about 4.7 KB |
-
-The simulation takes about 15 s of wall-clock time at 1000 members.
+| Metric | 1,000 members | 5,000 members | Limit |
+|---|---|---|---|
+| views converge after the last join, joins one every 20 ms | 21.5 rounds | 27.5 rounds | 20 per decimal digit of n: 60 and 74 |
+| a crash: dropped by every member after | 17.7 rounds | 22.2 rounds | the stated bound: 28 and 35 |
+| a member leaves: dropped by every member after | 5.5 rounds | 6.4 rounds | `2 + 4 × ceil(log10 n)`: 14 and 18 |
+| members wrongly declared dead at 10% loss, 60 rounds | 0 | 0 | 0 |
+| wrong suspicions at 10% loss, all refuted, per member per round | 0.0052 | 0.0056 | – |
+| messages per member per round, steady / at 10% loss | 2.05 / 3.91 | 2.01 / 3.94 | 3 / 5 |
+| bytes per member per round, right after the joins | 4,724 | 4,788 | – |
 
 **Results on heterogeneous nodes and networks.** These tests run each scenario over four seeds, for 300 rounds, once with the defaults ("on") and once with `Config::uniform()` ("off"). A slow member takes 5 to 10 times as long as the others to handle each message, and stalls for 0.5 to 2.5 s about every 10 s. Half of its stalls pause the whole process; the others stop only its message handling, so its rounds keep coming while answers wait. The three sites have 1 ms of latency inside a site and 80 to 150 ms between sites. Counts are for the whole run, over all members.
 
@@ -266,60 +264,60 @@ The simulation takes about 15 s of wall-clock time at 1000 members.
 | | wrong suspicions of slow members | 0 to 6 | 0 to 3 |
 | | members wrongly declared dead | 0 | 0 |
 | | messages per member per round | 2.11 to 2.13 | 2.12 to 2.13 |
-| | a crash: dropped by every member after | 8.2 to 10.4 rounds | 8.1 to 11.7 rounds |
+| | a crash: dropped by every member after | 11.9 to 13.0 rounds | 11.5 to 13.5 rounds |
 | 51 members in three sites, 2% loss | messages between sites | 24% | 68% |
 | | wrong suspicions | 0 to 2 | 0 |
 | | members wrongly declared dead | 0 | 0 |
 | | messages per member per round | 2.48 to 2.51 | 2.49 to 2.52 |
-| | a crash: dropped inside its site, and in the other sites, after | 6.9 to 9.8, 7.7 to 10.1 rounds | 8.5 to 9.1, 8.7 to 10.0 rounds |
-| | a whole site of 17 fails: dropped by everyone after | 17.0 to 28.0 rounds (bound 50) | 13.7 to 17.9 rounds |
+| | a crash: dropped inside its site, and in the other sites, after | 10.8 to 12.4, 11.3 to 11.9 rounds | 11.6 to 14.1, 11.9 to 13.6 rounds |
+| | a whole site of 17 fails: dropped by everyone after | 21.7 to 27.5 rounds (bound 50) | 15.3 to 18.8 rounds |
 | 51 members in three sites, one in eight slow, 5% loss | wrong suspicions of healthy members | 2 to 8 | 4 to 11 |
 | | wrong suspicions of slow members | 2 to 10 | 5 to 16 |
 | | members wrongly declared dead | 0 | 0 |
 | | messages per member per round | 3.04 to 3.17 | 3.09 to 3.17 |
 | | messages between sites | 22% | 68% |
-| | a crash: dropped inside its site, and in the other sites, after | 7.2 to 9.3, 7.9 to 9.7 rounds | 6.2 to 9.6, 6.4 to 10.1 rounds |
+| | a crash: dropped inside its site, and in the other sites, after | 11.2 to 13.4, 12.5 to 13.6 rounds | 10.2 to 12.4, 10.5 to 12.1 rounds |
 
 Slow members are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. Site awareness keeps three quarters of the probe traffic inside sites. It costs a slower verdict when a whole site fails, because members outside the site probe it only a quarter of the time.
 
-`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 2,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 periods about every 10 periods. Times are counted in protocol periods. With seed 1:
+`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 2,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 rounds about every 10 rounds. Times are counted in rounds. With seed 1:
 
-| Metric, 1000 members | On | Off |
-|---|---|---|
-| views converge after 1000 joins, one every 20 ms | 22.5 rounds | 26 rounds |
-| wrong suspicions of healthy members per member per round | 0.0004 | 0.0006 |
-| wrong suspicions of slow members per member per round | 0.0006 | 0.0010 |
-| members wrongly declared dead | 0 | 0 |
-| messages per member per round | 3.13 | 3.14 |
-| messages between sites | 21% | 67% |
-| a crash: dropped inside its site, and in the other sites, after | 9.0, 9.2 rounds (bounds 28, 32) | 10.8, 10.9 rounds |
-| a whole site fails: each of its members declared dead after | 42.5 rounds (bound 71) | 21.3 rounds |
-| a whole site fails: all of it dropped by everyone after | 55 rounds (bound 83) | 40.5 rounds |
+| Metric | 1,000 on | 1,000 off | 2,000 on | 2,000 off | Limit (on) |
+|---|---|---|---|---|---|
+| views converge after the last join, joins one every 20 ms | 22.5 | 26 | 25 | 27.5 | 1.5 × that of membership: 90 and 100.5 |
+| wrong suspicions of healthy members per member per round | 0.0005 | 0.0003 | 0.0005 | 0.0004 | 0.003 |
+| wrong suspicions of slow members per member per round | 0.0009 | 0.0009 | 0.0006 | 0.0007 | – |
+| wrong death verdicts, on running members, slow ones included | 0 | 0 | 0 | 0 | 0 |
+| messages per member per round | 3.13 | 3.13 | 3.10 | 3.12 | 4 |
+| messages between sites | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other sites, 25%, + 5% |
+| a crash: dropped inside its site, and in the other sites, after | 18.9, 18.6 | 18.2, 19.2 | 22.0, 22.7 | 21.1, 20.5 | the stated bounds: 28 and 32 at 1,000; 34 and 38 at 2,000 |
+| a whole site fails: each of its members declared dead after | 46.0 | 24.1 | 57.7 | 31.5 | 71 at 1,000; 80 at 2,000 |
+| a whole site fails: all of it dropped by everyone after | 52.5 | 45.5 | 76 | 62 | 83 at 1,000; 96 at 2,000 |
 
 When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the bound for one site plus the spread of a verdict, `4 × ceil(log10 n)` rounds. The heterogeneous scenario simulates the cluster twice; `--skip-heterogeneous` leaves it out.
 
 #### Failure detection under stress
 
-Three scenarios push the failure detector further than the results above. They run with the defaults (`Config::default()`: SWIM with local health awareness, learned timeouts and confirmed suspicions) and have no limits: they are the baseline that membership must keep or improve as its timers become counts of rounds ([concepts.md](concepts.md), "Zero time").
+Three scenarios push the failure detector further than the results above. They run with the defaults (`Config::default()`) and have one limit only: every healthy member must drop a crashed member within 300 rounds.
 
-- **Starved observers.** One member in ten is starved of CPU: it takes 50 times as long as the others to handle each message, and stalls for 2 to 6 periods about every 5 periods; half of its stalls pause the whole process.
-- **Lossy and flapping links.** One member in a hundred loses 80% of the messages sent to it. Another one in a hundred has a link that is down for 2 periods and up for 3, over and over. All of them keep running, so every verdict against them is wrong.
-- **A uniformly slowed cluster.** Every latency and every handling time is 10 times longer, and then 100 times (100 ms to 1 s one way), while the timers stay as configured.
+- **Starved observers.** One member in ten is starved of CPU: it takes 50 times as long as the others to handle each message, and stalls for 2 to 6 rounds about every 5 rounds; half of its stalls pause the whole process.
+- **Lossy and flapping links.** One member in a hundred loses 80% of the messages sent to it. Another one in a hundred has a link that is down for 2 rounds and up for 3, over and over. All of them keep running, so every verdict against them is wrong.
+- **A uniformly slowed cluster.** Every latency and every handling time is 10 times longer, and then 100 times (100 ms to 1 s one way), while every member keeps its pace of one round per second.
 
-Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 periods, and then crashes one healthy member while the stress goes on. Times are counted in protocol periods after the crash; "every healthy member" leaves out the starved, lossy and flapping members, which hear less and drop it later. With seed 1:
+Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 rounds, and then crashes one healthy member while the stress goes on. Times are counted in rounds after the crash; "every healthy member" leaves out the starved, lossy and flapping members, which hear less and drop it later. With seed 1:
 
-| Scenario | Members | Wrong suspicions of healthy members, per member per period | Healthy members declared dead | Impaired members declared dead | Messages per member per period | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member | Dissemination: first verdict to every healthy member |
+| Scenario | Members | Wrong suspicions of healthy members, per member per round | Healthy members declared dead | Impaired members declared dead | Messages per member per round | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member | Dissemination: first verdict to every healthy member |
 |---|---|---|---|---|---|---|---|---|---|
-| starved observers | 1,000 | 0.0006 | 0 | 12 of 93 | 2.44 | 7.5 | 24.1 | 49.4 | 25.3 |
-| | 5,000 | 0.0007 | 0 | 258 of 510 | 2.53 | 1.4 | 62.2 | 129 | 66.6 |
-| lossy and flapping links | 1,000 | 0.0014 | 0 | 16 of 20 | 2.09 | 1.6 | 13.6 | 23.3 | 9.7 |
-| | 5,000 | 0.0012 | 0 | 72 of 100 | 2.09 | 1.8 | 33.4 | 84.8 | 51.4 |
-| slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 1.6 | 13.6 | 18.3 | 4.7 |
-| | 5,000 | 0 | 0 | – | 2.01 | 1.1 | 15.9 | 21.8 | 5.9 |
-| slowed ×100 | 1,000 | 0 | 0 | – | 10.2 | 7.3 | 19.3 | 24.0 | 4.7 |
-| | 5,000 | 0 | 0 | – | 10.2 | 9.2 | 24.0 | 29.4 | 5.4 |
+| starved observers | 1,000 | 0 | 0 | 11 of 93 | 2.57 | 2.5 | 13.9 | 28.7 | 14.8 |
+| | 5,000 | 0 | 0 | 151 of 510 | 2.51 | 5.1 | 19.9 | 74.2 | 54.3 |
+| lossy and flapping links | 1,000 | 0 | 0 | 1 of 20 | 2.23 | 3.3 | 14.9 | 19.2 | 4.3 |
+| | 5,000 | 0 | 0 | 56 of 100 | 2.31 | 2.4 | 16.8 | 44.6 | 27.8 |
+| slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 3.3 | 14.6 | 18.9 | 4.3 |
+| | 5,000 | 0 | 0 | – | 2.00 | 2.9 | 17.0 | 23.1 | 6.1 |
+| slowed ×100 | 1,000 | 0 | 0 | – | 2.24 | 6.5 | 18.4 | 25.5 | 7.1 |
+| | 5,000 | 0 | 0 | – | 2.23 | 8.8 | 25.2 | 33.5 | 8.3 |
 
-What the baseline shows: local health awareness and learned timeouts keep every healthy member alive in all three scenarios, and a uniform slowdown causes no wrong suspicion at all, though at ×100 each member sends five times the messages. The cost falls on the impaired members and on detection. Members that keep running but are starved, lossy or flapping are declared dead: half of the starved members at 5,000, and most of the lossy and flapping ones. Detection itself slows down. With starved members among the observers, a real crash reaches every healthy member only after 49 periods at 1,000 members and 129 at 5,000, against 18 to 29 in a cluster that is only slowed: the confirmations that turn a suspicion into a verdict come late, and the verdict then spreads through members that relay gossip late. Lossy and flapping members are the last to hear of it, after 45 periods at 1,000 members and 145 at 5,000. CI fails only if a crash takes more than 300 periods to reach every healthy member; the rest of the table is the baseline to compare with.
+No healthy member is wrongly suspected in any scenario. A uniform slowdown, even by 100 times, causes no wrong suspicion and hardly more messages: members wait for answers in rounds and for verdicts in the others' progress, so a slower network only makes everything take more rounds. The cost falls on the impaired members and on how fast a verdict spreads. Members that keep running but are starved, lossy or flapping are sometimes declared dead: one in eight of the starved members at 1,000 and three in ten at 5,000, and about half of the lossy and flapping ones at 5,000. With starved members among the observers, the first verdict on a real crash comes after 14 to 20 rounds, as in the other scenarios, but it reaches every healthy member only after 29 rounds at 1,000 and 74 at 5,000: a tenth of the members pass gossip on late.
 
 **Planned.**
 

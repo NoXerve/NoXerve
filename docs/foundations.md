@@ -330,7 +330,7 @@ Every live member received the message in every run. Without loss or crashes, th
 
 The cost of the safety net is control messages: about 11 digests per member per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of digests after the last new delivery, at one digest every 4 ticks whatever the message rate; checks cost about two digests per member per message, merged per recipient while they wait. The tail ("every live member") is set by gossip, which repairs the members that both their parent and grandparent failed to reach.
 
-`noxerve-sim` runs the same broadcast with 1,000 members on every change and 5,000 nightly (seed 1); membership drops the crashed members 25 periods after they crash. It counts hops, copies, and relay rounds, the relay's digest interval of 100 ms, and it checks the tree's laws over 10,000 messages from random senders:
+`noxerve-sim` runs the same broadcast with 1,000 members on every change and 5,000 nightly (seed 1); membership drops the crashed members 25 membership rounds after they crash, and each member ticks its relay every 25 ms. It counts hops, copies, and relay rounds, the relay's digest interval of 4 ticks (100 ms), and it checks the tree's laws over 10,000 messages from random senders:
 
 | | 1,000 members | 5,000 members | Limit |
 |---|---|---|---|
@@ -339,12 +339,12 @@ The cost of the safety net is control messages: about 11 digests per member per 
 | copies forwarded per member, busiest / idlest over the mean | 1.08 / 0.92 | 1.10 / 0.89 | 1.2 / 0.8 |
 | crossings between sites beyond one per other site | 0 | 0 | 0 |
 | 5% loss, 5% crashed: live members reached | 950 of 950 | 4,750 of 4,750 | all |
-| 99% have it, tree / direct sends | 1.58 / 5.30 rounds | 2.94 / 10.87 rounds | tree below direct |
-| every live member has it, tree / direct sends | 2.24 / 6.61 rounds | 5.91 / 16.81 rounds | – |
-| copies of the payload per member | 1.06 | 1.09 | 1.5 |
-| copies sent by the sender | 8 | 15 | 50 |
+| 99% have it, tree / direct sends | 2.23 / 5.28 rounds | 3.02 / 11.08 rounds | tree below direct |
+| every live member has it, tree / direct sends | 5.55 / 6.66 rounds | 7.52 / 15.73 rounds | – |
+| copies of the payload per member | 1.05 | 1.09 | 1.5 |
+| copies sent by the sender | 8 | 9 | 50 |
 | without faults: copies of the payload | 999 | 4,999 | one per member |
-| without faults: every member has it | 0.75 rounds | 0.83 rounds | – |
+| without faults: every member has it | 0.72 rounds | 0.90 rounds | – |
 
 ### R7. Scoped composition (partly planned)
 

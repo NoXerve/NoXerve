@@ -5,7 +5,7 @@
     "datatype_decode.record": 273715,
     "datatype_encode.record": 88044,
     "fanout_tree.n_1000": 746214,
-    "frame_decode.call": 274022,
+    "frame_decode.call": 295568,
     "frame_decode.reply": 10479,
     "frame_encode.call": 86960,
     "frame_encode.reply": 3746,
