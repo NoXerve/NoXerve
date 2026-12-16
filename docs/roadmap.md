@@ -49,6 +49,8 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Membership on heterogeneous nodes and networks: Lifeguard's local health awareness with nacks, site-aware probing with per-site learned timeouts; simulated with slow members and three distant, lossy sites
 - [x] Membership run over links by the runtime library: a timer driving the protocol, only admitted workers of the same service and package in one group, `peers` and `place` (`group.peers` and `group.place` for a component) on the live view
 - [x] Routing calls and callables between nodes over QUIC (proxying; no third-party handoff)
+- [x] Load-aware routing, decided by each caller with no balancer: rendezvous hashing with bounded loads for calls with a key (the first in rank unless it is overloaded), the power of two choices over a peak-EWMA cost for calls that any worker may answer (the `any` flag of the call frame, `Worker::call_any`, `peer.call-any`), `peer.call-key` for components; law-tested, and measured in `noxerve-sim` with a hot key and a slow worker
+- [ ] Load reported by members in membership, so that a caller also sees the load other callers put on a worker
 - [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
 - [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends

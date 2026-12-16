@@ -5,6 +5,10 @@
 //! - R5 placement: `place` and `place_on` are pure functions of the view,
 //!   return distinct members, respect needs and move only the keys a
 //!   joining or leaving member wins or loses (rendezvous hashing).
+//! - R5 placement with load: bounded loads equals the rendezvous first
+//!   rank under equal load, never fills a member past ⌈c × mean⌉, and is
+//!   deterministic; the power of two choices picks only members of the
+//!   view, and is deterministic for a seed.
 //! - R6 fan-out tree: every member appears exactly once, the depth is
 //!   logarithmic, the tree depends only on the view, the sender and the
 //!   key, and the relay delivers each message at most once.
@@ -17,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use noxerve_placement::balance::{LoadBound, Loads, Rng, bounded, bounded_order, two_choices};
 use noxerve_placement::fanout::relay::{Message, Output, Relay, RelayConfig};
 use noxerve_placement::fanout::{FanoutPlan, FanoutTree, children};
 use noxerve_placement::{ClusterSalt, Needs, Profile, View, WorkerId, place, place_on};
@@ -236,6 +241,133 @@ proptest! {
             without(&run_place_on(&after, &needs, &key, usize::MAX), 99),
             run_place_on(&nodes, &needs, &key, usize::MAX)
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R5 placement with load: bounded loads and two choices
+// ---------------------------------------------------------------------------
+
+/// c between 1 and 3, in thousandths.
+fn bound() -> impl Strategy<Value = LoadBound> {
+    (1000u64..3000).prop_map(|m| LoadBound::new(m as f64 / 1000.0))
+}
+
+/// Loads by member, from small ranges.
+fn loads_of(view: &View, raw: &[u64]) -> BTreeMap<WorkerId, u64> {
+    view.members()
+        .iter()
+        .zip(raw.iter().cycle())
+        .map(|(&w, &l)| (w, l))
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(CASES))]
+
+    /// R5 with load: with equal load on every member, bounded loads gives
+    /// exactly the rendezvous first rank, so key affinity holds whenever no
+    /// member is overloaded.
+    #[test]
+    fn bounded_loads_with_equal_load_is_the_first_rank(
+        m in members(), key in key(), load in 0u64..50, c in bound(),
+    ) {
+        let view = View::new(1, m);
+        let ranked = place(&salt(), &view, b"law", &key, view.members().len());
+        prop_assert_eq!(bounded(&ranked, |_| load, c), ranked.first().copied());
+        let order = bounded_order(&ranked, |_| load, c);
+        prop_assert_eq!(order, ranked);
+    }
+
+    /// R5 with load: after any stream of assignments by bounded loads, from
+    /// any starting load, no member that took a call holds more than
+    /// ⌈c × mean⌉, the mean taken over the final loads.
+    #[test]
+    fn bounded_loads_never_exceeds_the_bound(
+        m in members(), start in prop::collection::vec(0u64..4, 1..16),
+        keys in prop::collection::vec(key(), 1..200), c in bound(),
+    ) {
+        let view = View::new(1, m);
+        prop_assume!(!view.members().is_empty());
+        let mut load = loads_of(&view, &start);
+        let mut took = BTreeSet::new();
+        for key in &keys {
+            let ranked = place(&salt(), &view, b"law", key, view.members().len());
+            let w = bounded(&ranked, |w| load[&w], c).expect("a member");
+            *load.get_mut(&w).expect("in the view") += 1;
+            took.insert(w);
+        }
+        let total: u64 = load.values().sum();
+        let cap = c.capacity(total, view.members().len());
+        for w in took {
+            prop_assert!(load[&w] <= cap, "member {w} holds {} > {cap}", load[&w]);
+        }
+    }
+
+    /// R5 with load: bounded loads is deterministic: the same ranking and
+    /// loads give the same choice and order, and the choice is a member of
+    /// the ranking.
+    #[test]
+    fn bounded_loads_is_deterministic(
+        m in members(), raw in prop::collection::vec(0u64..10, 1..16), key in key(), c in bound(),
+    ) {
+        let view = View::new(1, m);
+        let load = loads_of(&view, &raw);
+        let ranked = place(&salt(), &view, b"law", &key, view.members().len());
+        let first = bounded_order(&ranked, |w| load[&w], c);
+        prop_assert_eq!(&first, &bounded_order(&ranked, |w| load[&w], c));
+        prop_assert_eq!(first.len(), ranked.len());
+        prop_assert!(is_distinct(&first));
+        prop_assert_eq!(first.first().copied(), bounded(&ranked, |w| load[&w], c));
+    }
+
+    /// R5 with load: the power of two choices never picks a member outside
+    /// the view, whether or not the caller's own worker is a candidate and
+    /// whether or not it is in the view.
+    #[test]
+    fn two_choices_picks_only_members_of_the_view(
+        m in members(), local in prop::option::of(0u64..45), raw in prop::collection::vec(0u64..10, 1..16),
+        seed in any::<u64>(), draws in 1usize..20,
+    ) {
+        let view = View::new(1, m);
+        let load = loads_of(&view, &raw);
+        let cost = |w: WorkerId| load.get(&w).copied().unwrap_or(1000) as f64;
+        let mut rng = Rng::new(seed);
+        for _ in 0..draws {
+            match two_choices(view.members(), local, cost, &mut rng) {
+                Some(w) => prop_assert!(view.contains(w), "{w} is not in the view"),
+                None => prop_assert!(view.members().is_empty()),
+            }
+        }
+    }
+
+    /// R5 with load: the power of two choices is deterministic: the same
+    /// members, costs and seed give the same sequence of choices, with the
+    /// costs a caller's `Loads` computes from the same observations.
+    #[test]
+    fn two_choices_is_deterministic_for_a_seed(
+        m in members(), local in prop::option::of(0u64..40), seed in any::<u64>(),
+        calls in prop::collection::vec((0u64..40, 0u64..300, any::<bool>()), 0..30),
+    ) {
+        let view = View::new(1, m);
+        let observe = || {
+            let mut loads = Loads::default();
+            let mut now = Duration::ZERO;
+            for &(w, ms, ok) in &calls {
+                now += Duration::from_millis(ms);
+                loads.begin(w);
+                if ok {
+                    loads.end(w, now, Duration::from_millis(ms), true);
+                }
+            }
+            (loads, now)
+        };
+        let run = || {
+            let (loads, now) = observe();
+            let mut rng = Rng::new(seed);
+            (0..10).map(|_| loads.choose(view.members(), local, now, &mut rng)).collect::<Vec<_>>()
+        };
+        prop_assert_eq!(run(), run());
     }
 }
 

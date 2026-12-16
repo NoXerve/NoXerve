@@ -105,14 +105,15 @@ let worker = Worker::builder("org.example.greeter")
 | The program calls | Does |
 |---|---|
 | `call(worker, function, args, callables)` | calls one member, this one included |
-| `call_key(key, ...)` | calls the member placement picks for `key` |
+| `call_key(key, ...)` | calls the member responsible for `key`: placement's first, unless it is overloaded |
+| `call_any(function, ...)` | calls one member, this one included, chosen by load |
 | `broadcast(function, ...)` | calls every other member at once |
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`; a register also has `compare_and_set` |
 | `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member (its addresses, detail, node and health), placement |
 | `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest member on a node |
-| `health()`, `set_health(health)` | how this worker says it is doing: serving, degraded or draining. Keyed calls go to serving members first, then degraded ones, then draining ones |
+| `health()`, `set_health(health)` | how this worker says it is doing: serving, degraded or draining. Keyed calls, and calls chosen by load, go to serving members first, then degraded ones, then draining ones |
 | `drain(grace)` | announces draining, waits for the group to hear it and for the calls it runs to finish (at most `grace`), then leaves |
 | `view_complete()` | waits until the first view is complete (below) |
 | `update(addrs, detail)` | announces new addresses or detail |
@@ -256,7 +257,7 @@ A service is declarative: its developer states the desired result (**what**), an
 
 | The developer declares (what) | The runtime library decides |
 |---|---|
-| interfaces it exports and imports | who answers each call: the worker placement picks for the key, and another if it fails |
+| interfaces it exports and imports | who answers each call: the worker placement picks for the key, another when that one is overloaded or fails, and the least loaded worker for a call that any worker may answer |
 | state and its kind | where each replica lives, and how replicas agree |
 | `[needs]`: abstract features and amounts | which nodes qualify, from the profiles their hosts state |
 | `[workers] min` and `max` | how many workers run now, where, and when to start, stop or move them |
@@ -365,7 +366,12 @@ Every call between processes is a frame on a link: a client's call to a worker, 
 
 **The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The members run gossip membership over their links, with a timer driving the protocol periods. The result is each member's **view**: the members it considers alive. `peers()` and `place()` (`group.peers` and `group.place` for a component) read it, and a crashed worker leaves every view within a bound that grows with the logarithm of the group's size (10 seconds for three workers).
 
-**Choosing the worker.** A call that carries a key runs on the member that placement ranks first for that key, over the receiving worker's view, with the service id as the domain. If that is another member, the receiving worker forwards the call once, over a pooled link to that member, and passes its reply back. A call without a key runs where it arrives. Every call has a deadline, and the time left travels with each hop. Only a call to a function whose declared law is `read-only` or `idempotent` is tried again, on the next member in placement order, when its worker cannot be reached or does not answer in time; the callee's law decides, not the caller.
+**Choosing the worker.** Every caller balances its own calls, from what it observes itself: there is no balancer and no message about load. For each worker it routes calls to, the runtime library keeps two numbers: the calls it has in flight there, and a peak EWMA of their latency, which jumps to a slow sample at once and comes down slowly. The worker itself is one of these workers, with no link in its latency.
+
+- **A call with a key** goes to the first member of placement's ranking for that key, over the receiving worker's view, with the service id as the domain, unless that member is overloaded: rendezvous hashing with bounded loads. A member is skipped when its calls in flight from this worker, with the new call counted, would exceed ⌈c × mean⌉ over the view, and the call goes to the next in rank (c = 1.25 by default, set with `WorkerBuilder::loads`). With equal load, and so with no overload, the choice is the first in rank, which keeps a key's calls on one worker and its caches warm. Key affinity is a matter of speed, never of correctness: a function that must run on one worker at a time holds a lease.
+- **A call without a key** runs where it arrives, unless its sender lets the worker choose (the call frame's `any` flag, `Options::any` in the client library, `Worker::call_any`, and the SDK's `call_any`). Then the worker draws two members of its view at random and takes the one with the lower cost, (calls in flight + 1) × latency: the power of two choices. The worker itself is a third candidate when the call may run there, so an idle worker keeps its own calls and saves the hop, and a busy or slow one passes them on. A call that takes or returns a session, and a call from a local client, always runs where it arrives.
+
+If the chosen worker is another member, the receiving worker forwards the call once, over a pooled link to that member, and passes its reply back; a forwarded call runs where it arrives. A client does not pick a worker per call: its connection, which holds its sessions and callables, goes to one worker, and that worker chooses for it. Every call has a deadline, and the time left travels with each hop. Only a call to a function whose declared law is `read-only` or `idempotent` is tried again, on another member (the next in rank for a key, a new choice among the members not tried yet otherwise), when its worker cannot be reached or does not answer in time; the callee's law decides, not the caller. Balancing chooses which worker runs a call, never how many: a `once` function goes to exactly one.
 
 ```mermaid
 sequenceDiagram
@@ -374,7 +380,7 @@ sequenceDiagram
     participant R1 as Worker 1 (runtime library)
     participant W1 as Worker 1's component
     C->>R2: call greet.greeter, key "ada"
-    Note over R2: placement ranks worker 1 first for "ada"
+    Note over R2: placement ranks worker 1 first for "ada"<br/>and worker 1 is within the load bound
     R2->>R1: call greet.greeter (forwarded once, remaining deadline)
     R1->>W1: greet.greeter()
     W1-->>R1: a callable
@@ -394,7 +400,7 @@ sequenceDiagram
 
 **Sessions.** A function of a hosted component that returns a session to a client returns it as an opaque handle that stays valid while the client's connection is open; the session's methods run on the worker that holds it.
 
-**Peer calls.** A worker calls another member of its group with `call` (`peer.call` for a component), which sends the same call frame to that member without a key, and `broadcast` (`peer.broadcast`), which sends it to every other member in the view at once.
+**Peer calls.** A worker calls another member of its group with `call` (`peer.call` for a component), which sends the same call frame to that member without a key, and `broadcast` (`peer.broadcast`), which sends it to every other member in the view at once. A component that needs no particular member calls `peer.call-any`, and one that needs the member responsible for a key calls `peer.call-key`; the runtime library chooses by load as above, among the other members.
 
 **State.** A write to declared state is not a call to a particular worker. The runtime library applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, and a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch. See [replication.md](replication.md).
 

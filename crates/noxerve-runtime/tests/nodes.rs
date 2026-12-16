@@ -135,6 +135,22 @@ async fn a_draining_worker_finishes_its_calls_and_gets_no_new_keyed_work() {
         assert_ne!(got.value, Value::Int(gone as i64), "c got new keyed work");
     }
 
+    // So does work without a key that a worker chooses by load.
+    let any = Options {
+        any: true,
+        ..Options::default()
+    };
+    for _ in 0..20 {
+        let got = client.call_with("w.who", vec![], &[], &any).await.unwrap();
+        assert_ne!(got.value, Value::Int(gone as i64), "c got new work by load");
+        let got = b.call_any("w.who", vec![], vec![]).await.unwrap();
+        assert_ne!(
+            got.value,
+            Value::Int(gone as i64),
+            "c got a peer's work by load"
+        );
+    }
+
     // The call it ran finished, and then it left.
     let answer = running.await.unwrap().unwrap();
     assert_eq!(answer.value, Value::Int(gone as i64));

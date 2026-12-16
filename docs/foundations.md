@@ -99,7 +99,7 @@ A `register` sits on rung 3, not rung 2, because confluence says nothing about r
 | R2 | [Reduction](#r2-reduction-planned) | monoid homomorphism; scan | split anywhere, combine in a tree, in arrival order with commutativity | planned |
 | R3 | [Stamp order](#r3-stamp-order) | total order on stamps and tags | a winner without messages; fencing | built |
 | R4 | [Quorum system](#r4-quorum-system) | intersecting, attainable quorums | a leaderless linearizable register; one lease holder per token | built |
-| R5 | [Placement](#r5-placement) | a pure function of the view | agreement without messages; routing; replica sets | built |
+| R5 | [Placement](#r5-placement) | a pure function of the view; with load, a pure function of the caller's observations | agreement without messages; routing; balancing without a balancer; replica sets | built |
 | R6 | [Fan-out tree](#r6-fan-out-tree) | a spanning tree computed per message | broadcast with no root and no negotiation | built as a state machine |
 | R7 | [Scoped composition](#r7-scoped-composition-partly-planned) | parallel, sequence, first-of, otherwise over a tree of scopes | choosing the degree of concurrency; cancelling; deadlines | deadlines built; scopes planned |
 | R8 | [Effect keys](#r8-effect-keys) | a set of keys taken once, with fencing | turning an effect into an idempotent one | built |
@@ -207,13 +207,25 @@ Code: `Quorum` in [`lib.rs`](../crates/noxerve-replication/src/lib.rs), [`regist
 - **Needs.** Only members that meet the needs are chosen.
 - **Weights.** Over many keys, each member's share of first places is proportional to its weight.
 
-**Licenses.** Agreement without messages among workers that share a view; routing; replica sets; lease succession; deciding locally whether a key is this worker's. Workers with different views may disagree for a moment, so results that depend on placement are fenced by the view's epoch (guarantee G5).
+**With load.** Choosing the worker for one call adds the caller's own observations: its calls in flight to each worker, f, and a peak-EWMA latency. Two functions do it.
 
-Code: `place`, `place_on`, `prefer_site` in [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs); `succession` in [`lease.rs`](../crates/noxerve-replication/src/lease.rs). See [placement.md](placement.md).
+- bounded(ranked, f, c) returns the first m of a key's full ranking with f(m) < ⌈c × (Σf + 1) / n⌉, for a load bound c ≥ 1 (rendezvous hashing with bounded loads).
+- two_choices(V, local, cost, rng) draws two members of V, adds the caller's own worker when the call may run there, and returns the one with the lowest (f + 1) × latency (the power of two choices).
+
+Their laws:
+
+- **Affinity under equal load.** If f is the same for every member, bounded(ranked, f, c) = ranked[0], and the retry order is the ranking itself.
+- **Bounded.** After any sequence of assignments by bounded, every member that took one holds at most ⌈c × mean⌉, the mean over the final loads.
+- **Within the view.** two_choices returns a member of V, and nothing when V is empty.
+- **Deterministic.** The same ranking and loads give the same bounded choice; the same members, observations and seed give the same sequence of two_choices.
+
+**Licenses.** Agreement without messages among workers that share a view; routing; replica sets; lease succession; deciding locally whether a key is this worker's. Workers with different views may disagree for a moment, so results that depend on placement are fenced by the view's epoch (guarantee G5). With load: each caller balances its own calls, with no balancer and no coordination, and moves a call to another worker only as placement transparency allows (principle 1); it chooses which worker runs a call, never how many (G3).
+
+Code: `place`, `place_on`, `prefer_site` in [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs); `bounded`, `bounded_order`, `two_choices` and `Loads` in [`balance.rs`](../crates/noxerve-placement/src/balance.rs); `succession` in [`lease.rs`](../crates/noxerve-replication/src/lease.rs). See [placement.md](placement.md#choosing-by-load).
 
 **Tests today.** `deterministic_and_distinct`, `removing_a_worker_only_moves_its_keys`, `needs_filter_nodes`, `weights_shift_load_proportionally` (unit tests, the last statistical).
 
-**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): `place` is a pure function of the view, returns k distinct members and a prefix of the full ranking; removing a member moves only its keys, and adding one moves only the keys it wins; `place_on` does not depend on the order of nodes, respects needs, returns distinct nodes (k of them when k nodes are eligible), and adding a node only inserts it.
+**Law tests.** [`placement/tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs): `place` is a pure function of the view, returns k distinct members and a prefix of the full ranking; removing a member moves only its keys, and adding one moves only the keys it wins; `place_on` does not depend on the order of nodes, respects needs, returns distinct nodes (k of them when k nodes are eligible), and adding a node only inserts it. With load: `bounded_loads_with_equal_load_is_the_first_rank`, `bounded_loads_never_exceeds_the_bound`, `bounded_loads_is_deterministic`, `two_choices_picks_only_members_of_the_view` and `two_choices_is_deterministic_for_a_seed`. The runtime library's own test, [`runtime/tests/laws.rs`](../crates/noxerve-runtime/tests/laws.rs), checks that balancing never runs a `once` call twice.
 
 ### R6. Fan-out tree
 
@@ -395,11 +407,13 @@ The laws above say what the runtime library may do. The cost laws say what it is
 - **Contention and coherency.** Throughput on p workers is C(p) = p / (1 + σ(p − 1) + κp(p − 1)), where κ is the cost of keeping workers coherent with each other. It peaks at p* = √((1 − σ) / κ) and falls beyond it.
 - **In-flight work.** L = λW: the work in flight is the arrival rate times the time each item spends. It sizes a pool's concurrency and a stream's buffers.
 - **The tail of a wait for all.** If each of n parts is slow with probability q, independently, a wait for all of them is slow with probability 1 − (1 − q)ⁿ. With q = 1% and n = 100, that is 63%: each part's 99th percentile becomes the request's 37th.
+- **Two choices.** When n calls go to n workers, each to one worker drawn at random, the busiest holds about ln n / ln ln n of them; when each goes to the less loaded of two drawn at random, the busiest holds about ln ln n / ln 2. Most of the gain comes from the second choice; more choices add little.
 
 What they mean for NoXerve:
 
 - **Every wait says how many answers it needs and by when.** A wait for all runs at the pace of the slowest part. Waiting for the first answer, or for at least k, and cancelling the rest, cuts the tail. A second copy sent after the 95th percentile of the expected time costs about 5% more load, and is licensed only for idempotent functions.
 - **Fan-out goes through a tree.** Direct sends serialize on the sender's uplink: in the [measurement above](#measured), 1,000 members are reached in 65 ms through the tree and 522 ms by direct sends.
+- **Each caller balances with two choices, and keys with a bound.** A second random choice is what removes the long queues, so a caller needs no global view of load: the calls it has in flight and the latency it measures are enough (see [placement.md](placement.md#choosing-by-load) for the measurements). Bounded loads keeps every worker within c times the mean at the price of moving a key's calls only while its worker is overloaded.
 - **All-to-all updates carry the κ term.** State in which every member's update must reach every other member, such as a large room, grows its coordination cost with p², so it is split into shards as it grows. Replies that are independent of each other add no κ term.
 
 ## How the laws are tested
@@ -432,5 +446,8 @@ The law tests found four behaviours that broke a law stated here: duplicate node
 - R. D. Blumofe, C. E. Leiserson. Scheduling multithreaded computations by work stealing. JACM 46(5), 1999.
 - N. J. Gunther. A general theory of computational scalability based on rational functions. arXiv:0808.1431, 2008.
 - J. Dean, L. A. Barroso. The tail at scale. CACM 56(2), 2013.
+- Y. Azar, A. Z. Broder, A. R. Karlin, E. Upfal. Balanced allocations. SIAM Journal on Computing 29(1), 1999.
+- M. Mitzenmacher. The power of two choices in randomized load balancing. IEEE TPDS 12(10), 2001.
+- V. Mirrokni, M. Thorup, M. Zadimoghaddam. Consistent hashing with bounded loads. SODA 2018.
 - K. P. Birman, M. Hayden, O. Ozkasap, Z. Xiao, M. Budiu, Y. Minsky. Bimodal multicast. ACM TOCS 17(2), 1999.
 - J. Leitão, J. Pereira, L. Rodrigues. Epidemic broadcast trees. SRDS 2007.
