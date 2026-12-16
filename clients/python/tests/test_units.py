@@ -54,3 +54,60 @@ def test_a_passed_deadline_is_not_held():
     lease = Lease(client=None, name="leader", margin=0.1, poll=0.2)
     lease._update(time.monotonic() - 1.0, {"token": {"epoch": 1, "sequence": 1}, "remaining-us": 1_050_000})
     assert not lease.held(refresh=False)
+
+
+class _EchoLink:
+    """A link whose worker answers every call with `denied`, and keeps the
+    frames it was sent."""
+
+    peer_id = bytes(32)
+
+    def __init__(self):
+        import queue
+
+        self.sent: list[dict] = []
+        self.inbox: queue.Queue = queue.Queue()
+
+    def send(self, payload: bytes) -> None:
+        from noxerve import datatype
+
+        frame = datatype.loads(payload)
+        self.sent.append(frame)
+        if "call" in frame:
+            failure = {"kind": "denied", "message": "no"}
+            self.inbox.put(datatype.dumps({"reply": {"id": frame["call"]["id"], "result": {"Err": failure}}}))
+
+    def recv(self):
+        return self.inbox.get()
+
+    def close(self) -> None:
+        self.inbox.put(None)
+
+
+def test_a_call_credential_crosses_the_connection_once():
+    from noxerve import CallFailed
+    from noxerve.client import Client
+
+    link = _EchoLink()
+    client = Client(link, call_credential=b"token")
+    calls = []
+    for credential in (None, None, b"other", b"other", None):
+        if credential is not None:
+            client.present(credential)
+        with pytest.raises(CallFailed) as failed:
+            client._call("jobs.whoami")
+        assert failed.value.kind == "denied"
+        calls.append(link.sent[-1]["call"])
+    client.present(None)
+    with pytest.raises(CallFailed):
+        client._call("jobs.whoami")
+    calls.append(link.sent[-1]["call"])
+    client.close()
+    assert [(c.get("credential"), c.get("credential-ref")) for c in calls] == [
+        (b"token", 1),
+        (None, 1),
+        (b"other", 1),
+        (None, 1),
+        (None, 1),
+        (None, None),
+    ]

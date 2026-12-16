@@ -157,6 +157,38 @@ There is no default law. A function without one is refused three times over: `se
 
 Laws of combiners, the operations that merge partial results, are declared in Rust, as types: see [Combiners and their laws](#combiners-and-their-laws).
 
+## Who may call
+
+A call presents its caller's credential, and the runtime library that hosts the service checks it against the deployment's trust set before the function runs (see [protocol.md](protocol.md#149-credentials-on-calls)). The `[access]` table of `manifest.toml` says who may call each function, with the same keys as `[laws]`, and `*` for every function without an entry:
+
+```toml
+[access]
+"*" = ["authenticated"]
+"example:notes/notes@0.1.0#get" = ["anyone"]
+"example:notes/notes@0.1.0#purge" = ["group:admins", "subject:root"]
+```
+
+| Entry | Admits |
+|---|---|
+| `anyone` | every caller, with or without a credential |
+| `authenticated` | every caller with a valid credential |
+| `group:<name>` | a caller in that group |
+| `subject:<name>` | that subject |
+
+A call that no entry admits runs only if the deployment's policy allows it; otherwise it fails with `denied`, and the function never sees it. Without `[access]`, every function is open to anyone, and the policy plays no part. `cargo noxerve pack` refuses an entry that names a function the component does not export. A program that registers its own functions states the same in code: `Functions::access("*", [Who::Authenticated])`.
+
+The function reads who called with `noxerve::caller()`: the subject, the groups, the credential's id and the issuer's key, or `None` for a call without a credential.
+
+```rust
+fn purge() -> Result<(), String> {
+    let who = noxerve::caller().ok_or("no caller")?;
+    noxerve::info!("{} purges the notes", who.subject);
+    Ok(())
+}
+```
+
+The calls a function makes to other workers of its service, and in kernel mode to other services, carry the same caller: a service acts as its caller, never as itself.
+
 ## The API
 
 ### `Service`: start and stop
@@ -352,6 +384,7 @@ noxerve::warn!("{} retries left", n);
 | `my_id()` | this worker's id |
 | `peers()` | the workers of this service in the current view |
 | `place(key, k)` | the `k` workers responsible for `key`; every worker computes the same answer without communicating |
+| `caller()` | who made the call this worker is running, as its credential says (see [Who may call](#who-may-call)) |
 
 ### Everything else
 
@@ -381,6 +414,8 @@ let deployment = manage::status()?;
 ```
 
 These calls are not typed by the callee's laws in the SDK, unlike [function handles](#calls): the host reads the callee's law from its description and sends a call again only when the law allows it, and it ends every call by its own deadline. A session the callee returns comes back as a `dynamic::Session`; dropping it closes the session.
+
+A call made while the service runs a call for a caller presents that caller's credential, narrowed by the host to calls of the service called and to this worker's peer ID; a call made for no caller presents none. A shell in kernel mode therefore acts as its user, and the callee checks the user's credential as its own (see [protocol.md](protocol.md#99-service-descriptions-and-calls-between-services)).
 
 ## What you decide, and what you don't
 

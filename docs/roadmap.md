@@ -40,10 +40,11 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus the kernel interfaces `dynamic` and `manage`); `[service] mode = "kernel"` in the manifest asks for kernel mode; `cargo noxerve pack` and `PackageStore::install` refuse a kernel import without it; the host program grants kernel mode (`Wasm::kernel`), and the runtime library links the kernel world only into granted components that declare it
 - [x] The `dynamic` interface: list the deployment's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
 - [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which a deployment's service manager implements and kernel-mode services call; tested against a test double
-- [ ] Caller credentials on `dynamic` and `manage` calls, on behalf of the user a shell or AI tool acts for
-- [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
-- [ ] Caller credentials on every call: the runtime library carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
-- [ ] Issued admission credentials (signed by an existing member) as an option next to the program's own decision
+- [x] Caller credentials on `dynamic` and `manage` calls, on behalf of the user a shell or AI tool acts for: the caller's own credential, narrowed to the service called and the calling worker's peer ID; nothing for a call made for no caller
+- [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation by id, issuer and epoch (no clocks), restrictions and policy against a trust set; admission credentials in the same format; test vectors
+- [x] Caller credentials on every call: the call frame carries the caller's credential once per connection, the runtime library checks it locally against the deployment's trust set, then the function's `[access]` list or the policy, before the function runs, and passes it on with forwarded calls; `Request::caller` and `peer.caller` say who called; the Rust and Python clients present one
+- [x] Admission credentials on links: checked against the trust set for the peer ID the link proved, given to the program's decision, and `admit_credentials` to admit by them alone
+- [ ] Trust sets and policies that a deployment's identity service publishes and every runtime follows
 
 ## M2: many nodes
 

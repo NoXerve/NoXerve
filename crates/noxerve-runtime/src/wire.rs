@@ -245,6 +245,21 @@ pub struct Call {
     /// the receiver.
     #[serde(default, skip_serializing_if = "is_false")]
     pub any: bool,
+    /// The caller's credential (docs/protocol.md, section 14), presented
+    /// with this call. With [`Call::credential_ref`], the receiver keeps it
+    /// under that number for later calls on this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub credential: Option<Vec<u8>>,
+    /// The number of the caller's credential on this connection, from 1 to
+    /// [`MAX_PRESENTED`](crate::credentials::MAX_PRESENTED): the one
+    /// presented with this call, or without it, one presented earlier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<u64>,
+    /// For a call that another worker of the receiver's group passes on:
+    /// the peer ID of the caller that presented the credential to the
+    /// group. The receiver ignores it from any other peer.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub caller_peer: Option<Vec<u8>>,
 }
 
 /// An invocation of a callable.
@@ -1362,6 +1377,22 @@ mod tests {
             deadline_ms: 10_000,
             idempotent: true,
             any: true,
+            credential: Some(b"token".to_vec()),
+            credential_ref: Some(2),
+            caller_peer: Some(vec![7; 32]),
+        }));
+        round_trip(Frame::Call(Call {
+            id: 4,
+            function: "greet.echo".into(),
+            args: vec![],
+            callables: vec![],
+            key: None,
+            deadline_ms: 10,
+            idempotent: false,
+            any: false,
+            credential: None,
+            credential_ref: Some(2),
+            caller_peer: None,
         }));
         round_trip(Frame::Reply(Reply {
             id: 3,

@@ -118,6 +118,7 @@ impl Interfaces {
     /// * Network sockets (`wasi:sockets`) need `[capabilities].network`.
     /// * Every exported function has a law in `[laws]`, every law names an
     ///   exported function, and an effect key names one of its parameters.
+    /// * Every `[access]` entry but `*` names an exported function.
     /// * Platform imports are those of the user world, and the kernel
     ///   interfaces only with `[service] mode = "kernel"`; the only
     ///   platform exports are `lifecycle` and `callables`.
@@ -214,6 +215,13 @@ impl Interfaces {
             if !self.functions.contains_key(function) {
                 problems.push(format!(
                     "[laws] declares `{function}`, which the component does not export"
+                ));
+            }
+        }
+        for function in manifest.access.keys() {
+            if function != crate::ACCESS_DEFAULT && !self.functions.contains_key(function) {
+                problems.push(format!(
+                    "[access] names `{function}`, which the component does not export"
                 ));
             }
         }

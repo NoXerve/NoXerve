@@ -90,6 +90,10 @@ class AsyncClient:
     async def call(self, service: str, function: str, args=(), **options):
         return await asyncio.to_thread(self.client.call, service, function, args, **options)
 
+    def present(self, credential: bytes | None) -> None:
+        """As :meth:`noxerve.Client.present`."""
+        self.client.present(credential)
+
     async def functions(self) -> list[str]:
         return await asyncio.to_thread(self.client.functions)
 
