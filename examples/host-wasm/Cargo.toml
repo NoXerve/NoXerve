@@ -1,0 +1,27 @@
+[package]
+name = "noxerve-example-host-wasm"
+description = "Example: a program that embeds the NoXerve runtime library and hosts one WebAssembly worker of a package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "host-wasm"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+noxerve-runtime.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal"] }
+
+[dev-dependencies]
+noxerve-pkg.workspace = true
+noxerve-placement.workspace = true
+serde_json = "1"
+tempfile = "3"

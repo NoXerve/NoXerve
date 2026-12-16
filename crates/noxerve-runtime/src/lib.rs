@@ -48,8 +48,10 @@ pub use noxerve_datatype as datatype;
 pub use noxerve_datatype::Value;
 pub use noxerve_membership as membership;
 pub use noxerve_net as net;
+pub use noxerve_net::{PeerId, PeerKey};
 pub use noxerve_pkg as pkg;
 pub use noxerve_placement as placement;
+pub use noxerve_placement::{View, WorkerId};
 pub use noxerve_replication as replication;
 
 /// How long a call waits for its result by default.

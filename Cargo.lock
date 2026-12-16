@@ -1163,6 +1163,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-example-host-wasm"
+version = "0.1.0-dev"
+dependencies = [
+ "clap",
+ "noxerve-pkg",
+ "noxerve-placement",
+ "noxerve-runtime",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "noxerve-example-pair"
+version = "0.1.0-dev"
+dependencies = [
+ "clap",
+ "noxerve-runtime",
+ "tokio",
+]
+
+[[package]]
 name = "noxerve-membership"
 version = "0.1.0-dev"
 dependencies = [
