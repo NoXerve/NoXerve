@@ -1,0 +1,79 @@
+# Fuzzing, each night and on demand: every target in fuzz/ (cargo-fuzz,
+# libFuzzer) runs for about a minute, from corpora seeded from
+# spec/vectors and the corpus of the night before. A crash fails the job
+# and uploads the input that caused it; reproduce it with
+#   cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "60"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  fuzz:
+    name: Fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz
+          workspaces: fuzz -> target
+      - run: cargo fmt --check --manifest-path fuzz/Cargo.toml
+      - run: cargo install cargo-fuzz --locked
+      # Last night's corpus, if there is one: what the fuzzer found before.
+      - uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - run: python3 -I fuzz/seed.py
+      - run: cargo fuzz build --fuzz-dir fuzz
+      - name: Run each target
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '60' }}
+        run: |
+          failed=0
+          for target in $(cargo fuzz list --fuzz-dir fuzz); do
+            echo "::group::$target"
+            if ! cargo fuzz run --fuzz-dir fuzz "$target" -- \
+                -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096; then
+              echo "::error::$target crashed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts-${{ github.run_number }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 90
