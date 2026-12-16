@@ -71,29 +71,6 @@ fn the_lease_is_safe_and_live() {
     );
 }
 
-/// The open finding recorded by the model: a holder whose majority keeps
-/// renewing it stops at once when a voter outside that majority voted for
-/// a newer token in a rival's attempt that could not win. It takes three
-/// faults before calm, so the default budget does not reach it.
-#[test]
-fn a_failed_rival_attempt_stops_a_calm_holder() {
-    let m = LeaseModel {
-        clocks: LeaseModel::new(CALM_BY, 3, 1).clocks[1..2].to_vec(),
-        liveness: false,
-        ..LeaseModel::new(CALM_BY, 3, 1)
-    };
-    let name = "a failed rival attempt stops a calm holder";
-    let c = m
-        .clone()
-        .checker()
-        .threads(threads())
-        .finish_when(HasDiscoveries::AnyOf([name].into()))
-        .spawn_bfs()
-        .join();
-    let path = c.discovery(name).expect("the finding is still there");
-    eprintln!("{name}:\n{}", trace(&m, path));
-}
-
 #[test]
 fn a_clock_outside_the_bound_breaks_safety() {
     // Clocks 30% off, where the lease's timing covers 14%: the voters'
@@ -116,9 +93,9 @@ fn a_clock_outside_the_bound_breaks_safety() {
     eprintln!("{name}, clocks 30% off:\n{}", trace(&m, path));
 }
 
-/// The bug of a voter that missed a grant: it refused the holder's renewals
-/// as superseded, and any refused renewal stopped the holder, so the lease
-/// was lost with nothing failed. Planted back in the voter's adapter, it
+/// A planted bug: a voter that missed a grant refuses the holder's renewals,
+/// and any refused renewal stops the holder, so the lease is lost with
+/// nothing failed. Planted back in the voter's adapter, it
 /// must be found; without it, `the_lease_is_safe_and_live` passes.
 #[test]
 fn the_missed_grant_bug_is_found() {

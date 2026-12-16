@@ -1,9 +1,16 @@
 //! State kind `register`: a multi-writer atomic register over a leaderless
 //! quorum, following ABD (Attiya, Bar-Noy and Dolev, 1995).
 //!
-//! Every value carries a [`Tag`]: a [`Stamp`] (epoch, sequence) and the
-//! writer's [`WorkerId`], which breaks ties between writers. Replicas keep the
-//! value with the largest tag. Any worker can run an [`Operation`]:
+//! Every value carries a [`Tag`]: a [`Stamp`] (epoch, sequence), then the
+//! writer's [`WorkerId`], its boot and the number of the operation that made
+//! the tag. The boot is a number the writer draws at random each time its
+//! process starts, and operations are numbered within a boot, so a tag names
+//! one write: two writes never share a tag, even when the writer restarts
+//! with no memory of the tags it used, or runs operations at the same time.
+//! Request ids carry the same boot and operation number, so a reply to an
+//! earlier lifetime of a client is never taken for a reply to this one.
+//! Replicas keep the value with the largest tag. Any worker can run an
+//! [`Operation`]:
 //!
 //! - **write**: ask a read quorum for its tags, then store the value with a
 //!   tag larger than all of them on a write quorum;
@@ -65,20 +72,30 @@ use noxerve_placement::WorkerId;
 
 use crate::{Error, Quorum, Stamp};
 
-/// Orders register values: by stamp, then by writer.
+/// Orders register values: by stamp, then by writer, boot and operation.
+/// A tag names one write: equal tags carry equal values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tag {
     /// Epoch of the operation that wrote it, and its sequence number.
     pub stamp: Stamp,
     /// The worker that wrote it. Breaks ties between equal stamps.
     pub writer: WorkerId,
+    /// The writer's boot: drawn at random each time its process starts.
+    /// Breaks ties between the writer's lifetimes.
+    pub boot: u64,
+    /// The writer's operation that made the tag, numbered within the boot.
+    /// Breaks ties between the writer's operations.
+    pub op: u64,
 }
 
 /// Identifies a request of an operation, so replies can be matched. Unique
-/// per client.
+/// per client, across its restarts: a reply to a request of an earlier
+/// lifetime of the client never matches a request of this one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId {
-    /// The operation, numbered by its client.
+    /// The client's boot: drawn at random each time its process starts.
+    pub boot: u64,
+    /// The operation, numbered by its client within the boot.
     pub op: u64,
     /// Bumped each time the operation starts over after being fenced.
     pub attempt: u32,
@@ -260,6 +277,8 @@ impl<V: Clone> RegisterReplica<V> {
                     above: self.promised,
                 }
             }
+            // A tag names one write, so a store of the tag held already
+            // carries the value held, and changes nothing.
             Request::Store { tag, value, .. } => {
                 if tag > self.tag {
                     self.tag = tag;
@@ -409,18 +428,23 @@ pub struct Operation<V> {
 
 impl<V: Clone + PartialEq> Operation<V> {
     fn start(
-        client: WorkerId,
+        client: (WorkerId, u64),
         config: Config,
         epoch: u64,
         op: u64,
         kind: Kind<V>,
     ) -> (Self, Outgoing<V>) {
         let cas = matches!(kind, Kind::Cas { .. });
+        let (client, boot) = client;
         let mut this = Self {
             client,
             config,
             epoch,
-            id: RequestId { op, attempt: 0 },
+            id: RequestId {
+                boot,
+                op,
+                attempt: 0,
+            },
             kind,
             phase: Phase::Query,
             answered: BTreeSet::new(),
@@ -437,17 +461,29 @@ impl<V: Clone + PartialEq> Operation<V> {
         (this, out)
     }
 
-    /// Starts a read by `client`, as its operation number `op`, at `epoch`.
-    /// Returns the operation and the requests to send.
-    pub fn read(client: WorkerId, config: Config, epoch: u64, op: u64) -> (Self, Outgoing<V>) {
+    /// Starts a read by `client` (its worker id and boot), as its operation
+    /// number `op`, at `epoch`. Returns the operation and the requests to
+    /// send.
+    ///
+    /// The boot must be drawn at random each time the client's process
+    /// starts, and `op` must differ between the operations of one boot:
+    /// together they keep the client's request ids and tags apart from those
+    /// of its other operations, in this lifetime and in earlier ones.
+    pub fn read(
+        client: (WorkerId, u64),
+        config: Config,
+        epoch: u64,
+        op: u64,
+    ) -> (Self, Outgoing<V>) {
         Self::start(client, config, epoch, op, Kind::Read)
     }
 
-    /// Starts a compare-and-set by `client`, as its operation number `op`,
-    /// at `epoch`: stores `new` if the register holds `expected` (`None`:
-    /// never written). Returns the operation and the requests to send.
+    /// Starts a compare-and-set by `client` (its worker id and boot), as its
+    /// operation number `op`, at `epoch`: stores `new` if the register holds
+    /// `expected` (`None`: never written). Returns the operation and the
+    /// requests to send. See [`read`](Self::read) for the boot and `op`.
     pub fn compare_and_set(
-        client: WorkerId,
+        client: (WorkerId, u64),
         config: Config,
         epoch: u64,
         op: u64,
@@ -457,10 +493,11 @@ impl<V: Clone + PartialEq> Operation<V> {
         Self::start(client, config, epoch, op, Kind::Cas { expected, new })
     }
 
-    /// Starts a write of `value` by `client`, as its operation number `op`,
-    /// at `epoch`. Returns the operation and the requests to send.
+    /// Starts a write of `value` by `client` (its worker id and boot), as
+    /// its operation number `op`, at `epoch`. Returns the operation and the
+    /// requests to send. See [`read`](Self::read) for the boot and `op`.
     pub fn write(
-        client: WorkerId,
+        client: (WorkerId, u64),
         config: Config,
         epoch: u64,
         op: u64,
@@ -520,7 +557,7 @@ impl<V: Clone + PartialEq> Operation<V> {
     }
 
     /// A tag larger than every tag and promise seen, at the current epoch
-    /// or later.
+    /// or later, that names this operation.
     fn next_tag(&self) -> Tag {
         let max = self.max.0.max(self.above).stamp;
         Tag {
@@ -529,6 +566,8 @@ impl<V: Clone + PartialEq> Operation<V> {
                 sequence: max.sequence + 1,
             },
             writer: self.client,
+            boot: self.id.boot,
+            op: self.id.op,
         }
     }
 
@@ -730,6 +769,7 @@ impl<V: Clone + PartialEq> Operation<V> {
 #[derive(Clone, Debug)]
 pub struct RegisterClient {
     id: WorkerId,
+    boot: u64,
     config: Config,
     epoch: u64,
     next_op: u64,
@@ -737,9 +777,11 @@ pub struct RegisterClient {
 
 impl RegisterClient {
     /// A client on worker `id` for the register kept by `config`, at `epoch`.
-    pub fn new(id: WorkerId, config: Config, epoch: u64) -> Self {
+    /// `boot` must be drawn at random each time the worker's process starts.
+    pub fn new(id: WorkerId, boot: u64, config: Config, epoch: u64) -> Self {
         Self {
             id,
+            boot,
             config,
             epoch,
             next_op: 0,
@@ -769,19 +811,26 @@ impl RegisterClient {
         new: V,
     ) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
-        Operation::compare_and_set(self.id, self.config.clone(), self.epoch, op, expected, new)
+        let client = (self.id, self.boot);
+        Operation::compare_and_set(client, self.config.clone(), self.epoch, op, expected, new)
     }
 
     /// Starts a read.
     pub fn read<V: Clone + PartialEq>(&mut self) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
-        Operation::read(self.id, self.config.clone(), self.epoch, op)
+        Operation::read((self.id, self.boot), self.config.clone(), self.epoch, op)
     }
 
     /// Starts a write of `value`.
     pub fn write<V: Clone + PartialEq>(&mut self, value: V) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
-        Operation::write(self.id, self.config.clone(), self.epoch, op, value)
+        Operation::write(
+            (self.id, self.boot),
+            self.config.clone(),
+            self.epoch,
+            op,
+            value,
+        )
     }
 }
 
@@ -819,8 +868,8 @@ mod tests {
     fn write_then_read_with_one_replica_down() {
         let mut rs = replicas(&[true, true, false]);
         let config = Config::majority([1, 2, 3]).unwrap();
-        let mut a = RegisterClient::new(10, config.clone(), 1);
-        let mut b = RegisterClient::new(20, config, 1);
+        let mut a = RegisterClient::new(10, 1, config.clone(), 1);
+        let mut b = RegisterClient::new(20, 1, config, 1);
 
         let (mut w, out) = a.write(7);
         run(&mut w, out, &mut rs);
@@ -845,8 +894,8 @@ mod tests {
     fn compare_and_set_swaps_only_the_expected_value() {
         let mut rs = replicas(&[true, true, false]);
         let config = Config::majority([1, 2, 3]).unwrap();
-        let mut a = RegisterClient::new(10, config.clone(), 1);
-        let mut b = RegisterClient::new(20, config, 1);
+        let mut a = RegisterClient::new(10, 1, config.clone(), 1);
+        let mut b = RegisterClient::new(20, 1, config, 1);
 
         // Never written: `None` is expected.
         let (mut c, out) = a.compare_and_set(None, 1);
@@ -874,8 +923,8 @@ mod tests {
     fn a_promise_refuses_older_stores_and_reads_go_on() {
         let mut rs = replicas(&[true, true, true]);
         let config = Config::majority([1, 2, 3]).unwrap();
-        let mut a = RegisterClient::new(10, config.clone(), 1);
-        let mut b = RegisterClient::new(20, config, 1);
+        let mut a = RegisterClient::new(10, 1, config.clone(), 1);
+        let mut b = RegisterClient::new(20, 1, config, 1);
         let (mut w, out) = a.write(5);
         run(&mut w, out, &mut rs);
         // A compare-and-set promises a large ballot and stops there.
@@ -885,6 +934,7 @@ mod tests {
                 sequence: 9,
             },
             writer: 20,
+            ..Tag::default()
         };
         for (_, r, _) in &mut rs {
             let reply = r.handle(Request::Prepare {
@@ -901,6 +951,7 @@ mod tests {
                 sequence: 3,
             },
             writer: 10,
+            ..Tag::default()
         };
         let reply = rs[0].1.handle(Request::Store {
             id: RequestId::default(),
@@ -924,7 +975,7 @@ mod tests {
     #[test]
     fn no_majority_no_progress() {
         let mut rs = replicas(&[true, false, false]);
-        let mut c = RegisterClient::new(10, Config::majority([1, 2, 3]).unwrap(), 1);
+        let mut c = RegisterClient::new(10, 1, Config::majority([1, 2, 3]).unwrap(), 1);
         let (mut w, out) = c.write(7);
         run(&mut w, out, &mut rs);
         assert_eq!(w.outcome(), None);
@@ -940,6 +991,7 @@ mod tests {
                 sequence: 1,
             },
             writer: 10,
+            ..Tag::default()
         };
         rs[0].1.handle(Request::Store {
             id: RequestId::default(),
@@ -947,7 +999,7 @@ mod tests {
             tag,
             value: Some(5),
         });
-        let mut c = RegisterClient::new(20, Config::majority([1, 2, 3]).unwrap(), 1);
+        let mut c = RegisterClient::new(20, 1, Config::majority([1, 2, 3]).unwrap(), 1);
         let (mut r, out) = c.read::<u32>();
         run(&mut r, out, &mut rs);
         assert_eq!(
@@ -972,7 +1024,11 @@ mod tests {
             r.handle(Request::Store {
                 id: RequestId::default(),
                 epoch: 1,
-                tag: Tag { stamp, writer },
+                tag: Tag {
+                    stamp,
+                    writer,
+                    ..Tag::default()
+                },
                 value: Some(value),
             });
         }
@@ -980,16 +1036,111 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_writer_never_reuses_a_tag() {
+        let config = Config::majority([1, 2, 3]).unwrap();
+        let mut rs = replicas(&[true, true, true]);
+        let (mut w, out) = RegisterClient::new(20, 7, config.clone(), 1).write(1);
+        run(&mut w, out, &mut rs);
+        // Writer 102 writes 149 and crashes once replica 1 alone took the
+        // store.
+        let mut before = RegisterClient::new(102, 0x5eed, config.clone(), 1);
+        let (mut w, out) = before.write(149);
+        let mut stores = Vec::new();
+        for (to, request) in out {
+            let i = rs.iter().position(|(id, _, _)| *id == to).unwrap();
+            let reply = rs[i].1.handle(request);
+            stores.extend(w.handle(to, reply));
+        }
+        let (to, store) = stores.into_iter().find(|(to, _)| *to == 1).unwrap();
+        let Request::Store { tag: first, .. } = store else {
+            panic!("{store:?}")
+        };
+        rs[0].1.handle(store);
+        assert_eq!(to, 1);
+        // It restarts under the same worker id, at a new boot, with no
+        // memory of that store. Its query reaches replicas 2 and 3, which
+        // missed it, so it picks the same stamp, and its operation number
+        // starts over too; the boot keeps the tags apart.
+        rs[0].2 = false;
+        let mut after = RegisterClient::new(102, 0xb007, config.clone(), 1);
+        let (mut w, out) = after.write(150);
+        run(&mut w, out, &mut rs);
+        let Some(Outcome::Written { tag: second }) = w.outcome().cloned() else {
+            panic!("{:?}", w.outcome())
+        };
+        assert_eq!(
+            (first.stamp, first.writer, first.op),
+            (second.stamp, second.writer, second.op)
+        );
+        assert_ne!(first, second);
+        // Every read returns the value of the larger tag, whichever replica
+        // answers first, and every later read the same.
+        rs[0].2 = true;
+        let newest = if first > second { 149 } else { 150 };
+        for order in [[1, 2, 3], [2, 1, 3], [3, 1, 2], [1, 3, 2]] {
+            let mut copy = rs.clone();
+            copy.sort_by_key(|(id, _, _)| order.iter().position(|o| o == id));
+            let mut c = RegisterClient::new(30, 1, config.clone(), 1);
+            for _ in 0..2 {
+                let (mut r, out) = c.read::<u32>();
+                run(&mut r, out, &mut copy);
+                assert!(
+                    matches!(r.outcome(), Some(Outcome::Read { value: Some(v), .. }) if *v == newest),
+                    "{order:?}: {:?}",
+                    r.outcome()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_to_an_earlier_boot_is_ignored() {
+        let config = Config::majority([1, 2, 3]).unwrap();
+        let mut rs = replicas(&[true, true, true]);
+        // Brings a write to its store phase and returns its stores.
+        let to_store = |w: &mut Operation<u32>, out: Outgoing<u32>, rs: &mut [_]| {
+            let mut stores = Vec::new();
+            for (to, request) in out {
+                let reply = rs
+                    .iter_mut()
+                    .find(|(id, _, _): &&mut (WorkerId, RegisterReplica<u32>, bool)| *id == to)
+                    .unwrap()
+                    .1
+                    .handle(request);
+                stores.extend(w.handle(to, reply));
+            }
+            stores
+        };
+        // Worker 10 stores at replica 1 as its first operation, and
+        // restarts before the reply arrives.
+        let (mut w, out) = RegisterClient::new(10, 0xa, config.clone(), 1).write(5);
+        let stores = to_store(&mut w, out, &mut rs);
+        let late = rs[0].1.handle(stores[0].1.clone());
+        assert!(matches!(late, Reply::Stored { .. }));
+        // Its first operation after the restart reaches its store phase
+        // and takes the late reply as nothing; it needs a majority of its
+        // own.
+        let (mut w, out) = RegisterClient::new(10, 0xb, config, 1).write(6);
+        let stores = to_store(&mut w, out, &mut rs);
+        assert!(!stores.is_empty());
+        assert!(w.handle(1, late).is_empty());
+        let (to, store) = stores.into_iter().find(|(to, _)| *to == 2).unwrap();
+        let reply = rs[1].1.handle(store);
+        w.handle(to, reply);
+        assert_eq!(w.outcome(), None, "one replica holds the write");
+    }
+
+    #[test]
     fn stale_epoch_is_fenced_and_the_operation_starts_over() {
         let mut rs = replicas(&[true, true, true]);
         let config = Config::majority([1, 2, 3]).unwrap();
         // A client with a newer view writes first; the replicas learn epoch 2.
-        let mut new = RegisterClient::new(10, config.clone(), 2);
+        let mut new = RegisterClient::new(10, 1, config.clone(), 2);
         let (mut w, out) = new.write(1);
         run(&mut w, out, &mut rs);
         assert!(rs.iter().all(|(_, r, _)| r.epoch() == 2));
 
-        let mut old = RegisterClient::new(20, config, 1);
+        let mut old = RegisterClient::new(20, 1, config, 1);
         let (mut w, out) = old.write(2);
         assert_eq!(
             rs[0].1.handle(out[0].1.clone()),
@@ -1012,7 +1163,7 @@ mod tests {
     #[test]
     fn a_store_fenced_midway_keeps_its_tag() {
         let config = Config::majority([1, 2, 3]).unwrap();
-        let mut c = RegisterClient::new(10, config, 1);
+        let mut c = RegisterClient::new(10, 1, config, 1);
         let (mut w, out) = c.write(9u32);
         let mut rs = replicas(&[true, true, true]);
         // Query phase at epoch 1.

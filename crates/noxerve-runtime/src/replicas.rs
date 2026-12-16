@@ -69,6 +69,10 @@ type Registers = HashMap<(String, Vec<u8>), RegisterReplica<Vec<u8>>>;
 /// The replicas of one worker. See the module documentation.
 pub(crate) struct Replicas {
     me: WorkerId,
+    /// This start's boot, drawn at random: with the operation's number, it
+    /// keeps the tags of this worker's register writes apart from those of
+    /// its earlier starts.
+    boot: u64,
     kinds: BTreeMap<String, StateKind>,
     maps: Mutex<BTreeMap<String, MapReplica>>,
     registers: Mutex<Registers>,
@@ -112,6 +116,7 @@ impl Replicas {
             .collect();
         Replicas {
             me,
+            boot: crate::mesh::random_u64(),
             kinds,
             maps: Mutex::new(maps),
             registers: Mutex::new(HashMap::new()),
@@ -412,11 +417,12 @@ impl Replicas {
             })?;
         let epoch = mesh.epoch().max(self.epoch.load(Ordering::Relaxed));
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let client = (self.me, self.boot);
         let (mut op, out) = match operation {
-            RegisterOp::Write(v) => Operation::write(self.me, config, epoch, op_no, v),
-            RegisterOp::Read => Operation::read(self.me, config, epoch, op_no),
+            RegisterOp::Write(v) => Operation::write(client, config, epoch, op_no, v),
+            RegisterOp::Read => Operation::read(client, config, epoch, op_no),
             RegisterOp::Cas { expected, new } => {
-                Operation::compare_and_set(self.me, config, epoch, op_no, expected, new)
+                Operation::compare_and_set(client, config, epoch, op_no, expected, new)
             }
         };
         let (tx, mut replies) = mpsc::unbounded_channel();
@@ -622,14 +628,19 @@ impl Replicas {
             }
             StateMessage::RegisterReply { reply, .. } => {
                 let reply = reply_from_wire(reply);
-                let op = match &reply {
+                let id = match &reply {
                     Reply::Query { id, .. }
                     | Reply::Promise { id, .. }
                     | Reply::Rejected { id, .. }
                     | Reply::Stored { id }
-                    | Reply::Fenced { id, .. } => id.op,
+                    | Reply::Fenced { id, .. } => *id,
                 };
-                if let Some(tx) = self.operations.lock().expect("operations lock").get(&op) {
+                // A reply to an earlier start of this worker answers
+                // nothing that runs now.
+                if id.boot != self.boot {
+                    return;
+                }
+                if let Some(tx) = self.operations.lock().expect("operations lock").get(&id.op) {
                     let _ = tx.send((link.worker, reply));
                 }
             }
@@ -736,6 +747,7 @@ fn digest_from_bytes(bytes: &[u8]) -> Digest {
 
 fn id_to_wire(id: RequestId) -> RegisterId {
     RegisterId {
+        boot: id.boot,
         op: id.op,
         attempt: id.attempt,
     }
@@ -743,6 +755,7 @@ fn id_to_wire(id: RequestId) -> RegisterId {
 
 fn id_from_wire(id: RegisterId) -> RequestId {
     RequestId {
+        boot: id.boot,
         op: id.op,
         attempt: id.attempt,
     }
@@ -753,6 +766,8 @@ fn tag_to_wire(t: register::Tag) -> RegisterTag {
         epoch: t.stamp.epoch,
         sequence: t.stamp.sequence,
         writer: t.writer,
+        boot: t.boot,
+        op: t.op,
     }
 }
 
@@ -763,6 +778,8 @@ fn tag_from_wire(t: RegisterTag) -> register::Tag {
             sequence: t.sequence,
         },
         writer: t.writer,
+        boot: t.boot,
+        op: t.op,
     }
 }
 
