@@ -57,7 +57,7 @@ Each object's entries are kept on a **replica set** of `n` workers (`[workers].r
 
 ## `map`: coordination-free
 
-Code: [`map`](../crates/noxerve-replication/src/map.rs), [`hlc`](../crates/noxerve-replication/src/hlc.rs).
+Code: [`map`](../crates/noxerve-replication/src/map.rs), [`lamport`](../crates/noxerve-replication/src/lamport.rs).
 
 A `map` is a delta-state CRDT (conflict-free replicated data type). Any replica accepts a write at once and never waits for another.
 

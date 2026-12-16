@@ -137,7 +137,7 @@ Each runtime primitive gets one property test per law. The service primitives ea
 
 **In NoXerve.**
 
-- `map`: per key, the entry with the larger tag (HLC timestamp, then writer id) wins, and equal tags are broken by the larger value. Taking the maximum over a total order is a join, so the map is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-stamp-order) underpins R1.
+- `map`: per key, the entry with the larger tag (Lamport counter, then writer id, then incarnation) wins, and equal tags are broken by the larger value. Taking the maximum over a total order is a join, so the map is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-stamp-order) underpins R1.
 - `log`: the state is a set of entries, merged by union. Readers fold it in (time, writer, sequence) order, which depends only on which entries are held.
 - `blob`: the state is a set of chunks addressed by their hash, merged by union.
 
