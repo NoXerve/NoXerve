@@ -71,5 +71,5 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 - `health` and `drain` in the lifecycle exports;
 - session handoff, or automatic reconnect in the SDK;
 - `noxerve:platform/process` for the init service, and supervision handoff: worker processes outlive the process that started them;
-- the service management interface, so the CLI works with any service manager;
+- the service management interface, so shells and tools work with any service manager;
 - surge capacity: `[workers] surge` in the manifest.

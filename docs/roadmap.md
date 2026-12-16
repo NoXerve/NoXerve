@@ -53,7 +53,7 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Self-hostable sources: any URL, a folder, or other nodes
 - [ ] Every node converges on the deployment, with no control plane
 - [ ] Package signatures (ed25519)
-- [ ] The service management interface (WIT) that the CLI and shells call, implemented by any service manager
+- [ ] The service management interface (WIT), implemented by any service manager and used by shells, AI tools and other services
 
 ## M4: no planned downtime ([updates.md](updates.md))
 
