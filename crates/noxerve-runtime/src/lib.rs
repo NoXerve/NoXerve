@@ -85,6 +85,7 @@ pub use callables::CallableRef;
 pub use lease::{
     Lease, LeaseError, LeaseEvent, LeaseOptions, Refusal, SinkFence, SinkRefusal, Token,
 };
+pub use mesh::relay::RelayLimits;
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use watch::{Cursor, Watch};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};

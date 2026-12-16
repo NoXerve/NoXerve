@@ -83,6 +83,7 @@ use crate::callables::{CallableRef, Handle, Route};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::lease::{Lease, LeaseOptions, LeaseRt};
 use crate::lend::Lending;
+use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
@@ -559,6 +560,7 @@ pub struct WorkerBuilder {
     lend: Vec<String>,
     data_dir: Option<PathBuf>,
     admit: Option<Admit>,
+    relay_limits: RelayLimits,
     on_event: Option<OnEvent>,
     handler: Option<Handler>,
 }
@@ -753,6 +755,13 @@ impl WorkerBuilder {
         self.admit(|_| Decision::Allow)
     }
 
+    /// What the worker buffers for relayed streams: a window per direction
+    /// of each stream it passes on, and a total. See [`RelayLimits`].
+    pub fn relay_limits(mut self, limits: RelayLimits) -> Self {
+        self.relay_limits = limits;
+        self
+    }
+
     /// Calls `f` for each [`Event`], as it happens. It must not block.
     /// [`Worker::events`] gives a stream of them instead.
     pub fn on_event(mut self, f: impl Fn(&Event) + Send + Sync + 'static) -> Self {
@@ -817,6 +826,7 @@ impl WorkerBuilder {
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
+        self.relay_limits.check().map_err(WorkerError::Invalid)?;
         let Some(admit) = self.admit.take() else {
             return Err(WorkerError::Invalid(
                 "a worker needs an admission decision: give WorkerBuilder::admit, \
@@ -948,6 +958,7 @@ impl WorkerBuilder {
                 .map(|n| (crate::wire::META_NODE.to_string(), n.clone()))
                 .collect(),
             admit,
+            relay_limits: self.relay_limits,
             events: events.clone(),
         });
         if let Some(dir) = &self.data_dir {
@@ -1196,6 +1207,7 @@ impl Worker {
             lend: Vec::new(),
             data_dir: None,
             admit: None,
+            relay_limits: RelayLimits::default(),
             on_event: None,
             handler: None,
         }

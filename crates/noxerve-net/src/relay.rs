@@ -62,8 +62,16 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub trait Carrier: Send + Sync {
     /// Sends one chunk, of at most [`MAX_CHUNK`] bytes. It must not wait:
     /// the session calls it while it holds its own lock, so that chunks
-    /// leave in the order they were made.
+    /// leave in the order they were made. A carrier with flow control
+    /// keeps what it may not pass on yet, and says so in
+    /// [`ready`](Self::ready).
     fn send(&self, chunk: Bytes) -> Result<(), LinkError>;
+
+    /// Completes once the carrier has passed on every chunk it was given,
+    /// or the stream has ended. The session waits for it before it sends
+    /// a frame, so a carrier holds at most one frame's chunks it may not
+    /// pass on yet. By default, at once.
+    async fn ready(&self) {}
 
     /// The next chunk from the other end, or `None` once the stream has
     /// ended. Cancel-safe.
@@ -361,6 +369,8 @@ impl Connection for RelayedConnection {
                 max: self.max_frame_size,
             });
         }
+        // The carrier's flow control holds the sender back.
+        self.carrier.ready().await;
         let mut tls = self.tls.lock().expect("tls lock");
         {
             let mut writer = tls.writer();

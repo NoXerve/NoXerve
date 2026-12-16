@@ -1267,6 +1267,7 @@ mod tests {
             detail: Default::default(),
             announced: Default::default(),
             admit: Arc::new(|_| crate::Decision::Allow),
+            relay_limits: Default::default(),
             events: Events {
                 channel: tokio::sync::broadcast::channel(16).0,
                 callback: None,
