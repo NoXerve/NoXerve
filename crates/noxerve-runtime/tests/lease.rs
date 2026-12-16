@@ -39,6 +39,7 @@ async fn worker(
     durable: bool,
 ) -> Worker {
     let mut b = Worker::builder(SERVICE)
+        .admit_any()
         .key_file(dir.join(format!("{i}.key")))
         .lease_with(LEASE, opts.clone());
     if durable {

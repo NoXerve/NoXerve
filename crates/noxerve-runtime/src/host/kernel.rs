@@ -1244,6 +1244,7 @@ mod tests {
             });
         }
         Worker::builder("org.example.manager")
+            .admit_any()
             .functions(functions)
             .start()
             .await
@@ -1581,6 +1582,7 @@ imports = []
         };
         let grant = || Kernel::new(Services::default());
         let w = Worker::builder("")
+            .admit_any()
             .wasm(wasm(kernel_manifest(CONSOLE), "a").kernel(grant()))
             .start()
             .await
@@ -1588,6 +1590,7 @@ imports = []
         assert_eq!(w.service(), CONSOLE);
         assert!(
             Worker::builder("")
+                .admit_any()
                 .wasm(wasm(kernel_manifest(CONSOLE), "b"))
                 .start()
                 .await
@@ -1596,6 +1599,7 @@ imports = []
         let user = Manifest::parse(HELLO_MANIFEST).unwrap();
         assert!(
             Worker::builder("")
+                .admit_any()
                 .wasm(wasm(user, "c").kernel(grant()))
                 .start()
                 .await

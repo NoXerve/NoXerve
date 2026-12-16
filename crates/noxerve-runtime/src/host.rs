@@ -1333,7 +1333,8 @@ mod tests {
             credential: Vec::new(),
             detail: Default::default(),
             announced: Default::default(),
-            admit: None,
+            admit: Arc::new(|_| crate::Decision::Allow),
+            relay_limits: Default::default(),
             events: Events {
                 channel: tokio::sync::broadcast::channel(16).0,
                 callback: None,

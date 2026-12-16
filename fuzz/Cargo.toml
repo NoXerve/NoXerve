@@ -1,0 +1,83 @@
+# Fuzz targets for the decoders and checks that read bytes from peers,
+# packages and callers (cargo-fuzz, libFuzzer). Their own workspace: they
+# build with a nightly toolchain and sanitizers, apart from the rest.
+#
+#   python3 -I fuzz/seed.py            # seed corpora from spec/vectors
+#   cargo +nightly fuzz run frame -- -max_total_time=60
+#
+# CI runs every target each night (.github/workflows/fuzz.yml).
+[package]
+name = "noxerve-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+noxerve-credential = { path = "../crates/noxerve-credential" }
+noxerve-datatype = { path = "../crates/noxerve-datatype" }
+noxerve-membership = { path = "../crates/noxerve-membership" }
+noxerve-net = { path = "../crates/noxerve-net", features = ["fuzzing"] }
+noxerve-pkg = { path = "../crates/noxerve-pkg" }
+noxerve-runtime = { path = "../crates/noxerve-runtime" }
+tokio = { version = "1", features = ["rt", "io-util", "macros"] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "datatype"
+path = "fuzz_targets/datatype.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "membership"
+path = "fuzz_targets/membership.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unix_handshake"
+path = "fuzz_targets/unix_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nox_unpack"
+path = "fuzz_targets/nox_unpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "credential"
+path = "fuzz_targets/credential.rs"
+test = false
+doc = false
+bench = false
