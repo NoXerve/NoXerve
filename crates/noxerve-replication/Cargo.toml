@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-replication"
-description = "Replication of NoXerve state objects along the coordination ladder: a CRDT map and a leaderless quorum register"
+description = "Replication of NoXerve state objects along the coordination ladder: a CRDT map, per-writer logs, a leaderless quorum register and a fenced lease"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

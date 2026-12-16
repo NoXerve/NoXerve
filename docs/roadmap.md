@@ -76,8 +76,9 @@ Next is networking between workers, starting with the workers on one node.
 
 ## M5: data and native programs
 
-- [ ] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [primitives.md](primitives.md#lease-and-queue)
-- [ ] State kind `log`: one append-only log per writer, folded by readers in an order-independent way
+- [x] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [primitives.md](primitives.md#lease-and-queue), and a sink fence for effects (sans-IO; wiring with routing)
+- [x] State kind `log`: one append-only log per writer, folded by readers in an order-independent way (sans-IO; wiring with routing)
+- [ ] `log` compaction: a snapshot plus a compaction point per writer
 - [ ] State kind `blob`: large immutable objects addressed by hash
 - [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
 - [ ] Access labels on records, checked against the caller's credential on every read

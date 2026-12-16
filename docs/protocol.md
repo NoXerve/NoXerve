@@ -10,7 +10,7 @@ This document specifies the bytes that NoXerve runtimes exchange and the results
 - frames and links: QUIC and Unix sockets (sections 3 and 4);
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
-- fencing: stamps and quorums (section 7);
+- fencing: stamps and quorums, and provisionally the lease and log messages (section 7);
 - packages: the `.nox` file and its manifest (section 8);
 - frames between runtimes: the envelope, membership, calls and their routing, callables across workers, and replicated state (section 9, version 0, provisional).
 
@@ -439,7 +439,7 @@ Sites are a preference only. No result in sections 6.4 and 6.7 depends on a site
 
 ### 7.1 Stamps
 
-A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps are ordered lexicographically: first by `epoch`, then by `sequence`. `(2, 0)` is newer than `(1, 2^64 - 1)`. For locks and leases the epoch is the fencing token.
+A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps are ordered lexicographically: first by `epoch`, then by `sequence`. `(2, 0)` is newer than `(1, 2^64 - 1)`. For leases the whole stamp is the fencing token (section 7.5).
 
 ### 7.2 Applying a write
 
@@ -464,6 +464,95 @@ A replica set of `n` replicas with write quorum `w` and read quorum `r` is valid
 An implementation MUST refuse an invalid configuration. The reference implementation checks rule 1 first and reports `no-majority`, then rule 2 and reports `no-overlap`. The usual configuration is the majority, `w = r = floor(n / 2) + 1`.
 
 Section 9.5 defines the messages that read and write replicas.
+
+### 7.5 Leases (version 0, provisional)
+
+This section and the next are provisional. They fix the fields of the messages and the rules for handling them, but not their encoding, which section 9 will define. They may change before version 1, and no test vectors cover them yet.
+
+A **lease** is held by a majority of a fixed set of `n` **voters**; `q = floor(n / 2) + 1`. The members that may hold it are **candidates**. A lease has four parameters, in the unit of the clocks below: `lease`, `margin`, `step` and `renew_every`, with `0 < margin < lease` and `0 < renew_every < lease - margin`.
+
+**Clocks.** Every member reads a monotonic clock. A reading is a pair `(boot, at)`: `boot` identifies the lifetime of the process (it changes at every restart) and `at` is the clock's value. Readings with different `boot` values MUST NOT be compared. Clocks are not synchronized; the lease is safe if every clock's rate is within `±ρ` of real time, where
+
+```text
+ρ <= margin / (2 * lease - margin)
+```
+
+**Tokens.** A fencing token is a stamp (section 7.1). A candidate makes a new token from `h`, the largest stamp it has seen in replies, and the epoch `e` of its view: `(max(e, h.epoch), h.sequence + 1)`.
+
+**Rounds.** Requests and replies carry a round `(boot, seq)`: the candidate's boot and a counter of its rounds within that boot.
+
+**Messages.** From a candidate to a voter:
+
+| Request | Fields |
+|---|---|
+| `pre-vote` | round, version |
+| `grant` | round, token, version |
+| `renew` | round, token, version |
+| `release` | round, token, successor (optional member) |
+
+From a voter to a candidate:
+
+| Reply | Fields |
+|---|---|
+| `pre-vote` | round, refusal (optional), highest |
+| `granted` | round, token |
+| `released` | round |
+| `refused` | round, refusal, highest |
+
+A refusal is one of `restarting`, `behind` (with the voter's version), `held` (with the holder), `reserved` (with the successor), `stale` and `superseded`. `version` is the sender's state version; `highest` is the voter's newest granted token.
+
+Between candidates:
+
+| Message | Fields |
+|---|---|
+| `back` | rank, version |
+| `take-over` | token |
+
+**Voter state.** A voter keeps durable state: `highest` (a stamp, initially `(0, 0)`), `holder` (a member or none) and `version` (initially 0). It MUST store a change to them before it sends the reply that follows from it. It also keeps state that a restart loses: `promise-until`, `reserved` (a member and a time) and `quiet-until`.
+
+**Voter rules.** For a request from candidate `c` with version `v`, at reading `(b, t)`:
+
+1. If `b` differs from the voter's boot, the voter has restarted: it MUST forget `promise-until` and `reserved`, and set `quiet-until = t + lease`. A voter restarted with stored durable state does the same.
+2. The **check** for a new grant fails with `restarting` if `t < quiet-until`; with `behind` if `v < version`; with `held` if `t < promise-until` and `holder != c`; with `reserved` if a reservation for a member other than `c` lasts beyond `t`.
+3. `pre-vote`: reply with the result of the check and `highest`. A pre-vote MUST NOT change any state.
+4. `grant` with token `T`: if `T = highest` and `holder = c`, handle it as `renew`. Otherwise refuse if the check fails, and with `stale` if `T <= highest`. To grant, set `highest = T`, `holder = c`, `version = max(version, v)`, `promise-until = t + lease`, drop the reservation, and reply `granted`.
+5. `renew` with token `T`: refuse with `superseded` unless `T = highest` and `holder = c`; with `behind` if `v < version`; with `superseded` if a reservation is set. Otherwise set `promise-until = t + lease` and `version = max(version, v)`, and reply `granted`. A renewal is accepted while restarting.
+6. `release` with token `T` and successor `s`: refuse with `superseded` unless `T = highest` and `holder = c`. If a promise is set, drop it, and if `s` is given, reserve the lease for `s` until `t + lease`. Reply `released`.
+
+**Candidate rules.** A candidate has a rank `r` from the succession order: the members of the view ranked by section 6.4 with domain `"noxerve lease"` and the lease's name as key, `r = 0` first.
+
+1. A candidate MUST wait `r * step` after it starts, and `retry + r * step` after a failed attempt, before it starts an attempt; `retry` is local.
+2. An attempt sends `pre-vote` to every voter. With `q` replies without a refusal, the candidate sends `grant` with a new token to every voter; the round starts at the reading `t0` taken when it sends them. If more than `n - q` voters refuse, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder.
+3. With `q` replies `granted` with its token, the candidate holds the lease until its **deadline** `t0 + lease - margin`, on its own clock. If the deadline has already passed, it does not hold the lease, and it SHOULD send `release` to the voters that granted.
+4. A holder MUST NOT act at or after its deadline, and MUST NOT act under a reading of another boot. It starts a renewal round every `renew_every`; with `q` replies `granted`, the deadline becomes `t1 + lease - margin`, where `t1` is the reading taken when that round started. A refusal of a renewal MUST make it stop at once.
+5. Replies to other rounds, repeated replies and replies from members that are not voters MUST be ignored. Unanswered requests MAY be resent with the same round.
+6. To release or hand over the lease, the holder MUST stop acting first, then send `release` (with the successor, for a handover) to every voter. With `q` replies `released`, it sends `take-over` to the successor, which starts an attempt at once.
+7. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the lease over to it.
+
+**Sink fence.** A receiver of a holder's effects keeps the newest token it has seen and the ids of the effects it has taken. It MUST refuse an effect whose token is older than the newest, and an effect whose id it has taken; otherwise it takes the effect and keeps its token if newer. Effect ids SHOULD be derived from the request an effect answers, so that a new holder redoing unanswered work produces the same ids.
+
+### 7.6 Logs (version 0, provisional)
+
+A **log** is one append-only log per writer, replicated without coordination.
+
+**Entries.** An entry is `(writer, seq, time, payload)`: the writer's member identifier, a sequence number starting at 1, the writer's hybrid logical timestamp `(physical, logical)` (two unsigned 64-bit integers, ordered lexicographically) and opaque bytes. A writer appends only to its own log, with `seq` one more than the largest it has used and a timestamp larger than every timestamp it has issued or received. A writer MUST NOT use a sequence number twice.
+
+**Marks.** A replica's **high-water mark** for a writer is the largest `m` such that it holds every entry `1..=m` of that writer, or 0. Its **digest** is the list of its non-zero marks, one per writer.
+
+**Messages.** Between any two replicas:
+
+| Message | Fields | Answer |
+|---|---|---|
+| `delta` | entries | `pull` if a gap remains in a writer's log that the delta touched |
+| `pull` | ranges `(writer, from, to)`, inclusive | `delta` with the entries held in the ranges, if any |
+| `digest` | marks | `repair` with the entries above the asker's marks and the answerer's marks, unless the marks are equal and no such entry is held |
+| `repair` | entries, marks | `delta` with the entries above the answerer's marks, if any |
+
+A `pull` names, for each such writer, the first gap: from `mark + 1` to one less than the smallest sequence number held above the mark.
+
+**Merging.** A replica stores each entry it receives, unless it already holds the same `(writer, seq)`. Of two different entries at the same position, it keeps the one with the larger `(time, payload)`, payloads compared as byte strings. On every entry it receives, its clock takes in the entry's time. Entries with `seq = 0` MUST be ignored.
+
+**Fold.** Readers fold, for each writer, the entries `1..=mark`, sorted by `(time, writer, seq)`, smallest first. Replicas with the same digest MUST produce the same sequence.
 
 ## 8. Packages
 

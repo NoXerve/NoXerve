@@ -50,6 +50,11 @@ pub enum StateKind {
     Map,
     /// Linearizable reads and writes of one value ([`crate::register`]).
     Register,
+    /// At most one holder at a time, fenced by tokens ([`crate::lease`]).
+    Lease,
+    /// One append-only log per writer, folded in one order
+    /// ([`crate::log`]).
+    Log,
     /// Increments that are never lost.
     Counter,
     /// Adds and removes that both survive merging.
@@ -62,9 +67,11 @@ pub enum StateKind {
 
 impl StateKind {
     /// Every kind.
-    pub const ALL: [StateKind; 6] = [
+    pub const ALL: [StateKind; 8] = [
         StateKind::Map,
         StateKind::Register,
+        StateKind::Lease,
+        StateKind::Log,
         StateKind::Counter,
         StateKind::Set,
         StateKind::Lock,
@@ -74,15 +81,20 @@ impl StateKind {
     /// The rung this kind uses: the weakest that is correct for it.
     pub fn rung(self) -> Rung {
         match self {
-            StateKind::Map | StateKind::Counter | StateKind::Set => Rung::CoordinationFree,
-            StateKind::Register => Rung::LeaderlessQuorum,
+            StateKind::Map | StateKind::Log | StateKind::Counter | StateKind::Set => {
+                Rung::CoordinationFree
+            }
+            StateKind::Register | StateKind::Lease => Rung::LeaderlessQuorum,
             StateKind::Lock | StateKind::Queue => Rung::LeaderlessConsensus,
         }
     }
 
     /// Whether this crate implements the kind's replication.
     pub fn is_built(self) -> bool {
-        matches!(self, StateKind::Map | StateKind::Register)
+        matches!(
+            self,
+            StateKind::Map | StateKind::Register | StateKind::Lease | StateKind::Log
+        )
     }
 
     /// The name used in the manifest.
@@ -90,6 +102,8 @@ impl StateKind {
         match self {
             StateKind::Map => "map",
             StateKind::Register => "register",
+            StateKind::Lease => "lease",
+            StateKind::Log => "log",
             StateKind::Counter => "counter",
             StateKind::Set => "set",
             StateKind::Lock => "lock",
@@ -112,6 +126,11 @@ mod tests {
         assert_eq!(StateKind::Map.rung(), Rung::CoordinationFree);
         assert_eq!(StateKind::Register.rung(), Rung::LeaderlessQuorum);
         assert_eq!(StateKind::Lock.rung().level(), 4);
+        assert_eq!(StateKind::Lease.rung(), Rung::LeaderlessQuorum);
+        assert_eq!(StateKind::Log.rung(), Rung::CoordinationFree);
+        assert!(StateKind::Lease.is_built() && StateKind::Log.is_built());
+        assert_eq!(StateKind::from_name("lease"), Some(StateKind::Lease));
+        assert_eq!(StateKind::from_name("log"), Some(StateKind::Log));
         assert!(!StateKind::Map.rung().needs_majority());
         assert!(StateKind::Register.rung().needs_majority());
         for k in StateKind::ALL {
