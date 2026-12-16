@@ -43,6 +43,20 @@ This is the default placement mode, `distributed`. A per-node service (`[workers
 
 Placement must stay put when membership changes, never pick the same member twice, and work with any member ids. Rendezvous hashing does all three: a join or leave moves only the keys that member wins or loses, the `k` winners are distinct by construction, and ids are only hashed, never used as indices.
 
+**Measured.** `noxerve-sim` places 100,000 keys with 3 replicas each (seed 1) over 1,000 nodes on every change, and over 10,000 nodes nightly. Replacing a tenth of the nodes means that a tenth of them leave and as many new ones join at once; every replica on a node that left must move, and the new nodes win their share of the rest.
+
+| Metric | 1,000 nodes | 10,000 nodes | Limit |
+|---|---|---|---|
+| keys per node: coefficient of variation | 0.057 | 0.18 | 1.25 × that of a Poisson spread, 1/√(keys per node) |
+| busiest node / mean | 1.21 | 1.70 | 1 + 5 × the Poisson coefficient |
+| one node leaves: keys whose replicas changed | 0.32% | 0.03% | 1.5 × the ideal (0.3% and 0.03%), + 0.1 point |
+| 1% of the nodes join: keys whose first owner changed | 0.97% | 0.99% | 1.5 × the ideal (0.99%), + 0.1 point |
+| a tenth of the nodes replaced: replicas moved, over 20,000 of the keys | 16.7% | 16.8% | 1.1 × (l + (1 − l) × j) = 21%, for l and j the shares that left and joined; at least 10% must move |
+| changes not caused by a node that came or went | 0 | 0 | 0 |
+| weighted placement: error against the weighted share | 1.6% | 0.3% | 5% |
+
+With 100,000 keys over 10,000 nodes, each node holds only 30 replicas on average, hence the wider spread.
+
 ### Failure handling
 
 If the worker chosen for a key does not answer, a caller tries the next one in the list. For example, if the list is `[4, 3, 8, 6]` and worker 6 fails, callers use 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
@@ -56,15 +70,25 @@ Placement says who is responsible for a key; load says whether that worker shoul
 
 Both choices are pure functions of the observations, the ranking and a seeded random source, so they are tested as laws: with equal load bounded loads returns exactly the first rank, no worker that takes calls goes above ⌈c × mean⌉, and two choices never picks a worker outside the view ([`tests/laws.rs`](../crates/noxerve-placement/tests/laws.rs)). Where the runtime library applies them, and why a client's own connection is not a per-call choice, is in [architecture.md](architecture.md#how-a-call-travels).
 
-**Measured.** `noxerve-sim` simulates one group of 16 workers, each serving one call at a time with exponential service times of mean 1 ms, 0.1 ms per link hop, and Poisson arrivals at half the group's capacity, each at a random worker: 200,000 calls per run, seed 1, each scenario run without load (first rank for a key, the arrival worker otherwise) and with load. In the hot-key scenario, one key carries 10% of the calls, more than its first worker can serve. In the slow-worker scenario, one worker serves at a tenth of the others' speed and calls carry no key.
+**Measured.** `noxerve-sim` simulates one group of 16 workers, each serving one call at a time with exponential service times, a link hop costing a tenth of the mean service time, and Poisson arrivals at half the group's capacity, each at a random worker: 200,000 calls per run, seed 1, each scenario run without load (first rank for a key, the arrival worker otherwise) and with load. In the hot-key scenario, one key carries 10% of the calls, more than its first worker can serve. In the slow-worker scenario, one worker serves at a tenth of the others' speed and calls carry no key. Latencies are counted in mean service times.
 
 | Scenario | Longest queue, without → with load | p50 latency | p99 latency | Keyed calls off their first rank |
 |---|---|---|---|---|
-| hot key | 6,200 → 14 calls | 1.82 → 1.60 ms | 5,782 → 10.4 ms | 9.2% |
-| slow worker | 9,678 → 12 calls | 1.45 → 1.49 ms | 80,823 → 8.4 ms | – |
-| even keys | 15 → 11 calls | 1.57 → 1.47 ms | 9.31 → 8.05 ms | 6.2% |
+| hot key | 6,200 → 14 calls | 1.82 → 1.60 | 5,782 → 10.4 | 9.2% |
+| slow worker | 9,678 → 12 calls | 1.45 → 1.49 | 80,823 → 8.4 | – |
+| even keys | 15 → 11 calls | 1.57 → 1.47 | 9.31 → 8.05 | 6.2% |
 
 Without load, the hot key's worker and the slow worker receive more than they can serve, so their queues, and the tail latency, grow for as long as the run lasts; the numbers above are for this run's length. With load, both stay bounded. With keys spread evenly, 6.2% of keyed calls leave their first rank, briefly, while a caller has a call in flight to it; the tail still shortens. CI runs these scenarios on every run and fails if the p99 latency with load is not at most half of that without it where one worker is overloaded, or more than 1.25 times it where none is.
+
+**Over a whole group.** `noxerve-sim` also places calls one after another over every member of the group, and keeps them there, as in the analyses the two rules come from. With a key: four calls per member, the keys drawn from a Zipf distribution over ten keys per member, so that the hottest key carries about a tenth of all calls. Without a key: eight calls per member.
+
+| Metric | 1,000 members | 5,000 members | Limit |
+|---|---|---|---|
+| keyed calls, busiest member / mean: first rank only | 116 | 454 | – |
+| keyed calls, busiest member / mean: bounded loads | 1.25 | 1.25 | c = 1.25 |
+| keyed calls placed off their first rank | 65% | 68% | – |
+| calls without a key, busiest member above the mean: one random choice | 12 | 12 | – |
+| calls without a key, busiest member above the mean: two choices | 2 | 2 | ln ln n / ln 2 + 2: 4.8 and 5.1 |
 
 ### Broadcast trees
 
@@ -75,6 +99,8 @@ The same scores also lay out broadcasts. For a message from a sender, every memb
 ### Relays
 
 Rendezvous scores also choose relays. When a worker cannot open a link to a member `d` of its group, it reaches `d` through another member that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the members of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every member ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few members, and when one fails, every member moves to the same next one. Each member lists at most three such members, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per member, never a routing table.
+
+**Measured.** `noxerve-sim` applies this rule to 1,000 members on every change, and 5,000 nightly, of which a tenth accept no links and hold direct links only to the eight members each dialled. Every member that needs a relay to such a member ranks the same first relay, and that relay holds a direct link to it, so every relayed pair is one hop apart. No member relays for more than 2 of them (3 at 5,000 members), against a mean of 1.06. When the busiest relay fails, every member moves its targets to the same next relay. A target that listed the failed member without relaying through it lists another in its place, and that one can outrank its first relay: at 5,000 members, one target of 502 changed relays this way.
 
 ## 3. Agreement without a coordinator
 
@@ -206,18 +232,16 @@ sequenceDiagram
 | a member leaves | every member records it as left within 4 s; no death verdict |
 | message load with 10, 50 and 150 members | 2.0 to 2.1 messages sent per member per period at every size |
 
-`noxerve-sim` runs the same scenarios with 1000 members in CI (`--members`, by default `--nodes` up to 1000; every member holds the full list, so larger simulations need memory in proportion to the square). With seed 1:
+`noxerve-sim` runs the same scenarios with 1,000 members on every change and 5,000 nightly (`--members`; every member holds the full list, so a simulation needs memory and time in proportion to the square of its members). Times are counted in protocol periods. With seed 1:
 
-| Metric | 1000 members |
-|---|---|
-| views converge after 1000 joins, one every 20 ms | 27.5 s after the last join |
-| a crash is detected by every member | 17.6 s (bound 26 s) |
-| members wrongly declared dead at 10% loss, 60 periods | 0 |
-| wrong suspicions at 10% loss, all refuted | 0.011 per member per period |
-| messages per member per period, steady / at 10% loss | 2.05 / 3.8 |
-| bytes per member per period, right after the joins | about 4.4 KB |
-
-The simulation takes about 10 to 20 s of wall-clock time at 1000 members. A run with 2000 members, measured locally, detected a crash in 19.1 s, with no false deaths at 10% loss.
+| Metric | 1,000 members | 5,000 members | Limit |
+|---|---|---|---|
+| views converge after the last join, joins one every 20 ms | 27.5 periods | 33.5 periods | 20 per decimal digit of n: 60 and 74 |
+| a crash: dropped by every member after | 17.6 periods | 21.3 periods | the stated bound: 26 and 32.8 |
+| members wrongly declared dead at 10% loss, 60 periods | 0 | 0 | 0 |
+| wrong suspicions at 10% loss, all refuted, per member per period | 0.011 | 0.008 | – |
+| messages per member per period, steady / at 10% loss | 2.05 / 3.78 | 2.01 / 3.79 | 3 / 5 |
+| bytes per member per period, right after the joins | 4,430 | 3,966 | – |
 
 **Results on heterogeneous nodes and networks.** These tests run each scenario over four seeds, for 300 periods, once with the defaults ("on") and once with `Config::uniform()` ("off"). A slow member takes 5 to 10 times as long as the others to handle each message, and stalls for 0.5 to 2.5 s about every 10 s. Half of its stalls pause the whole process; the others stop only its message handling, so its timers keep firing while answers wait. The three sites have 1 ms of latency inside a site and 80 to 150 ms between sites. Counts are for the whole run, over all members.
 
@@ -243,21 +267,46 @@ The simulation takes about 10 to 20 s of wall-clock time at 1000 members. A run 
 
 Slow members are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. What local health awareness removes is their accusations of healthy members. Site awareness keeps three quarters of the probe traffic inside sites and avoids false suspicions caused by slow links between sites. It costs a slower verdict when a whole site fails, because members outside the site probe it only a quarter of the time.
 
-`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1000 members, then crashes one member and then all of site b (333 members). With seed 1:
+`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 2,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 periods about every 10 periods. Times are counted in protocol periods. With seed 1:
 
-| Metric, 1000 members | On | Off |
-|---|---|---|
-| views converge after 1000 joins, one every 20 ms | 25 s | 27 s |
-| wrong suspicions of healthy members per member per period | 0.0016 | 0.0097 |
-| wrong suspicions of slow members per member per period | 0.0046 | 0.0045 |
-| members wrongly declared dead | 0 | 5 |
-| messages per member per period | 3.27 | 3.23 |
-| messages between sites | 21% | 67% |
-| a crash: dropped inside its site, and in the other sites, after | 24.4 s, 28.3 s (bounds 26 s, 30 s) | 31.0 s, 31.0 s |
-| a whole site fails: each of its members declared dead after | 58 s (bound 69 s) | 66 s |
-| a whole site fails: all of it dropped by everyone after | 75.5 s | 84 s |
+| Metric | 1,000 on | 1,000 off | 2,000 on | 2,000 off | Limit (on) |
+|---|---|---|---|---|---|
+| views converge after the last join, joins one every 20 ms | 25 | 27 | 28.5 | 30 | 1.5 × that of membership: 90 and 100.5 |
+| wrong suspicions of healthy members per member per period | 0.0012 | 0.0089 | 0.0011 | 0.0081 | a quarter of off |
+| wrong suspicions of slow members per member per period | 0.0047 | 0.0047 | 0.0039 | 0.0042 | – |
+| wrong death verdicts, on running members, slow ones included | 0 | 0 | 0 | 11 | 0 |
+| messages per member per period | 3.24 | 3.24 | 3.25 | 3.21 | 4 |
+| messages between sites | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other sites, 25%, + 5% |
+| a crash: dropped inside its site, and in the other sites, after | 25.7, 29.8 | 48.5, 49.3 | **47.5, 48.1** | 81.4, 77.8 | the stated bounds: 26 and 30 at 1,000; 31.2 and 35.2 at 2,000 |
+| a whole site fails: each of its members declared dead after | 59.3 | 66.2 | **102** | 119 | the stated bound: 69 at 1,000; 77.2 at 2,000 |
+| a whole site fails: all of it dropped by everyone after | 73.5 | 91.5 | 137 | 156 | 1.25 × off |
 
-When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the run without site awareness, with a quarter of slack. The heterogeneous scenario simulates the cluster twice and takes about 80 s of wall-clock time at 1000 members; `--skip-heterogeneous` leaves it out.
+When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the run without site awareness, with a quarter of slack. `--skip-heterogeneous` leaves this scenario out, as it simulates the cluster twice.
+
+Above 1,000 members, membership does not meet this scenario's bounds yet (in bold above). At 2,000 members, a crash takes half as long again as its bound to be dropped everywhere, and the members of a failed site are declared dead after 102 periods against a bound of 77. A single run at 3,000 members went further: with defaults, 4 death verdicts on running members were wrong, a crash was dropped everywhere after 55.7 and 59.5 periods (bounds 31.9 and 35.9), and the failed site's members were declared dead after 128 periods (bound 80); without local health awareness, site awareness and learned timeouts, 1,799 death verdicts were wrong. That run needed 14.6 GB of memory, close to what one CI machine has, so the nightly run stops at 2,000 here. It records this part as a baseline (`--report-only`) and does not fail on it; on every change, the 1,000-member run holds every limit.
+
+#### Failure detection under stress
+
+Three scenarios push the failure detector further than the results above. They run with the defaults (`Config::default()`: SWIM with local health awareness, learned timeouts and confirmed suspicions) and have no limits: they are the baseline that membership must keep or improve as its timers become counts of rounds ([concepts.md](concepts.md), "Zero time").
+
+- **Starved observers.** One member in ten is starved of CPU: it takes 50 times as long as the others to handle each message, and stalls for 2 to 6 periods about every 5 periods; half of its stalls pause the whole process.
+- **Lossy and flapping links.** One member in a hundred loses 80% of the messages sent to it. Another one in a hundred has a link that is down for 2 periods and up for 3, over and over. All of them keep running, so every verdict against them is wrong.
+- **A uniformly slowed cluster.** Every latency and every handling time is 10 times longer, and then 100 times (100 ms to 1 s one way), while the timers stay as configured.
+
+Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to handle a message), applies the stress for 100 periods, and then crashes one healthy member while the stress goes on. Times are counted in protocol periods after the crash; "every healthy member" leaves out the starved, lossy and flapping members, which hear less and drop it later. With seed 1:
+
+| Scenario | Members | Wrong suspicions of healthy members, per member per period | Healthy members declared dead | Impaired members declared dead | Messages per member per period | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy member | Dissemination: first verdict to every healthy member |
+|---|---|---|---|---|---|---|---|---|---|
+| starved observers | 1,000 | 0.0006 | 0 | 12 of 93 | 2.44 | 7.5 | 24.1 | 49.4 | 25.3 |
+| | 5,000 | 0.0007 | 0 | 258 of 510 | 2.53 | 1.4 | 62.2 | 129 | 66.6 |
+| lossy and flapping links | 1,000 | 0.0014 | 0 | 16 of 20 | 2.09 | 1.6 | 13.6 | 23.3 | 9.7 |
+| | 5,000 | 0.0012 | 0 | 72 of 100 | 2.09 | 1.8 | 33.4 | 84.8 | 51.4 |
+| slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 1.6 | 13.6 | 18.3 | 4.7 |
+| | 5,000 | 0 | 0 | – | 2.01 | 1.1 | 15.9 | 21.8 | 5.9 |
+| slowed ×100 | 1,000 | 0 | 0 | – | 10.2 | 7.3 | 19.3 | 24.0 | 4.7 |
+| | 5,000 | 0 | 0 | – | 10.2 | 9.2 | 24.0 | 29.4 | 5.4 |
+
+What the baseline shows: local health awareness and learned timeouts keep every healthy member alive in all three scenarios, and a uniform slowdown causes no wrong suspicion at all, though at ×100 each member sends five times the messages. The cost falls on the impaired members and on detection. Members that keep running but are starved, lossy or flapping are declared dead: half of the starved members at 5,000, and most of the lossy and flapping ones. Detection itself slows down. With starved members among the observers, a real crash reaches every healthy member only after 49 periods at 1,000 members and 129 at 5,000, against 18 to 29 in a cluster that is only slowed: the confirmations that turn a suspicion into a verdict come late, and the verdict then spreads through members that relay gossip late. Lossy and flapping members are the last to hear of it, after 45 periods at 1,000 members and 145 at 5,000. CI fails only if a crash takes more than 300 periods to reach every healthy member; the rest of the table is the baseline to compare with.
 
 **Planned.**
 

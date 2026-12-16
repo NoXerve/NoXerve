@@ -6,8 +6,7 @@
 <p align="center"><b>NoXerve: a self-organizing service system for clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
-<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b><br/>
-<sub><a href="docs/concepts.md#what-the-properties-mean">What each property guarantees, and when</a></sub></p>
+<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b></p>
 
 <p align="center">
   <a href="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"/></a>
@@ -20,7 +19,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its deployment by name and calls the deployment's service manager. Zero time is being finished: leases, membership and blob collection still read local timers, and move to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, signed `.nox` packages with revocation lists, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library to run a worker with its own functions, or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. A host can grant a WebAssembly service kernel mode, in which it describes and calls any service of its deployment by name and calls the deployment's service manager. Zero time is being finished: leases, membership and blob collection still read local timers, and move to counters next. The shared-memory link follows. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -68,7 +67,7 @@ NoXerve ships no daemon and no command. Every program belongs to a service built
 
 The rest follows from the protocol:
 
-- A **service** is code that a group of **workers** runs, each in its own process with its own peer key and links. It ships as a `.nox` package (a WebAssembly component plus a manifest that declares its interfaces, its state and what it needs from a node) or is built into a native program.
+- A **service** is code that a group of **workers** runs, each in its own process with its own peer key and links. It ships as a `.nox` package (a WebAssembly component plus a manifest that declares its interfaces, its state and what it needs from a node) or is built into a program that embeds the runtime library.
 - Workers of one service form a **group**: a newcomer joins through any member, whose program decides admission. Gossip membership keeps each member's **view**, and placement computes from it which member handles each key, taking node profiles (capacity, site, features such as a GPU) into account.
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across processes and nodes.
 - Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services that others call like any service.
@@ -89,7 +88,7 @@ A service scales by its workers: each stack in the graph is several workers of o
 
 Each node is a machine. Each worker on it is one process: the worker's code on top of the runtime library that its program embeds, with its own peer ID and links. A crash takes down one worker only. Workers of a service talk to each other directly, over whatever link they share: a Unix socket (later shared memory) on the same node, QUIC between nodes. No node is special: there is no scheduler, registry, broker or master.
 
-Embedding the runtime library, as a native worker with one function:
+Embedding the runtime library, as a worker with one function:
 
 ```rust
 use noxerve_runtime::{Decision, Functions, Reply, Worker};
@@ -149,7 +148,7 @@ See [docs/architecture.md](docs/architecture.md#the-runtime-library) for the who
 wit/noxerve.wit           the contract between a hosted service and its host (WIT)
 spec/vectors/             test vectors for the protocol
 crates/
-  noxerve-runtime         the runtime library: workers (native or hosted), clients, admission, routing, state
+  noxerve-runtime         the runtime library: workers (embedded or hosted), clients, admission, routing, state
   noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory
   noxerve-membership      leaderless gossip membership (SWIM with Lifeguard), sans-IO
   noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
@@ -158,142 +157,77 @@ crates/
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack, signatures
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
-  noxerve-sim             placement, routing and membership simulations at 1,000 members
+  noxerve-sim             scale simulations, deterministic by seed: placement, balance, fan-out, relays, membership and failure detection under stress
+  noxerve-bench           benchmarks of the hot paths, counted in instructions and held to a committed baseline
   cargo-noxerve           `cargo noxerve`: build tools for service authors (pack, inspect, place)
 clients/
   python                  the client library for Python: calls and leases through a worker on the same node
 examples/
   hello                   a hosted service written with the SDK
-  pair                    a native worker; run it twice and the two pair
-  lease                   native workers that contend for a lease; kill the holder and another takes over
-  local                   native workers that programs on their node call and hold a lease through, over Unix sockets
+  pair                    a worker written in Rust; run it twice and the two pair
+  lease                   workers that contend for a lease; kill the holder and another takes over
+  local                   workers that programs on their node call and hold a lease through, over Unix sockets
   host-wasm               a minimal host that runs one worker of a package
 docs/                     design documentation
 ```
 
 ## Quick start
 
-Requires Rust 1.88+ (edition 2024). The programs below are examples, not tools for running services: a service manager such as NoxSystem does that.
+Requires Rust 1.97 or later. The programs below are examples, not tools for running services: a service manager such as NoxSystem does that.
 
 ```sh
-cargo test --workspace                     # every test, the examples' end-to-end tests included
-cargo install --path crates/cargo-noxerve      # adds `cargo noxerve`
+cargo test --workspace                       # every test, the examples' end-to-end tests included
+cargo install --path crates/cargo-noxerve    # adds `cargo noxerve`
 ```
 
-### Two native workers
+| Example | What it shows | Checked by |
+|---|---|---|
+| [`pair`](examples/pair) | two workers admit each other by a shared secret, call each other, lend a callable, and share a map and a register | [`tests`](examples/pair/tests) |
+| [`lease`](examples/lease) | three workers contend for one lease; kill the holder and another takes it under a larger token | [`tests`](examples/lease/tests) |
+| [`host-wasm`](examples/host-wasm) | three hosts run a WebAssembly service from its `.nox` package; a killed worker leaves every view and the rest keep serving | [`tests`](examples/host-wasm/tests) |
+| [`local`](examples/local) | programs on a node call a worker and hold a lease through it, over a Unix socket | [`test_local.py`](clients/python/tests/test_local.py) |
 
-`examples/pair` is a native worker: its functions are Rust closures registered with the runtime library. Start one, then a second that joins through it. Both must present the same secret; the admission callback refuses any other. When they meet, each calls the other, borrows a counter callable from it and invokes it twice, writes a shared map, and sets a shared register. Typing `quit` (or closing stdin) makes a worker leave the group.
+Each example's README has the full commands and output.
+
+### Two workers
 
 ```sh
 cargo run -p noxerve-example-pair -- --name ada --secret s3cret --listen quic://127.0.0.1:43100
 cargo run -p noxerve-example-pair -- --name bob --secret s3cret --listen quic://127.0.0.1:43101 --join quic://127.0.0.1:43100
-cargo run -p noxerve-example-pair -- --name eve --secret guess --join quic://127.0.0.1:43100
 ```
 
 ```console
-ada:
-worker: 4819607042101427473
-listen: quic://127.0.0.1:43100
-refuse worker 7256419816575539949: wrong secret
-admit worker 4091227829607175728
-admit worker 4091227829607175728
-event: joined 4091227829607175728 name=bob
-event: view [4091227829607175728, 4819607042101427473]
-call 4091227829607175728 pair.hello: hello ada, from bob
-invoke callable:4091227829607175728/1: 1, 2
-map notes[ada] = "ada was here"
-map notes[bob] = "bob was here"
-register topic = "set by ada"
-event: updated 4091227829607175728 name=bob status=ready
-event: left 4091227829607175728
-event: view [4819607042101427473]
-
-bob:
-worker: 4091227829607175728
-listen: quic://127.0.0.1:43101
-joined through quic://127.0.0.1:43100: 1 worker(s) there
-admit worker 4819607042101427473
-event: joined 4819607042101427473 name=ada
-event: view [4091227829607175728, 4819607042101427473]
-call 4819607042101427473 pair.hello: hello bob, from ada
-invoke callable:4819607042101427473/1: 1, 2
-map notes[bob] = "bob was here"
-map notes[ada] = "ada was here"
-register topic = "set by ada"
-event: updated 4819607042101427473 name=ada status=ready
-
-eve:
-error: quic://127.0.0.1:43100 refused the join (denied): wrong secret
+ada: admit worker 4091227829607175728
+ada: call 4091227829607175728 pair.hello: hello ada, from bob
+ada: map notes[bob] = "bob was here"
+ada: register topic = "set by ada"
 ```
 
-Each side decides admission on every link the other opens, so ada prints `admit` once for bob's join and once for his link to the group. After `quit`, a worker prints `left the group`, and the other reports `event: left`.
+A third worker with another secret is refused: `refused the join (denied): wrong secret`.
 
-### A lease between three processes
-
-`examples/lease` is a native worker that contends for the lease `leader` and prints when it holds or loses it, with the time of the system clock in milliseconds. `--data` is the worker's directory: its peer key and its lease voter's state. Start three, the second and third joining through the first:
+### A WebAssembly service on three hosts
 
 ```sh
-cargo run -p noxerve-example-lease -- --data lease-ada --listen quic://127.0.0.1:43300
-cargo run -p noxerve-example-lease -- --data lease-bob --join quic://127.0.0.1:43300
-cargo run -p noxerve-example-lease -- --data lease-cy --join quic://127.0.0.1:43300
-```
-
-Once the three are in one view, they pin the voter set and one of them holds the lease. Here cy held it, was killed, and bob held it under a larger token 2.3 s later, once the voters' promises of 2 s had run out:
-
-```console
-cy: held 2.1 at 1797385635995
-cy: voters: [1329621771772575582, 4554591954190187823, 7855105872604505506]
-ada: holder 7855105872604505506 2.1 at 1797385635996
-bob: holder 7855105872604505506 2.1 at 1797385636006
-bob: held 2.2 at 1797385639761
-ada: holder 1329621771772575582 2.2 at 1797385639761
-```
-
-The end-to-end test in [`examples/lease/tests`](examples/lease/tests/lease.rs) does the same with `SIGKILL` (or `TerminateProcess` on Windows), and checks from the printed times that the new holder appears within the lease plus 3 s, with no overlap.
-
-### Three hosts of a WebAssembly service
-
-Build the example service, a WebAssembly component, and pack it with `cargo noxerve pack` (`make example` does both):
-
-```sh
-rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2 --manifest-path examples/hello/Cargo.toml
-cp examples/hello/target/wasm32-wasip2/release/noxerve_example_hello.wasm examples/hello/service.wasm
-cargo noxerve pack examples/hello -o dist      # writes dist/org.noxerve.example.hello-0.1.0.nox
-cargo noxerve inspect dist/org.noxerve.example.hello-0.1.0.nox
-```
-
-`examples/host-wasm` is a minimal host: it installs the package, runs one worker of it and prints the group's events. Start three, the second and third joining through the first (any member will do):
-
-```sh
+make example        # builds the component and packs dist/org.noxerve.example.hello-0.1.0.nox
 cargo run -p noxerve-example-host-wasm -- dist/org.noxerve.example.hello-0.1.0.nox --data h1 --listen quic://127.0.0.1:43200
-cargo run -p noxerve-example-host-wasm -- dist/org.noxerve.example.hello-0.1.0.nox --data h2 --listen quic://127.0.0.1:43201 --join quic://127.0.0.1:43200
-cargo run -p noxerve-example-host-wasm -- dist/org.noxerve.example.hello-0.1.0.nox --data h3 --listen quic://127.0.0.1:43202 --join quic://127.0.0.1:43200
+cargo run -p noxerve-example-host-wasm -- dist/org.noxerve.example.hello-0.1.0.nox --data h2 --join quic://127.0.0.1:43200
+cargo run -p noxerve-example-host-wasm -- dist/org.noxerve.example.hello-0.1.0.nox --data h3 --join quic://127.0.0.1:43200
 ```
-
-The first host's output, as the group forms and the third host is then killed:
 
 ```console
-[Level::Info] org.noxerve.example.hello#4919038813703210518: hello: worker 4919038813703210518 started
-service: org.noxerve.example.hello 0.1.0 (blake3:07b37a0d8efa8c072b8d788ad2b2b147aa4c8ddf90ed9765f0b4d3eb4a90d47c)
-worker: 4919038813703210518
-listen: quic://127.0.0.1:43200
-event: joined 8130669781134969928
-event: 2 worker(s) in view
-event: joined 9076053794273897316
 event: 3 worker(s) in view
-event: failed 9076053794273897316
+event: failed 9076053794273897316      # after the third host is killed
 event: 2 worker(s) in view
 ```
 
-A killed worker leaves every view within a bound that grows with the logarithm of the group's size, at most 10 seconds for three workers, and the others keep serving. The end-to-end test in [`examples/host-wasm/tests`](examples/host-wasm/tests/three_hosts.rs) drives the same three processes through the client library: every worker sees three peers, a session opened on one worker records a visitor that another reads from the replicated map, a call with a key runs on the worker placement picks, and a callable lent by one worker is invoked through another.
-
-`cargo noxerve place` shows which workers placement picks for a key, here the two that hold the key `bob` among the three workers above:
+`cargo noxerve place` shows which workers placement picks for a key:
 
 ```console
 $ cargo noxerve place bob --service org.noxerve.example.hello -w 4919038813703210518,8130669781134969928,9076053794273897316 -k 2
 [9076053794273897316, 8130669781134969928]
 ```
+
+### A service manifest
 
 A minimal `manifest.toml` for a hosted service:
 

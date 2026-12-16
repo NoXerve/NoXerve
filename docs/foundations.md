@@ -273,7 +273,7 @@ Why this layout:
 - **Exactly once.** Every position except 0 has exactly one parent, so every member of the view is reached exactly once, and the root is the sender.
 - **Depth.** A heap is as shallow as a tree with fan-out `f` can be: 1,000 members at fan-out 8 are 4 hops deep.
 - **Even load.** The scores change with every message, so each member is an inner node of about one tree in `f`, at a random place, with no tree to build or repair by negotiation. Over 10,000 messages from one sender to 200 members at fan-out 8, every member but the sender forwarded between 0.92 and 1.08 times the mean; with the sender changing from message to message, between 0.91 and 1.07 times the mean. The tests require 15%.
-- **Cost.** A plan made once per view hashes every member; each message then costs one keyed hash and a sort, `O(n log n)`. One tree takes about 80 µs for 1,000 members and 0.7 ms for 10,000, on one core. Trees are cached per view epoch, sender and sequence number.
+- **Cost.** A plan made once per view hashes every member; each message then costs one keyed hash and a sort, `O(n log n)`. One tree over 1,000 members takes about 750,000 instructions ([counted in CI](#how-performance-is-checked)). Trees are cached per view epoch, sender and sequence number.
 - **Small groups.** A group of at most `f + 1` members gets a star: the sender sends to every member directly.
 
 **Sites.** When members carry sites, the highest-ranked member of each site becomes its *head* for the message. The heads form a small tree of their own, rooted at the sender, with fan-out `ceil(f / 2)`; each head then roots a heap over the rest of its site, using the slots it has left. A message crosses between sites once per site other than the sender's, the least possible, and every law above still holds. The depth is at most the depth of the heads' tree, plus one, plus the depth of a heap over the largest site. The head of a site changes with the message, so the cross-site work rotates through the site.
@@ -329,6 +329,22 @@ A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/
 Every live member received the message in every run. Without loss or crashes, the tree reaches all 1,000 members in 65 ms with exactly 999 copies and no repair traffic; direct sends take 522 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the members still waiting, and 387 of them pull their copy from members that already have it. Along the tree, the sender sends 8 copies instead of 999, and no member sends more than 8 per message plus the pulls it answers.
 
 The cost of the safety net is control messages: about 11 digests per member per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of rounds after the last new delivery, at one digest per round whatever the message rate; checks cost about two digests per member per message, merged per recipient while they wait. The tail ("every live member") is set by gossip, which repairs the members that both their parent and grandparent failed to reach.
+
+`noxerve-sim` runs the same broadcast with 1,000 members on every change and 5,000 nightly (seed 1); membership drops the crashed members 25 periods after they crash. It counts hops, copies, and relay rounds, the relay's digest interval of 100 ms, and it checks the tree's laws over 10,000 messages from random senders:
+
+| | 1,000 members | 5,000 members | Limit |
+|---|---|---|---|
+| deepest tree, fan-out 8 | 4 hops | 5 hops | the heap's depth: 4 and 5 |
+| deepest tree with three sites | 4 hops | 5 hops | `depth_bound`: 5 and 6 |
+| copies forwarded per member, busiest / idlest over the mean | 1.08 / 0.92 | 1.10 / 0.89 | 1.2 / 0.8 |
+| crossings between sites beyond one per other site | 0 | 0 | 0 |
+| 5% loss, 5% crashed: live members reached | 950 of 950 | 4,750 of 4,750 | all |
+| 99% have it, tree / direct sends | 1.58 / 5.30 rounds | 2.94 / 10.87 rounds | tree below direct |
+| every live member has it, tree / direct sends | 2.24 / 6.61 rounds | 5.91 / 16.81 rounds | – |
+| copies of the payload per member | 1.06 | 1.09 | 1.5 |
+| copies sent by the sender | 8 | 15 | 50 |
+| without faults: copies of the payload | 999 | 4,999 | one per member |
+| without faults: every member has it | 0.75 rounds | 0.83 rounds | – |
 
 ### R7. Scoped composition (partly planned)
 
@@ -465,6 +481,41 @@ The tests follow the tiers.
 - **The checks are themselves checked** (planned): a combiner declared commutative that is not, and an increment declared idempotent, must each be caught, the first by a law test and the second by a simulation within a fixed number of seeds.
 
 The law tests found four behaviours that broke a law stated here: duplicate nodes from `place_on` (R5), a repeated `register` write answered as stale (R8), `freshest` depending on the order of replies (R3), and quorums that could not be formed (R4). Each was fixed, and its law test now passes. Changing the code on purpose to break merge commutativity, quorum intersection, minimal disruption in placement or the sink fence's memory makes the matching law tests fail. The lease checks are checked the same way: a planted bug, where a voter that never granted the holder's token refuses its renewal and the holder stops at once, is found by the model with a single fault and by the simulation bus within a few seeds; and clocks that drift beyond the bound make both report two holders at once.
+
+## How performance is checked
+
+Performance is checked by counting, never by timing. A count is the same on every run, so CI can hold it to a tight limit; timings on shared machines vary too much from run to run for that.
+
+- **Scale simulations.** [`noxerve-sim`](../crates/noxerve-sim/src/main.rs) simulates a deployment of nodes and a group of members in one process, in virtual time. One seed drives every scenario, and the same seed gives the same report, byte for byte. Results are counted in protocol periods, relay rounds, hops, messages, keys and service times, never in seconds of the machine that runs the simulation. Most results have a limit taken from a law or a bound stated in these documents, such as ⌈c × mean⌉ for bounded loads, the depth of a heap for a broadcast tree, or the crash-detection bound of membership, and a result beyond its limit fails CI. The others are baselines, reported without a limit: failure detection under stress is one. Every change runs 1,000 members and 1,000 nodes; a nightly run, 5,000 members (2,000 for the heterogeneous scenario) and 10,000 nodes. The results are in [placement.md](placement.md) and, for broadcast trees, [above](#measured).
+
+  | Group | What it measures |
+  |---|---|
+  | `placement` | how evenly keys spread, and how many move when one node leaves, when 1% join, and when a tenth are replaced; weights and needs |
+  | `routing` | load-aware routing in one group of 16 workers: a hot key, a slow worker, keys spread evenly |
+  | `balance` | bounded loads and two choices over the whole group |
+  | `fanout` | the depth of broadcast trees and how evenly they spread forwarding, with and without sites; delivery by the relays under loss and crashes |
+  | `relays` | the choice of relays for members that others cannot reach directly |
+  | `membership` | joins, a crash, loss |
+  | `heterogeneous` | slow members, three distant sites, a whole site failing |
+  | `stress-starved`, `stress-lossy`, `stress-slowed` | the failure detector with starved observers, with lossy and flapping links, and in a uniformly slowed cluster |
+
+- **Benchmarks.** [`noxerve-bench`](../crates/noxerve-bench/src/lib.rs) counts the instructions each hot path executes, under Valgrind's Callgrind (with Gungraun). Only the operation is counted, not its setup. A nightly run compares every count with [`baseline.json`](../crates/noxerve-bench/baseline.json) and fails if one is more than 5% above it. Counts depend on the compiler, so the benchmarks are built with the Rust release named in `crates/noxerve-bench/rust-version`. A new release, or an intended change to a hot path, comes with a new baseline: every run uploads its counts as one (`bench-baseline.json`). The baseline is a file in the repository, so a change that moves it shows in review, and the check needs no outside service and no write access to the repository. A count can also move when a change elsewhere alters how the compiler inlines the code it counts, so a failed comparison is a reason to look, not yet a verdict.
+
+  | Benchmark | Instructions |
+  |---|---|
+  | `place` 3 replicas of 100 / 1,000 / 10,000 members | 158,477 / 1,746,183 / 19,196,347 |
+  | the full ranking of 1,000 members | 1,756,153 |
+  | `place_on` 3 of 1,000 nodes, weighted, with needs | 3,322,689 |
+  | bounded loads over a ranking of 1,000 | 18,427 |
+  | one broadcast tree over 1,000 members, fan-out 8 | 746,214 |
+  | NoxDataType encode / decode of a record with 1 KiB of bytes | 88,044 / 273,715 |
+  | `map` merge of a delta of 2,000 entries into 10,000 | 25,975,467 |
+  | `map` delta between two replicas of 10,000 entries that differ in 100, exactly / from a digest | 19,274,829 / 34,338,944 |
+  | `register` write / read / compare-and-set, to completion with three replicas | 7,633 / 4,153 / 8,311 |
+  | call frame encode / decode | 86,960 / 274,022 |
+  | reply frame encode / decode | 3,746 / 10,479 |
+
+  Counts are for Rust 1.100.1 on x86-64 Linux.
 
 ## References
 
