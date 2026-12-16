@@ -29,6 +29,17 @@
 //! Entries beyond a gap are kept but not folded until the gap is filled, so
 //! a reader never sees a writer's entry without the ones before it.
 //!
+//! # Optimal deltas and the inflation filter
+//!
+//! The log's join-irreducible parts are single entries, one per (writer,
+//! sequence number). The optimal delta [`Log::delta`]`(a, b)` is the set of
+//! `a`'s entries that `b` lacks: Δ(a, b) ⊔ b = a ⊔ b, and no smaller delta
+//! does that. [`Log::merge`] returns exactly the entries that strictly
+//! changed the log, so a duplicate delivery returns nothing. Unlike a map
+//! delta, a log delta has a base: an entry is folded only once its writer's
+//! earlier entries are held, so entries that arrive before their base wait
+//! beyond the gap.
+//!
 //! A writer must not reuse a sequence number: its own log and its clock must
 //! survive a restart, or the writer must come back under a new id. Only
 //! members of the replica set append.
@@ -124,6 +135,15 @@ pub struct Digest {
 }
 
 impl Digest {
+    /// A digest from its marks and cut, as a peer or a watcher kept them.
+    /// Marks of 0 are left out.
+    pub fn from_parts(marks: BTreeMap<WorkerId, u64>, cut: Option<Key>) -> Self {
+        Self {
+            marks: marks.into_iter().filter(|&(_, m)| m > 0).collect(),
+            cut,
+        }
+    }
+
     /// The high-water mark for `writer`; 0 if none.
     pub fn mark(&self, writer: WorkerId) -> u64 {
         self.marks.get(&writer).copied().unwrap_or(0)
@@ -318,6 +338,34 @@ impl Log {
     /// An empty log.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Merges entries. Returns those that strictly changed the log: new
+    /// positions, or entries that beat the one held (see
+    /// [`insert`](Self::insert)). A delivery repeated returns nothing.
+    pub fn merge(&mut self, entries: &[Entry]) -> Vec<Entry> {
+        entries.iter().filter(|e| self.insert(e)).cloned().collect()
+    }
+
+    /// The optimal delta Δ(self, base): the entries `self` holds that
+    /// `base` lacks or holds beaten. Inserted into `base`, they give
+    /// `self ⊔ base`, and it is the smallest set that does. Entries in a
+    /// snapshot are no longer held, so they are not in the delta: a peer
+    /// behind the cut needs the snapshot ([`LogMessage::Install`]).
+    pub fn delta(&self, base: &Log) -> Vec<Entry> {
+        self.writers
+            .iter()
+            .flat_map(|(&id, w)| {
+                let theirs = base.writers.get(&id);
+                w.entries.values().filter(move |e| {
+                    theirs
+                        .and_then(|t| t.entries.get(&e.seq))
+                        .is_none_or(|b| e.beats(b))
+                        && !base.below_cut(e)
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     /// Merges one entry. Returns whether it changed the log. Sequence
@@ -781,11 +829,14 @@ impl LogReplica {
         Ok(Some(LogMessage::Cut(cut)))
     }
 
-    fn merge(&mut self, entries: &[Entry]) {
+    /// Merges entries from elsewhere, and takes their times into the
+    /// clock. Returns the entries that strictly changed the log (see
+    /// [`Log::merge`]): what is worth passing on.
+    pub fn merge(&mut self, entries: &[Entry]) -> Vec<Entry> {
         for e in entries.iter().filter(|e| e.seq != 0) {
             self.clock.observe(e.time);
-            self.log.insert(e);
         }
+        self.log.merge(entries)
     }
 
     /// Applies a cut chosen elsewhere: compacts locally if this replica
