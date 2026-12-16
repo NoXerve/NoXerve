@@ -1373,9 +1373,9 @@ world rich-service {
     }
 
     #[test]
-    fn describes_a_native_worker() {
-        let d = Description::native(
-            "org.example.native",
+    fn describes_a_program_s_functions() {
+        let d = Description::of_functions(
+            "org.example.program",
             "d1",
             &[
                 ("manage.status".into(), Law::ReadOnly),

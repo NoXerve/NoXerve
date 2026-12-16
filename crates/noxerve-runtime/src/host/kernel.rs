@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(again.unwrap_err().kind, FailureKind::NotFound);
     }
 
-    /// Runs of the functions of a native service whose first run of each
+    /// Runs of the functions of a program's own service whose first run of each
     /// fails as if its worker were unreachable.
     #[derive(Default)]
     struct Runs {
@@ -1178,7 +1178,7 @@ mod tests {
         let mut console = console(&dir.path().join("console"), Kernel::new(directory)).await;
         let s = console.store.data_mut();
 
-        // A native service describes itself from its functions and laws.
+        // A program's own functions are described by their names and laws.
         let described = dynamic::Host::describe(s, "org.example.flaky".into())
             .await
             .unwrap()

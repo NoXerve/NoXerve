@@ -982,7 +982,8 @@ impl WorkerBuilder {
                     .map(|(name, (law, _))| (name.clone(), *law))
                     .collect();
                 mesh.set_description(
-                    noxerve_pkg::Description::native(&self.service, &self.digest, &laws).to_value(),
+                    noxerve_pkg::Description::of_functions(&self.service, &self.digest, &laws)
+                        .to_value(),
                 );
                 mesh.set_functions(functions.map.keys().cloned().collect(), laws, Vec::new());
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))

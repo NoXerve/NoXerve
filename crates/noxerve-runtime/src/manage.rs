@@ -21,7 +21,7 @@
 //! | [`LOGS`] | a service id, a cursor | [`Output`] | `read-only` |
 //!
 //! The laws are part of the contract: a manager registers each function
-//! with the law above (for a native worker, with
+//! with the law above (for a program's own functions, with
 //! [`Functions::add_with`](crate::worker::Functions::add_with)). `start`,
 //! `stop` and `apply` are idempotent because a change that leaves the
 //! deployment as it is writes no new generation: the manager answers it

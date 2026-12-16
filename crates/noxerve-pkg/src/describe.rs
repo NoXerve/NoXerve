@@ -28,12 +28,12 @@ use crate::{Error, Law, Manifest, Mode};
 pub struct Description {
     /// The service id.
     pub service: String,
-    /// Its version; empty when unknown, as for a native worker.
+    /// Its version; empty when unknown, as for a program's own functions.
     pub version: String,
     /// The BLAKE3 digest of its package, hex.
     pub digest: String,
-    /// The mode of a hosted service; `None` for a native worker, which runs
-    /// outside the sandbox and has no mode.
+    /// The mode of a hosted service; `None` for a program's own functions,
+    /// which run outside the sandbox and have no mode (`program`).
     pub mode: Option<Mode>,
     /// The interfaces it exports, outside the platform, by name.
     pub interfaces: Vec<InterfaceInfo>,
@@ -48,7 +48,7 @@ pub struct InterfaceInfo {
     pub name: String,
     /// Its documentation, from the WIT.
     pub docs: String,
-    /// Its WIT text; empty for a native worker.
+    /// Its WIT text; empty for a program's own functions.
     pub wit: String,
     /// Its functions, in the order the WIT declares them.
     pub functions: Vec<FunctionInfo>,
@@ -70,8 +70,8 @@ pub struct FunctionInfo {
     pub name: String,
     /// Its documentation.
     pub docs: String,
-    /// Its parameters; `None` when the types are unknown (a native
-    /// worker's function).
+    /// Its parameters; `None` when the types are unknown (a program's own
+    /// function).
     pub params: Option<Vec<Param>>,
     /// Its result, if it has one.
     pub result: Option<Ty>,
@@ -251,9 +251,9 @@ impl Description {
         })
     }
 
-    /// Describes a native worker from the names of its functions
+    /// Describes a worker of a program's own functions, from their names
     /// (`interface.function`) and their laws. Their types are unknown.
-    pub fn native(service: &str, digest: &str, functions: &[(String, Law)]) -> Self {
+    pub fn of_functions(service: &str, digest: &str, functions: &[(String, Law)]) -> Self {
         let mut by_interface: BTreeMap<&str, Vec<FunctionInfo>> = BTreeMap::new();
         for (name, law) in functions {
             let (interface, function) = name.split_once('.').unwrap_or(("", name));
@@ -325,7 +325,7 @@ impl Description {
         map.insert("digest".into(), text(&self.digest));
         map.insert(
             "mode".into(),
-            text(self.mode.map_or("native", Mode::as_str)),
+            text(self.mode.map_or("program", Mode::as_str)),
         );
         map.insert(
             "interfaces".into(),
@@ -347,7 +347,7 @@ impl Description {
     pub fn from_value(value: &Value) -> Result<Self, String> {
         let map = as_map(value, "a description")?;
         let mode = match get_text(map, "mode")? {
-            "native" => None,
+            "program" => None,
             "user" => Some(Mode::User),
             "kernel" => Some(Mode::Kernel),
             other => return Err(format!("unknown mode `{other}`")),
