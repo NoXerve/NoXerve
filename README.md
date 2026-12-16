@@ -6,8 +6,7 @@
 <p align="center"><b>NoXerve: a self-organizing service system for clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
-<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b><br/>
-<sub><a href="docs/concepts.md#what-the-properties-mean">What each property guarantees, and when</a></sub></p>
+<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b></p>
 
 <p align="center">
   <a href="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"/></a>
