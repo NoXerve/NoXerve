@@ -27,6 +27,11 @@
 //! where it arrives. The worker itself runs one call at a time; the mesh
 //! hands calls to it as [`Job`]s and keeps forwarding, membership and
 //! replication going meanwhile.
+//!
+//! A member that this worker cannot link to directly is reached through
+//! other members: see [`relay`].
+
+mod relay;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -162,6 +167,10 @@ pub(crate) struct Mesh {
     pub(crate) state: Replicas,
     pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
     lending: BTreeMap<String, Arc<Lending>>,
+    pub(crate) relays: relay::Relays,
+    /// What the program last heard about each member, so that it hears of
+    /// an update only when the addresses or the detail changed.
+    reported: Mutex<HashMap<WorkerId, PeerInfo>>,
 }
 
 impl std::fmt::Debug for Mesh {
@@ -215,6 +224,8 @@ impl Mesh {
             state: Replicas::new(me, config.state),
             leases: config.leases,
             lending: config.lending,
+            relays: relay::Relays::new(),
+            reported: Mutex::new(HashMap::new()),
         });
         (mesh, inbox)
     }
@@ -335,6 +346,11 @@ impl Mesh {
             &self.detail.lock().expect("detail lock"),
         );
         meta.extend(self.leases.values().filter_map(|l| l.advert()));
+        meta.insert(wire::META_PEER.into(), self.key.peer_id().to_string());
+        let via = self.relays.via();
+        if !via.is_empty() {
+            meta.insert(wire::META_VIA.into(), via);
+        }
         meta
     }
 
@@ -434,6 +450,9 @@ impl Mesh {
                     let accepted = listener.accept().await;
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
+                        Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
+                            tokio::spawn(async move { conn.close().await });
+                        }
                         Ok(conn) => {
                             m.adopt(conn);
                         }
@@ -497,6 +516,7 @@ impl Mesh {
             (out, m.next_deadline())
         };
         self.handle_output(out, None);
+        self.refresh_via();
         let wait = next.map_or(Duration::from_millis(250), |d| d.saturating_sub(now));
         wait.clamp(Duration::from_millis(5), Duration::from_millis(250))
     }
@@ -535,6 +555,15 @@ impl Mesh {
 
     /// Takes in a new connection: hello first, then frames until it closes.
     fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
+        self.adopt_with(conn, None)
+    }
+
+    /// Takes in a new connection: direct, or relayed through `hop`.
+    fn adopt_with(
+        self: &Arc<Self>,
+        conn: Box<dyn Connection>,
+        hop: Option<relay::Hop>,
+    ) -> Arc<Link> {
         let conn: Arc<dyn Connection> = Arc::from(conn);
         let (out, mut outbox) = mpsc::unbounded_channel::<Bytes>();
         let id = self.next_link.fetch_add(1, Ordering::Relaxed) + 1;
@@ -544,6 +573,9 @@ impl Mesh {
             peer,
             worker: worker_id(&peer),
             local: conn.local_peer(),
+            relayed: hop.is_some(),
+            opened: hop.is_some_and(|h| h.opened),
+            via: hop.map(|h| h.via),
             gone: Notify::new(),
             hello: OnceLock::new(),
             dialed: OnceLock::new(),
@@ -601,6 +633,7 @@ impl Mesh {
             }
         }
         link.shut();
+        self.relay_closed(link.id);
         for lending in self.lending.values() {
             lending.closed(self, link.id);
         }
@@ -631,6 +664,14 @@ impl Mesh {
             .map_err(|e| unavailable(format!("{addr}: {e}")))?;
         let connected = tokio::time::timeout(DIAL_TIMEOUT, self.connect(&parsed)).await;
         let conn = match connected {
+            Ok(Ok(conn)) if self.refuses_direct(&conn.peer_id()) => {
+                conn.close().await;
+                self.backoff
+                    .lock()
+                    .expect("backoff lock")
+                    .insert(addr.to_string(), Instant::now());
+                return Err(unavailable(format!("{addr}: no direct link")));
+            }
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 self.backoff
@@ -699,34 +740,6 @@ impl Mesh {
         }
     }
 
-    /// A link to worker `id` of this service, opened if needed.
-    pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
-            && !link.is_closed()
-        {
-            return Ok(link.clone());
-        }
-        let addr = {
-            let guard = self.membership.lock().expect("membership lock");
-            guard
-                .as_ref()
-                .and_then(|m| m.member(id))
-                .filter(|m| m.status.in_view())
-                .map(|m| m.addr.to_string())
-        };
-        let addr = addr.ok_or_else(|| {
-            Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
-        })?;
-        let link = self.dial(&addr).await?;
-        if link.worker != id {
-            return Err(Failure::new(
-                FailureKind::Unavailable,
-                format!("{addr} is now worker {}, not {id}", link.worker),
-            ));
-        }
-        Ok(link)
-    }
-
     // ----- membership ------------------------------------------------------
 
     fn handle_output(self: &Arc<Self>, out: Output, via: Option<&Arc<Link>>) {
@@ -744,10 +757,26 @@ impl Mesh {
             let mut changed = false;
             for event in &out.events {
                 let emitted = match *event {
-                    MemberEvent::Joined(id) => self.peer_info(id).map(Event::Joined),
-                    MemberEvent::Updated(id) if id != self.me => {
-                        self.peer_info(id).map(Event::Updated)
-                    }
+                    MemberEvent::Joined(id) => self.peer_info(id).map(|info| {
+                        self.reported
+                            .lock()
+                            .expect("reported lock")
+                            .insert(id, info.clone());
+                        Event::Joined(info)
+                    }),
+                    // Only a change the program can see: other metadata,
+                    // such as the relays a member lists, changes quietly.
+                    MemberEvent::Updated(id) if id != self.me => self
+                        .peer_info(id)
+                        .filter(|info| {
+                            self.reported
+                                .lock()
+                                .expect("reported lock")
+                                .insert(id, info.clone())
+                                .as_ref()
+                                != Some(info)
+                        })
+                        .map(Event::Updated),
                     MemberEvent::Died(id) => Some(Event::Left {
                         worker: id,
                         how: Gone::Failed,
@@ -763,6 +792,7 @@ impl Mesh {
                     MemberEvent::Joined(_) | MemberEvent::Died(_) | MemberEvent::Left(_)
                 );
                 if let MemberEvent::Died(id) | MemberEvent::Left(id) = *event {
+                    self.reported.lock().expect("reported lock").remove(&id);
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
                         tokio::spawn(async move { link.conn.close().await });
@@ -866,11 +896,7 @@ impl Mesh {
                 link.admitted.store(true, Ordering::Relaxed);
                 link.member.store(member, Ordering::Relaxed);
                 if member {
-                    self.pool
-                        .lock()
-                        .expect("pool lock")
-                        .entry(link.worker)
-                        .or_insert_with(|| link.clone());
+                    self.pool_member(link);
                 }
             }
             Frame::Refused(refused) => {
@@ -1021,6 +1047,11 @@ impl Mesh {
                 });
             }
             Frame::LocalLeaseReply(_) | Frame::LocalLeaseEvent(_) => {}
+            frame @ (Frame::RelayOpen(_)
+            | Frame::RelayOpened(_)
+            | Frame::RelayRefused(_)
+            | Frame::RelayData(_)
+            | Frame::RelayClose(_)) => self.relay_frame(link, frame),
         }
     }
 
@@ -1289,13 +1320,8 @@ impl Mesh {
             self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
                 .await
         } else {
-            match self.member_link(target).await {
-                Ok(l) => {
-                    l.call(function, args.to_vec(), handles, None, deadline, repeat)
-                        .await
-                }
-                Err(f) => Err(f),
-            }
+            self.call_member(target, function, args.to_vec(), handles, deadline, repeat)
+                .await
         };
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
         let now = self.now();
@@ -1371,13 +1397,10 @@ impl Mesh {
             .loads
             .begin(target);
         let started = Instant::now();
-        let answer = match self.member_link(target).await {
-            Ok(link) => {
-                link.call(function, args, handles, None, deadline, false)
-                    .await
-            }
-            Err(f) => Err(f),
-        };
+        let repeat = self.law(function).may_repeat();
+        let answer = self
+            .call_member(target, function, args, handles, deadline, repeat)
+            .await;
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
         let now = self.now();
         self.balance
@@ -1592,6 +1615,13 @@ pub(crate) struct Link {
     pub(crate) worker: WorkerId,
     /// What the kernel says about the process at the other end.
     pub(crate) local: Option<LocalPeer>,
+    /// The link runs through relays.
+    pub(crate) relayed: bool,
+    /// This worker opened the relayed link.
+    opened: bool,
+    /// The member at the other end of the direct link a relayed link runs
+    /// over.
+    pub(crate) via: Option<WorkerId>,
     /// Woken when the link closes.
     gone: Notify,
     hello: OnceLock<Hello>,
@@ -1613,6 +1643,7 @@ impl std::fmt::Debug for Link {
         f.debug_struct("Link")
             .field("id", &self.id)
             .field("worker", &self.worker)
+            .field("via", &self.via)
             .finish_non_exhaustive()
     }
 }

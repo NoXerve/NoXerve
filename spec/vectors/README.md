@@ -4,7 +4,7 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 
 | File | Specification | Covers |
 |---|---|---|
-| [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes), the Unix-socket handshake byte by byte with fixed keys and challenges, link addresses |
+| [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes), the parameters of a relayed link's end-to-end session (ALPN, stream header, chunk size), the Unix-socket handshake byte by byte with fixed keys and challenges, link addresses |
 | [`datatype.json`](datatype.json) | section 5 | NoxDataType payloads: every kind, nested and repeated callables, map key order, float widths; decoding of non-canonical and invalid inputs; dangling callable indices |
 | [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
 | [`fencing.json`](fencing.json) | section 7 | stamp order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
@@ -34,7 +34,7 @@ Regenerating changes a file only when the code's behaviour changed; review the d
 
 The checks go further than comparing outputs:
 
-- `net.json`: the tests play one side of a Unix-socket link and of a QUIC link by hand, with the bytes from the file, against the crate's driver on the other side.
+- `net.json`: the tests play one side of a Unix-socket link, of a QUIC link and of a relayed link's session by hand, with the bytes from the file, against the crate's driver on the other side.
 - `placement.json`: the test file contains a second implementation of section 6, written from the specification. It computes the scores in the file, and both it and the crate must produce every ranking.
 
 ## Notes

@@ -7,12 +7,12 @@ Status: draft. This document specifies what the code defines today. Section 9, t
 This document specifies the bytes that NoXerve workers and clients exchange and the results workers compute in agreement, precisely enough that a second, independent implementation interoperates with the first and computes identical placements. It covers:
 
 - identities: peer keys, peer IDs and worker ids (section 2);
-- frames and links: QUIC and Unix sockets (sections 3 and 4);
+- frames and links: QUIC, Unix sockets, and relayed links through other members (sections 3 and 4);
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
 - fencing: stamps and quorums, and provisionally the lease and log messages (section 7);
 - packages: the `.nox` file and its manifest (section 8);
-- frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, and admission and joining (section 9, version 0, provisional).
+- frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, admission and joining, and relayed streams (section 9, version 0, provisional).
 - caller credentials: their format, attenuation and the offline check (section 14, version 0, provisional).
 
 The shared-memory link is reserved (section 9.6). The reference implementation is the runtime library (`noxerve-runtime`) and the crates it builds on, in this repository; test vectors generated from it are in [`spec/vectors/`](../spec/vectors/README.md) (section 12).
@@ -273,6 +273,59 @@ After message 4 with status `0x00`, the socket carries frames in both directions
 #### 4.3.5 Oversized frames
 
 A receiver that reads a length greater than its maximum (section 3.2) MUST NOT read further frames from the connection and reports an error. The link has no way to tell the peer why.
+
+### 4.4 The relayed link
+
+A relayed link connects two members of a group that cannot open a link of their own: one behind a NAT, one reachable only over a serial or radio link to another member, a small device that talks only to its hub, or a partition that separates some pairs and not others. It runs through one or two **relays**, members that hold links to the members on either side, over a **relayed stream** (section 9.8). It provides reliable, ordered, encrypted and mutually authenticated frames, end to end, as the QUIC link does. The relays carry ciphertext only: they can delay or drop the stream, which ends the link, but they cannot read a frame or change one unnoticed.
+
+The member that opens the stream is the **opening end**, the member it reaches the **accepting end**.
+
+#### 4.4.1 The session
+
+The two ends run TLS 1.3 (RFC 8446) over the bytes of the relayed stream:
+
+| Parameter | Value |
+|---|---|
+| Roles | the opening end is the TLS client, the accepting end the TLS server |
+| ALPN protocol ID | `"noxerve-relay/1"` (`6e6f78657276652d72656c61792f31`). Both sides MUST offer exactly this ID; the accepting end MUST refuse a session that does not offer it. |
+| TLS server name | `"noxerve.invalid"`. Verifiers MUST ignore it. |
+| Certificates | as on the QUIC link (section 4.2.2): one self-signed Ed25519 certificate per side, client authentication REQUIRED |
+| Signature scheme for `CertificateVerify` | `ed25519` (`0x0807`) only |
+| Key exchange and cipher suites | as on the QUIC link (section 4.2.1) |
+| Resumption and early data | none: the accepting end sends no `NewSessionTicket`, and the opening end offers no pre-shared key and no early data. Every session runs a full handshake with fresh ephemeral keys. |
+
+The bytes of the session, TLS records, travel as the `data` of `relay-data` frames (section 9.8), in order, in chunks of at most 65536 bytes. A chunk boundary has no meaning: a record may span chunks.
+
+#### 4.4.2 Peer checks and admission
+
+The opening end MUST name the accepting end's peer ID as its expected peer, and fail the handshake unless the accepting end's certificate yields it. The accepting end MUST expect the peer ID named as `from` in the stream's `relay-open` frame (section 9.8), and fail the handshake unless the opening end's certificate yields it. Each end then asks its admission hook, as on the QUIC link (section 4.2.3). The program's admission decision follows on the hello, inside the session, as on every link (section 9.7): the relays play no part in it.
+
+#### 4.4.3 The frame stream
+
+After the handshake, each end writes the 4-byte stream header `"NXR1"` (`4e585231`) as its first application data, and reads the other end's; an end MUST close the session unless they are equal. The opening end's link is established when it has read the header, so it learns whether the accepting end admitted it. From then on, the application data carries frames as in section 3.1, both ways, and the frame limit of section 3.2 applies to them, not to the records or chunks that carry them. The handshake and the headers MUST complete within a timeout; the reference implementation uses 10 seconds.
+
+```mermaid
+sequenceDiagram
+    participant A as opening member
+    participant B as relay
+    participant C as accepting member
+    A->>B: relay-open, to C, from A, hops 2
+    B->>C: relay-open, to C, from A, hops 1
+    C-->>B: relay-opened
+    B-->>A: relay-opened
+    A->>C: (through B) TLS 1.3 ClientHello, ALPN "noxerve-relay/1"
+    C->>A: (through B) ServerHello, certificate, CertificateRequest, Finished
+    Note over A: checks C's certificate against the expected peer C
+    A->>C: (through B) certificate, CertificateVerify, Finished
+    Note over C: checks A's certificate against "from"
+    A->>C: (through B) "NXR1"
+    C->>A: (through B) "NXR1"
+    Note over A,C: frames inside the session, hello first; B passes on ciphertext
+```
+
+#### 4.4.4 Closing
+
+To close normally, an end sends TLS `close_notify` after its last frame, then `relay-close`. A receiver that reads `close_notify` at a frame boundary MUST treat it as the end of frames. A stream that ends without `close_notify` (`relay-close`, or the end of a link it runs over), and `close_notify` inside a frame, are errors. A record that fails its check is a fatal error: the session ends, as TLS requires.
 
 ## 5. Values: NoxDataType
 
@@ -726,7 +779,7 @@ A reader MUST refuse an entry whose path is absolute or has a component other th
 
 ## 9. Frames between workers and clients (version 0, provisional)
 
-This section describes the frames that workers and clients exchange on the links of section 4: one envelope for every kind of message, membership, calls and their routing, callables across workers, replicated state, and admission and joining. It is **version 0 and provisional**: it records what the reference implementation does, so that the parts fit together, and it will change before version 1. The reference implementation defines every frame in one place, [`crates/noxerve-runtime/src/wire.rs`](../crates/noxerve-runtime/src/wire.rs).
+This section describes the frames that workers and clients exchange on the links of section 4: one envelope for every kind of message, membership, calls and their routing, callables across workers, replicated state, admission and joining, and relayed streams. It is **version 0 and provisional**: it records what the reference implementation does, so that the parts fit together, and it will change before version 1. The reference implementation defines every frame in one place, [`crates/noxerve-runtime/src/wire.rs`](../crates/noxerve-runtime/src/wire.rs).
 
 The timeouts and intervals given here are the reference implementation's local choices (section 10, rule 7).
 
@@ -750,6 +803,11 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `local-lease` | `id`, `name`, `op` (section 9.5.1) | a local client, to the worker it is connected to |
 | `local-lease-reply` | `id`, `result` (section 9.5.1) | the worker, answering a `local-lease` |
 | `local-lease-event` | `id`, `name`, `event` (section 9.5.1) | the worker, to a local client that watches a lease |
+| `relay-open` | `stream`, `to`, `from`, `hops`, `deadline-ms` (section 9.8) | a member that opens a relayed stream, and each relay on its way |
+| `relay-opened` | `stream` (section 9.8) | the next hop, accepting a `relay-open` |
+| `relay-refused` | `stream`, `reason`, `message` (section 9.8) | the next hop, refusing a `relay-open` |
+| `relay-data` | `stream`, `opener`, `data` (section 9.8) | either side of a relayed stream |
+| `relay-close` | `stream`, `opener` (section 9.8) | either side of a relayed stream |
 
 **Hello.** Each side sends a hello as its first frame, without waiting for the other's.
 
@@ -762,7 +820,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `credential` | byte string, optional | what the sender presents for admission (section 9.7); absent means empty |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 
-On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state` and `lease` frames from a peer that is not a member, and MUST refuse invocations by name from it (section 9.4). Calls and invocations of exported callables are accepted from any admitted peer.
+On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state` and `lease` frames from a peer that is not a member, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -781,13 +839,13 @@ Each worker runs one membership state machine (`noxerve-membership`, described i
 
 - The member identifier is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
 - The member address is the worker's listen address in the text form of section 4.1, as the listener reports it (with a port of 0 resolved).
-- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), one entry `detail.<key>` for each entry of the worker's detail, and one entry `lease.<name>` for each lease whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5). A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update.
+- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), `peer` (the worker's peer ID in the text form of section 2.3), `via` (up to three members that hold a direct link to the worker, by worker id in decimal, separated by spaces, when it has any; section 9.8), one entry `detail.<key>` for each entry of the worker's detail, and one entry `lease.<name>` for each lease whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5). A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it to their programs as an update. A change to other entries (`via`, `lease.<name>`) spreads the same way, but is not reported as an update.
 
 The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it.
 
 Sending:
 
-- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both.
+- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both.
 - A membership join request, which names an address but no member, goes over a new link to that address: the address of the member that admitted the newcomer (section 9.7).
 - A message that answers a worker not yet in the member list (the `Sync` that answers a `Join`) goes back over the link the request came in on.
 - If a link cannot be opened within 3 seconds, the message is dropped, and the worker does not dial that address again for 500 ms. Membership tolerates lost messages.
@@ -821,9 +879,11 @@ ranked = place(salt, view, service_id, key, number of members in the view)
 
 with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. The receiver chooses by bounded loads over `ranked` (section 6.9), which is `ranked[0]` unless that worker is overloaded as the receiver sees it. A call without `key` runs on the receiving worker, unless it has `any` set and comes from a peer that is not a member of the group; the receiver then chooses among the members of its view and itself by two choices (section 6.9). It still runs a call with `any` itself when the function takes or returns a session (below), or when the caller is a local client (section 9.7), whose process only the receiver knows. If the chosen worker is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key` and without `any`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
 
-**Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries another worker, up to three workers in all, while the deadline allows: for a call with `key`, the next in the order of section 6.9; for a call with `any`, a new choice by two choices among the workers not tried yet. A `once` function is never repeated: it goes to exactly one worker, whichever load chose, and its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A native worker states its functions' laws when it registers them, and a function registered without one is `once`.
+**Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries another worker, up to three workers in all, while the deadline allows: for a call with `key`, the next in the order of section 6.9; for a call with `any`, a new choice by two choices among the workers not tried yet. A `once` function is never repeated: it goes to exactly one worker, whichever load chose, and its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A worker with functions of its own program states their laws when it registers them, and a function registered without one is `once`.
 
-**Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service. `peer.call-any(function, args)` sends it to another member that the host chooses by two choices, and `peer.call-key(key, attempt, function, args)` to the member at position `attempt` (modulo the length) of the bounded-loads order for `key` (section 6.9), computed over the view without the calling worker, which cannot run its own exports while it waits. The host sends each of the three once; the SDK repeats them by the function's law. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view directly, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
+**Relays.** A call to another worker goes over a relayed link (section 9.8) when the caller has no direct one. If that link ends while the call waits for its reply, because a relay failed, the call is sent again to the same worker through the next relay when the function's law is `read-only` or `idempotent`, up to three attempts in all, while the deadline allows; a `once` call fails with `unavailable` and is not sent again. This holds for calls with `key`, calls with `any` and peer calls alike, before any retry on another worker. The callee's law decides, as for every retry: a call goes over one path at a time, and only a call that may repeat is ever sent over a second one.
+
+**Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service, directly or through relays. `peer.call-any(function, args)` sends it to another member that the host chooses by two choices, and `peer.call-key(key, attempt, function, args)` to the member at position `attempt` (modulo the length) of the bounded-loads order for `key` (section 6.9), computed over the view without the calling worker, which cannot run its own exports while it waits. The host sends each of the three once; the SDK repeats them by the function's law. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
 
 **Sessions.** A function that returns a session (a WIT resource other than `callable`) to a client connected directly to the worker returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. When the connection closes, its sessions are dropped, which tells the worker that the holder is gone.
 
@@ -1087,6 +1147,59 @@ An admitted newcomer derives the salt from `seed`, closes the link, and joins th
 
 A worker announces new addresses or a new detail by setting new membership metadata (section 9.2), and leaves by announcing that it leaves. Both reach the other members by gossip, which report them to their programs as events.
 
+### 9.8 Relayed streams
+
+A member that cannot open a link to another member of its group reaches it through members that link to both. The frames below set up a **relayed stream** between the two, hop by hop over direct links; the two ends then run the relayed link of section 4.4 inside it, and on that link the frames of this section, hello and admission first, as on any link. A relayed link is pooled for the member it reaches, and carries calls, invocations, callables, sessions, state and membership as a direct link does. Which path a link takes is invisible to services: they name a function, a key or a member of their group, never a relay.
+
+**Frames.**
+
+| Frame | Fields |
+|---|---|
+| `relay-open` | `stream`: unsigned integer, chosen by the sender, unique among the streams it opened on this connection; `to`: the peer ID of the accepting end (32 bytes); `from`: the peer ID of the opening end (32 bytes); `hops`: unsigned integer, how many more relays the stream may pass through; `deadline-ms`: how long the sender waits for the answer |
+| `relay-opened` | `stream`: the stream is open from here to the accepting end |
+| `relay-refused` | `stream`; `reason`; `message`: text for people |
+| `relay-data` | `stream`; `opener`: boolean, default false, whether the sender opened the stream on this connection; `data`: byte string, bytes of the stream |
+| `relay-close` | `stream`; `opener`, as in `relay-data` |
+
+Both sides of a connection open streams, so a stream on a connection is named by its `stream` id and by which side opened it: a receiver looks up `relay-data` and `relay-close` by `stream` and the opposite of `opener`. `relay-opened` and `relay-refused` answer the receiver's own `relay-open`.
+
+| `reason` | When |
+|---|---|
+| `hop-limit` | `hops` is 0 at a relay |
+| `unreachable` | the receiver has no path to `to` within the deadline, or is leaving its group |
+| `denied` | the sender, or the member named by `from`, is not an admitted member of the receiver's group |
+| `busy` | the receiver passes on as many streams as it allows |
+| `invalid` | `to` or `from` is not 32 bytes |
+
+**Reachability.** A worker learns that it cannot link to a member when opening a direct link to it fails (section 9.2) or times out. It then reaches that member through relays, and tries a direct link again only after 30 seconds, when it next needs a link. Each worker lists in its membership metadata, under `via`, up to three members that hold a direct link to it, chosen from its pooled direct links by `place(salt, links, service_id || "/via", u64be(own worker id), 3)`, and announces a change at most once a second. This is the only reachability state that travels: a few worker ids per member, whatever the size of the group, and no routing tables. A `via` list only orders candidates; it grants nothing.
+
+**Path choice.** The opening end ranks candidate relays for the member `d` it wants to reach: the members of its view other than itself and `d`, those that `d` lists in `via` first, each of the two parts ranked by
+
+```text
+place(salt, part, service_id || "/relay", u64be(d), len(part))
+```
+
+so that every member ranks them alike, without messages. It tries up to three candidates in that order, each over its own direct link to the candidate, and sends `relay-open` with `to` and `from` set to the two ends' peer IDs (`to` from `d`'s `peer` metadata, which MUST hash to `d`'s worker id, section 2.4), `hops` set to its hop limit (2 by default), and the time it waits, 5 seconds in the reference implementation, as `deadline-ms`.
+
+**At a relay.** A member that receives `relay-open` for another member:
+
+1. refuses with `denied` unless the sender is an admitted member of its group and `from` names a member of its view;
+2. refuses with `unreachable` while it is leaving its group, and when `to` names no member of its view;
+3. refuses with `hop-limit` if `hops` is 0;
+4. refuses with `busy` when it already passes on its maximum of streams (256 in the reference implementation), or of streams that came in on that connection (32);
+5. otherwise opens a stream to the member `to` over a direct link, with `hops - 1` and the time left; if it has none, and `hops - 1` is at least 1, it tries its own candidate relays for `to` (as above, without the sender and `from`) instead;
+6. answers `relay-opened` once the next hop did, and then passes every `relay-data` and `relay-close` of either stream on to the other, unchanged; or answers `relay-refused` with the last reason it got.
+
+A stream therefore passes through at most as many relays as the opening end's hop limit. A relay reads only these routing fields: `data` is the TLS session of section 4.4.
+
+**At the accepting end.** A member that receives `relay-open` with its own peer ID as `to` refuses with `denied` unless the sender is an admitted member and `from` names a member of its view, and with `unreachable` while it is leaving its group; otherwise it answers `relay-opened` and runs the TLS server of section 4.4 on the stream, expecting `from`.
+
+**Ends and failures.** When a connection closes, every stream on it ends: a relay sends `relay-close` on the other side of each stream it passed on, and an end's relayed link ends, failing the requests open on it with `unavailable` (section 9.1). Relay frames travel on direct links only; a worker ignores them on a relayed link. A relayed link stays in use until it ends; the next link to that member is tried directly first, once the 30 seconds have passed.
+
+**One path per pair.** Two members may each open a relayed link to the other at once. Both then pool the link opened by the member with the smaller peer ID (compared as 32-byte strings), so that both use the same path; the other carries only what was already sent on it.
+
+**Failover.** A call over a relayed link whose relay fails is sent again through the next relay only when the function's law allows it (section 9.3).
+
 ## 10. Versioning and extension
 
 This document is version 0 of the protocol, a draft. The wire identifiers below each carry their own number and change only when their bytes change:
@@ -1096,6 +1209,8 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | QUIC ALPN | `"noxerve-link/1"` | the QUIC profile (section 4.2) |
 | QUIC stream header | `"NXL1"` | the frame stream (sections 3, 4.2.4) |
 | Unix header | `"NXU1"` | the Unix handshake and frames (sections 3, 4.3) |
+| Relay ALPN | `"noxerve-relay/1"` | the session of a relayed link (section 4.4) |
+| Relay stream header | `"NXR1"` | the frames inside that session (sections 3, 4.4.3) |
 | Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) |
 | Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
 | Platform WIT | `noxerve:platform@0.1.0` | the contract between a hosted service and its host (sections 8.4, 8.5) |
@@ -1117,6 +1232,7 @@ Rules:
 The threat model is the one in [security.md](security.md): nodes and workers may crash but are not malicious; services are untrusted code; the network is untrusted.
 
 - The QUIC link authenticates both sides by their peer keys and encrypts every frame. Peer IDs are pinned when the connecting side names one; otherwise any peer the admission hook accepts may connect, and in this version that is every peer.
+- A relayed link (section 4.4) authenticates both ends to each other and encrypts every frame end to end, whatever links its stream crosses: the relays in between see the routing fields of section 9.8, the sizes and timing of the stream, and ciphertext. A relay can delay or drop a stream, which ends the link; a byte it changes fails the receiver's record check and ends it too. Admission stays with the ends. A worker relays only for admitted members of its group, towards members of its view, within a cap on streams.
 - The Unix-socket link authenticates both sides but does not encrypt. Any process that can reach the socket can attempt a handshake, and a process that can bind the socket path can relay one; both are processes on the node, which the threat model trusts.
 - A local client's identity (section 9.7) comes from the operating system, which the client cannot forge. It is as trustworthy as the node's kernel and its accounts: any process of the same user is the same identity.
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
@@ -1129,7 +1245,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 
 | File | Covers |
 |---|---|
-| `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the Unix handshake byte by byte, link addresses (sections 2 to 4) |
+| `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the parameters of the relayed link's session, the Unix handshake byte by byte, link addresses (sections 2 to 4) |
 | `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
 | `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
@@ -1174,6 +1290,10 @@ The points below describe what the code does today where its behaviour looks acc
 30. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
 31. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
 32. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
+33. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
+34. **Relay flow control.** A relay passes bytes on as fast as they come, with no limit on what it buffers beyond the links' own; only the number of streams is capped.
+35. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
+36. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
 
 ## 14. Caller credentials (version 0, provisional)
 

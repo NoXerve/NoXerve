@@ -43,7 +43,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | | Assumption |
 |---|---|
 | E1 | Workers and nodes fail only by stopping. An admitted worker follows the protocol. |
-| E2 | Messages may be delayed, lost or reordered, but the network is eventually stable for long enough for workers that are up to reach each other. |
+| E2 | Messages may be delayed, lost or reordered, but the network is eventually stable for long enough for workers that are up to reach each other, directly or through other members that relay for them. |
 | E3 | Enough eligible nodes exist for the load, up to `[workers] max`. |
 | E4 | For state that needs a quorum (`register`, `lease`), a majority of the workers holding it are up and can reach each other. |
 

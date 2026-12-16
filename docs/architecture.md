@@ -385,6 +385,27 @@ sequenceDiagram
 
 **Peer calls.** A worker calls another member of its group with `call` (`peer.call` for a component), which sends the same call frame to that member without a key, and `broadcast` (`peer.broadcast`), which sends it to every other member in the view at once. A component that needs no particular member calls `peer.call-any`, and one that needs the member responsible for a key calls `peer.call-key`; the runtime library chooses by load as above, among the other members.
 
+**Relayed links.** When a worker cannot open a link to a member, because the member is behind a NAT, on a link only its hub has, or across a partial partition, the runtime library reaches it through one or two members that link to both. It picks the relay by a rendezvous score keyed by the destination, trying first the members the destination lists in its metadata as holding a direct link to it. The two ends run TLS 1.3 inside the relayed stream and then exchange hellos, so admission and every frame are end to end; the relays pass on ciphertext. The relayed link is pooled like a direct one and carries calls, callables, sessions, state and membership. If a relay fails during a call, the call is sent again through the next relay only when its function's law is `read-only` or `idempotent`. None of this reaches service code: a service never names a path or a relay.
+
+```mermaid
+sequenceDiagram
+    participant RA as Worker A (runtime library)
+    participant RB as Worker B (relay)
+    participant RC as Worker C (runtime library)
+    participant WC as Worker C's component
+    Note over RA: no direct link to C opens
+    RA->>RB: relay-open to C
+    RB->>RC: relay-open to C
+    RC-->>RA: relay-opened (through B)
+    RA->>RC: TLS 1.3 handshake, hellos and admission (through B, encrypted end to end)
+    RA->>RC: call greet.whoami (through B)
+    RC->>WC: greet.whoami()
+    WC-->>RC: result
+    RC-->>RA: reply (through B)
+    Note over RB: B fails during a later read-only call
+    RA->>RC: the same call again, through the next relay
+```
+
 **State.** A write to declared state is not a call to a particular worker. The runtime library applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, and a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch. See [replication.md](replication.md).
 
 A hosted component runs one call or invocation at a time. While it waits for the reply to its own outgoing call, its host keeps forwarding calls, answering membership and replicating state. A native worker runs each call in a task of its own.

@@ -17,7 +17,7 @@ The design assumes no operating system (the code does, today; see [below](#where
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share. Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
+Every transport is an optional **link driver**: QUIC, TCP, WebSocket, Unix sockets, shared memory, and later Bluetooth Low Energy, serial lines or LoRa. The runtime library uses the drivers it has, and two workers talk over any link they share, or, when they share none, through a member of their group that links to both (a relayed link, below). Since every worker is its own process, two workers on the same node also talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between.
 
 A driver declares what it provides:
 
@@ -60,15 +60,42 @@ Worker::builder("org.example.greeter")
 
 IP addresses belong to the links that use IP, not to the protocol. Each worker has its own links and addresses; on a node with several workers, the program that starts them (a service manager's daemon) gives each its own.
 
+## Relayed links
+
+Two members of a group do not always share a link: one is behind a NAT, one is a small device on a serial or radio link to a single other member, its hub, or a partition cuts some pairs and not others. The runtime library then reaches the member through one or two members that link to both, like a USB hub, but with failover: when a relay fails, the next one takes over.
+
+- **What it needs from the links.** Nothing more than frames to a neighbour. A relay passes the bytes of a stream from one of its links to another; each hop may be a different driver: today QUIC or a Unix socket, and later, for example, a serial line from the relay to a device.
+- **End to end.** The two ends run TLS 1.3 inside the stream, with the same self-signed Ed25519 certificates and peer checks as the QUIC link, so the result is encrypted and authenticated end to end whatever the hops provide. The relays see ciphertext and the routing fields only. Admission stays with the two ends.
+- **Choosing a relay.** Each member lists in its membership metadata up to three members that hold a direct link to it. A member that cannot link to another ranks candidate relays by a rendezvous score keyed by the destination, the listed ones first, and tries them in that order. At most two relays sit on a path.
+- **Invisible to services.** A service names a function, a key or a member of its group, never a path. Calls, callables, sessions, state and membership use a relayed link as they use a direct one.
+
+```mermaid
+sequenceDiagram
+    participant A as worker A (QUIC only)
+    participant H as worker H, the hub (QUIC and a serial line, planned)
+    participant D as worker D (a serial line only, planned)
+    Note over A,D: A has no link to D; D lists H in its metadata
+    A->>H: relay-open to D, hops 2 (on the QUIC link)
+    H->>D: relay-open to D, hops 1 (on the serial link)
+    D-->>H: relay-opened
+    H-->>A: relay-opened
+    A->>D: (through H) TLS 1.3 handshake, both certificates checked
+    A->>D: (through H) hello, admission, then calls
+    D-->>A: (through H) replies
+```
+
+The frames and rules are in [protocol.md](protocol.md), sections 4.4 and 9.8.
+
 ## Link drivers in the code
 
-[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory. The runtime library uses QUIC and Unix sockets between worker processes, for admission, membership, calls, callables and state ([protocol.md](protocol.md) section 9); it does not use shared memory yet. TCP, and the library's own framing and encryption for links that lack them, are planned.
+[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory, and the end-to-end session of relayed links. The runtime library uses QUIC and Unix sockets between worker processes, for admission, membership, calls, callables and state ([protocol.md](protocol.md) section 9), and relays over them between members that share no link; it does not use shared memory yet. TCP, and the library's own framing and encryption for links that lack them, are planned.
 
 ### The interface
 
 - A **`Link`** is a driver. It declares its `LinkProperties` (the table above), can `listen(addr)`, and can `connect(addr, expected_peer)`.
 - A **`Listener`** `accept()`s connections. Handshakes run in the background, so a slow or failing peer does not hold up others.
 - A **`Connection`** carries frames both ways: `send(frame)`, `recv()` (which returns nothing once the peer has closed), `peer_id()` and `close()`. Frames arrive whole and in order. A frame above the link's maximum is refused: by the sender before anything is sent, and by the receiver before it reads the frame, after which the connection is unusable. The default maximum is 1 MiB.
+- A **`RelaySession`** runs the session of a relayed link over a **`Carrier`**, anything that delivers chunks of bytes in order (the runtime library's relayed streams), and gives a `Connection` like any driver's: reliable, ordered, encrypted and authenticated end to end.
 - A **`LinkAddr`** is a link-qualified address: `quic://host:port` (IPv6 in brackets, as in `quic://[::1]:43100`), `unix:///absolute/path` or `shm:///absolute/path`.
 
 Every connection is authenticated, whatever the driver: `peer_id()` is the ID the other side proved it holds the peer key for. With `expected_peer`, `connect` fails unless the peer has that ID. After a peer is authenticated, in either direction, the driver asks an **admission hook** whether to accept it. Today the hook admits every authenticated peer; admission credentials and the membership view will plug in there.

@@ -351,7 +351,7 @@ mod quic {
 
     /// Accepts any certificate: the test checks the peer ID itself.
     #[derive(Debug)]
-    struct AnyServer(Arc<rustls::crypto::CryptoProvider>);
+    pub(super) struct AnyServer(pub(super) Arc<rustls::crypto::CryptoProvider>);
 
     impl ServerCertVerifier for AnyServer {
         fn verify_server_cert(
@@ -393,9 +393,9 @@ mod quic {
         }
     }
 
-    /// A QUIC client written from the specification: a self-signed Ed25519
-    /// certificate, TLS 1.3, the vectors' ALPN.
-    fn client_config(key: &PeerKey, alpn: &[u8]) -> quinn::ClientConfig {
+    /// A TLS client configuration written from the specification: a
+    /// self-signed Ed25519 certificate, TLS 1.3, the given ALPN.
+    pub(super) fn tls_client(key: &PeerKey, alpn: &[u8]) -> rustls::ClientConfig {
         let der = PrivatePkcs8KeyDer::from(key.to_pkcs8_der().to_vec());
         let signer =
             rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&der, &rcgen::PKCS_ED25519).unwrap();
@@ -413,6 +413,12 @@ mod quic {
             .with_client_auth_cert(vec![cert.der().clone()], PrivateKeyDer::Pkcs8(der))
             .unwrap();
         tls.alpn_protocols = vec![alpn.to_vec()];
+        tls
+    }
+
+    /// A QUIC client written from the specification.
+    fn client_config(key: &PeerKey, alpn: &[u8]) -> quinn::ClientConfig {
+        let tls = tls_client(key, alpn);
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()))
     }
 
@@ -488,6 +494,130 @@ mod quic {
             let normal = q["close_normal"].as_u64().unwrap() as u32;
             send.finish().unwrap();
             conn.close(quinn::VarInt::from_u32(normal), b"");
+            assert!(accepted.recv().await.unwrap().is_none());
+        })
+        .await;
+    }
+}
+
+mod relay {
+    use super::*;
+    use noxerve_net::{Carrier, LinkError, RelaySession};
+    use std::io::{Read, Write};
+    use tokio::sync::mpsc;
+
+    /// The accepting end's side of an in-memory stream.
+    struct End {
+        tx: mpsc::UnboundedSender<Bytes>,
+        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Carrier for End {
+        fn send(&self, chunk: Bytes) -> Result<(), LinkError> {
+            self.tx.send(chunk).map_err(|_| LinkError::Closed)
+        }
+        async fn recv(&self) -> Option<Bytes> {
+            self.rx.lock().await.recv().await
+        }
+        fn close(&self) {}
+    }
+
+    /// Plays the opening end of a relayed stream by hand: a TLS client
+    /// written from the specification, the vectors' ALPN and header.
+    #[tokio::test]
+    async fn opening_by_hand() {
+        let vectors = load();
+        let r = &vectors["relay"];
+        let unix = &vectors["unix"];
+        let a_key = key_from_seed(unix["accepting"]["seed"].as_str().unwrap());
+        let c_key = key_from_seed(unix["connecting"]["seed"].as_str().unwrap());
+        let alpn = unhex(r["alpn"].as_str().unwrap());
+        let header = unhex(r["stream_header"].as_str().unwrap());
+        let max_chunk = r["max_chunk"].as_u64().unwrap() as usize;
+
+        let (to_end, end_rx) = mpsc::unbounded_channel();
+        let (end_tx, mut from_end) = mpsc::unbounded_channel::<Bytes>();
+        let end = End {
+            tx: end_tx,
+            rx: tokio::sync::Mutex::new(end_rx),
+        };
+        let session = RelaySession::new(&a_key).unwrap();
+        let expected = c_key.peer_id();
+        let accepting =
+            tokio::spawn(async move { session.accept(Box::new(end), Some(expected)).await });
+
+        let config = super::quic::tls_client(&c_key, &alpn);
+        let name = rustls::pki_types::ServerName::try_from(r["server_name"].as_str().unwrap())
+            .unwrap()
+            .to_owned();
+        let mut tls = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut plain = Vec::new();
+        within(async {
+            // Runs TLS until `done` holds, passing chunks both ways.
+            let mut pump =
+                async |tls: &mut rustls::ClientConnection,
+                       plain: &mut Vec<u8>,
+                       done: &dyn Fn(&rustls::ClientConnection, &[u8]) -> bool| {
+                    loop {
+                        while tls.wants_write() {
+                            let mut out = Vec::new();
+                            tls.write_tls(&mut out).unwrap();
+                            for chunk in out.chunks(max_chunk) {
+                                to_end.send(Bytes::copy_from_slice(chunk)).unwrap();
+                            }
+                        }
+                        if done(tls, plain) {
+                            return;
+                        }
+                        let chunk = from_end.recv().await.expect("the end closed the stream");
+                        assert!(chunk.len() <= max_chunk);
+                        let mut rd = &chunk[..];
+                        while !rd.is_empty() {
+                            tls.read_tls(&mut rd).unwrap();
+                            tls.process_new_packets().unwrap();
+                        }
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = tls.reader().read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            plain.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                };
+            pump(&mut tls, &mut plain, &|tls, _| !tls.is_handshaking()).await;
+            assert_eq!(tls.alpn_protocol(), Some(&alpn[..]));
+            let certs = tls.peer_certificates().unwrap();
+            let (_, x509) = x509_parser::parse_x509_certificate(certs[0].as_ref()).unwrap();
+            let public: [u8; 32] = x509
+                .public_key()
+                .subject_public_key
+                .data
+                .as_ref()
+                .try_into()
+                .unwrap();
+            assert_eq!(PeerId::from_public_key(&public), a_key.peer_id());
+
+            // Both headers, then frames as on every link.
+            tls.writer().write_all(&header).unwrap();
+            pump(&mut tls, &mut plain, &|_, plain| plain.len() >= 4).await;
+            assert_eq!(plain[..4], header[..]);
+            plain.drain(..4);
+            let accepted = accepting.await.unwrap().unwrap();
+            assert_eq!(accepted.peer_id(), c_key.peer_id());
+            for (payload, encoding) in frames(&vectors) {
+                tls.writer().write_all(&encoding).unwrap();
+                pump(&mut tls, &mut plain, &|_, _| true).await;
+                assert_eq!(accepted.recv().await.unwrap().unwrap(), payload);
+                accepted.send(Bytes::from(payload)).await.unwrap();
+                let n = encoding.len();
+                pump(&mut tls, &mut plain, &|_, plain| plain.len() >= n).await;
+                assert_eq!(plain.drain(..n).collect::<Vec<_>>(), encoding);
+            }
+            // close_notify ends the frames.
+            tls.send_close_notify();
+            pump(&mut tls, &mut plain, &|_, _| true).await;
             assert!(accepted.recv().await.unwrap().is_none());
         })
         .await;
@@ -572,7 +702,7 @@ fn generate_vectors() {
     ];
 
     let out = json!({
-        "about": "Peer keys, frames and links (docs/protocol.md, sections 2 to 4). Bytes are hex. A peer key's `seed` is the 32-byte Ed25519 secret key of RFC 8032; `pkcs8_v1_prefix` followed by the seed is its PKCS#8 v1 DER form. The Unix handshake uses `connecting` and `accepting` keys and fixed challenges; Ed25519 signatures are deterministic, so every message is fixed.",
+        "about": "Peer keys, frames and links (docs/protocol.md, sections 2 to 4). Bytes are hex. A peer key's `seed` is the 32-byte Ed25519 secret key of RFC 8032; `pkcs8_v1_prefix` followed by the seed is its PKCS#8 v1 DER form. The Unix handshake uses `connecting` and `accepting` keys and fixed challenges; Ed25519 signatures are deterministic, so every message is fixed. `relay` is the end-to-end session of a relayed link (section 4.4).",
         "pkcs8_v1_prefix": PKCS8_V1_PREFIX,
         "peer_keys": peer_keys,
         "peer_id_text_invalid": invalid_ids,
@@ -592,6 +722,17 @@ fn generate_vectors() {
             "close_normal": 0,
             "close_protocol": 1,
             "close_protocol_reason": hex(b"frame too large"),
+        },
+        "relay": {
+            "alpn": hex(noxerve_net::RELAY_ALPN),
+            "alpn_text": "noxerve-relay/1",
+            "stream_header": hex(&noxerve_net::RELAY_HEADER),
+            "server_name": "noxerve.invalid",
+            "tls_version": "TLS 1.3",
+            "signature_scheme": "ed25519 (0x0807)",
+            "client": "the end that opened the relayed stream",
+            "session_tickets": 0,
+            "max_chunk": noxerve_net::MAX_CHUNK,
         },
         "unix": {
             "header": hex(header),
