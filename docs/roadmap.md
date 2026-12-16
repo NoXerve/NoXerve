@@ -27,6 +27,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Events for the program: joined, updated, left or failed, view changed
 - [x] An advertised member address next to the listen addresses, for workers bound to `0.0.0.0` or `[::]`, behind a NAT or on a published port
 - [x] The signal that a worker's first view is complete (`view_complete`, `ViewComplete`): the join answered, every listed member seen, gossip settled for one period
+- [x] Rejoining with the same peer key after a restart: links to the earlier process close when they stop answering, and membership takes the restarted worker back with a higher incarnation
 - [x] The client library (`client::Client`): connect to any worker of a service, present a credential, call it, hold callables and sessions, invoke callables
 - [x] Callables: native closures and a component's own callables, `callables.drop` when the last handle is gone
 - [x] Unix-socket and QUIC links between worker processes, with a pool of links that opens them again when needed

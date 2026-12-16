@@ -773,12 +773,14 @@ The value of a `membership` frame is the membership message in the serde form of
 
 Sending:
 
-- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both.
+- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both. The newest link a member worker opens replaces the pooled one: after a restart with the same peer key, the older link leads to a process that is gone. The worker then calls `functions` (section 9.3) on the replaced link, and closes it if no reply comes within 1 second.
 - A membership join request, which names an address but no member, goes over a new link to that address: the address of the member that admitted the newcomer (section 9.7).
 - A message that answers a worker not yet in the member list (the `Sync` that answers a `Join`) goes back over the link the request came in on.
 - If a link cannot be opened within 3 seconds, the message is dropped, and the worker does not dial that address again for 500 ms. Membership tolerates lost messages.
 
 The worker calls the state machine's `tick` from a timer, at the deadline the state machine asks for and at least every 250 ms. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every member that is alive or suspected. Its epoch is local to each worker (section 6.1). When a member is declared dead or leaves, the worker closes its pooled link to it.
+
+**Restarting with the same key.** A worker that starts again with the same peer key has the same worker id and starts at incarnation 0, while the others may remember its earlier life at a higher incarnation, alive, suspected, dead or left. The member list it receives when it joins names that earlier life; the worker takes the next incarnation above it, as for a refutation, and its alive update at that incarnation brings it back into every view, with its new address and metadata. Records of dead and left members are kept for 120 seconds, so that older gossip cannot revive them; a restarted worker is admitted again within that time as after it.
 
 With the default timing (a protocol period of one second), a crashed worker leaves every other member's view within `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` periods of `n` members: 10 seconds for three workers. A worker that stops normally announces that it leaves, and the others record it as left at once.
 
@@ -1064,7 +1066,7 @@ The reasons:
 | `reason` | When |
 |---|---|
 | `denied` | the member's admission decision refused the newcomer, or the newcomer runs another service or package |
-| `collision` | another live link from a member with the same worker id is open: two processes hold the same peer key |
+| `collision` | another link from a member with the same worker id is open and answers a `functions` call within 1 second: two live processes hold the same peer key. A link that does not answer leads to an earlier process of the same worker that is gone: the member closes it and goes on with the join |
 | `not-announced` | the member cannot tell the group: it has not joined a group yet, or it has left |
 | `unknown` | any other reason |
 

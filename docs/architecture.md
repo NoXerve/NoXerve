@@ -124,6 +124,7 @@ The client side is in the same library: `noxerve_runtime::client::Client::connec
 2. Every worker named in the join answer is in the view, or the worker learned that it died or left.
 3. The view's member set then stayed the same for one protocol period of membership: 1 second by default.
 
+**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its lease voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. The member it joins through checks the links it still has to that worker id: a link that does not answer within a second leads to the process that is gone, and is closed; only one that answers is a collision of two live processes. The member list the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
 
 ```mermaid
 sequenceDiagram

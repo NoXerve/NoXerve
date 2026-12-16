@@ -923,7 +923,12 @@ fn member_address(bound: &LinkAddr, advertise: Option<&str>) -> Result<String, W
         .parse()
         .map_err(|e| WorkerError::Invalid(format!("{advertise}: {e}")))?;
     match (parsed, bound) {
-        (LinkAddr::Quic { host, port }, LinkAddr::Quic { port: bound_port, .. }) => {
+        (
+            LinkAddr::Quic { host, port },
+            LinkAddr::Quic {
+                port: bound_port, ..
+            },
+        ) => {
             if host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_unspecified())

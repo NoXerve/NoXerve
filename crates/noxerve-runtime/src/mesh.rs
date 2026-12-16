@@ -367,7 +367,11 @@ impl Mesh {
 
     /// Runs `f` on the membership state machine, once it runs.
     pub(crate) fn with_membership<R>(&self, f: impl FnOnce(&Membership) -> R) -> Option<R> {
-        self.membership.lock().expect("membership lock").as_ref().map(f)
+        self.membership
+            .lock()
+            .expect("membership lock")
+            .as_ref()
+            .map(f)
     }
 
     /// What the group knows about worker `id`.
@@ -839,11 +843,22 @@ impl Mesh {
                 link.admitted.store(true, Ordering::Relaxed);
                 link.member.store(member, Ordering::Relaxed);
                 if member {
-                    self.pool
+                    // The newest link from a worker serves it. After a
+                    // restart with the same key, the old link leads to a
+                    // process that is gone; it closes once it stops
+                    // answering.
+                    let old = self
+                        .pool
                         .lock()
                         .expect("pool lock")
-                        .entry(link.worker)
-                        .or_insert_with(|| link.clone());
+                        .insert(link.worker, link.clone());
+                    if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, link)) {
+                        tokio::spawn(async move {
+                            if !answers(&old).await {
+                                old.conn.close().await;
+                            }
+                        });
+                    }
                 }
             }
             Frame::Refused(refused) => {
@@ -856,19 +871,22 @@ impl Mesh {
             }
             _ if !link.is_admitted() => {}
             Frame::Join(join) => {
-                let answer = self.answer_join(link);
-                let frame = match answer {
-                    Ok(mut admitted) => {
-                        admitted.id = join.id;
-                        Frame::Admitted(admitted)
-                    }
-                    Err((reason, message)) => Frame::Refused(Refused {
-                        id: join.id,
-                        reason,
-                        message,
-                    }),
-                };
-                let _ = link.post(&frame);
+                let mesh = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move {
+                    let frame = match mesh.answer_join(&link).await {
+                        Ok(mut admitted) => {
+                            admitted.id = join.id;
+                            Frame::Admitted(admitted)
+                        }
+                        Err((reason, message)) => Frame::Refused(Refused {
+                            id: join.id,
+                            reason,
+                            message,
+                        }),
+                    };
+                    let _ = link.post(&frame);
+                });
             }
             Frame::Admitted(_) => {}
             Frame::Membership(message) => {
@@ -1028,7 +1046,7 @@ impl Mesh {
     }
 
     /// Whether the newcomer on `link` may join, and if so what it needs.
-    fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
+    async fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
         if !link.is_member() {
             return Err((
                 RefusedReason::Denied,
@@ -1050,17 +1068,28 @@ impl Mesh {
                 }
             }
         }
-        // Another live process with the same worker id: two processes hold
-        // one peer key.
-        let other =
-            self.links.lock().expect("links lock").values().any(|l| {
+        // Another link from the same worker id: a process that held the
+        // key before and restarted, or a second live process with the same
+        // key. Only a link that still answers is a collision; the others
+        // lead to a process that is gone, and close.
+        let others: Vec<Arc<Link>> = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .filter(|l| {
                 l.id != link.id && l.worker == link.worker && l.is_member() && !l.is_closed()
-            });
-        if other {
-            return Err((
-                RefusedReason::Collision,
-                format!("worker {} is already connected", link.worker),
-            ));
+            })
+            .cloned()
+            .collect();
+        for other in others {
+            if answers(&other).await {
+                return Err((
+                    RefusedReason::Collision,
+                    format!("worker {} is already connected", link.worker),
+                ));
+            }
+            other.conn.close().await;
         }
         let view = self.view();
         Ok(Admitted {
@@ -1652,6 +1681,25 @@ fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> P
         worker,
         addrs,
         detail,
+    }
+}
+
+/// How long a link that may lead to a process that is gone has to answer.
+const ALIVE_CHECK: Duration = Duration::from_secs(1);
+
+/// Whether the peer on `link` still answers: a `functions` call, which its
+/// runtime library answers itself.
+async fn answers(link: &Arc<Link>) -> bool {
+    if link.is_closed() {
+        return false;
+    }
+    let deadline = Instant::now() + ALIVE_CHECK;
+    match link
+        .call(FUNCTIONS, Vec::new(), Vec::new(), None, deadline, true)
+        .await
+    {
+        Ok(_) => true,
+        Err(f) => !matches!(f.kind, FailureKind::Timeout | FailureKind::Unavailable),
     }
 }
 
