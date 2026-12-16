@@ -1,0 +1,154 @@
+{
+  "about": "Peer keys, frames and links (docs/protocol.md, sections 2 to 4). Bytes are hex. A peer key's `seed` is the 32-byte Ed25519 secret key of RFC 8032; `pkcs8_v1_prefix` followed by the seed is its PKCS#8 v1 DER form. The Unix handshake uses `connecting` and `accepting` keys and fixed challenges; Ed25519 signatures are deterministic, so every message is fixed.",
+  "frames": {
+    "cases": [
+      {
+        "encoding": "00000000",
+        "payload": ""
+      },
+      {
+        "encoding": "0000000470696e67",
+        "payload": "70696e67"
+      },
+      {
+        "encoding": "0000000100",
+        "payload": "00"
+      },
+      {
+        "encoding": "00000100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "payload": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+      },
+      {
+        "encoding": "0000012c00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef501080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f9050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf400070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef501080f161d242b323940474e55",
+        "payload": "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef501080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f9050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf400070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef501080f161d242b323940474e55"
+      }
+    ],
+    "default_max_frame_size": 1048576,
+    "length_prefix": "4-byte unsigned big-endian length, then the payload",
+    "too_large_header": "00100001"
+  },
+  "link_addrs": {
+    "invalid": [
+      "192.168.1.10:43100",
+      "tcp://1.2.3.4:5",
+      "quic://1.2.3.4",
+      "quic://:5",
+      "quic://1.2.3.4:99999",
+      "quic://::1:5",
+      "quic://[::1:5",
+      "quic://[nothost]:5",
+      "quic://host/path:5",
+      "unix://relative.sock"
+    ],
+    "valid": [
+      {
+        "canonical": "quic://192.168.1.10:43100",
+        "scheme": "quic",
+        "text": "quic://192.168.1.10:43100"
+      },
+      {
+        "canonical": "quic://[::1]:43100",
+        "scheme": "quic",
+        "text": "quic://[::1]:43100"
+      },
+      {
+        "canonical": "quic://[::]:0",
+        "scheme": "quic",
+        "text": "quic://[::]:0"
+      },
+      {
+        "canonical": "quic://node-3.example:43100",
+        "scheme": "quic",
+        "text": "quic://node-3.example:43100"
+      },
+      {
+        "canonical": "unix:///run/noxerve/w1.sock",
+        "scheme": "unix",
+        "text": "unix:///run/noxerve/w1.sock"
+      }
+    ]
+  },
+  "peer_id_text_invalid": [
+    {
+      "text": "6C31041268F471609C79F5F2DBCC38E4A4AB2F4D416109A4E09FCF50FD0F0062",
+      "why": "uppercase"
+    },
+    {
+      "text": "6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f006",
+      "why": "63 digits"
+    },
+    {
+      "text": "6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f00620",
+      "why": "65 digits"
+    },
+    {
+      "text": "0x6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f00",
+      "why": "a 0x prefix"
+    },
+    {
+      "text": "gc31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f0062",
+      "why": "not hexadecimal"
+    },
+    {
+      "text": "",
+      "why": "empty"
+    }
+  ],
+  "peer_keys": [
+    {
+      "name": "RFC 8032 test 1",
+      "peer_id": "6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f0062",
+      "public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    },
+    {
+      "name": "RFC 8032 test 2",
+      "peer_id": "1027e035b26b605dc6d4b78d07dc29660fcc3498b598a2e57c4e6b1b673a1e95",
+      "public_key": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+    },
+    {
+      "name": "RFC 8032 test 3",
+      "peer_id": "84606c25c8a5a750079bda4a657cac3bef933197bcd2808879d0dab988621406",
+      "public_key": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "seed": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"
+    }
+  ],
+  "pkcs8_v1_prefix": "302e020100300506032b657004220420",
+  "quic": {
+    "alpn": "6e6f78657276652d6c696e6b2f31",
+    "alpn_text": "noxerve-link/1",
+    "close_normal": 0,
+    "close_protocol": 1,
+    "close_protocol_reason": "6672616d6520746f6f206c61726765",
+    "server_name": "noxerve.invalid",
+    "signature_scheme": "ed25519 (0x0807)",
+    "stream_header": "4e584c31",
+    "tls_version": "TLS 1.3"
+  },
+  "unix": {
+    "accepting": {
+      "challenge": "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0",
+      "public_key": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "seed": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"
+    },
+    "connecting": {
+      "challenge": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "public_key": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+    },
+    "header": "4e585531",
+    "label_accepting": "6e6f786572766520756e6978206c696e6b2076313a20616363657074696e672073696465",
+    "label_connecting": "6e6f786572766520756e6978206c696e6b2076313a20636f6e6e656374696e672073696465",
+    "messages": {
+      "1_connecting_hello": "4e5855313d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "2_accepting_hello": "4e585531fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e00b5e7548d4d071fd0c64b54287f105a140405eab0eaa588d2491345175e5c6a44cd3c2f8d6e15c3eaa432e3cd9dbf2c30753e1a0ac60c433776d48eba2846307",
+      "3_connecting_signature": "a060c8d90b0ae9115db35ba34b3f6640546c2954f4d928f409d79836e4caa3b9629061b7d1e3c45ab5557e43a688e4f4d7973a1dde3a5eea6401e92b7f2f3a0d",
+      "4_status": "00"
+    },
+    "status_admitted": "00",
+    "status_not_admitted": "01",
+    "transcript_accepting": "6e6f786572766520756e6978206c696e6b2076313a20616363657074696e672073696465fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ffc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb9115489080253d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    "transcript_connecting": "6e6f786572766520756e6978206c696e6b2076313a20636f6e6e656374696e672073696465000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ffffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e03d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660cfc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+  }
+}

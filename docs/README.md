@@ -13,6 +13,7 @@
 | [updates.md](updates.md) | Availability goal, updates without downtime (majority cutover), the service manager updating itself, the rules services follow |
 | [packages.md](packages.md) | The `.nox` format, `manifest.toml`, planned declarative install |
 | [sdk.md](sdk.md) | The Rust SDK: writing a service with `noxerve::service!`, callables, state, storage, logging, and how it helps with the service rules |
+| [protocol.md](protocol.md) | The NoXerve protocol, version 0 (draft): peer IDs, links (QUIC, Unix sockets) and frames, NoxDataType payloads, placement, stamps and quorums, `.nox` packages, with test vectors in `spec/vectors/` |
 | [security.md](security.md) | Link security, sandboxing, capabilities, threat model |
 | [roadmap.md](roadmap.md) | What exists, what is next |
 | [style.md](style.md) | The README, docs and diagram layout every NoXerve repository uses |

@@ -1,0 +1,656 @@
+# NoXerve protocol, version 0 (draft)
+
+Status: draft. This document specifies what the code defines today. Sections marked "to be specified" are reserved.
+
+## 1. Introduction
+
+This document specifies the bytes that NoXerve runtimes exchange and the results they compute in agreement, precisely enough that a second, independent implementation interoperates with the first and computes identical placements. It covers:
+
+- identities: peer keys and peer IDs (section 2);
+- frames and links: QUIC and Unix sockets (sections 3 and 4);
+- values: the NoxDataType payload (section 5);
+- placement: salts, scores and rankings (section 6);
+- fencing: stamps and quorums (section 7);
+- packages: the `.nox` file and its manifest (section 8).
+
+Membership, call routing, replicated state messages and the shared-memory link are reserved (section 9). The reference implementation is the Rust workspace in this repository; test vectors generated from it are in [`spec/vectors/`](../spec/vectors/README.md) (section 12).
+
+### 1.1 Conventions
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
+
+Notation:
+
+- `a || b` is the concatenation of byte strings `a` and `b`.
+- `u32be(x)` and `u64be(x)` are the 4- and 8-byte unsigned big-endian encodings of `x`.
+- `len(b)` is the length of byte string `b` in bytes.
+- Byte values are written in hexadecimal (`0x4e`), byte strings as hex digits (`4e584c31`) or as ASCII in quotes (`"NXL1"`), which then means the ASCII bytes without a terminator.
+- `BLAKE3(x)` is the 32-byte BLAKE3 hash of `x`; `BLAKE3-keyed(k, x)` is BLAKE3 in keyed-hash mode with the 32-byte key `k`; `BLAKE3-derive-key(context, material)` is BLAKE3 in key-derivation mode, with a 32-byte output.
+- Integers in pseudo-code are unsigned and of the stated width; `>>` and `<<` are logical shifts, `/` is division rounding down.
+
+### 1.2 Terms
+
+A **node** is a host. A **worker** is one running instance of a service, in its own operating-system process, on its own copy of the NoXerve runtime. Each worker has its own **peer key** and **peer ID**. Two workers talk over a **link**; a link carries **frames** between them. The **connecting side** of a link opens it, the **accepting side** listens for it.
+
+## 2. Identities
+
+### 2.1 Peer key
+
+A worker's peer key is an Ed25519 key pair (RFC 8032). Each worker process MUST have its own peer key. The public key is the 32-byte encoding of RFC 8032, section 5.1.5.
+
+Storing the key is local to a node and not part of the protocol. The reference implementation stores it as a PKCS#8 document (RFC 5958, RFC 8410) in PEM form with the label `PRIVATE KEY`, with file permissions `0600` on Unix; it reads PKCS#8 v1 and v2, PEM or DER.
+
+### 2.2 Peer ID
+
+The peer ID of a worker is
+
+```text
+peer_id = BLAKE3(public_key)        32 bytes
+```
+
+where `public_key` is the 32-byte Ed25519 public key. Peer IDs identify workers, never users.
+
+### 2.3 Text form
+
+The text form of a peer ID is its 32 bytes as 64 lowercase hexadecimal digits (`0`-`9`, `a`-`f`), most significant digit of each byte first, with no prefix or separator. A parser MUST refuse any other string, including uppercase digits, a `0x` prefix and any length other than 64.
+
+Example (vector `net.json`, `peer_keys`): the RFC 8032 test 1 public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a` has the peer ID `6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f0062`.
+
+## 3. Frames
+
+A link carries **frames**: byte strings delivered whole, in order, or not at all. The content of a frame is reserved (section 9); this section defines only how frames travel on links that carry a byte stream (both links in section 4).
+
+### 3.1 Encoding
+
+Each frame is written as
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `length`: `u32be(len(payload))` |
+| 4 | `length` | `payload` |
+
+A frame of length 0 is valid. Frames follow each other with no padding or separator.
+
+### 3.2 Limits
+
+Each endpoint has a **maximum frame size** `M`, set locally. The default is 1 MiB (`M = 1048576`). This version has no negotiation of `M`, so endpoints SHOULD use the default.
+
+- A sender MUST NOT send a frame whose payload is longer than its own `M`. The reference implementation refuses such a frame before writing anything, and the connection stays usable.
+- A receiver MUST read the 4-byte length before the payload and MUST check it against its own `M` before reading or buffering the payload. A length greater than `M` is a fatal error for the connection (sections 4.2.6 and 4.3.5). A length equal to `M` is valid.
+
+`M` cannot exceed `2^32 - 1`, the largest length the encoding can express.
+
+## 4. Links
+
+### 4.1 Link addresses
+
+A link address names a link driver and where to reach a worker through it:
+
+| Form | Meaning |
+|---|---|
+| `quic://HOST:PORT` | QUIC over UDP (section 4.2). `HOST` is an IPv4 address, a DNS name, or an IPv6 address in brackets (`quic://[::1]:43100`). `PORT` is a decimal number from 0 to 65535 and is REQUIRED. `HOST` MUST NOT be empty or contain `/`, `?`, `#` or `@`; an IPv6 address MUST be in brackets. |
+| `unix:///PATH` | A Unix domain socket at the absolute path `/PATH` (section 4.3). The path is taken literally, without percent-decoding. |
+
+Any other scheme is invalid. The canonical form writes an IPv6 host in brackets and everything else as given. Link addresses appear in settings (`join`, `[links.<kind>]`), not in frames.
+
+### 4.2 The QUIC link
+
+The QUIC link connects workers on different nodes. It provides reliable, ordered, encrypted and mutually authenticated frames.
+
+#### 4.2.1 Transport
+
+The link uses QUIC version 1 (RFC 9000) secured with TLS 1.3 (RFC 9001, RFC 8446). Endpoints MUST NOT negotiate any other TLS version.
+
+| Parameter | Value |
+|---|---|
+| ALPN protocol ID (RFC 7301) | `"noxerve-link/1"` (`6e6f78657276652d6c696e6b2f31`). Both sides MUST offer exactly this ID; the accepting side MUST refuse a connection that does not offer it. |
+| TLS server name (SNI) | `"noxerve.invalid"`. Verifiers MUST ignore it. |
+| Signature scheme for `CertificateVerify` | `ed25519` (`0x0807`) only. |
+| Key exchange and cipher suites | Any TLS 1.3 group and suite both sides support. Implementations SHOULD support `x25519` and `TLS_AES_128_GCM_SHA256`. |
+| `initial_max_streams_uni` | 0: neither side may open unidirectional streams. |
+| Keep-alive | The reference implementation sends a QUIC PING after 10 seconds without traffic and uses an idle timeout of 30 seconds. These are local choices, not requirements. |
+
+#### 4.2.2 Certificates
+
+Each side MUST present exactly one X.509 certificate (RFC 5280) and no intermediates: the accepting side as the TLS server certificate, the connecting side as the TLS client certificate. Client authentication is REQUIRED.
+
+The certificate MUST be self-signed with the worker's peer key:
+
+1. `subjectPublicKeyInfo.algorithm` is id-Ed25519 (OID 1.3.101.112, RFC 8410), and the subject public key is the worker's 32-byte Ed25519 public key;
+2. `signatureAlgorithm` is id-Ed25519;
+3. `signatureValue` is a valid Ed25519 signature over the DER bytes of `tbsCertificate`, made with that same key.
+
+A verifier MUST check these three conditions, MUST refuse a certificate whose DER encoding has trailing bytes, and MUST NOT check anything else in the certificate: names, validity dates, extensions and key usage are ignored, and there is no certificate authority. The peer's ID is then `BLAKE3(subject public key)` (section 2.2). TLS 1.3's `CertificateVerify` proves that the peer holds the private key.
+
+The reference implementation issues a certificate with the subject alternative name `noxerve.invalid` and rcgen's default validity; any certificate that meets the conditions above interoperates.
+
+#### 4.2.3 Peer checks and admission
+
+The connecting side MAY name an **expected peer ID**. If it does, and the accepting side's certificate yields another peer ID, the connecting side MUST fail the handshake.
+
+Each side then asks its **admission hook** whether the authenticated peer may hold a connection. If the hook refuses, the side MUST fail the TLS handshake (the reference implementation aborts it from the certificate verifier, which sends a TLS alert). In this version the hook admits every authenticated peer; admission credentials and membership plug in here (section 9.1).
+
+#### 4.2.4 The frame stream
+
+After the QUIC handshake:
+
+1. The connecting side opens one bidirectional stream (the first client-initiated bidirectional stream, stream ID 0) and writes the 4-byte **stream header** `"NXL1"` (`4e584c31`).
+2. The accepting side accepts that stream, reads 4 bytes and MUST close the connection unless they equal `"NXL1"`. It then writes `"NXL1"` on the stream.
+3. The connecting side reads 4 bytes and MUST close the connection unless they equal `"NXL1"`. The connection is established when it has read them.
+
+From then on, both directions of the stream carry frames as in section 3.1, immediately after the header. Endpoints MUST NOT open further streams in this version; an endpoint MAY ignore streams it did not expect.
+
+The QUIC and TLS handshakes plus the stream headers MUST complete within a timeout; the reference implementation uses 10 seconds on both sides and drops a connection that exceeds it.
+
+```mermaid
+sequenceDiagram
+    participant C as connecting worker
+    participant A as accepting worker
+    C->>A: QUIC Initial: TLS 1.3 ClientHello, ALPN "noxerve-link/1"
+    A->>C: ServerHello, self-signed Ed25519 certificate, CertificateRequest
+    Note over C: checks the certificate, derives A's peer ID,<br/>compares it with the expected peer, asks admission
+    C->>A: self-signed Ed25519 certificate, CertificateVerify, Finished
+    Note over A: checks the certificate, derives C's peer ID, asks admission
+    C->>A: stream 0: "NXL1"
+    A->>C: stream 0: "NXL1"
+    Note over C,A: frames on stream 0, both ways
+```
+
+#### 4.2.5 Closing
+
+To close normally, a side finishes its sending direction of the stream (FIN) after the last frame, waits for the peer to acknowledge it (the reference implementation waits at most 2 seconds), and then closes the QUIC connection with application error code 0 and an empty reason. A receiver that sees the connection closed with application error code 0 MUST treat it as the end of frames.
+
+| Application error code | Meaning |
+|---|---|
+| 0 | normal close |
+| 1 | protocol error: a received frame was larger than the receiver's maximum. Reason phrase `"frame too large"`. |
+
+Any other code, a transport error or an idle timeout ends the connection with an error.
+
+#### 4.2.6 Oversized frames
+
+A receiver that reads a length greater than its maximum (section 3.2) MUST close the connection with application error code 1 and report an error.
+
+### 4.3 The Unix-socket link
+
+The Unix-socket link connects two workers on the same node through a Unix domain stream socket (`SOCK_STREAM`). It provides reliable, ordered and authenticated frames. It does not encrypt: it relies on the operating system's process isolation, and the socket's directory SHOULD be accessible to the workers' account only.
+
+#### 4.3.1 Handshake messages
+
+A socket proves nothing about the process at the other end, so both sides prove their peer keys with a signed challenge before any frame. The handshake has four messages, in this order:
+
+**Message 1, connecting to accepting side (68 bytes):**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | header `"NXU1"` (`4e585531`) |
+| 4 | 32 | `C_pub`: the connecting side's Ed25519 public key |
+| 36 | 32 | `c`: the connecting side's challenge |
+
+**Message 2, accepting to connecting side (132 bytes):**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | header `"NXU1"` |
+| 4 | 32 | `A_pub`: the accepting side's Ed25519 public key |
+| 36 | 32 | `a`: the accepting side's challenge |
+| 68 | 64 | `sig_A`: Ed25519 signature by `A_pub` over `T_A` |
+
+**Message 3, connecting to accepting side (64 bytes):**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 64 | `sig_C`: Ed25519 signature by `C_pub` over `T_C` |
+
+**Message 4, accepting to connecting side (1 byte):**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | status: `0x00` admitted, `0x01` not admitted |
+
+The accepting side MAY send message 2 as soon as it has read message 1.
+
+#### 4.3.2 Transcripts
+
+```text
+L_A = "noxerve unix link v1: accepting side"     (36 bytes)
+L_C = "noxerve unix link v1: connecting side"    (37 bytes)
+
+T_A = L_A || a || c || A_pub || C_pub            (164 bytes)
+T_C = L_C || c || a || C_pub || A_pub            (165 bytes)
+```
+
+Each signer's own challenge and key come first. Signatures are pure Ed25519 (RFC 8032, section 5.1.6) over the whole transcript. The role labels keep one side's signature from being accepted as the other's, and fresh challenges keep an old handshake from being replayed.
+
+Each challenge MUST be 32 bytes from a cryptographically secure random source, fresh for every handshake.
+
+#### 4.3.3 Checks
+
+The connecting side, after reading message 2:
+
+1. MUST check that the header is `"NXU1"`;
+2. MUST verify `sig_A` over `T_A` with `A_pub`;
+3. derives the accepting side's peer ID `BLAKE3(A_pub)`; if it named an expected peer ID, the two MUST be equal;
+4. asks its admission hook about that peer ID.
+
+If any step fails, it MUST close the socket without sending message 3. Otherwise it sends message 3 and reads message 4. A status of `0x00` establishes the connection; `0x01` means it was not admitted; any other value is a protocol error. In both error cases it MUST close the socket.
+
+The accepting side, after reading message 1, MUST check the header and close the socket if it is not `"NXU1"`. After reading message 3, it MUST verify `sig_C` over `T_C` with `C_pub` and close the socket without sending message 4 if the signature is invalid. It then derives `BLAKE3(C_pub)`, asks its admission hook, and sends `0x00` (the connection is established) or `0x01` (followed by closing the socket).
+
+The whole handshake MUST complete within a timeout; the reference implementation uses 10 seconds on both sides.
+
+```mermaid
+sequenceDiagram
+    participant C as connecting worker
+    participant A as accepting worker
+    C->>A: 1. "NXU1", C_pub, c
+    A->>C: 2. "NXU1", A_pub, a, sig_A over T_A
+    Note over C: verifies sig_A, derives A's peer ID,<br/>compares it with the expected peer, asks admission
+    C->>A: 3. sig_C over T_C
+    Note over A: verifies sig_C, derives C's peer ID, asks admission
+    A->>C: 4. status 0x00 (or 0x01)
+    Note over C,A: frames both ways
+```
+
+#### 4.3.4 Frames and closing
+
+After message 4 with status `0x00`, the socket carries frames in both directions as in section 3.1, starting with the next byte. A side closes by shutting down its sending direction after the last frame. A receiver that reaches end of stream at a frame boundary MUST treat it as the end of frames; end of stream inside a frame is an error.
+
+#### 4.3.5 Oversized frames
+
+A receiver that reads a length greater than its maximum (section 3.2) MUST NOT read further frames from the connection and reports an error. The link has no way to tell the peer why.
+
+## 5. Values: NoxDataType
+
+A NoxDataType value is ordinary data that may contain **callables**: functions owned by some worker that anyone holding the value can invoke. A value travels as a **payload**:
+
+| Field | Content |
+|---|---|
+| `data` | exactly one CBOR data item (RFC 8949) encoding the value, as below |
+| `callables` | an ordered table of `n` callable handles |
+
+Inside `data`, a callable is its zero-based index in `callables`. This section defines `data` and the meaning of the indices. How a handle in the table is represented between workers is reserved (section 9.2).
+
+### 5.1 Value kinds
+
+Every value is one of nine kinds. Each kind except null is a CBOR map with exactly one entry, whose key is the kind's name as a text string:
+
+| Kind | Encoding | Range |
+|---|---|---|
+| null | the text string `"Null"` | |
+| bool | `{"Bool": b}`, `b` the simple value `true` (`0xf5`) or `false` (`0xf4`) | |
+| int | `{"Int": i}`, `i` an unsigned (major type 0) or negative (major type 1) integer | signed 64-bit |
+| float | `{"Float": f}`, `f` a CBOR float (major type 7) | IEEE 754 binary64 |
+| text | `{"Text": t}`, `t` a text string | UTF-8 |
+| bytes | `{"Bytes": [b0, b1, ...]}`: an **array** of unsigned integers, one per byte | each 0 to 255 |
+| list | `{"List": [v0, v1, ...]}`: an array of values | |
+| map | `{"Map": {k0: v0, k1: v1, ...}}`: a map from text strings to values | keys distinct |
+| callable | `{"Callable": i}`, `i` an unsigned integer | 0 to `2^32 - 1` |
+
+The kind names are case-sensitive: `Null`, `Bool`, `Int`, `Float`, `Text`, `Bytes`, `List`, `Map`, `Callable`.
+
+Examples (vector `datatype.json`):
+
+| Value | `data` |
+|---|---|
+| null | `644e756c6c` |
+| int 256 | `a163496e74190100` |
+| float 1.5 | `a165466c6f6174f93e00` |
+| bytes `01 02 ff` | `a165427974657383010218ff` |
+| callable 0 | `a16843616c6c61626c6500` |
+
+### 5.2 Canonical encoding
+
+Senders MUST produce exactly this encoding, so that two implementations produce identical bytes for the same value:
+
+1. Every length and integer uses the shortest head that holds it (RFC 8949, section 4.2.1, "preferred serialization" of arguments). Lengths are definite. No tags are used.
+2. A float uses the shortest of binary16, binary32 and binary64 from which the original binary64 value is recovered **bit for bit**. Thus `1.5` is `f93e00`, `100000.0` is `fa47c35000`, `0.1` is `fb3fb999999999999a`, `-0.0` is `f98000`, infinity is `f97c00`, and the quiet NaN `0x7ff8000000000000` is `f97e00`.
+3. Map entries (kind map) are ordered by their keys as byte strings of UTF-8, compared bytewise (shorter first when one is a prefix of the other). This is **not** the RFC 8949 deterministic order, which compares the encoded keys: `{"b", "aa"}` is written `"aa"` first here.
+4. `data` contains the one data item and nothing after it.
+
+### 5.3 Callable indices
+
+Every callable index in a value MUST be less than `n`, the length of the table. An encoder MUST refuse to encode a value that breaks this rule, and a decoder MUST refuse such a payload after decoding the value. The same index MAY appear more than once, and a table entry MAY be unreferenced.
+
+### 5.4 Decoding
+
+A receiver MUST accept the canonical encoding. The reference decoder is more lenient. Senders MUST NOT rely on any of the following; they are listed so that a second implementation can choose to match:
+
+| Input | Reference decoder |
+|---|---|
+| bytes given as a CBOR byte string | accepted |
+| null given as `{"Null": null}` | accepted |
+| non-shortest heads, indefinite-length strings, arrays and maps | accepted |
+| map entries out of order | accepted |
+| a map with a duplicate key | accepted; the last entry wins |
+| tags | skipped; tags 2 and 3 (bignums) are accepted for int if the value fits |
+| float as binary16, binary32 or binary64 | accepted |
+| bytes after the data item | ignored |
+| an unknown kind name, or a kind map with other than one entry | refused |
+| int outside the signed 64-bit range, int given as a float, float given as an integer | refused |
+| text that is not valid UTF-8, a map key that is not text | refused |
+| callable index of `2^32` or more | refused |
+| empty `data` | refused |
+| 128 or more nested lists | refused (127 decode) |
+
+Senders SHOULD NOT nest containers more than 127 deep.
+
+### 5.5 Semantics
+
+A callable always belongs to the worker that created it. Its runtime keeps, per peer, a table of the callables its worker lends and a table of the callables it borrows; calling a borrowed callable sends the call to the owner's runtime. The messages that do this are reserved (section 9.2).
+
+## 6. Placement
+
+Placement answers "which members are responsible for this key?" by computation. Every runtime with the same inputs MUST compute the same result. Two implementations that follow this section compute identical results bit for bit.
+
+### 6.1 Inputs
+
+| Input | Type |
+|---|---|
+| `salt` | 32 bytes, the same for every runtime of a deployment |
+| member and node identifiers | unsigned 64-bit integers |
+| `domain` | a byte string that separates independent uses, such as `"task"` or `"service"` |
+| `key` | a byte string |
+| `k` | how many members to return |
+
+A **view** is an epoch (an unsigned 64-bit integer) and a set of distinct members. The epoch versions the view; it does not enter the computation.
+
+### 6.2 Salt
+
+```text
+salt = BLAKE3-derive-key("noxerve 2026 cluster salt", seed)
+```
+
+where `seed` is the deployment seed: the reference runtime uses the UTF-8 bytes of the `deployment-seed` setting. A deployment MAY instead distribute 32 salt bytes directly. Example: the seed `"lab"` gives `fa78645c835b6720742d5b83d77e79fba05e0b0bbd4ee6a638794fead016fc67`.
+
+### 6.3 Score
+
+The score of member `m` for `domain` and `key` is
+
+```text
+S(m) = BLAKE3-keyed(salt, u64be(len(domain)) || domain || u64be(len(key)) || key || u64be(m))
+```
+
+Scores are compared as 32-byte unsigned big-endian integers, which is the same as comparing the byte strings bytewise.
+
+### 6.4 `place`
+
+`place(salt, view, domain, key, k)` returns the members of the view ordered by `(S(m), m)` descending, that is, by score, and by the larger member identifier when two scores are equal, truncated to the first `min(k, number of members)`. The result has no duplicates. An implementation MUST treat the view's members as a set: duplicates in its input are removed and their order is irrelevant.
+
+### 6.5 Weighted score
+
+For weighted placement, each node has a weight `w`, an unsigned 32-bit integer.
+
+```text
+h = u64be-decode(S(m)[0..8]) | 1               the first 8 bytes, lowest bit set
+
+L(h): -log2(h / 2^64) in 32.32 fixed point, computed exactly as:
+    e = 63 - leading_zeros(h)                  floor(log2 h), 0..63
+    x = (h << 62) >> e                         128-bit; h / 2^e in Q2.62, in [1, 2)
+    f = 0                                      64-bit
+    for i = 31 down to 0:
+        x = (x * x) >> 62                      128-bit arithmetic
+        if x >= 2^63:                          x >= 2 in Q2.62
+            x = x >> 1
+            f = f | (1 << i)
+    L = ((64 - e) << 32) - f                   always >= 1
+
+W(m) = (w << 64) / L(h)                        128-bit, rounded down
+```
+
+As `h` grows, `L` never increases and `W` never decreases. Nothing uses floating point. For example (vector `placement.json`, `neg_log2`), `L(0x8000000000000000) = 2^32` (one half is 1.0), `L(0xc000000000000000) = 1782572487`, `L(1) = 64 * 2^32` and `L(0xffffffffffffffff) = 1`.
+
+### 6.6 Needs
+
+A node's **profile** is its weight, an optional site (text), a set of features (text) and a map of amounts (text to unsigned 64-bit integer). **Needs** are a set of features and a map of minimum amounts. A profile meets needs if and only if:
+
+1. its weight is greater than 0;
+2. every needed feature is among its features; and
+3. for every needed amount `(name, min)`, the profile has an amount for `name` and it is at least `min`.
+
+Features, amount names and sites are compared as exact byte strings (case-sensitive).
+
+### 6.7 `place_on`
+
+`place_on(salt, nodes, needs, domain, key, k)` takes nodes with their profiles. It keeps the nodes whose profile meets `needs`, orders them by `(W(m), S(m), m)` descending, and returns the first `min(k, number kept)`. Node identifiers in the input MUST be distinct (see section 13).
+
+With equal weights, `W` orders nodes as `S` does, and ties in `W` fall back to `S`, so `place_on` returns the same order as `place` over the same identifiers. A node with weight 2 wins about twice as many keys as one with weight 1.
+
+### 6.8 `prefer_site`
+
+`prefer_site(ranked, site, site_of)` reorders a ranking: the members whose site equals `site` come first, then the others, each part in its original order. A member without a site is in the second part.
+
+Sites are a preference only. No result in sections 6.4 and 6.7 depends on a site.
+
+## 7. Fencing: stamps and quorums
+
+### 7.1 Stamps
+
+A **stamp** is a pair `(epoch, sequence)` of unsigned 64-bit integers. Stamps are ordered lexicographically: first by `epoch`, then by `sequence`. `(2, 0)` is newer than `(1, 2^64 - 1)`. For locks and leases the epoch is the fencing token.
+
+### 7.2 Applying a write
+
+A replica holds at most one value with the stamp and writer it was written with. A write `(writer, stamp, value)` is applied as follows:
+
+- if the replica holds a value and `stamp` is not newer than the held stamp (`stamp <= held`), the write MUST be refused as **stale**, and the replica is unchanged;
+- otherwise the replica MUST store `writer`, `stamp` and `value`.
+
+An equal stamp is refused, from any writer. A replica that holds no value accepts any stamp.
+
+### 7.3 Reading
+
+Given replies from replicas, the freshest is the reply with the newest stamp among those that hold a value. If several have that stamp, the reference implementation picks the last of them in the order given (section 13).
+
+### 7.4 Quorums
+
+A replica set of `n` replicas with write quorum `w` and read quorum `r` is valid if and only if
+
+1. `2w > n` (two writes cannot both commit), and
+2. `r + w > n` (a read overlaps the latest write).
+
+An implementation MUST refuse an invalid configuration. The reference implementation checks rule 1 first and reports `no-majority`, then rule 2 and reports `no-overlap`. The usual configuration is the majority, `w = r = floor(n / 2) + 1`.
+
+The messages that read and write replicas are reserved (section 9.3).
+
+## 8. Packages
+
+A service ships as one **package** file named `<id>-<version>.nox`, where `<id>` and `<version>` are the manifest's `service.id` and `service.version`.
+
+### 8.1 Layout
+
+A package is a tar archive compressed with Zstandard (RFC 8878). It contains:
+
+| Path | Content |
+|---|---|
+| `manifest.toml` | the manifest (section 8.4), REQUIRED |
+| the component path | the WebAssembly component, at `service.component` (default `service.wasm`), REQUIRED |
+| `assets/...` | every regular file under the source's `assets/` folder, recursively, OPTIONAL |
+
+### 8.2 The tar stream
+
+Packing MUST produce the following tar stream, so that the same inputs give the same bytes:
+
+1. **Entries.** One entry per file and nothing else: no directory, link or device entries. Paths are relative, use `/` as the separator and are UTF-8. Entries are sorted by path, compared bytewise; a path appears once.
+2. **Header.** Each entry has one 512-byte header block in the GNU format:
+
+   | Offset | Size | Field | Value |
+   |---|---|---|---|
+   | 0 | 100 | name | the path, NUL-padded |
+   | 100 | 8 | mode | `"0000644"` NUL |
+   | 108 | 8 | uid | `"0000000"` NUL |
+   | 116 | 8 | gid | `"0000000"` NUL |
+   | 124 | 12 | size | the content length, 11 octal digits, NUL |
+   | 136 | 12 | mtime | `"00000000000"` NUL |
+   | 148 | 8 | checksum | 7 octal digits, NUL; computed as in POSIX, with this field taken as eight spaces |
+   | 156 | 1 | type flag | `0x00` (regular file) |
+   | 157 | 100 | link name | all zero |
+   | 257 | 8 | magic and version | `"ustar  "` NUL (`7573746172202000`) |
+   | 265 | 247 | user name, group name and the rest | all zero |
+
+3. **Long paths.** A path that does not fit in the name field is preceded by a GNU long-name entry: a header as above with the name `"././@LongLink"`, type flag `'L'` (`0x4c`) and size `len(path) + 1`, followed by the path and one NUL byte, padded to 512 bytes. The file's own header then holds as much of the start of the path as fits in 100 bytes without splitting a UTF-8 character.
+4. **Content.** The file's bytes follow its header, padded with zero bytes to a multiple of 512.
+5. **End.** Two zero blocks (1024 bytes) end the archive. There is no further padding to a record size.
+
+### 8.3 Compression and digest
+
+The tar stream is compressed with Zstandard at level 19 into a single frame, with no dictionary. The package **digest** is
+
+```text
+digest = BLAKE3(entire .nox file)
+```
+
+written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8.2; the compressed bytes, and therefore the digest, are reproducible only with the same Zstandard encoder and parameters (section 13). Vector `pkg.json` gives both the tar stream's hash and the package digest.
+
+### 8.4 The manifest
+
+`manifest.toml` is a TOML 1.0 document. A reader MUST refuse unknown keys in every table, and MUST refuse a manifest that breaks any rule below.
+
+| Key | Type | Default | Rule |
+|---|---|---|---|
+| `service.id` | string | REQUIRED | not empty; ASCII letters, digits, `.`, `-`, `_` |
+| `service.name` | string | REQUIRED | |
+| `service.version` | string | REQUIRED | not empty |
+| `service.description` | string | `""` | |
+| `service.world` | string | `"noxerve:platform/service-worker@0.1.0"` | |
+| `service.component` | string | `"service.wasm"` | a relative path of normal components only (no `..`, `.`, root) |
+| `interfaces.exports` | array of strings | `[]` | interface names, not in `noxerve:platform/` |
+| `interfaces.imports` | array of strings | `[]` | interface names, not in `noxerve:platform/` |
+| `state.<name>.kind` | string | REQUIRED in each `state.<name>` | `counter`, `set`, `map`, `register`, `lock` or `queue`; `<name>` is not empty and uses `a`-`z`, `0`-`9`, `-` |
+| `state.<name>.key` | string | none | |
+| `needs.features` | array of strings | `[]` | |
+| `needs.at-least` | table of unsigned integers | `{}` | |
+| `storage.data.size-mb`, `storage.cache.size-mb` | unsigned 32-bit integer | no space | at least 1 |
+| `capabilities.network` | array of strings | `[]` | `host:port` destinations |
+| `capabilities.process` | boolean | `false` | |
+| `capabilities.admin` | boolean | `false` | |
+| `workers.min` | unsigned 32-bit integer | 1 | |
+| `workers.max` | unsigned 32-bit integer | unbounded | at least `workers.min` |
+| `workers.replicas` | unsigned 32-bit integer | 3 | at least 1 |
+| `limits.memory-mb` | unsigned 32-bit integer | 64 | |
+
+An **interface name** is `namespace:package/interface`, optionally followed by `@` and a version. `namespace`, `package` and `interface` are not empty and use `a`-`z`, `0`-`9` and `-`.
+
+### 8.5 The component
+
+The component MUST be a WebAssembly component whose embedded WIT names its imports and exports. Its interfaces are named `namespace:package/interface@version`; functions exported or imported directly by the world are named by their world key. A package is valid only if:
+
+1. the component exports `noxerve:platform/lifecycle@<any>` and `noxerve:platform/callables@<any>`;
+2. its exports outside `noxerve:platform/` are exactly `interfaces.exports`;
+3. every import outside `noxerve:platform/` and `wasi:` is in `interfaces.imports`; and
+4. it imports a `wasi:sockets/` interface only if `capabilities.network` is not empty.
+
+A packer MUST refuse to pack, and a reader MUST refuse to install, a package that breaks these rules.
+
+### 8.6 Reading and unpacking
+
+A reader MUST refuse an entry whose path is absolute or has a component other than a normal name (`..`, `.`, a root or a drive prefix), and MUST refuse a package without `manifest.toml` or without the component the manifest names. Unpacking MUST NOT write outside the destination folder.
+
+## 9. Reserved
+
+The following parts of the protocol are to be specified. Their frames travel on the links of section 4, and their values use section 5. Nothing in this version defines their messages.
+
+### 9.1 Membership messages (to be specified)
+
+This section will define how workers find each other and agree on views: the SWIM-style probe, indirect probe and acknowledgement messages, how suspicion and confirmation are piggybacked on them and refuted with incarnation numbers, how a worker joins through any member with an admission credential, how views and their epochs are announced and compared, and how a peer ID maps to the member identifiers placement uses (section 6.1). It will also define what the admission hooks of section 4 check.
+
+### 9.2 Call routing and callables across workers (to be specified)
+
+This section will define the frames that carry calls between workers: typed calls on a service's declared interfaces, sessions (resources) and peer calls, their request identifiers, results, errors and deadlines, and how a runtime picks the worker for a call by placement. It will define how callables cross workers: the wire form of the `callables` table of a payload, the per-peer import and export tables, invoking a borrowed callable, proxying through a third worker, and releasing a callable when no table holds it.
+
+### 9.3 Replicated state messages (to be specified)
+
+This section will define the messages that replicate declared state: entry exchange and merging for coordination-free kinds such as `map` (tags of logical timestamp and writer), the read and write rounds of `register` over the quorums of section 7.4, with stamps and the tie-break between writers, and later the messages of `counter`, `set`, `lock` and `queue`. It will define how replica sets are chosen with section 6 and how messages carry the view epoch.
+
+### 9.4 The shared-memory link (to be specified)
+
+This section will define the link between two worker processes on the same node that share memory: how the two processes set up the shared region and authenticate each other (with a handshake like section 4.3.1), the layout of the region and its rings, how frames are written, signalled and released, the frame limits, how either side detects that the other has gone, and when a runtime falls back to the Unix-socket link.
+
+## 10. Versioning and extension
+
+This document is version 0 of the protocol, a draft. The wire identifiers below each carry their own number and change only when their bytes change:
+
+| Identifier | Value | Versions |
+|---|---|---|
+| QUIC ALPN | `"noxerve-link/1"` | the QUIC profile (section 4.2) |
+| QUIC stream header | `"NXL1"` | the frame stream (sections 3, 4.2.4) |
+| Unix header | `"NXU1"` | the Unix handshake and frames (sections 3, 4.3) |
+| Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) |
+| Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
+| Platform WIT | `noxerve:platform@0.1.0` | the service-runtime contract (sections 8.4, 8.5) |
+
+Rules:
+
+1. A change to the bytes of a link's handshake, header or framing MUST come with a new ALPN ID or header, and for the Unix link new labels. A side MUST refuse an ALPN ID or header it does not know; it MUST NOT guess.
+2. A link MAY offer several ALPN IDs to let peers of different versions meet; the connection then follows the version TLS negotiated.
+3. Frame contents are reserved for section 9, which will define how a frame names its message type and how unknown types are handled.
+4. Any change to the salt or score functions of section 6 changes almost every placement, so it MUST come with a new salt context string, and all runtimes that place work together MUST use the same one.
+5. NoxDataType receivers refuse unknown kind names (section 5.4), so a new kind MUST NOT be sent to a peer that has not shown it understands it. How peers show that is part of section 9.2.
+6. Manifest readers refuse unknown keys (section 8.4), so a manifest that uses a new key is readable only by runtimes that know it. New keys MUST be optional, with defaults that behave as a runtime that does not know the key.
+7. Values in this document marked as the reference implementation's local choices (timeouts, keep-alive intervals) MAY differ between implementations.
+
+## 11. Security considerations
+
+The threat model is the one in [security.md](security.md): nodes and workers may crash but are not malicious; services are untrusted code; the network is untrusted.
+
+- The QUIC link authenticates both sides by their peer keys and encrypts every frame. Peer IDs are pinned when the connecting side names one; otherwise any peer the admission hook accepts may connect, and in this version that is every peer.
+- The Unix-socket link authenticates both sides but does not encrypt. Any process that can reach the socket can attempt a handshake, and a process that can bind the socket path can relay one; both are processes on the node, which the threat model trusts.
+- Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
+- The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
+
+## 12. Test vectors
+
+[`spec/vectors/`](../spec/vectors/README.md) holds JSON test vectors generated from the reference implementation, with bytes in hex:
+
+| File | Covers |
+|---|---|
+| `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the Unix handshake byte by byte, link addresses (sections 2 to 4) |
+| `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
+| `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
+| `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
+| `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest; manifest acceptance (section 8) |
+
+The tests in `crates/*/tests/vectors.rs` and `crates/noxerve-placement/tests/fencing_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
+
+## 13. Open questions
+
+The points below describe what the code does today where its behaviour looks accidental or is not pinned down. They are candidates for change before version 1.
+
+1. **Member identifiers.** Peer IDs are 32 bytes (section 2.2), but placement and the WIT `worker-id` use unsigned 64-bit integers (section 6.1). How a peer ID becomes a member identifier is not defined.
+2. **Frame size negotiation.** `M` is local and not negotiated (section 3.2). A sender with a larger `M` than its peer breaks the connection by sending a frame the peer refuses.
+3. **Unix link errors.** After an oversized frame, the Unix link stops reading but does not shut the socket down or tell the peer (section 4.3.5). A failed signature check closes the socket without a status byte, so the peer cannot tell why. On refusal the connecting side's error names its own peer ID.
+4. **Admission before proof.** On the QUIC link, the admission hook and the expected-peer check run when the certificate arrives, before TLS has verified `CertificateVerify`. A failed proof still fails the handshake, but a hook with side effects sees peer IDs that were never proven.
+5. **Extra QUIC streams.** The accepting side allows the QUIC default of 100 concurrent bidirectional streams and never reads streams after the first, instead of limiting the peer to one.
+6. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
+7. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
+8. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
+9. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
+10. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
+11. **Duplicate nodes in `place_on`.** The reference implementation removes duplicate node identifiers only when they end up next to each other after sorting, so the same identifier with two different weights can appear twice in the result.
+12. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
+13. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
+14. **Deployment seed.** The settings describe the seed as "hex or any text", but the salt is always derived from the setting's UTF-8 bytes; hex is not decoded.
+15. **Equal stamps.** A write with the stamp the replica already holds is refused, even when it repeats the same write from the same writer, so an idempotent retry fails as stale.
+16. **Freshest ties.** Between replies with equal stamps, the last one in input order wins, not the one with the larger writer identifier that the planned register protocol needs.
+17. **Unattainable quorums.** A configuration with `w > n` or `r > n` is accepted (for example `n = 3, w = 5, r = 5`), and `majority(0)` gives `w = r = 1`.
+18. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
+19. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts link and folder entries within the destination.
+20. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
+21. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
+22. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
+
+## 14. References
+
+- RFC 2119, RFC 8174: key words for requirement levels.
+- RFC 8032: Edwards-Curve Digital Signature Algorithm (Ed25519).
+- RFC 5280: Internet X.509 public key infrastructure certificates.
+- RFC 5958, RFC 8410: PKCS#8 asymmetric key packages; Ed25519 in X.509 and PKCS#8.
+- RFC 8446: TLS 1.3.
+- RFC 9000, RFC 9001: QUIC and its use of TLS.
+- RFC 7301: TLS application-layer protocol negotiation (ALPN).
+- RFC 8949: Concise Binary Object Representation (CBOR).
+- RFC 8878: Zstandard compression.
+- The BLAKE3 specification: J. O'Connor, J.-P. Aumasson, S. Neves, Z. Wilcox-O'Hearn, "BLAKE3: one function, fast everywhere", 2020.
+- TOML v1.0.0.
+- D. Thaler, C. Ravishankar, "Using name-based mappings to increase hit rates", IEEE/ACM Transactions on Networking, 1998 (rendezvous hashing).
+- H. Attiya, A. Bar-Noy, D. Dolev, "Sharing memory robustly in message-passing systems", JACM, 1995 (ABD).
+- D. K. Gifford, "Weighted voting for replicated data", SOSP 1979.

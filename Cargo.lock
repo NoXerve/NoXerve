@@ -1158,6 +1158,7 @@ version = "0.1.0-dev"
 dependencies = [
  "ciborium",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1185,6 +1186,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1198,6 +1200,7 @@ version = "0.1.0-dev"
 dependencies = [
  "blake3",
  "serde",
+ "serde_json",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -1212,6 +1215,8 @@ name = "noxerve-placement"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-replication",
+ "serde_json",
 ]
 
 [[package]]

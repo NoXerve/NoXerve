@@ -1,0 +1,42 @@
+# Test vectors
+
+Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.md). Each file is JSON; byte strings are lowercase hex. Each file has an `about` entry that explains its fields.
+
+| File | Specification | Covers |
+|---|---|---|
+| [`net.json`](net.json) | sections 2 to 4 | peer IDs from fixed Ed25519 keys (RFC 8032 test keys), invalid peer ID texts, frame encodings and the frame limit, QUIC parameters (ALPN, stream header, close codes), the Unix-socket handshake byte by byte with fixed keys and challenges, link addresses |
+| [`datatype.json`](datatype.json) | section 5 | NoxDataType payloads: every kind, nested and repeated callables, map key order, float widths; decoding of non-canonical and invalid inputs; dangling callable indices |
+| [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
+| [`fencing.json`](fencing.json) | section 7 | stamp order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
+| [`pkg.json`](pkg.json) | section 8 | a tiny package: its input files, the tar stream's size, hash and first header, the `.nox` digest; accepted and refused manifests |
+
+## How they are made and checked
+
+The vectors are generated from the reference implementation by ignored tests, and checked by the same test files:
+
+| File | Test |
+|---|---|
+| `net.json` | `crates/noxerve-net/tests/vectors.rs` |
+| `datatype.json` | `crates/noxerve-datatype/tests/vectors.rs` |
+| `placement.json` | `crates/noxerve-placement/tests/vectors.rs` |
+| `fencing.json` | `crates/noxerve-placement/tests/fencing_vectors.rs` |
+| `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |
+
+`cargo test` checks them. To regenerate one file, run its generator, for example:
+
+```sh
+cargo test -p noxerve-placement --test vectors -- --ignored generate_vectors
+```
+
+Regenerating changes a file only when the code's behaviour changed; review the diff as a change to the protocol.
+
+The checks go further than comparing outputs:
+
+- `net.json`: the tests play one side of a Unix-socket link and of a QUIC link by hand, with the bytes from the file, against the crate's driver on the other side.
+- `placement.json`: the test file contains a second implementation of section 6, written from the specification. It computes the scores in the file, and both it and the crate must produce every ranking.
+
+## Notes
+
+- The package digest in `pkg.json` depends on the Zstandard encoder (`zstd_library`); the tar stream does not. An implementation with another encoder should match `tar_size`, `tar_blake3` and `first_header`, and may differ in `digest`.
+- `datatype.json` decode cases record what the reference decoder does with non-canonical input. Senders must produce the canonical `encode` bytes; matching the lenient decode cases is optional (specification, section 5.4).
+- Large values in JSON: member and node identifiers in `placement.json` stay below 2^53, and 128-bit weighted scores and 64-bit `h` values are hex strings, so that every JSON parser reads them exactly. `fencing.json` uses the full 64-bit range for stamps (up to 18446744073709551615); read it with a parser that keeps 64-bit integers.

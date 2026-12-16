@@ -1,0 +1,463 @@
+{
+  "about": "Stamps and quorums (docs/protocol.md, section 7). A stamp is [epoch, sequence]. Replica writes start from an empty replica; each outcome is `accepted` or `stale`. `freshest` gives the index of the chosen reply, or null.",
+  "freshest": [
+    {
+      "chosen": 1,
+      "name": "highest stamp wins",
+      "replies": [
+        {
+          "has_value": true,
+          "owner": 1,
+          "stamp": [
+            1,
+            4
+          ]
+        },
+        {
+          "has_value": true,
+          "owner": 2,
+          "stamp": [
+            2,
+            0
+          ]
+        },
+        {
+          "has_value": false,
+          "owner": null,
+          "stamp": [
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "chosen": 0,
+      "name": "replies without a value are ignored",
+      "replies": [
+        {
+          "has_value": true,
+          "owner": 1,
+          "stamp": [
+            1,
+            0
+          ]
+        },
+        {
+          "has_value": false,
+          "owner": null,
+          "stamp": [
+            9,
+            9
+          ]
+        }
+      ]
+    },
+    {
+      "chosen": 1,
+      "name": "equal stamps: the last reply wins",
+      "replies": [
+        {
+          "has_value": true,
+          "owner": 1,
+          "stamp": [
+            2,
+            3
+          ]
+        },
+        {
+          "has_value": true,
+          "owner": 2,
+          "stamp": [
+            2,
+            3
+          ]
+        },
+        {
+          "has_value": true,
+          "owner": 3,
+          "stamp": [
+            1,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "chosen": null,
+      "name": "no values",
+      "replies": [
+        {
+          "has_value": false,
+          "owner": null,
+          "stamp": [
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "chosen": null,
+      "name": "no replies",
+      "replies": []
+    }
+  ],
+  "majority": [
+    {
+      "n": 0,
+      "read": 1,
+      "write": 1
+    },
+    {
+      "n": 1,
+      "read": 1,
+      "write": 1
+    },
+    {
+      "n": 2,
+      "read": 2,
+      "write": 2
+    },
+    {
+      "n": 3,
+      "read": 2,
+      "write": 2
+    },
+    {
+      "n": 4,
+      "read": 3,
+      "write": 3
+    },
+    {
+      "n": 5,
+      "read": 3,
+      "write": 3
+    },
+    {
+      "n": 6,
+      "read": 4,
+      "write": 4
+    },
+    {
+      "n": 7,
+      "read": 4,
+      "write": 4
+    },
+    {
+      "n": 8,
+      "read": 5,
+      "write": 5
+    }
+  ],
+  "quorum": [
+    {
+      "n": 3,
+      "read": 2,
+      "result": "ok",
+      "write": 2
+    },
+    {
+      "n": 5,
+      "read": 3,
+      "result": "ok",
+      "write": 3
+    },
+    {
+      "n": 5,
+      "read": 2,
+      "result": "no-overlap",
+      "write": 3
+    },
+    {
+      "n": 4,
+      "read": 3,
+      "result": "no-majority",
+      "write": 2
+    },
+    {
+      "n": 4,
+      "read": 2,
+      "result": "ok",
+      "write": 3
+    },
+    {
+      "n": 4,
+      "read": 1,
+      "result": "no-overlap",
+      "write": 3
+    },
+    {
+      "n": 1,
+      "read": 1,
+      "result": "ok",
+      "write": 1
+    },
+    {
+      "n": 1,
+      "read": 0,
+      "result": "no-overlap",
+      "write": 1
+    },
+    {
+      "n": 2,
+      "read": 1,
+      "result": "ok",
+      "write": 2
+    },
+    {
+      "n": 2,
+      "read": 2,
+      "result": "no-majority",
+      "write": 1
+    },
+    {
+      "n": 3,
+      "read": 1,
+      "result": "ok",
+      "write": 3
+    },
+    {
+      "n": 3,
+      "read": 0,
+      "result": "no-overlap",
+      "write": 3
+    },
+    {
+      "n": 5,
+      "read": 1,
+      "result": "ok",
+      "write": 5
+    },
+    {
+      "n": 0,
+      "read": 0,
+      "result": "no-majority",
+      "write": 0
+    },
+    {
+      "n": 0,
+      "read": 1,
+      "result": "ok",
+      "write": 1
+    },
+    {
+      "n": 3,
+      "read": 5,
+      "result": "ok",
+      "write": 5
+    },
+    {
+      "n": 3,
+      "read": 5,
+      "result": "ok",
+      "write": 2
+    }
+  ],
+  "replica_writes": [
+    {
+      "final_owner": 2,
+      "final_stamp": [
+        2,
+        0
+      ],
+      "name": "an old owner is fenced by the epoch",
+      "outcomes": [
+        "accepted",
+        "accepted",
+        "stale"
+      ],
+      "writes": [
+        {
+          "owner": 1,
+          "stamp": [
+            1,
+            9
+          ]
+        },
+        {
+          "owner": 2,
+          "stamp": [
+            2,
+            0
+          ]
+        },
+        {
+          "owner": 1,
+          "stamp": [
+            1,
+            50
+          ]
+        }
+      ]
+    },
+    {
+      "final_owner": 1,
+      "final_stamp": [
+        1,
+        1
+      ],
+      "name": "an equal stamp is refused",
+      "outcomes": [
+        "accepted",
+        "stale"
+      ],
+      "writes": [
+        {
+          "owner": 1,
+          "stamp": [
+            1,
+            1
+          ]
+        },
+        {
+          "owner": 2,
+          "stamp": [
+            1,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "final_owner": 7,
+      "final_stamp": [
+        0,
+        0
+      ],
+      "name": "the first write is accepted whatever its stamp",
+      "outcomes": [
+        "accepted"
+      ],
+      "writes": [
+        {
+          "owner": 7,
+          "stamp": [
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "final_owner": 1,
+      "final_stamp": [
+        3,
+        3
+      ],
+      "name": "sequence increases within an epoch",
+      "outcomes": [
+        "accepted",
+        "accepted",
+        "stale",
+        "stale",
+        "accepted"
+      ],
+      "writes": [
+        {
+          "owner": 1,
+          "stamp": [
+            3,
+            1
+          ]
+        },
+        {
+          "owner": 1,
+          "stamp": [
+            3,
+            2
+          ]
+        },
+        {
+          "owner": 1,
+          "stamp": [
+            3,
+            2
+          ]
+        },
+        {
+          "owner": 1,
+          "stamp": [
+            3,
+            1
+          ]
+        },
+        {
+          "owner": 1,
+          "stamp": [
+            3,
+            3
+          ]
+        }
+      ]
+    }
+  ],
+  "stamp_order": [
+    {
+      "a": [
+        1,
+        0
+      ],
+      "b": [
+        1,
+        0
+      ],
+      "order": "equal"
+    },
+    {
+      "a": [
+        1,
+        0
+      ],
+      "b": [
+        1,
+        1
+      ],
+      "order": "less"
+    },
+    {
+      "a": [
+        1,
+        50
+      ],
+      "b": [
+        2,
+        0
+      ],
+      "order": "less"
+    },
+    {
+      "a": [
+        2,
+        0
+      ],
+      "b": [
+        1,
+        18446744073709551615
+      ],
+      "order": "greater"
+    },
+    {
+      "a": [
+        0,
+        0
+      ],
+      "b": [
+        0,
+        0
+      ],
+      "order": "equal"
+    },
+    {
+      "a": [
+        18446744073709551615,
+        0
+      ],
+      "b": [
+        18446744073709551614,
+        18446744073709551615
+      ],
+      "order": "greater"
+    }
+  ]
+}
