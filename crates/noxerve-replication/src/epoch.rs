@@ -166,6 +166,9 @@ pub enum EpochAnswer {
         epoch: Epoch,
         /// The ballot it accepted that epoch under.
         accepted: Epoch,
+        /// Whether it took that epoch from other replicas when it
+        /// recovered, rather than accepting it ([`EpochDurable::adopted`]).
+        adopted: bool,
         /// The largest ballot it promised.
         promised: Epoch,
     },
@@ -175,6 +178,9 @@ pub enum EpochAnswer {
         epoch: Epoch,
         /// The ballot it accepted that epoch under.
         accepted: Epoch,
+        /// Whether it took that epoch from other replicas when it
+        /// recovered.
+        adopted: bool,
     },
     /// The replica refuses a prepare whose ballot is not above its promise,
     /// or a store under a ballot below it.
@@ -213,6 +219,13 @@ pub struct EpochDurable {
     pub epoch: Epoch,
     /// The ballot `epoch` was accepted under: the largest one accepted.
     pub accepted: Epoch,
+    /// Whether `epoch` was taken from other replicas in a recovery rather
+    /// than accepted by this one. A replica that lost its state may have
+    /// promised a ballot above `accepted` before, and answered that it had
+    /// accepted nothing: an adopted epoch shows the operations a value that
+    /// some replica accepted, but does not count as this replica's
+    /// acceptance when an operation asks whether a write quorum holds it.
+    pub adopted: bool,
     /// The largest ballot promised; never below `accepted`.
     pub promised: Epoch,
     /// The recoveries recorded, sorted by worker: the latest incarnation
@@ -235,6 +248,7 @@ impl EpochDurable {
         if other.accepted > self.accepted {
             self.accepted = other.accepted;
             self.epoch = other.epoch;
+            self.adopted = other.adopted;
         }
         self.promised = self.promised.max(other.promised);
         for &(w, i) in &other.recovered {
@@ -306,6 +320,8 @@ impl EpochReplica {
     /// and answers again. Store the state before answering.
     pub fn recover(&mut self, found: &EpochDurable) {
         self.durable.join(found);
+        // Whatever it holds now, this replica did not accept it.
+        self.durable.adopted = self.durable.accepted != Epoch::ZERO;
         self.recovering = false;
     }
 
@@ -332,6 +348,7 @@ impl EpochReplica {
             EpochRequest::Query { .. } => EpochAnswer::Query {
                 epoch: d.epoch,
                 accepted: d.accepted,
+                adopted: d.adopted,
                 promised: d.promised,
             },
             EpochRequest::Recover { id } => {
@@ -339,6 +356,7 @@ impl EpochReplica {
                 EpochAnswer::Query {
                     epoch: d.epoch,
                     accepted: d.accepted,
+                    adopted: d.adopted,
                     promised: d.promised,
                 }
             }
@@ -348,6 +366,7 @@ impl EpochReplica {
                     EpochAnswer::Promise {
                         epoch: d.epoch,
                         accepted: d.accepted,
+                        adopted: d.adopted,
                     }
                 } else {
                     EpochAnswer::Rejected { above: d.promised }
@@ -361,6 +380,7 @@ impl EpochReplica {
                 d.promised = ballot;
                 d.accepted = ballot;
                 d.epoch = epoch;
+                d.adopted = false;
                 EpochAnswer::Stored
             }
         }
@@ -409,9 +429,10 @@ enum Phase {
 struct Answers {
     /// Per replica: the latest incarnation it recovered in.
     recovered: BTreeMap<WorkerId, Incarnation>,
-    /// Per replica that answered the current phase: its incarnation, and
-    /// the ballot and epoch it reported accepting (zeros for a store).
-    current: BTreeMap<WorkerId, (Incarnation, Epoch, Epoch)>,
+    /// Per replica that answered the current phase: its incarnation, the
+    /// ballot and epoch it reported accepting (zeros for a store), and
+    /// whether it adopted them in a recovery.
+    current: BTreeMap<WorkerId, (Incarnation, Epoch, Epoch, bool)>,
 }
 
 impl Answers {
@@ -424,24 +445,24 @@ impl Answers {
         }
         let recovered = &self.recovered;
         self.current
-            .retain(|w, (inc, _, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
+            .retain(|w, (inc, _, _, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
         recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
     }
 
     /// The epoch accepted under the largest ballot among the answers that
     /// stand, with that ballot; how many answers stand; and how many of
-    /// them report that ballot.
+    /// them report accepting that ballot themselves, not adopting it.
     fn found(&self) -> ((Epoch, Epoch), usize, usize) {
         let found = self
             .current
             .values()
-            .map(|&(_, accepted, epoch)| (accepted, epoch))
+            .map(|&(_, accepted, epoch, _)| (accepted, epoch))
             .max()
             .unwrap_or_default();
         let with = self
             .current
             .values()
-            .filter(|(_, accepted, _)| *accepted == found.0)
+            .filter(|(_, accepted, _, adopted)| *accepted == found.0 && !adopted)
             .count();
         (found, self.current.len(), with)
     }
@@ -598,13 +619,21 @@ impl EpochOp {
                 EpochAnswer::Query {
                     epoch,
                     accepted,
+                    adopted,
                     promised,
                 },
             ) => {
                 self.above = self.above.max(promised);
-                (accepted, epoch)
+                (accepted, epoch, adopted)
             }
-            (Phase::Prepare, EpochAnswer::Promise { epoch, accepted }) => (accepted, epoch),
+            (
+                Phase::Prepare,
+                EpochAnswer::Promise {
+                    epoch,
+                    accepted,
+                    adopted,
+                },
+            ) => (accepted, epoch, adopted),
             (Phase::Store, EpochAnswer::Stored) => Default::default(),
             // One rejection ends the phase: the replica will not change its
             // mind, and the others may be down for good. The operation
@@ -616,9 +645,10 @@ impl EpochOp {
             _ => return Vec::new(),
         };
         self.above = self.above.max(reported.0);
-        self.answers
-            .current
-            .insert(from, (reply.incarnation, reported.0, reported.1));
+        self.answers.current.insert(
+            from,
+            (reply.incarnation, reported.0, reported.1, reported.2),
+        );
         let ((accepted, found), answered, with_found) = self.answers.found();
         match self.phase {
             Phase::Query if answered >= quorum.read() => match self.kind {
@@ -847,6 +877,7 @@ impl Recovery {
         if let EpochAnswer::Query {
             epoch,
             accepted,
+            adopted,
             promised,
         } = reply.answer
         {
@@ -854,6 +885,7 @@ impl Recovery {
             self.found.join(&EpochDurable {
                 epoch,
                 accepted,
+                adopted,
                 promised,
                 recovered: reply.recovered,
             });
@@ -1082,6 +1114,48 @@ mod tests {
             next.extend(op.handle(r, reply));
         }
         next
+    }
+
+    /// An epoch a replica adopted when it recovered does not count as held
+    /// by that replica. Before it lost its state, the replica promised a
+    /// round that it had accepted nothing; the round goes on and swaps. Had
+    /// a read counted the adopted epoch, it would have returned an epoch
+    /// that was never the value.
+    #[test]
+    fn an_adopted_epoch_does_not_count_as_held() {
+        let mut rs = replicas(&[true, true, true]);
+        // Worker 20's swap from zero stores (1, 20) on replica 2 only.
+        let (mut lost, out) = EpochClient::new(20, 1, config()).advance_if(Epoch::ZERO);
+        let stores = send(&mut lost, &mut rs, 20, &out, &[1, 2]);
+        send(&mut lost, &mut rs, 20, &stores, &[2]);
+        let theirs = rs[1].1.epoch();
+        // Worker 30's swap from zero is promised by replicas 1 and 3, which
+        // have accepted nothing.
+        let (mut swap, out) = EpochClient::new(30, 1, config()).advance_if(Epoch::ZERO);
+        let stores = send(&mut swap, &mut rs, 30, &out, &[1, 3]);
+        // Replica 3 loses its state and recovers from replicas 1 and 2: it
+        // adopts (1, 20) and the promise to worker 30.
+        rs[2].1 = EpochReplica::recovering(2);
+        let (mut rec, out) = EpochClient::new(3, 2, config()).recover();
+        for (to, req) in out {
+            let reply = rs[to as usize - 1].1.handle(3, req);
+            rec.handle(to, reply);
+        }
+        rs[2].1.recover(&rec.done().unwrap().clone());
+        assert_eq!(rs[2].1.epoch(), theirs);
+        // A read from replicas 2 and 3 sees (1, 20) twice, once adopted: it
+        // is not held by a write quorum, and the read goes on.
+        let (mut read, out) = EpochClient::new(10, 1, config()).read();
+        let next = send(&mut read, &mut rs, 10, &out, &[2, 3]);
+        assert_eq!(read.outcome(), None);
+        // The swap completes on replicas 1 and 3.
+        send(&mut swap, &mut rs, 30, &stores, &[1, 3]);
+        let Some(EpochOutcome::Swapped(swapped)) = swap.outcome() else {
+            panic!("{:?}", swap.outcome())
+        };
+        assert!(theirs < swapped);
+        let read = run(&mut read, next, &mut rs);
+        assert_eq!(read, Some(EpochOutcome::Read(swapped)));
     }
 
     /// The value is the epoch accepted under the largest ballot, not the

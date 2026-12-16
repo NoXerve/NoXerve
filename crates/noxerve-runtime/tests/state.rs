@@ -61,7 +61,8 @@ async fn a_map_lists_its_keys_by_prefix_in_pages() {
                 None => break,
             }
         }
-        if listed.len() == 3 {
+        // Anti-entropy may bring the puts before the removal.
+        if text(&listed) == ["user/1", "user/3", "user/4"] {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

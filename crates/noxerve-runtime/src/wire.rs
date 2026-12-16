@@ -531,6 +531,9 @@ pub enum EpochAnswer {
         epoch: EpochValue,
         /// Its ballot.
         accepted: EpochValue,
+        /// The replica took the epoch from others when it recovered.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
         /// The promise.
         promised: EpochValue,
     },
@@ -540,6 +543,9 @@ pub enum EpochAnswer {
         epoch: EpochValue,
         /// Its ballot.
         accepted: EpochValue,
+        /// The replica took the epoch from others when it recovered.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
     },
     /// It refuses: it promised `above`.
     Rejected {

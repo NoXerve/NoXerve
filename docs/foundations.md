@@ -497,7 +497,7 @@ Their laws:
 
 **Licenses.** Agreement without messages among workers that share a view; routing; replica sets; the order of candidates for a hold; deciding locally whether a key is this worker's. Workers with different views may disagree for a moment, so results that depend on placement are fenced by an epoch (guarantee G5). With load: each caller balances its own calls, with no balancer and no coordination, and moves a call to another worker only as placement transparency allows (principle 1); it chooses which worker runs a call, never how many (G3).
 
-Code: `place`, `place_on`, `prefer_site` in [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs); `bounded`, `bounded_order`, `two_choices` and `Loads` in [`balance.rs`](../crates/noxerve-placement/src/balance.rs); `succession` in [`lease.rs`](../crates/noxerve-replication/src/lease.rs). See [placement.md](placement.md#choosing-by-load).
+Code: `place`, `place_on`, `prefer_cluster` in [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs); `bounded`, `bounded_order`, `two_choices` and `Loads` in [`balance.rs`](../crates/noxerve-placement/src/balance.rs); `succession` in [`lease.rs`](../crates/noxerve-replication/src/lease.rs). See [placement.md](placement.md#choosing-by-load).
 
 **Tests today.** `deterministic_and_distinct`, `removing_a_worker_only_moves_its_keys`, `needs_filter_nodes`, `weights_shift_load_proportionally` (unit tests, the last statistical).
 
@@ -543,13 +543,13 @@ Why this layout:
 
 #### Repair
 
-Each worker runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The tree is the fast path; gossip is the safety net.
+Each worker runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The caller calls its `tick` at a pace of its choosing, a tick carrying no value, and every wait is a count of those ticks; the defaults suit a tick every 25 ms. The tree is the fast path; gossip is the safety net.
 
 - **Push.** A worker that receives a message for the first time delivers it and forwards it to its children, however the message reached it, so a worker that was repaired repairs its subtree too.
-- **Gaps.** Sequence numbers are per sender. A worker that receives message 9 before message 8 waits briefly for the tree, then pulls 8 from its parent in 8's tree.
-- **Checks.** Shortly after delivering a message, a worker sends its digest (the highest sequence number it has delivered, per sender) to its children in that message's tree, and a little later to its grandchildren. A child that a lost copy missed learns of the message from its parent; a worker whose parent crashed learns of it from its grandparent. Either pulls it from whoever told it.
-- **Gossip.** For a few rounds after it last delivered something new, a worker also sends its digest to one random worker per round. This finds what both a parent and a grandparent missed, and the last message of a burst, which no gap reveals.
-- **Pulls.** A pull goes first to the worker that revealed the message, then to the parent in the tree, then to random workers, until a retry limit, after which the message is reported lost.
+- **Gaps.** Sequence numbers are per sender. A worker that receives message 9 before message 8 waits 3 ticks for the tree, then pulls 8 from its parent in 8's tree.
+- **Checks.** 3 ticks after delivering a message, a worker sends its digest (the highest sequence number it has delivered, per sender) to its children in that message's tree, and 6 ticks after, to its grandchildren. A child that a lost copy missed learns of the message from its parent; a worker whose parent crashed learns of it from its grandparent. Either pulls it from whoever told it.
+- **Gossip.** For 10 digests after it last delivered something new, a worker also sends its digest to one random worker every 4 ticks. This finds what both a parent and a grandparent missed, and the last message of a burst, which no gap reveals.
+- **Pulls.** A pull goes first to the worker that revealed the message, then to the parent in the tree, then to random workers. It moves on when the worker asked is reported unreachable or leaves the view, or after 5 ticks without an answer, at most 10 times, after which the message is reported lost.
 - **View changes.** When membership removes a worker, every worker recomputes trees on the new view, and a pull waiting on the removed worker is sent again at once, to the parent in the new tree.
 
 A parent crashes before forwarding; the grandparent's check repairs the subtree:
@@ -562,7 +562,7 @@ sequenceDiagram
     participant C as Children of X
     G->>P: data (sender S, seq 7)
     Note over P: crashes before forwarding
-    Note over G: two check delays later
+    Note over G: 6 ticks later
     G->>X: digest: S up to 7
     X->>G: pull S 7
     G->>X: data (S, 7)
@@ -575,25 +575,25 @@ Delivery is eventual and unordered: workers deliver a message at different times
 
 #### Measured
 
-A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs)) sends one broadcast to 1,000 workers. Each message takes 1 to 20 ms, and 5% of messages are lost. Each worker's uplink sends one message at a time: a copy of the 64 KiB payload takes 524 µs (1 Gbit/s), a control message 1 µs. 5% of the workers crash at random times in the first 40 ms of the broadcast. The same broadcast also goes out as direct sends (one copy from the sender to every worker), with the same repair. Medians over 20 seeds, with the range:
+A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs)) sends one broadcast to 1,000 workers. Each message takes 1 to 20 ms, and 5% of messages are lost. Each worker's uplink sends one message at a time: a copy of the 64 KiB payload takes 524 µs (1 Gbit/s), a control message 1 µs. 5% of the workers crash at random times in the first 40 ms of the broadcast. Each worker ticks its relay every 25 ms, at a phase of its own. The same broadcast also goes out as direct sends (one copy from the sender to every worker), with the same repair. Medians over 20 seeds, with the range:
 
 | | Tree, fan-out 8 | Direct sends |
 |---|---|---|
-| half of the live workers have it | 45 ms (39 to 104) | 241 ms (236 to 246) |
-| 90% have it | 116 ms (59 to 213) | 423 ms (415 to 438) |
-| 99% have it | 205 ms (147 to 379) | 537 ms (505 to 548) |
-| every live worker has it | 389 ms (260 to 639) | 642 ms (554 to 911) |
-| copies of the payload sent | 1,061 (1,040 to 1,116) | 1,378 (1,362 to 1,393) |
-| copies sent by the sender | 9 (8 to 17) | 1,028 (1,021 to 1,037) |
-| duplicate copies received | 11 (0 to 62) | 310 (300 to 328) |
-| pulls | 98 (66 to 205) | 401 (381 to 421) |
-| digests (checks and gossip) | 11,399 | 10,499 |
+| half of the live workers have it | 45 ms (37 to 54) | 235 ms (232 to 241) |
+| 90% have it | 130 ms (104 to 171) | 421 ms (404 to 430) |
+| 99% have it | 229 ms (198 to 367) | 532 ms (515 to 551) |
+| every live worker has it | 516 ms (379 to 686) | 656 ms (559 to 983) |
+| copies of the payload sent | 1,071 (1,050 to 1,112) | 1,395 (1,384 to 1,419) |
+| copies sent by the sender | 9 (8 to 14) | 1,025 (1,021 to 1,039) |
+| duplicate copies received | 19 (8 to 53) | 334 (315 to 350) |
+| pulls | 121 (80 to 173) | 419 (404 to 438) |
+| digests (checks and gossip) | 11,386 | 10,499 |
 
-Every live worker received the message in every run. Without loss or crashes, the tree reaches all 1,000 workers in 65 ms with exactly 999 copies and no repair traffic; direct sends take 522 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the workers still waiting, and 387 of them pull their copy from workers that already have it. Along the tree, the sender sends 8 copies instead of 999, and no worker sends more than 8 per message plus the pulls it answers.
+Every live worker received the message in every run. Without loss or crashes, the tree reaches all 1,000 workers in 64 ms with exactly 999 copies and no repair traffic; direct sends take 531 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the workers still waiting, and 419 of them pull their copy from workers that already have it. Along the tree, the sender sends 8 copies instead of 999, and no worker sends more than 8 per message plus the pulls it answers.
 
-The cost of the safety net is control messages: about 11 digests per worker per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of rounds after the last new delivery, at one digest per round whatever the message rate; checks cost about two digests per worker per message, merged per recipient while they wait. The tail ("every live worker") is set by gossip, which repairs the workers that both their parent and grandparent failed to reach.
+The cost of the safety net is control messages: about 11 digests per worker per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of digests after the last new delivery, at one digest every 4 ticks whatever the message rate; checks cost about two digests per worker per message, merged per recipient while they wait. The tail ("every live worker") is set by gossip, which repairs the workers that both their parent and grandparent failed to reach.
 
-`noxerve-sim` runs the same broadcast with 1,000 workers on every change and 5,000 nightly (seed 1); membership drops the crashed workers 25 periods after they crash. It counts hops, copies, and relay rounds, the relay's digest interval of 100 ms, and it checks the tree's laws over 10,000 messages from random senders:
+`noxerve-sim` runs the same broadcast with 1,000 workers on every change and 5,000 nightly (seed 1); membership drops the crashed workers 25 membership rounds after they crash, and each worker ticks its relay every 25 ms. It counts hops, copies, and relay rounds, the relay's digest interval of 4 ticks (100 ms), and it checks the tree's laws over 10,000 messages from random senders:
 
 | | 1,000 workers | 5,000 workers | Limit |
 |---|---|---|---|
@@ -602,12 +602,12 @@ The cost of the safety net is control messages: about 11 digests per worker per 
 | copies forwarded per worker, busiest / idlest over the mean | 1.08 / 0.92 | 1.10 / 0.89 | 1.2 / 0.8 |
 | crossings between clusters beyond one per other cluster | 0 | 0 | 0 |
 | 5% loss, 5% crashed: live workers reached | 950 of 950 | 4,750 of 4,750 | all |
-| 99% have it, tree / direct sends | 1.58 / 5.30 rounds | 2.94 / 10.87 rounds | tree below direct |
-| every live worker has it, tree / direct sends | 2.24 / 6.61 rounds | 5.91 / 16.81 rounds | – |
-| copies of the payload per worker | 1.06 | 1.09 | 1.5 |
-| copies sent by the sender | 8 | 15 | 50 |
+| 99% have it, tree / direct sends | 2.23 / 5.28 rounds | 3.02 / 11.08 rounds | tree below direct |
+| every live worker has it, tree / direct sends | 5.55 / 6.66 rounds | 7.52 / 15.73 rounds | – |
+| copies of the payload per worker | 1.05 | 1.09 | 1.5 |
+| copies sent by the sender | 8 | 9 | 50 |
 | without faults: copies of the payload | 999 | 4,999 | one per worker |
-| without faults: every worker has it | 0.75 rounds | 0.83 rounds | – |
+| without faults: every worker has it | 0.72 rounds | 0.90 rounds | – |
 
 ### R7. Task groups (partly planned)
 
@@ -672,7 +672,7 @@ Combined with fencing ([R3](#r3-tag-order)): a sink refuses an epoch smaller tha
 3. **Ordered in real time.** An increment that completes before another starts returns a smaller epoch, with a smaller number: the counter is strictly monotone.
 4. **Reads see completed increments.** A read that starts after an increment completed returns that epoch or a larger one.
 5. **Quorum only.** Only a side of a partition that holds a quorum of the replicas completes an increment or a read. Epochs made on different sides at different times are still ordered, so a sink that took the larger refuses the smaller.
-6. **Recovery before answers.** A replica that restarts with its stored state goes on at once. One that lost its state answers nothing but `recovering` until it has read enough other replicas that every quorum includes one of them, and then holds every epoch completed before its recovery started. The replicas it read record the recovery and name it in their replies, so an operation drops an answer whose state was lost.
+6. **Recovery before answers.** A replica that restarts with its stored state goes on at once. One that lost its state answers nothing but `recovering` until it has read enough other replicas that every quorum includes one of them, and then holds every epoch completed before its recovery started. It holds that epoch as adopted, not accepted, until it accepts one itself, and an operation does not count an adopted epoch toward a write quorum. The replicas it read record the recovery and name it in their replies, so an operation drops an answer whose state was lost.
 
 A compare-and-set swaps only when the counter holds the expected epoch, and at most one swaps from a given epoch; one that ends in a conflict may or may not take effect, as an increment would.
 
@@ -680,7 +680,7 @@ A compare-and-set swaps only when the counter holds the expected epoch, and at m
 
 **In NoXerve.** [`epoch.rs`](../crates/noxerve-replication/src/epoch.rs): `EpochReplica`, `EpochClient`, `EpochOp`, `Recovery`; the runtime library's use for registers is in [`replicas.rs`](../crates/noxerve-runtime/src/replicas.rs).
 
-**Tests today.** Unit tests in `epoch.rs`, among them `an_answer_lost_in_a_recovery_does_not_count` and `a_passed_round_does_not_swap`.
+**Tests today.** Unit tests in `epoch.rs`, among them `an_answer_lost_in_a_recovery_does_not_count`, `a_passed_round_does_not_swap` and `an_adopted_epoch_does_not_count_as_held`.
 
 **Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs), over seeded runs of three replicas and three clients that lose, duplicate and reorder messages, with restarts that keep or lose state, and partitions: `epoch_replicas_are_monotone` (1), `epoch_increments_are_unique` (2), `epoch_increments_are_ordered_in_real_time` (3), `epoch_reads_see_completed_increments` (4, with the compare-and-set's rules), `epoch_needs_a_quorum` (5), `epoch_recovery_reads_a_quorum_first` (6). `epoch_runs_cover_recovery_and_compare_and_set` checks that the runs reach recoveries, swaps and mismatches.
 
@@ -737,9 +737,10 @@ The tests follow the tiers.
 
 - **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists its law tests; they are in `tests/laws.rs` in the replication, placement and membership crates. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
 - **Runtime primitives also get deterministic simulations** under reordering, duplication, loss, crashes and clock drift. They exist today for membership, `register`, `lease`, the epoch counter, `blob` and the fan-out tree (see [replication.md](replication.md#how-it-is-tested)).
-- **The epoch counter is model checked.** The `noxerve-check` crate runs three real epoch counter replicas and two clients with Stateright, with lost requests and replies, duplicates, restarts that keep the stored state, and a replica that loses its state and recovers. It checks the counter's laws on the history of every run, that no replica's ballot goes down, that a replica without its state answers nothing, and that a recovered replica holds every completed epoch. Every order of every request is explored for an increment against a read and a compare-and-set against a read (about 50,000 states each), and longer runs of five operations with three faults are explored by random walks (5 million states). A nightly run explores every order for an increment against a read with one fault, and a compare-and-set against an increment (about 5 million states each), and 300 million states of random walks. Two planted bugs are found: an operation that counts an answer whose state a recovery lost, and a replica that answers from nothing after losing its state.
+- **The epoch counter is model checked.** The `noxerve-check` crate runs three real epoch counter replicas and two or three clients with Stateright, with lost requests and replies, duplicates, restarts that keep the stored state, and a replica that loses its state and recovers. It checks the counter's laws on the history of every run, that no replica's ballot goes down, that a replica without its state answers nothing, and that a recovered replica holds every completed epoch. Every order of every request is explored for an increment against a read and a compare-and-set against a read (about 50,000 states each), and longer runs are explored by random walks (5 million states each): five operations of two clients with three faults, and two compare-and-sets racing three reads of a third client while replicas lose their state twice. A nightly run explores every order for an increment against a read with one fault, and a compare-and-set against an increment (about 5 million states each), and 300 million states of random walks. Two planted bugs are found: an operation that counts an answer whose state a recovery lost, and a replica that answers from nothing after losing its state. A third, an operation that counts an epoch a replica adopted in a recovery as held, breaks the laws on a fixed history of the model, and the random walks over three clients find it.
 - **The `lease` runtime primitive is model checked.** The `noxerve-check` crate explores every schedule of the real lease voters and candidates with Stateright, within bounds: 3 voters, 2 candidates and a few ticks of true time, which no worker can read. Each worker's clock runs fast or slow within the drift that the lease's margin covers. A shared budget of faults is spent on lost, duplicated and delayed messages, late timers, and a voter that crashes and restarts from what it stored. The model checks that no two holders overlap in true time, that tokens grow from tenure to tenure, and that the sink fence never takes an older token after a newer one. Once the faults stop, it also checks that some candidate comes to hold the lease, and that a holder who keeps renewing keeps it. Every change checks a budget of 3 faults (about 1 million states); a nightly run checks 4 (about 6 million).
 - **The `lease`, `register` and epoch counter runtime primitives run together on a seeded simulation bus.** One seed drives real lease voters and candidates and real `register` replicas and clients through loss, duplication, reordering, delays, partitions in one or both directions, paused workers, crashes with restarts from stored state, and clocks that drift and take a new rate at every restart. After the fault phase, a majority of the servers heal, and the run must then make progress: a holder within 5 s; no holder stopped by a refusal while its majority grants, and none that runs out of time once the restarted voters answer again; and every register operation complete. Every run checks the lease's safety, measures the share of time the lease is held, and checks the register's history for linearizability. A seed gives the same event log, byte for byte, every time. The bus also checks that no register tag is ever stored with two values. Its clients also read, increment and compare-and-set an epoch counter on the servers, some of which lose their counter state in a crash and recover; every run checks the counter's laws on its history and that every recovery holds every epoch completed before it, and once healed, every counter operation must complete. Every change runs 64 fixed seeds and every seed that once failed; a nightly run sweeps 200,000 new seeds.
+- **The challenge suite composes them end to end.** [`examples/challenges`](../examples/challenges/README.md) solves fifteen classic distributed-systems problems with the runtime library alone, among them leader election, a replicated key-value store, counters, unique ids, scatter-gather, a barrier and a saga. Its workers run in one process behind a proxy that partitions them, severs their links and slows their traffic, and they crash and restart with or without their data. The tests check what the workers decide, never how long anything took, and histories of `register` operations are checked for linearizability.
 - **Service primitives get refusal tests and simulations** (planned): tests that the SDK and `cargo noxerve pack` refuse code that relies on a law it was not given, and simulations of services under every arrival order of small gathers, duplicated delivery of idempotent calls, a crash at every await point, forced second copies, and deadlines. See [primitives.md](primitives.md#declaring-laws).
 - **The checks are themselves checked** (planned): a combiner declared commutative that is not, and an increment declared idempotent, must each be caught, the first by a law test and the second by a simulation within a fixed number of seeds.
 

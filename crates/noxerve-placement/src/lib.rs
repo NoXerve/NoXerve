@@ -1,6 +1,6 @@
 //! Deterministic, coordinator-free placement.
 //!
-//! Every worker that holds the same [`ClusterSalt`] and the same [`View`]
+//! Every worker that holds the same [`GroupSalt`] and the same [`View`]
 //! computes the same answer to "which workers are responsible for this key?"
 //! without sending a single message.
 //!
@@ -9,10 +9,10 @@
 //! loses, and the result never contains duplicates.
 //!
 //! Nodes differ: some have a GPU, more memory or a disk, and they sit at
-//! different sites. [`place_on`] first keeps the nodes whose [`Profile`]
+//! different clusters. [`place_on`] first keeps the nodes whose [`Profile`]
 //! meets the [`Needs`], then ranks them by *weighted* rendezvous hashing, so
 //! a node with weight 2 wins about twice as many keys as one with weight 1.
-//! [`prefer_site`] moves same-site nodes to the front of a ranking.
+//! [`prefer_cluster`] moves same-cluster nodes to the front of a ranking.
 //!
 //! The [`fanout`] module computes broadcast trees the same way: every member
 //! derives the same tree for a message from the view, the sender and a
@@ -31,6 +31,7 @@
 //! master group: every worker computes every answer itself.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod balance;
 pub mod fanout;
@@ -38,14 +39,17 @@ pub mod fanout;
 /// Identifies a worker: derived from its peer ID, unique across a deployment.
 pub type WorkerId = u64;
 
-/// A group's placement salt, shared by every member.
+/// A group's placement salt, shared by every worker of the group.
 ///
 /// Two groups with different salts place the same keys differently. It is
 /// not a security boundary.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ClusterSalt([u8; 32]);
+pub struct GroupSalt([u8; 32]);
 
-impl ClusterSalt {
+/// The same type as [`GroupSalt`], under the name the lease code still uses.
+pub type ClusterSalt = GroupSalt;
+
+impl GroupSalt {
     /// Derives a salt from arbitrary seed material.
     pub fn derive(seed_material: &[u8]) -> Self {
         Self(blake3::derive_key(
@@ -70,7 +74,7 @@ impl ClusterSalt {
     }
 }
 
-impl std::fmt::Debug for ClusterSalt {
+impl std::fmt::Debug for GroupSalt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClusterSalt(..)")
     }
@@ -116,13 +120,7 @@ impl View {
 ///
 /// `domain` separates independent uses (task placement, replica sets,
 /// variable homes...) so they do not all land on the same workers.
-pub fn place(
-    salt: &ClusterSalt,
-    view: &View,
-    domain: &[u8],
-    key: &[u8],
-    k: usize,
-) -> Vec<WorkerId> {
+pub fn place(salt: &GroupSalt, view: &View, domain: &[u8], key: &[u8], k: usize) -> Vec<WorkerId> {
     let mut scored: Vec<([u8; 32], WorkerId)> = view
         .members
         .iter()
@@ -139,9 +137,9 @@ pub struct Profile {
     /// Relative capacity; a node with weight 2 wins about twice as many keys
     /// as a node with weight 1. Weight 0 means the node takes no placed work.
     pub weight: u32,
-    /// Where the node is (a home, a rack, a region). Used for preference,
+    /// The cluster the node belongs to (a home, a rack, a building). Used for preference,
     /// never for correctness.
-    pub site: Option<String>,
+    pub cluster: Option<String>,
     /// Features the node has, such as `gpu` or `always-on`.
     pub features: std::collections::BTreeSet<String>,
     /// Amounts the node has, such as `ram-mb` or `vram-mb`.
@@ -180,7 +178,7 @@ impl Needs {
 /// ranked by its best entry among those that meet `needs`, and returned
 /// once.
 pub fn place_on<'a>(
-    salt: &ClusterSalt,
+    salt: &GroupSalt,
     nodes: impl IntoIterator<Item = (WorkerId, &'a Profile)>,
     needs: &Needs,
     domain: &[u8],
@@ -206,16 +204,16 @@ pub fn place_on<'a>(
         .collect()
 }
 
-/// Moves the nodes at `site` to the front of `ranked`, keeping the order
-/// within each part. `site_of` tells where each node is.
-pub fn prefer_site(
+/// Moves the nodes at `cluster` to the front of `ranked`, keeping the order
+/// within each part. `cluster_of` tells where each node is.
+pub fn prefer_cluster(
     ranked: Vec<WorkerId>,
-    site: &str,
-    site_of: impl Fn(WorkerId) -> Option<String>,
+    cluster: &str,
+    cluster_of: impl Fn(WorkerId) -> Option<String>,
 ) -> Vec<WorkerId> {
     let (mut near, far): (Vec<_>, Vec<_>) = ranked
         .into_iter()
-        .partition(|&w| site_of(w).as_deref() == Some(site));
+        .partition(|&w| cluster_of(w).as_deref() == Some(cluster));
     near.extend(far);
     near
 }
@@ -252,8 +250,8 @@ fn neg_log2_fixed(h: u64) -> u64 {
 mod tests {
     use super::*;
 
-    fn salt() -> ClusterSalt {
-        ClusterSalt::derive(b"test deployment")
+    fn salt() -> GroupSalt {
+        GroupSalt::derive(b"test deployment")
     }
 
     #[test]
@@ -301,10 +299,10 @@ mod tests {
         }
     }
 
-    fn profile(weight: u32, features: &[&str], ram: u64, site: &str) -> Profile {
+    fn profile(weight: u32, features: &[&str], ram: u64, cluster: &str) -> Profile {
         Profile {
             weight,
-            site: Some(site.into()),
+            cluster: Some(cluster.into()),
             features: features.iter().map(|f| f.to_string()).collect(),
             amounts: [("ram-mb".to_string(), ram)].into(),
         }
@@ -374,11 +372,11 @@ mod tests {
     }
 
     #[test]
-    fn same_site_first_keeps_order() {
-        let site =
+    fn same_cluster_first_keeps_order() {
+        let cluster =
             |w: WorkerId| Some(if w.is_multiple_of(2) { "home" } else { "cloud" }.to_string());
         assert_eq!(
-            prefer_site(vec![5, 2, 7, 4], "home", site),
+            prefer_cluster(vec![5, 2, 7, 4], "home", cluster),
             vec![2, 4, 5, 7]
         );
     }

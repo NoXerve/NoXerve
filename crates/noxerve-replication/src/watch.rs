@@ -302,10 +302,221 @@ impl LogWatch {
     }
 }
 
+/// What a watcher knows of a member when it keeps or picks the replica
+/// that serves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer {
+    /// Not in the view: left, dead, or never there.
+    Gone,
+    /// In the view, and suspected.
+    Suspect,
+    /// In the view, with the latest heartbeat heard from it, if any.
+    Alive(Option<u64>),
+}
+
+/// Limits of a [`Follow`], in counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowConfig {
+    /// Resyncs in a row without an answer before the watcher leaves the
+    /// serving replica.
+    pub silent_resyncs: u32,
+    /// A replica left for silence is avoided until its heartbeat advanced
+    /// this much, or the view changed.
+    pub shun_beats: u64,
+}
+
+impl Default for FollowConfig {
+    /// Three silent resyncs, and 30 heartbeats of the replica left.
+    fn default() -> Self {
+        Self {
+            silent_resyncs: 3,
+            shun_beats: 30,
+        }
+    }
+}
+
+/// Which replica serves a watch: kept while it is in the view, not
+/// suspected and answering, and moved to the next one otherwise. Nothing
+/// here reads a clock: the watcher calls [`resync`](Self::resync) at a pace
+/// of its choosing, and every wait is a count of resyncs or of the
+/// replicas' own heartbeats.
+#[derive(Clone, Debug, Default)]
+pub struct Follow {
+    config: FollowConfig,
+    serving: Option<WorkerId>,
+    /// Resyncs sent to the serving replica since its last answer.
+    unanswered: u32,
+    /// Replicas left for silence, with their heartbeat at the time.
+    shunned: BTreeMap<WorkerId, Option<u64>>,
+}
+
+impl Follow {
+    /// A watch not served yet.
+    pub fn new(config: FollowConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    /// The replica that serves the watch, if any.
+    pub fn serving(&self) -> Option<WorkerId> {
+        self.serving
+    }
+
+    /// Whether `replica` is avoided now.
+    pub fn is_shunned(&self, replica: WorkerId) -> bool {
+        self.shunned.contains_key(&replica)
+    }
+
+    /// One resync: keeps the serving replica, or moves to another, and
+    /// returns the one to send the cursor to. `local` is the watcher's own
+    /// worker when it is in the replica set: it is always preferred, and
+    /// never left for silence. `ranked` is the replica set in order of
+    /// preference, then the other members. `peer` tells what the watcher
+    /// knows of a member.
+    pub fn resync(
+        &mut self,
+        local: Option<WorkerId>,
+        ranked: &[WorkerId],
+        peer: impl Fn(WorkerId) -> Peer,
+    ) -> Option<WorkerId> {
+        let beats = self.config.shun_beats;
+        // A replica left for silence is asked again once it showed life.
+        self.shunned.retain(|&w, at| match peer(w) {
+            Peer::Gone => false,
+            Peer::Suspect => true,
+            Peer::Alive(now) => now.unwrap_or(0) < at.unwrap_or(0).saturating_add(beats),
+        });
+        if let Some(s) = self.serving {
+            let silent = Some(s) != local && self.unanswered >= self.config.silent_resyncs;
+            if silent && let Peer::Alive(beat) = peer(s) {
+                self.shunned.insert(s, beat);
+            }
+            if silent || matches!(peer(s), Peer::Gone | Peer::Suspect) {
+                self.serving = None;
+            }
+        }
+        if self.serving.is_none() {
+            let live = |w: &WorkerId| matches!(peer(*w), Peer::Alive(_));
+            self.serving = local
+                .or_else(|| {
+                    ranked
+                        .iter()
+                        .copied()
+                        .find(|w| live(w) && !self.shunned.contains_key(w))
+                })
+                .or_else(|| ranked.iter().copied().find(live))
+                .or_else(|| ranked.first().copied());
+            self.unanswered = 0;
+        }
+        if self.serving.is_some() {
+            self.unanswered += 1;
+        }
+        self.serving
+    }
+
+    /// An answer from `from` arrived. Returns whether it is the serving
+    /// replica.
+    pub fn answered(&mut self, from: WorkerId) -> bool {
+        let serving = self.serving == Some(from);
+        if serving {
+            self.unanswered = 0;
+        }
+        serving
+    }
+
+    /// The watcher could not reach `replica`: its link closed or failed to
+    /// open. If it serves the watch, the next resync moves to another.
+    pub fn unreachable(&mut self, replica: WorkerId) {
+        if self.serving == Some(replica) {
+            self.serving = None;
+        }
+    }
+
+    /// The view changed: no replica is avoided any longer.
+    pub fn view_changed(&mut self) {
+        self.shunned.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::map::MapReplica;
+
+    fn peers(gone: &[WorkerId], suspect: &[WorkerId], beat: u64) -> impl Fn(WorkerId) -> Peer {
+        let (gone, suspect) = (gone.to_vec(), suspect.to_vec());
+        move |w| {
+            if gone.contains(&w) {
+                Peer::Gone
+            } else if suspect.contains(&w) {
+                Peer::Suspect
+            } else {
+                Peer::Alive(Some(beat))
+            }
+        }
+    }
+
+    #[test]
+    fn a_watch_stays_with_an_answering_replica() {
+        let mut f = Follow::new(FollowConfig::default());
+        for _ in 0..20 {
+            assert_eq!(f.resync(None, &[2, 3], peers(&[], &[], 5)), Some(2));
+            assert!(f.answered(2));
+        }
+        assert!(!f.answered(3), "not the serving replica");
+    }
+
+    #[test]
+    fn a_watch_leaves_a_silent_replica_after_its_resyncs() {
+        let mut f = Follow::new(FollowConfig::default());
+        for _ in 0..3 {
+            assert_eq!(f.resync(None, &[2, 3], peers(&[], &[], 5)), Some(2));
+        }
+        assert_eq!(f.resync(None, &[2, 3], peers(&[], &[], 5)), Some(3));
+        assert!(f.is_shunned(2));
+        // Avoided until 2 made progress of its own.
+        assert!(f.answered(3));
+        assert_eq!(f.resync(None, &[2, 3], peers(&[], &[], 34)), Some(3));
+        assert!(f.is_shunned(2));
+        assert_eq!(f.resync(None, &[2, 3], peers(&[], &[], 35)), Some(3));
+        assert!(!f.is_shunned(2), "its heartbeat advanced");
+        // Or until the view changed.
+        let mut g = Follow::new(FollowConfig::default());
+        for _ in 0..4 {
+            g.resync(None, &[2, 3], peers(&[], &[], 5));
+        }
+        assert!(g.is_shunned(2));
+        g.view_changed();
+        assert!(!g.is_shunned(2));
+    }
+
+    #[test]
+    fn a_watch_moves_at_once_from_a_suspected_gone_or_unreachable_replica() {
+        let mut f = Follow::new(FollowConfig::default());
+        assert_eq!(f.resync(None, &[2, 3, 4], peers(&[], &[], 1)), Some(2));
+        assert_eq!(f.resync(None, &[2, 3, 4], peers(&[], &[2], 1)), Some(3));
+        assert!(!f.is_shunned(2), "suspicion is membership's to judge");
+        assert_eq!(f.resync(None, &[2, 3, 4], peers(&[3], &[2], 1)), Some(4));
+        f.unreachable(4);
+        assert_eq!(f.resync(None, &[2, 3, 4], peers(&[3], &[], 1)), Some(2));
+    }
+
+    #[test]
+    fn a_local_replica_is_preferred_and_never_left_for_silence() {
+        let mut f = Follow::new(FollowConfig::default());
+        for _ in 0..10 {
+            assert_eq!(f.resync(Some(1), &[2, 3], peers(&[], &[], 1)), Some(1));
+        }
+        // With every replica shunned or suspected, it still picks one.
+        let mut g = Follow::new(FollowConfig::default());
+        for _ in 0..4 {
+            g.resync(None, &[2], peers(&[], &[], 1));
+        }
+        assert!(g.is_shunned(2));
+        assert_eq!(g.resync(None, &[2], peers(&[], &[], 1)), Some(2));
+    }
 
     #[test]
     fn a_map_watch_reports_puts_overwrites_and_removals_once() {

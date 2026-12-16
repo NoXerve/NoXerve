@@ -7,19 +7,26 @@
 //! declared dead while it is in fact running), which is what the tests and
 //! `noxerve-sim` check.
 //!
-//! Members can be placed in sites, with a separate latency between sites,
+//! The simulator plays the driver of each member: it ticks the member once
+//! per round of the member's own loop ([`NetConfig::round`], at a random
+//! phase, slower for a member given a slower pace), and it hands the member
+//! every message that arrived before a tick ahead of the tick. Virtual time
+//! exists only in the simulator: the state machines never see it.
+//!
+//! Members can be placed in clusters, with a separate latency between clusters,
 //! and individual members can be slowed down: they take longer to handle
-//! each message and stall from time to time (see [`Slowness`]). A member can
-//! also lose a share of the messages sent to it (ingress loss), and the
-//! whole network can be changed while the cluster runs, to slow it down
-//! uniformly.
+//! each message and stall from time to time (see [`Slowness`]), run their
+//! loop at a slower pace ([`Sim::set_pace`]), or pause ([`Sim::pause`]). A
+//! member can also lose a share of the messages sent to it (ingress loss),
+//! and the whole network can be changed while the cluster runs, to slow it
+//! down uniformly.
 
 use crate::{
-    Config, Event, Membership, Message, Meta, Outgoing, Rng, SITE_KEY, Status, decode, encode,
+    CLUSTER_KEY, Config, Event, Membership, Message, Meta, Outgoing, Rng, Status, decode, encode,
 };
 use noxerve_placement::WorkerId;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::time::Duration;
 
 /// The simulated network.
@@ -30,11 +37,11 @@ pub struct NetConfig {
     /// The longest one-way latency. Each message gets a uniform random
     /// latency in between, so messages can overtake each other.
     pub latency_max: Duration,
-    /// The shortest one-way latency between members of different sites
-    /// (both with a site).
-    pub site_latency_min: Duration,
-    /// The longest one-way latency between members of different sites.
-    pub site_latency_max: Duration,
+    /// The shortest one-way latency between members of different clusters
+    /// (both with a cluster).
+    pub cluster_latency_min: Duration,
+    /// The longest one-way latency between members of different clusters.
+    pub cluster_latency_max: Duration,
     /// The probability that a message is lost, from 0 to 1.
     pub loss: f64,
     /// How long a member takes to handle one message. Messages wait in
@@ -43,20 +50,26 @@ pub struct NetConfig {
     /// Whether to encode every message to bytes and decode it on arrival.
     /// Slower, but it tests the wire format and counts bytes.
     pub encode: bool,
+    /// How long one round of a member's loop lasts: the simulated driver
+    /// ticks each member once per round, at a phase of its own. Results
+    /// are reported in rounds; the round only relates them to the
+    /// latencies above.
+    pub round: Duration,
 }
 
 impl Default for NetConfig {
-    /// 1 to 10 ms latency, the same between sites, no loss, no handling
-    /// time, messages encoded.
+    /// 1 to 10 ms latency, the same between clusters, no loss, no handling
+    /// time, messages encoded, one round per second.
     fn default() -> Self {
         Self {
             latency_min: Duration::from_millis(1),
             latency_max: Duration::from_millis(10),
-            site_latency_min: Duration::from_millis(1),
-            site_latency_max: Duration::from_millis(10),
+            cluster_latency_min: Duration::from_millis(1),
+            cluster_latency_max: Duration::from_millis(10),
             loss: 0.0,
             handling: Duration::ZERO,
             encode: true,
+            round: Duration::from_secs(1),
         }
     }
 }
@@ -74,8 +87,9 @@ pub struct Slowness {
     pub stall_min: Duration,
     /// The longest stall. Each stall lasts a uniform random time in
     /// between. Half the stalls, at random, pause the whole process: its
-    /// timers fire late too. The others starve only its message handling,
-    /// so its timers fire on time while answers wait.
+    /// loop stops too. The others starve only its message handling; its
+    /// loop is due on time, but the driver hands over the messages that
+    /// wait before it ticks.
     pub stall_max: Duration,
 }
 
@@ -143,8 +157,8 @@ pub struct Stats {
     pub false_suspicions_of_slow: u64,
     /// The part of `false_deaths` about slowed-down members.
     pub false_deaths_of_slow: u64,
-    /// Messages sent between members of different sites.
-    pub cross_site_messages: u64,
+    /// Messages sent between members of different clusters.
+    pub cross_cluster_messages: u64,
     /// `false_suspicions`, by suspected member.
     pub false_suspicions_of: BTreeMap<WorkerId, u64>,
     /// `false_deaths`, by member declared dead.
@@ -168,13 +182,21 @@ struct Node {
     started: bool,
     isolated: bool,
     sent: u64,
+    /// The time of the next tick scheduled.
     tick_at: Option<Duration>,
-    site: Option<String>,
+    /// The length of its rounds.
+    round: Duration,
+    /// Paused until then: it handles nothing and does not tick.
+    paused_until: Duration,
+    cluster: Option<String>,
     slow: Option<Slow>,
     /// The share of the messages sent to it that are lost on the way in.
     ingress_loss: f64,
     /// When it is done with the messages it has already received.
     free_at: Duration,
+    /// Messages on their way to it or waiting in its queue: (when they
+    /// arrive, when it handles them), by delivery number.
+    inbox: BTreeMap<u64, (Duration, Duration)>,
 }
 
 enum Payload {
@@ -191,15 +213,31 @@ enum Action {
     },
 }
 
+impl Action {
+    /// At one instant, deliveries come before ticks.
+    fn order(&self) -> u8 {
+        match self {
+            Action::Deliver { .. } => 0,
+            Action::Tick(_) => 1,
+        }
+    }
+}
+
 struct Scheduled {
     at: Duration,
     seq: u64,
     action: Action,
 }
 
+impl Scheduled {
+    fn key(&self) -> (Duration, u8, u64) {
+        (self.at, self.action.order(), self.seq)
+    }
+}
+
 impl PartialEq for Scheduled {
     fn eq(&self, other: &Self) -> bool {
-        (self.at, self.seq) == (other.at, other.seq)
+        self.key() == other.key()
     }
 }
 impl Eq for Scheduled {}
@@ -210,7 +248,7 @@ impl PartialOrd for Scheduled {
 }
 impl Ord for Scheduled {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.at, self.seq).cmp(&(other.at, other.seq))
+        self.key().cmp(&other.key())
     }
 }
 
@@ -222,7 +260,7 @@ pub struct Sim {
     nodes: BTreeMap<WorkerId, Node>,
     gone: BTreeSet<WorkerId>,
     suspected: BTreeSet<(WorkerId, u64)>,
-    by_addr: HashMap<String, WorkerId>,
+    by_addr: BTreeMap<String, WorkerId>,
     queue: BinaryHeap<Reverse<Scheduled>>,
     seq: u64,
     stats: Stats,
@@ -239,7 +277,7 @@ impl Sim {
             nodes: BTreeMap::new(),
             gone: BTreeSet::new(),
             suspected: BTreeSet::new(),
-            by_addr: HashMap::new(),
+            by_addr: BTreeMap::new(),
             queue: BinaryHeap::new(),
             seq: 0,
             stats: Stats::default(),
@@ -257,17 +295,18 @@ impl Sim {
         self.add_with(id, config, Meta::new());
     }
 
-    /// Adds worker `id` on a node at `site`, not started yet.
-    pub fn add_in_site(&mut self, id: WorkerId, config: Config, site: &str) {
-        let meta = [(SITE_KEY.to_string(), site.to_string())].into();
+    /// Adds worker `id` on a node at `cluster`, not started yet.
+    pub fn add_in_cluster(&mut self, id: WorkerId, config: Config, cluster: &str) {
+        let meta = [(CLUSTER_KEY.to_string(), cluster.to_string())].into();
         self.add_with(id, config, meta);
     }
 
     fn add_with(&mut self, id: WorkerId, config: Config, meta: Meta) {
         let seed = self.rng.next_u64();
-        let site = meta.get(SITE_KEY).cloned();
+        let cluster = meta.get(CLUSTER_KEY).cloned();
         let m = Membership::new(id, Self::addr(id), meta, config, seed);
         self.by_addr.insert(m.addr().to_string(), id);
+        let round = self.net.round;
         self.nodes.insert(
             id,
             Node {
@@ -277,10 +316,13 @@ impl Sim {
                 isolated: false,
                 sent: 0,
                 tick_at: None,
-                site,
+                round,
+                paused_until: Duration::ZERO,
+                cluster,
                 slow: None,
                 ingress_loss: 0.0,
                 free_at: Duration::ZERO,
+                inbox: BTreeMap::new(),
             },
         );
     }
@@ -296,24 +338,57 @@ impl Sim {
         });
     }
 
+    /// Makes worker `id`'s loop run `factor` times slower (or faster,
+    /// below 1) than [`NetConfig::round`] from its next tick on.
+    pub fn set_pace(&mut self, id: WorkerId, factor: f64) {
+        let round = self.net.round.mul_f64(factor);
+        let node = self.nodes.get_mut(&id).expect("known worker");
+        node.round = round;
+    }
+
+    /// Pauses worker `id`'s whole process for `d`, as a stop signal or a
+    /// virtual machine migration would: it handles no message and runs no
+    /// round until then. Messages wait in its queue, and it handles them
+    /// before its next round.
+    pub fn pause(&mut self, id: WorkerId, d: Duration) {
+        let until = self.now + d;
+        let node = self.nodes.get_mut(&id).expect("known worker");
+        node.paused_until = node.paused_until.max(until);
+    }
+
+    /// The length of one round of the simulated drivers' loops.
+    pub fn round(&self) -> Duration {
+        self.net.round
+    }
+
+    /// `d` in rounds of [`NetConfig::round`].
+    pub fn rounds(&self, d: Duration) -> f64 {
+        d.as_secs_f64() / self.net.round.as_secs_f64()
+    }
+
     /// Whether worker `id` was slowed down.
     pub fn is_slow(&self, id: WorkerId) -> bool {
         self.nodes.get(&id).is_some_and(|n| n.slow.is_some())
     }
 
-    /// The site of worker `id`'s node.
-    pub fn site(&self, id: WorkerId) -> Option<&str> {
-        self.nodes.get(&id).and_then(|n| n.site.as_deref())
+    /// The cluster of worker `id`'s node.
+    pub fn cluster(&self, id: WorkerId) -> Option<&str> {
+        self.nodes.get(&id).and_then(|n| n.cluster.as_deref())
     }
 
     /// Starts worker `id` and joins it through `seeds` (none: it starts a
-    /// new cluster).
+    /// new cluster). Its loop runs its first round within one round, at a
+    /// random phase.
     pub fn start(&mut self, id: WorkerId, seeds: Vec<String>) {
+        let phase = self.rng.unit();
         let now = self.now;
         let node = self.nodes.get_mut(&id).expect("add the worker first");
         node.started = true;
-        let out = node.m.join(now, seeds);
-        self.handle(id, out, false);
+        let first = now + node.round.mul_f64(phase);
+        node.tick_at = Some(first);
+        let out = node.m.join(seeds);
+        self.schedule(first, Action::Tick(id));
+        self.handle(id, out);
     }
 
     /// Stops worker `id` abruptly: it sends and answers nothing more.
@@ -326,11 +401,10 @@ impl Sim {
 
     /// Makes worker `id` leave gracefully. It keeps answering probes.
     pub fn leave(&mut self, id: WorkerId) {
-        let now = self.now;
         let node = self.nodes.get_mut(&id).expect("known worker");
-        let out = node.m.leave(now);
+        let out = node.m.leave();
         self.gone.insert(id);
-        self.handle(id, out, false);
+        self.handle(id, out);
     }
 
     /// Cuts worker `id` off the network, or reconnects it. Unlike a crash,
@@ -424,17 +498,17 @@ impl Sim {
         })
     }
 
-    /// How long after `since` the last member of `victim`'s site, and the
-    /// last member of the other sites, dropped `victim` from its view (by a
+    /// How long after `since` the last member of `victim`'s cluster, and the
+    /// last member of the other clusters, dropped `victim` from its view (by a
     /// death verdict or a departure), from the records. Zero for a group
     /// with no such record.
     pub fn drop_times(&self, victim: WorkerId, since: Duration) -> (Duration, Duration) {
-        let site = self.site(victim);
+        let cluster = self.cluster(victim);
         let (mut inside, mut across) = (Duration::ZERO, Duration::ZERO);
         for r in &self.records {
             if r.at >= since && matches!(r.event, Event::Died(v) | Event::Left(v) if v == victim) {
                 let t = r.at - since;
-                if self.site(r.observer) == site {
+                if self.cluster(r.observer) == cluster {
                     inside = inside.max(t);
                 } else {
                     across = across.max(t);
@@ -481,30 +555,48 @@ impl Sim {
 
     fn process(&mut self, s: Scheduled) {
         let now = self.now;
+        let seq = s.seq;
         match s.action {
             Action::Tick(id) => {
                 let node = self.nodes.get_mut(&id).expect("known worker");
                 if !node.up || node.tick_at != Some(s.at) {
                     return;
                 }
-                // A paused process runs its timers when the pause ends,
-                // before the messages that queued up.
+                // A paused process runs its loop when the pause ends.
+                let mut ready = node.paused_until;
                 if let Some(slow) = &mut node.slow
                     && let Some(stall) = slow.at(now, now, &mut self.rng)
                     && stall.pause
                 {
-                    node.tick_at = Some(stall.end);
-                    self.schedule(stall.end, Action::Tick(id));
+                    ready = ready.max(stall.end);
+                }
+                // The driver hands over every message that arrived before
+                // the round first.
+                let waiting = node
+                    .inbox
+                    .values()
+                    .filter(|(arrival, _)| *arrival <= now)
+                    .map(|&(_, handled)| handled)
+                    .max();
+                if let Some(handled) = waiting {
+                    ready = ready.max(handled);
+                }
+                if ready > now {
+                    node.tick_at = Some(ready);
+                    self.schedule(ready, Action::Tick(id));
                     return;
                 }
-                node.tick_at = None;
-                let out = node.m.tick(now);
-                self.handle(id, out, true);
+                let next = now + node.round;
+                node.tick_at = Some(next);
+                let out = node.m.tick();
+                self.schedule(next, Action::Tick(id));
+                self.handle(id, out);
             }
             Action::Deliver { from, to, payload } => {
                 let Some(node) = self.nodes.get_mut(&to) else {
                     return;
                 };
+                node.inbox.remove(&seq);
                 if !node.up || !node.started || node.isolated {
                     self.stats.dropped += 1;
                     return;
@@ -513,22 +605,23 @@ impl Sim {
                     Payload::Message(m) => m,
                     Payload::Bytes(b) => decode(&b).expect("the simulator sends valid bytes"),
                 };
-                let out = node.m.receive(now, from, message);
-                self.handle(to, out, false);
+                let out = node.m.receive(from, message);
+                self.handle(to, out);
             }
         }
     }
 
-    fn schedule(&mut self, at: Duration, action: Action) {
+    fn schedule(&mut self, at: Duration, action: Action) -> u64 {
         self.seq += 1;
         self.queue.push(Reverse(Scheduled {
             at,
             seq: self.seq,
             action,
         }));
+        self.seq
     }
 
-    fn handle(&mut self, id: WorkerId, out: crate::Output, after_tick: bool) {
+    fn handle(&mut self, id: WorkerId, out: crate::Output) {
         for o in out.messages {
             self.send(id, o);
         }
@@ -559,20 +652,6 @@ impl Sim {
                 observer: id,
                 event,
             });
-        }
-        // Make sure the worker is ticked by its next deadline.
-        let now = self.now;
-        let node = self.nodes.get_mut(&id).expect("known worker");
-        if let Some(mut deadline) = node.m.next_deadline() {
-            if after_tick && deadline <= now {
-                // Never spin at one instant.
-                deadline = now + Duration::from_millis(1);
-            }
-            let deadline = deadline.max(now);
-            if node.tick_at.is_none_or(|t| deadline < t) {
-                node.tick_at = Some(deadline);
-                self.schedule(deadline, Action::Tick(id));
-            }
         }
     }
 
@@ -609,23 +688,27 @@ impl Sim {
         };
         let ingress = self.nodes.get(&to).map_or(0.0, |n| n.ingress_loss);
         let lost = lost || self.rng.chance(ingress);
-        let sites = (self.site(from), self.site(to));
-        let cross = matches!(sites, (Some(a), Some(b)) if a != b);
+        let clusters = (self.cluster(from), self.cluster(to));
+        let cross = matches!(clusters, (Some(a), Some(b)) if a != b);
         if cross {
-            self.stats.cross_site_messages += 1;
+            self.stats.cross_cluster_messages += 1;
         }
         if lost || isolated {
             self.stats.dropped += 1;
             return;
         }
         let (min, max) = if cross {
-            (self.net.site_latency_min, self.net.site_latency_max)
+            (self.net.cluster_latency_min, self.net.cluster_latency_max)
         } else {
             (self.net.latency_min, self.net.latency_max)
         };
         let latency = min + max.saturating_sub(min).mul_f64(self.rng.unit());
-        let at = self.handled_at(to, self.now + latency);
-        self.schedule(at, Action::Deliver { from, to, payload });
+        let arrival = self.now + latency;
+        let at = self.handled_at(to, arrival);
+        let seq = self.schedule(at, Action::Deliver { from, to, payload });
+        if let Some(node) = self.nodes.get_mut(&to) {
+            node.inbox.insert(seq, (arrival, at));
+        }
     }
 
     /// When worker `to` handles a message that arrives at `arrival`: after
@@ -637,10 +720,10 @@ impl Sim {
             return arrival;
         };
         let mut handling = self.net.handling;
-        if node.slow.is_none() && handling.is_zero() {
+        if node.slow.is_none() && handling.is_zero() && node.paused_until <= arrival {
             return arrival;
         }
-        let mut at = arrival.max(node.free_at);
+        let mut at = arrival.max(node.free_at).max(node.paused_until);
         if let Some(slow) = &mut node.slow {
             handling = handling.mul_f64(slow.spec.factor);
             if let Some(stall) = slow.at(now, at, &mut self.rng) {

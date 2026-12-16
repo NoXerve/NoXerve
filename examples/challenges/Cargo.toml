@@ -1,0 +1,18 @@
+[package]
+name = "noxerve-example-challenges"
+description = "Example: classic distributed-systems challenges solved with the NoXerve runtime library, and tested under crashes, partitions and lost links"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+noxerve-runtime.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }

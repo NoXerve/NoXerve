@@ -1673,6 +1673,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-example-challenges"
+version = "0.1.0-dev"
+dependencies = [
+ "noxerve-runtime",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "noxerve-example-host-wasm"
 version = "0.1.0-dev"
 dependencies = [
@@ -1720,6 +1729,7 @@ dependencies = [
  "noxerve-placement",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

@@ -1,33 +1,30 @@
-//! Three stress scenarios for failure detection, run against today's
-//! detector (SWIM with Lifeguard's local health, timeouts and suspicion
-//! confirmations: `Config::default()`). They are the baseline that a
-//! detector counting rounds instead of time must match or beat:
+//! Three stress scenarios for failure detection, with the default
+//! configuration (`Config::default()`):
 //!
 //! - **Starved observers.** One member in ten is starved of CPU: it takes
-//!   50 times as long to handle each message and stalls for 2 to 6 periods
-//!   about every 5 periods; half of the stalls pause the whole process.
-//!   Starved members miss answers that did arrive, and accuse healthy
-//!   members for it.
+//!   50 times as long to handle each message and stalls for 2 to 6 rounds
+//!   about every 5 rounds; half of the stalls pause the whole process.
+//!   Starved members are late to hear answers that did arrive.
 //! - **Lossy and flapping links.** One member in a hundred loses 80% of the
 //!   messages sent to it; another one in a hundred has a link that goes
-//!   down for 2 periods and up for 3, over and over. Both keep running, so
+//!   down for 2 rounds and up for 3, over and over. Both keep running, so
 //!   every verdict against them is false.
 //! - **A uniformly slowed cluster.** Every link and every member is slower
-//!   by the same factor (latency and handling time), while the timers stay
-//!   as configured.
+//!   by the same factor (latency and handling time), while each member's
+//!   loop keeps its pace.
 //!
 //! Each scenario starts a cluster of `--members` members, applies the
-//! stress, runs 100 periods, then crashes one healthy member while the
+//! stress, runs 100 rounds, then crashes one healthy member while the
 //! stress goes on. It reports the false-positive rate (wrong suspicions per
-//! member per period, and members wrongly declared dead), the detection
-//! latency in protocol periods (to the first suspicion, the first death
-//! verdict, and until every healthy member dropped the crashed one; the
-//! impaired members, which hear less, are reported apart), and
-//! dissemination (from the first verdict until every healthy member has
-//! it, and the messages each member sends per period).
+//! member per round, and members wrongly declared dead), the detection
+//! latency in rounds (to the first suspicion, the first death verdict, and
+//! until every healthy member dropped the crashed one; the impaired
+//! members, which hear less, are reported apart), and dissemination (from
+//! the first verdict until every healthy member has it, and the messages
+//! each member sends per round).
 
 use crate::Args;
-use crate::membership::{convergence_bound, join_all, periods};
+use crate::membership::{convergence_bound, join_all, round, rounds};
 use crate::report::{Limit, Report};
 use noxerve_membership::sim::{NetConfig, Sim, Slowness, Stats};
 use noxerve_membership::{Config, Event, Rng};
@@ -35,9 +32,9 @@ use noxerve_placement::WorkerId;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// Periods of stress before the crash.
+/// Rounds of stress before the crash.
 const STRESSED: u32 = 100;
-/// The longest wait for every member to drop the crashed one, in periods.
+/// The longest wait for every member to drop the crashed one, in rounds.
 const DETECT_LIMIT: u32 = 300;
 
 /// Which scenario.
@@ -70,7 +67,7 @@ fn base_net() -> NetConfig {
     }
 }
 
-/// A flapping member's link: down for `down` tenths of a period, up for
+/// A flapping member's link: down for `down` tenths of a round, up for
 /// `up`, starting at `phase` into the cycle.
 struct Flap {
     id: WorkerId,
@@ -80,18 +77,17 @@ struct Flap {
 const FLAP_DOWN: u32 = 20;
 const FLAP_UP: u32 = 30;
 
-/// Runs `sim` for `steps` tenths of a period, flapping the links in
+/// Runs `sim` for `steps` tenths of a round, flapping the links in
 /// `flaps`, and stops early once `done` holds (checked every tenth).
 /// Returns how many tenths passed when `done` first held.
 fn step(
     sim: &mut Sim,
-    config: &Config,
     flaps: &[Flap],
     tenth: &mut u32,
     steps: u32,
     mut done: impl FnMut(&Sim) -> bool,
 ) -> Option<u32> {
-    let slice = config.probe_interval / 10;
+    let slice = round() / 10;
     for i in 0..steps {
         if done(sim) {
             return Some(i);
@@ -139,15 +135,15 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     let s = stress.scenario();
     let n = args.members();
     let config = Config::default();
-    let period = config.probe_interval;
-    let p = |d: Duration| periods(d, &config);
+    let period = round();
+    let p = rounds;
     let bound = convergence_bound(n);
     let (mut sim, converged) = join_all(args.seed, n, &config, base_net(), |_| None, bound * 2);
     r.add(
         s,
-        format!("{n} members: views converge after the last join"),
+        format!("{n} workers: views converge after the last join"),
         p(converged.unwrap_or(period * (bound * 2 + 1))),
-        "periods",
+        "rounds",
         Limit::AtMost(bound as f64),
     );
 
@@ -194,8 +190,8 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
             sim.set_net(NetConfig {
                 latency_min: base.latency_min.mul_f64(f),
                 latency_max: base.latency_max.mul_f64(f),
-                site_latency_min: base.site_latency_min.mul_f64(f),
-                site_latency_max: base.site_latency_max.mul_f64(f),
+                cluster_latency_min: base.cluster_latency_min.mul_f64(f),
+                cluster_latency_max: base.cluster_latency_max.mul_f64(f),
                 handling: base.handling.mul_f64(f),
                 ..base
             });
@@ -205,14 +201,12 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
 
     let before = sim.stats().clone();
     let mut tenth = 0;
-    step(&mut sim, &config, &flaps, &mut tenth, STRESSED * 10, |_| {
-        false
-    });
+    step(&mut sim, &flaps, &mut tenth, STRESSED * 10, |_| false);
     let after = sim.stats().clone();
-    let member_periods = (n * u64::from(STRESSED)) as f64;
+    let member_rounds = (n * u64::from(STRESSED)) as f64;
     let rate = |set: &BTreeSet<WorkerId>, a: &Stats, b: &Stats| {
         (sum_of(&a.false_suspicions_of, set) - sum_of(&b.false_suspicions_of, set)) as f64
-            / member_periods
+            / member_rounds
     };
     let label = match stress {
         Stress::Starved => "starved",
@@ -221,21 +215,21 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     };
     r.add(
         s,
-        format!("{STRESSED} periods: wrong suspicions of healthy members per member per period"),
+        format!("{STRESSED} rounds: wrong suspicions of healthy workers per worker per round"),
         rate(&healthy, &after, &before),
         "",
         Limit::Report,
     );
     r.add(
         s,
-        "healthy members wrongly declared dead",
+        "healthy workers wrongly declared dead",
         distinct(&after.false_deaths_of, &before.false_deaths_of, &healthy) as f64,
         "",
         Limit::Report,
     );
     r.add(
         s,
-        "wrong death verdicts on healthy members (all observers)",
+        "wrong death verdicts on healthy workers (all observers)",
         (sum_of(&after.false_deaths_of, &healthy) - sum_of(&before.false_deaths_of, &healthy))
             as f64,
         "",
@@ -244,7 +238,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     if !impaired.is_empty() {
         r.add(
             s,
-            format!("wrong suspicions of {label} members per member per period"),
+            format!("wrong suspicions of {label} workers per worker per round"),
             rate(&impaired, &after, &before),
             "",
             Limit::Report,
@@ -252,7 +246,7 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
         r.add(
             s,
             format!(
-                "{label} members wrongly declared dead, of {}",
+                "{label} workers wrongly declared dead, of {}",
                 impaired.len()
             ),
             distinct(&after.false_deaths_of, &before.false_deaths_of, &impaired) as f64,
@@ -262,8 +256,8 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     }
     r.add(
         s,
-        "messages per member per period",
-        (after.messages - before.messages) as f64 / member_periods,
+        "messages per worker per round",
+        (after.messages - before.messages) as f64 / member_rounds,
         "",
         Limit::Report,
     );
@@ -278,19 +272,12 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
     let since = sim.now();
     sim.crash(victim);
     let mut healthy_done = None;
-    let done = step(
-        &mut sim,
-        &config,
-        &flaps,
-        &mut tenth,
-        DETECT_LIMIT * 10,
-        |sim| {
-            if healthy_done.is_none() && dropped_by(sim, &healthy, victim) {
-                healthy_done = Some(sim.now() - since);
-            }
-            sim.all_dropped(victim)
-        },
-    );
+    let done = step(&mut sim, &flaps, &mut tenth, DETECT_LIMIT * 10, |sim| {
+        if healthy_done.is_none() && dropped_by(sim, &healthy, victim) {
+            healthy_done = Some(sim.now() - since);
+        }
+        sim.all_dropped(victim)
+    });
     let first = |want: fn(&Event, WorkerId) -> bool| {
         sim.records()
             .iter()
@@ -307,41 +294,41 @@ pub fn run(args: &Args, r: &mut Report, stress: Stress) {
         s,
         "a crash: first suspected after",
         suspected.unwrap_or(missing),
-        "periods",
+        "rounds",
         Limit::Report,
     );
     r.add(
         s,
         "a crash: first declared dead after",
         died.unwrap_or(missing),
-        "periods",
+        "rounds",
         Limit::Report,
     );
     r.add(
         s,
-        "a crash: dropped by every healthy member after",
+        "a crash: dropped by every healthy worker after",
         healthy_done.unwrap_or(missing),
-        "periods",
+        "rounds",
         // Every scenario must still detect a crash.
         Limit::AtMost(f64::from(DETECT_LIMIT)),
     );
     if !impaired.is_empty() {
         r.add(
             s,
-            format!("a crash: dropped by every member, {label} ones included, after"),
+            format!("a crash: dropped by every worker, {label} ones included, after"),
             all.unwrap_or(missing),
-            "periods",
+            "rounds",
             Limit::Report,
         );
     }
     r.add(
         s,
-        "dissemination: from the first verdict to every healthy member",
+        "dissemination: from the first verdict to every healthy worker",
         match (healthy_done, died) {
             (Some(a), Some(d)) => (a - d).max(0.0),
             _ => missing,
         },
-        "periods",
+        "rounds",
         Limit::Report,
     );
 }

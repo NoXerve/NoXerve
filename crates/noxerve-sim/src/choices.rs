@@ -34,7 +34,7 @@ fn bounded_loads(args: &Args, r: &mut Report) {
         let k = zipf.draw(&mut rng);
         let ranked = place(&salt(), &view, b"sim/calls", &key(k), n);
         first[ranked[0] as usize] += 1;
-        let w = bounded(&ranked, |w| with[w as usize], bound).expect("a member");
+        let w = bounded(&ranked, |w| with[w as usize], bound).expect("a worker");
         with[w as usize] += 1;
         if w != ranked[0] {
             off += 1;
@@ -44,21 +44,21 @@ fn bounded_loads(args: &Args, r: &mut Report) {
     let busiest = |l: &[u64]| *l.iter().max().unwrap_or(&0) as f64 / mean;
     r.add(
         S,
-        format!("{calls} keyed calls on {n} members, Zipf keys: hottest key's share"),
+        format!("{calls} keyed calls on {n} workers, Zipf keys: hottest key's share"),
         zipf.share(0),
         "",
         Limit::Report,
     );
     r.add(
         S,
-        "busiest member / mean, first rank only",
+        "busiest worker / mean, first rank only",
         busiest(&first),
         "×",
         Limit::Report,
     );
     r.add(
         S,
-        "busiest member / mean, bounded loads",
+        "busiest worker / mean, bounded loads",
         busiest(&with),
         "×",
         // The law: never above ⌈c × mean⌉.
@@ -83,7 +83,7 @@ fn choices(args: &Args, r: &mut Report) {
     for _ in 0..calls {
         one[rng.index(n)] += 1;
         let w =
-            two_choices(&members, None, |w| two[w as usize] as f64, &mut rng).expect("a member");
+            two_choices(&members, None, |w| two[w as usize] as f64, &mut rng).expect("a worker");
         two[w as usize] += 1;
     }
     let mean = calls as f64 / n as f64;
@@ -94,7 +94,7 @@ fn choices(args: &Args, r: &mut Report) {
     let law = (n as f64).ln().ln() / 2f64.ln();
     r.add(
         S,
-        format!("{calls} calls on {n} members: busiest above the mean, one choice"),
+        format!("{calls} calls on {n} workers: busiest above the mean, one choice"),
         gap(&one),
         "calls",
         Limit::Report,

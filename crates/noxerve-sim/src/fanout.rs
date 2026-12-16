@@ -7,8 +7,10 @@
 //! message takes 1 to 20 ms, 5% are lost, each member's uplink sends one
 //! message at a time (a 64 KiB copy takes 524 µs, a control message 1 µs),
 //! and 5% of the members crash during the first 40 ms; membership removes
-//! them from the view 25 periods later. Times are reported in relay rounds
-//! (the relay's digest interval, 100 ms), and hops are counted by depth.
+//! them from the view 25 rounds of 1 s later. Each member ticks its relay
+//! every 25 ms, at a phase of its own, while the relay has anything to do.
+//! Times are reported in relay rounds (the relay's digest interval, 4 ticks
+//! or 100 ms), and hops are counted by depth.
 
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
@@ -26,64 +28,65 @@ pub fn run(args: &Args, r: &mut Report) {
     delivery(args, r);
 }
 
-/// Trees for many messages from random senders, without and with sites.
+/// Trees for many messages from random senders, without and with clusters.
 fn trees(args: &Args, r: &mut Report) {
     const S: &str = "fan-out tree";
     let n = args.members() as usize;
     let view = View::new(1, 0..n as WorkerId);
     let plan = FanoutPlan::new(&salt(), &view);
-    let sites = ["a", "b", "c"];
-    let site_of = |w: WorkerId| Some(sites[w as usize % 3].to_string());
-    let sited = FanoutPlan::with_sites(&salt(), &view, site_of);
+    let clusters = ["a", "b", "c"];
+    let cluster_of = |w: WorkerId| Some(clusters[w as usize % 3].to_string());
+    let clustered = FanoutPlan::with_clusters(&salt(), &view, cluster_of);
     let messages = 10_000u64;
     let mut rng = noxerve_placement::balance::Rng::new(args.seed);
     let mut forwarded = vec![0u64; n];
-    let (mut depth, mut sited_depth, mut extra_crossings) = (0, 0, 0u64);
+    let (mut depth, mut clustered_depth, mut extra_crossings) = (0, 0, 0u64);
     for seq in 0..messages {
         let sender = rng.index(n) as WorkerId;
         let tree = plan.tree(sender, &seq.to_be_bytes(), FANOUT);
         depth = depth.max(tree.depth());
         count_forwards(&tree, &mut forwarded);
-        let tree = sited.tree(sender, &seq.to_be_bytes(), FANOUT);
-        sited_depth = sited_depth.max(tree.depth());
-        extra_crossings += (tree.cross_site_edges() as u64).abs_diff(sites.len() as u64 - 1);
+        let tree = clustered.tree(sender, &seq.to_be_bytes(), FANOUT);
+        clustered_depth = clustered_depth.max(tree.depth());
+        extra_crossings += (tree.cross_cluster_edges() as u64).abs_diff(clusters.len() as u64 - 1);
     }
     let bound = FanoutTree::heap_depth(n, FANOUT);
-    let sited_bound = FanoutTree::depth_bound(sites.len(), n.div_ceil(sites.len()), FANOUT);
+    let clustered_bound =
+        FanoutTree::depth_bound(clusters.len(), n.div_ceil(clusters.len()), FANOUT);
     let mean = forwarded.iter().sum::<u64>() as f64 / n as f64;
     let max = *forwarded.iter().max().unwrap_or(&0) as f64 / mean;
     let min = *forwarded.iter().min().unwrap_or(&0) as f64 / mean;
     r.add(
         S,
-        format!("{messages} trees over {n} members, fan-out {FANOUT}: deepest"),
+        format!("{messages} trees over {n} workers, fan-out {FANOUT}: deepest"),
         depth as f64,
         "hops",
         Limit::AtMost(bound as f64),
     );
     r.add(
         S,
-        "copies forwarded: busiest member / mean",
+        "copies forwarded: busiest worker / mean",
         max,
         "×",
         Limit::AtMost(1.2),
     );
     r.add(
         S,
-        "copies forwarded: idlest member / mean",
+        "copies forwarded: idlest worker / mean",
         min,
         "×",
         Limit::AtLeast(0.8),
     );
     r.add(
         S,
-        "three sites: deepest",
-        sited_depth as f64,
+        "three clusters: deepest",
+        clustered_depth as f64,
         "hops",
-        Limit::AtMost(sited_bound as f64),
+        Limit::AtMost(clustered_bound as f64),
     );
     r.add(
         S,
-        "three sites: crossings beyond one per other site",
+        "three clusters: crossings beyond one per other cluster",
         extra_crossings as f64,
         "",
         Limit::AtMost(0.0),
@@ -99,21 +102,21 @@ fn count_forwards(tree: &FanoutTree, forwarded: &mut [u64]) {
 fn delivery(args: &Args, r: &mut Report) {
     const S: &str = "fan-out delivery";
     let n = args.members() as usize;
-    let round = RelayConfig::default().digest_interval.as_micros() as f64;
+    let round = (u64::from(RelayConfig::default().digest_ticks) * TICK_US) as f64;
     let rounds = |us: u64| us as f64 / round;
     let tree = deliver(args.seed, n, FANOUT, 0.05, 0.05);
     let direct = deliver(args.seed, n, n, 0.05, 0.05);
     let clean = deliver(args.seed, n, FANOUT, 0.0, 0.0);
     r.add(
         S,
-        format!("5% loss, 5% crash: live members reached, of {}", tree.live),
+        format!("5% loss, 5% crash: live workers reached, of {}", tree.live),
         tree.reached as f64,
         "",
         Limit::AtLeast(tree.live as f64),
     );
     r.add(
         S,
-        "half the live members have it after",
+        "half the live workers have it after",
         rounds(tree.p50_us),
         "rounds",
         Limit::Report,
@@ -127,7 +130,7 @@ fn delivery(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "every live member has it after",
+        "every live worker has it after",
         rounds(tree.all_live_us),
         "rounds",
         Limit::Report,
@@ -141,14 +144,14 @@ fn delivery(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "direct sends: every live member has it after",
+        "direct sends: every live worker has it after",
         rounds(direct.all_live_us),
         "rounds",
         Limit::Report,
     );
     r.add(
         S,
-        "copies of the payload per member",
+        "copies of the payload per worker",
         tree.data as f64 / n as f64,
         "",
         Limit::AtMost(1.5),
@@ -163,7 +166,7 @@ fn delivery(args: &Args, r: &mut Report) {
     r.add(S, "pulls", tree.pulls as f64, "", Limit::Report);
     r.add(
         S,
-        "digests per member",
+        "digests per worker",
         tree.digests as f64 / n as f64,
         "",
         Limit::Report,
@@ -177,7 +180,7 @@ fn delivery(args: &Args, r: &mut Report) {
     );
     r.add(
         S,
-        "no faults: every member has it after",
+        "no faults: every worker has it after",
         rounds(clean.all_live_us),
         "rounds",
         Limit::Report,
@@ -188,8 +191,10 @@ const DATA_TX_US: u64 = 524;
 const CONTROL_TX_US: u64 = 1;
 const LATENCY_US: (u64, u64) = (1_000, 20_000);
 const CRASH_WINDOW_US: u64 = 40_000;
-/// When membership drops the crashed members: 25 periods of 1 s.
+/// When membership drops the crashed members: 25 rounds of 1 s.
 const DETECTION_US: u64 = 25_000_000;
+/// The pace of every member's relay loop.
+const TICK_US: u64 = 25_000;
 const LIMIT_US: u64 = 120_000_000;
 const SENDER: WorkerId = 0;
 
@@ -248,6 +253,8 @@ struct Net {
     alive: Vec<bool>,
     uplink_free: Vec<u64>,
     tick_at: Vec<Option<u64>>,
+    /// Each member's ticks come at this offset into every `TICK_US`.
+    phase: Vec<u64>,
     delivered_at: Vec<Option<u64>>,
     rng: noxerve_membership::Rng,
     loss: f64,
@@ -262,10 +269,6 @@ impl Net {
             order: self.order,
             event,
         }));
-    }
-
-    fn now(&self) -> std::time::Duration {
-        std::time::Duration::from_micros(self.now)
     }
 
     fn handle(&mut self, who: WorkerId, outputs: Vec<Output>) {
@@ -311,12 +314,16 @@ impl Net {
                 }
             }
         }
-        if let Some(due) = self.relays[i].next_deadline() {
-            let due = (due.as_micros() as u64).max(self.now);
-            if self.tick_at[i].is_none_or(|t| due < t) {
-                self.tick_at[i] = Some(due);
-                self.push(due, Event::Tick(who));
-            }
+        // A relay with nothing to do needs no tick until its next input.
+        if self.tick_at[i].is_none() && !self.relays[i].is_idle() {
+            let phase = self.phase[i];
+            let next = if self.now < phase {
+                phase
+            } else {
+                phase + ((self.now - phase) / TICK_US + 1) * TICK_US
+            };
+            self.tick_at[i] = Some(next);
+            self.push(next, Event::Tick(who));
         }
     }
 }
@@ -342,12 +349,14 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
         alive: vec![true; n],
         uplink_free: vec![0; n],
         tick_at: vec![None; n],
+        phase: Vec::new(),
         delivered_at: vec![None; n],
         rng: noxerve_membership::Rng::new(seed),
         loss,
         out: Delivery::default(),
     };
 
+    net.phase = (0..n).map(|_| net.rng.below(TICK_US)).collect();
     // The members that crash, never the sender.
     let count = (n as f64 * crashes).round() as usize;
     let mut victims = std::collections::BTreeSet::new();
@@ -365,8 +374,7 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
     }
 
     let payload: Payload = Arc::from(&b"payload"[..]);
-    let now = net.now();
-    let (_, out) = net.relays[SENDER as usize].broadcast(now, payload);
+    let (_, out) = net.relays[SENDER as usize].broadcast(payload);
     net.handle(SENDER, out);
 
     while let Some(Reverse(Scheduled { at, event, .. })) = net.queue.pop() {
@@ -379,8 +387,7 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
                 if !net.alive[to as usize] {
                     continue;
                 }
-                let now = net.now();
-                let out = net.relays[to as usize].receive(now, from, message);
+                let out = net.relays[to as usize].receive(from, message);
                 net.handle(to, out);
             }
             Event::Tick(who) => {
@@ -389,16 +396,14 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
                     continue;
                 }
                 net.tick_at[i] = None;
-                let now = net.now();
-                let out = net.relays[i].tick(now);
+                let out = net.relays[i].tick();
                 net.handle(who, out);
             }
             Event::Crash(who) => net.alive[who as usize] = false,
             Event::View(plan) => {
                 for w in 0..n {
                     if net.alive[w] {
-                        let now = net.now();
-                        let out = net.relays[w].set_view(now, plan.clone());
+                        let out = net.relays[w].set_view(plan.clone());
                         net.handle(w as WorkerId, out);
                     }
                 }

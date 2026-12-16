@@ -1,0 +1,132 @@
+//! The two counters: the merge counter loses no increment and keeps
+//! counting on both sides of a partition; the linearizable counter never
+//! goes back and counts each increment that succeeded.
+#![cfg(unix)]
+
+use std::sync::Arc;
+
+use noxerve_example_challenges::cluster::{Cluster, eventually};
+use noxerve_example_challenges::counter::{self, CasCounter, MergeCounter, Outcome};
+
+const SERVICE: &str = "org.example.challenges.counter";
+
+async fn bump(counters: &[Option<MergeCounter>], i: usize, n: usize) {
+    let c = counters[i].as_ref().unwrap();
+    for _ in 0..n {
+        c.increment().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_merge_counter_counts_on_both_sides_of_a_partition() {
+    let mut c = Cluster::start(SERVICE, 3, false, |b, _| counter::declare(b)).await;
+    let mut counters: Vec<Option<MergeCounter>> = (0..3)
+        .map(|i| Some(MergeCounter::new(c.worker(i), 1).unwrap()))
+        .collect();
+    let mut total = 0i64;
+    for i in 0..3 {
+        bump(&counters, i, 10).await;
+        total += 10;
+    }
+    eventually("every worker reads 30", || {
+        counters.iter().flatten().all(|m| m.read() == total)
+    })
+    .await;
+
+    // Both sides keep counting while they cannot reach each other; each
+    // reads at least its own side's count.
+    c.net.partition(&[&[0], &[1, 2]]);
+    bump(&counters, 0, 7).await;
+    bump(&counters, 1, 5).await;
+    bump(&counters, 2, 5).await;
+    total += 17;
+    assert!(counters[0].as_ref().unwrap().read() >= 37);
+    c.net.heal();
+    c.until_views(&[0, 1, 2]).await;
+    eventually("every worker reads the total", || {
+        counters.iter().flatten().all(|m| m.read() == total)
+    })
+    .await;
+
+    // A worker restarts without its data: it counts under a new life, and
+    // the old life's count, kept by the others, still adds up.
+    c.crash(1).await;
+    counters[1] = None;
+    c.restart(1, false).await;
+    counters[1] = Some(MergeCounter::new(c.worker(1), 2).unwrap());
+    bump(&counters, 1, 3).await;
+    total += 3;
+    c.until_views(&[0, 1, 2]).await;
+    eventually("every worker reads the total after the restart", || {
+        counters.iter().flatten().all(|m| m.read() == total)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_linearizable_counter_counts_what_succeeded() {
+    let mut c = Cluster::start(SERVICE, 3, true, |b, _| counter::declare(b)).await;
+    let counters: Vec<Arc<CasCounter>> = (0..3)
+        .map(|i| Arc::new(CasCounter::new(c.worker(i)).unwrap()))
+        .collect();
+    let run = |n: usize| {
+        let tasks: Vec<_> = counters
+            .iter()
+            .cloned()
+            .map(|counter| {
+                tokio::spawn(async move {
+                    let mut outcomes = Vec::new();
+                    for _ in 0..n {
+                        outcomes.push(counter.increment().await);
+                    }
+                    outcomes
+                })
+            })
+            .collect();
+        async move {
+            let mut all = Vec::new();
+            for t in tasks {
+                all.extend(t.await.unwrap());
+            }
+            all
+        }
+    };
+    // Three workers increment at once, while links drop.
+    let racing = run(10);
+    c.net.sever();
+    let mut outcomes = racing.await;
+    // One crashes and comes back with its data; the others go on.
+    c.crash(2).await;
+    c.restart(2, true).await;
+    c.until_views(&[0, 1, 2]).await;
+    let fresh = Arc::new(CasCounter::new(c.worker(2)).unwrap());
+    for _ in 0..5 {
+        outcomes.push(fresh.increment().await);
+    }
+
+    let done: Vec<i64> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            Ok(Outcome::Done(from)) => Some(*from),
+            _ => None,
+        })
+        .collect();
+    let unknown = outcomes.len() - done.len();
+    // Each success moved the counter from a value no other success did.
+    let mut froms = done.clone();
+    froms.sort_unstable();
+    froms.dedup();
+    assert_eq!(froms.len(), done.len(), "two increments from one value");
+    let value = counters[0].read().await.unwrap();
+    assert!(
+        value >= done.len() as i64 && value <= (done.len() + unknown) as i64,
+        "value {value}, {} done, {unknown} unknown",
+        done.len()
+    );
+    // Without contention, every increment is decided.
+    let calm = &outcomes[outcomes.len() - 5..];
+    assert!(
+        calm.iter().all(|o| matches!(o, Ok(Outcome::Done(_)))),
+        "{calm:?}"
+    );
+}

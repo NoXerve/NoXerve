@@ -151,6 +151,8 @@ struct DurableRegister {
 struct DurableCounter {
     epoch: EpochValue,
     accepted: EpochValue,
+    #[serde(default)]
+    adopted: bool,
     promised: EpochValue,
     #[serde(default)]
     recovered: Vec<Recovered>,
@@ -210,6 +212,7 @@ impl Replicas {
                 let counter = EpochDurable {
                     epoch: epoch_from_wire(d.counter.epoch),
                     accepted: epoch_from_wire(d.counter.accepted),
+                    adopted: d.counter.adopted,
                     promised: epoch_from_wire(d.counter.promised),
                     recovered: d
                         .counter
@@ -253,6 +256,7 @@ impl Replicas {
     /// watcher's `digest`. `None` if `name` is not a declared map.
     pub(crate) fn watch_open(
         &self,
+        mesh: &Mesh,
         from: WorkerId,
         id: u64,
         name: &str,
@@ -261,13 +265,13 @@ impl Replicas {
     ) -> Option<MapBatch> {
         let maps = self.maps.lock().expect("maps lock");
         let map = maps.get(name)?.map();
-        Some(self.watches.open(from, id, name, prefix, map, digest))
+        Some(self.watches.open(mesh, from, id, name, prefix, map, digest))
     }
 
     /// Passes `changed`, what strictly changed this worker's copy of the
     /// map `name`, on to the watches it serves.
     fn notify(&self, mesh: &Arc<Mesh>, name: &str, changed: &Delta) {
-        for (to, id, delta) in self.watches.changed(name, changed) {
+        for (to, id, delta) in self.watches.changed(mesh, name, changed) {
             if to == self.me {
                 self.watches.deliver(id, to, delta, false);
             } else {
@@ -640,6 +644,7 @@ impl Replicas {
             counter: DurableCounter {
                 epoch: epoch_to_wire(counter.epoch),
                 accepted: epoch_to_wire(counter.accepted),
+                adopted: counter.adopted,
                 promised: epoch_to_wire(counter.promised),
                 recovered: counter
                     .recovered
@@ -926,9 +931,14 @@ impl Replicas {
                 }
             }
             StateMessage::WatchOpen { id, prefix, digest } => {
-                if let Some(batch) =
-                    self.watch_open(link.worker, id, &name, &prefix, &digest_from_bytes(&digest))
-                {
+                if let Some(batch) = self.watch_open(
+                    mesh,
+                    link.worker,
+                    id,
+                    &name,
+                    &prefix,
+                    &digest_from_bytes(&digest),
+                ) {
                     answer(StateMessage::WatchBatch {
                         id,
                         entries: to_entries(&batch.delta),
@@ -1331,15 +1341,22 @@ pub(crate) fn epoch_reply_to_wire(r: epoch::EpochReply) -> wire::EpochReply {
             A::Query {
                 epoch,
                 accepted,
+                adopted,
                 promised,
             } => EpochAnswer::Query {
                 epoch: epoch_to_wire(epoch),
                 accepted: epoch_to_wire(accepted),
+                adopted,
                 promised: epoch_to_wire(promised),
             },
-            A::Promise { epoch, accepted } => EpochAnswer::Promise {
+            A::Promise {
+                epoch,
+                accepted,
+                adopted,
+            } => EpochAnswer::Promise {
                 epoch: epoch_to_wire(epoch),
                 accepted: epoch_to_wire(accepted),
+                adopted,
             },
             A::Rejected { above } => EpochAnswer::Rejected {
                 above: epoch_to_wire(above),
@@ -1364,15 +1381,22 @@ pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
             EpochAnswer::Query {
                 epoch,
                 accepted,
+                adopted,
                 promised,
             } => A::Query {
                 epoch: epoch_from_wire(epoch),
                 accepted: epoch_from_wire(accepted),
+                adopted,
                 promised: epoch_from_wire(promised),
             },
-            EpochAnswer::Promise { epoch, accepted } => A::Promise {
+            EpochAnswer::Promise {
+                epoch,
+                accepted,
+                adopted,
+            } => A::Promise {
                 epoch: epoch_from_wire(epoch),
                 accepted: epoch_from_wire(accepted),
+                adopted,
             },
             EpochAnswer::Rejected { above } => A::Rejected {
                 above: epoch_from_wire(above),

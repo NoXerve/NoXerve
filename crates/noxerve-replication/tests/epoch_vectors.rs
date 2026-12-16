@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use noxerve_replication::epoch::{Epoch, EpochAnswer, EpochReplica, EpochRequest};
+use noxerve_replication::epoch::{Epoch, EpochAnswer, EpochDurable, EpochReplica, EpochRequest};
 use noxerve_replication::register::RequestId;
 use serde_json::{Value as Json, json};
 
@@ -93,12 +93,18 @@ fn answer_json(a: EpochAnswer) -> Json {
         EpochAnswer::Query {
             epoch,
             accepted,
+            adopted,
             promised,
         } => json!({ "query": {
-            "epoch": epoch_json(epoch), "accepted": epoch_json(accepted), "promised": epoch_json(promised)
+            "epoch": epoch_json(epoch), "accepted": epoch_json(accepted),
+            "adopted": adopted, "promised": epoch_json(promised)
         } }),
-        EpochAnswer::Promise { epoch, accepted } => json!({ "promise": {
-            "epoch": epoch_json(epoch), "accepted": epoch_json(accepted)
+        EpochAnswer::Promise {
+            epoch,
+            accepted,
+            adopted,
+        } => json!({ "promise": {
+            "epoch": epoch_json(epoch), "accepted": epoch_json(accepted), "adopted": adopted
         } }),
         EpochAnswer::Rejected { above } => json!({ "rejected": { "above": epoch_json(above) } }),
         EpochAnswer::Stored => json!("stored"),
@@ -111,6 +117,9 @@ fn answer_json(a: EpochAnswer) -> Json {
 enum Start {
     Fresh,
     LostState,
+    /// It lost its state, and recovered what other replicas reported:
+    /// this epoch, accepted under this ballot, and this promise.
+    Recovered(Epoch, Epoch, Epoch),
 }
 
 fn cases() -> Vec<(&'static str, Start, Vec<Step>)> {
@@ -219,6 +228,24 @@ fn cases() -> Vec<(&'static str, Start, Vec<Step>)> {
             vec![s(e(1, 10, 1), e(1, 10, 1)), rec(3, 5), rec(3, 4), q(10)],
         ),
         (
+            "a recovered replica reports its epoch adopted until it accepts one",
+            Start::Recovered(e(1, 10, 1), e(1, 10, 1), e(2, 20, 1)),
+            vec![
+                q(30),
+                s(e(1, 10, 1), e(1, 10, 1)),
+                p(e(3, 20, 1)),
+                Step {
+                    from: 20,
+                    request: EpochRequest::Store {
+                        id: id(1),
+                        epoch: e(1, 10, 1),
+                        ballot: e(3, 20, 1),
+                    },
+                },
+                q(30),
+            ],
+        ),
+        (
             "a replica that lost its state answers only recovering",
             Start::LostState,
             vec![
@@ -235,6 +262,16 @@ fn run(start: Start, steps: &[Step]) -> Vec<Json> {
     let mut r = match start {
         Start::Fresh => EpochReplica::new(9),
         Start::LostState => EpochReplica::recovering(9),
+        Start::Recovered(epoch, accepted, promised) => {
+            let mut r = EpochReplica::recovering(9);
+            r.recover(&EpochDurable {
+                epoch,
+                accepted,
+                promised,
+                ..Default::default()
+            });
+            r
+        }
     };
     steps
         .iter()
@@ -254,10 +291,28 @@ fn run(start: Start, steps: &[Step]) -> Vec<Json> {
         .collect()
 }
 
-fn start_name(s: Start) -> &'static str {
+fn start_json(s: Start) -> Json {
     match s {
-        Start::Fresh => "fresh",
-        Start::LostState => "lost-state",
+        Start::Fresh => json!("fresh"),
+        Start::LostState => json!("lost-state"),
+        Start::Recovered(epoch, accepted, promised) => json!({ "recovered": {
+            "epoch": epoch_json(epoch), "accepted": epoch_json(accepted), "promised": epoch_json(promised)
+        } }),
+    }
+}
+
+fn start_of(j: &Json) -> Start {
+    match j.as_str() {
+        Some("fresh") => Start::Fresh,
+        Some("lost-state") => Start::LostState,
+        _ => {
+            let r = &j["recovered"];
+            Start::Recovered(
+                epoch_of(&r["epoch"]),
+                epoch_of(&r["accepted"]),
+                epoch_of(&r["promised"]),
+            )
+        }
     }
 }
 
@@ -290,10 +345,7 @@ fn replicas_answer_as_the_vectors_say() {
     let cases = vectors["replica"].as_array().expect("replica cases");
     assert!(!cases.is_empty());
     for case in cases {
-        let start = match case["start"].as_str().unwrap() {
-            "fresh" => Start::Fresh,
-            _ => Start::LostState,
-        };
+        let start = start_of(&case["start"]);
         let steps = case["steps"].as_array().unwrap();
         let requests: Vec<_> = steps.iter().map(|s| step_of(&s["step"])).collect();
         assert_eq!(&run(start, &requests), steps, "{}", case["name"]);
@@ -306,11 +358,11 @@ fn generate_vectors() {
     let replica: Vec<Json> = cases()
         .into_iter()
         .map(|(name, start, steps)| {
-            json!({ "name": name, "start": start_name(start), "steps": run(start, &steps) })
+            json!({ "name": name, "start": start_json(start), "steps": run(start, &steps) })
         })
         .collect();
     let vectors = json!({
-        "about": "Epoch counters (docs/protocol.md, section 7.8). `order` lists epochs [number, maker, incarnation] from smallest to largest. Each `replica` case starts a replica at incarnation 9, fresh or without its state, sends it requests in order, each from worker `from`, and lists the answer to each and the recoveries the reply names, as [worker, incarnation]. A `recover` request carries the recovering replica's incarnation. Request ids are left out: a reply carries its request's.",
+        "about": "Epoch counters (docs/protocol.md, section 7.8). `order` lists epochs [number, maker, incarnation] from smallest to largest. Each `replica` case starts a replica at incarnation 9, fresh, without its state, or recovered from the epoch, ballot and promise other replicas reported, sends it requests in order, each from worker `from`, and lists the answer to each (`adopted` says the replica took its epoch from others when it recovered, and has not accepted one since) and the recoveries the reply names, as [worker, incarnation]. A `recover` request carries the recovering replica's incarnation. Request ids are left out: a reply carries its request's.",
         "order": order(),
         "replica": replica,
     });

@@ -61,10 +61,10 @@ Some limits are not design choices:
 
 ## Membership without a coordinator
 
-Membership is **SWIM-style gossip** (Das, Gupta and Motivala, 2002), with Lifeguard's suspicion timeouts. The sans-IO state machine is built in `noxerve-membership`; wiring it to links is planned:
+Membership is **gossip with probes and suspicions**, counted in rounds and heartbeats, never in time. The sans-IO state machine is built in `noxerve-membership`, and the runtime library runs it over the links between workers:
 
-- Each worker probes a few random peers at a time. If a peer does not answer, it asks a few others to probe it indirectly.
-- A peer that still does not answer becomes **suspected**. Suspicion and confirmation are piggybacked on ordinary gossip messages. A suspected worker that is alive refutes the suspicion with a higher incarnation number.
+- Each worker probes one peer per round of its own loop. If the peer does not answer, it asks a few others to probe it indirectly.
+- A peer that stays silent while those others answer becomes **suspected**. Suspicion and confirmation are piggybacked on ordinary gossip messages, and a verdict waits for the progress of other workers, not for a clock. A suspected worker that is alive refutes the suspicion with a higher incarnation number.
 - A worker **joins through any reachable peer**, presenting an admission credential (see [security.md](security.md)). No peer is a designated entry point.
 - **Views carry epochs and digests.** Messages that depend on placement carry the sender's view epoch and digest, so two workers can tell when they disagree, and gossip brings the older one up to date.
 

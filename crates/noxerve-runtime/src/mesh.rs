@@ -75,6 +75,12 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// tolerates lost messages.
 const DIAL_BACKOFF: Duration = Duration::from_millis(500);
 
+/// The pace of the membership loop: one round per second. It paces this
+/// worker's own loop only. Every membership rule counts rounds and other
+/// members' heartbeats, so a worker whose loop runs late or stalls delays
+/// its own probes and accuses nobody for it.
+pub(crate) const ROUND: Duration = Duration::from_secs(1);
+
 /// The largest frame the mesh sends.
 const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
 
@@ -177,7 +183,6 @@ pub(crate) struct Mesh {
     listen: OnceLock<String>,
     view: RwLock<View>,
     membership: Mutex<Option<Membership>>,
-    wake: Notify,
     pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
     links: Mutex<HashMap<u64, Arc<Link>>>,
     dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -244,7 +249,6 @@ impl Mesh {
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
             membership: Mutex::new(None),
-            wake: Notify::new(),
             pool: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             dials: Mutex::new(HashMap::new()),
@@ -444,7 +448,7 @@ impl Mesh {
             let meta = mesh.meta();
             let out = {
                 let mut guard = mesh.membership.lock().expect("membership lock");
-                guard.as_mut().map(|m| m.set_meta(mesh.now(), meta))
+                guard.as_mut().map(|m| m.set_meta(meta))
             };
             if let Some(out) = out {
                 mesh.handle_output(out, None);
@@ -487,7 +491,7 @@ impl Mesh {
         let meta = self.meta();
         let out = {
             let mut guard = self.membership.lock().expect("membership lock");
-            guard.as_mut().map(|m| m.set_meta(self.now(), meta))
+            guard.as_mut().map(|m| m.set_meta(meta))
         };
         if let Some(out) = out {
             self.handle_output(out, None);
@@ -533,7 +537,7 @@ impl Mesh {
             MembershipConfig::default(),
             random_u64(),
         );
-        let out = membership.join(self.now(), join);
+        let out = membership.join(join);
         *self.view.write().expect("view lock") = membership.view();
         *self.membership.lock().expect("membership lock") = Some(membership);
         self.handle_output(out, None);
@@ -561,16 +565,20 @@ impl Mesh {
                 .expect("tasks lock")
                 .push(task.abort_handle());
         }
+        // The membership loop: one round per `ROUND`. The clock only paces
+        // it; each tick carries no value.
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut every = tokio::time::interval(ROUND);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                every.tick().await;
+                // Frames that arrived before the round go first: the link
+                // tasks that are ready run before the tick, so that a
+                // process that was paused hears the answers that waited.
+                tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
-                let wait = m.tick();
-                let wake = async { m.wake.notified().await };
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    () = wake => {}
-                }
+                m.tick();
             }
         });
         for lease in self.leases.values() {
@@ -606,21 +614,17 @@ impl Mesh {
         });
     }
 
-    /// Runs the membership timers; returns how long to sleep.
-    fn tick(self: &Arc<Self>) -> Duration {
-        let now = self.now();
-        let (out, next) = {
+    /// Runs one membership round.
+    fn tick(self: &Arc<Self>) {
+        let out = {
             let mut guard = self.membership.lock().expect("membership lock");
             let Some(m) = guard.as_mut() else {
-                return Duration::from_millis(100);
+                return;
             };
-            let out = m.tick(now);
-            (out, m.next_deadline())
+            m.tick()
         };
         self.handle_output(out, None);
         self.refresh_via();
-        let wait = next.map_or(Duration::from_millis(250), |d| d.saturating_sub(now));
-        wait.clamp(Duration::from_millis(5), Duration::from_millis(250))
     }
 
     /// Leaves the group, tells a few members, stops listening and closes
@@ -634,7 +638,7 @@ impl Mesh {
         }
         let out = {
             let mut guard = self.membership.lock().expect("membership lock");
-            guard.as_mut().map(|m| m.leave(self.now()))
+            guard.as_mut().map(|m| m.leave())
         };
         if let Some(out) = out {
             self.handle_output(out, None);
@@ -953,10 +957,24 @@ impl Mesh {
                     }
                     let mesh = self.clone();
                     tokio::spawn(async move {
-                        if let Ok(link) = mesh.dial(&addr).await
-                            && to.is_none_or(|id| id == link.worker)
-                        {
-                            let _ = link.post(&frame);
+                        match mesh.dial(&addr).await {
+                            Ok(link) if to.is_none_or(|id| id == link.worker) => {
+                                let _ = link.post(&frame);
+                            }
+                            Ok(_) => {}
+                            // A join request that could not go out: the
+                            // join tries the next address at once.
+                            Err(_) if to.is_none() => {
+                                let out = {
+                                    let mut guard =
+                                        mesh.membership.lock().expect("membership lock");
+                                    guard.as_mut().map(|m| m.unreachable(&addr))
+                                };
+                                if let Some(out) = out {
+                                    mesh.handle_output(out, None);
+                                }
+                            }
+                            Err(_) => {}
                         }
                     });
                 }
@@ -1062,12 +1080,11 @@ impl Mesh {
                 let out = {
                     let mut guard = self.membership.lock().expect("membership lock");
                     match guard.as_mut() {
-                        Some(m) => m.receive(self.now(), link.worker, message),
+                        Some(m) => m.receive(link.worker, message),
                         None => return,
                     }
                 };
                 self.handle_output(out, Some(link));
-                self.wake.notify_one();
             }
             Frame::Call(mut call) => {
                 // In the order the calls came: a credential presented with
@@ -1766,6 +1783,26 @@ impl Mesh {
         });
     }
 
+    /// Sends a state frame to worker `to`, and calls `failed` when no link
+    /// takes it.
+    pub(crate) fn send_state_or(
+        self: &Arc<Self>,
+        to: WorkerId,
+        frame: StateFrame,
+        failed: Box<dyn FnOnce() + Send>,
+    ) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            let posted = match mesh.member_link(to).await {
+                Ok(link) => link.post(&Frame::State(frame)).is_ok(),
+                Err(_) => false,
+            };
+            if !posted {
+                failed();
+            }
+        });
+    }
+
     /// Sends a lease frame to worker `to` of this service.
     pub(crate) fn send_lease(self: &Arc<Self>, to: WorkerId, frame: LeaseFrame) {
         let pooled = self
@@ -1788,7 +1825,14 @@ impl Mesh {
     }
 
     /// Sends a blob frame to worker `to` of this service.
-    pub(crate) fn send_blob(self: &Arc<Self>, to: WorkerId, frame: BlobFrame) {
+    /// Sends a blob frame to member `to`, opening a link if needed. Calls
+    /// `failed`, if given, when no link takes the frame.
+    pub(crate) fn send_blob(
+        self: &Arc<Self>,
+        to: WorkerId,
+        frame: BlobFrame,
+        failed: Option<Box<dyn FnOnce() + Send>>,
+    ) {
         let pooled = self
             .pool
             .lock()
@@ -1797,13 +1841,21 @@ impl Mesh {
             .filter(|l| !l.is_closed())
             .cloned();
         if let Some(link) = pooled {
-            let _ = link.post(&Frame::Blob(frame));
+            if link.post(&Frame::Blob(frame)).is_err()
+                && let Some(failed) = failed
+            {
+                failed();
+            }
             return;
         }
         let mesh = self.clone();
         tokio::spawn(async move {
-            if let Ok(link) = mesh.member_link(to).await {
-                let _ = link.post(&Frame::Blob(frame));
+            let posted = match mesh.member_link(to).await {
+                Ok(link) => link.post(&Frame::Blob(frame)).is_ok(),
+                Err(_) => false,
+            };
+            if !posted && let Some(failed) = failed {
+                failed();
             }
         });
     }

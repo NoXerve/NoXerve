@@ -99,15 +99,18 @@ impl Params {
     }
 }
 
+/// Every replica ticks once per step of 10 ms.
 fn config() -> BlobConfig {
     BlobConfig {
-        timeout: 300,
-        backoff: 100,
-        max_backoff: 3_000,
-        recheck: 500,
+        overtaken: 4,
+        timeout_ticks: 30,
+        backoff_ticks: 10,
+        max_backoff_ticks: 300,
+        recheck_fetches: 8,
+        recheck_ticks: 50,
         window: 8,
         per_source: 3,
-        grace: 5_000,
+        grace_ticks: 500,
     }
 }
 
@@ -289,15 +292,11 @@ impl Sim {
             if !self.healed && self.is_cut(m.to) {
                 continue;
             }
-            let out = self
-                .stores
-                .get_mut(&m.to)
-                .unwrap()
-                .handle(m.from, m.msg, now);
+            let out = self.stores.get_mut(&m.to).unwrap().handle(m.from, m.msg);
             self.route(m.to, out);
         }
         for id in self.ids() {
-            let out = self.stores.get_mut(&id).unwrap().tick(now);
+            let out = self.stores.get_mut(&id).unwrap().tick();
             self.route(id, out);
         }
         let resend: Vec<(WorkerId, WorkerId, BlobMessage)> = self
@@ -317,7 +316,7 @@ impl Sim {
         }
         if now.is_multiple_of(10 * self.p.step) {
             for id in self.ids() {
-                collect_checked(self.stores.get_mut(&id).unwrap(), now);
+                collect_checked(self.stores.get_mut(&id).unwrap());
             }
         }
         self.now += self.p.step;
@@ -336,10 +335,10 @@ fn pinned_items<S: Storage>(s: &BlobStore<S>) -> BTreeSet<Hash> {
 
 /// Collects garbage, and checks that no pinned blob, and nothing a pinned
 /// blob uses, went.
-fn collect_checked<S: Storage>(s: &mut BlobStore<S>, now: u64) -> Vec<BlobId> {
+fn collect_checked<S: Storage>(s: &mut BlobStore<S>) -> Vec<BlobId> {
     let pinned: BTreeSet<BlobId> = s.blobs().filter(|&b| s.is_pinned(b)).collect();
     let before = pinned_items(s);
-    let gone = s.collect(now);
+    let gone = s.collect();
     for b in &gone {
         assert!(!pinned.contains(b), "collected a pinned blob");
     }
@@ -420,10 +419,7 @@ fn run(p: Params, seed: u64) -> Outcome {
     // Holders drop every blob with an even index; the odd ones share
     // their chunks and stay pinned.
     for (id, _, writer, holder) in blobs.iter().step_by(2) {
-        sim.stores
-            .get_mut(writer)
-            .unwrap()
-            .unpin(*id, holder, sim.now);
+        sim.stores.get_mut(writer).unwrap().unpin(*id, holder);
         sim.broadcast(
             *writer,
             BlobMessage::Unpin {
@@ -432,7 +428,7 @@ fn run(p: Params, seed: u64) -> Outcome {
             },
         );
     }
-    let end = sim.now + config().grace + 5_000;
+    let end = sim.now + config().grace_ticks * sim.p.step + 5_000;
     while sim.now < end || !sim.pending.is_empty() {
         sim.step();
     }
@@ -503,7 +499,6 @@ fn a_blob_survives_with_one_source_left() {
                 holder: b"h".to_vec(),
                 sources: ids.clone(),
             },
-            0,
         );
         sim.route(id, out);
     }

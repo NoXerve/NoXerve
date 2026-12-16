@@ -129,7 +129,7 @@ The client side is in the same library: `noxerve_runtime::client::Client::connec
 
 1. The worker it joined through answered with its membership. A worker that starts a group has nothing to wait for: its view is complete at once.
 2. Every worker named in the join answer is in the view, or the worker learned that it died or left.
-3. The set of workers in the view then stayed the same for one protocol period of membership: 1 second by default.
+3. The view's set of workers then stayed the same for one full round of the worker's membership loop.
 
 **Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its lease voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. The worker it joins through checks the links it still has to that worker id: a link that does not answer within a second leads to the process that is gone, and is closed; only one that answers is a collision of two live processes. The membership the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
 
@@ -370,7 +370,7 @@ Installing is planned to be declarative too: a deployment file pinned by hash, w
 
 Every call between processes is a frame on a link: a client's call to a worker, a worker's call to another worker of its group, and an invocation of a callable. The frames are defined in [protocol.md, section 9](protocol.md#9-frames-between-workers-and-clients-version-0-provisional).
 
-**The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The workers run gossip membership over their links, with a timer driving the protocol periods. The result is each worker's **view**: the workers it considers alive. `peers()` and `place()` (`group.peers` and `group.place` for a component) read it, and a crashed worker leaves every view within a bound that grows with the logarithm of the group's size (10 seconds for three workers).
+**The group.** Each worker greets every peer with a hello that names its service and package digest, and its program decides admission about each peer. Only admitted workers of the same service and package form a group. The workers run gossip membership over their links, in rounds of each worker's own loop. The result is each worker's **view**: the workers it considers alive. `peers()` and `place()` (`group.peers` and `group.place` for a component) read it, and a crashed worker leaves every view within a number of rounds that grows with the logarithm of the group's size (12 rounds, 12 seconds at the default pace, for three workers).
 
 **Choosing the worker.** Every caller balances its own calls, from what it observes itself: there is no balancer and no message about load. For each worker it routes calls to, the runtime library keeps two numbers: the calls it has in flight there, and a peak EWMA of their latency, which jumps to a slow sample at once and comes down slowly. The worker itself is one of these workers, with no link in its latency.
 

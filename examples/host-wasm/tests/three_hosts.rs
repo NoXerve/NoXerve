@@ -20,9 +20,9 @@ const SERVICE: &str = "org.noxerve.example.hello";
 const STARTUP: Duration = Duration::from_secs(60);
 
 /// How long the others may take to drop a killed worker from their views:
-/// `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` protocol periods of one
+/// `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` membership rounds of one
 /// second, with `n = 3` (docs/placement.md).
-const FAILURE_BOUND: Duration = Duration::from_secs(10);
+const FAILURE_BOUND: Duration = Duration::from_secs(12);
 
 /// A running `host-wasm`, killed if the test fails first.
 struct Running {
@@ -214,7 +214,7 @@ async fn three_hosts_form_hello_group() {
     // A key that placement gives to worker 1, called through worker 2. The
     // group's seed is the service id: the first worker started it without
     // another.
-    let salt = noxerve_placement::ClusterSalt::derive(SERVICE.as_bytes());
+    let salt = noxerve_placement::GroupSalt::derive(SERVICE.as_bytes());
     let view = noxerve_placement::View::new(0, all.clone());
     let key = (0..)
         .map(|i| format!("key-{i}"))

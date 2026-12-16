@@ -12,6 +12,7 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`epoch.json`](epoch.json) | section 7.8 | epoch order; an epoch counter replica's answers to queries, prepares and stores, the recoveries it records and names in its replies, and a replica without its state answering `recovering` |
 | [`state.json`](state.json) | sections 2.5, 9.1 and 9.5 | a `hello` with its incarnation; `map` entries with Lamport tags and the digest of a map that holds them; `register` and `epoch` frames byte for byte |
 | [`blob.json`](blob.json) | sections 7.7 and 9.5 | chunk hashes, manifests and blob ids of fixed blobs; manifests a reader must refuse; `blob` frames byte for byte; how an item is cut into pieces |
+| [`membership.json`](membership.json) | section 9.2 | sequences of membership messages and rounds, with the events, progress and statuses each one leads to: fresh and stale heartbeats, suspicions confirmed by several accusers and judged by the fresh heartbeats of other workers, a lone accuser that checks first, refutations, incarnation order, a group of two, a degraded worker, tombstones |
 | [`signing.json`](signing.json) | sections 8.7 to 8.9 | publisher and revocation keys (RFC 8032 test keys); the signature file of the tiny package of `pkg.json`, byte for byte; revocation lists byte for byte; the install check with every result; lists a host accepts or refuses, one for every refusal reason |
 | [`credentials.json`](credentials.json) | section 14 | issuer keys and key ids; issued, attenuated and crafted credentials byte for byte; checks with their results, one for every refusal reason; target patterns |
 | [`pkg.json`](pkg.json) | sections 8 and 9.9 | a tiny package: its input files, the tar stream's size and first header, the digest (the tar stream's hash), its service description as a value and in CBOR; accepted and refused manifests, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode |
@@ -30,6 +31,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `epoch.json` | `crates/noxerve-replication/tests/epoch_vectors.rs` |
 | `state.json` | `crates/noxerve-runtime/tests/state_vectors.rs` |
 | `blob.json` | `crates/noxerve-runtime/tests/blob_vectors.rs` |
+| `membership.json` | `crates/noxerve-membership/tests/vectors.rs` |
 | `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |
 | `signing.json` | `crates/noxerve-pkg/tests/signing_vectors.rs` |
 | `credentials.json` | `crates/noxerve-credential/tests/vectors.rs` |

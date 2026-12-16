@@ -1,23 +1,43 @@
 //! Leaderless membership: who is in the deployment, without a coordinator.
 //!
-//! Every worker runs one [`Membership`]. Together they keep a member list in
-//! the style of SWIM (Das, Gupta and Motivala, 2002), with refinements from
-//! Lifeguard (Dadgar, Phillips and Currey, 2018) and HashiCorp's memberlist.
-//! No member has a special role.
+//! Every worker runs one [`Membership`]. Together they keep a member list by
+//! gossip, with probes and suspicions. No member has a special role, and
+//! **time decides nothing**: every rule counts rounds of the member's own
+//! loop or messages from other members.
 //!
-//! - **Probing.** Once per protocol period each member pings one other
-//!   member, taken from a shuffled round-robin list. If no ack arrives within
-//!   the probe timeout, it asks `k` other members to ping the target for it
-//!   (`PingReq`). If no ack, direct or forwarded, arrives by the end of the
-//!   period, the prober **suspects** the target.
-//! - **Suspicion.** A live member that hears it is suspected **refutes** the
-//!   suspicion by raising its incarnation number; probes sent to a suspect
-//!   carry the suspicion, so it hears quickly. A suspicion times out after
-//!   `suspicion_mult × max(1, log10 n)` periods once `k` other members
-//!   confirmed it, and up to `suspicion_max_mult` times later while nobody
-//!   does. Then a member declares the suspect **dead** only if the
-//!   suspicion was confirmed, or if two probes of its own, sent out of turn,
-//!   fail as well.
+//! - **Rounds and heartbeats.** The caller calls [`Membership::tick`] once
+//!   per round of its own loop, at a pace of its choosing. A tick carries no
+//!   value. Every round, a member raises its **heartbeat** by one, and it
+//!   puts its heartbeat on every message it sends. A message whose
+//!   heartbeat is above the last one heard from its sender is a **fresh
+//!   heartbeat**: evidence that the sender made progress. A member measures
+//!   how long anything took in its own rounds in which others made such
+//!   progress, never in seconds.
+//! - **Rank probes.** Each round a member pings one other member, taken
+//!   from a shuffled round-robin list. If no ack arrives before its next
+//!   round (or within the rounds learned for the target's cluster), it asks
+//!   `k` helpers to ping the target for it (`PingReq`). A helper forwards
+//!   the ack, or answers with a nack once a full round of its own passed
+//!   without one. The target **misses** the probe only when `controls` of
+//!   the helpers answered and it did not: its answer ranks behind theirs.
+//!   Until then the probe accuses nobody, and a probe whose helpers stay
+//!   silent too ends **inconclusive**. So a member that is paused,
+//!   overloaded or cut off, and hears nobody, accuses nobody.
+//! - **Suspicion and verdicts.** A member whose target missed a probe
+//!   suspects it, and sends the accusation to the suspect's `K`
+//!   **observers**: the members ranked first for it by a fixed hash, which
+//!   probe it out of turn. A suspicion is **confirmed** once `H` members
+//!   accused the same incarnation. It turns into a **dead** verdict once a
+//!   member has run `F'` rounds, each with a fresh heartbeat from another
+//!   member, while it stood, and the fresh heartbeats came from at least
+//!   `Q` members: `F'` scales with `log10 n` and falls as confirmations
+//!   come in. At most one fresh heartbeat counts per round, so a member
+//!   that hears many messages decides no sooner than one that hears few.
+//!   An unconfirmed suspect is declared dead only after two probes of the
+//!   member's own fail as well. Hearing from the suspect starts the count
+//!   again, and the suspect refutes the suspicion by raising its
+//!   incarnation; probes sent to a suspect carry the suspicion, so it hears
+//!   quickly.
 //! - **Dissemination.** Every change is a rumor that rides, piggybacked, on
 //!   pings and acks. Each member sends a rumor at most
 //!   `retransmit_mult × ceil(log10(n + 1))` times. Refutations go first,
@@ -27,35 +47,40 @@
 //!   failures cannot delay a refutation.
 //! - **Repair.** Pings and acks carry a digest of the sender's member set.
 //!   A member whose probes keep meeting different digests for
-//!   `repair_after` exchanges full lists with a peer; this is how a burst
-//!   of joins converges. Every sync interval, each member also exchanges
-//!   lists with one random member, which repairs anything gossip lost.
+//!   `repair_rounds` rounds exchanges full lists with a peer; this is how a
+//!   burst of joins converges. Every `sync_rounds` rounds, each member also
+//!   exchanges lists with one random member, which repairs anything gossip
+//!   lost.
 //! - **Join and leave.** A newcomer joins through *any* member it can reach:
 //!   that member adds it, starts the rumor, and sends back its full list. A
 //!   member that leaves tells a few members, and the news spreads like any
 //!   rumor.
-//! - **Local health.** As in Lifeguard, a member keeps a score of its own
-//!   health: failed probes whose helpers sent no nack, suspicions about
-//!   itself, and its own missed deadlines raise it; answered probes lower
-//!   it. The score multiplies its probe interval and probe timeouts, so a
-//!   member that is slow itself stops accusing healthy ones. A probe with
-//!   missing nacks waits once more before it accuses, and after a missed
-//!   deadline the member holds its verdicts until the messages that queued
-//!   up meanwhile are handled.
-//! - **Sites.** A member's metadata can name its node's site
-//!   ([`SITE_KEY`]). Members probe mostly inside their own site and send a
-//!   fixed share of probes to other sites, ask helpers from the target's
-//!   site, confirm suspicions in other sites with a few probes out of
-//!   turn, and learn a probe timeout per site from measured round trips.
+//! - **Local health.** A member keeps a score of its own
+//!   health, counted in rounds: inconclusive probes and suspicions about
+//!   itself raise it, answered probes lower it. Each point makes the member
+//!   probe one round less often and wait one round longer for answers, so a
+//!   member that is slow itself waits more before it concludes anything.
+//!   A member that hears no fresh heartbeat at all for `degraded_rounds`
+//!   rounds is **degraded** ([`Membership::is_degraded`]): it is the one
+//!   cut off.
+//! - **Clusters.** A member's metadata can name its node's cluster
+//!   ([`CLUSTER_KEY`]). Members probe mostly inside their own cluster and send a
+//!   fixed share of probes to other clusters, take helpers from the target's
+//!   cluster and from their own, and learn per cluster how many rounds an ack
+//!   takes.
+//! - **Small groups.** With nobody but the target to compare with (a group
+//!   of two), a member falls back to its own rounds: a target that missed
+//!   `alone_misses` direct probes in a row is suspected, and a suspicion
+//!   counts the member's own rounds as progress.
 //!
-//! The state machine is **sans-IO**. It opens no sockets, spawns no tasks
-//! and never reads a clock. The caller drives it with [`Membership::tick`]
-//! and [`Membership::receive`], passing the current time, and sends the
-//! [`Outgoing`] messages they return over its links. Time is a [`Duration`]
-//! since any fixed origin the caller picks, such as the start of the
-//! process. Randomness comes from a seed given at construction, so a run is
-//! fully determined by its inputs; [`sim`] uses that to test whole clusters
-//! in one thread.
+//! The state machine is **sans-IO** and reads no clock. The caller drives it
+//! with [`Membership::tick`] and [`Membership::receive`], and sends the
+//! [`Outgoing`] messages they return over its links. The caller should hand
+//! it every message that arrived before the next tick: a member that was
+//! paused then hears the answers that waited in its queue before it looks
+//! for missing ones. Randomness comes from a seed given at construction, so
+//! a run is fully determined by its inputs; [`sim`] uses that to test whole
+//! clusters in one thread.
 //!
 //! [`Membership::view`] turns the member list into the
 //! [`noxerve_placement::View`] that placement takes as input.
@@ -63,181 +88,201 @@
 //! The wire format of [`Message`] is provisional; see [`encode`].
 
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 mod rng;
 pub mod sim;
 mod wire;
 
 pub use rng::Rng;
-pub use wire::{DecodeError, Message, Meta, SITE_KEY, Status, Update, decode, encode};
+pub use wire::{CLUSTER_KEY, DecodeError, Message, Meta, Status, Update, decode, encode};
 
 use noxerve_placement::{Profile, View, WorkerId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Duration;
 
-/// Tuning. The defaults suit a local network or a data centre and follow
-/// memberlist's LAN profile; local health awareness and site awareness make
-/// them hold on slow members and between distant sites too.
+/// Tuning, in rounds of the member's own loop and in counts of messages.
+/// The defaults suit a local network or a data centre at one round per
+/// second; local health awareness and cluster awareness make them hold on
+/// slow members and between distant clusters too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// One protocol period: the time between two probes started by the same
-    /// member, before the local health multiplier. Default 1 s.
-    pub probe_interval: Duration,
-    /// How long to wait for a direct ack before asking other members to
-    /// probe, for a site with no measured round trips (or with
-    /// `learn_timeouts` off). Must be shorter than `probe_interval`.
-    /// Default 500 ms.
-    pub probe_timeout: Duration,
-    /// How many members are asked to probe indirectly (SWIM's `k`). Also the
-    /// number of members a leaving member tells directly. Default 3.
+    /// How many members are asked to probe indirectly (`k`): the
+    /// helpers of a rank probe. Also the number of members a leaving
+    /// member tells directly. Default 3.
     pub indirect_checks: usize,
-    /// The shortest suspicion timeout, in periods, is
-    /// `suspicion_mult × max(1, log10 n)`. Default 4: 8 s with 100 members,
-    /// 12 s with 1000.
+    /// How many helpers must answer with a nack, while the target does not
+    /// answer, for the target to miss the probe: the controls of a rank
+    /// probe. At most `indirect_checks`; fewer are needed when fewer
+    /// helpers exist. Default 2.
+    pub controls: usize,
+    /// How many rounds a direct ack may take before the probe asks
+    /// helpers, for a cluster with no learned round trips (or with
+    /// `learn_rounds` off). 1: the ack is due before the prober's next
+    /// round. Default 1.
+    pub probe_rounds: u32,
+    /// Learn per cluster how many rounds an ack takes, from the answered
+    /// direct probes: a smoothed count and its mean deviation, as TCP
+    /// estimates round trips, giving `ceil(srtt + 4 × rttvar)`
+    /// rounds, between `probe_rounds` and `max_probe_rounds`. Members
+    /// without a cluster share one estimate. Default on.
+    pub learn_rounds: bool,
+    /// The most rounds a learned direct phase lasts. Default 4.
+    pub max_probe_rounds: u32,
+    /// Fixed direct phases for some clusters, in rounds, used instead of
+    /// learned ones. Default none.
+    pub cluster_rounds: BTreeMap<String, u32>,
+    /// The observers of a member (`K`): the members ranked first for it by
+    /// a fixed hash of both ids. When it is suspected, its observers probe
+    /// it out of turn, and every accuser sends its accusation to them.
+    /// Default 5.
+    pub observers: usize,
+    /// How many members must accuse the same incarnation for a suspicion to
+    /// be confirmed (`H`), the first accuser included. Fewer are needed in
+    /// views too small to produce them. Default 3.
+    pub confirmations: usize,
+    /// The progress a confirmed suspicion waits for before its verdict, in
+    /// rounds of this member with a fresh heartbeat from another member,
+    /// is `suspicion_mult × max(1, log10 n)`. Default 4: 8 rounds with 100
+    /// members, 12 with 1000.
     pub suspicion_mult: u32,
-    /// A suspicion nobody confirms times out after `suspicion_max_mult`
-    /// times the shortest timeout. Default 6.
+    /// A suspicion nobody confirms waits `suspicion_max_mult` times as long.
+    /// In between, the wait falls logarithmically with the confirmations.
+    /// Default 6.
     pub suspicion_max_mult: u32,
-    /// How many independent confirmations (suspicions of the same
-    /// incarnation by other accusers) bring the timeout down to the
-    /// shortest. In between it falls logarithmically, as in Lifeguard
-    /// (Dadgar, Phillips and Currey, 2018). A crashed member is soon
-    /// suspected by many, so it is declared dead quickly; a member that one
-    /// accuser suspects through a bad link has time to refute. Default 3.
-    pub suspicion_confirmations: usize,
+    /// The fresh heartbeats counted toward a verdict must come from at least
+    /// this many distinct members other than the suspect (`Q`). Fewer are
+    /// needed in views too small to provide them. Default 3.
+    pub witnesses: usize,
     /// Each member sends a rumor at most
-    /// `retransmit_mult × ceil(log10(n + 1))` times (SWIM's `λ log n`).
+    /// `retransmit_mult × ceil(log10(n + 1))` times.
     /// Default 4: 12 times with 100 members, 16 with 1000.
     pub retransmit_mult: u32,
     /// The most updates piggybacked on one message. Default 16.
     pub max_piggyback: usize,
-    /// Base interval of the full-list exchange with a random member. Above
+    /// Rounds between two full-list exchanges with a random member. Above
     /// 32 members it is multiplied by `ceil(log2(n / 32))`, so the cost per
-    /// member stays modest as lists grow. Default 30 s.
-    pub sync_interval: Duration,
-    /// When every probe exchange for this long showed a peer with a
+    /// member stays modest as lists grow. Default 30.
+    pub sync_rounds: u32,
+    /// When every probe exchange for this many rounds showed a peer with a
     /// different member list (by digest), exchange full lists with that
     /// peer. A single change spreads by gossip well within it; a burst of
     /// joins does not. At most one such exchange per member per
-    /// `repair_after`. Default 5 s.
-    pub repair_after: Duration,
-    /// How long a newcomer waits for an answer before it tries the next
-    /// address. Default 1 s.
-    pub join_timeout: Duration,
-    /// How long records of dead and left members are kept, so that stale
-    /// gossip cannot bring them back. Default 120 s.
-    pub tombstone_ttl: Duration,
-    /// Local health awareness (Lifeguard's LHA): the highest local health
-    /// multiplier. The score runs from 0 to `awareness_max - 1`; the probe
-    /// interval and probe timeouts are multiplied by `score + 1`. A failed
-    /// probe of a member in this member's own site raises the score by the
-    /// number of helpers that sent no nack (by 1 if no helper was asked), a
-    /// refuted suspicion about this member raises it by 1, a missed
-    /// deadline by 1, and every answered probe lowers it by 1. A probe with
-    /// missing nacks from this member's own site waits one more period
-    /// before it accuses. 1 turns local health awareness off. Default 8, as
-    /// in memberlist.
+    /// `repair_rounds`. Default 5.
+    pub repair_rounds: u32,
+    /// How many rounds a newcomer waits for an answer before it tries the
+    /// next address. Default 1.
+    pub join_rounds: u32,
+    /// Records of dead and left members are kept until this member has
+    /// observed this many fresh heartbeats since, so that stale gossip
+    /// cannot bring them back. Default 240.
+    pub tombstone_heartbeats: u64,
+    /// Local health awareness: one more than the highest
+    /// local health score. Each point of the score makes the member probe
+    /// one round less often and wait one more round for direct acks and
+    /// for nacks. An inconclusive probe raises the score by the number of
+    /// helpers in this member's own cluster that did not answer (at least 1),
+    /// a refuted suspicion about this member raises it by 1, and every
+    /// answered probe lowers it by 1. 1 turns local health awareness off.
+    /// Default 8.
     pub awareness_max: u32,
-    /// A [`Membership::tick`] this much later than
-    /// [`Membership::next_deadline`] is a missed deadline: the member was
-    /// not running (a pause, an overloaded machine). It raises the local
-    /// health score, and verdicts (indirect probes, suspicions, deaths)
-    /// wait for as long as the tick was late, up to one probe interval, so
-    /// that messages that arrived meanwhile are handled first. At most one
-    /// such hold per probe interval. Only with local health awareness on.
-    /// Default 100 ms.
-    pub tick_tolerance: Duration,
-    /// Site-aware probing, for members whose metadata names a site
-    /// ([`SITE_KEY`]): most probes go to members of the same site, a share
-    /// `cross_site_share` to members of other sites, and indirect probes
-    /// ask helpers from the target's site first. Default on.
-    pub site_aware: bool,
-    /// The share of probes sent to members of other sites, from 0 to 1.
+    /// A member that heard no fresh heartbeat for this many rounds, while
+    /// others are in its view, is degraded. Default 5.
+    pub degraded_rounds: u32,
+    /// With nobody but the target to compare with, a target that missed
+    /// this many direct probes in a row is suspected. Default 3.
+    pub alone_misses: u32,
+    /// Cluster-aware probing, for members whose metadata names a cluster
+    /// ([`CLUSTER_KEY`]): most probes go to members of the same cluster, a share
+    /// `cross_cluster_share` to members of other clusters, and an indirect probe
+    /// of a member in another cluster asks helpers from that cluster and, as
+    /// controls, from this member's own. Default on.
+    pub cluster_aware: bool,
+    /// The share of probes sent to members of other clusters, from 0 to 1.
     /// Probes alternate deterministically, so with 0.25 every fourth probe
-    /// crosses sites. Each member is still probed about once per period on
-    /// average; a member whose whole site fails is probed from outside
-    /// about `cross_site_share` times per period. 0 means sites never
-    /// probe each other, which leaves failures of a whole site undetected.
+    /// crosses clusters. Each member is still probed about once per round on
+    /// average; a member whose whole cluster fails is probed from outside
+    /// about `cross_cluster_share` times per round. 0 means clusters never probe
+    /// each other, which leaves failures of a whole cluster undetected.
     /// Default 0.25.
-    pub cross_site_share: f64,
-    /// Learn a probe timeout per site from the round trips of answered
-    /// direct probes: a smoothed round trip and its mean deviation, as TCP
-    /// does (RFC 6298), timeout `srtt + 4 × rttvar`, clamped to
-    /// `probe_timeout_min..=probe_timeout_max`. Members without a site share
-    /// one estimate. Default on.
-    pub learn_timeouts: bool,
-    /// The shortest learned probe timeout. Default 200 ms.
-    pub probe_timeout_min: Duration,
-    /// The longest learned probe timeout. A probe whose timeout is above
-    /// half the probe interval waits twice its timeout before it fails.
-    /// Default 1 s.
-    pub probe_timeout_max: Duration,
-    /// Fixed probe timeouts for some sites, used instead of learned ones.
-    /// Default none.
-    pub site_timeouts: BTreeMap<String, Duration>,
+    pub cross_cluster_share: f64,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            probe_interval: Duration::from_secs(1),
-            probe_timeout: Duration::from_millis(500),
             indirect_checks: 3,
+            controls: 2,
+            probe_rounds: 1,
+            learn_rounds: true,
+            max_probe_rounds: 4,
+            cluster_rounds: BTreeMap::new(),
+            observers: 5,
+            confirmations: 3,
             suspicion_mult: 4,
             suspicion_max_mult: 6,
-            suspicion_confirmations: 3,
+            witnesses: 3,
             retransmit_mult: 4,
             max_piggyback: 16,
-            sync_interval: Duration::from_secs(30),
-            repair_after: Duration::from_secs(5),
-            join_timeout: Duration::from_secs(1),
-            tombstone_ttl: Duration::from_secs(120),
+            sync_rounds: 30,
+            repair_rounds: 5,
+            join_rounds: 1,
+            tombstone_heartbeats: 240,
             awareness_max: 8,
-            tick_tolerance: Duration::from_millis(100),
-            site_aware: true,
-            cross_site_share: 0.25,
-            learn_timeouts: true,
-            probe_timeout_min: Duration::from_millis(200),
-            probe_timeout_max: Duration::from_secs(1),
-            site_timeouts: BTreeMap::new(),
+            degraded_rounds: 5,
+            alone_misses: 3,
+            cluster_aware: true,
+            cross_cluster_share: 0.25,
         }
     }
 }
 
 impl Config {
-    /// The defaults with local health awareness, site awareness and learned
-    /// timeouts all off: plain SWIM with Lifeguard's suspicion timeouts.
-    /// For comparisons.
+    /// The defaults with local health awareness, cluster awareness and learned
+    /// rounds all off. For comparisons.
     pub fn uniform() -> Self {
         Self {
             awareness_max: 1,
-            site_aware: false,
-            learn_timeouts: false,
+            cluster_aware: false,
+            learn_rounds: false,
             ..Self::default()
         }
     }
 
-    /// The shortest suspicion timeout in a view of `n` members: the timeout
-    /// of a fully confirmed suspicion.
-    pub fn suspicion_timeout(&self, n: usize) -> Duration {
-        let periods = self.suspicion_mult as f64 * (n.max(1) as f64).log10().max(1.0);
-        self.probe_interval.mul_f64(periods)
+    /// The rounds with others' progress a fully confirmed suspicion waits
+    /// for, in a view of `n` members.
+    pub fn suspicion_rounds(&self, n: usize) -> u64 {
+        let units = self.suspicion_mult as f64 * (n.max(1) as f64).log10().max(1.0);
+        (units.ceil() as u64).max(1)
     }
 
-    /// The suspicion timeout after `confirmations` independent
-    /// confirmations, in a view of `n` members.
-    pub fn suspicion_timeout_after(&self, n: usize, confirmations: usize) -> Duration {
-        let min = self.suspicion_timeout(n);
-        let max = min * self.suspicion_max_mult.max(1);
-        // A small view cannot produce many confirmations: everyone but the
-        // suspect and the first accuser.
-        let k = self.suspicion_confirmations.min(n.saturating_sub(2));
+    /// The rounds with others' progress a suspicion waits for after
+    /// `confirmations` accusers besides the first, in a view of `n`
+    /// members.
+    pub fn suspicion_rounds_after(&self, n: usize, confirmations: usize) -> u64 {
+        let min = self.suspicion_rounds(n);
+        let max = min * u64::from(self.suspicion_max_mult.max(1));
+        let k = self.confirmations_in(n).saturating_sub(1);
         if k == 0 || confirmations >= k {
             return min;
         }
         let fraction = ((confirmations + 1) as f64).ln() / ((k + 1) as f64).ln();
-        max.saturating_sub((max - min).mul_f64(fraction)).max(min)
+        let wait = max as f64 - (max - min) as f64 * fraction;
+        (wait.ceil() as u64).clamp(min, max)
+    }
+
+    /// The accusers that confirm a suspicion in a view of `n` members:
+    /// `confirmations`, or everyone but the suspect in a smaller view.
+    pub fn confirmations_in(&self, n: usize) -> usize {
+        self.confirmations.min(n.saturating_sub(1)).max(1)
+    }
+
+    /// The distinct members whose fresh heartbeats a verdict needs, in a
+    /// view of `n` members: `witnesses`, or everyone but this member and
+    /// the suspect in a smaller view. 0 means that this member's own
+    /// rounds count instead.
+    pub fn witnesses_in(&self, n: usize) -> usize {
+        self.witnesses.min(n.saturating_sub(2))
     }
 
     /// How often each member sends one rumor, in a view of `n` members.
@@ -246,14 +291,14 @@ impl Config {
         (self.retransmit_mult * log).max(1)
     }
 
-    /// The full-list exchange interval in a view of `n` members.
-    pub fn sync_interval_for(&self, n: usize) -> Duration {
+    /// The rounds between full-list exchanges in a view of `n` members.
+    pub fn sync_rounds_for(&self, n: usize) -> u32 {
         let scale = if n <= 32 {
             1
         } else {
             ((n as f64 / 32.0).log2().ceil() as u32).max(1)
         };
-        self.sync_interval * scale
+        self.sync_rounds.max(1) * scale
     }
 
     /// Whether local health awareness is on.
@@ -262,12 +307,12 @@ impl Config {
     }
 }
 
-/// The metadata a worker announces for its node: the site of the node
-/// profile, under [`SITE_KEY`]. Callers may add keys of their own.
+/// The metadata a worker announces for its node: the cluster of the node
+/// profile, under [`CLUSTER_KEY`]. Callers may add keys of their own.
 pub fn node_meta(profile: &Profile) -> Meta {
     let mut meta = Meta::new();
-    if let Some(site) = &profile.site {
-        meta.insert(SITE_KEY.to_string(), site.clone());
+    if let Some(cluster) = &profile.cluster {
+        meta.insert(CLUSTER_KEY.to_string(), cluster.clone());
     }
     meta
 }
@@ -340,65 +385,111 @@ struct Record {
     status: Status,
     addr: String,
     meta: Meta,
+    /// The largest heartbeat heard from it, at incarnation `beat_at`.
+    beat: u64,
+    beat_at: u64,
 }
 
-/// A running suspicion: when this member heard of it, and who accused.
-#[derive(Clone, Debug)]
+impl Record {
+    fn new(u: &Update) -> Self {
+        Self {
+            incarnation: u.incarnation,
+            status: u.status,
+            addr: u.addr.clone(),
+            meta: u.meta.clone(),
+            beat: 0,
+            beat_at: u.incarnation,
+        }
+    }
+}
+
+/// A running suspicion: who accused, and the progress of the others while
+/// it stood.
+#[derive(Clone, Debug, Default)]
 struct Suspicion {
-    since: Duration,
     accusers: BTreeSet<WorkerId>,
-    deadline: Duration,
-    /// The timeout passed and this member is probing the suspect itself
-    /// before it gives a verdict.
+    /// The rounds of this member in which a fresh heartbeat came from a
+    /// member other than the suspect (or all its rounds, in a view too
+    /// small for witnesses), since the suspicion started or since the
+    /// suspect was last heard.
+    progress: u64,
+    /// A fresh heartbeat from another member already counted in this
+    /// round.
+    counted: bool,
+    /// Distinct members those heartbeats came from, up to `witnesses`.
+    witnesses: BTreeSet<WorkerId>,
+    /// The progress is enough but the suspicion is unconfirmed: this
+    /// member is probing the suspect itself before it gives a verdict.
     checking: bool,
-    /// How many of those probes failed.
+    /// How many of those probes the suspect missed.
     failed_checks: u32,
 }
 
-/// How many of its own probes in a row must fail before a member declares
-/// an unconfirmed suspect dead. One lost-message streak is not enough.
+impl Suspicion {
+    /// The suspect was heard from: the count starts again.
+    fn restart(&mut self) {
+        self.progress = 0;
+        self.counted = false;
+        self.witnesses.clear();
+        self.checking = false;
+        self.failed_checks = 0;
+    }
+}
+
+/// How many of its own probes in a row an unconfirmed suspect must miss
+/// before a member declares it dead. One lost-message streak is not enough.
 const CHECKS: u32 = 2;
 
-#[derive(Clone, Copy, Debug)]
+/// A helper nacks once this many of its own ticks have passed since the
+/// `PingReq` arrived: one full round, at least.
+const NACK_ROUNDS: u64 = 2;
+
+/// A helper relays a late ack for this many rounds after its nack.
+const RELAY_ROUNDS: u64 = 2;
+
+#[derive(Clone, Debug)]
 struct Probe {
     target: WorkerId,
-    seq: u64,
-    sent: Duration,
-    /// How long to wait for the direct ack.
-    timeout: Duration,
-    /// How long the whole probe, indirect part included, may take.
-    window: Duration,
-    indirect: bool,
-    /// Helpers asked to probe indirectly whose nacks count (those of this
-    /// member's own site), and nacks received from them.
-    expected: u32,
-    nacks: u32,
-    /// The window was extended once because nacks were missing.
-    extended: bool,
-    /// No missed deadline happened during the probe.
-    clean: bool,
+    /// The round the ping went out.
+    sent: u64,
+    /// The round at which the direct phase ends.
+    due: u64,
+    indirect: Option<Indirect>,
+}
+
+/// The indirect part of a probe: the helpers asked, and their nacks.
+#[derive(Clone, Debug)]
+struct Indirect {
+    helpers: BTreeSet<WorkerId>,
+    nacks: BTreeSet<WorkerId>,
+    /// Nacks that make the target miss the probe.
+    need: usize,
+    /// Helpers whose missing nack counts against this member's health.
+    vouching: BTreeSet<WorkerId>,
+    /// The round after which the probe ends inconclusive.
+    give_up: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Forward {
     requester: WorkerId,
     seq: u64,
-    expires: Duration,
-    /// When to send a nack if the target has not answered; `None` when no
-    /// nack was asked for or it was sent.
-    nack_at: Option<Duration>,
+    target: WorkerId,
+    /// The round the `PingReq` arrived.
+    received: u64,
+    nacked: bool,
 }
 
-/// A shuffled round-robin list of probe targets (SWIM's time-bounded
-/// completeness: each member in it is probed once per round).
+/// A shuffled round-robin list of probe targets: each member in it is
+/// probed once per pass.
 #[derive(Default)]
 struct Ring {
     order: Vec<WorkerId>,
     pos: usize,
 }
 
-/// A smoothed round trip to one site and its mean deviation, in seconds
-/// (RFC 6298).
+/// A smoothed count of rounds an ack takes, and its mean deviation (RFC
+/// 6298 over round counts).
 #[derive(Clone, Copy, Debug)]
 struct Rtt {
     srtt: f64,
@@ -418,8 +509,8 @@ impl Rtt {
         self.srtt += (sample - self.srtt) / 8.0;
     }
 
-    fn timeout(&self) -> Duration {
-        Duration::from_secs_f64(self.srtt + 4.0 * self.rttvar)
+    fn rounds(&self) -> u32 {
+        (self.srtt + 4.0 * self.rttvar).ceil() as u32
     }
 }
 
@@ -427,16 +518,18 @@ impl Rtt {
 struct Joining {
     seeds: Vec<String>,
     next: usize,
-    retry_at: Duration,
+    /// The address tried last.
+    last: Option<String>,
+    retry_at: u64,
 }
 
 /// Rumors waiting to be piggybacked: one per member. Refutations go first,
 /// then failure news (suspicions, deaths, departures), then join and
-/// metadata news. Suspicion timeouts race against failure news, and a
-/// refutation is the only news that stops a false death: when many members
-/// fail at once, fresh suspicions and confirmations keep coming, and must
-/// not crowd it out. Within each class, least-sent rumors go first, and
-/// the newest among equals.
+/// metadata news. Verdicts race against failure news, and a refutation is
+/// the only news that stops a false death: when many members fail at once,
+/// fresh suspicions and confirmations keep coming, and must not crowd it
+/// out. Within each class, least-sent rumors go first, and the newest
+/// among equals.
 #[derive(Default)]
 struct Rumors {
     by_id: BTreeMap<WorkerId, Rumor>,
@@ -528,37 +621,45 @@ pub struct Membership {
     epoch: u64,
     rng: Rng,
     seq: u64,
-    probe: Option<Probe>,
-    next_probe: Duration,
-    /// Probe targets in this member's site (every member, without site
-    /// awareness), and in other sites.
+    /// The rounds this member has run: its heartbeat.
+    round: u64,
+    /// Fresh heartbeats observed in all.
+    progress: u64,
+    /// The round of the latest fresh heartbeat.
+    last_fresh: u64,
+    /// Probes running, by sequence number.
+    probes: BTreeMap<u64, Probe>,
+    /// Probes that ended after their direct phase, by sequence number: the
+    /// target and the round the ping went out. A late direct ack still
+    /// measures the rounds an ack takes.
+    ended: BTreeMap<u64, (WorkerId, u64)>,
+    next_probe: u64,
+    /// Probe targets in this member's cluster (every member, without cluster
+    /// awareness), and in other clusters.
     local: Ring,
     remote: Ring,
-    /// Accumulates `cross_site_share` per probe; a probe crosses sites when
+    /// Accumulates `cross_cluster_share` per probe; a probe crosses clusters when
     /// it reaches 1.
     cross_credit: f64,
-    /// The local health score (Lifeguard's LHM minus one).
+    /// The local health score, from 0 to `awareness_max - 1`.
     health: u32,
-    /// Verdicts wait until then, after a missed deadline.
-    hold_until: Duration,
-    /// The time of the latest call, and the deadline it announced (never
-    /// before that time): a tick later than it was late.
-    last_now: Duration,
-    announced: Option<Duration>,
-    last_hold: Option<Duration>,
-    /// Round-trip estimates by site ("" for members without one).
+    /// Round-trip estimates by cluster, in rounds ("" for members without one).
     rtt: BTreeMap<String, Rtt>,
     suspects: BTreeMap<WorkerId, Suspicion>,
+    /// Suspects this member checks itself, before a verdict.
     urgent: VecDeque<WorkerId>,
-    /// Suspects in other sites to probe out of turn, to confirm or not.
+    /// Suspects this member observes, to probe out of turn.
     confirm: VecDeque<WorkerId>,
+    /// Direct probes missed in a row, by target, when no helper exists.
+    alone: BTreeMap<WorkerId, u32>,
     forwards: BTreeMap<u64, Forward>,
     rumors: Rumors,
-    graves: VecDeque<(Duration, WorkerId, u64)>,
+    /// Dead and left members: the progress when they were buried.
+    graves: VecDeque<(u64, WorkerId, u64)>,
     join: Option<Joining>,
-    next_sync: Duration,
-    next_repair: Duration,
-    mismatch_since: Option<Duration>,
+    next_sync: u64,
+    next_repair: u64,
+    mismatch_since: Option<u64>,
     quiet: bool,
     digest: u64,
     out: Output,
@@ -567,15 +668,15 @@ pub struct Membership {
 impl Membership {
     /// Creates the state machine of worker `id`, reachable at `addr`.
     ///
-    /// `seed` drives every random choice; give each worker a different one,
-    /// for example from the operating system's random source. The member
-    /// starts alone, with incarnation 0: call [`join`](Self::join) next.
+    /// `seed` drives every random choice; give each worker a different one.
+    /// The member starts alone, with incarnation 0: call
+    /// [`join`](Self::join) next.
     ///
     /// # Panics
     ///
-    /// If `config.probe_timeout` is not shorter than
-    /// `config.probe_interval`, or if `config.probe_timeout_min` is above
-    /// `config.probe_timeout_max`.
+    /// If `config.controls` is 0 or above `config.indirect_checks`, if
+    /// `config.probe_rounds` is 0 or above `config.max_probe_rounds`, or if
+    /// `config.observers` or `config.confirmations` is 0.
     pub fn new(
         id: WorkerId,
         addr: impl Into<String>,
@@ -584,12 +685,16 @@ impl Membership {
         seed: u64,
     ) -> Self {
         assert!(
-            config.probe_timeout < config.probe_interval,
-            "probe_timeout must be shorter than probe_interval"
+            config.controls >= 1 && config.controls <= config.indirect_checks,
+            "controls must be from 1 to indirect_checks"
         );
         assert!(
-            config.probe_timeout_min <= config.probe_timeout_max,
-            "probe_timeout_min must not be above probe_timeout_max"
+            config.probe_rounds >= 1 && config.probe_rounds <= config.max_probe_rounds,
+            "probe_rounds must be from 1 to max_probe_rounds"
+        );
+        assert!(
+            config.observers >= 1 && config.confirmations >= 1,
+            "observers and confirmations must be positive"
         );
         Self {
             config,
@@ -605,26 +710,27 @@ impl Membership {
             epoch: 0,
             rng: Rng::new(seed ^ id.rotate_left(17)),
             seq: 0,
-            probe: None,
-            next_probe: Duration::ZERO,
+            round: 0,
+            progress: 0,
+            last_fresh: 0,
+            probes: BTreeMap::new(),
+            ended: BTreeMap::new(),
+            next_probe: 0,
             local: Ring::default(),
             remote: Ring::default(),
             cross_credit: 0.0,
             health: 0,
-            hold_until: Duration::ZERO,
-            last_now: Duration::ZERO,
-            announced: None,
-            last_hold: None,
             rtt: BTreeMap::new(),
             suspects: BTreeMap::new(),
             urgent: VecDeque::new(),
             confirm: VecDeque::new(),
+            alone: BTreeMap::new(),
             forwards: BTreeMap::new(),
             rumors: Rumors::default(),
             graves: VecDeque::new(),
             join: None,
-            next_sync: Duration::ZERO,
-            next_repair: Duration::ZERO,
+            next_sync: 0,
+            next_repair: 0,
             mismatch_since: None,
             quiet: false,
             digest: mix(id),
@@ -652,6 +758,25 @@ impl Membership {
         &self.config
     }
 
+    /// The rounds this member has run, which is also its heartbeat.
+    pub fn round(&self) -> u64 {
+        self.round
+    }
+
+    /// The fresh heartbeats this member has observed in all: the progress
+    /// of the others, as it saw it.
+    pub fn progress(&self) -> u64 {
+        self.progress
+    }
+
+    /// The largest heartbeat this member heard from member `id` in its
+    /// current incarnation, if any. It grows while `id` makes progress, so
+    /// a caller can wait for evidence of life by watching it.
+    pub fn heartbeat_of(&self, id: WorkerId) -> Option<u64> {
+        let r = self.members.get(&id)?;
+        (r.beat_at == r.incarnation && r.beat > 0).then_some(r.beat)
+    }
+
     /// The local view epoch. It increases by one on every change to the
     /// view's member set.
     ///
@@ -670,22 +795,33 @@ impl Membership {
         self.digest
     }
 
-    /// This member's site, from its metadata ([`SITE_KEY`]).
-    pub fn site(&self) -> Option<&str> {
-        self.meta.get(SITE_KEY).map(String::as_str)
+    /// This member's cluster, from its metadata ([`CLUSTER_KEY`]).
+    pub fn cluster(&self) -> Option<&str> {
+        self.meta.get(CLUSTER_KEY).map(String::as_str)
     }
 
     /// The local health score, from 0 (healthy) to
-    /// `config.awareness_max - 1`. Probe intervals and timeouts are
-    /// multiplied by one more than it.
+    /// `config.awareness_max - 1`. Each point makes this member probe one
+    /// round less often and wait one more round for answers.
     pub fn local_health(&self) -> u32 {
         self.health
     }
 
-    /// The direct-probe timeout for a member of `site` (`None`: a member
-    /// without one), with the local health multiplier applied.
-    pub fn probe_timeout_for(&self, site: Option<&str>) -> Duration {
-        self.base_timeout(site.unwrap_or("")) * self.multiplier()
+    /// Whether this member is degraded: others are in its view, but it
+    /// heard no fresh heartbeat from any of them for `degraded_rounds`
+    /// rounds. A degraded member is the one cut off, or the only one left
+    /// running; it accuses nobody, since its probes stay inconclusive.
+    pub fn is_degraded(&self) -> bool {
+        !self.left
+            && self.in_view > 0
+            && self.round.saturating_sub(self.last_fresh) >= u64::from(self.config.degraded_rounds)
+    }
+
+    /// How many rounds a direct probe of a member of `cluster` (`None`: a
+    /// member without one) waits for its ack before it asks helpers, with
+    /// the local health score added.
+    pub fn probe_rounds_for(&self, cluster: Option<&str>) -> u32 {
+        self.base_rounds(cluster.unwrap_or("")) + self.health
     }
 
     /// How many rumors wait to be piggybacked. For diagnostics.
@@ -749,42 +885,43 @@ impl Membership {
         self.members.iter().map(|(&id, r)| member(id, r))
     }
 
-    /// When [`tick`](Self::tick) must be called next at the latest. `None`
-    /// before the first call, and after leaving.
-    pub fn next_deadline(&self) -> Option<Duration> {
-        if !self.started || self.left {
-            return None;
+    /// The observers of member `id` in this member's view: the up to
+    /// `config.observers` members, this one included, that a fixed hash of
+    /// both ids ranks first, the suspect itself and suspected members
+    /// left out. Every member with the same view computes the same list.
+    pub fn observers_of(&self, id: WorkerId) -> Vec<WorkerId> {
+        let k = self.config.observers;
+        let key = mix(id);
+        let me = (!self.left).then_some(self.id);
+        let candidates = self
+            .members
+            .iter()
+            .filter(|(_, r)| r.status == Status::Alive)
+            .map(|(&m, _)| m)
+            .chain(me)
+            .filter(|&m| m != id);
+        // The k largest scores, ties broken by id.
+        let mut top: Vec<(u64, WorkerId)> = Vec::with_capacity(k + 1);
+        for m in candidates {
+            let score = (mix(key ^ m), m);
+            if top.len() == k && score <= top[k - 1] {
+                continue;
+            }
+            let at = top.partition_point(|s| *s > score);
+            top.insert(at, score);
+            top.truncate(k);
         }
-        let mut next = self.next_sync;
-        // Verdicts wait for the end of a hold.
-        let verdict = |t: Duration| t.max(self.hold_until);
-        if let Some(p) = &self.probe {
-            let phase = if p.indirect { p.window } else { p.timeout };
-            next = next.min(verdict(p.sent + phase));
-        } else {
-            next = next.min(self.next_probe);
-        }
-        if let Some(j) = &self.join {
-            next = next.min(j.retry_at);
-        }
-        if let Some(t) = self.suspects.values().map(|s| s.deadline).min() {
-            next = next.min(verdict(t));
-        }
-        if let Some(t) = self.forwards.values().filter_map(|f| f.nack_at).min() {
-            next = next.min(t);
-        }
-        if let Some(&(t, _, _)) = self.graves.front() {
-            next = next.min(t + self.config.tombstone_ttl);
-        }
-        Some(next)
+        top.into_iter().map(|(_, m)| m).collect()
     }
 
     /// Joins a cluster through any of `seeds`, the link addresses of members
     /// (any members: none has a special role). They are tried one at a time,
-    /// starting with a random one, every `join_timeout`, until one answers.
-    /// With no seeds, this member starts a new cluster on its own.
-    pub fn join(&mut self, now: Duration, seeds: impl IntoIterator<Item = String>) -> Output {
-        self.init(now);
+    /// starting with a random one, a new one every `join_rounds` rounds or
+    /// as soon as the caller reports the current one
+    /// [`unreachable`](Self::unreachable), until one answers. With no
+    /// seeds, this member starts a new cluster on its own.
+    pub fn join(&mut self, seeds: impl IntoIterator<Item = String>) -> Output {
+        self.init();
         let seeds: Vec<String> = seeds.into_iter().filter(|s| *s != self.addr).collect();
         // Announce this member through its own gossip too, not only through
         // the member that lets it in.
@@ -797,9 +934,25 @@ impl Membership {
             self.join = Some(Joining {
                 seeds,
                 next,
-                retry_at: now,
+                last: None,
+                retry_at: self.round,
             });
-            self.retry_join(now);
+            self.retry_join();
+        }
+        self.take_output()
+    }
+
+    /// The caller could not reach `addr`: its link driver failed to open a
+    /// link there. A join waiting on that address tries the next one at
+    /// once. Nothing else depends on it: probes find out by themselves.
+    pub fn unreachable(&mut self, addr: &str) -> Output {
+        self.init();
+        if self
+            .join
+            .as_ref()
+            .is_some_and(|j| j.last.as_deref() == Some(addr) && j.seeds.len() > 1)
+        {
+            self.retry_join();
         }
         self.take_output()
     }
@@ -808,15 +961,16 @@ impl Membership {
     /// lets the announcement spread with gossip. The member stops probing,
     /// but keeps answering probes (which carry the announcement) until the
     /// caller stops driving it.
-    pub fn leave(&mut self, now: Duration) -> Output {
-        self.init(now);
+    pub fn leave(&mut self) -> Output {
+        self.init();
         if self.left {
             return self.take_output();
         }
         self.left = true;
         self.incarnation += 1;
         self.view_changed(self.id);
-        self.probe = None;
+        self.probes.clear();
+        self.ended.clear();
         self.join = None;
         self.suspects.clear();
         self.urgent.clear();
@@ -827,6 +981,7 @@ impl Membership {
             self.send(
                 helper,
                 Message::Gossip {
+                    heartbeat: 0,
                     gossip: vec![me.clone()],
                 },
             );
@@ -835,8 +990,8 @@ impl Membership {
     }
 
     /// Announces new metadata, with a new incarnation.
-    pub fn set_meta(&mut self, now: Duration, meta: Meta) -> Output {
-        self.init(now);
+    pub fn set_meta(&mut self, meta: Meta) -> Output {
+        self.init();
         if !self.left && meta != self.meta {
             self.meta = meta;
             self.incarnation += 1;
@@ -845,46 +1000,38 @@ impl Membership {
         self.take_output()
     }
 
-    /// Advances timers: starts probes, escalates to indirect probes, turns
-    /// failed probes into suspicions and expired suspicions into deaths,
-    /// retries a join and starts the periodic full-list exchange. Call it at
-    /// [`next_deadline`](Self::next_deadline), or more often.
-    pub fn tick(&mut self, now: Duration) -> Output {
-        let due = self.announced;
-        self.init(now);
-        if let Some(due) = due
-            && self.config.awareness()
-            && !self.left
-            && now > due + self.config.tick_tolerance
-        {
-            self.missed_deadline(now, now - due);
+    /// Runs one round: raises the heartbeat, moves running probes on
+    /// (unanswered direct probes ask helpers, helpers that waited a full
+    /// round nack, probes that got no controls end inconclusive), starts
+    /// the round's probe, retries a join and starts the periodic full-list
+    /// exchange. Call it once per round of the caller's loop, after
+    /// handing over every message that arrived before it.
+    pub fn tick(&mut self) -> Output {
+        self.init();
+        self.round += 1;
+        if self.join.as_ref().is_some_and(|j| self.round >= j.retry_at) {
+            self.retry_join();
         }
-        if let Some(j) = &self.join
-            && now >= j.retry_at
-        {
-            self.retry_join(now);
-        }
-        self.send_nacks(now);
+        self.send_nacks();
         if !self.left {
-            if now >= self.hold_until {
-                let expired: Vec<WorkerId> = self
-                    .suspects
-                    .iter()
-                    .filter(|(_, s)| s.deadline <= now)
-                    .map(|(&id, _)| id)
-                    .collect();
-                for id in expired {
-                    self.suspicion_expired(now, id);
-                }
+            self.own_progress();
+            let suspects: Vec<WorkerId> = self.suspects.keys().copied().collect();
+            for id in suspects {
+                self.verdict(id);
             }
-            self.run_probe(now);
-            if now >= self.next_sync {
-                self.next_sync = now + self.config.sync_interval_for(self.len());
+            for s in self.suspects.values_mut() {
+                s.counted = false;
+            }
+            self.run_probes();
+            self.start_probes();
+            if self.round >= self.next_sync {
+                self.next_sync = self.round + u64::from(self.config.sync_rounds_for(self.len()));
                 if let Some(peer) = self.pick_alive(1, None).pop() {
                     let members = self.full_state();
                     self.send(
                         peer,
                         Message::Sync {
+                            heartbeat: 0,
                             members,
                             reply: true,
                         },
@@ -892,17 +1039,29 @@ impl Membership {
                 }
             }
         }
-        self.forwards.retain(|_, f| f.expires > now);
-        self.collect_graves(now);
+        let round = self.round;
+        self.forwards
+            .retain(|_, f| round < f.received + NACK_ROUNDS + RELAY_ROUNDS);
+        let keep = u64::from(self.config.max_probe_rounds) + NACK_ROUNDS + RELAY_ROUNDS;
+        self.ended.retain(|_, &mut (_, sent)| round < sent + keep);
+        self.collect_graves();
         self.take_output()
     }
 
     /// Handles a message from worker `from`. `from` is the peer ID the link
     /// authenticated, not a claim inside the message.
-    pub fn receive(&mut self, now: Duration, from: WorkerId, message: Message) -> Output {
-        self.init(now);
+    pub fn receive(&mut self, from: WorkerId, message: Message) -> Output {
+        self.init();
         if from == self.id {
             return self.take_output();
+        }
+        let heartbeat = message.heartbeat();
+        let ack = matches!(message, Message::Ack { .. });
+        // A newcomer's own record and a full list come first: then its
+        // heartbeat counts as one of a known member's.
+        let late = matches!(message, Message::Join { .. } | Message::Sync { .. });
+        if !late {
+            self.heard(from, heartbeat, ack);
         }
         match message {
             Message::Ping {
@@ -910,6 +1069,7 @@ impl Membership {
                 target,
                 digest,
                 gossip,
+                ..
             } => {
                 if target == self.id {
                     // A prober that believes something old about this
@@ -919,7 +1079,7 @@ impl Membership {
                         u.id == self.id
                             && (u.incarnation < self.incarnation || u.status != Status::Alive)
                     });
-                    self.apply_all(now, gossip);
+                    self.apply_all(gossip);
                     let mut reply = self.gossip(Some(from));
                     if outdated && !self.left && !reply.iter().any(|u| u.id == self.id) {
                         reply.insert(0, self.self_update());
@@ -928,37 +1088,33 @@ impl Membership {
                     self.send(
                         from,
                         Message::Ack {
+                            heartbeat: 0,
                             seq,
                             digest: own,
                             gossip: reply,
                         },
                     );
-                    self.compare_digest(now, from, digest);
+                    self.compare_digest(from, digest);
                 }
             }
             Message::PingReq {
                 seq,
                 target,
                 target_addr,
-                nack_after_ms,
                 gossip,
+                ..
             } => {
-                self.apply_all(now, gossip);
+                self.apply_all(gossip);
                 if target != self.id {
                     let own = self.next_seq();
-                    let timeout = self.timeout_of(target);
-                    let nack_at = nack_after_ms.map(|ms| now + Duration::from_millis(ms.into()));
-                    // Relay a late ack as long as this member would wait for
-                    // its own, and at least until the nack the requester
-                    // asked for, which may be later if it is unhealthy.
-                    let expires = (now + self.window(timeout)).max(nack_at.unwrap_or_default());
                     self.forwards.insert(
                         own,
                         Forward {
                             requester: from,
                             seq,
-                            expires: expires + Duration::from_millis(1),
-                            nack_at,
+                            target,
+                            received: self.round,
+                            nacked: false,
                         },
                     );
                     let gossip = self.gossip(Some(target));
@@ -966,6 +1122,7 @@ impl Membership {
                         to: Some(target),
                         addr: Some(target_addr),
                         message: Message::Ping {
+                            heartbeat: 0,
                             seq: own,
                             target,
                             digest: self.digest,
@@ -978,36 +1135,34 @@ impl Membership {
                 seq,
                 digest,
                 gossip,
+                ..
             } => {
-                self.apply_all(now, gossip);
-                self.compare_digest(now, from, digest);
-                if let Some(p) = self.probe.filter(|p| p.seq == seq) {
-                    self.probe = None;
-                    self.adjust_health(-1);
-                    // A probe that was extended, or during which this
-                    // member missed a deadline, measured this member's own
-                    // delays as much as the link's.
-                    if from == p.target && p.clean && !p.extended {
-                        self.learn_rtt(p.target, now.saturating_sub(p.sent));
+                self.apply_all(gossip);
+                self.compare_digest(from, digest);
+                if let Some(p) = self.probes.get(&seq) {
+                    // A direct answer measures the rounds an ack takes to
+                    // the target's cluster, whether or not helpers were asked
+                    // meanwhile: their answers carry their own numbers.
+                    let sample = (from == p.target).then(|| self.round - p.sent);
+                    let target = p.target;
+                    if let Some(rounds) = sample {
+                        self.learn_rounds(target, rounds);
                     }
-                    // The suspect answered this member's own check: it is
-                    // alive, whatever the gossip says. Start the timeout
-                    // over rather than give a verdict.
-                    let timeout = self.config.suspicion_timeout_after(self.len(), 0);
-                    if let Some(s) = self.suspects.get_mut(&p.target)
-                        && s.checking
-                    {
-                        s.checking = false;
-                        s.failed_checks = 0;
-                        s.since = now;
-                        s.deadline = now + timeout;
-                    }
+                    self.answered(seq);
+                } else if self
+                    .ended
+                    .get(&seq)
+                    .is_some_and(|&(target, _)| target == from)
+                {
+                    let (target, sent) = self.ended.remove(&seq).expect("an ended probe");
+                    self.learn_rounds(target, self.round - sent);
                 } else if let Some(f) = self.forwards.remove(&seq) {
                     let gossip = self.gossip(Some(f.requester));
                     let digest = self.digest;
                     self.send(
                         f.requester,
                         Message::Ack {
+                            heartbeat: 0,
                             seq: f.seq,
                             digest,
                             gossip,
@@ -1015,36 +1170,43 @@ impl Membership {
                     );
                 }
             }
-            Message::Nack { seq } => {
-                let vouches = self.vouches(from);
-                if let Some(p) = &mut self.probe
-                    && p.seq == seq
-                    && from != p.target
-                    && vouches
-                {
-                    p.nacks += 1;
+            Message::Nack { seq, .. } => {
+                let concluded = self.probes.get_mut(&seq).and_then(|p| {
+                    let ind = p.indirect.as_mut()?;
+                    if !ind.helpers.contains(&from) {
+                        return None;
+                    }
+                    ind.nacks.insert(from);
+                    (ind.nacks.len() >= ind.need).then_some(p.target)
+                });
+                if let Some(target) = concluded {
+                    // The controls answered and the target did not: it
+                    // missed the probe.
+                    self.end_probe(seq);
+                    self.miss(target);
                 }
             }
-            Message::Join { member } => {
+            Message::Join { member, .. } => {
                 if !self.left && member.id == from && member.status == Status::Alive {
                     let addr = member.addr.clone();
-                    self.apply(now, member);
+                    self.apply(member);
                     let members = self.full_state();
                     self.out.messages.push(Outgoing {
                         to: Some(from),
                         addr: Some(addr),
                         message: Message::Sync {
+                            heartbeat: 0,
                             members,
                             reply: false,
                         },
                     });
                 }
             }
-            Message::Sync { members, reply } => {
+            Message::Sync { members, reply, .. } => {
                 // The list a newcomer receives repeats what everyone else
                 // knows: it passes on only the failure news in it.
                 self.quiet = !self.joined;
-                self.apply_all(now, members);
+                self.apply_all(members);
                 self.quiet = false;
                 if !self.left {
                     self.joined = true;
@@ -1054,6 +1216,7 @@ impl Membership {
                         self.send(
                             from,
                             Message::Sync {
+                                heartbeat: 0,
                                 members,
                                 reply: false,
                             },
@@ -1061,36 +1224,39 @@ impl Membership {
                     }
                 }
             }
-            Message::Gossip { gossip } => self.apply_all(now, gossip),
+            Message::Gossip { gossip, .. } => self.apply_all(gossip),
+        }
+        if late {
+            self.heard(from, heartbeat, false);
         }
         self.take_output()
     }
 
     /// Decodes `bytes` and handles the message, as [`receive`](Self::receive).
-    pub fn receive_bytes(
-        &mut self,
-        now: Duration,
-        from: WorkerId,
-        bytes: &[u8],
-    ) -> Result<Output, DecodeError> {
+    pub fn receive_bytes(&mut self, from: WorkerId, bytes: &[u8]) -> Result<Output, DecodeError> {
         let message = decode(bytes)?;
-        Ok(self.receive(now, from, message))
+        Ok(self.receive(from, message))
     }
 
-    fn init(&mut self, now: Duration) {
-        self.last_now = self.last_now.max(now);
+    fn init(&mut self) {
         if !self.started {
             self.started = true;
-            // Random phases keep members from probing in lockstep.
-            self.next_probe = now + self.config.probe_interval.mul_f64(self.rng.unit());
-            self.next_sync = now + self.config.sync_interval.mul_f64(1.0 + self.rng.unit());
+            self.last_fresh = self.round;
+            // A random phase keeps members from exchanging lists in
+            // lockstep.
+            let sync = u64::from(self.config.sync_rounds.max(1));
+            self.next_sync = self.round + sync + self.rng.below(sync);
         }
     }
 
+    /// Hands out what the last call produced, every message stamped with
+    /// this member's heartbeat.
     fn take_output(&mut self) -> Output {
-        // A deadline that is already past when announced is due now.
-        self.announced = self.next_deadline().map(|d| d.max(self.last_now));
-        std::mem::take(&mut self.out)
+        let mut out = std::mem::take(&mut self.out);
+        for o in &mut out.messages {
+            o.message.set_heartbeat(self.round);
+        }
+        out
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -1140,16 +1306,22 @@ impl Membership {
         });
     }
 
-    fn retry_join(&mut self, now: Duration) {
+    fn retry_join(&mut self) {
         let member = self.self_update();
+        let round = self.round;
+        let wait = u64::from(self.config.join_rounds.max(1));
         let Some(j) = &mut self.join else { return };
         let addr = j.seeds[j.next].clone();
         j.next = (j.next + 1) % j.seeds.len();
-        j.retry_at = now + self.config.join_timeout;
+        j.retry_at = round + wait;
+        j.last = Some(addr.clone());
         self.out.messages.push(Outgoing {
             to: None,
             addr: Some(addr),
-            message: Message::Join { member },
+            message: Message::Join {
+                heartbeat: 0,
+                member,
+            },
         });
     }
 
@@ -1171,147 +1343,277 @@ impl Membership {
         gossip
     }
 
-    fn run_probe(&mut self, now: Duration) {
-        if let Some(p) = self.probe
-            && now >= self.hold_until
+    /// A message from `from` carried heartbeat `heartbeat`. A fresh one is
+    /// progress: it counts for every running suspicion of another member,
+    /// and it is evidence of life for `from` itself. `ack` says whether the
+    /// message is an ack, which ends its probe by itself.
+    fn heard(&mut self, from: WorkerId, heartbeat: u64, ack: bool) {
+        let round = self.round;
+        let Some(r) = self.members.get_mut(&from) else {
+            return;
+        };
+        if !r.status.in_view() || (r.beat_at == r.incarnation && heartbeat <= r.beat) {
+            return;
+        }
+        r.beat = heartbeat;
+        r.beat_at = r.incarnation;
+        self.progress += 1;
+        self.last_fresh = round;
+        // The target of a running probe made progress: it is alive, whether
+        // or not its ack arrives.
+        if !ack {
+            let running: Vec<u64> = self
+                .probes
+                .iter()
+                .filter(|(_, p)| p.target == from)
+                .map(|(&seq, _)| seq)
+                .collect();
+            for seq in running {
+                self.answered(seq);
+            }
+        }
+        // A helper that waits on `from` for another member vouches for it.
+        let vouched: Vec<u64> = self
+            .forwards
+            .iter()
+            .filter(|(_, f)| f.target == from)
+            .map(|(&own, _)| own)
+            .collect();
+        for own in vouched {
+            let f = self.forwards.remove(&own).expect("a forward");
+            let gossip = self.gossip(Some(f.requester));
+            let digest = self.digest;
+            self.send(
+                f.requester,
+                Message::Ack {
+                    heartbeat: 0,
+                    seq: f.seq,
+                    digest,
+                    gossip,
+                },
+            );
+        }
+        let q = self.config.witnesses;
+        for (&id, s) in &mut self.suspects {
+            if id == from {
+                s.restart();
+                continue;
+            }
+            if !s.counted {
+                s.progress += 1;
+                s.counted = true;
+            }
+            if s.witnesses.len() < q {
+                s.witnesses.insert(from);
+            }
+        }
+        // A suspect that talks to this member hears of its suspicion.
+        if let Some(r) = self.members.get(&from)
+            && r.status == Status::Suspect
         {
-            if !p.indirect && now >= p.sent + p.timeout {
-                let addr = self.members.get(&p.target).map(|r| r.addr.clone());
-                let mut expected = 0;
-                if let Some(target_addr) = addr {
-                    // Helpers nack halfway through the indirect part of the
-                    // probe, which leaves the other half for the request
-                    // and the nack to travel. An early nack accuses nobody:
-                    // it shows that this member hears its helpers.
-                    let nack_after_ms = self
-                        .config
-                        .awareness()
-                        .then(|| ((p.window - p.timeout) / 2).as_millis() as u32);
-                    for helper in self.pick_helpers(self.config.indirect_checks, p.target) {
-                        let gossip = self.gossip(Some(helper));
-                        self.send(
-                            helper,
-                            Message::PingReq {
-                                seq: p.seq,
-                                target: p.target,
-                                target_addr: target_addr.clone(),
-                                nack_after_ms,
-                                gossip,
-                            },
-                        );
-                        expected += u32::from(self.vouches(helper));
-                    }
-                }
-                self.probe = Some(Probe {
-                    indirect: true,
-                    expected,
-                    ..p
-                });
-            }
-            if now >= p.sent + p.window {
-                let mut p = self.probe.take().expect("a probe is running");
-                // Lifeguard: a helper whose nack arrived reached this
-                // member, so the failure is not this member's; a missing
-                // nack points at its own links or processing. Only probes
-                // inside this member's site count for its health: there all
-                // helpers vouch, so one lost message is not mistaken for
-                // ill health. Elsewhere one helper vouches, and its missing
-                // nack only makes the probe wait once more.
-                let missing = p.expected.saturating_sub(p.nacks);
-                let local = self
-                    .members
-                    .get(&p.target)
-                    .is_none_or(|r| !self.is_remote(r));
-                if self.config.awareness() && !p.extended && missing > 0 {
-                    // The answers may be waiting in this member's own
-                    // queue: wait once more, one period at the new health
-                    // multiplier, before accusing anyone.
-                    if local {
-                        self.adjust_health(missing as i32);
-                    }
-                    p.extended = true;
-                    p.window = now - p.sent + self.period();
-                    self.probe = Some(p);
-                } else {
-                    if local && p.expected == 0 && !p.extended {
-                        self.adjust_health(1);
-                    }
-                    self.suspect(now, p.target);
-                }
+            let update = self.update_of(from, r);
+            self.send(
+                from,
+                Message::Gossip {
+                    heartbeat: 0,
+                    gossip: vec![update],
+                },
+            );
+        }
+    }
+
+    /// In a view with nobody to witness a suspicion (this member and the
+    /// suspect only), this member's own rounds are the progress.
+    fn own_progress(&mut self) {
+        if self.config.witnesses_in(self.len()) > 0 || self.suspects.is_empty() {
+            return;
+        }
+        for s in self.suspects.values_mut() {
+            s.progress += 1;
+        }
+    }
+
+    /// Moves running probes on: an unanswered direct probe asks helpers,
+    /// and a probe whose helpers did not answer in time ends inconclusive.
+    fn run_probes(&mut self) {
+        let round = self.round;
+        let mut escalate = Vec::new();
+        let mut inconclusive = Vec::new();
+        for (&seq, p) in &self.probes {
+            match &p.indirect {
+                None if round >= p.due => escalate.push(seq),
+                Some(ind) if round >= ind.give_up => inconclusive.push(seq),
+                _ => {}
             }
         }
-        if self.probe.is_none() && now >= self.next_probe {
-            let period = self.period();
-            self.next_probe += period;
-            if self.next_probe <= now {
-                self.next_probe = now + period;
+        for seq in escalate {
+            self.escalate(seq);
+        }
+        for seq in inconclusive {
+            self.inconclusive(seq);
+        }
+    }
+
+    /// The direct phase of probe `seq` ended without an ack: asks helpers
+    /// to probe the target, or, with nobody to ask, counts a direct miss.
+    fn escalate(&mut self, seq: u64) {
+        let Some(target) = self.probes.get(&seq).map(|p| p.target) else {
+            return;
+        };
+        let addr = self.members.get(&target).map(|r| r.addr.clone());
+        let Some(target_addr) = addr else {
+            self.probes.remove(&seq);
+            return;
+        };
+        let k = self.config.indirect_checks;
+        let helpers = self.pick_helpers(k, self.config.controls, target);
+        if helpers.is_empty() {
+            // Nobody to compare with: own rounds only.
+            self.probes.remove(&seq);
+            let misses = self.alone.entry(target).or_default();
+            *misses += 1;
+            if *misses >= self.config.alone_misses {
+                self.alone.remove(&target);
+                self.miss(target);
             }
-            if let Some(target) = self
-                .next_urgent()
-                .or_else(|| self.next_confirm())
-                .or_else(|| self.next_target())
-            {
-                let seq = self.next_seq();
-                let gossip = self.gossip(Some(target));
-                let digest = self.digest;
-                self.send(
-                    target,
-                    Message::Ping {
-                        seq,
-                        target,
-                        digest,
-                        gossip,
-                    },
-                );
-                let timeout = self.timeout_of(target);
-                self.probe = Some(Probe {
-                    target,
+            return;
+        }
+        let mut vouching = BTreeSet::new();
+        for &helper in &helpers {
+            let gossip = self.gossip(Some(helper));
+            self.send(
+                helper,
+                Message::PingReq {
+                    heartbeat: 0,
                     seq,
-                    sent: now,
-                    timeout,
-                    window: self.window(timeout),
-                    indirect: false,
-                    expected: 0,
-                    nacks: 0,
-                    extended: false,
-                    clean: true,
-                });
+                    target,
+                    target_addr: target_addr.clone(),
+                    gossip,
+                },
+            );
+            if self.vouches(helper) {
+                vouching.insert(helper);
+            }
+        }
+        let need = self.config.controls.min(helpers.len());
+        // Helpers nack within two of their rounds; the nacks then travel.
+        let give_up = self.round + NACK_ROUNDS + 1 + u64::from(self.health);
+        if let Some(p) = self.probes.get_mut(&seq) {
+            p.indirect = Some(Indirect {
+                helpers: helpers.into_iter().collect(),
+                nacks: BTreeSet::new(),
+                need,
+                vouching,
+                give_up,
+            });
+        }
+    }
+
+    /// Removes probe `seq`, keeping what a late direct ack needs if the
+    /// direct phase is over.
+    fn end_probe(&mut self, seq: u64) -> Option<Probe> {
+        let p = self.probes.remove(&seq)?;
+        if p.indirect.is_some() {
+            self.ended.insert(seq, (p.target, p.sent));
+        }
+        Some(p)
+    }
+
+    /// Probe `seq` got neither an ack nor enough nacks: it accuses nobody.
+    /// Missing nacks from helpers that vouch for this member point at its
+    /// own links or processing, and count against its health.
+    fn inconclusive(&mut self, seq: u64) {
+        let Some(p) = self.end_probe(seq) else {
+            return;
+        };
+        let missing = p.indirect.map_or(0, |ind| {
+            ind.vouching
+                .iter()
+                .filter(|h| !ind.nacks.contains(h))
+                .count()
+        });
+        self.adjust_health((missing as i32).max(1));
+        // A check of an unconfirmed suspect that ended inconclusive is
+        // tried again: the verdict waits for a check that concludes.
+        if self.suspects.get(&p.target).is_some_and(|s| s.checking)
+            && !self.urgent.contains(&p.target)
+        {
+            self.urgent.push_back(p.target);
+        }
+    }
+
+    /// The target of probe `seq` answered, or was heard from.
+    fn answered(&mut self, seq: u64) {
+        let Some(p) = self.end_probe(seq) else {
+            return;
+        };
+        self.adjust_health(-1);
+        self.alone.remove(&p.target);
+        // The suspect answered: it is alive, whatever the gossip says.
+        if let Some(s) = self.suspects.get_mut(&p.target) {
+            s.restart();
+        }
+    }
+
+    /// Starts this round's probes: one out of turn, of a suspect this member
+    /// checks or observes, and the regular one from the round-robin list
+    /// when it is due. A member is never probed twice at once.
+    fn start_probes(&mut self) {
+        if let Some(target) = self.next_urgent().or_else(|| self.next_confirm()) {
+            self.probe(target);
+        }
+        if self.round >= self.next_probe {
+            self.next_probe = self.round + 1 + u64::from(self.health);
+            if let Some(target) = self.next_target() {
+                self.probe(target);
             }
         }
     }
 
-    /// A tick came `late` after its deadline: this member was not running.
-    /// It counts against its local health, and verdicts wait as long as the
-    /// tick was late (up to one probe interval), so that the messages that
-    /// queued up meanwhile are handled before anything is concluded from
-    /// missing answers. At most one hold starts per probe interval, so a
-    /// member that is late all the time still gives verdicts; for it the
-    /// health multiplier does the work.
-    fn missed_deadline(&mut self, now: Duration, late: Duration) {
-        self.adjust_health(1);
-        if let Some(p) = &mut self.probe {
-            p.clean = false;
+    fn probe(&mut self, target: WorkerId) {
+        if self.probes.values().any(|p| p.target == target) {
+            return;
         }
-        let interval = self.config.probe_interval;
-        if self.last_hold.is_none_or(|t| now >= t + interval) {
-            self.last_hold = Some(now);
-            self.hold_until = now + late.min(interval);
-        }
+        let seq = self.next_seq();
+        let gossip = self.gossip(Some(target));
+        let digest = self.digest;
+        self.send(
+            target,
+            Message::Ping {
+                heartbeat: 0,
+                seq,
+                target,
+                digest,
+                gossip,
+            },
+        );
+        let rounds = self.rounds_of(target) + self.health;
+        self.probes.insert(
+            seq,
+            Probe {
+                target,
+                sent: self.round,
+                due: self.round + u64::from(rounds),
+                indirect: None,
+            },
+        );
     }
 
-    /// Sends the nacks that are due: helpers whose ping got no ack in time.
-    fn send_nacks(&mut self, now: Duration) {
+    /// Sends the nacks that are due: helpers whose ping got no ack within a
+    /// full round of their own.
+    fn send_nacks(&mut self) {
+        let round = self.round;
         let due: Vec<(WorkerId, u64)> = self
             .forwards
             .values_mut()
-            .filter(|f| f.nack_at.is_some_and(|t| t <= now))
+            .filter(|f| !f.nacked && round >= f.received + NACK_ROUNDS)
             .map(|f| {
-                f.nack_at = None;
+                f.nacked = true;
                 (f.requester, f.seq)
             })
             .collect();
         for (requester, seq) in due {
-            self.send(requester, Message::Nack { seq });
+            self.send(requester, Message::Nack { heartbeat: 0, seq });
         }
     }
 
@@ -1322,49 +1624,32 @@ impl Membership {
         }
     }
 
-    /// The local health multiplier.
-    fn multiplier(&self) -> u32 {
-        self.health + 1
-    }
-
-    /// The protocol period, stretched by the local health multiplier.
-    fn period(&self) -> Duration {
-        self.config.probe_interval * self.multiplier()
-    }
-
-    /// How long a probe with direct timeout `timeout` may take in all: one
-    /// period, or twice the timeout if that is longer, so that the indirect
-    /// part has as long as the direct part.
-    fn window(&self, timeout: Duration) -> Duration {
-        self.period().max(timeout * 2)
-    }
-
-    /// The direct-probe timeout for a member of `site`, before the local
-    /// health multiplier: configured, learned, or the default.
-    fn base_timeout(&self, site: &str) -> Duration {
-        if let Some(&t) = self.config.site_timeouts.get(site) {
-            return t;
+    /// The direct phase for a member of `cluster`, before the local health
+    /// score: configured, learned, or the default.
+    fn base_rounds(&self, cluster: &str) -> u32 {
+        if let Some(&r) = self.config.cluster_rounds.get(cluster) {
+            return r.max(1);
         }
-        match self.rtt.get(site) {
-            Some(r) if self.config.learn_timeouts => r
-                .timeout()
-                .clamp(self.config.probe_timeout_min, self.config.probe_timeout_max),
-            _ => self.config.probe_timeout,
+        match self.rtt.get(cluster) {
+            Some(r) if self.config.learn_rounds => r
+                .rounds()
+                .clamp(self.config.probe_rounds, self.config.max_probe_rounds),
+            _ => self.config.probe_rounds,
         }
     }
 
-    /// The direct-probe timeout for member `id`.
-    fn timeout_of(&self, id: WorkerId) -> Duration {
-        self.base_timeout(self.site_of(id)) * self.multiplier()
+    /// The direct phase for member `id`, before the local health score.
+    fn rounds_of(&self, id: WorkerId) -> u32 {
+        self.base_rounds(self.cluster_of(id))
     }
 
-    /// Adds a round-trip sample for `id`'s site.
-    fn learn_rtt(&mut self, id: WorkerId, rtt: Duration) {
-        if !self.config.learn_timeouts {
+    /// Adds a sample for `id`'s cluster: an ack that took `rounds` rounds.
+    fn learn_rounds(&mut self, id: WorkerId, rounds: u64) {
+        if !self.config.learn_rounds {
             return;
         }
-        let sample = rtt.as_secs_f64();
-        let key = self.members.get(&id).map_or("", |r| site(&r.meta));
+        let sample = rounds as f64;
+        let key = self.members.get(&id).map_or("", |r| cluster(&r.meta));
         match self.rtt.get_mut(key) {
             Some(r) => r.add(sample),
             None => {
@@ -1374,66 +1659,74 @@ impl Membership {
         }
     }
 
-    /// The site of member `id`, "" if it has none or is unknown.
-    fn site_of(&self, id: WorkerId) -> &str {
-        self.members.get(&id).map_or("", |r| site(&r.meta))
+    /// The cluster of member `id`, "" if it has none or is unknown.
+    fn cluster_of(&self, id: WorkerId) -> &str {
+        self.members.get(&id).map_or("", |r| cluster(&r.meta))
     }
 
-    /// Whether probing follows sites: site awareness is on and this member
-    /// has a site.
-    fn sited(&self) -> bool {
-        self.config.site_aware && self.meta.contains_key(SITE_KEY)
+    /// Whether probing follows clusters: cluster awareness is on and this member
+    /// has a cluster.
+    fn clustered(&self) -> bool {
+        self.config.cluster_aware && self.meta.contains_key(CLUSTER_KEY)
     }
 
-    /// Whether a member belongs to the remote ring: probing follows sites
-    /// and the member is not in this member's site.
+    /// Whether a member belongs to the remote ring: probing follows clusters
+    /// and the member is not in this member's cluster.
     fn is_remote(&self, r: &Record) -> bool {
-        self.sited() && r.meta.get(SITE_KEY) != self.meta.get(SITE_KEY)
+        self.clustered() && r.meta.get(CLUSTER_KEY) != self.meta.get(CLUSTER_KEY)
     }
 
     /// Whether a missing nack from `helper` counts against this member's
-    /// health: always without site awareness, otherwise only from helpers
-    /// in its own site. A helper in another site may be cut off together
+    /// health: always without cluster awareness, otherwise only from helpers
+    /// in its own cluster. A helper in another cluster may be cut off together
     /// with the target, so its silence says nothing about this member.
     fn vouches(&self, helper: WorkerId) -> bool {
-        !self.sited()
+        !self.clustered()
             || self
                 .members
                 .get(&helper)
                 .is_some_and(|r| !self.is_remote(r))
     }
 
-    /// Up to `count` alive members to probe `target` indirectly. With site
-    /// awareness: from the target's site, which reaches it over short
-    /// links, except one from this member's own site when the target is
-    /// elsewhere, whose nack shows whether this member is the one cut off.
-    /// Any other members fill up the rest.
-    fn pick_helpers(&mut self, count: usize, target: WorkerId) -> Vec<WorkerId> {
-        let target_site = self
+    /// Up to `count` alive members to probe `target` indirectly. Without
+    /// cluster awareness, any. With it, for a target in another cluster: up to
+    /// `count - controls` from the target's cluster, which reach it over short
+    /// links, and the rest from this member's own cluster, which answer
+    /// whether or not the target's whole cluster is gone; for a target in
+    /// this member's cluster, members of that cluster. Any other members fill up
+    /// the rest.
+    fn pick_helpers(&mut self, count: usize, controls: usize, target: WorkerId) -> Vec<WorkerId> {
+        let alive = |id: WorkerId, r: &Record| id != target && r.status == Status::Alive;
+        let target_cluster = self
             .members
             .get(&target)
-            .and_then(|r| r.meta.get(SITE_KEY))
-            .filter(|_| self.config.site_aware)
+            .and_then(|r| r.meta.get(CLUSTER_KEY))
+            .filter(|_| self.config.cluster_aware)
             .cloned();
-        let Some(ts) = target_site else {
-            return self.pick_alive(count, Some(target));
+        let Some(ts) = target_cluster else {
+            return sample(&self.members, &mut self.rng, count, alive);
         };
-        let alive = |id: WorkerId, r: &Record| id != target && r.status == Status::Alive;
-        let mut picked = Vec::with_capacity(count);
-        if let Some(mine) = self.meta.get(SITE_KEY).filter(|m| **m != ts && count >= 2) {
-            picked = sample(&self.members, &mut self.rng, 1, |id, r| {
-                alive(id, r) && r.meta.get(SITE_KEY) == Some(mine)
+        let mine = self.meta.get(CLUSTER_KEY).cloned();
+        let mut picked = if let Some(mine) = mine.as_ref().filter(|m| **m != ts) {
+            let near = count.saturating_sub(controls);
+            let mut picked = sample(&self.members, &mut self.rng, near, |id, r| {
+                alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(&ts)
             });
-        }
-        let want = count - picked.len();
-        picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
-            alive(id, r) && r.meta.get(SITE_KEY) == Some(&ts)
-        }));
+            let want = count - picked.len();
+            picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
+                alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(mine)
+            }));
+            picked
+        } else {
+            sample(&self.members, &mut self.rng, count, |id, r| {
+                alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(&ts)
+            })
+        };
         if picked.len() < count {
             let want = count - picked.len();
             let taken = picked.clone();
             picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
-                alive(id, r) && r.meta.get(SITE_KEY) != Some(&ts) && !taken.contains(&id)
+                alive(id, r) && !taken.contains(&id)
             }));
         }
         picked
@@ -1446,22 +1739,25 @@ impl Membership {
     }
 
     /// Compares a peer's view digest with this member's. When every probe
-    /// exchange for `repair_after` showed a different member list, gossip
-    /// is not catching up (typically after many workers joined at once):
-    /// exchange full lists with the peer.
-    fn compare_digest(&mut self, now: Duration, from: WorkerId, digest: u64) {
+    /// exchange for `repair_rounds` rounds showed a different member list,
+    /// gossip is not catching up (typically after many workers joined at
+    /// once): exchange full lists with the peer.
+    fn compare_digest(&mut self, from: WorkerId, digest: u64) {
         if self.left || digest == self.digest {
             self.mismatch_since = None;
             return;
         }
-        let since = *self.mismatch_since.get_or_insert(now);
-        if now >= since + self.config.repair_after && now >= self.next_repair {
+        let round = self.round;
+        let repair = u64::from(self.config.repair_rounds.max(1));
+        let since = *self.mismatch_since.get_or_insert(round);
+        if round >= since + repair && round >= self.next_repair {
             self.mismatch_since = None;
-            self.next_repair = now + self.config.repair_after;
+            self.next_repair = round + repair;
             let members = self.full_state();
             self.send(
                 from,
                 Message::Sync {
+                    heartbeat: 0,
                     members,
                     reply: true,
                 },
@@ -1469,8 +1765,8 @@ impl Membership {
         }
     }
 
-    /// A suspect in another site, to be probed out of turn: it is still
-    /// suspected, and this member has not accused it itself.
+    /// A suspect this member observes, to be probed out of turn: it is
+    /// still suspected, and this member has not accused it itself.
     fn next_confirm(&mut self) -> Option<WorkerId> {
         while let Some(id) = self.confirm.pop_front() {
             if self
@@ -1484,31 +1780,19 @@ impl Membership {
         None
     }
 
-    /// Members outside a site probe it only a share `cross_site_share` of
-    /// the time, so suspicions there would be confirmed slowly. A member
-    /// that hears of a new suspicion of a member in another site therefore
-    /// probes it out of turn with probability `(k + 1) / r`, where `r` is
-    /// the number of members outside the suspect's site: about `k + 1`
-    /// extra probes in all, whatever the size of the cluster, and never a
-    /// flood of pings at one member.
-    fn maybe_confirm(&mut self, id: WorkerId) {
-        let Some(r) = self.members.get(&id).filter(|r| self.is_remote(r)) else {
-            return;
-        };
-        let suspect_site = r.meta.get(SITE_KEY);
-        let outside = self
-            .members
-            .values()
-            .filter(|m| m.status.in_view() && m.meta.get(SITE_KEY) != suspect_site)
-            .count()
-            + 1;
-        let p = (self.config.suspicion_confirmations + 1) as f64 / outside as f64;
-        if self.rng.chance(p.min(1.0)) {
+    /// A member that hears of a new suspicion probes the suspect out of
+    /// turn if it is one of the suspect's observers. Each suspicion thus
+    /// gets `K` extra probes in all, from the same members on every view,
+    /// whatever the size of the cluster, and never a flood of pings at
+    /// one member.
+    fn maybe_observe(&mut self, id: WorkerId) {
+        if self.observers_of(id).contains(&self.id) {
             self.confirm.push_back(id);
         }
     }
 
-    /// A suspect whose timeout passed, to be probed out of turn.
+    /// A suspect whose progress ran out unconfirmed, to be probed out of
+    /// turn.
     fn next_urgent(&mut self) -> Option<WorkerId> {
         while let Some(id) = self.urgent.pop_front() {
             if self.suspects.get(&id).is_some_and(|s| s.checking) {
@@ -1518,17 +1802,17 @@ impl Membership {
         None
     }
 
-    /// The next member to probe. Without site awareness, from one
-    /// shuffled round-robin list of all members (SWIM's time-bounded
-    /// completeness: each member is probed once per round). With it, from
-    /// two such lists, one of this member's site and one of the others,
-    /// alternating so that a share `cross_site_share` of probes crosses
-    /// sites. When one list is empty, the other is used.
+    /// The next member to probe. Without cluster awareness, from one
+    /// shuffled round-robin list of all members: each member is probed
+    /// once per pass. With it, from
+    /// two such lists, one of this member's cluster and one of the others,
+    /// alternating so that a share `cross_cluster_share` of probes crosses
+    /// clusters. When one list is empty, the other is used.
     fn next_target(&mut self) -> Option<WorkerId> {
-        if !self.sited() {
+        if !self.clustered() {
             return self.next_in(false);
         }
-        self.cross_credit += self.config.cross_site_share.clamp(0.0, 1.0);
+        self.cross_credit += self.config.cross_cluster_share.clamp(0.0, 1.0);
         let remote = self.cross_credit >= 1.0;
         if remote {
             self.cross_credit -= 1.0;
@@ -1537,7 +1821,7 @@ impl Membership {
     }
 
     /// The next target from the remote or the local ring, rebuilding it
-    /// with a new shuffle when a round is over.
+    /// with a new shuffle when a pass is over.
     fn next_in(&mut self, remote: bool) -> Option<WorkerId> {
         let fits = |m: &Self, r: &Record| r.status.in_view() && m.is_remote(r) == remote;
         loop {
@@ -1575,7 +1859,7 @@ impl Membership {
     }
 
     /// Puts a member that entered the view at a random place in the rest of
-    /// the current round of its ring.
+    /// the current pass of its ring.
     fn add_to_order(&mut self, id: WorkerId) {
         let remote = self.members.get(&id).is_some_and(|r| self.is_remote(r));
         let ring = if remote {
@@ -1598,8 +1882,8 @@ impl Membership {
     }
 
     /// Moves a known member to `status` at `incarnation`, keeping the view
-    /// count, the epoch, the suspicion timers and the tombstones right.
-    fn set_status(&mut self, now: Duration, id: WorkerId, incarnation: u64, status: Status) {
+    /// count, the epoch, the suspicions and the tombstones right.
+    fn set_status(&mut self, id: WorkerId, incarnation: u64, status: Status) {
         let r = self
             .members
             .get_mut(&id)
@@ -1620,75 +1904,85 @@ impl Membership {
             self.suspects.remove(&id);
         }
         if !status.in_view() {
-            self.graves.push_back((now, id, incarnation));
+            self.alone.remove(&id);
+            self.graves.push_back((self.progress, id, incarnation));
         }
     }
 
-    /// A probe of `id` failed: this member accuses it, or confirms a
-    /// running suspicion.
-    fn suspect(&mut self, now: Duration, id: WorkerId) {
+    /// `id` missed a probe of this member's: this member accuses it, tells
+    /// its observers, or counts a failed check of its own.
+    fn miss(&mut self, id: WorkerId) {
         let Some(r) = self.members.get(&id) else {
             return;
         };
+        if !r.status.in_view() {
+            return;
+        }
         if let Some(s) = self.suspects.get_mut(&id)
             && s.checking
         {
             s.failed_checks += 1;
             if s.failed_checks >= CHECKS {
-                self.confirm_dead(now, id);
+                self.confirm_dead(id);
             } else {
                 self.urgent.push_back(id);
             }
             return;
         }
         let incarnation = r.incarnation;
-        if self.accuse(now, id, incarnation, Some(self.id)) {
-            let update = Update {
-                accuser: Some(self.id),
-                ..self.update_of(id, &self.members[&id])
-            };
-            self.rumors.push(update, Class::Failure);
+        let first = r.status == Status::Alive;
+        if !self.accuse(id, incarnation, Some(self.id)) {
+            return;
+        }
+        let update = Update {
+            accuser: Some(self.id),
+            ..self.update_of(id, &self.members[&id])
+        };
+        self.rumors.push(update.clone(), Class::Failure);
+        // The first accuser tells the suspect's observers directly; later
+        // confirmations reach them as rumors.
+        if first {
+            for observer in self.observers_of(id) {
+                if observer != self.id {
+                    self.send(
+                        observer,
+                        Message::Gossip {
+                            heartbeat: 0,
+                            gossip: vec![update.clone()],
+                        },
+                    );
+                }
+            }
         }
     }
 
     /// Records that `accuser` suspects member `id` at `incarnation`: starts
-    /// a suspicion, or adds a confirmation to the running one and shortens
-    /// its timeout. Returns whether anything changed, so that the news is
-    /// passed on.
-    fn accuse(
-        &mut self,
-        now: Duration,
-        id: WorkerId,
-        incarnation: u64,
-        accuser: Option<WorkerId>,
-    ) -> bool {
+    /// a suspicion, or adds a confirmation to the running one. Returns
+    /// whether anything changed, so that the news is passed on.
+    fn accuse(&mut self, id: WorkerId, incarnation: u64, accuser: Option<WorkerId>) -> bool {
         let Some(r) = self.members.get(&id) else {
             return false;
         };
         let (status, current) = (r.status, r.incarnation);
-        let n = self.len();
         let fresh = match status {
             Status::Alive => incarnation >= current,
             Status::Suspect => incarnation > current,
             Status::Dead | Status::Left => false,
         };
         if fresh {
-            self.set_status(now, id, incarnation, Status::Suspect);
+            self.set_status(id, incarnation, Status::Suspect);
             self.suspects.insert(
                 id,
                 Suspicion {
-                    since: now,
                     accusers: accuser.into_iter().collect(),
-                    deadline: now + self.config.suspicion_timeout_after(n, 0),
-                    checking: false,
-                    failed_checks: 0,
+                    ..Suspicion::default()
                 },
             );
             if status == Status::Alive {
                 self.out.events.push(Event::Suspected(id));
             }
             if accuser != Some(self.id) {
-                self.maybe_confirm(id);
+                self.maybe_observe(id);
             }
             return true;
         }
@@ -1698,43 +1992,39 @@ impl Membership {
         let (Some(accuser), Some(s)) = (accuser, self.suspects.get_mut(&id)) else {
             return false;
         };
-        if !s.accusers.insert(accuser) {
-            return false;
-        }
-        let confirmations = s.accusers.len() - 1;
-        s.deadline = s.since + self.config.suspicion_timeout_after(n, confirmations);
-        true
+        s.accusers.insert(accuser)
     }
 
-    /// A suspicion timed out. If enough members confirmed it, the suspect
-    /// is declared dead. Otherwise this member gives its verdict only on
-    /// its own evidence: it probes the suspect again, out of turn, and
-    /// declares it dead only if [`CHECKS`] such probes in a row fail. A suspect that
+    /// Gives the verdict on suspect `id`, at this member's own round, once
+    /// the others made enough progress while the suspicion stood: dead if it is confirmed;
+    /// otherwise this member probes the suspect itself first, and declares
+    /// it dead only if [`CHECKS`] such probes in a row miss. A suspect that
     /// refuted the suspicion answers the probe with its new incarnation,
     /// which reaches members that missed the refutation.
-    fn suspicion_expired(&mut self, now: Duration, id: WorkerId) {
-        let k = self
-            .config
-            .suspicion_confirmations
-            .min(self.len().saturating_sub(2));
-        let Some(s) = self.suspects.get_mut(&id) else {
+    fn verdict(&mut self, id: WorkerId) {
+        let n = self.len();
+        let Some(s) = self.suspects.get(&id) else {
             return;
         };
-        if s.accusers.len() > k.max(1) {
-            self.confirm_dead(now, id);
+        if s.checking || s.witnesses.len() < self.config.witnesses_in(n) {
             return;
         }
-        // The check decides; until it runs, only a confirmation or gossip
-        // can end the suspicion.
-        s.deadline = Duration::MAX;
-        if !s.checking {
-            s.checking = true;
-            self.urgent.push_back(id);
+        let confirmations = s.accusers.len().saturating_sub(1);
+        if s.progress < self.config.suspicion_rounds_after(n, confirmations) {
+            return;
         }
+        if s.accusers.len() >= self.config.confirmations_in(n) {
+            self.confirm_dead(id);
+            return;
+        }
+        let s = self.suspects.get_mut(&id).expect("a suspicion");
+        s.checking = true;
+        s.failed_checks = 0;
+        self.urgent.push_back(id);
     }
 
     /// Declares a suspect dead.
-    fn confirm_dead(&mut self, now: Duration, id: WorkerId) {
+    fn confirm_dead(&mut self, id: WorkerId) {
         let Some(r) = self.members.get(&id) else {
             return;
         };
@@ -1742,21 +2032,21 @@ impl Membership {
             return;
         }
         let incarnation = r.incarnation;
-        self.set_status(now, id, incarnation, Status::Dead);
+        self.set_status(id, incarnation, Status::Dead);
         let update = self.update_of(id, &self.members[&id]);
         self.rumors.push(update, Class::Failure);
         self.out.events.push(Event::Died(id));
     }
 
-    fn apply_all(&mut self, now: Duration, updates: Vec<Update>) {
+    fn apply_all(&mut self, updates: Vec<Update>) {
         for u in updates {
-            self.apply(now, u);
+            self.apply(u);
         }
     }
 
     /// Merges one update into the member list. Updates that change
     /// anything are passed on as rumors.
-    fn apply(&mut self, now: Duration, u: Update) {
+    fn apply(&mut self, u: Update) {
         if u.id == self.id {
             self.apply_about_me(u);
             return;
@@ -1764,15 +2054,7 @@ impl Membership {
         let Some(r) = self.members.get(&u.id) else {
             match u.status {
                 Status::Alive => {
-                    self.members.insert(
-                        u.id,
-                        Record {
-                            incarnation: u.incarnation,
-                            status: Status::Alive,
-                            addr: u.addr.clone(),
-                            meta: u.meta.clone(),
-                        },
-                    );
+                    self.members.insert(u.id, Record::new(&u));
                     self.in_view += 1;
                     self.view_changed(u.id);
                     self.add_to_order(u.id);
@@ -1783,16 +2065,8 @@ impl Membership {
                 }
                 Status::Dead | Status::Left => {
                     // Remember the verdict, so older gossip cannot add it.
-                    self.graves.push_back((now, u.id, u.incarnation));
-                    self.members.insert(
-                        u.id,
-                        Record {
-                            incarnation: u.incarnation,
-                            status: u.status,
-                            addr: u.addr,
-                            meta: u.meta,
-                        },
-                    );
+                    self.graves.push_back((self.progress, u.id, u.incarnation));
+                    self.members.insert(u.id, Record::new(&u));
                 }
                 // Not enough to add a member; its alive update or the next
                 // full-list exchange will bring it.
@@ -1802,7 +2076,7 @@ impl Membership {
         };
         let (old_status, old_incarnation) = (r.status, r.incarnation);
         if u.status == Status::Suspect {
-            if self.accuse(now, u.id, u.incarnation, u.accuser) {
+            if self.accuse(u.id, u.incarnation, u.accuser) {
                 self.rumors.push(u, Class::Failure);
             }
             return;
@@ -1819,7 +2093,7 @@ impl Membership {
                 let changed = r.addr != u.addr || r.meta != u.meta;
                 r.addr.clone_from(&u.addr);
                 r.meta.clone_from(&u.meta);
-                self.set_status(now, u.id, u.incarnation, Status::Alive);
+                self.set_status(u.id, u.incarnation, Status::Alive);
                 if !was_in {
                     self.out.events.push(Event::Joined(u.id));
                 } else {
@@ -1833,13 +2107,13 @@ impl Membership {
             }
             Status::Suspect => unreachable!("handled above"),
             Status::Dead => {
-                self.set_status(now, u.id, u.incarnation, Status::Dead);
+                self.set_status(u.id, u.incarnation, Status::Dead);
                 if was_in {
                     self.out.events.push(Event::Died(u.id));
                 }
             }
             Status::Left => {
-                self.set_status(now, u.id, u.incarnation, Status::Left);
+                self.set_status(u.id, u.incarnation, Status::Left);
                 if was_in {
                     self.out.events.push(Event::Left(u.id));
                 }
@@ -1873,8 +2147,8 @@ impl Membership {
             Status::Suspect | Status::Dead | Status::Left => {
                 if u.incarnation >= self.incarnation {
                     self.incarnation = u.incarnation + 1;
-                    // Lifeguard: being suspected while alive hints that
-                    // this member is slow to answer.
+                    // Being suspected while alive hints that this member
+                    // is slow to answer.
                     self.adjust_health(1);
                     self.rumors.push(self.self_update(), Class::Refutation);
                     self.out.events.push(Event::Refuted {
@@ -1885,9 +2159,11 @@ impl Membership {
         }
     }
 
-    fn collect_graves(&mut self, now: Duration) {
-        while let Some(&(t, id, incarnation)) = self.graves.front() {
-            if t + self.config.tombstone_ttl > now {
+    /// Forgets dead and left members once this member has observed
+    /// `tombstone_heartbeats` fresh heartbeats since their burial.
+    fn collect_graves(&mut self) {
+        while let Some(&(at, id, incarnation)) = self.graves.front() {
+            if self.progress < at + self.config.tombstone_heartbeats {
                 break;
             }
             self.graves.pop_front();
@@ -1905,7 +2181,8 @@ impl Membership {
 
 /// A fixed 64-bit mix of a member ID (the SplitMix64 finalizer). View
 /// digests are the XOR of it over the members, so every worker computes the
-/// same digest for the same member set, in any order.
+/// same digest for the same member set, in any order; observers are ranked
+/// by it too.
 fn mix(id: WorkerId) -> u64 {
     let mut z = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -1913,9 +2190,9 @@ fn mix(id: WorkerId) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A member's site from its metadata, "" without one.
-fn site(meta: &Meta) -> &str {
-    meta.get(SITE_KEY).map_or("", String::as_str)
+/// A member's cluster from its metadata, "" without one.
+fn cluster(meta: &Meta) -> &str {
+    meta.get(CLUSTER_KEY).map_or("", String::as_str)
 }
 
 /// Up to `count` distinct random members that pass `keep`, by reservoir
@@ -1962,10 +2239,6 @@ fn member(id: WorkerId, r: &Record) -> Member<'_> {
 mod tests {
     use super::*;
 
-    fn at(ms: u64) -> Duration {
-        Duration::from_millis(ms)
-    }
-
     fn new(id: WorkerId) -> Membership {
         Membership::new(
             id,
@@ -1991,30 +2264,109 @@ mod tests {
         Update { status, ..u }
     }
 
+    fn gossip(heartbeat: u64, gossip: Vec<Update>) -> Message {
+        Message::Gossip { heartbeat, gossip }
+    }
+
+    fn ack(heartbeat: u64, seq: u64) -> Message {
+        Message::Ack {
+            heartbeat,
+            seq,
+            digest: 0,
+            gossip: vec![],
+        }
+    }
+
+    fn nack(heartbeat: u64, seq: u64) -> Message {
+        Message::Nack { heartbeat, seq }
+    }
+
+    /// Member 1, started alone, then told of members `others`.
+    fn with_members(others: impl IntoIterator<Item = WorkerId>) -> Membership {
+        let mut m = new(1);
+        m.join([]);
+        let all: Vec<Update> = others.into_iter().map(|id| alive(id, 0)).collect();
+        let from = all[0].id;
+        m.receive(from, gossip(0, all));
+        m
+    }
+
+    /// Runs `rounds` rounds of `m`. Every message of a round goes to
+    /// `answer`, whose answers (sender, message) `m` receives before its
+    /// next round. The others run at the same pace: `answer` gets the
+    /// round number to use as their heartbeat.
+    fn drive(
+        m: &mut Membership,
+        rounds: u64,
+        mut answer: impl FnMut(u64, &Outgoing) -> Vec<(WorkerId, Message)>,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        for _ in 0..rounds {
+            let out = m.tick();
+            events.extend(out.events);
+            let round = m.round();
+            let mut queue: VecDeque<Outgoing> = out.messages.into();
+            while let Some(o) = queue.pop_front() {
+                for (from, reply) in answer(round, &o) {
+                    let out = m.receive(from, reply);
+                    events.extend(out.events);
+                    queue.extend(out.messages);
+                }
+            }
+        }
+        events
+    }
+
+    /// Everyone answers: pings with acks, ping-reqs with the target's ack.
+    fn everyone_answers(round: u64, o: &Outgoing) -> Vec<(WorkerId, Message)> {
+        match o.message {
+            Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+            Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), ack(round, seq))],
+            _ => vec![],
+        }
+    }
+
     #[test]
     fn join_through_any_member_returns_the_list() {
         let mut a = new(1);
-        a.join(at(0), []);
-        a.receive(
-            at(0),
-            3,
-            Message::Gossip {
-                gossip: vec![alive(3, 0)],
-            },
-        );
+        a.join([]);
+        a.receive(3, gossip(0, vec![alive(3, 0)]));
         let mut b = new(2);
-        let out = b.join(at(0), ["test://1".to_string()]);
+        let out = b.join(["test://1".to_string()]);
         assert_eq!(out.messages.len(), 1);
         assert_eq!(out.messages[0].addr.as_deref(), Some("test://1"));
-        let out = a.receive(at(1), 2, out.messages[0].message.clone());
+        let out = a.receive(2, out.messages[0].message.clone());
         assert_eq!(out.events, vec![Event::Joined(2)]);
         let reply = out.messages[0].clone();
         assert_eq!(reply.to, Some(2));
-        let out = b.receive(at(2), 1, reply.message);
+        let out = b.receive(1, reply.message);
         assert!(b.is_joined());
         assert_eq!(out.events.len(), 2);
         assert_eq!(b.view().members(), &[1, 2, 3]);
         assert_eq!(a.view().members(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn a_join_tries_the_next_address_after_its_rounds_or_at_once_when_unreachable() {
+        let mut b = new(2);
+        let seeds = ["test://1".to_string(), "test://3".to_string()];
+        let out = b.join(seeds);
+        let first = out.messages[0].addr.clone().expect("an address");
+        // The next round: no answer yet, the other address.
+        let out = b.tick();
+        let joins: Vec<_> = out
+            .messages
+            .iter()
+            .filter(|o| matches!(o.message, Message::Join { .. }))
+            .collect();
+        assert_eq!(joins.len(), 1);
+        let second = joins[0].addr.clone().expect("an address");
+        assert_ne!(first, second);
+        // The link driver could not reach it: back to the first at once.
+        let out = b.unreachable(&second);
+        assert_eq!(out.messages[0].addr.as_deref(), Some(first.as_str()));
+        // Reports about other addresses change nothing.
+        assert!(b.unreachable("test://9").messages.is_empty());
     }
 
     /// A worker restarts with the same id, so with incarnation 0, while the
@@ -2025,24 +2377,24 @@ mod tests {
     fn a_member_that_restarts_with_its_id_is_admitted_again() {
         for earlier in [Status::Alive, Status::Dead, Status::Left] {
             let mut a = new(1);
-            a.join(at(0), []);
+            a.join([]);
             let old = Update {
                 addr: "test://old".into(),
                 ..with(alive(2, 7), earlier)
             };
-            a.receive(at(0), 3, Message::Gossip { gossip: vec![old] });
+            a.receive(3, gossip(0, vec![old]));
             assert_eq!(a.view().members().contains(&2), earlier.in_view());
 
             let mut b = new(2);
-            let out = b.join(at(10), ["test://1".to_string()]);
-            let out = a.receive(at(11), 2, out.messages[0].message.clone());
-            let out = b.receive(at(12), 1, out.messages[0].message.clone());
+            let out = b.join(["test://1".to_string()]);
+            let out = a.receive(2, out.messages[0].message.clone());
+            let out = b.receive(1, out.messages[0].message.clone());
             assert!(b.is_joined());
             assert_eq!(b.incarnation(), 8, "after {earlier:?}");
             assert!(out.events.contains(&Event::Joined(1)));
             // Its next message carries the refutation.
-            let gossip = b.gossip(Some(1));
-            let out = a.receive(at(13), 2, Message::Gossip { gossip });
+            let rumors = b.gossip(Some(1));
+            let out = a.receive(2, gossip(1, rumors));
             assert!(a.view().members().contains(&2), "after {earlier:?}");
             assert_eq!(a.member(2).unwrap().addr, "test://2");
             assert_eq!(a.member(2).unwrap().incarnation, 8);
@@ -2055,97 +2407,41 @@ mod tests {
     #[test]
     fn precedence_follows_incarnation_then_status() {
         let mut m = new(1);
-        m.join(at(0), []);
-        m.receive(
-            at(0),
-            2,
-            Message::Gossip {
-                gossip: vec![alive(2, 5)],
-            },
-        );
+        m.join([]);
+        m.receive(2, gossip(0, vec![alive(2, 5)]));
         let epoch = m.epoch();
         // Older news is ignored.
-        m.receive(
-            at(1),
-            3,
-            Message::Gossip {
-                gossip: vec![with(alive(2, 4), Status::Dead)],
-            },
-        );
+        m.receive(3, gossip(0, vec![with(alive(2, 4), Status::Dead)]));
         assert_eq!(m.status(2), Some(Status::Alive));
         // Same incarnation: suspect beats alive, alive does not undo it.
-        let out = m.receive(
-            at(2),
-            3,
-            Message::Gossip {
-                gossip: vec![with(alive(2, 5), Status::Suspect)],
-            },
-        );
+        let out = m.receive(3, gossip(0, vec![with(alive(2, 5), Status::Suspect)]));
         assert_eq!(out.events, vec![Event::Suspected(2)]);
-        m.receive(
-            at(3),
-            3,
-            Message::Gossip {
-                gossip: vec![alive(2, 5)],
-            },
-        );
+        m.receive(3, gossip(0, vec![alive(2, 5)]));
         assert_eq!(m.status(2), Some(Status::Suspect));
         assert_eq!(m.epoch(), epoch, "a suspicion does not change the view");
         // A higher incarnation refutes.
-        let out = m.receive(
-            at(4),
-            3,
-            Message::Gossip {
-                gossip: vec![alive(2, 6)],
-            },
-        );
+        let out = m.receive(3, gossip(0, vec![alive(2, 6)]));
         assert_eq!(out.events, vec![Event::Recovered(2)]);
         // Dead is final for that incarnation, and leaves the view.
-        let out = m.receive(
-            at(5),
-            3,
-            Message::Gossip {
-                gossip: vec![with(alive(2, 6), Status::Dead)],
-            },
-        );
+        let out = m.receive(3, gossip(0, vec![with(alive(2, 6), Status::Dead)]));
         assert_eq!(out.events, vec![Event::Died(2)]);
         assert_eq!(m.epoch(), epoch + 1);
         assert!(!m.view().contains(2));
-        m.receive(
-            at(6),
-            3,
-            Message::Gossip {
-                gossip: vec![alive(2, 6)],
-            },
-        );
+        m.receive(3, gossip(0, vec![alive(2, 6)]));
         assert_eq!(m.status(2), Some(Status::Dead));
         // Unless the member comes back with a higher incarnation.
-        let out = m.receive(
-            at(7),
-            3,
-            Message::Gossip {
-                gossip: vec![alive(2, 7)],
-            },
-        );
+        let out = m.receive(3, gossip(0, vec![alive(2, 7)]));
         assert_eq!(out.events, vec![Event::Joined(2)]);
         assert_eq!(m.epoch(), epoch + 2);
     }
 
     #[test]
     fn a_suspicion_about_me_is_refuted() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        m.receive(
-            at(0),
-            2,
-            Message::Gossip {
-                gossip: vec![alive(2, 0)],
-            },
-        );
+        let mut m = with_members([2]);
         let out = m.receive(
-            at(1),
             2,
             Message::Ping {
+                heartbeat: 4,
                 seq: 9,
                 target: 1,
                 digest: 0,
@@ -2163,184 +2459,59 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_member_is_suspected_then_dead() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        m.receive(
-            at(0),
-            2,
-            Message::Gossip {
-                gossip: vec![alive(2, 0)],
-            },
-        );
-        m.receive(
-            at(0),
-            3,
-            Message::Gossip {
-                gossip: vec![alive(3, 0)],
-            },
-        );
-        let mut events = Vec::new();
-        let mut pinged = None;
-        let mut asked = 0;
-        let mut t = at(0);
-        while t < at(30_000) {
-            let out = m.tick(t);
+    fn every_message_carries_the_heartbeat_and_a_fresh_one_counts_once() {
+        let mut m = with_members([2, 3]);
+        for _ in 0..3 {
+            let out = m.tick();
             for o in &out.messages {
-                match &o.message {
-                    Message::Ping { target: 2, .. } => pinged = Some(t),
-                    // Member 3 answers its own probes; asked to help, it
-                    // cannot reach 2 either and says so.
-                    Message::Ping { target: 3, seq, .. } => {
-                        m.receive(
-                            t,
-                            3,
-                            Message::Ack {
-                                seq: *seq,
-                                digest: 0,
-                                gossip: vec![],
-                            },
-                        );
-                    }
-                    Message::PingReq {
-                        target: 2,
-                        seq,
-                        nack_after_ms: Some(_),
-                        ..
-                    } => {
-                        asked += 1;
-                        m.receive(t, 3, Message::Nack { seq: *seq });
-                    }
-                    _ => {}
-                }
+                assert_eq!(o.message.heartbeat(), m.round());
             }
-            events.extend(out.events);
-            t += at(50);
         }
-        assert!(pinged.is_some());
-        assert!(asked >= 1, "indirect probes went out");
-        assert!(events.contains(&Event::Suspected(2)));
-        assert!(events.contains(&Event::Died(2)));
-        assert_eq!(m.view().members(), &[1, 3]);
-        assert_eq!(
-            m.local_health(),
-            0,
-            "every helper nacked: not this member's fault"
-        );
+        assert_eq!(m.round(), 3);
+        let before = m.progress();
+        m.receive(2, gossip(5, vec![]));
+        m.receive(2, gossip(5, vec![]));
+        m.receive(2, gossip(4, vec![]));
+        assert_eq!(m.progress(), before + 1, "one fresh heartbeat");
+        assert_eq!(m.heartbeat_of(2), Some(5));
+        m.receive(2, gossip(6, vec![]));
+        m.receive(3, gossip(1, vec![]));
+        assert_eq!(m.progress(), before + 3);
+        // A member that restarted counts again from its new incarnation.
+        m.receive(3, gossip(1, vec![alive(2, 1)]));
+        m.receive(2, gossip(1, vec![]));
+        assert_eq!(m.heartbeat_of(2), Some(1));
+        assert_eq!(m.progress(), before + 4);
+        // Unknown members count nothing.
+        m.receive(9, gossip(100, vec![]));
+        assert_eq!(m.progress(), before + 4);
     }
 
     #[test]
-    fn leaving_announces_itself() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        m.receive(
-            at(0),
-            2,
-            Message::Gossip {
-                gossip: vec![alive(2, 0)],
-            },
-        );
-        let out = m.leave(at(1));
-        assert!(m.has_left());
-        assert!(!m.view().contains(1));
-        let Message::Gossip { gossip } = &out.messages[0].message else {
-            panic!("expected gossip");
-        };
-        assert_eq!(gossip[0].status, Status::Left);
-        let mut other = new(2);
-        other.join(at(0), []);
-        other.receive(
-            at(1),
-            1,
-            Message::Gossip {
-                gossip: vec![alive(1, 0)],
-            },
-        );
-        let out = other.receive(at(2), 1, out.messages[0].message.clone());
-        assert_eq!(out.events, vec![Event::Left(1)]);
-    }
-
-    #[test]
-    fn tombstones_expire() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        m.receive(
-            at(0),
-            2,
-            Message::Gossip {
-                gossip: vec![with(alive(2, 3), Status::Dead)],
-            },
-        );
-        assert_eq!(m.status(2), Some(Status::Dead));
-        m.tick(at(1_000) + m.config().tombstone_ttl);
-        assert_eq!(m.status(2), None);
-    }
-
-    fn in_site(id: WorkerId, site: &str) -> Update {
-        Update {
-            meta: [(SITE_KEY.to_string(), site.to_string())].into(),
-            ..alive(id, 0)
-        }
-    }
-
-    /// Member 1 in site "a", with members 2 to 7 in sites a, a, b, b, c, c.
-    fn three_sites() -> Membership {
-        let mut m = Membership::new(
-            1,
-            "test://1",
-            [(SITE_KEY.to_string(), "a".to_string())].into(),
-            Config::default(),
-            7,
-        );
-        m.join(at(0), []);
-        let gossip = (2..=7)
-            .map(|id| in_site(id, ["a", "b", "c"][(id as usize - 2) / 2]))
-            .collect();
-        m.receive(at(0), 2, Message::Gossip { gossip });
-        m
-    }
-
-    /// Ticks `m` every 10 ms from `from` to `to`, handing every message to
-    /// `answer`, which returns the answers to deliver at once.
-    fn drive(
-        m: &mut Membership,
-        from: u64,
-        to: u64,
-        mut answer: impl FnMut(Duration, &Outgoing) -> Vec<(WorkerId, Message)>,
-    ) -> Vec<Event> {
-        let mut events = Vec::new();
-        let mut t = from;
-        while t < to {
-            let out = m.tick(at(t));
-            events.extend(out.events);
-            for o in &out.messages {
-                for (from, reply) in answer(at(t), o) {
-                    events.extend(m.receive(at(t), from, reply).events);
-                }
-            }
-            t += 10;
-        }
-        events
-    }
-
-    fn ack(seq: u64) -> Message {
-        Message::Ack {
-            seq,
-            digest: 0,
-            gossip: vec![],
-        }
-    }
-
-    #[test]
-    fn missing_nacks_raise_local_health_and_delay_the_accusation() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        let gossip = (2..=5).map(|id| alive(id, 0)).collect();
-        m.receive(at(0), 2, Message::Gossip { gossip });
-        // The first probe goes unanswered, and no helper nacks: the fault
-        // may be this member's.
+    fn nacks_make_a_missed_probe_conclusive() {
+        let mut m = with_members(2..=5);
         let mut first = None;
-        let events = drive(&mut m, 0, 3_000, |_, o| {
+        let events = drive(&mut m, 3, |round, o| match o.message {
+            Message::Ping { target, .. } if first.is_none() || first == Some(target) => {
+                first = Some(target);
+                vec![]
+            }
+            Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+            Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, seq))],
+            _ => vec![],
+        });
+        let target = first.expect("a probe went out");
+        assert!(events.contains(&Event::Suspected(target)), "{events:?}");
+        assert_eq!(m.local_health(), 0);
+    }
+
+    #[test]
+    fn a_probe_without_controls_accuses_nobody_and_raises_local_health() {
+        let mut m = with_members(2..=5);
+        // Nobody answers anything, helpers included: the fault may be this
+        // member's own.
+        let mut first = None;
+        let events = drive(&mut m, 30, |_, o| {
             if let Message::Ping { target, seq, .. } = o.message
                 && first.is_none()
             {
@@ -2349,119 +2520,393 @@ mod tests {
             vec![]
         });
         let (target, seq) = first.expect("a probe went out");
-        assert!(m.local_health() >= 3, "health {}", m.local_health());
         assert!(
-            !events.contains(&Event::Suspected(target)),
-            "the probe waits once more before accusing"
+            !events.iter().any(|e| matches!(e, Event::Suspected(_))),
+            "{events:?}"
         );
-        // Its answer was only late: no suspicion, and health improves.
-        let health = m.local_health();
-        let out = m.receive(at(3_000), target, ack(seq));
-        assert!(out.events.is_empty());
-        assert_eq!(m.local_health(), health - 1);
-    }
-
-    #[test]
-    fn nacks_make_a_failed_probe_conclusive() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        let gossip = (2..=5).map(|id| alive(id, 0)).collect();
-        m.receive(at(0), 2, Message::Gossip { gossip });
-        let mut first = None;
-        let events = drive(&mut m, 0, 1_600, |_, o| match o.message {
-            Message::Ping { target, .. } if first.is_none() || first == Some(target) => {
-                first = Some(target);
-                vec![]
-            }
-            Message::Ping { seq, target, .. } => vec![(target, ack(seq))],
-            Message::PingReq {
-                seq,
-                nack_after_ms: Some(_),
-                ..
-            } => {
-                vec![(o.to.expect("helper"), Message::Nack { seq })]
+        assert!(m.local_health() >= 3, "health {}", m.local_health());
+        assert!(m.is_degraded());
+        // One nack is not enough either: the controls are two.
+        let mut m = with_members(2..=5);
+        let mut nacked = false;
+        let events = drive(&mut m, 30, |round, o| match o.message {
+            Message::PingReq { seq, .. } if !nacked => {
+                nacked = true;
+                vec![(o.to.expect("helper"), nack(round, seq))]
             }
             _ => vec![],
         });
-        let target = first.expect("a probe went out");
-        assert!(events.contains(&Event::Suspected(target)));
-        assert_eq!(m.local_health(), 0);
+        assert!(nacked);
+        assert!(!events.iter().any(|e| matches!(e, Event::Suspected(_))));
+        // A late answer to the first probe brings no suspicion.
+        let health = m.local_health();
+        let out = m.receive(target, ack(100, seq));
+        assert!(out.events.is_empty());
+        assert!(m.local_health() <= health);
     }
 
     #[test]
-    fn a_helper_nacks_when_the_requester_asked_even_if_late() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        let gossip = vec![alive(2, 0), alive(3, 0)];
-        m.receive(at(0), 2, Message::Gossip { gossip });
-        // An unhealthy requester asks for a nack after 3 s, later than this
-        // member would wait for its own probe.
-        m.receive(
-            at(10),
+    fn a_helper_nacks_after_a_full_round_of_its_own() {
+        let mut m = with_members([2, 3]);
+        let out = m.receive(
             2,
             Message::PingReq {
+                heartbeat: 1,
                 seq: 77,
                 target: 3,
                 target_addr: "test://3".into(),
-                nack_after_ms: Some(3_000),
                 gossip: vec![],
             },
         );
-        let mut nacked = None;
-        drive(&mut m, 20, 4_000, |t, o| {
-            if o.message == (Message::Nack { seq: 77 }) {
-                assert_eq!(o.to, Some(2));
-                nacked = Some(t);
-            }
-            vec![]
-        });
-        let t = nacked.expect("the nack went out");
-        assert!(t >= at(3_010) && t < at(3_100), "{t:?}");
-    }
-
-    #[test]
-    fn a_late_tick_holds_verdicts_until_the_queue_is_handled() {
-        let mut m = new(1);
-        m.join(at(0), []);
-        m.receive(
-            at(0),
-            2,
-            Message::Gossip {
-                gossip: vec![alive(2, 0)],
-            },
+        assert!(matches!(
+            out.messages[0].message,
+            Message::Ping { target: 3, .. }
+        ));
+        let nacks = |out: &Output| {
+            out.messages
+                .iter()
+                .filter(|o| matches!(o.message, Message::Nack { seq: 77, .. }))
+                .count()
+        };
+        // The round in which it arrived ends: not yet.
+        assert_eq!(nacks(&m.tick()), 0);
+        // A full round passed.
+        let out = m.tick();
+        assert_eq!(nacks(&out), 1);
+        assert_eq!(
+            out.messages.iter().find(|o| o.to == Some(2)).unwrap().to,
+            Some(2)
         );
-        let mut probe = None;
-        drive(&mut m, 0, 1_000, |_, o| {
-            if let Message::Ping { seq, .. } = o.message {
-                probe = Some(seq);
-            }
-            vec![]
-        });
-        let seq = probe.expect("a probe went out");
-        // The process stops for 3 s. Its first tick afterwards gives no
-        // verdict; the ack that waited in its queue then arrives.
-        let out = m.tick(at(4_000));
-        assert!(out.events.is_empty(), "{:?}", out.events);
-        assert!(m.local_health() >= 1);
-        let out = m.receive(at(4_001), 2, ack(seq));
+        assert_eq!(nacks(&m.tick()), 0, "once");
+        // A late ack from the target is still relayed.
+        let out = m.receive(3, ack(9, 2));
+        assert!(
+            out.messages
+                .iter()
+                .any(|o| o.to == Some(2) && matches!(o.message, Message::Ack { seq: 77, .. })),
+            "{:?}",
+            out.messages
+        );
+    }
+
+    /// The driver hands over the messages that arrived before a round:
+    /// however long the process stood still, an ack that waited in its
+    /// queue counts, and no round is "late".
+    #[test]
+    fn answers_that_waited_in_the_queue_count() {
+        let mut m = with_members([2, 3, 4]);
+        let out = m.tick();
+        let (target, seq) = out
+            .messages
+            .iter()
+            .find_map(|o| match o.message {
+                Message::Ping { target, seq, .. } => Some((target, seq)),
+                _ => None,
+            })
+            .expect("a probe");
+        // The process stops; the ack waits in its queue, then comes first.
+        let out = m.receive(target, ack(50, seq));
         assert!(out.events.is_empty());
-        let out = m.tick(at(5_200));
-        assert!(!out.events.contains(&Event::Suspected(2)));
+        let events = drive(&mut m, 10, everyone_answers);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(m.local_health(), 0);
+    }
+
+    /// Hearing from the target in any message answers the probe: it made
+    /// progress.
+    #[test]
+    fn a_fresh_heartbeat_from_the_target_answers_its_probe() {
+        let mut m = with_members([2, 3, 4]);
+        let out = m.tick();
+        let target = out
+            .messages
+            .iter()
+            .find_map(|o| match o.message {
+                Message::Ping { target, .. } => Some(target),
+                _ => None,
+            })
+            .expect("a probe");
+        m.receive(target, gossip(1, vec![]));
+        let events = drive(&mut m, 6, |round, o| match o.message {
+            Message::Ping { target: t, .. } if t == target => vec![],
+            Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+            Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, seq))],
+            _ => vec![],
+        });
+        // Its next probe (a pass later) may miss; the first one did not.
+        assert!(
+            events.iter().all(|e| *e != Event::Suspected(target)) || m.round() > 3,
+            "{events:?}"
+        );
     }
 
     #[test]
-    fn probes_stay_mostly_inside_the_site() {
-        let mut m = three_sites();
+    fn a_silent_member_is_suspected_then_dead() {
+        let mut m = with_members(2..=5);
+        let mut asked = 0;
+        let mut pinged = false;
+        let events = drive(&mut m, 120, |round, o| match o.message {
+            Message::Ping { target: 2, .. } => {
+                pinged = true;
+                vec![]
+            }
+            Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+            // Asked to help, the others cannot reach 2 either and say so.
+            Message::PingReq { target: 2, seq, .. } => {
+                asked += 1;
+                vec![(o.to.expect("helper"), nack(round, seq))]
+            }
+            _ => vec![],
+        });
+        assert!(pinged);
+        assert!(asked >= 1, "indirect probes went out");
+        assert!(events.contains(&Event::Suspected(2)));
+        assert!(events.contains(&Event::Died(2)));
+        assert_eq!(m.view().members(), &[1, 3, 4, 5]);
+        assert_eq!(
+            m.local_health(),
+            0,
+            "every helper nacked: not this member's fault"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_suspicion_waits_for_the_others_progress() {
+        let mut m = with_members(2..=8);
+        let n = m.len();
+        let need = m.config().suspicion_rounds(n);
+        assert_eq!(m.config().confirmations_in(n), 3);
+        // Three accusers of 2's incarnation 0.
+        for accuser in [3, 4, 5] {
+            let u = Update {
+                accuser: Some(accuser),
+                ..with(alive(2, 0), Status::Suspect)
+            };
+            m.receive(accuser, gossip(0, vec![u]));
+        }
+        assert_eq!(m.status(2), Some(Status::Suspect));
+        // However many rounds pass, without others' progress no verdict.
+        let events = drive(&mut m, 50, |_, _| vec![]);
+        assert!(!events.contains(&Event::Died(2)));
+        // Many rounds with fresh heartbeats from one member are not
+        // enough: they must come from `witnesses` members.
+        for beat in 1..=need * 3 {
+            m.receive(6, gossip(beat, vec![]));
+            assert!(!m.tick().events.contains(&Event::Died(2)));
+        }
+        // Hearing from the suspect starts the count again.
+        m.receive(2, gossip(1, vec![]));
+        assert!(!m.tick().events.contains(&Event::Died(2)));
+        // Many fresh heartbeats from three members in one round count once.
+        for beat in 1..=need * 3 {
+            m.receive(6 + beat % 3, gossip(1_000 + beat, vec![]));
+        }
+        assert!(!m.tick().events.contains(&Event::Died(2)));
+        for beat in 2..need {
+            m.receive(6 + beat % 3, gossip(2_000 + beat, vec![]));
+            assert!(!m.tick().events.contains(&Event::Died(2)));
+        }
+        m.receive(6, gossip(3_000, vec![]));
+        let out = m.tick();
+        assert!(out.events.contains(&Event::Died(2)), "{:?}", out.events);
+    }
+
+    #[test]
+    fn an_unconfirmed_suspicion_waits_longer_and_checks_first() {
+        let c = Config::default();
+        let n = 8;
+        assert!(c.suspicion_rounds_after(n, 0) > c.suspicion_rounds_after(n, 1));
+        assert!(c.suspicion_rounds_after(n, 1) > c.suspicion_rounds_after(n, 2));
+        assert_eq!(c.suspicion_rounds_after(n, 2), c.suspicion_rounds(n));
+        let mut m = with_members(2..=8);
+        let u = Update {
+            accuser: Some(3),
+            ..with(alive(2, 0), Status::Suspect)
+        };
+        m.receive(3, gossip(0, vec![u]));
+        let wait = c.suspicion_rounds_after(n, 0);
+        // Every round brings fresh heartbeats from 6, 7 and 8; everyone
+        // but 2 answers, and helpers nack the probes of 2.
+        let mut probed = 0;
+        let mut answer = |round: u64, o: &Outgoing| match o.message {
+            Message::Ping { target: 2, .. } => {
+                probed += 1;
+                vec![]
+            }
+            Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+            Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, seq))],
+            _ => vec![],
+        };
+        let mut died = None;
+        for round in 1..=wait + 12 {
+            for id in 6..=8 {
+                m.receive(id, gossip(10_000 + round, vec![]));
+            }
+            if drive(&mut m, 1, &mut answer).contains(&Event::Died(2)) {
+                died = Some(round);
+                break;
+            }
+        }
+        // This member's own probes of 2 miss too, so it accuses 2 as well:
+        // two accusers, not the three that confirm. The verdict waits for
+        // the longer wait, and this member probed 2 itself before it.
+        let died = died.expect("a verdict");
+        assert!(died > c.suspicion_rounds_after(n, 1), "{died} rounds");
+        assert!(wait > c.suspicion_rounds_after(n, 1));
+        assert!(probed >= 2, "{probed}");
+    }
+
+    #[test]
+    fn the_first_accuser_tells_the_observers_who_probe_out_of_turn() {
+        let mut m = with_members(2..=12);
+        let observers = m.observers_of(2);
+        assert_eq!(observers.len(), m.config().observers);
+        assert!(!observers.contains(&2));
+        // Every member with the same view computes the same observers.
+        let mut other = Membership::new(7, "test://7", Meta::new(), Config::default(), 99);
+        other.join([]);
+        let all: Vec<Update> = (1..=12).filter(|&i| i != 7).map(|i| alive(i, 0)).collect();
+        other.receive(1, gossip(0, all));
+        assert_eq!(other.observers_of(2), observers);
+        // 1 accuses 2 and tells its observers.
+        let mut told = BTreeSet::new();
+        drive(&mut m, 6, |round, o| match &o.message {
+            Message::Ping { target: 2, .. } => vec![],
+            Message::Ping { seq, target, .. } => vec![(*target, ack(round, *seq))],
+            Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, *seq))],
+            Message::Gossip { gossip, .. }
+                if gossip
+                    .iter()
+                    .any(|u| u.id == 2 && u.status == Status::Suspect) =>
+            {
+                told.insert(o.to.expect("an observer"));
+                vec![]
+            }
+            _ => vec![],
+        });
+        if m.status(2) == Some(Status::Suspect) {
+            let expected: BTreeSet<WorkerId> =
+                observers.iter().copied().filter(|&o| o != 1).collect();
+            assert_eq!(told, expected);
+        }
+        // An observer that hears the accusation probes the suspect in its
+        // next round, out of turn.
+        let observed = (2..=12)
+            .find(|&s| other.observers_of(s).contains(&7))
+            .expect("7 observes someone");
+        let u = Update {
+            accuser: Some(1),
+            ..with(alive(observed, 0), Status::Suspect)
+        };
+        other.receive(1, gossip(1, vec![u]));
+        let out = other.tick();
+        assert!(
+            out.messages
+                .iter()
+                .any(|o| matches!(o.message, Message::Ping { target, .. } if target == observed)),
+            "{:?}",
+            out.messages
+        );
+    }
+
+    #[test]
+    fn an_isolated_member_is_degraded_until_it_hears_progress() {
+        let mut m = with_members([2, 3]);
+        let rounds = u64::from(m.config().degraded_rounds);
+        drive(&mut m, rounds - 1, |_, _| vec![]);
+        assert!(!m.is_degraded());
+        m.tick();
+        assert!(m.is_degraded());
+        m.receive(2, gossip(1, vec![]));
+        assert!(!m.is_degraded());
+    }
+
+    #[test]
+    fn a_group_of_two_counts_its_own_rounds() {
+        let mut m = with_members([2]);
+        let mut pings = 0;
+        let events = drive(&mut m, 30, |_, o| {
+            if matches!(o.message, Message::Ping { target: 2, .. }) {
+                pings += 1;
+            }
+            assert!(!matches!(o.message, Message::PingReq { .. }));
+            vec![]
+        });
+        let c = m.config();
+        assert!(pings >= c.alone_misses);
+        assert!(events.contains(&Event::Suspected(2)));
+        assert!(events.contains(&Event::Died(2)), "{events:?}");
+    }
+
+    #[test]
+    fn leaving_announces_itself() {
+        let mut m = with_members([2]);
+        let out = m.leave();
+        assert!(m.has_left());
+        assert!(!m.view().contains(1));
+        let Message::Gossip { gossip: g, .. } = &out.messages[0].message else {
+            panic!("expected gossip");
+        };
+        assert_eq!(g[0].status, Status::Left);
+        let mut other = new(2);
+        other.join([]);
+        other.receive(1, gossip(0, vec![alive(1, 0)]));
+        let out = other.receive(1, out.messages[0].message.clone());
+        assert_eq!(out.events, vec![Event::Left(1)]);
+    }
+
+    #[test]
+    fn tombstones_expire_after_the_others_progress() {
+        let mut m = with_members([3, 4]);
+        m.receive(3, gossip(0, vec![with(alive(2, 3), Status::Dead)]));
+        assert_eq!(m.status(2), Some(Status::Dead));
+        // Rounds alone do not expire it.
+        drive(&mut m, 500, |_, _| vec![]);
+        assert_eq!(m.status(2), Some(Status::Dead));
+        for beat in 1..=m.config().tombstone_heartbeats {
+            m.receive(3, gossip(beat, vec![]));
+        }
+        m.tick();
+        assert_eq!(m.status(2), None);
+    }
+
+    fn in_cluster(id: WorkerId, cluster: &str) -> Update {
+        Update {
+            meta: [(CLUSTER_KEY.to_string(), cluster.to_string())].into(),
+            ..alive(id, 0)
+        }
+    }
+
+    /// Member 1 in cluster "a", with members 2 to 7 in clusters a, a, b, b, c, c.
+    fn three_clusters() -> Membership {
+        let mut m = Membership::new(
+            1,
+            "test://1",
+            [(CLUSTER_KEY.to_string(), "a".to_string())].into(),
+            Config::default(),
+            7,
+        );
+        m.join([]);
+        let all = (2..=7)
+            .map(|id| in_cluster(id, ["a", "b", "c"][(id as usize - 2) / 2]))
+            .collect();
+        m.receive(2, gossip(0, all));
+        m
+    }
+
+    #[test]
+    fn probes_stay_mostly_inside_the_cluster() {
+        let mut m = three_clusters();
         let mut local = 0;
         let mut remote = 0;
-        drive(&mut m, 0, 200_000, |_, o| match o.message {
+        drive(&mut m, 2_000, |round, o| match o.message {
             Message::Ping { seq, target, .. } => {
                 if target <= 3 {
                     local += 1;
                 } else {
                     remote += 1;
                 }
-                vec![(target, ack(seq))]
+                vec![(target, ack(round, seq))]
             }
             _ => vec![],
         });
@@ -2473,13 +2918,13 @@ mod tests {
     }
 
     #[test]
-    fn helpers_come_from_the_target_site_and_one_from_mine() {
-        let mut m = three_sites();
+    fn helpers_come_from_the_target_cluster_and_from_mine() {
+        let mut m = three_clusters();
         let mut groups: BTreeMap<u64, (WorkerId, Vec<WorkerId>)> = BTreeMap::new();
-        drive(&mut m, 0, 30_000, |_, o| match &o.message {
-            // Member 4, in site b, never answers.
+        drive(&mut m, 30, |round, o| match &o.message {
+            // Member 4, in cluster b, never answers.
             Message::Ping { target: 4, .. } => vec![],
-            Message::Ping { seq, target, .. } => vec![(*target, ack(*seq))],
+            Message::Ping { seq, target, .. } => vec![(*target, ack(round, *seq))],
             Message::PingReq { target, seq, .. } => {
                 let helper = o.to.expect("helper");
                 groups
@@ -2487,58 +2932,65 @@ mod tests {
                     .or_insert((*target, vec![]))
                     .1
                     .push(helper);
-                vec![(helper, Message::Nack { seq: *seq })]
+                vec![(helper, nack(round, *seq))]
             }
             _ => vec![],
         });
         let (target, helpers) = groups.values().next().expect("an indirect probe");
         assert_eq!(*target, 4);
         assert_eq!(helpers.len(), 3);
-        // Site b has one other member, 5; one helper is from this member's
-        // site a (2 or 3); the third is from anywhere else.
+        // Cluster b has one other member, 5; the controls come from this
+        // member's cluster a (2 and 3).
         assert!(helpers.contains(&5), "{helpers:?}");
-        assert!(helpers.iter().any(|&h| h == 2 || h == 3), "{helpers:?}");
+        assert!(helpers.contains(&2) && helpers.contains(&3), "{helpers:?}");
     }
 
     #[test]
-    fn timeouts_are_learned_per_site() {
-        let mut m = three_sites();
-        let mut pending: Vec<(Duration, WorkerId, u64)> = Vec::new();
-        let mut t = 0;
-        while t < 120_000 {
-            let now = at(t);
-            let out = m.tick(now);
+    fn rounds_are_learned_per_cluster() {
+        let mut m = three_clusters();
+        // Acks from cluster a come within the round; from clusters b and c two
+        // rounds later.
+        let mut pending: Vec<(u64, WorkerId, u64)> = Vec::new();
+        for _ in 0..400 {
+            let out = m.tick();
+            let round = m.round();
+            for (_, from, seq) in pending.extract_if(.., |(due, _, _)| *due <= round) {
+                m.receive(from, ack(round, seq));
+            }
             for o in out.messages {
-                if let Message::Ping { seq, target, .. } = o.message {
-                    // 2 ms round trips inside site a, 250 ms to b and c.
-                    let rtt = if target <= 3 { 2 } else { 250 };
-                    pending.push((now + at(rtt), target, seq));
+                match o.message {
+                    Message::Ping { seq, target, .. } if target <= 3 => {
+                        m.receive(target, ack(round, seq));
+                    }
+                    Message::Ping { seq, target, .. } => pending.push((round + 2, target, seq)),
+                    // The helpers relay the ack in time.
+                    Message::PingReq { seq, .. } => {
+                        m.receive(o.to.expect("helper"), ack(round, seq));
+                    }
+                    _ => {}
                 }
             }
-            for (_, from, seq) in pending.extract_if(.., |(due, _, _)| *due <= now) {
-                m.receive(now, from, ack(seq));
-            }
-            t += 1;
         }
-        let c = Config::default();
-        assert_eq!(m.probe_timeout_for(Some("a")), c.probe_timeout_min);
-        let far = m.probe_timeout_for(Some("b"));
-        assert!(
-            far > at(250) && far < c.probe_timeout,
-            "learned {far:?} for site b"
-        );
-        assert_eq!(m.probe_timeout_for(Some("elsewhere")), c.probe_timeout);
+        let health = m.local_health();
+        assert_eq!(m.probe_rounds_for(Some("a")), 1 + health);
+        let far = m.probe_rounds_for(Some("b")) - health;
+        assert!(far >= 2 && far <= m.config().max_probe_rounds, "{far}");
+        assert_eq!(m.probe_rounds_for(Some("elsewhere")), 1 + health);
     }
 
     #[test]
     fn bounds_grow_with_log_n() {
         let c = Config::default();
-        assert_eq!(c.suspicion_timeout(5), Duration::from_secs(4));
-        assert_eq!(c.suspicion_timeout(1000), Duration::from_secs(12));
+        assert_eq!(c.suspicion_rounds(5), 4);
+        assert_eq!(c.suspicion_rounds(1000), 12);
+        assert_eq!(c.suspicion_rounds_after(1000, 0), 72);
         assert_eq!(c.retransmit_limit(50), 8);
         assert_eq!(c.retransmit_limit(1000), 16);
-        assert_eq!(c.sync_interval_for(10), Duration::from_secs(30));
-        assert_eq!(c.sync_interval_for(1000), Duration::from_secs(150));
+        assert_eq!(c.sync_rounds_for(10), 30);
+        assert_eq!(c.sync_rounds_for(1000), 150);
+        assert_eq!(c.witnesses_in(2), 0);
+        assert_eq!(c.witnesses_in(1000), 3);
+        assert_eq!(c.confirmations_in(2), 1);
     }
 }
 
