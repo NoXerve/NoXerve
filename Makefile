@@ -37,12 +37,12 @@ check:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 # Build examples/hello as a WebAssembly component and pack it with
-# `cargo nox pack` (crates/cargo-nox).
+# `cargo noxerve pack` (crates/cargo-noxerve).
 example:
 	cargo build --release --target $(WASM_TARGET) --manifest-path $(HELLO)/Cargo.toml
 	cp $(HELLO_WASM) $(HELLO)/service.wasm
-	cargo run -q -p cargo-nox -- nox pack $(HELLO) -o $(DIST)
-	cargo run -q -p cargo-nox -- nox inspect $(DIST)/org.noxerve.example.hello-0.1.0.nox
+	cargo run -q -p cargo-noxerve -- noxerve pack $(HELLO) -o $(DIST)
+	cargo run -q -p cargo-noxerve -- noxerve inspect $(DIST)/org.noxerve.example.hello-0.1.0.nox
 
 # Refresh the component the runtime's tests run (checked in, so tests need
 # no WebAssembly toolchain).

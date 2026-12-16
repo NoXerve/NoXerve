@@ -233,7 +233,7 @@ The user world plus:
 
 A WebAssembly component lists its imports in its binary, so the boundary is checked before anything runs, at no cost per call:
 
-1. `cargo nox pack` and the runtime library's `PackageStore::install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. A service manager refuses it unless root granted kernel mode.
+1. `cargo noxerve pack` and the runtime library's `PackageStore::install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. A service manager refuses it unless root granted kernel mode.
 2. The runtime library's linker links kernel interfaces only into components that their host marks as kernel mode. Anywhere else those imports cannot be satisfied, so the component does not start.
 
 Both steps are planned. The protocol defines the interfaces, the runtime library provides the mechanism, and the host (a service manager's daemon) decides which services it marks.
@@ -344,7 +344,7 @@ world service {
 }
 ```
 
-Because the contracts are WIT, a service can be written in any language with Component Model tooling, and a client in another language calls it with compile-time-checked types. The host does not know or care which language either uses. A component carries the WIT of everything it imports and exports, so `cargo nox inspect` reads it back, and `cargo nox pack` refuses a component that exports or imports anything the manifest does not declare.
+Because the contracts are WIT, a service can be written in any language with Component Model tooling, and a client in another language calls it with compile-time-checked types. The host does not know or care which language either uses. A component carries the WIT of everything it imports and exports, so `cargo noxerve inspect` reads it back, and `cargo noxerve pack` refuses a component that exports or imports anything the manifest does not declare.
 
 ## Everything is declared
 
