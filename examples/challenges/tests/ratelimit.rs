@@ -69,13 +69,18 @@ async fn never_more_than_the_limit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_split_by_view_admits_too_much_in_a_partition() {
     let c = Cluster::start(SERVICE, 4, false, |b, _| ratelimit::declare(b)).await;
-    c.net.partition(&[&[0, 1], &[2, 3]]);
-    c.until_views(&[0, 1]).await;
-    c.until_views(&[2, 3]).await;
+    // Worker 3 is cut off. The other three declare it dead and split the
+    // limit among themselves; worker 3 declares nobody dead (it is the one
+    // cut off), so it still admits its own share of four.
+    c.net.partition(&[&[0, 1, 2], &[3]]);
+    c.until_views(&[0, 1, 2]).await;
     let mut total = 0;
     for i in 0..4 {
         let split = SplitLimiter::new(c.worker(i), LIMIT);
         total += (0..100).filter(|_| split.admit()).count() as i64;
     }
-    assert_eq!(total, 2 * LIMIT, "each side admits the whole limit");
+    assert!(
+        total > LIMIT,
+        "the two sides admit {total}, more than the limit"
+    );
 }
