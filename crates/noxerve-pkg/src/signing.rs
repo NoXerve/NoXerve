@@ -323,8 +323,7 @@ impl SignedRevocations {
                 .filter(|&end| end <= bytes.len())
                 .ok_or(MALFORMED)?;
             let mut last: Option<[u8; 32]> = None;
-            for item in bytes[at..end].chunks_exact(32) {
-                let item: [u8; 32] = item.try_into().expect("32 bytes");
+            for &item in bytes[at..end].as_chunks::<32>().0 {
                 if last.is_some_and(|last| last >= item) {
                     return Err(MALFORMED);
                 }
