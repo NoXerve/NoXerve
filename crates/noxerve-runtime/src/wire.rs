@@ -21,6 +21,7 @@
 //! | [`Frame::Reply`] | the answer to a call or an invocation |
 //! | [`Frame::Release`] | gives back references to a callable that the receiver lent |
 //! | [`Frame::State`] | replicates declared state between workers of one service |
+//! | [`Frame::Lease`] | runs a declared lease between workers of one service |
 //!
 //! Callables travel as [`Desc`]riptors, in a table next to the value, as in
 //! a NoxDataType payload: inside the value a callable is its index in that
@@ -67,6 +68,8 @@ pub enum Frame {
     Release(Release),
     /// Replication of one declared state object.
     State(StateFrame),
+    /// A message of one declared lease.
+    Lease(LeaseFrame),
 }
 
 /// Who the sender is.
@@ -441,6 +444,194 @@ pub enum RegisterReply {
     },
 }
 
+/// A message of the declared lease `name`, between workers of one service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LeaseFrame {
+    /// The lease's name.
+    pub name: String,
+    /// The message.
+    pub message: LeaseMessage,
+}
+
+/// The messages of a lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LeaseMessage {
+    /// From a candidate to a voter.
+    Request {
+        /// The voter set the candidate uses, sorted.
+        voters: Vec<WorkerId>,
+        /// The request.
+        request: LeaseRequest,
+    },
+    /// From a voter to a candidate: the answer to a request.
+    Reply(LeaseReply),
+    /// From a voter to a candidate: the request named a voter set other
+    /// than the one this voter is pinned to, which is this one.
+    Voters(Vec<WorkerId>),
+    /// Between candidates.
+    Peer {
+        /// The voter set the sender uses, sorted.
+        voters: Vec<WorkerId>,
+        /// The message.
+        message: LeasePeer,
+    },
+    /// From the holder to every other member: it holds the lease under
+    /// `token`, or, with `holding` false, it stopped.
+    Holder {
+        /// The holder's token.
+        token: LeaseToken,
+        /// Whether it holds the lease.
+        holding: bool,
+    },
+}
+
+/// A fencing token: a stamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LeaseToken {
+    /// The stamp's epoch.
+    pub epoch: u64,
+    /// The stamp's sequence.
+    pub sequence: u64,
+}
+
+/// A candidate's round: its boot and a counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LeaseRound {
+    /// The candidate's boot id.
+    pub boot: u64,
+    /// The round's number within the boot.
+    pub seq: u64,
+}
+
+/// A request from a candidate to a voter (protocol.md, section 7.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LeaseRequest {
+    /// "Would you grant me the lease now?"
+    PreVote {
+        /// Matches the reply.
+        round: LeaseRound,
+        /// The candidate's state version.
+        version: u64,
+    },
+    /// "Grant me the lease under this token."
+    Grant {
+        /// Matches the reply.
+        round: LeaseRound,
+        /// The new token.
+        token: LeaseToken,
+        /// The candidate's state version.
+        version: u64,
+    },
+    /// "Extend my lease."
+    Renew {
+        /// Matches the reply.
+        round: LeaseRound,
+        /// The holder's token.
+        token: LeaseToken,
+        /// The holder's state version.
+        version: u64,
+    },
+    /// "I have stopped; drop my lease", and with a successor, "reserve it
+    /// for that member".
+    Release {
+        /// Matches the reply.
+        round: LeaseRound,
+        /// The holder's token.
+        token: LeaseToken,
+        /// The member the lease is handed to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        successor: Option<WorkerId>,
+    },
+}
+
+/// A voter's reply (protocol.md, section 7.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LeaseReply {
+    /// The answer to a pre-vote.
+    PreVote {
+        /// The request's round.
+        round: LeaseRound,
+        /// Why the voter would not grant now; absent if it would.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<LeaseRefusal>,
+        /// The newest token the voter has voted for.
+        highest: LeaseToken,
+    },
+    /// The grant or renewal was accepted.
+    Granted {
+        /// The request's round.
+        round: LeaseRound,
+        /// The token accepted.
+        token: LeaseToken,
+    },
+    /// The release was applied.
+    Released {
+        /// The request's round.
+        round: LeaseRound,
+    },
+    /// The request was refused.
+    Refused {
+        /// The request's round.
+        round: LeaseRound,
+        /// Why.
+        refusal: LeaseRefusal,
+        /// The newest token the voter has voted for.
+        highest: LeaseToken,
+    },
+}
+
+/// Why a voter said no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LeaseRefusal {
+    /// The voter restarted less than one lease period ago, or keeps no
+    /// durable state.
+    Restarting,
+    /// The candidate's state version is behind the voter's.
+    Behind {
+        /// The voter's version.
+        version: u64,
+    },
+    /// The voter's promise to another holder has not expired.
+    Held {
+        /// That holder.
+        holder: WorkerId,
+    },
+    /// The lease is reserved for another member.
+    Reserved {
+        /// That member.
+        successor: WorkerId,
+    },
+    /// The token is not newer than the newest the voter has voted for.
+    Stale,
+    /// The token is no longer the voter's newest, or is another member's.
+    Superseded,
+}
+
+/// A message between candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LeasePeer {
+    /// "I am back, at this rank and state version."
+    Back {
+        /// The sender's rank.
+        rank: u32,
+        /// The sender's state version.
+        version: u64,
+    },
+    /// "A majority reserved the lease for you: ask now."
+    TakeOver {
+        /// The former holder's token.
+        token: LeaseToken,
+    },
+}
+
 /// A value as replicated state keeps it: the NoxDataType data and the
 /// callables it refers to, by name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,6 +745,10 @@ pub(crate) const META_DIGEST: &str = "digest";
 pub(crate) const META_ADDRS: &str = "addrs";
 /// The prefix of the membership metadata keys that hold a worker's detail.
 pub(crate) const META_DETAIL: &str = "detail.";
+/// The prefix of the membership metadata keys that hold the voter set a
+/// worker is pinned to, per lease: `lease.<name>`, worker ids separated by
+/// spaces.
+pub(crate) const META_LEASE: &str = "lease.";
 
 /// A metadata map for membership: the service, the package digest, the
 /// other addresses and the detail.
@@ -762,6 +957,38 @@ mod tests {
                         writer: 3,
                     },
                     value: Some(vec![1, 2]),
+                },
+            },
+        }));
+        round_trip(Frame::Lease(LeaseFrame {
+            name: "leader".into(),
+            message: LeaseMessage::Request {
+                voters: vec![1, 2, 3],
+                request: LeaseRequest::Release {
+                    round: LeaseRound { boot: 7, seq: 2 },
+                    token: LeaseToken {
+                        epoch: 1,
+                        sequence: 4,
+                    },
+                    successor: Some(2),
+                },
+            },
+        }));
+        round_trip(Frame::Lease(LeaseFrame {
+            name: "leader".into(),
+            message: LeaseMessage::Reply(LeaseReply::Refused {
+                round: LeaseRound { boot: 7, seq: 3 },
+                refusal: LeaseRefusal::Held { holder: 3 },
+                highest: LeaseToken::default(),
+            }),
+        }));
+        round_trip(Frame::Lease(LeaseFrame {
+            name: "leader".into(),
+            message: LeaseMessage::Peer {
+                voters: vec![1, 2, 3],
+                message: LeasePeer::Back {
+                    rank: 0,
+                    version: 0,
                 },
             },
         }));

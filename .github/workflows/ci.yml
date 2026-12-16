@@ -78,12 +78,14 @@ jobs:
       - name: Tests
         run: >
           cargo test --workspace --locked
-          --exclude noxerve-example-pair --exclude noxerve-example-host-wasm
+          --exclude noxerve-example-pair --exclude noxerve-example-lease
+          --exclude noxerve-example-host-wasm
       # The examples' tests start the example programs as separate
       # processes, pair them over QUIC and drive them with the client
-      # library: two native workers, then three hosts of the hello component.
+      # library: two native workers, three that contend for a lease while
+      # the holder is killed, then three hosts of the hello component.
       - name: End-to-end tests of the examples
-        run: cargo test --locked -p noxerve-example-pair -p noxerve-example-host-wasm
+        run: cargo test --locked -p noxerve-example-pair -p noxerve-example-lease -p noxerve-example-host-wasm
         timeout-minutes: 10
 
   example:

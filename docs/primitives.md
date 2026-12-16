@@ -19,7 +19,7 @@ Every primitive and pattern is described the same way:
 |---|---|---|
 | Primitive, layer 0 | [Call](#call), [stream](#stream), [event](#event) | calls built, between processes; streams and events planned |
 | Primitive, layer 1 | [Peer call](#peer-call) | built |
-| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lease and queue](#lease-and-queue) | group, direct broadcast and state kinds `map` and `register` built; state kinds `log` and `lease`, and broadcast trees and repair, built as state machines, not yet used by the runtime library; queue planned |
+| Primitive, layer 2 | [Group and broadcast](#group-and-broadcast), [shared state](#shared-state), [lease and queue](#lease-and-queue) | group, direct broadcast and state kinds `map`, `register` and `lease` built and run by the runtime library; state kind `log`, and broadcast trees and repair, built as state machines, not yet used by the runtime library; queue planned |
 | Primitive, layer 3 | [Computed choice](#computed-choice), [spawn](#spawn) | computed choice built; spawn planned |
 | Pattern | [Pool](#pool), [room](#room) | planned |
 
@@ -152,7 +152,7 @@ The cost of the safety net is control messages: about 11 digests per member per 
 - **Limits:** the most expensive rung: several message rounds per operation; needs a majority.
 - **Properties:** safe under any minority of failures; a holder that dies loses the lease when it expires; fenced by stamps, so a slow former holder cannot act.
 - **Terms:** *lease*, *holder*, *fencing token*, *succession order*.
-- **How it works:** state kinds `lease` and `queue` on leaderless quorums. `lease` is built as a sans-IO state machine, not yet wired to links (see [replication.md](replication.md#lease-leaderless-quorum)); `queue` is planned. A lease follows these rules:
+- **How it works:** state kinds `lease` and `queue` on leaderless quorums. `lease` is built as sans-IO state machines and run by the runtime library between workers, with each voter's state stored in the worker's data directory (see [replication.md](replication.md#lease-leaderless-quorum)); `queue` is planned. A lease follows these rules:
   - **Succession.** Candidates are ordered by placement. Each waits its rank times a step before asking, so the preferred member wins without a race, and a holder yields to a member earlier in the order once it is back.
   - **The holder stops first.** The holder's own deadline is shorter than the lease by a margin, measured from the start of each renewal round on a monotonic clock, so it stops acting before any voter could grant the lease to someone else. This holds while clock rates stay within `±margin / (2 × lease − margin)` of real time.
   - **Voters stay honest.** A voter that restarts refuses grants for one lease period, a voter refuses a candidate whose state is behind its own, and a pre-vote records nothing.

@@ -71,6 +71,8 @@ let worker = Worker::builder("org.example.greeter")
     .credential(b"the shared secret".to_vec())
     .detail("name", "office")
     .map("visitors")                          // declared state
+    .lease("scheduler")                       // a fenced lease, one holder at a time
+    .data_dir("greeter-data")                 // durable state: a lease voter's
     .admit(|p| {
         if p.credential == b"the shared secret" {
             Decision::Allow
@@ -94,7 +96,8 @@ let worker = Worker::builder("org.example.greeter")
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed |
 | native functions, or a WebAssembly component | what answers calls |
-| declared state | `map` and `register` objects; a component's manifest declares them |
+| declared state | `map` and `register` objects, and leases; a component's manifest declares the objects |
+| a data directory | where the worker keeps durable state: each lease voter's |
 
 | The program calls | Does |
 |---|---|
@@ -103,6 +106,7 @@ let worker = Worker::builder("org.example.greeter")
 | `broadcast(function, ...)` | calls every other member at once |
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove` |
+| `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member, placement |
 | `update(addrs, detail)` | announces new addresses or detail |
 | `shutdown()` | leaves the group, tells the others and stops |

@@ -37,11 +37,12 @@ use noxerve_placement::{ClusterSalt, View, WorkerId};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
+use crate::lease::LeaseRt;
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
-    self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, Refused,
-    RefusedReason, Release, Reply, Returned, StateFrame, Target,
+    self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, LeaseFrame,
+    Refused, RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 
@@ -95,6 +96,8 @@ pub(crate) struct MeshConfig {
     pub replicas: usize,
     /// The declared state objects and their kinds.
     pub state: BTreeMap<String, noxerve_pkg::StateKind>,
+    /// The declared leases.
+    pub leases: BTreeMap<String, Arc<LeaseRt>>,
     /// What this worker presents for admission.
     pub credential: Vec<u8>,
     /// Facts about this worker, gossiped to the group.
@@ -135,6 +138,7 @@ pub(crate) struct Mesh {
     functions: OnceLock<Vec<String>>,
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
+    pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
 }
 
 impl std::fmt::Debug for Mesh {
@@ -180,6 +184,7 @@ impl Mesh {
             functions: OnceLock::new(),
             quic: OnceLock::new(),
             state: Replicas::new(me, config.state),
+            leases: config.leases,
         });
         (mesh, inbox)
     }
@@ -207,6 +212,11 @@ impl Mesh {
     /// The `k` workers responsible for `key`, as `group.place` answers.
     pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
         self.place_in(self.service.as_bytes(), key, k)
+    }
+
+    /// The placement salt.
+    pub(crate) fn salt(&self) -> &ClusterSalt {
+        &self.salt
     }
 
     /// The membership view's epoch.
@@ -263,12 +273,48 @@ impl Mesh {
     }
 
     fn meta(&self) -> BTreeMap<String, String> {
-        wire::member_meta(
+        let mut meta = wire::member_meta(
             &self.service,
             &self.digest,
             &self.addrs.lock().expect("addrs lock"),
             &self.detail.lock().expect("detail lock"),
-        )
+        );
+        meta.extend(self.leases.values().filter_map(|l| l.advert()));
+        meta
+    }
+
+    /// Gossips this worker's metadata again, after a change that the
+    /// metadata reflects. Runs in a task, so the caller may hold locks.
+    pub(crate) fn publish_meta(self: &Arc<Self>) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            let meta = mesh.meta();
+            let out = {
+                let mut guard = mesh.membership.lock().expect("membership lock");
+                guard.as_mut().map(|m| m.set_meta(mesh.now(), meta))
+            };
+            if let Some(out) = out {
+                mesh.handle_output(out, None);
+            }
+        });
+    }
+
+    /// The values that the members in the view, other than this worker,
+    /// give the metadata key `key`.
+    pub(crate) fn peer_meta(&self, key: &str) -> Vec<String> {
+        let guard = self.membership.lock().expect("membership lock");
+        let Some(m) = guard.as_ref() else {
+            return Vec::new();
+        };
+        m.members()
+            .filter(|m| m.id != self.me && m.status.in_view())
+            .filter_map(|m| m.meta.get(key).cloned())
+            .collect()
+    }
+
+    /// Reports a fault to the program.
+    pub(crate) fn fault(&self, message: String) {
+        self.events.emit(Event::Fault(message));
     }
 
     /// The addresses this worker advertises: its member address first.
@@ -358,6 +404,13 @@ impl Mesh {
                 }
             }
         });
+        for lease in self.leases.values() {
+            let task = tokio::spawn(lease.clone().drive(Arc::downgrade(self)));
+            self.tasks
+                .lock()
+                .expect("tasks lock")
+                .push(task.abort_handle());
+        }
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut every = tokio::time::interval(crate::replicas::ANTI_ENTROPY);
@@ -391,6 +444,9 @@ impl Mesh {
     pub async fn leave(self: &Arc<Self>) {
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
+        }
+        for lease in self.leases.values() {
+            lease.stop();
         }
         let out = {
             let mut guard = self.membership.lock().expect("membership lock");
@@ -873,6 +929,13 @@ impl Mesh {
                     self.state.receive(self, link, name, message);
                 }
             }
+            Frame::Lease(LeaseFrame { name, message }) => {
+                if link.is_member()
+                    && let Some(lease) = self.leases.get(&name)
+                {
+                    lease.receive(self, link, message);
+                }
+            }
         }
     }
 
@@ -1171,6 +1234,27 @@ impl Mesh {
         tokio::spawn(async move {
             if let Ok(link) = mesh.member_link(to).await {
                 let _ = link.post(&Frame::State(frame));
+            }
+        });
+    }
+
+    /// Sends a lease frame to worker `to` of this service.
+    pub(crate) fn send_lease(self: &Arc<Self>, to: WorkerId, frame: LeaseFrame) {
+        let pooled = self
+            .pool
+            .lock()
+            .expect("pool lock")
+            .get(&to)
+            .filter(|l| !l.is_closed())
+            .cloned();
+        if let Some(link) = pooled {
+            let _ = link.post(&Frame::Lease(frame));
+            return;
+        }
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            if let Ok(link) = mesh.member_link(to).await {
+                let _ = link.post(&Frame::Lease(frame));
             }
         });
     }
