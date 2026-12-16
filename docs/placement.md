@@ -326,8 +326,8 @@ Slow members are still suspected while they stall, and refute afterwards. That i
 | messages per member per round | 3.13 | 3.13 | 3.10 | 3.12 | 4 |
 | messages between sites | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other sites, 25%, + 5% |
 | a crash: dropped inside its site, and in the other sites, after | 18.9, 18.6 | 18.2, 19.2 | 22.0, 22.7 | 21.1, 20.5 | the stated bounds: 28 and 32 at 1,000; 34 and 38 at 2,000 |
-| a whole site fails: each of its members declared dead after | 42.1 | 26.3 | 57.7 | 31.5 | 71 at 1,000; 80 at 2,000 |
-| a whole site fails: all of it dropped by everyone after | 55 | 49.5 | 76 | 62 | 83 at 1,000; 96 at 2,000 |
+| a whole site fails: each of its members declared dead after | 42.1 | 26.3 | 51.9 | 29.4 | 71 at 1,000; 80 at 2,000 |
+| a whole site fails: all of it dropped by everyone after | 55 | 49.5 | 73.5 | 57 | 83 at 1,000; 96 at 2,000 |
 
 When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the bound for one site plus the spread of a verdict, `4 × ceil(log10 n)` rounds. The heterogeneous scenario simulates the cluster twice; `--skip-heterogeneous` leaves it out.
 
