@@ -19,7 +19,6 @@ missing_docs = "warn"
 fuzzing = []
 
 [dependencies]
-noxerve-placement.workspace = true
 async-trait = "0.1"
 blake3 = "1"
 bytes = "1"
