@@ -739,17 +739,34 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
 pub fn unpack(package: &Path, dest: &Path) -> Result<Inspection, Error> {
     let inspection = inspect(package)?;
     let bytes = std::fs::read(package)?;
-    let mut archive = tar::Archive::new(zstd::Decoder::new(bytes.as_slice())?);
+    unpack_tar(zstd::Decoder::new(bytes.as_slice())?, dest)?;
+    Ok(inspection)
+}
+
+/// Unpacks the tar stream of a package (section 8.2 of the protocol) into
+/// `dest`. It writes files and folders only, inside `dest`: it refuses an
+/// entry whose path escapes `dest`, and a link, device or any other kind of
+/// entry, which a package never holds. [`unpack`] checks the package first,
+/// then calls this.
+pub fn unpack_tar(tar: impl std::io::Read, dest: &Path) -> Result<(), Error> {
+    let mut archive = tar::Archive::new(tar);
     std::fs::create_dir_all(dest)?;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(Error::UnsafePath(format!(
+                "{}: a {kind:?} entry, where a package holds only files",
+                entry.path()?.to_string_lossy()
+            )));
+        }
         if !entry.unpack_in(dest)? {
             return Err(Error::UnsafePath(
                 entry.path()?.to_string_lossy().into_owned(),
             ));
         }
     }
-    Ok(inspection)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1064,6 +1081,51 @@ world bare {
             std::fs::read(dest.path().join("assets/img/logo.txt")).unwrap(),
             b"logo"
         );
+    }
+
+    #[test]
+    fn unpacking_writes_files_and_folders_only() {
+        fn tar_with(kind: tar::EntryType, path: &str, link: &str) -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+            if !link.is_empty() {
+                header.set_link_name(link).unwrap();
+            }
+            // By hand, since the builder refuses to write `..`.
+            header.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+            builder.into_inner().unwrap()
+        }
+        let base = tempfile::tempdir().unwrap();
+        let dest = base.path().join("dest");
+        for (kind, path, link) in [
+            (tar::EntryType::Symlink, "up", ".."),
+            (tar::EntryType::Symlink, "inside", "manifest.toml"),
+            (tar::EntryType::Link, "hard", "manifest.toml"),
+            (tar::EntryType::Fifo, "fifo", ""),
+            (tar::EntryType::Char, "tty", ""),
+        ] {
+            let err = unpack_tar(&tar_with(kind, path, link)[..], &dest).unwrap_err();
+            assert!(matches!(err, Error::UnsafePath(_)), "{kind:?}: {err}");
+            assert!(std::fs::symlink_metadata(dest.join(path)).is_err());
+        }
+        unpack_tar(
+            &tar_with(tar::EntryType::Directory, "assets", "")[..],
+            &dest,
+        )
+        .unwrap();
+        unpack_tar(
+            &tar_with(tar::EntryType::Regular, "assets/a", "")[..],
+            &dest,
+        )
+        .unwrap();
+        assert!(dest.join("assets/a").is_file());
+        let err = unpack_tar(&tar_with(tar::EntryType::Regular, "../a", "")[..], &dest);
+        assert!(err.is_err() && !base.path().join("a").exists());
     }
 
     #[test]
