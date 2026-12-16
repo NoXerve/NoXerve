@@ -119,12 +119,15 @@ pub const MAX_ITEM: usize = 16 << 20;
 /// fetched like a chunk.
 const INLINE_MANIFEST: usize = 256 << 10;
 
-/// How often the store's timers run.
+/// The pace of the store's loop: one tick every 100 ms. It paces only:
+/// the store counts its ticks, and the options' durations become tick
+/// counts at this pace.
 const TICK: Duration = Duration::from_millis(100);
 
-/// How often a worker pins its holders' blobs on the members of their
-/// replica sets that have not confirmed, and resends unpins.
-const REPAIR: Duration = Duration::from_secs(1);
+/// Every this many ticks, and on every view change, a worker pins its
+/// holders' blobs on the members of their replica sets that have not
+/// confirmed, and resends unpins.
+const REPAIR_TICKS: u64 = 10;
 
 /// How many workers past the replica set a read also asks.
 const SPARE: usize = 2;
@@ -214,8 +217,8 @@ impl BlobOptions {
 
     fn config(&self) -> BlobConfig {
         BlobConfig {
-            timeout: millis(self.timeout),
-            grace: millis(self.grace),
+            timeout_ticks: ticks(self.timeout),
+            grace_ticks: ticks(self.grace),
             ..BlobConfig::default()
         }
     }
@@ -459,7 +462,7 @@ impl Reading {
             } else {
                 st.store.add_sources(id, &sources);
             }
-            st.store.tick(rt.now())
+            st.store.poll()
         };
         rt.run(mesh, None, out);
         Self {
@@ -521,12 +524,11 @@ impl Reading {
 impl Drop for Reading {
     fn drop(&mut self) {
         let mut st = self.rt.lock();
-        let now = self.rt.now();
         if let Some(count) = st.reads.get_mut(&self.id) {
             *count -= 1;
             if *count == 0 {
                 st.reads.remove(&self.id);
-                st.store.unpin(self.id, READ_HOLDER, now);
+                st.store.unpin(self.id, READ_HOLDER);
             }
         }
     }
@@ -547,6 +549,7 @@ struct Mine {
 struct Assembly {
     size: usize,
     bytes: Vec<u8>,
+    /// The store's tick at which the last piece arrived.
     last: u64,
 }
 
@@ -560,6 +563,7 @@ struct State {
     arriving: HashMap<(WorkerId, Hash), Assembly>,
     /// The members of the view the confirmations belong to.
     view: Vec<WorkerId>,
+    /// The store's ticks at the last repair and the last collection.
     repaired: u64,
     collected: u64,
 }
@@ -574,8 +578,9 @@ pub(crate) struct BlobRt {
     items: Items,
     /// Where the pins live, with a data directory.
     pins: Option<PathBuf>,
-    started: Instant,
     state: Mutex<State>,
+    /// Members a request could not be sent to, for the next tick.
+    unreachable: Arc<Mutex<BTreeSet<WorkerId>>>,
     /// Bumped whenever an item is stored, for reads.
     changed: watch::Sender<u64>,
     /// Writes hold it shared, collection exclusive, so that a collection
@@ -624,7 +629,6 @@ impl BlobRt {
             Some(root) => Items::open(&root.join("items"))?,
             None => Items::memory(),
         };
-        let started = Instant::now();
         let mut store = BlobStore::new(me, options.config(), items.clone());
         let mut mine = BTreeMap::new();
         let pins = root.as_ref().map(|r| r.join("pins"));
@@ -646,7 +650,7 @@ impl BlobRt {
                     // Within its grace period when the worker stopped: the
                     // grace period starts again.
                     let _ = store.pin(id, None, READ_HOLDER, &record.sources);
-                    store.unpin(id, READ_HOLDER, 0);
+                    store.unpin(id, READ_HOLDER);
                 }
                 for holder in &record.holders {
                     let _ = store.pin(id, None, &holder.0, &record.sources);
@@ -684,7 +688,7 @@ impl BlobRt {
             holder: format!("worker {me}").into_bytes(),
             items,
             pins,
-            started,
+            unreachable: Arc::new(Mutex::new(BTreeSet::new())),
             state: Mutex::new(State {
                 store,
                 mine,
@@ -702,11 +706,6 @@ impl BlobRt {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("blob lock")
-    }
-
-    /// Milliseconds since this worker started.
-    fn now(&self) -> u64 {
-        millis(self.started.elapsed())
     }
 
     fn domain(&self, mesh: &Mesh) -> String {
@@ -754,7 +753,7 @@ impl BlobRt {
             m.unpinning = false;
             m.confirmed.clear();
             self.persist(&st, id)?;
-            st.store.tick(self.now())
+            st.store.poll()
         };
         self.run(mesh, None, out);
         self.repair_blob(mesh, id);
@@ -765,8 +764,7 @@ impl BlobRt {
     fn unpin_mine(&self, mesh: &Arc<Mesh>, id: BlobId, holder: &[u8]) -> Result<(), Failure> {
         {
             let mut st = self.lock();
-            let now = self.now();
-            st.store.unpin(id, holder, now);
+            st.store.unpin(id, holder);
             let key = (id, holder.to_vec());
             if let Some(m) = st.mine.get_mut(&key) {
                 m.unpinning = true;
@@ -854,7 +852,7 @@ impl BlobRt {
         let out = {
             let mut st = self.lock();
             st.store.lost(&hash);
-            st.store.tick(self.now())
+            st.store.poll()
         };
         self.run(mesh, None, out);
     }
@@ -871,26 +869,42 @@ impl BlobRt {
     }
 
     fn tick(&self, mesh: &Arc<Mesh>) {
-        let now = self.now();
+        // Sources the links could not reach, and sources membership
+        // suspects: their requests go elsewhere at once.
+        let mut unreachable = std::mem::take(&mut *self.unreachable.lock().expect("blob lock"));
+        mesh.with_membership(|m| {
+            unreachable.extend(
+                m.members()
+                    .filter(|x| x.status == noxerve_membership::Status::Suspect)
+                    .map(|x| x.id),
+            );
+        });
         let (out, repair, collect) = {
             let mut st = self.lock();
-            let out = st.store.tick(now);
-            let stale = 2 * millis(self.options.timeout);
+            let mut out = st.store.tick();
+            let now = st.store.ticks();
+            let stale = 2 * ticks(self.options.timeout);
             st.arriving
                 .retain(|_, a| now.saturating_sub(a.last) < stale);
             let members = mesh.view().members().to_vec();
             let moved = members != st.view;
             if moved {
+                // Sources that left the view are unreachable too.
+                unreachable.extend(st.view.iter().filter(|w| !members.contains(w)));
                 st.view = members;
                 for m in st.mine.values_mut() {
                     m.confirmed.clear();
                 }
+                out.extend(st.store.view_changed());
             }
-            let repair = moved || now >= st.repaired + millis(REPAIR);
+            for w in unreachable {
+                out.extend(st.store.unreachable(w));
+            }
+            let repair = moved || now >= st.repaired + REPAIR_TICKS;
             if repair {
                 st.repaired = now;
             }
-            let every = millis(self.options.grace / 2).clamp(50, 5_000);
+            let every = (ticks(self.options.grace) / 2).clamp(1, 50);
             let collect = now >= st.collected + every;
             if collect {
                 st.collected = now;
@@ -903,7 +917,7 @@ impl BlobRt {
         }
         if collect && let Ok(_alone) = self.collecting.try_write() {
             let mut st = self.lock();
-            for id in st.store.collect(now) {
+            for id in st.store.collect() {
                 if let Err(f) = self.persist(&st, id) {
                     mesh.fault(format!("blob {}: {}", self.name, f.message));
                 }
@@ -1015,11 +1029,23 @@ impl BlobRt {
             name: self.name.clone(),
             message,
         };
+        // A request that cannot go out makes its source unreachable for
+        // the store at the next tick.
+        let failed = matches!(frame.message, wire::BlobMessage::Get { .. }).then(|| {
+            let unreachable = self.unreachable.clone();
+            Box::new(move || {
+                unreachable.lock().expect("blob lock").insert(to);
+            }) as Box<dyn FnOnce() + Send>
+        });
         match link {
             Some(link) if link.worker == to => {
-                let _ = link.post(&Frame::Blob(frame));
+                if link.post(&Frame::Blob(frame)).is_err()
+                    && let Some(failed) = failed
+                {
+                    failed();
+                }
             }
-            _ => mesh.send_blob(to, frame),
+            _ => mesh.send_blob(to, frame, failed),
         }
     }
 
@@ -1119,7 +1145,6 @@ impl BlobRt {
         message: wire::BlobMessage,
     ) {
         let from = link.worker;
-        let now = self.now();
         let message = match message {
             wire::BlobMessage::Get { hash, deadline_ms } => {
                 if let Some(hash) = hash32(&hash) {
@@ -1138,7 +1163,7 @@ impl BlobRt {
                 data,
             } => {
                 if let Some(hash) = hash32(&hash) {
-                    self.piece(mesh, from, hash, offset, size, data, now);
+                    self.piece(mesh, from, hash, offset, size, data);
                 }
                 return;
             }
@@ -1193,7 +1218,7 @@ impl BlobRt {
         };
         let out = {
             let mut st = self.lock();
-            let out = st.store.handle(from, message, now);
+            let out = st.store.handle(from, message);
             // Pins are stored before they are confirmed.
             if let Some(blob) = changes
                 && let Err(f) = self.persist(&st, blob)
@@ -1263,7 +1288,6 @@ impl BlobRt {
     }
 
     /// Takes in a piece of an item this worker asked `from` for.
-    #[allow(clippy::too_many_arguments)]
     fn piece(
         self: &Arc<Self>,
         mesh: &Arc<Mesh>,
@@ -1272,10 +1296,10 @@ impl BlobRt {
         offset: u64,
         size: u64,
         data: Vec<u8>,
-        now: u64,
     ) {
         let whole = {
             let mut st = self.lock();
+            let now = st.store.ticks();
             let asked = matches!(
                 st.store.item(&hash),
                 ItemState::Fetching { from: f, .. } if f == from
@@ -1308,7 +1332,7 @@ impl BlobRt {
             a.bytes.extend_from_slice(&data);
             a.last = now;
             let done = a.bytes.len() == a.size;
-            st.store.touch(from, &hash, now);
+            st.store.touch(from, &hash);
             if !done {
                 return;
             }
@@ -1340,8 +1364,7 @@ impl BlobRt {
             };
             let out = {
                 let mut st = rt.lock();
-                st.store
-                    .handle(from, BlobMessage::Item { hash, bytes }, rt.now())
+                st.store.handle(from, BlobMessage::Item { hash, bytes })
             };
             rt.run(&mesh, None, out);
             rt.changed.send_modify(|n| *n += 1);
@@ -1524,6 +1547,12 @@ fn hash32(bytes: &[u8]) -> Option<Hash> {
 
 fn millis(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+/// `d` in ticks of the store's loop, at least one.
+fn ticks(d: Duration) -> u64 {
+    let n = d.as_nanos().div_ceil(TICK.as_nanos());
+    u64::try_from(n).unwrap_or(u64::MAX).max(1)
 }
 
 fn storage_failure(e: std::io::Error) -> Failure {

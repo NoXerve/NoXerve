@@ -5,7 +5,8 @@
 //! watcher's worker. The runtime library picks the replica that serves it
 //! (the watcher's own worker if it is in the replica set of the prefix,
 //! else the first live worker of that set) and moves it to the next one
-//! when that replica leaves the view or stops answering. Every
+//! when membership suspects that replica, it leaves the view, its link
+//! closes, or it leaves resyncs unanswered ([`Follow`]). Every
 //! [`RESYNC`], the watcher sends the digest of its copy to the serving
 //! replica, which answers with the entries of the buckets that differ;
 //! between those, the replica passes on every entry that strictly changes
@@ -19,11 +20,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use noxerve_membership::Status;
 use noxerve_placement::WorkerId;
 use noxerve_replication::map::{Delta, Digest, Map};
-use noxerve_replication::watch::{self as replication, MapBatch, MapChange, MapWatch};
+use noxerve_replication::watch::{
+    self as replication, Follow, FollowConfig, MapBatch, MapChange, MapWatch, Peer,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -32,18 +36,16 @@ use crate::replicas::{digest_to_bytes, from_entries, to_entries};
 use crate::wire::{self, Failure, FailureKind, MapEntry, StateFrame, StateMessage, Stored};
 use crate::worker::{Reply, reply_of};
 
-/// How often a watcher sends its digest to the replica that serves it.
+/// The pace of a watcher's loop: it sends its digest to the replica that
+/// serves it once per tick. It paces only: a watcher leaves a replica
+/// after resyncs without an answer, counted, and avoids it until the
+/// replica's own heartbeat advanced ([`FollowConfig`]).
 pub const RESYNC: Duration = Duration::from_secs(1);
 
-/// How long a watcher waits for an answer from the replica that serves it
-/// before it moves to another one.
-const SILENCE: Duration = Duration::from_secs(3);
-
-/// How long a replica serves a watch that its watcher no longer refreshes.
-const SERVED: Duration = Duration::from_secs(10);
-
-/// How long a watcher avoids a replica it left for not answering.
-const SHUNNED: Duration = Duration::from_secs(30);
+/// A replica drops a watch whose watcher has not refreshed it for this
+/// many of the replica's own membership rounds, or at once when the
+/// watcher leaves the view or is suspected.
+const SERVED_ROUNDS: u64 = 10;
 
 /// A change a watch reports.
 #[derive(Clone, Debug)]
@@ -150,7 +152,8 @@ struct Raw {
 struct Served {
     name: String,
     prefix: Vec<u8>,
-    refreshed: Instant,
+    /// This worker's membership round at the last refresh.
+    refreshed: u64,
 }
 
 /// The watches a worker serves and those it runs.
@@ -164,10 +167,12 @@ pub(crate) struct Watches {
 impl Watches {
     /// Opens or refreshes the watch `id` of worker `from`, over the keys
     /// of `map` (named `name`) under `prefix`. Returns the batch that
-    /// answers the watcher's `digest`. Watches not refreshed for a while
-    /// are dropped.
+    /// answers the watcher's `digest`. Watches whose watcher is gone, or
+    /// that were not refreshed for [`SERVED_ROUNDS`], are dropped.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         &self,
+        mesh: &Mesh,
         from: WorkerId,
         id: u64,
         name: &str,
@@ -175,18 +180,44 @@ impl Watches {
         map: &Map,
         digest: &Digest,
     ) -> MapBatch {
-        let now = Instant::now();
-        let mut served = self.served.lock().expect("served lock");
-        served.retain(|_, s| now.duration_since(s.refreshed) < SERVED);
-        served.insert(
+        let round = self.expire(mesh);
+        self.served.lock().expect("served lock").insert(
             (from, id),
             Served {
                 name: name.to_string(),
                 prefix: prefix.to_vec(),
-                refreshed: now,
+                refreshed: round,
             },
         );
         replication::serve_map(map, prefix, digest)
+    }
+
+    /// Drops the watches served whose watcher left the view or is
+    /// suspected, or that were not refreshed for [`SERVED_ROUNDS`] of this
+    /// worker's rounds. Returns the round.
+    fn expire(&self, mesh: &Mesh) -> u64 {
+        let me = mesh.me();
+        let view = mesh.view();
+        let (round, suspects) = mesh
+            .with_membership(|m| {
+                let suspects: Vec<WorkerId> = m
+                    .members()
+                    .filter(|x| x.status == Status::Suspect)
+                    .map(|x| x.id)
+                    .collect();
+                (m.round(), suspects)
+            })
+            .unwrap_or_default();
+        self.served
+            .lock()
+            .expect("served lock")
+            .retain(|&(to, _), s| {
+                to == me
+                    || (view.contains(to)
+                        && !suspects.contains(&to)
+                        && round.saturating_sub(s.refreshed) < SERVED_ROUNDS)
+            });
+        round
     }
 
     /// Stops serving the watch `id` of worker `from`.
@@ -197,13 +228,17 @@ impl Watches {
     /// The batches that `changed`, what strictly changed this worker's
     /// copy of the map `name`, makes for the watches served: one for each
     /// watch whose prefix it touches.
-    pub(crate) fn changed(&self, name: &str, changed: &Delta) -> Vec<(WorkerId, u64, Delta)> {
+    pub(crate) fn changed(
+        &self,
+        mesh: &Mesh,
+        name: &str,
+        changed: &Delta,
+    ) -> Vec<(WorkerId, u64, Delta)> {
         if changed.is_empty() {
             return Vec::new();
         }
-        let now = Instant::now();
-        let mut served = self.served.lock().expect("served lock");
-        served.retain(|_, s| now.duration_since(s.refreshed) < SERVED);
+        self.expire(mesh);
+        let served = self.served.lock().expect("served lock");
         served
             .iter()
             .filter(|(_, s)| s.name == name)
@@ -370,33 +405,37 @@ struct Task {
     serving: Arc<Mutex<Option<WorkerId>>>,
 }
 
-/// The replica that serves a watch of `prefix`: this worker if it is in
-/// the prefix's replica set, else the first worker of the set not
-/// shunned, else the first of every member not shunned.
-fn choose(
-    mesh: &Mesh,
-    name: &str,
-    prefix: &[u8],
-    shunned: &HashMap<WorkerId, Instant>,
-) -> Option<WorkerId> {
+/// The candidates to serve a watch of `prefix`: this worker if it is in
+/// the prefix's replica set, and every member, the replica set first.
+fn candidates(mesh: &Mesh, name: &str, prefix: &[u8]) -> (Option<WorkerId>, Vec<WorkerId>) {
     let view = mesh.view();
     let domain = format!("{}/state/{name}", mesh.service());
     let ranked = mesh.place_in(domain.as_bytes(), prefix, view.members().len());
     let k = mesh.replica_count();
-    if ranked.iter().take(k).any(|&w| w == mesh.me()) {
-        return Some(mesh.me());
-    }
-    ranked
+    let local = ranked
         .iter()
-        .copied()
-        .find(|w| !shunned.contains_key(w))
-        .or_else(|| ranked.first().copied())
+        .take(k)
+        .any(|&w| w == mesh.me())
+        .then(|| mesh.me());
+    (local, ranked)
+}
+
+/// What this worker knows of member `w`.
+fn peer(mesh: &Mesh, w: WorkerId) -> Peer {
+    if !mesh.view().contains(w) {
+        return Peer::Gone;
+    }
+    mesh.with_membership(|m| match m.status(w) {
+        Some(Status::Suspect) => Peer::Suspect,
+        _ => Peer::Alive(m.heartbeat_of(w)),
+    })
+    .unwrap_or(Peer::Alive(None))
 }
 
 /// Runs a watch: opens it on a replica, sends the digest again every
-/// [`RESYNC`], moves to another replica when the serving one is gone, and
-/// passes batches on to the [`Watch`], until the [`Watch`] is dropped or
-/// the worker stops.
+/// [`RESYNC`], moves to another replica when the serving one is gone
+/// ([`Follow`]), and passes batches on to the [`Watch`], until the
+/// [`Watch`] is dropped or the worker stops.
 async fn run(
     mesh: Weak<Mesh>,
     task: Task,
@@ -405,10 +444,11 @@ async fn run(
 ) {
     let mut every = tokio::time::interval(RESYNC);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut heard = Instant::now();
-    let mut shunned: HashMap<WorkerId, Instant> = HashMap::new();
+    let mut follow = Follow::new(FollowConfig::default());
+    let mut members: Vec<WorkerId> = Vec::new();
+    // Replicas the digest could not be sent to, for the next resync.
+    let unreachable: Arc<Mutex<Vec<WorkerId>>> = Arc::default();
     loop {
-        let serving = *task.serving.lock().expect("serving lock");
         let got = tokio::select! {
             () = out.closed() => break,
             got = inbox.recv() => match got {
@@ -417,40 +457,45 @@ async fn run(
             },
             _ = every.tick() => {
                 let Some(m) = mesh.upgrade() else { break };
-                let now = Instant::now();
-                shunned.retain(|_, at| now.duration_since(*at) < SHUNNED);
-                let mut serving = serving;
-                if let Some(s) = serving
-                    && (!m.view().contains(s) || now.duration_since(heard) > SILENCE)
-                {
-                    if s != m.me() {
-                        shunned.insert(s, now);
-                    }
-                    serving = None;
+                for w in std::mem::take(&mut *unreachable.lock().expect("unreachable lock")) {
+                    follow.unreachable(w);
+                }
+                let now = m.view().members().to_vec();
+                if now != members {
+                    members = now;
+                    follow.view_changed();
                 }
                 let (prefix, digest) = {
                     let view = task.view.lock().expect("view lock");
                     (view.prefix().to_vec(), view.digest())
                 };
-                if serving.is_none() {
-                    serving = choose(&m, &task.name, &prefix, &shunned);
-                    heard = now;
-                    *task.serving.lock().expect("serving lock") = serving;
+                let (local, ranked) = candidates(&m, &task.name, &prefix);
+                let serving = follow.resync(local, &ranked, |w| peer(&m, w));
+                let moved = {
+                    let mut current = task.serving.lock().expect("serving lock");
+                    std::mem::replace(&mut *current, serving)
+                };
+                if let Some(old) = moved
+                    && Some(old) != serving
+                    && peer(&m, old) != Peer::Gone
+                {
+                    close(&m, &task, old);
                 }
                 match serving {
-                    Some(s) if s == m.me() => match m.state.watch_open(s, task.id, &task.name, &prefix, &digest) {
+                    Some(s) if s == m.me() => match m.state.watch_open(&m, s, task.id, &task.name, &prefix, &digest) {
                         Some(batch) => Incoming { from: s, delta: batch.delta, synced: true },
                         None => continue,
                     },
                     Some(s) => {
-                        m.send_state(s, StateFrame {
+                        let unreachable = unreachable.clone();
+                        m.send_state_or(s, StateFrame {
                             name: task.name.clone(),
                             message: StateMessage::WatchOpen {
                                 id: task.id,
                                 prefix,
                                 digest: digest_to_bytes(&digest),
                             },
-                        });
+                        }, Box::new(move || unreachable.lock().expect("unreachable lock").push(s)));
                         continue;
                     }
                     None => continue,
@@ -459,10 +504,7 @@ async fn run(
         };
         // Any replica's entries are part of the map; only the serving
         // replica's answers count as synced.
-        let from_serving = *task.serving.lock().expect("serving lock") == Some(got.from);
-        if from_serving {
-            heard = Instant::now();
-        }
+        let from_serving = follow.answered(got.from);
         let _ = out.send(Raw {
             delta: got.delta,
             synced: got.synced && from_serving,
@@ -475,16 +517,23 @@ async fn run(
             .lock()
             .expect("inboxes lock")
             .remove(&task.id);
-        match *task.serving.lock().expect("serving lock") {
-            Some(s) if s == m.me() => m.state.watches.close(s, task.id),
-            Some(s) => m.send_state(
-                s,
-                StateFrame {
-                    name: task.name.clone(),
-                    message: StateMessage::WatchClose { id: task.id },
-                },
-            ),
-            None => {}
+        if let Some(s) = *task.serving.lock().expect("serving lock") {
+            close(&m, &task, s);
         }
+    }
+}
+
+/// Stops the watch on replica `s`.
+fn close(m: &Arc<Mesh>, task: &Task, s: WorkerId) {
+    if s == m.me() {
+        m.state.watches.close(s, task.id);
+    } else {
+        m.send_state(
+            s,
+            StateFrame {
+                name: task.name.clone(),
+                message: StateMessage::WatchClose { id: task.id },
+            },
+        );
     }
 }

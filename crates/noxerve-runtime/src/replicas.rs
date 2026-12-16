@@ -253,6 +253,7 @@ impl Replicas {
     /// watcher's `digest`. `None` if `name` is not a declared map.
     pub(crate) fn watch_open(
         &self,
+        mesh: &Mesh,
         from: WorkerId,
         id: u64,
         name: &str,
@@ -261,13 +262,13 @@ impl Replicas {
     ) -> Option<MapBatch> {
         let maps = self.maps.lock().expect("maps lock");
         let map = maps.get(name)?.map();
-        Some(self.watches.open(from, id, name, prefix, map, digest))
+        Some(self.watches.open(mesh, from, id, name, prefix, map, digest))
     }
 
     /// Passes `changed`, what strictly changed this worker's copy of the
     /// map `name`, on to the watches it serves.
     fn notify(&self, mesh: &Arc<Mesh>, name: &str, changed: &Delta) {
-        for (to, id, delta) in self.watches.changed(name, changed) {
+        for (to, id, delta) in self.watches.changed(mesh, name, changed) {
             if to == self.me {
                 self.watches.deliver(id, to, delta, false);
             } else {
@@ -926,9 +927,14 @@ impl Replicas {
                 }
             }
             StateMessage::WatchOpen { id, prefix, digest } => {
-                if let Some(batch) =
-                    self.watch_open(link.worker, id, &name, &prefix, &digest_from_bytes(&digest))
-                {
+                if let Some(batch) = self.watch_open(
+                    mesh,
+                    link.worker,
+                    id,
+                    &name,
+                    &prefix,
+                    &digest_from_bytes(&digest),
+                ) {
                     answer(StateMessage::WatchBatch {
                         id,
                         entries: to_entries(&batch.delta),
