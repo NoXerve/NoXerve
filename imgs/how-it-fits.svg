@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 870 300" width="870" height="300" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-<title>Three nodes (hosts). Each worker is its own process: the worker on top of its own NoXerve runtime, on the node&#x27;s operating system. Workers talk peer-to-peer: shared memory on the same node, QUIC with mutual TLS between nodes.</title>
+<title>Three nodes (machines). Each worker is its own process, which embeds the NoXerve runtime library. Workers talk peer-to-peer through the NoXerve protocol: shared memory on the same node, QUIC with mutual TLS between nodes.</title>
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker></defs>
 <rect x="10" y="10" width="420" height="208" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
 <text x="220.0" y="34" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">Node A</text>
@@ -10,22 +10,22 @@
 <path d="M30,54 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
 <text x="105.0" y="79.0" font-size="13" fill="#1f2328" text-anchor="middle">Worker of service X</text>
 <path d="M30,100 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="105.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">NoXerve runtime</text>
+<text x="105.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="30.75" y="48.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
 <path d="M260,54 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
 <text x="335.0" y="79.0" font-size="13" fill="#1f2328" text-anchor="middle">Worker of service Y</text>
 <path d="M260,100 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="335.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">NoXerve runtime</text>
+<text x="335.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="260.75" y="48.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
 <path d="M480,54 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
 <text x="555.0" y="79.0" font-size="13" fill="#1f2328" text-anchor="middle">Worker of service X</text>
 <path d="M480,100 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="555.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">NoXerve runtime</text>
+<text x="555.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="480.75" y="48.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
 <path d="M690,54 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v46 h-150 z" fill="#ffffff"/>
 <text x="765.0" y="79.0" font-size="13" fill="#1f2328" text-anchor="middle">Worker of service Y</text>
 <path d="M690,100 h150 v32 a6,6 0 0 1 -6,6 h-138 a6,6 0 0 1 -6,-6 z" fill="#f8c02c"/>
-<text x="765.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">NoXerve runtime</text>
+<text x="765.0" y="124.0" font-size="13" fill="#303434" text-anchor="middle" font-weight="600">runtime library</text>
 <rect x="690.75" y="48.75" width="148.5" height="88.5" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
 <rect x="30" y="160" width="380" height="40" rx="6" fill="#303434"/>
 <text x="220.0" y="185.0" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="600">Operating system</text>
