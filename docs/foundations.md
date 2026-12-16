@@ -1,0 +1,443 @@
+# Foundations
+
+Status: design, partly built. Each runtime primitive below says what exists in the code and which law tests exist. Parts marked (planned) are not built, and law tests listed as planned do not exist yet.
+
+This document is for implementers of the protocol and the runtime library. It states the **runtime primitives**: the algebraic objects the protocol and the runtime library are built from, each with the laws it obeys and the test that checks each law. Services never use runtime primitives directly. They use the **service primitives** in [primitives.md](primitives.md), which are built from these.
+
+The laws here are what make NoXerve's second [design principle](README.md#design-principles) hold: **parallel by default, coordinated only where correctness requires it.** Each law lets the runtime library change how an operation runs without changing its result; where no law allows a change, the runtime library does not make it.
+
+## Terms
+
+- **Law.** An equation that an operation satisfies for all inputs, such as associativity or idempotence. A service declares the laws of its functions, combiners and state; a runtime primitive states its own.
+- **Licensed execution.** An execution that differs from one sequential execution of the program only by changes that its laws allow: regrouping, reordering, repeating, running parts at once or one after another, and moving parts to other workers.
+- **Coordination.** An operation waits for, or agrees with, other workers before it takes effect.
+- **Confluent.** Every licensed execution that completes gives the same result.
+- **Monotone.** More input never retracts output: if S ⊆ T, then P(S) ⊆ P(T).
+- **Invariant-confluent.** A set of operations is invariant-confluent for an invariant I when any two states that satisfy I, reached by running operations concurrently from a common state that satisfies I, merge into a state that satisfies I.
+- **Threshold read.** A read that reveals only whether the state has passed a given point, such as "at least 3 replicas have acknowledged". A threshold read of a growing state never changes its answer once it is yes.
+- **Exact read.** A read of the exact current value, such as "every replica has acknowledged" or "there are exactly 5 entries". Its answer can change as the state grows.
+
+Notation: ⊕ is a combining operation and e its identity; ⊔ is the join of a lattice and ⊥ its least element; a ≤ b is the lattice order (a ⊔ b = b); f ∘ g is function composition; a · b runs a, then b; a ‖ b runs a and b at once.
+
+## Laws and the freedoms they license
+
+Each law licenses one thing the runtime library may do without changing a result. Without the law, the runtime library must do the slower thing in the last column.
+
+| Law | Equation | The runtime library may | Without the law, it must |
+|---|---|---|---|
+| Associative | (a ⊕ b) ⊕ c = a ⊕ (b ⊕ c) | split the input anywhere, combine parts in any grouping, combine early near the data, batch | combine the parts one at a time, left to right |
+| Identity | e ⊕ a = a = a ⊕ e | use empty or speculative parts, and drop them | use every part, and only real parts |
+| Commutative | a ⊕ b = b ⊕ a | combine parts in the order they arrive | wait, and combine in a fixed order |
+| Idempotent | a ⊕ a = a, or f ∘ f = f | retry, send a second copy when the first is slow, deliver at least once | run at most once, and let a failure reach the caller |
+| Pure | the same input gives the same output, with no effect | recompute after a loss, run equal calls once, compute ahead | run once and keep the result |
+| No hidden state (S1), with the laws above | the result does not depend on the worker | place, replicate and move freely | keep the work on one worker |
+| Monotone, or invariant-confluent | S ⊆ T ⇒ P(S) ⊆ P(T) | skip coordination; release output early | coordinate, at the weakest correct rung of the [coordination ladder](zero-center.md#the-coordination-ladder) |
+| Invertible | a ⊕ (−a) = e | retract a part; update a result incrementally | recompute from scratch |
+| Sequence refines concurrency | a · b ≤ a ‖ b | run the parts of a scope one after another or at once | (always holds for scoped parts; nothing to declare) |
+
+Two consequences matter throughout:
+
+- **Associativity alone fixes the order of the parts.** It allows any grouping of a₁ ⊕ a₂ ⊕ … ⊕ aₙ, but not any order. A runtime library that combines replies from many workers as they arrive needs commutativity as well.
+- **Idempotence is what makes at-least-once delivery equal exactly-once in effect.** A commutative monoid that is not idempotent, such as addition of integers, does not survive retries unless every update carries a unique id that the receiver takes once. A grow-only counter therefore keeps one count per replica and merges by taking the maximum of each, which is idempotent.
+
+### The principle, stated formally
+
+Let p be a service's program, L the laws declared for its operations, and I its declared invariants, including the semantics of its state kinds. Let Exec_L(p) be the set of executions obtained from one sequential execution of p by the rewrites that L licenses:
+
+- regrouping associative combinations;
+- inserting or dropping identity elements;
+- permuting commutative combinations;
+- repeating idempotent operations;
+- running the parts of a scope one after another or at once (a · b ≤ a ‖ b);
+- moving any part to another worker (placement transparency).
+
+Principle 2 has four clauses:
+
+1. **Confluence.** If every declared law holds, any two completed executions in Exec_L(p) give the same observable result, except for calls that fail by their deadline.
+2. **Freedom.** The runtime library may choose any execution in Exec_L(p).
+3. **Restraint.** The runtime library never chooses an execution outside Exec_L(p). This is guarantee G11 in [contract.md](contract.md); G3 is its case of repetition.
+4. **Minimal coordination.** An operation coordinates only if the operations that may run concurrently with it are not invariant-confluent for I, and then at the lowest rung of the coordination ladder that keeps I.
+
+Principle 1 says a service's results do not depend on its placement: who runs its work, where, how many and when. Principle 2 says they do not depend on its schedule: the order, grouping, repetition and degree of concurrency that its laws allow. Together, a service's results depend only on what it declares. Principle 1 also relies on principle 2: moving a worker, retrying a call on another worker and replicating state are each licensed by idempotence or by a merge law.
+
+## When coordination is needed
+
+Two theorems draw the line between work that needs no coordination and work that does.
+
+- **Monotone programs need none.** A program has a consistent, coordination-free distributed implementation if and only if it is monotone (Hellerstein and Alvaro; proved by Ameloot, Neven and Van den Bussche). Consistent here means confluent: the same output for every order and batching of the input.
+- **Invariant confluence is the exact condition.** A set of operations can run without coordination, stay available and converge while keeping an invariant I, if and only if it is invariant-confluent for I (Bailis et al.).
+
+Invariant confluence depends on the operation and the invariant together:
+
+| Invariant-confluent: no coordination | Not invariant-confluent: needs coordination |
+|---|---|
+| generating a unique id from the worker id and a local counter | choosing the next value of a sequence |
+| incrementing a value that must stay above a lower bound | decrementing a value that must stay above a lower bound |
+| inserting entries that refer to existing entries, when nothing is removed | keeping an exact count ("exactly n entries") |
+| adding to a set | choosing one specific value that no other worker may choose |
+
+The rungs of the [coordination ladder](zero-center.md#the-coordination-ladder) follow from these conditions:
+
+| Rung | Algebraic condition | Runtime primitives | In NoXerve |
+|---|---|---|---|
+| 1. Computed | a pure function of shared inputs | [placement](#r5-placement), [fan-out tree](#r6-fan-out-tree) | placement, replica sets, broadcast trees, lease succession order |
+| 2. Coordination-free | a join-semilattice merge; monotone; invariant-confluent | [merge](#r1-merge), [stamp order](#r3-stamp-order) | `map`, `log`, `blob`; `counter` and `set` (planned) |
+| 3. Leaderless quorum | an overwrite whose reads must see the latest write; one holder per token | [quorum system](#r4-quorum-system), [stamp order](#r3-stamp-order), [effect keys](#r8-effect-keys) | `register`, `lease` |
+| 4. Leaderless consensus | not invariant-confluent: a unique chosen value, a sequence, a bounded decrement | [agreed sequence](#r9-agreed-sequence-planned) | `lock`, `queue` (planned) |
+
+A `register` sits on rung 3, not rung 2, because confluence says nothing about recency: replicas that merge agree eventually, but a linearizable register promises that a read returns the latest completed write.
+
+**Threshold reads need no coordination; exact reads do.** On a state that only grows, "at least k have acknowledged" is a threshold read: once true, it stays true, so its answer does not depend on the schedule. "Every replica has acknowledged" or "exactly n entries" is an exact read: it needs a barrier, or an operation on rung 3 or 4. `log` compaction is such a step. Appends are joins and never wait, but choosing a cut reads every replica's marks, so compaction needs every replica of the set to answer (see [replication.md](replication.md#compaction)).
+
+**A weaker interface moves an operation down the ladder.** When operations commute in the interface, an implementation exists in which they do not conflict (Clements et al.). So the interface should promise only what callers need: "some unique id" is coordination-free, while "the next id" exists only as a `queue` operation on rung 4. A function whose result is a set should say so in its type: an ordered list makes every caller's combination depend on the order.
+
+## Runtime primitives
+
+| | Runtime primitive | Object | Licenses | Status |
+|---|---|---|---|---|
+| R1 | [Merge](#r1-merge) | join-semilattice | gossip in any order, batching and repetition; skipping coordination | built |
+| R2 | [Reduction](#r2-reduction-planned) | monoid homomorphism; scan | split anywhere, combine in a tree, in arrival order with commutativity | planned |
+| R3 | [Stamp order](#r3-stamp-order) | total order on stamps and tags | a winner without messages; fencing | built |
+| R4 | [Quorum system](#r4-quorum-system) | intersecting, attainable quorums | a leaderless linearizable register; one lease holder per token | built |
+| R5 | [Placement](#r5-placement) | a pure function of the view | agreement without messages; routing; replica sets | built |
+| R6 | [Fan-out tree](#r6-fan-out-tree) | a spanning tree computed per message | broadcast with no root and no negotiation | built as a state machine |
+| R7 | [Scoped composition](#r7-scoped-composition-partly-planned) | parallel, sequence, first-of, otherwise over a tree of scopes | choosing the degree of concurrency; cancelling; deadlines | deadlines built; scopes planned |
+| R8 | [Effect keys](#r8-effect-keys) | a set of keys taken once, with fencing | turning an effect into an idempotent one | built |
+| R9 | [Agreed sequence](#r9-agreed-sequence-planned) | an order agreed by a majority | operations that are not invariant-confluent | planned |
+
+Each runtime primitive gets one property test per law. The service primitives each is used by are in [primitives.md](primitives.md).
+
+### R1. Merge
+
+**Object.** A join-semilattice (S, ⊔, ⊥):
+
+- a ⊔ (b ⊔ c) = (a ⊔ b) ⊔ c
+- a ⊔ b = b ⊔ a
+- a ⊔ a = a
+- ⊥ ⊔ a = a
+
+**Updates only grow the state.** A local update u never moves the state down: s ≤ u(s).
+
+**Deltas.** For a replica's state s, a peer's state t and the peer's digest d(t), the delta Δ(s, d(t)) that the replica sends brings the peer up to the merge: t ⊔ Δ(s, d(t)) = t ⊔ s.
+
+**Maps between lattices.** A read that is a monotone function of the state (a ≤ b ⇒ f(a) ≤ f(b)), such as a threshold read, gives answers that never go back.
+
+**Licenses.** Delivering updates in any order, in any batches, any number of times and over any topology; repairing a replica by copying any other; and skipping coordination.
+
+**In NoXerve.**
+
+- `map`: per key, the entry with the larger tag (HLC timestamp, then writer id) wins, and equal tags are broken by the larger value. Taking the maximum over a total order is a join, so the map is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-stamp-order) underpins R1.
+- `log`: the state is a set of entries, merged by union. Readers fold it in (time, writer, sequence) order, which depends only on which entries are held.
+- `blob`: the state is a set of chunks addressed by their hash, merged by union.
+
+Code: [`map.rs`](../crates/noxerve-replication/src/map.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs), [`blob.rs`](../crates/noxerve-replication/src/blob.rs).
+
+**Tests today.** `map`: `merge_is_commutative`, `merge_is_associative`, `merge_is_idempotent`, the delta law, and `replicas_converge_under_loss_and_reordering` (proptest). `log`: `replicas_converge_to_one_fold` (proptest). `blob`: a property test against a model and a deterministic simulation (see [replication.md](replication.md#blob-coordination-free)).
+
+**Tests planned.** The identity and growth laws for `map`; the `log` fold independent of the order entries were inserted in; a `blob` store whose chunk set does not depend on the order chunks arrived in; the id of a blob determined by its bytes alone.
+
+### R2. Reduction (planned)
+
+**Object.** A monoid (M, ⊕, e), and a homomorphism h from lists to M:
+
+- h(x ++ y) = h(x) ⊕ h(y)
+- h([]) = e
+
+Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ is associative, a reduction over any tree shape equals the left fold. If ⊕ is also commutative, the parts may be combined in any order.
+
+**Scan.** scan(x)ᵢ = x₁ ⊕ x₂ ⊕ … ⊕ xᵢ, for every prefix. Any associative ⊕ allows a scan with O(n) work and O(log n) depth, so a runtime library that offers reduction offers scan for the same laws. Scan computes offsets, running totals and packing.
+
+**Shape the intermediate value as a monoid.** A mean is not associative, but the pair (sum, count) is a commutative monoid, and the mean is computed from it at the end. Some functions are not homomorphisms at all: the longest sorted prefix of a list is not determined by the longest sorted prefixes of its two halves.
+
+**Licenses.** Splitting the input anywhere, combining in a tree, batching and combining near the data; with commutativity, combining in arrival order.
+
+**In NoXerve.** Not built. Gather and reduce (planned, [primitives.md](primitives.md#reduce-and-scan-planned)) need it.
+
+**Tests planned.** Generic checks shared by the runtime library and the SDK: the monoid laws; h(x ++ y) = h(x) ⊕ h(y) at random split points; every random tree shape equals the left fold; scan equals the sequential prefixes.
+
+### R3. Stamp order
+
+**Object.** Total orders on stamps and tags:
+
+- a `Stamp` (epoch, sequence), ordered by epoch, then sequence;
+- a register tag (stamp, writer);
+- a `map` tag (HLC timestamp, writer), and a `log` entry's key (HLC timestamp, writer, sequence); an HLC timestamp is ordered by physical time, then its logical counter.
+
+**Laws.**
+
+- Each order is total, and does not depend on when or where a stamp or tag was seen.
+- **Growth per issuer.** Each tag a worker issues is larger than every tag it issued or merged before.
+- **Fencing.** A sink accepts a token t only if t ≥ m, where m is the largest token it has accepted.
+- **Maximum is a merge.** max over a total order is associative, commutative and idempotent: a semilattice, which [R1](#r1-merge) uses.
+- **The freshest of several replies does not depend on their order**: freshest(π(replies)) = freshest(replies) for every reordering π.
+
+**Licenses.** A deterministic winner without messages; a `log` order that does not depend on arrival; fencing at sinks.
+
+Code: [`lib.rs`](../crates/noxerve-replication/src/lib.rs) (`Stamp`, `freshest`), [`hlc.rs`](../crates/noxerve-replication/src/hlc.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs).
+
+**Tests today.** `ticks_after_observing_are_larger`, `old_owner_is_fenced_by_epoch`, `read_picks_latest_stamp` (unit tests).
+
+**Tests planned.** HLC growth under any sequence of clock readings (proptest); `freshest` under every reordering of its replies. The second fails today: between equal stamps, the last reply in input order wins ([protocol.md, open question 15](protocol.md#13-open-questions)).
+
+### R4. Quorum system
+
+**Object.** n replicas, write quorums of size w and read quorums of size r.
+
+- **Intersection.** Two write quorums share a replica: 2w > n. A read quorum and a write quorum share a replica: r + w > n.
+- **Attainability.** Every quorum can be formed: n ≥ 1, 1 ≤ w ≤ n and 1 ≤ r ≤ n.
+
+**Licenses.** A leaderless linearizable register; at most one lease holder per token; progress with any quorum. With majorities, an operation completes while at most ⌊(n − 1) / 2⌋ replicas are down.
+
+Code: `Quorum` in [`lib.rs`](../crates/noxerve-replication/src/lib.rs), [`register.rs`](../crates/noxerve-replication/src/register.rs), [`lease.rs`](../crates/noxerve-replication/src/lease.rs).
+
+**Tests today.** `quorums_must_overlap` (unit); a linearizability check of `register` histories in a deterministic simulation; a property test of a lease voter; a deterministic simulation in which no two lease tenures overlap (see [replication.md](replication.md#how-it-is-tested)).
+
+**Tests planned.** Intersection checked over every pair of subsets for n ≤ 9; attainability. Attainability fails today: `w > n` and `r > n` are accepted, and `majority(0)` gives `w = r = 1` ([protocol.md, open question 16](protocol.md#13-open-questions)).
+
+### R5. Placement
+
+**Object.** A pure function place(salt, domain, V, key, k) that returns a ranked list of min(k, |E|) distinct members, where E is the set of members of the view V whose profile meets the service's needs.
+
+**Laws.**
+
+- **Deterministic.** The same inputs give the same list, on every worker.
+- **Independent of the view's order.** place(salt, domain, π(V), key, k) = place(salt, domain, V, key, k) for every reordering π.
+- **Distinct.** No member appears twice.
+- **Minimal disruption.** Writing place(V) with the other arguments fixed, for a member m ∉ V: place(V ∪ {m}) ⊆ place(V) ∪ {m}. For a member m of V that is not in place(V): place(V ∖ {m}) = place(V). A join or a leave moves only the keys that member wins or loses.
+- **Needs.** Only members that meet the needs are chosen.
+- **Weights.** Over many keys, each member's share of first places is proportional to its weight.
+
+**Licenses.** Agreement without messages among workers that share a view; routing; replica sets; lease succession; deciding locally whether a key is this worker's. Workers with different views may disagree for a moment, so results that depend on placement are fenced by the view's epoch (guarantee G5).
+
+Code: `place`, `place_on`, `prefer_site` in [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs); `succession` in [`lease.rs`](../crates/noxerve-replication/src/lease.rs). See [placement.md](placement.md).
+
+**Tests today.** `deterministic_and_distinct`, `removing_a_worker_only_moves_its_keys`, `needs_filter_nodes`, `weights_shift_load_proportionally` (unit tests, the last statistical).
+
+**Tests planned.** The same laws as property tests over random views; independence of the view's order; distinct results from `place_on`. The last fails today: a node identifier that appears twice with different weights can be returned twice ([protocol.md, open question 10](protocol.md#13-open-questions)).
+
+### R6. Fan-out tree
+
+**Object.** A function tree(salt, V, sender, seq, f) that every member computes for a broadcast message, without a message.
+
+**Laws.**
+
+- **Exactly once.** The tree covers V ∪ {sender}, and every member appears in it exactly once.
+- **Rooted at the sender.** The sender is the root, even when it is outside V.
+- **Bounded fan-out.** No member has more than f children.
+- **Shallow.** The depth d is the smallest with 1 + f + … + f^d ≥ n.
+- **Agreement.** Members with the same view compute the same tree.
+- **At most once.** Each member's set of delivered (sender, sequence) pairs only grows, so each member delivers each message at most once.
+
+**Licenses.** Broadcast with no master, no fixed root and no negotiation; forwarding load spread evenly over the members; duplicates absorbed by the receiver.
+
+Code: [`fanout.rs`](../crates/noxerve-placement/src/fanout.rs), built as a sans-IO state machine; the runtime library does not use it yet, and its `broadcast` sends directly to every member.
+
+**Tests today.** `trees_cover_everyone_once_within_bounds` and `every_member_computes_the_same_tree` (proptest), load tests, and the simulation in [`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs).
+
+**Tests planned.** At-most-once delivery by the relay under duplicated and reordered input (proptest).
+
+#### The tree
+
+Each message gets its own tree:
+
+1. **Rank.** Every member other than the sender gets a rendezvous score for the message, keyed by the group's salt, the sender and the message key (the sender's sequence number). Members are sorted by score, highest first; the sender goes first.
+2. **Lay out.** The sorted list is read as an implicit `f`-ary heap: the member at position `i` forwards to the members at positions `f·i + 1` to `f·i + f`.
+
+Why this layout:
+
+- **Exactly once.** Every position except 0 has exactly one parent, so every member of the view is reached exactly once, and the root is the sender.
+- **Depth.** A heap is as shallow as a tree with fan-out `f` can be: 1,000 members at fan-out 8 are 4 hops deep.
+- **Even load.** The scores change with every message, so each member is an inner node of about one tree in `f`, at a random place, with no tree to build or repair by negotiation. Over 10,000 messages from one sender to 200 members at fan-out 8, every member but the sender forwarded between 0.92 and 1.08 times the mean; with the sender changing from message to message, between 0.91 and 1.07 times the mean. The tests require 15%.
+- **Cost.** A plan made once per view hashes every member; each message then costs one keyed hash and a sort, `O(n log n)`. One tree takes about 80 µs for 1,000 members and 0.7 ms for 10,000, on one core. Trees are cached per view epoch, sender and sequence number.
+- **Small groups.** A group of at most `f + 1` members gets a star: the sender sends to every member directly.
+
+**Sites.** When members carry sites, the highest-ranked member of each site becomes its *head* for the message. The heads form a small tree of their own, rooted at the sender, with fan-out `ceil(f / 2)`; each head then roots a heap over the rest of its site, using the slots it has left. A message crosses between sites once per site other than the sender's, the least possible, and every law above still holds. The depth is at most the depth of the heads' tree, plus one, plus the depth of a heap over the largest site. The head of a site changes with the message, so the cross-site work rotates through the site.
+
+#### Repair
+
+Each member runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The tree is the fast path; gossip is the safety net.
+
+- **Push.** A member that receives a message for the first time delivers it and forwards it to its children, however the message reached it, so a member that was repaired repairs its subtree too.
+- **Gaps.** Sequence numbers are per sender. A member that receives message 9 before message 8 waits briefly for the tree, then pulls 8 from its parent in 8's tree.
+- **Checks.** Shortly after delivering a message, a member sends its digest (the highest sequence number it has delivered, per sender) to its children in that message's tree, and a little later to its grandchildren. A child that a lost copy missed learns of the message from its parent; a member whose parent crashed learns of it from its grandparent. Either pulls it from whoever told it.
+- **Gossip.** For a few rounds after it last delivered something new, a member also sends its digest to one random member per round. This finds what both a parent and a grandparent missed, and the last message of a burst, which no gap reveals.
+- **Pulls.** A pull goes first to the member that revealed the message, then to the parent in the tree, then to random members, until a retry limit, after which the message is reported lost.
+- **View changes.** When membership removes a member, every member recomputes trees on the new view, and a pull waiting on the removed member is sent again at once, to the parent in the new tree.
+
+A parent crashes before forwarding; the grandparent's check repairs the subtree:
+
+```mermaid
+sequenceDiagram
+    participant G as Grandparent
+    participant P as Parent
+    participant X as Member
+    participant C as Children of X
+    G->>P: data (sender S, seq 7)
+    Note over P: crashes before forwarding
+    Note over G: two check delays later
+    G->>X: digest: S up to 7
+    X->>G: pull S 7
+    G->>X: data (S, 7)
+    X->>C: data (S, 7): first delivery, so X forwards
+```
+
+Members forward with their own view. While two members hold different views, they may compute different trees for the same message; the result is duplicates or gaps, which the repair absorbs.
+
+Delivery is eventual and unordered: members deliver a message at different times, and one sender's messages may arrive out of order. A member that both its parent and its grandparent fail to reach depends on gossip, so it receives the message with high probability, not certainty, unless a later message from the same sender reveals the gap. A message that no reachable member holds any more is reported lost.
+
+#### Measured
+
+A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs)) sends one broadcast to 1,000 members. Each message takes 1 to 20 ms, and 5% of messages are lost. Each member's uplink sends one message at a time: a copy of the 64 KiB payload takes 524 µs (1 Gbit/s), a control message 1 µs. 5% of the members crash at random times in the first 40 ms of the broadcast. The same broadcast also goes out as direct sends (one copy from the sender to every member), with the same repair. Medians over 20 seeds, with the range:
+
+| | Tree, fan-out 8 | Direct sends |
+|---|---|---|
+| half of the live members have it | 45 ms (39 to 104) | 241 ms (236 to 246) |
+| 90% have it | 116 ms (59 to 213) | 423 ms (415 to 438) |
+| 99% have it | 205 ms (147 to 379) | 537 ms (505 to 548) |
+| every live member has it | 389 ms (260 to 639) | 642 ms (554 to 911) |
+| copies of the payload sent | 1,061 (1,040 to 1,116) | 1,378 (1,362 to 1,393) |
+| copies sent by the sender | 9 (8 to 17) | 1,028 (1,021 to 1,037) |
+| duplicate copies received | 11 (0 to 62) | 310 (300 to 328) |
+| pulls | 98 (66 to 205) | 401 (381 to 421) |
+| digests (checks and gossip) | 11,399 | 10,499 |
+
+Every live member received the message in every run. Without loss or crashes, the tree reaches all 1,000 members in 65 ms with exactly 999 copies and no repair traffic; direct sends take 522 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the members still waiting, and 387 of them pull their copy from members that already have it. Along the tree, the sender sends 8 copies instead of 999, and no member sends more than 8 per message plus the pulls it answers.
+
+The cost of the safety net is control messages: about 11 digests per member per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of rounds after the last new delivery, at one digest per round whatever the message rate; checks cost about two digests per member per message, merged per recipient while they wait. The tail ("every live member") is set by gossip, which repairs the members that both their parent and grandparent failed to reach.
+
+### R7. Scoped composition (partly planned)
+
+**Object.** Four combinators over a tree of scopes, with the laws in [composition laws](#composition-laws):
+
+| Combinator | Meaning |
+|---|---|
+| f \| g | parallel: f and g run at once, and both publish their results |
+| f >x> g | sequence: for each result x that f publishes, a new g runs with it |
+| f <x< g | first-of: f runs with x bound to the first result of g; the rest of g is cancelled |
+| f ; g | otherwise: g runs only if f ends without publishing a result |
+
+**Scope laws.**
+
+- **Deadlines only shrink down the tree.** A child's deadline is min(its parent's deadline, its own). Deadlines with min form a meet-semilattice, so the order in which limits are applied does not matter.
+- **No part outlives its scope.** A scope ends only when all its children have ended.
+- **An error cancels the rest.** An unhandled error in one child cancels its siblings and is raised in the scope.
+- **Sequence refines concurrency.** a · b ≤ a ‖ b: running the children one after another is always a correct way to run them at once.
+
+**Licenses.** Choosing the degree of concurrency, from one child at a time to all at once, from capacity; cancelling the losers of a first-of; carrying errors and deadlines; bounding run time by work and span (see [composition laws](#composition-laws)).
+
+**In NoXerve.** Built: every call has a deadline, and the time left travels with each forwarded hop ([architecture.md](architecture.md#how-a-call-travels)). Planned: the scope object, first-of and otherwise.
+
+**Tests today.** Deadline behaviour, through integration tests only.
+
+**Tests planned.** The deadline law; no child outliving its scope; an error cancelling its siblings; the laws of the four combinators as observational tests; every sequential run of a scope being among its concurrent results.
+
+### R8. Effect keys
+
+**Object.** A set of keys that a sink has taken. Applying an operation under a key twice is the same as applying it once:
+
+apply(apply(s, (k, op)), (k, op)) = apply(s, (k, op))
+
+Combined with fencing ([R3](#r3-stamp-order)): a sink refuses a token smaller than the largest it has accepted.
+
+**Licenses.** Turning an effect that is not idempotent into one that is, so that retries, second copies and a lease's handover to a new holder are safe.
+
+**In NoXerve.** `SinkFence::accept(token, id)` in [`lease.rs`](../crates/noxerve-replication/src/lease.rs): a receiver takes each effect id at most once and refuses tokens older than the newest it has seen.
+
+**Tests today.** `the_sink_takes_each_effect_once_and_fences_old_tokens` (unit test).
+
+**Tests planned.** A property test over random sequences of (token, id); a `register` write repeated with the same request returning its first outcome. The second fails today: a replica that already holds a write's stamp answers its retry as stale, so a write that took effect reports a failure ([protocol.md, open question 14](protocol.md#13-open-questions)). The write is idempotent in the state it leaves, but not in what it answers; keying the answer by the request id makes it idempotent in both.
+
+### R9. Agreed sequence (planned)
+
+**Object.** One total order of operations, agreed by a majority of replicas (consensus).
+
+**Licenses.** The operations that are not invariant-confluent: choosing a unique value, issuing sequential ids, decrementing under a bound. It is the top rung of the ladder and the most expensive.
+
+**In NoXerve.** Planned, for `lock` and `queue` (see [replication.md](replication.md#planned)).
+
+**Tests planned.** Linearizability of `queue` histories; uniqueness of `lock` grants; tokens that only grow.
+
+## Composition laws
+
+The combinators of [R7](#r7-scoped-composition-partly-planned) obey these laws, where 0 is the expression that publishes nothing and ends:
+
+- f | g = g | f
+- (f | g) | h = f | (g | h)
+- f | 0 = f
+- (f >x> g) >y> h = f >x> (g >y> h), if x does not occur in h
+- 0 >x> f = 0
+- (f | g) >x> h = (f >x> h) | (g >x> h)
+- (f <x< g) | h = (f | h) <x< g, if x does not occur in h
+- (f <x< g) >y> h = (f >y> h) <x< g, if x does not occur in h
+- (f ; g) ; h = f ; (g ; h)
+
+Two equations do **not** hold, and they matter most:
+
+- f | f ≠ f: running a call twice publishes twice.
+- f >x> (g | h) ≠ (f >x> g) | (f >x> h): the right side runs f twice.
+
+Both say the same thing: a rewrite that duplicates or merges calls is sound only for calls declared idempotent or read-only. This is why S2 asks services to declare which calls are not idempotent, and why G3 and G11 forbid the runtime library from repeating anything else.
+
+**Sequence and concurrency.** Sequential composition · and concurrent composition ‖ satisfy the exchange law (a ‖ b) · (c ‖ d) ≤ (a · c) ‖ (b · d), where ≤ means "every behaviour of the left is a behaviour of the right". With the empty program as the unit of both, it gives a · b ≤ a ‖ b. The runtime library may therefore run a scope's children with any degree of concurrency it chooses. The inequality runs one way only: turning "do a, wait, then do b" into two independent lanes adds behaviours, and is correct only when nothing in b depends on a.
+
+**Pipelines need no service primitive of their own.** With stateless stages, any composition of pipelines and farms (pools of identical stages) can be rewritten into one normal form: a farm around a sequential composition of the stages. So a pool and sequential composition generate the stateless part, and a pipeline is a pattern. Separate stages pay off only when they hold state, are pinned to data or hardware, or are dominated by communication. A stage may emit zero or more outputs for each input, as f >x> g allows.
+
+**Series-parallel work.** Computations whose concurrency lives in scopes form series-parallel graphs. For them, a randomized work-stealing scheduler on P workers runs in expected time T₁/P + O(T∞), where T₁ is the total work and T∞ the longest chain of dependent steps.
+
+**Reads that cannot see absence.** Monotone flow of information, with reads that never observe that something is missing, gives results independent of the schedule. A stream handler that polls whether a channel is empty, or a scope that reads how many children are still running, breaks this: its result depends on timing.
+
+## Cost laws
+
+The laws above say what the runtime library may do. The cost laws say what it is worth, and why principle 2 promises no speed-up:
+
+- **Fixed work.** With a serial fraction σ, the speed-up on p workers is 1 / (σ + (1 − σ) / p), never more than 1/σ.
+- **Scaled work.** If the work grows with the number of workers, the scaled speed-up is σ + (1 − σ)p.
+- **Contention and coherency.** Throughput on p workers is C(p) = p / (1 + σ(p − 1) + κp(p − 1)), where κ is the cost of keeping workers coherent with each other. It peaks at p* = √((1 − σ) / κ) and falls beyond it.
+- **In-flight work.** L = λW: the work in flight is the arrival rate times the time each item spends. It sizes a pool's concurrency and a stream's buffers.
+- **The tail of a wait for all.** If each of n parts is slow with probability q, independently, a wait for all of them is slow with probability 1 − (1 − q)ⁿ. With q = 1% and n = 100, that is 63%: each part's 99th percentile becomes the request's 37th.
+
+What they mean for NoXerve:
+
+- **Every wait says how many answers it needs and by when.** A wait for all runs at the pace of the slowest part. Waiting for the first answer, or for at least k, and cancelling the rest, cuts the tail. A second copy sent after the 95th percentile of the expected time costs about 5% more load, and is licensed only for idempotent functions.
+- **Fan-out goes through a tree.** Direct sends serialize on the sender's uplink: in the [measurement above](#measured), 1,000 members are reached in 65 ms through the tree and 522 ms by direct sends.
+- **All-to-all updates carry the κ term.** State in which every member's update must reach every other member, such as a large room, grows its coordination cost with p², so it is split into shards as it grows. Replies that are independent of each other add no κ term.
+
+## How the laws are tested
+
+The tests follow the tiers.
+
+- **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists the tests that exist and those that are planned. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
+- **Runtime primitives also get deterministic simulations** under reordering, duplication, loss, crashes and clock drift. They exist today for membership, `register`, `lease`, `blob` and the fan-out tree (see [replication.md](replication.md#how-it-is-tested)).
+- **Service primitives get refusal tests and simulations** (planned): tests that the SDK and `cargo nox pack` refuse code that relies on a law it was not given, and simulations of services under every arrival order of small gathers, duplicated delivery of idempotent calls, a crash at every await point, forced second copies, and deadlines. See [primitives.md](primitives.md#declaring-laws).
+- **The checks are themselves checked** (planned): a combiner declared commutative that is not, and an increment declared idempotent, must each be caught, the first by a law test and the second by a simulation within a fixed number of seeds.
+
+Four behaviours that [protocol.md](protocol.md#13-open-questions) lists as open questions break a law stated here. Each gets a law test that fails today and passes once the behaviour is fixed:
+
+| Open question | Law it breaks | Runtime primitive |
+|---|---|---|
+| 10. Duplicate nodes in `place_on` | results are distinct | [R5. Placement](#r5-placement) |
+| 14. Equal stamps | a repeated request returns its first outcome | [R8. Effect keys](#r8-effect-keys), applied to `register` |
+| 15. Freshest ties | the freshest reply does not depend on the order of replies | [R3. Stamp order](#r3-stamp-order) |
+| 16. Unattainable quorums | every quorum can be formed | [R4. Quorum system](#r4-quorum-system) |
+
+## References
+
+- G. M. Amdahl. Validity of the single processor approach to achieving large scale computing capabilities. AFIPS Spring Joint Computer Conference, 1967.
+- J. L. Gustafson. Reevaluating Amdahl's law. CACM 31(5), 1988.
+- J. D. C. Little. A proof for the queuing formula L = λW. Operations Research 9(3), 1961.
+- J. Gibbons. The third homomorphism theorem. Journal of Functional Programming 6(4), 1996.
+- G. E. Blelloch. Prefix sums and their applications. In Synthesis of Parallel Algorithms, 1993.
+- J. M. Hellerstein, P. Alvaro. Keeping CALM: when distributed consistency is easy. CACM 63(9), 2020.
+- T. J. Ameloot, F. Neven, J. Van den Bussche. Relational transducers for declarative networking. JACM 60(2), 2013.
+- M. Shapiro, N. Preguiça, C. Baquero, M. Zawirski. Conflict-free replicated data types. SSS 2011.
+- P. Bailis, A. Fekete, M. J. Franklin, A. Ghodsi, J. M. Hellerstein, I. Stoica. Coordination avoidance in database systems. PVLDB 8(3), 2014.
+- L. Kuper, A. Turon, N. R. Krishnaswami, R. R. Newton. Freeze after writing: quasi-deterministic parallel programming with LVars. POPL 2014.
+- A. T. Clements, M. F. Kaashoek, N. Zeldovich, R. T. Morris, E. Kohler. The scalable commutativity rule: designing scalable software for multicore processors. SOSP 2013.
+- D. Kitchin, W. R. Cook, J. Misra. A language for task orchestration and its semantic properties. CONCUR 2006.
+- C. A. R. Hoare, B. Möller, G. Struth, I. Wehrman. Concurrent Kleene algebra and its foundations. JLAP 80(6), 2011.
+- M. Aldinucci, M. Danelutto. Stream parallel skeleton optimization. PDCS 1999.
+- R. D. Blumofe, C. E. Leiserson. Scheduling multithreaded computations by work stealing. JACM 46(5), 1999.
+- N. J. Gunther. A general theory of computational scalability based on rational functions. arXiv:0808.1431, 2008.
+- J. Dean, L. A. Barroso. The tail at scale. CACM 56(2), 2013.
+- K. P. Birman, M. Hayden, O. Ozkasap, Z. Xiao, M. Budiu, Y. Minsky. Bimodal multicast. ACM TOCS 17(2), 1999.
+- J. Leitão, J. Pereira, L. Rodrigues. Epidemic broadcast trees. SRDS 2007.

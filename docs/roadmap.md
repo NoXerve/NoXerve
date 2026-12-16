@@ -70,7 +70,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 
 - [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
 - [ ] `health` and `drain` lifecycle exports; `cargo nox pack` requires them
-- [ ] Call hints in the manifest (`read-only`, `idempotent`, `destructive` per function): the SDK retries only idempotent calls, and shells and AI tools show the hints
+- [ ] Call hints for every exported function: its law, which is required (`read-only`, `idempotent`, or `once` with an optional effect key; see [primitives.md](primitives.md#declaring-laws)), and `destructive`. Retries follow the callee's law, and shells and AI tools show the hints
 - [ ] Routing fenced by the serving epoch: new calls go only to workers of the serving version
 - [ ] Supervision handoff: a new version of a service manager's daemon takes over a node's running worker processes without restarting them
 - [ ] `[workers] surge` capacity
@@ -78,10 +78,12 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Session handoff, or automatic reconnect in the client library
 - [ ] `cargo nox pack` checks compatibility with the previous version (WIT and state declarations)
 - [ ] Chaos tests for services on the deterministic network simulator
+- [ ] Law tests: one property test per law of each runtime primitive, including the four open questions in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
+- [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, scopes, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
 ## M5: data and native programs
 
-- [x] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [primitives.md](primitives.md#lease-and-queue), and a sink fence for effects (sans-IO)
+- [x] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [replication.md](replication.md#lease-leaderless-quorum), and a sink fence for effects (sans-IO)
 - [x] Leases run by the runtime library: `Worker::builder(..).lease(name)` and `worker.lease(name)` (`acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover`), lease frames between workers, timers on a monotonic clock with a boot id per start, a pinned voter set, and each voter's durable state stored atomically in the worker's data directory before it replies; tested in one process with 3 and 5 workers and with three processes and a killed holder (`examples/lease`)
 - [ ] Moving a lease's voter set safely when workers come and go (today the set is pinned when the lease is first used)
 - [ ] Leases in the manifest and the WIT, for hosted components
