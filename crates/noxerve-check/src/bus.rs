@@ -48,10 +48,11 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::lease::{
     BootId, Instant, LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter,
-    Output, PeerMessage, SinkFence, StopReason, VoterDurable,
+    Output, PeerMessage, Refusal, SinkFence, StopReason, VoterDurable,
 };
 use noxerve_replication::register::{
     Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request,
+    Tag,
 };
 
 use crate::linearizable::{self, Op, RegisterOp};
@@ -236,8 +237,6 @@ struct Client {
     next_op: u64,
     /// When the holder acts next.
     next_act: u64,
-    /// Writes started, for unique values.
-    writes: u64,
 }
 
 struct Node {
@@ -268,6 +267,22 @@ struct Tenure {
     stopped: Option<u64>,
     /// The holder released the lease or handed it over.
     planned: bool,
+    /// The holder stopped at once on a voter's refusal, not at its
+    /// deadline.
+    refused: bool,
+    /// What the refusal it stopped on showed, if it was an open finding.
+    cause: Option<Cause>,
+}
+
+/// What a refusal that stops a holder shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// A voter refused the holder's own older renewal as behind a version
+    /// the holder itself sent later.
+    OwnRenewal,
+    /// A voter reported a newer token: a successor's, or a rival's that
+    /// never won.
+    Newer(Stamp),
 }
 
 impl Tenure {
@@ -323,6 +338,12 @@ pub struct Bus {
     /// When each operation started, and whether its client crashed before
     /// it returned.
     started: Vec<(u64, bool)>,
+    /// The value first stored under each tag, and the first tag stored
+    /// with two values.
+    tags: BTreeMap<Tag, Option<u64>>,
+    tag_reused: Option<Tag>,
+    /// What the reply being handled shows, should the holder stop on it.
+    cause: Option<Cause>,
     errors: Vec<String>,
     report: Report,
 }
@@ -356,6 +377,9 @@ impl Bus {
             acts: Vec::new(),
             history: Vec::new(),
             started: Vec::new(),
+            tags: BTreeMap::new(),
+            tag_reused: None,
+            cause: None,
             errors: Vec::new(),
             report: Report {
                 log: log.then(String::new),
@@ -454,7 +478,6 @@ impl Bus {
                 op: None,
                 next_op: self.now,
                 next_act: self.now,
-                writes: 0,
             });
             self.wake(id, self.now);
         } else if self.now == 0 {
@@ -542,6 +565,8 @@ impl Bus {
                     deadline: deadline.at,
                     stopped: None,
                     planned: false,
+                    refused: false,
+                    cause: None,
                 });
             }
             LeaseEvent::Renewed { token, deadline } => {
@@ -559,6 +584,8 @@ impl Bus {
                         reason,
                         StopReason::Released | StopReason::HandingOver { .. }
                     );
+                    self.tenures[i].refused = reason == StopReason::Superseded;
+                    self.tenures[i].cause = self.cause;
                 }
             }
             LeaseEvent::HandedOver { .. } => {}
@@ -736,13 +763,35 @@ impl Bus {
                 self.send(to, from, Msg::LeaseReply(reply));
             }
             Msg::Register(r) => {
+                if let Request::Store { tag, value, .. } = &r {
+                    let first = *self.tags.entry(*tag).or_insert(*value);
+                    if first != *value && self.tag_reused.is_none() {
+                        self.tag_reused = Some(*tag);
+                    }
+                }
                 let reply = self.nodes.get_mut(&to).unwrap().replica.handle(r);
                 self.send(to, from, Msg::RegisterReply(reply));
             }
             Msg::LeaseReply(r) => {
                 let Some(c) = self.client(to) else { return };
+                let cause = match r {
+                    // A planted bug sends refusals of its own.
+                    _ if mutant != Mutant::None => None,
+                    LeaseReply::Refused {
+                        refusal: Refusal::Behind { version },
+                        ..
+                    } if version <= c.candidate.version() => Some(Cause::OwnRenewal),
+                    LeaseReply::Refused {
+                        refusal: Refusal::Behind { .. },
+                        ..
+                    } => None,
+                    LeaseReply::Refused { highest, .. } => Some(Cause::Newer(highest)),
+                    _ => None,
+                };
                 let out = c.candidate.handle(from, r, now);
+                self.cause = cause;
                 self.outputs(to, out);
+                self.cause = None;
                 self.wake_client(to);
             }
             Msg::Peer(m) => {
@@ -814,6 +863,7 @@ impl Bus {
         let pick = client_id((self.rng.next_u64() % self.p.clients as u64) as usize);
         let think = self.rng.range(20_000, 80_000);
         let write = self.rng.chance(500);
+        let index = self.history.len() as u64;
         let c = self.client(id).unwrap();
         let mut out = c.candidate.tick(now);
         let mut effect = None;
@@ -846,8 +896,8 @@ impl Bus {
             Some(_) => {}
             None if real >= c.next_op => {
                 let (op, out, kind) = if write {
-                    c.writes += 1;
-                    let v = id * 1_000_000 + c.writes;
+                    // Unique across restarts: the operation's index.
+                    let v = id * 1_000_000 + index;
                     let (op, out) = c.register.write(v);
                     (op, out, RegisterOp::Write(v))
                 } else {
@@ -888,6 +938,11 @@ impl Bus {
     /// Runs to the end and checks. Returns what was measured, or what went
     /// wrong.
     pub fn run(mut self) -> Result<Report, String> {
+        self.run_to_end()?;
+        Ok(self.report)
+    }
+
+    fn run_to_end(&mut self) -> Result<(), String> {
         let end = self.p.faults + self.p.settle;
         while let Some(((t, _), ev)) = self.queue.pop_first() {
             if t > end {
@@ -900,8 +955,7 @@ impl Bus {
         for &i in self.open.values() {
             self.tenures[i].stopped = Some(end);
         }
-        self.check()?;
-        Ok(self.report)
+        self.check()
     }
 
     fn check(&mut self) -> Result<(), String> {
@@ -909,6 +963,8 @@ impl Bus {
             return Err(e.clone());
         }
         let end = self.p.faults + self.p.settle;
+        // An open finding, reported only when nothing else fails.
+        let mut known = None;
         let mut tenures: Vec<Tenure> = self
             .tenures
             .iter()
@@ -975,10 +1031,28 @@ impl Bus {
                 }
             }
             // A tenure that starts once healed ends only when its holder
-            // gives the lease up, or with the run.
+            // gives the lease up, or with the run. Voters restarted at
+            // healing refuse for a lease period, so a tenure that starts in
+            // the first two may still run out, but no voter refuses it.
+            let settled = healed + 2 * self.p.lease;
+            let lost = |t: &&Tenure| t.start >= healed && !t.planned && t.end() < end;
+            let won = |token: Stamp| tenures.iter().any(|x| x.token == token);
+            let finding = |t: &Tenure| match t.cause {
+                Some(Cause::OwnRenewal) => Some("on a refusal of its own older renewal"),
+                Some(Cause::Newer(h)) if !won(h) => Some("on a token from a rival that never won"),
+                _ => None,
+            };
+            if let Some((t, f)) = tenures
+                .iter()
+                .filter(lost)
+                .find_map(|t| Some((t, finding(t)?)))
+            {
+                known.get_or_insert(format!("known: {} stopped at {} {f}", t.holder, t.end()));
+            }
             if let Some(t) = tenures
                 .iter()
-                .find(|t| t.start >= healed && !t.planned && t.end() < end)
+                .filter(lost)
+                .find(|t| (t.refused || t.start >= settled) && finding(t).is_none())
             {
                 return Err(format!(
                     "liveness: {} lost the lease {:?} at {} after healing at {healed}",
@@ -1003,18 +1077,38 @@ impl Bus {
         let done = self.history.iter().filter(|o| o.ret.is_some()).count();
         self.report.ops = (done, self.history.len());
         if !linearizable::check(&self.history) {
-            return Err(format!(
-                "the register history of {} operations is not linearizable",
-                self.history.len()
+            let Some(t) = self.tag_reused else {
+                return Err(format!(
+                    "the register history of {} operations is not linearizable",
+                    self.history.len()
+                ));
+            };
+            known.get_or_insert(format!(
+                "known: a restarted writer stored {t:?} again with another value, \
+                 and the register history is not linearizable"
             ));
         }
-        Ok(())
+        known.map_or(Ok(()), Err)
     }
 }
 
-/// Runs seed `seed` with `p`: the report, or the failure.
+/// Runs seed `seed` with `p`: the report, or the failure. When it fails
+/// and `NOXERVE_SIM_LOG` names a file, the run is repeated with its event
+/// log, which is written there.
 pub fn run(p: Params, seed: u64) -> Result<Report, String> {
-    Bus::new(p, seed, false).run()
+    let result = Bus::new(p, seed, false).run();
+    if result.is_err()
+        && let Ok(path) = std::env::var("NOXERVE_SIM_LOG")
+    {
+        let mut bus = Bus::new(p, seed, true);
+        let mut log = String::new();
+        if let Err(e) = bus.run_to_end() {
+            log = e + "\n";
+        }
+        log.insert_str(0, bus.report.log.as_deref().unwrap_or_default());
+        std::fs::write(&path, log).expect("write the event log");
+    }
+    result
 }
 
 /// The seeds to run: `NOXERVE_SIM_SEEDS` as `start..end`, or `default`.
