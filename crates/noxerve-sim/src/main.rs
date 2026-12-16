@@ -23,6 +23,7 @@
 //! | `fanout` | broadcast tree depth and spread, and delivery under loss and crashes |
 //! | `relays` | the choice of relays for members others cannot reach |
 //! | `membership` | joins, a crash and loss, over `--members` |
+//! | `partition` | two halves, and one member alone, cut off until declared dead, then healed into one view |
 //! | `heterogeneous` | slow members, three distant sites, a whole site failing |
 //! | `stress-starved`, `stress-lossy`, `stress-slowed` | the failure detector under starved observers, lossy and flapping links, and a uniformly slowed cluster (`stress` runs all three) |
 
@@ -44,13 +45,14 @@ use std::time::Instant;
 use stress::Stress;
 
 /// Every scenario group, in the order they run.
-const GROUPS: [&str; 10] = [
+const GROUPS: [&str; 11] = [
     "placement",
     "routing",
     "balance",
     "fanout",
     "relays",
     "membership",
+    "partition",
     "heterogeneous",
     "stress-starved",
     "stress-lossy",
@@ -58,7 +60,9 @@ const GROUPS: [&str; 10] = [
 ];
 
 #[derive(Parser, Clone)]
-#[command(about = "Scale checks for NoXerve: placement, balance, fan-out and membership")]
+#[command(
+    about = "Scale checks for NoXerve: placement, balance, fan-out, membership and partitions"
+)]
 pub(crate) struct Args {
     /// Number of simulated nodes, for placement.
     #[arg(long, default_value_t = 1000)]
@@ -197,6 +201,7 @@ fn run(args: &Args) -> Report {
             "fanout" => fanout::run(args, r),
             "relays" => relays::run(args, r),
             "membership" => membership::membership(args, r),
+            "partition" => membership::partition(args, r),
             "heterogeneous" => membership::heterogeneous(args, r),
             "stress-starved" => stress::run(args, r, Stress::Starved),
             "stress-lossy" => stress::run(args, r, Stress::Lossy),

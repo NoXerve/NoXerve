@@ -288,7 +288,7 @@ jobs:
   # The scale checks of noxerve-sim (crates/noxerve-sim). Every result is
   # counted in protocol periods, rounds, hops, messages or keys, and a seed
   # fixes it, so the limits are not relaxed on slower machines. The quick
-  # checks run 1,000 members on every change, in three parallel parts.
+  # checks run 1,000 members on every change, in four parallel parts.
   scale:
     name: Scale checks, 1,000 members (${{ matrix.only }})
     if: ${{ github.event_name != 'schedule' }}
@@ -297,7 +297,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: ["placement,routing,balance,fanout,relays,membership", heterogeneous, stress]
+        only: ["placement,routing,balance,fanout,relays,membership", heterogeneous, partition, stress]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -323,8 +323,10 @@ jobs:
 
   # Nightly: 5,000 members and 10,000 nodes, one part per runner. The
   # heterogeneous scenario runs 2,000 members: it needs 14.6 GB at 3,000,
-  # close to the 16 GB of a runner, and more than that at 5,000. Each part
-  # reports its peak memory, so the margin stays in view.
+  # close to the 16 GB of a runner, and more than that at 5,000. The
+  # partition scenario also runs 2,000: it needs 0.84 GB at 1,000, growing
+  # with the square. Each part reports its peak memory, so the margin stays
+  # in view.
   scale-nightly:
     name: Scale checks, ${{ matrix.members }} members (${{ matrix.only }})
     if: ${{ github.event_name == 'schedule' || inputs.nightly }}
@@ -337,6 +339,7 @@ jobs:
           - { only: "placement,routing,balance,fanout,relays", members: "5,000" }
           - { only: membership, members: "5,000" }
           - { only: heterogeneous, members: "2,000" }
+          - { only: partition, members: "2,000" }
           - { only: stress-starved, members: "5,000" }
           - { only: stress-lossy, members: "5,000" }
           - { only: stress-slowed, members: "5,000" }

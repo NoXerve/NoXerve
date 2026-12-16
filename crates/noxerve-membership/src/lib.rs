@@ -55,6 +55,20 @@
 //!   that member adds it, starts the rumor, and sends back its full list. A
 //!   member that leaves tells a few members, and the news spreads like any
 //!   rumor.
+//! - **Merge after a partition.** A member keeps each member it declared
+//!   dead (or heard declared dead) **lost** for `lost_rounds` rounds of its
+//!   own. About `K` members per view, chosen by a fixed hash, try each lost
+//!   member once every `rejoin_rounds` rounds, at most one attempt per
+//!   round: a ping that carries the dead verdict and the sender's own
+//!   record. A lost member that is alive refutes the verdict in its ack and
+//!   is back in view; a ping from a member held dead is answered with that
+//!   verdict, so it refutes too. An ack that brings its sender back starts
+//!   a full-list exchange, which merges the two sides' lists. In a full
+//!   list, a dead record about a member held alive at the same or a lower
+//!   incarnation is taken as a suspicion by the sender, not as a verdict:
+//!   the live member refutes it, while a member that is truly gone is
+//!   declared dead as usual. Lost members are tried in the member's own
+//!   rounds; no clock decides anything.
 //! - **Local health.** A member keeps a score of its own
 //!   health, counted in rounds: inconclusive probes and suspicions about
 //!   itself raise it, answered probes lower it. Each point makes the member
@@ -177,6 +191,18 @@ pub struct Config {
     /// observed this many fresh heartbeats since, so that stale gossip
     /// cannot bring them back. Default 240.
     pub tombstone_heartbeats: u64,
+    /// A worker that this member held in its view and then saw declared
+    /// dead is **lost**: about `observers` of the workers in each view
+    /// try it again once every `rejoin_rounds` of their own rounds, so
+    /// that two sides of a partition that declared each other dead find
+    /// each other once it heals. Each member makes at most one such
+    /// attempt per round. Default 10.
+    pub rejoin_rounds: u32,
+    /// How many of its own rounds a member remembers a lost worker, if it
+    /// does not come back. A partition that lasts longer heals only
+    /// through the workers that remember the other side longer, or a
+    /// restart. Default 3600.
+    pub lost_rounds: u64,
     /// Local health awareness: one more than the highest
     /// local health score. Each point of the score makes the member probe
     /// one round less often and wait one more round for direct acks and
@@ -228,6 +254,8 @@ impl Default for Config {
             repair_rounds: 5,
             join_rounds: 1,
             tombstone_heartbeats: 240,
+            rejoin_rounds: 10,
+            lost_rounds: 3600,
             awareness_max: 8,
             degraded_rounds: 5,
             alone_misses: 3,
@@ -514,6 +542,22 @@ impl Rtt {
     }
 }
 
+/// A member this member held in its view and then saw declared dead:
+/// where to try it again, in case it is alive on the other side of a
+/// partition.
+#[derive(Clone, Debug)]
+struct Lost {
+    addr: String,
+    meta: Meta,
+    /// The incarnation it was declared dead at.
+    incarnation: u64,
+    /// The round it was lost.
+    since: u64,
+    /// The round of the next attempt, or of the next look at whether this
+    /// member is one of those that try it.
+    next: u64,
+}
+
 #[derive(Clone, Debug)]
 struct Joining {
     seeds: Vec<String>,
@@ -656,6 +700,8 @@ pub struct Membership {
     rumors: Rumors,
     /// Dead and left members: the progress when they were buried.
     graves: VecDeque<(u64, WorkerId, u64)>,
+    /// Members declared dead after they were in the view, to try again.
+    lost: BTreeMap<WorkerId, Lost>,
     join: Option<Joining>,
     next_sync: u64,
     next_repair: u64,
@@ -728,6 +774,7 @@ impl Membership {
             forwards: BTreeMap::new(),
             rumors: Rumors::default(),
             graves: VecDeque::new(),
+            lost: BTreeMap::new(),
             join: None,
             next_sync: 0,
             next_repair: 0,
@@ -827,6 +874,13 @@ impl Membership {
     /// How many rumors wait to be piggybacked. For diagnostics.
     pub fn pending_rumors(&self) -> usize {
         self.rumors.len()
+    }
+
+    /// The lost members: those this member held in its view and then saw
+    /// declared dead, and that it still tries now and then (see
+    /// `Config::rejoin_rounds`), ordered by ID.
+    pub fn lost(&self) -> impl Iterator<Item = WorkerId> + '_ {
+        self.lost.keys().copied()
     }
 
     /// Whether a join completed (a member list arrived), or this member
@@ -975,6 +1029,7 @@ impl Membership {
         self.suspects.clear();
         self.urgent.clear();
         self.confirm.clear();
+        self.lost.clear();
         let me = self.self_update();
         self.rumors.push(me.clone(), Class::Failure);
         for helper in self.pick_alive(self.config.indirect_checks.max(1), None) {
@@ -1024,6 +1079,7 @@ impl Membership {
             }
             self.run_probes();
             self.start_probes();
+            self.rejoin();
             if self.round >= self.next_sync {
                 self.next_sync = self.round + u64::from(self.config.sync_rounds_for(self.len()));
                 if let Some(peer) = self.pick_alive(1, None).pop() {
@@ -1084,6 +1140,14 @@ impl Membership {
                     if outdated && !self.left && !reply.iter().any(|u| u.id == self.id) {
                         reply.insert(0, self.self_update());
                     }
+                    // A prober that this member holds dead or gone, such
+                    // as one from the other side of a healed partition,
+                    // learns so, and refutes it.
+                    if let Some(r) = self.members.get(&from)
+                        && !r.status.in_view()
+                    {
+                        reply.insert(0, self.update_of(from, r));
+                    }
                     let own = self.digest;
                     self.send(
                         from,
@@ -1137,7 +1201,23 @@ impl Membership {
                 gossip,
                 ..
             } => {
+                let was_in = self.in_view(from);
                 self.apply_all(gossip);
+                if !was_in && self.in_view(from) && !self.left {
+                    // An ack brought its sender back: it answered an
+                    // attempt at a lost member. The two lists may differ
+                    // in many members, as after a partition: exchange
+                    // them in full at once.
+                    let members = self.full_state();
+                    self.send(
+                        from,
+                        Message::Sync {
+                            heartbeat: 0,
+                            members,
+                            reply: true,
+                        },
+                    );
+                }
                 self.compare_digest(from, digest);
                 if let Some(p) = self.probes.get(&seq) {
                     // A direct answer measures the rounds an ack takes to
@@ -1206,7 +1286,7 @@ impl Membership {
                 // The list a newcomer receives repeats what everyone else
                 // knows: it passes on only the failure news in it.
                 self.quiet = !self.joined;
-                self.apply_all(members);
+                self.apply_list(from, members);
                 self.quiet = false;
                 if !self.left {
                     self.joined = true;
@@ -1907,6 +1987,26 @@ impl Membership {
             self.alone.remove(&id);
             self.graves.push_back((self.progress, id, incarnation));
         }
+        match status {
+            Status::Dead if was_in => {
+                let r = &self.members[&id];
+                // Each member starts at a phase of its own, so the attempts
+                // at one lost member spread over the rounds.
+                let every = u64::from(self.config.rejoin_rounds.max(1));
+                let lost = Lost {
+                    addr: r.addr.clone(),
+                    meta: r.meta.clone(),
+                    incarnation,
+                    since: self.round,
+                    next: self.round + 1 + mix(mix(id) ^ self.id) % every,
+                };
+                self.lost.insert(id, lost);
+            }
+            Status::Dead => {}
+            Status::Alive | Status::Suspect | Status::Left => {
+                self.lost.remove(&id);
+            }
+        }
     }
 
     /// `id` missed a probe of this member's: this member accuses it, tells
@@ -2044,6 +2144,97 @@ impl Membership {
         }
     }
 
+    /// Merges a full member list from `from`. A list may come from the
+    /// other side of a healed partition, whose dead verdicts were given
+    /// without this member's side: a member that this one holds alive, at
+    /// the incarnation the list declares dead or a higher one, is only
+    /// suspected on the list's word, accused by `from`. If it is alive it
+    /// refutes, which both sides accept; if not, the suspicion ends in a
+    /// verdict as any other. Gossip, unlike a list, carries verdicts as
+    /// they are given, and they apply at once.
+    fn apply_list(&mut self, from: WorkerId, updates: Vec<Update>) {
+        for u in updates {
+            let alive = self
+                .members
+                .get(&u.id)
+                .is_some_and(|r| r.status == Status::Alive && u.incarnation >= r.incarnation);
+            if u.status == Status::Dead && alive {
+                self.apply(Update {
+                    status: Status::Suspect,
+                    accuser: Some(from),
+                    ..u
+                });
+            } else {
+                self.apply(u);
+            }
+        }
+    }
+
+    /// Whether member `id` is in this member's view.
+    fn in_view(&self, id: WorkerId) -> bool {
+        self.members.get(&id).is_some_and(|r| r.status.in_view())
+    }
+
+    /// Tries one lost member that is due, if this member is one of those
+    /// that try it: about `observers` of the members of each view, chosen
+    /// by a fixed hash of both ids, so that the attempts at one lost member
+    /// stay few however large the view. The attempt is a ping that carries
+    /// what this member believes about the target (dead), so that a target
+    /// that is alive refutes it in its ack, and this member's own record.
+    /// Lost members are forgotten after `lost_rounds` rounds.
+    fn rejoin(&mut self) {
+        if self.lost.is_empty() || !self.joined {
+            return;
+        }
+        let round = self.round;
+        let keep = self.config.lost_rounds;
+        self.lost
+            .retain(|_, l| round < l.since.saturating_add(keep));
+        let every = u64::from(self.config.rejoin_rounds.max(1));
+        let (me, n, k) = (self.id, self.len(), self.config.observers);
+        let mut pick: Option<(u64, WorkerId)> = None;
+        for (&id, l) in &mut self.lost {
+            if round < l.next {
+                continue;
+            }
+            if !tries(me, id, k, n) {
+                l.next = round + every;
+                continue;
+            }
+            if pick.is_none_or(|p| (l.next, id) < p) {
+                pick = Some((l.next, id));
+            }
+        }
+        let Some((_, id)) = pick else { return };
+        let l = self.lost.get_mut(&id).expect("a lost member");
+        l.next = round + every;
+        let (addr, meta, incarnation) = (l.addr.clone(), l.meta.clone(), l.incarnation);
+        let belief = match self.members.get(&id) {
+            Some(r) => self.update_of(id, r),
+            None => Update {
+                id,
+                incarnation,
+                status: Status::Dead,
+                addr: addr.clone(),
+                meta,
+                accuser: None,
+            },
+        };
+        let seq = self.next_seq();
+        let gossip = vec![belief, self.self_update()];
+        self.out.messages.push(Outgoing {
+            to: Some(id),
+            addr: Some(addr),
+            message: Message::Ping {
+                heartbeat: 0,
+                seq,
+                target: id,
+                digest: self.digest,
+                gossip,
+            },
+        });
+    }
+
     /// Merges one update into the member list. Updates that change
     /// anything are passed on as rumors.
     fn apply(&mut self, u: Update) {
@@ -2055,6 +2246,7 @@ impl Membership {
             match u.status {
                 Status::Alive => {
                     self.members.insert(u.id, Record::new(&u));
+                    self.lost.remove(&u.id);
                     self.in_view += 1;
                     self.view_changed(u.id);
                     self.add_to_order(u.id);
@@ -2066,6 +2258,9 @@ impl Membership {
                 Status::Dead | Status::Left => {
                     // Remember the verdict, so older gossip cannot add it.
                     self.graves.push_back((self.progress, u.id, u.incarnation));
+                    if u.status == Status::Left {
+                        self.lost.remove(&u.id);
+                    }
                     self.members.insert(u.id, Record::new(&u));
                 }
                 // Not enough to add a member; its alive update or the next
@@ -2188,6 +2383,16 @@ fn mix(id: WorkerId) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// Whether member `me`, in a view of `n` members, is one of the about `k`
+/// that try lost member `id` again: those whose fixed hash with `id` falls
+/// in the lowest `k / n` of its range. In a view of `k` members or fewer,
+/// every member does.
+fn tries(me: WorkerId, id: WorkerId, k: usize, n: usize) -> bool {
+    let n = n.max(1) as u64;
+    let k = k.max(1) as u64;
+    k >= n || mix(mix(id) ^ me) < (u64::MAX / n).saturating_mul(k)
 }
 
 /// A member's site from its metadata, "" without one.
@@ -2868,6 +3073,191 @@ mod tests {
         }
         m.tick();
         assert_eq!(m.status(2), None);
+    }
+
+    /// The pings member `m` sends to `to` while it runs `rounds` rounds.
+    fn pings_to(m: &mut Membership, to: WorkerId, rounds: u64) -> Vec<(u64, Vec<Update>)> {
+        let mut pings = Vec::new();
+        for _ in 0..rounds {
+            for o in m.tick().messages {
+                if let (Some(t), Message::Ping { gossip, .. }) = (o.to, o.message)
+                    && t == to
+                {
+                    pings.push((m.round(), gossip));
+                }
+            }
+        }
+        pings
+    }
+
+    #[test]
+    fn a_lost_member_is_tried_again_with_its_verdict() {
+        let mut m = with_members([2, 3, 4]);
+        m.receive(3, gossip(0, vec![with(alive(2, 3), Status::Dead)]));
+        assert_eq!(m.lost().collect::<Vec<_>>(), [2]);
+        let every = u64::from(m.config().rejoin_rounds);
+        let pings = pings_to(&mut m, 2, 3 * every);
+        // One attempt every `rejoin_rounds`, each carrying the verdict, so
+        // that a member alive on the other side refutes it, and this
+        // member's own record.
+        assert_eq!(pings.len(), 3, "{pings:?}");
+        assert!(pings.windows(2).all(|w| w[1].0 - w[0].0 == every));
+        for (_, g) in &pings {
+            assert_eq!(
+                (g[0].id, g[0].incarnation, g[0].status),
+                (2, 3, Status::Dead)
+            );
+            assert_eq!((g[1].id, g[1].status), (1, Status::Alive));
+        }
+        // Forgotten after `lost_rounds`: no more attempts.
+        let config = Config {
+            lost_rounds: 15,
+            ..Config::default()
+        };
+        let mut m = Membership::new(1, "test://1", Meta::new(), config, 1);
+        m.join([]);
+        m.receive(3, gossip(0, vec![alive(2, 0), alive(3, 0), alive(4, 0)]));
+        m.receive(3, gossip(0, vec![with(alive(2, 0), Status::Dead)]));
+        assert!(!pings_to(&mut m, 2, 15).is_empty());
+        assert_eq!(m.lost().count(), 0);
+        assert!(pings_to(&mut m, 2, 40).is_empty());
+    }
+
+    #[test]
+    fn a_lost_member_is_no_longer_tried_once_back_or_gone() {
+        let mut m = with_members([2, 3, 4]);
+        m.receive(3, gossip(0, vec![with(alive(2, 0), Status::Dead)]));
+        m.receive(3, gossip(0, vec![with(alive(4, 0), Status::Dead)]));
+        assert_eq!(m.lost().collect::<Vec<_>>(), [2, 4]);
+        // 2 refutes; 4 leaves for good.
+        m.receive(3, gossip(1, vec![alive(2, 1)]));
+        m.receive(3, gossip(2, vec![with(alive(4, 1), Status::Left)]));
+        assert_eq!(m.lost().count(), 0);
+        assert!(pings_to(&mut m, 4, 30).is_empty());
+        // A member that left was never lost.
+        m.receive(3, gossip(3, vec![with(alive(2, 2), Status::Left)]));
+        assert_eq!(m.lost().count(), 0);
+    }
+
+    #[test]
+    fn about_k_members_of_a_view_try_each_lost_member() {
+        let k = Config::default().observers;
+        for n in [3usize, 5, 50, 1000] {
+            for lost in [7u64, 1234, u64::MAX / 3] {
+                let trying = (0..n as u64).filter(|&me| tries(me, lost, k, n)).count();
+                if n <= k {
+                    assert_eq!(trying, n);
+                } else {
+                    assert!((1..=4 * k).contains(&trying), "{n}, {lost}: {trying}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ping_from_a_member_held_dead_is_answered_with_its_verdict() {
+        let mut m = with_members([2, 3]);
+        m.receive(3, gossip(0, vec![with(alive(2, 4), Status::Dead)]));
+        let ping = Message::Ping {
+            heartbeat: 9,
+            seq: 1,
+            target: 1,
+            digest: 0,
+            gossip: vec![alive(2, 4)],
+        };
+        let out = m.receive(2, ping);
+        let Some(Message::Ack { gossip, .. }) = out
+            .messages
+            .iter()
+            .find(|o| o.to == Some(2))
+            .map(|o| o.message.clone())
+        else {
+            panic!("no ack: {out:?}");
+        };
+        assert_eq!(
+            (gossip[0].id, gossip[0].incarnation, gossip[0].status),
+            (2, 4, Status::Dead)
+        );
+        // The sender's own alive record of the same incarnation does not
+        // outrank the verdict.
+        assert_eq!(m.status(2), Some(Status::Dead));
+    }
+
+    #[test]
+    fn a_ping_that_says_i_am_dead_is_refuted_in_the_ack() {
+        let mut m = with_members([2, 3]);
+        let ping = Message::Ping {
+            heartbeat: 1,
+            seq: 1,
+            target: 1,
+            digest: 0,
+            gossip: vec![with(alive(1, 0), Status::Dead), alive(2, 0)],
+        };
+        let out = m.receive(2, ping);
+        assert_eq!(out.events, vec![Event::Refuted { incarnation: 1 }]);
+        let ack = out.messages.iter().find(|o| o.to == Some(2)).unwrap();
+        let Message::Ack { gossip, .. } = &ack.message else {
+            panic!("{ack:?}");
+        };
+        assert_eq!((gossip[0].id, gossip[0].incarnation), (1, 1));
+        assert_eq!(gossip[0].status, Status::Alive);
+    }
+
+    #[test]
+    fn an_ack_that_brings_its_sender_back_starts_a_full_list_exchange() {
+        let mut m = with_members([2, 3]);
+        m.receive(3, gossip(0, vec![with(alive(2, 0), Status::Dead)]));
+        let ack = Message::Ack {
+            heartbeat: 5,
+            seq: 99,
+            digest: 0,
+            gossip: vec![alive(2, 1)],
+        };
+        let out = m.receive(2, ack);
+        assert_eq!(out.events, vec![Event::Joined(2)]);
+        assert!(
+            out.messages
+                .iter()
+                .any(|o| o.to == Some(2) && matches!(o.message, Message::Sync { reply: true, .. })),
+            "{out:?}"
+        );
+        // An ack from a member that stayed in the view starts none.
+        let ack = Message::Ack {
+            heartbeat: 6,
+            seq: 100,
+            digest: 0,
+            gossip: vec![],
+        };
+        let out = m.receive(3, ack);
+        assert!(
+            !out.messages
+                .iter()
+                .any(|o| matches!(o.message, Message::Sync { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_list_suspects_a_member_held_alive_that_it_declares_dead() {
+        let mut m = with_members([2, 3, 4]);
+        let list = Message::Sync {
+            heartbeat: 1,
+            members: vec![with(alive(2, 0), Status::Dead), alive(3, 0)],
+            reply: false,
+        };
+        let out = m.receive(3, list);
+        assert_eq!(out.events, vec![Event::Suspected(2)]);
+        assert_eq!(m.status(2), Some(Status::Suspect));
+        // A list's verdict applies at once to a member held suspected, and
+        // gossip's verdicts always do.
+        let list = Message::Sync {
+            heartbeat: 2,
+            members: vec![with(alive(2, 0), Status::Dead)],
+            reply: false,
+        };
+        assert_eq!(m.receive(3, list).events, vec![Event::Died(2)]);
+        let out = m.receive(3, gossip(3, vec![with(alive(4, 0), Status::Dead)]));
+        assert_eq!(out.events, vec![Event::Died(4)]);
     }
 
     fn in_site(id: WorkerId, site: &str) -> Update {

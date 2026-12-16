@@ -622,3 +622,122 @@ fn a_member_up_to_f_times_slower_is_never_declared_dead() {
         }
     }
 }
+
+// Partitions that heal. Each side of a partition long enough declares
+// the other side dead; once it heals, the two sides find each other
+// through the members they lost, and every member converges to one view.
+
+/// Whether every member on a side of at least two members has dropped
+/// every member of the other sides from its view. A member alone on its
+/// side accuses nobody, and keeps the others.
+fn split_settled(sim: &Sim, sides: &[&[WorkerId]]) -> bool {
+    sides.iter().filter(|side| side.len() >= 2).all(|side| {
+        side.iter().all(|&m| {
+            sides
+                .iter()
+                .filter(|other| !std::ptr::eq(**other, *side))
+                .flat_map(|other| other.iter())
+                .all(|&o| !sim.member(m).status(o).is_some_and(Status::in_view))
+        })
+    })
+}
+
+/// The rounds a view takes to merge after a partition heals: the members
+/// that lost the other side try it once in `rejoin_rounds`, the answer
+/// starts a full-list exchange, and the refutations of the members each
+/// side declared dead spread like the joins of the whole other side.
+fn merge_bound(n: usize) -> Duration {
+    let c = Config::default();
+    rounds(f64::from(c.rejoin_rounds) + 20.0 * (n as f64).log10().max(1.0))
+}
+
+/// Splits a converged cluster of `n` into `sides` until each side has
+/// dropped the others, keeps it split `extra` more rounds, heals it, and
+/// returns how long the split and the merge took.
+fn split_and_heal(
+    seed: u64,
+    n: u64,
+    sides: &[&[WorkerId]],
+    extra: f64,
+) -> (Sim, Duration, Duration) {
+    let (mut sim, _) = grow(seed, n, 0.0);
+    sim.partition(sides);
+    let split = sim
+        .run_until_true(rounds(200.0), secs(0.5), |s| split_settled(s, sides))
+        .unwrap_or_else(|| panic!("seed {seed}: the sides did not drop each other"));
+    sim.run_for(rounds(extra));
+    sim.heal();
+    let bound = merge_bound(n as usize);
+    let merged = sim
+        .run_until_true(bound, secs(0.1), Sim::converged)
+        .unwrap_or_else(|| panic!("seed {seed}: no single view within {bound:?} of the heal"));
+    (sim, split, merged)
+}
+
+#[test]
+fn two_halves_merge_into_one_view_after_a_partition_heals() {
+    for seed in SEEDS {
+        let a: Vec<WorkerId> = (0..N).filter(|id| id % 2 == 0).collect();
+        let b: Vec<WorkerId> = (0..N).filter(|id| id % 2 == 1).collect();
+        let (sim, split, merged) = split_and_heal(seed, N, &[&a, &b], 30.0);
+        eprintln!(
+            "seed {seed}: halves dropped each other in {:.1} rounds; one view {:.1} rounds after the heal (bound {:.1})",
+            in_rounds(split),
+            in_rounds(merged),
+            in_rounds(merge_bound(N as usize))
+        );
+        // Every member of each side refuted the other side's verdict.
+        for id in 0..N {
+            assert!(sim.member(id).incarnation() > 0, "seed {seed}: {id}");
+            assert_eq!(sim.member(id).lost().count(), 0, "seed {seed}: {id}");
+        }
+    }
+}
+
+#[test]
+fn a_member_cut_off_alone_merges_back_after_the_partition_heals() {
+    for seed in SEEDS {
+        let x: WorkerId = seed * 13 % N;
+        let rest: Vec<WorkerId> = (0..N).filter(|&id| id != x).collect();
+        let (sim, split, merged) = split_and_heal(seed, N, &[&[x], &rest], 30.0);
+        eprintln!(
+            "seed {seed}: {x} dropped by the others in {:.1} rounds; one view {:.1} rounds after the heal",
+            in_rounds(split),
+            in_rounds(merged)
+        );
+        assert!(sim.member(x).incarnation() > 0, "seed {seed}");
+    }
+}
+
+/// A partition long enough that each side forgets the other's records:
+/// the lost members are remembered longer, and the sides still merge.
+#[test]
+fn sides_merge_after_a_partition_longer_than_the_tombstones() {
+    let n = 20;
+    for seed in SEEDS {
+        let a: Vec<WorkerId> = (0..n).filter(|id| id % 3 == 0).collect();
+        let b: Vec<WorkerId> = (0..n).filter(|id| id % 3 != 0).collect();
+        let (sim, _, merged) = split_and_heal(seed, n, &[&a, &b], 400.0);
+        eprintln!(
+            "seed {seed}: after 400 rounds apart, one view {:.1} rounds after the heal",
+            in_rounds(merged)
+        );
+        let _ = sim;
+    }
+}
+
+/// Three sides, one of them a single member, merge into one view.
+#[test]
+fn three_sides_merge_into_one_view() {
+    for seed in SEEDS {
+        let a: Vec<WorkerId> = (0..N).filter(|id| id % 3 == 0 && *id != 1).collect();
+        let b: Vec<WorkerId> = (0..N).filter(|id| id % 3 == 1 && *id != 1).collect();
+        let c: Vec<WorkerId> = (0..N).filter(|id| id % 3 == 2).collect();
+        let (_, split, merged) = split_and_heal(seed, N, &[&a, &b, &c, &[1]], 20.0);
+        eprintln!(
+            "seed {seed}: three sides and a lone member split in {:.1} rounds; one view {:.1} rounds after the heal",
+            in_rounds(split),
+            in_rounds(merged)
+        );
+    }
+}

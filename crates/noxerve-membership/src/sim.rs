@@ -18,8 +18,9 @@
 //! each message and stall from time to time (see [`Slowness`]), run their
 //! loop at a slower pace ([`Sim::set_pace`]), or pause ([`Sim::pause`]). A
 //! member can also lose a share of the messages sent to it (ingress loss),
-//! and the whole network can be changed while the cluster runs, to slow it
-//! down uniformly.
+//! the whole network can be changed while the cluster runs, to slow it
+//! down uniformly, and the members can be split into sides of a partition
+//! that later heals.
 
 use crate::{
     Config, Event, Membership, Message, Meta, Outgoing, Rng, SITE_KEY, Status, decode, encode,
@@ -181,6 +182,8 @@ struct Node {
     up: bool,
     started: bool,
     isolated: bool,
+    /// Its side of a partition: messages between sides are lost.
+    side: u32,
     sent: u64,
     /// The time of the next tick scheduled.
     tick_at: Option<Duration>,
@@ -314,6 +317,7 @@ impl Sim {
                 up: true,
                 started: false,
                 isolated: false,
+                side: 0,
                 sent: 0,
                 tick_at: None,
                 round,
@@ -412,6 +416,31 @@ impl Sim {
     pub fn isolate(&mut self, id: WorkerId, isolated: bool) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.isolated = isolated;
+        }
+    }
+
+    /// Splits the workers into `sides`: from now on, every message between
+    /// two workers on different sides is lost, until [`heal`](Self::heal).
+    /// The workers in none of `sides` form one more side. The workers keep
+    /// running, so a verdict against a worker on another side counts as
+    /// false.
+    pub fn partition(&mut self, sides: &[&[WorkerId]]) {
+        for node in self.nodes.values_mut() {
+            node.side = 0;
+        }
+        for (k, side) in sides.iter().enumerate() {
+            for id in *side {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.side = k as u32 + 1;
+                }
+            }
+        }
+    }
+
+    /// Ends every partition.
+    pub fn heal(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.side = 0;
         }
     }
 
@@ -665,6 +694,7 @@ impl Sim {
         let sender = self.nodes.get_mut(&from).expect("known worker");
         sender.sent += 1;
         let isolated = sender.isolated;
+        let side = sender.side;
         let to = match &o.addr {
             Some(addr) => self.by_addr.get(addr).copied(),
             None => o.to,
@@ -688,12 +718,13 @@ impl Sim {
         };
         let ingress = self.nodes.get(&to).map_or(0.0, |n| n.ingress_loss);
         let lost = lost || self.rng.chance(ingress);
+        let cut = self.nodes.get(&to).is_some_and(|n| n.side != side);
         let sites = (self.site(from), self.site(to));
         let cross = matches!(sites, (Some(a), Some(b)) if a != b);
         if cross {
             self.stats.cross_site_messages += 1;
         }
-        if lost || isolated {
+        if lost || isolated || cut {
             self.stats.dropped += 1;
             return;
         }

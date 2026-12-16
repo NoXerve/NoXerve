@@ -396,3 +396,124 @@ pub fn heterogeneous(args: &Args, r: &mut Report) {
         );
     }
 }
+
+/// Whether every member on each side of `sides` with at least two members
+/// has dropped every member of the other sides, and only them. A member
+/// alone on its side hears nobody and accuses nobody, so it keeps the
+/// others.
+fn split_settled(sim: &Sim, sides: &[&[u64]]) -> bool {
+    sides.iter().filter(|side| side.len() >= 2).all(|side| {
+        side.iter().all(|&m| {
+            let view = sim.member(m).view();
+            view.members().len() == side.len() && side.iter().all(|&o| view.contains(o))
+        })
+    })
+}
+
+/// Death verdicts that members gave about members of their own side,
+/// recorded at or after `since`: wrong, since both kept running and could
+/// reach each other.
+fn verdicts_inside(sim: &Sim, sides: &[&[u64]], since: Duration) -> u64 {
+    let side_of = |id: u64| sides.iter().position(|s| s.contains(&id));
+    sim.records()
+        .iter()
+        .filter(|r| r.at >= since)
+        .filter(|r| matches!(r.event, noxerve_membership::Event::Died(v) if side_of(v) == side_of(r.observer)))
+        .count() as u64
+}
+
+/// Partitions that heal. A converged group of `--members` splits into two
+/// halves until each half has declared the other dead, stays split 30
+/// rounds more, and heals; then one member is cut off alone until the
+/// others drop it, and reconnected. Each time, the rounds until every
+/// member holds one view again.
+pub fn partition(args: &Args, r: &mut Report) {
+    const S: &str = "partition";
+    let n = args.members();
+    let config = Config::default();
+    let period = round();
+    let p = rounds;
+    let (mut sim, converged) = join_all(
+        args.seed,
+        n,
+        &config,
+        NetConfig::default(),
+        |_| None,
+        convergence_bound(n) * 2,
+    );
+    assert!(
+        converged.is_some(),
+        "the group converged before the partition"
+    );
+    // Merging is like the joins of the other side, after the first attempt
+    // at a lost member: `rejoin_rounds`, then the convergence bound.
+    let merge_bound = f64::from(config.rejoin_rounds) + f64::from(convergence_bound(n));
+    let split_limit = period * 300;
+
+    // Two halves.
+    let a: Vec<u64> = (0..n).filter(|id| id % 2 == 0).collect();
+    let b: Vec<u64> = (0..n).filter(|id| id % 2 == 1).collect();
+    let sides: [&[u64]; 2] = [&a, &b];
+    let since = sim.now();
+    sim.partition(&sides);
+    let split = sim.run_until_true(split_limit, period / 2, |s| split_settled(s, &sides));
+    r.add(
+        S,
+        format!("{n} members split in halves: each half drops the other after"),
+        p(split.unwrap_or(split_limit + period)),
+        "rounds",
+        Limit::Report,
+    );
+    let apart = 30;
+    let before = sim.stats().clone();
+    sim.run_for(period * apart);
+    r.add(
+        S,
+        "halves apart: messages per member per round",
+        (sim.stats().messages - before.messages) as f64 / (n * u64::from(apart)) as f64,
+        "",
+        Limit::AtMost(3.0),
+    );
+    r.add(
+        S,
+        "halves apart: members declared dead by their own half",
+        verdicts_inside(&sim, &sides, since) as f64,
+        "",
+        Limit::AtMost(0.0),
+    );
+    sim.heal();
+    let limit = period.mul_f64(merge_bound * 2.0);
+    let merged = sim.run_until_true(limit, period / 10, Sim::converged);
+    r.add(
+        S,
+        "halves healed: one view in every member after",
+        p(merged.unwrap_or(limit + period)),
+        "rounds",
+        Limit::AtMost(merge_bound),
+    );
+
+    // One member alone.
+    let mut rng = Rng::new(args.seed ^ 0x9a27);
+    let x = rng.below(n);
+    let rest: Vec<u64> = (0..n).filter(|&id| id != x).collect();
+    let sides: [&[u64]; 2] = [&[x], &rest];
+    sim.partition(&sides);
+    let split = sim.run_until_true(split_limit, period / 2, |s| split_settled(s, &sides));
+    r.add(
+        S,
+        "one member cut off: the others drop it after",
+        p(split.unwrap_or(split_limit + period)),
+        "rounds",
+        Limit::Report,
+    );
+    sim.run_for(period * apart);
+    sim.heal();
+    let merged = sim.run_until_true(limit, period / 10, Sim::converged);
+    r.add(
+        S,
+        "one member reconnected: one view in every member after",
+        p(merged.unwrap_or(limit + period)),
+        "rounds",
+        Limit::AtMost(merge_bound),
+    );
+}
