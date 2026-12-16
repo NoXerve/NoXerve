@@ -55,9 +55,9 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **Needs.** What a node must offer to run a service's workers, declared under `[needs]` in the manifest: `features` (such as `gpu`) and `at-least` amounts (such as `ram-mb`). Needs are abstract: they never name a node. Placement only considers nodes that meet them.
 
-**Placement mode** (planned). `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-node"`.
+**Placement mode.** `[workers] placement` in the manifest: `"distributed"` (the default; workers anywhere, work placed by key) or `"per-node"`.
 
-**Per-node service** (planned). A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client reaches the worker on its own node, or one picked by key. A service that must run as a single instance declares `[workers] max = 1` and holds a `lease`; the runtime library places it and moves it when its node fails. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
+**Per-node service.** A service that is deliberately not distributed, because what it wraps cannot be: a GPU, a disk, a device, a node's processes, a single-instance system. Declared with `[workers] placement = "per-node"`, it runs one worker on every node whose profile meets its `[needs]`. A client reaches the worker on its own node, found through the group's `members`, or one picked by key. A service that must run as a single instance declares `[workers] max = 1` and holds a `lease`; the runtime library places it and moves it when its node fails. The protocol stays fully distributed; only such edges are local. See [architecture.md](architecture.md#distributed-protocol-local-edges).
 
 **Scaling** (planned). The runtime library keeps a service between `[workers] min` and `max`, starting workers when load rises and stopping them when it falls, on nodes that meet `[needs]`. The decision is a computed choice over the group's shared view and load, so no scheduler makes it.
 

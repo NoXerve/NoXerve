@@ -149,6 +149,26 @@ pub struct PeerInfo {
     pub addrs: Vec<String>,
     /// Its detail.
     pub detail: Detail,
+    /// The node it runs on, as its host names it; `None` if the host did
+    /// not say.
+    pub node: Option<String>,
+    /// How it is doing.
+    pub health: Health,
+}
+
+/// How a worker is doing, as it announces to its group. Keyed work goes to
+/// serving workers first, then to degraded ones, then to draining ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Health {
+    /// It takes work as usual.
+    #[default]
+    Serving,
+    /// It runs, but something is wrong, so it gets keyed work only when no
+    /// serving worker is left.
+    Degraded,
+    /// It is about to leave: it finishes the calls it runs and gets new
+    /// keyed work only when no other worker is left.
+    Draining,
 }
 
 /// How a worker left the view.
@@ -524,6 +544,7 @@ pub struct WorkerBuilder {
     seed: Option<Vec<u8>>,
     listen: Vec<String>,
     advertise: Option<String>,
+    node: Option<String>,
     join: Vec<String>,
     credential: Vec<u8>,
     detail: Detail,
@@ -588,6 +609,15 @@ impl WorkerBuilder {
     /// (`0.0.0.0` or `[::]`).
     pub fn advertise(mut self, addr: impl Into<String>) -> Self {
         self.advertise = Some(addr.into());
+        self
+    }
+
+    /// Names the node the worker runs on, as the host that starts it names
+    /// its nodes; the group sees it in [`PeerInfo::node`]. Only the host
+    /// sets it: service code never names a node. A hosted per-node
+    /// service (`[workers] placement = "per-node"`) requires it.
+    pub fn node(mut self, node: impl Into<String>) -> Self {
+        self.node = Some(node.into());
         self
     }
 
@@ -723,6 +753,12 @@ impl WorkerBuilder {
             self.digest = w.digest.clone();
             self.replicas = m.workers.replicas as usize;
             self.state = m.state.iter().map(|(n, s)| (n.clone(), s.kind)).collect();
+            if m.workers.placement == noxerve_pkg::Placement::PerNode && self.node.is_none() {
+                return Err(WorkerError::Invalid(format!(
+                    "{} runs one worker per node; name the node with WorkerBuilder::node",
+                    m.service.id
+                )));
+            }
         }
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
@@ -827,6 +863,11 @@ impl WorkerBuilder {
             lending,
             credential: self.credential.clone(),
             detail: self.detail.clone(),
+            announced: self
+                .node
+                .iter()
+                .map(|n| (crate::wire::META_NODE.to_string(), n.clone()))
+                .collect(),
             admit: self.admit.take(),
             events: events.clone(),
         });
@@ -1063,6 +1104,7 @@ impl Worker {
             seed: None,
             listen: Vec::new(),
             advertise: None,
+            node: None,
             join: Vec::new(),
             credential: Vec::new(),
             detail: Detail::new(),
@@ -1133,6 +1175,51 @@ impl Worker {
     /// What the group knows about worker `worker`.
     pub fn peer(&self, worker: WorkerId) -> Option<PeerInfo> {
         self.mesh().peer_info(worker)
+    }
+
+    /// The node this worker runs on, if its host named it.
+    pub fn node(&self) -> Option<String> {
+        self.mesh().announced(crate::wire::META_NODE)
+    }
+
+    /// The healthiest worker of the view on `node`, if any runs there:
+    /// for a per-node service, the one worker that serves that node.
+    pub fn on_node(&self, node: &str) -> Option<PeerInfo> {
+        let mesh = self.mesh();
+        mesh.view()
+            .members()
+            .iter()
+            .filter_map(|&id| crate::nodes::info(mesh, id))
+            .filter(|p| p.node.as_deref() == Some(node))
+            .min_by_key(|p| p.health)
+    }
+
+    /// How this worker says it is doing.
+    pub fn health(&self) -> Health {
+        Health::of_meta(self.mesh().announced(crate::wire::META_HEALTH).as_deref())
+    }
+
+    /// Announces how this worker is doing; the group sees it in
+    /// [`PeerInfo::health`], and keyed work prefers healthier workers.
+    pub fn set_health(&self, health: Health) {
+        self.mesh()
+            .announce(crate::wire::META_HEALTH, health.meta());
+    }
+
+    /// Drains the worker, then shuts it down: it announces
+    /// [`Health::Draining`], so that keyed work goes to other workers;
+    /// waits for the group to hear it; lets the calls it runs finish; and
+    /// leaves. It waits `grace` at most, and returns how many calls were
+    /// still running when it left (0 when all finished).
+    pub async fn drain(self, grace: Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + grace;
+        self.set_health(Health::Draining);
+        // Gossip reaches every member within a few protocol periods.
+        let spread = noxerve_membership::Config::default().probe_interval * 3;
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + spread)).await;
+        let left = self.mesh().in_flight.idle(deadline).await;
+        self.shutdown().await;
+        left
     }
 
     /// The `k` workers placement ranks first for `key`, as every member

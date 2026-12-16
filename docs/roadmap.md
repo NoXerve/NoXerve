@@ -55,7 +55,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Register compare-and-set, as a round of single-value Paxos over the same replicas (checked for linearizability in the simulated network with reads and writes), and register replicas kept in the worker's data directory across restarts
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
 - [ ] Placement wired to node profiles and service needs, with the profile stated by the host
-- [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"`; a client reaches the worker of a per-node service on its own node, or one picked by key
+- [x] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"` in the manifest; the host names each worker's node, the group gossips it, and a client finds the worker of a per-node service on its own node through `members`, or calls one picked by key
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`, for kernel-mode service managers
 - [ ] Hosts that offer their node: a host states its node's profile and starts worker processes when the runtime library asks (the protocol for starting a worker on another node)
 - [ ] Scaling: the runtime library keeps each service between `[workers] min` and `max` from load, on nodes that meet `[needs]`, decided by computed choice
@@ -74,6 +74,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 ## M4: no planned downtime ([updates.md](updates.md))
 
 - [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
+- [x] Health in membership (serving, degraded, draining): keyed calls prefer healthier workers; a draining worker finishes its calls, then leaves
 - [ ] `health` and `drain` lifecycle exports; `cargo nox pack` requires them
 - [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo nox pack` refuse a function without one, and the callee's law alone decides retries
 - [ ] Effect keys: a `once` function's key taken once by the callee, so that callers may retry it

@@ -45,6 +45,10 @@ pub const VERSION: u32 = 0;
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
 
+/// The request name that lists the members of a worker's view, with the
+/// node each runs on and its addresses.
+pub const MEMBERS: &str = "members";
+
 /// One frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -907,6 +911,11 @@ pub(crate) const META_DIGEST: &str = "digest";
 pub(crate) const META_ADDRS: &str = "addrs";
 /// The prefix of the membership metadata keys that hold a worker's detail.
 pub(crate) const META_DETAIL: &str = "detail.";
+/// The member metadata key of the node a worker runs on, as its host names
+/// it.
+pub(crate) const META_NODE: &str = "node";
+/// The member metadata key of a worker's health.
+pub(crate) const META_HEALTH: &str = "health";
 /// The prefix of the membership metadata keys that hold the voter set a
 /// worker is pinned to, per lease: `lease.<name>`, worker ids separated by
 /// spaces.

@@ -59,7 +59,7 @@ The rest follows from the protocol:
 - A **service** is code that a group of **workers** runs, each in its own process with its own peer key and links. It ships as a `.nox` package (a WebAssembly component plus a manifest that declares its interfaces, its state and what it needs from a node) or is built into a native program.
 - Workers of one service form a **group**: a newcomer joins through any member, whose program decides admission. Gossip membership keeps each member's **view**, and placement computes from it which member handles each key, taking node profiles (capacity, site, features such as a GPU) into account.
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across processes and nodes.
-- Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services (planned) that others call like any service.
+- Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services that others call like any service.
 - A host can run trusted WebAssembly services in **kernel mode** (planned): it links privileged interfaces, such as starting processes, only into them. They are still ordinary distributed packages.
 
 Hosted services are WebAssembly components. The contract between a service and its host is a [WIT](wit/noxerve.wit) interface, so a service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component.

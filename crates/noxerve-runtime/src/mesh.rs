@@ -46,7 +46,7 @@ use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, LeaseFrame,
-    LocalLease, LocalLeaseAnswer, LocalLeaseReply, Refused, RefusedReason, Release, Reply,
+    LocalLease, LocalLeaseAnswer, LocalLeaseReply, MEMBERS, Refused, RefusedReason, Release, Reply,
     Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
@@ -109,6 +109,9 @@ pub(crate) struct MeshConfig {
     pub credential: Vec<u8>,
     /// Facts about this worker, gossiped to the group.
     pub detail: Detail,
+    /// Metadata the runtime library announces besides the fixed entries,
+    /// such as the worker's node.
+    pub announced: BTreeMap<String, String>,
     /// The program's admission decision; without one, every peer is
     /// admitted.
     pub admit: Option<Admit>,
@@ -126,6 +129,9 @@ pub(crate) struct Mesh {
     salt: ClusterSalt,
     credential: Vec<u8>,
     detail: Mutex<Detail>,
+    announced: Mutex<BTreeMap<String, String>>,
+    /// The calls and invocations this worker is running.
+    pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
     admit: Option<Admit>,
     events: Events,
@@ -175,6 +181,8 @@ impl Mesh {
             seed: config.seed,
             credential: config.credential,
             detail: Mutex::new(config.detail),
+            announced: Mutex::new(config.announced),
+            in_flight: Default::default(),
             addrs: Mutex::new(Vec::new()),
             admit: config.admit,
             events: config.events,
@@ -296,7 +304,7 @@ impl Mesh {
         }
     }
 
-    fn meta(&self) -> BTreeMap<String, String> {
+    pub(crate) fn meta(&self) -> BTreeMap<String, String> {
         let mut meta = wire::member_meta(
             &self.service,
             &self.digest,
@@ -304,7 +312,30 @@ impl Mesh {
             &self.detail.lock().expect("detail lock"),
         );
         meta.extend(self.leases.values().filter_map(|l| l.advert()));
+        meta.extend(self.announced.lock().expect("announced lock").clone());
         meta
+    }
+
+    /// What this worker announces under the metadata key `key`, if anything.
+    pub(crate) fn announced(&self, key: &str) -> Option<String> {
+        self.announced
+            .lock()
+            .expect("announced lock")
+            .get(key)
+            .cloned()
+    }
+
+    /// Announces `value` under the metadata key `key` (removes it, with
+    /// `None`), and gossips the new metadata.
+    pub(crate) fn announce(self: &Arc<Self>, key: &str, value: Option<String>) {
+        {
+            let mut announced = self.announced.lock().expect("announced lock");
+            match value {
+                Some(v) => announced.insert(key.to_string(), v),
+                None => announced.remove(key),
+            };
+        }
+        self.publish_meta();
     }
 
     /// Gossips this worker's metadata again, after a change that the
@@ -1122,6 +1153,9 @@ impl Mesh {
                 vec![],
             ));
         }
+        if function == MEMBERS {
+            return Ok((crate::nodes::members(self), vec![]));
+        }
         // Sessions stay with the clients that open them directly, and so
         // does what the kernel says about a client's process.
         let from = Origin {
@@ -1152,7 +1186,7 @@ impl Mesh {
         from: Origin,
     ) -> Answer {
         let view = self.view();
-        let ranked = self.place(&key, view.members().len());
+        let ranked = crate::nodes::by_health(self, self.place(&key, view.members().len()));
         let repeat = self.law(&function).may_repeat();
         let tries = if repeat { ranked.len().min(3) } else { 1 };
         let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
@@ -1198,6 +1232,7 @@ impl Mesh {
         from: Origin,
         deadline: Instant,
     ) -> Answer {
+        let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Call {
@@ -1220,6 +1255,7 @@ impl Mesh {
         handles: Vec<Handle>,
         deadline: Instant,
     ) -> Answer {
+        let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Invoke {
@@ -1666,22 +1702,7 @@ impl Link {
 
 /// What membership metadata says about a worker.
 fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> PeerInfo {
-    let mut addrs = vec![addr.to_string()];
-    if let Some(more) = meta.get(wire::META_ADDRS) {
-        addrs.extend(more.split(' ').filter(|a| !a.is_empty()).map(String::from));
-    }
-    let detail = meta
-        .iter()
-        .filter_map(|(k, v)| {
-            k.strip_prefix(wire::META_DETAIL)
-                .map(|k| (k.to_string(), v.clone()))
-        })
-        .collect();
-    PeerInfo {
-        worker,
-        addrs,
-        detail,
-    }
+    PeerInfo::from_meta(worker, addr, meta)
 }
 
 /// How long a link that may lead to a process that is gone has to answer.

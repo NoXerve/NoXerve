@@ -92,6 +92,7 @@ let worker = Worker::builder("org.example.greeter")
 | a peer key (or a path to one) | the worker's identity; its worker id derives from it |
 | a service id | which group it belongs to; a hosted component's manifest names it |
 | listen addresses | `quic://` or `unix://` link addresses |
+| a node name | the node the worker runs on, as its host names it; required for a per-node service |
 | an advertised address | the address the other workers dial, when it differs from the first listen address: a socket bound to `0.0.0.0` or `[::]`, a NAT, a published port |
 | join addresses | members to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
@@ -109,7 +110,10 @@ let worker = Worker::builder("org.example.greeter")
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`; a register also has `compare_and_set` |
 | `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
-| `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member, placement |
+| `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member (its addresses, detail, node and health), placement |
+| `node()`, `on_node(name)` | the node this worker runs on, as its host named it; the healthiest member on a node |
+| `health()`, `set_health(health)` | how this worker says it is doing: serving, degraded or draining. Keyed calls go to serving members first, then degraded ones, then draining ones |
+| `drain(grace)` | announces draining, waits for the group to hear it and for the calls it runs to finish (at most `grace`), then leaves |
 | `view_complete()` | waits until the first view is complete (below) |
 | `update(addrs, detail)` | announces new addresses or detail |
 | `shutdown()` | leaves the group, tells the others and stops |
@@ -147,7 +151,7 @@ Admission is local: every member decides about every peer that opens a link to i
 
 The protocol is fully distributed: nothing in it is tied to one node. Some things cannot be distributed: a GPU, a disk, a device, a node's processes, a system that runs as a single instance. Each of these is wrapped in a service that is **deliberately not distributed**, and other services use it through its interface like any other service. The edge may be local; the protocol never is.
 
-A service chooses how its workers are placed (planned):
+A service chooses how its workers are placed:
 
 ```toml
 [workers]
@@ -156,7 +160,9 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 ```
 
 - **`distributed`** (the default): workers run on nodes chosen by placement, and each call or piece of state goes to the workers responsible for its key.
-- **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client reaches the worker on its own node, or one picked by key.
+- **`per-node`**: one worker runs on every node whose profile meets `[needs]`. A client reaches the worker on its own node, or one picked by key. The manifest takes no `[workers] max`: the eligible nodes decide how many run.
+
+For a per-node service, the host that starts a worker names the node it runs on (`node(name)` on the worker builder), and the runtime library announces it to the group; a hosted per-node component does not start without it. Service code never names a node. A client asks any worker for the group's `members`, each with its node, its addresses and its health, and connects to the one on its own node (`on_node(name)` does the same inside the group). For work tied to a key, a client calls any worker with the key, and placement picks the worker as for any service. Which nodes get a worker is the host's part: one on every node whose profile meets `[needs]` (`Needs::met_by` in `noxerve-placement`).
 - **A single instance**: `[workers] max = 1` with a `lease`. The runtime library places it and moves it when its node fails.
 
 ### Kernel mode and user mode (planned)
@@ -203,7 +209,7 @@ Imported by every hosted service:
 | `workers` | `spawn`, `stop`, `list`, its own workers | planned |
 | streams and events | WASI 0.3 streams; event exports | planned |
 
-Implemented by every hosted service: `lifecycle` (`start`, `stop`, later `health`, `drain`) and `callables` (`invoke`, `drop`).
+Implemented by every hosted service: `lifecycle` (`start`, `stop`; later `health` and `drain`, which the runtime library's `set_health` and `drain` will call) and `callables` (`invoke`, `drop`).
 
 Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
 

@@ -1157,6 +1157,7 @@ mod tests {
             lending: Default::default(),
             credential: Vec::new(),
             detail: Default::default(),
+            announced: Default::default(),
             admit: None,
             events: Events {
                 channel: tokio::sync::broadcast::channel(16).0,
