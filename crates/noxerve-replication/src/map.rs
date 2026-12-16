@@ -1,11 +1,18 @@
 //! State kind `map`: a coordination-free, delta-state CRDT map.
 //!
 //! Keys and values are opaque bytes. Every entry carries a [`Tag`]: the
-//! writer's hybrid logical [`Timestamp`] and its [`WorkerId`]. On merge, the
-//! entry with the larger tag wins, key by key (last writer wins). Merging is
-//! commutative, associative and idempotent, so replicas that have received
-//! the same writes hold the same map, whatever the order, duplication or
-//! batching of delivery.
+//! writer's Lamport counter ([`lamport`](crate::lamport)), its [`WorkerId`]
+//! and its [`Incarnation`]. On merge, the entry with the larger tag wins, key
+//! by key (last writer wins). Merging is commutative, associative and
+//! idempotent, so replicas that have received the same writes hold the same
+//! map, whatever the order, duplication or batching of delivery.
+//!
+//! No clock decides the winner. Each replica's counter takes in the
+//! counters of every entry it merges, so a write made after its writer saw
+//! another write has a larger counter and wins. Writes that did not see each
+//! other are concurrent; the larger counter wins, then the larger writer,
+//! then the larger incarnation. A tag names one write: a writer's counter
+//! grows within an incarnation, and a restarted writer has a new one.
 //!
 //! A local write returns a [`Delta`]: a small map holding only what changed,
 //! which the caller sends to the other replicas. Deltas can be lost; a
@@ -38,24 +45,28 @@ use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 
-use crate::hlc::{Clock, Timestamp};
+use crate::Incarnation;
+use crate::lamport::Clock;
 
 /// Number of buckets in a [`Digest`].
 pub const BUCKETS: usize = 64;
 
-/// Orders writes to the same key: by time, then by writer.
+/// Orders writes to the same key: by counter, then by writer, then by
+/// incarnation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tag {
-    /// The writer's hybrid logical time.
-    pub time: Timestamp,
-    /// The writer, which breaks ties between equal times.
+    /// The writer's Lamport counter when it wrote.
+    pub counter: u64,
+    /// The writer, which breaks ties between equal counters.
     pub writer: WorkerId,
+    /// The writer's incarnation, which breaks ties between its lifetimes.
+    pub incarnation: Incarnation,
 }
 
 /// One key's current entry: a value, or a tombstone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Entry {
-    /// When and by whom it was written.
+    /// Which write it is.
     pub tag: Tag,
     /// The value; `None` is a tombstone left by a removal.
     pub value: Option<Vec<u8>>,
@@ -75,9 +86,9 @@ impl Entry {
         let mut h = blake3::Hasher::new_derive_key("noxerve 2026 map entry");
         h.update(&(key.len() as u64).to_be_bytes());
         h.update(key);
-        h.update(&self.tag.time.physical.to_be_bytes());
-        h.update(&self.tag.time.logical.to_be_bytes());
+        h.update(&self.tag.counter.to_be_bytes());
         h.update(&self.tag.writer.to_be_bytes());
+        h.update(&self.tag.incarnation.to_be_bytes());
         match &self.value {
             None => {
                 h.update(&[0]);
@@ -333,9 +344,9 @@ impl Map {
         }
     }
 
-    /// The largest tag time in the map, if any.
-    fn max_time(entries: &BTreeMap<Vec<u8>, Entry>) -> Option<Timestamp> {
-        entries.values().map(|e| e.tag.time).max()
+    /// The largest counter of the entries, if any.
+    fn max_counter(entries: &BTreeMap<Vec<u8>, Entry>) -> Option<u64> {
+        entries.values().map(|e| e.tag.counter).max()
     }
 }
 
@@ -360,21 +371,25 @@ pub enum MapMessage {
     },
 }
 
-/// One worker's replica of a map: a [`Map`] plus the worker's clock. A plain
-/// state machine: local writes and incoming messages return the messages to
-/// send. Which peers to send them to is the caller's choice.
+/// One worker's replica of a map: a [`Map`] plus the worker's Lamport
+/// clock. A plain state machine: local writes and incoming messages return
+/// the messages to send. Which peers to send them to is the caller's
+/// choice.
 #[derive(Clone, Debug)]
 pub struct MapReplica {
     id: WorkerId,
+    incarnation: Incarnation,
     clock: Clock,
     map: Map,
 }
 
 impl MapReplica {
-    /// An empty replica on worker `id`.
-    pub fn new(id: WorkerId) -> Self {
+    /// An empty replica on worker `id`, at its `incarnation`: it must be new
+    /// at each start of the worker's process.
+    pub fn new(id: WorkerId, incarnation: Incarnation) -> Self {
         Self {
             id,
+            incarnation,
             clock: Clock::new(),
             map: Map::new(),
         }
@@ -395,11 +410,18 @@ impl MapReplica {
         self.map.get(key)
     }
 
-    fn write(&mut self, key: Vec<u8>, value: Option<Vec<u8>>, now: u64) -> MapMessage {
+    /// The replica's Lamport counter: the largest counter it issued or
+    /// merged.
+    pub fn counter(&self) -> u64 {
+        self.clock.last()
+    }
+
+    fn write(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) -> MapMessage {
         let entry = Entry {
             tag: Tag {
-                time: self.clock.tick(now),
+                counter: self.clock.tick(),
                 writer: self.id,
+                incarnation: self.incarnation,
             },
             value,
         };
@@ -409,16 +431,18 @@ impl MapReplica {
         MapMessage::Delta(delta)
     }
 
-    /// Writes `value` under `key` at physical time `now`. Returns the delta
-    /// to send to the other replicas. Never waits for anyone.
-    pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>, now: u64) -> MapMessage {
-        self.write(key, Some(value), now)
+    /// Writes `value` under `key`, with a tag above every tag the replica
+    /// issued or merged. Returns the delta to send to the other replicas.
+    /// Never waits for anyone.
+    pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> MapMessage {
+        self.write(key, Some(value))
     }
 
-    /// Removes `key` at physical time `now`, leaving a tombstone. Returns the
-    /// delta to send to the other replicas.
-    pub fn remove(&mut self, key: Vec<u8>, now: u64) -> MapMessage {
-        self.write(key, None, now)
+    /// Removes `key`, leaving a tombstone with a tag above every tag the
+    /// replica issued or merged. Returns the delta to send to the other
+    /// replicas.
+    pub fn remove(&mut self, key: Vec<u8>) -> MapMessage {
+        self.write(key, None)
     }
 
     /// Starts anti-entropy with one peer: send this to it.
@@ -426,12 +450,12 @@ impl MapReplica {
         MapMessage::Digest(self.map.digest())
     }
 
-    /// Merges entries from elsewhere, and takes their times into the
+    /// Merges entries from elsewhere, and takes their counters into the
     /// clock. Returns the entries that strictly changed the map (see
     /// [`Map::merge`]): what is worth passing on.
     pub fn merge(&mut self, delta: &Delta) -> Delta {
-        if let Some(t) = Map::max_time(&delta.entries) {
-            self.clock.observe(t);
+        if let Some(c) = Map::max_counter(&delta.entries) {
+            self.clock.observe(c);
         }
         self.map.merge(delta)
     }
@@ -488,11 +512,11 @@ mod tests {
 
     #[test]
     fn keys_are_listed_by_prefix_in_pages() {
-        let mut a = MapReplica::new(1);
+        let mut a = MapReplica::new(1, 1);
         for k in ["user/3", "user/1", "other", "user/2", "user/4", "usera"] {
-            a.put(k.as_bytes().to_vec(), b"v".to_vec(), 10);
+            a.put(k.as_bytes().to_vec(), b"v".to_vec());
         }
-        a.remove(b"user/2".to_vec(), 20);
+        a.remove(b"user/2".to_vec());
         let m = a.map();
         let keys = |v: Vec<Vec<u8>>| -> Vec<String> {
             v.into_iter()
@@ -515,36 +539,61 @@ mod tests {
 
     #[test]
     fn last_writer_wins_per_key() {
-        let mut a = MapReplica::new(1);
-        let mut b = MapReplica::new(2);
-        let da = a.put(b"k".to_vec(), b"from a".to_vec(), 100);
-        let db = b.put(b"k".to_vec(), b"from b".to_vec(), 100);
+        let mut a = MapReplica::new(1, 1);
+        let mut b = MapReplica::new(2, 1);
+        let da = a.put(b"k".to_vec(), b"from a".to_vec());
+        let db = b.put(b"k".to_vec(), b"from b".to_vec());
         deliver(&mut a, &db);
         deliver(&mut b, &da);
-        // Same time: the larger writer id wins, on both replicas.
+        // Concurrent writes with equal counters: the larger writer id wins,
+        // on both replicas.
         assert_eq!(a.get(b"k"), Some(&b"from b"[..]));
         assert_eq!(a.map(), b.map());
     }
 
     #[test]
-    fn a_write_after_a_merge_wins_even_with_a_slow_clock() {
-        let mut a = MapReplica::new(1);
-        let mut b = MapReplica::new(2);
-        let db = b.put(b"k".to_vec(), b"b".to_vec(), 1_000);
+    fn a_write_after_a_merge_wins_whatever_the_counts() {
+        let mut a = MapReplica::new(1, 1);
+        let mut b = MapReplica::new(2, 1);
+        // b wrote far more than a.
+        for i in 0..50u8 {
+            b.put(vec![i], vec![i]);
+        }
+        let db = b.put(b"k".to_vec(), b"b".to_vec());
         deliver(&mut a, &db);
-        // a's physical clock is far behind, but it has seen b's write.
-        let da = a.put(b"k".to_vec(), b"a".to_vec(), 5);
+        // a has written nothing yet, but it has seen b's write.
+        let da = a.put(b"k".to_vec(), b"a".to_vec());
         deliver(&mut b, &da);
         assert_eq!(b.get(b"k"), Some(&b"a"[..]));
     }
 
     #[test]
+    fn a_restarted_writer_never_reuses_a_tag() {
+        let mut before = MapReplica::new(1, 1);
+        let mut other = MapReplica::new(2, 1);
+        let d1 = before.put(b"k".to_vec(), b"first".to_vec());
+        // The writer restarts with nothing, and writes again before it
+        // hears of its first write: the same counter, another incarnation.
+        let mut after = MapReplica::new(1, 2);
+        let d2 = after.put(b"k".to_vec(), b"second".to_vec());
+        let tag = |d: &MapMessage| match d {
+            MapMessage::Delta(d) => d.get(b"k").unwrap().tag,
+            _ => unreachable!(),
+        };
+        assert_eq!(tag(&d1).counter, tag(&d2).counter);
+        assert_ne!(tag(&d1), tag(&d2));
+        deliver(&mut other, &d2);
+        deliver(&mut other, &d1);
+        assert_eq!(other.get(b"k"), Some(&b"second"[..]));
+    }
+
+    #[test]
     fn removal_beats_older_writes_that_arrive_late() {
-        let mut a = MapReplica::new(1);
-        let mut b = MapReplica::new(2);
-        let put = a.put(b"k".to_vec(), b"v".to_vec(), 10);
+        let mut a = MapReplica::new(1, 1);
+        let mut b = MapReplica::new(2, 1);
+        let put = a.put(b"k".to_vec(), b"v".to_vec());
         deliver(&mut b, &put);
-        let rm = b.remove(b"k".to_vec(), 20);
+        let rm = b.remove(b"k".to_vec());
         deliver(&mut a, &rm);
         // The put is delivered again, late.
         deliver(&mut a, &put);
@@ -555,14 +604,14 @@ mod tests {
 
     #[test]
     fn anti_entropy_repairs_lost_deltas_both_ways() {
-        let mut a = MapReplica::new(1);
-        let mut b = MapReplica::new(2);
+        let mut a = MapReplica::new(1, 1);
+        let mut b = MapReplica::new(2, 1);
         for i in 0..200u32 {
             // Every delta is lost.
-            a.put(format!("a{i}").into_bytes(), vec![1], i as u64);
-            b.put(format!("b{i}").into_bytes(), vec![2], i as u64);
+            a.put(format!("a{i}").into_bytes(), vec![1]);
+            b.put(format!("b{i}").into_bytes(), vec![2]);
         }
-        b.put(b"a7".to_vec(), vec![3], 1_000);
+        b.put(b"a7".to_vec(), vec![3]);
         sync(&mut a, &mut b);
         assert_eq!(a.map(), b.map());
         assert_eq!(a.map().len(), 400);
@@ -571,24 +620,25 @@ mod tests {
         assert_eq!(b.handle(a.sync()), None);
     }
 
-    // Property tests. Writers, times and keys come from small ranges so that
-    // collisions (same key, same time, same writer) are frequent.
+    // Property tests. Writers, counters and keys come from small ranges so
+    // that collisions (same key, same counter, same writer) are frequent.
 
     fn entry() -> impl Strategy<Value = (Vec<u8>, Entry)> {
         (
             prop::collection::vec(0u8..4, 1..3),
             0u64..6,
-            0u64..3,
             1u64..4,
+            0u64..3,
             prop::option::of(prop::collection::vec(any::<u8>(), 0..3)),
         )
-            .prop_map(|(key, physical, logical, writer, value)| {
+            .prop_map(|(key, counter, writer, incarnation, value)| {
                 (
                     key,
                     Entry {
                         tag: Tag {
-                            time: Timestamp { physical, logical },
+                            counter,
                             writer,
+                            incarnation,
                         },
                         value,
                     },
@@ -658,17 +708,17 @@ mod tests {
         #[test]
         fn replicas_converge_under_loss_and_reordering(
             ops in prop::collection::vec(
-                (0usize..3, prop::collection::vec(0u8..4, 1..3), prop::option::of(any::<u8>()), 0u64..50),
+                (0usize..3, prop::collection::vec(0u8..4, 1..3), prop::option::of(any::<u8>())),
                 1..40,
             ),
             deliveries in prop::collection::vec((any::<prop::sample::Index>(), 0usize..3), 0..30),
         ) {
-            let mut replicas: Vec<_> = (1..=3).map(MapReplica::new).collect();
+            let mut replicas: Vec<_> = (1..=3).map(|w| MapReplica::new(w, 1)).collect();
             let mut sent = Vec::new();
-            for (at, key, value, now) in ops {
+            for (at, key, value) in ops {
                 let msg = match value {
-                    Some(v) => replicas[at].put(key, vec![v], now),
-                    None => replicas[at].remove(key, now),
+                    Some(v) => replicas[at].put(key, vec![v]),
+                    None => replicas[at].remove(key),
                 };
                 sent.push(msg);
             }

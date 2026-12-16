@@ -1002,6 +1002,7 @@ impl WorkerBuilder {
             (None, None) => PeerKey::generate()?,
         };
         let key = Arc::new(key);
+        let incarnation = crate::incarnation::take(self.data_dir.as_deref())?;
 
         if self.listen.is_empty() {
             self.listen.push("quic://127.0.0.1:0".into());
@@ -1024,6 +1025,7 @@ impl WorkerBuilder {
                 &self.service,
                 &self.digest,
                 &member_addr,
+                incarnation,
                 &self.credential,
                 &self.detail,
             );
@@ -1044,7 +1046,13 @@ impl WorkerBuilder {
             .unwrap_or_default();
         let mut leases = BTreeMap::new();
         for (name, options) in std::mem::take(&mut self.leases) {
-            let rt = LeaseRt::new(&name, options, me, self.data_dir.as_deref(), listed.clone())?;
+            let rt = LeaseRt::new(
+                &name,
+                options,
+                (me, incarnation),
+                self.data_dir.as_deref(),
+                listed.clone(),
+            )?;
             leases.insert(name, Arc::new(rt));
         }
 
@@ -1090,9 +1098,12 @@ impl WorkerBuilder {
             credentials: self.credentials.clone(),
             relay_limits: self.relay_limits,
             events: events.clone(),
+            incarnation,
         });
-        if let Some(dir) = &self.data_dir {
-            mesh.state.open_dir(dir)?;
+        match &self.data_dir {
+            Some(dir) => mesh.state.open_dir(dir)?,
+            None if listed.contains(&me) => mesh.state.lost_state(),
+            None => {}
         }
         let (stop, stopped) = oneshot::channel();
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());

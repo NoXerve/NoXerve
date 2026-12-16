@@ -62,6 +62,14 @@ const REGRESSIONS: &[(u64, &str)] = &[
         20803163662,
         "a restarted register client took a reply to its earlier lifetime for its own",
     ),
+    (
+        20803099951,
+        "an epoch round took its own epoch for the value when a larger ballot had passed it",
+    ),
+    (
+        20803149977,
+        "an epoch round took its own epoch for the value when a larger ballot had passed it",
+    ),
 ];
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a

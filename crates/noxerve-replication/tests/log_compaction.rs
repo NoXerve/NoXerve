@@ -94,12 +94,12 @@ impl World {
             .find_map(|(&id, c)| Some((id, c.holding(at(now))?)))
     }
 
-    fn append(&mut self, writer: WorkerId, payload: &[u8], now: u64) {
+    fn append(&mut self, writer: WorkerId, payload: &[u8]) {
         let d = self
             .logs
             .get_mut(&writer)
             .unwrap()
-            .append(payload.to_vec(), now)
+            .append(payload.to_vec())
             .unwrap();
         for (&id, r) in &mut self.logs {
             if id != writer && !self.down.contains(&id) {
@@ -143,7 +143,7 @@ fn the_lease_holder_compacts_and_its_successor_goes_on() {
     let (first, token) = w.holder(200).expect("the rank-0 candidate holds the lease");
     assert_eq!(first, 1);
     for (i, writer) in [1, 2, 3, 1, 2].into_iter().enumerate() {
-        w.append(writer, &[i as u8], 200 + i as u64);
+        w.append(writer, &[i as u8]);
     }
     let full = w.logs[&3].state();
     let cut = w.compact(first, token).expect("a cut");
@@ -164,8 +164,8 @@ fn the_lease_holder_compacts_and_its_successor_goes_on() {
     let (second, newer) = w.holder(3_000).expect("a new holder");
     assert_eq!(second, 2);
     assert!(newer > token);
-    w.append(2, b"x", 3_000);
-    w.append(3, b"y", 3_001);
+    w.append(2, b"x");
+    w.append(3, b"y");
     // With worker 1 down, nobody can compact: a cut needs every replica.
     assert_eq!(w.compact(second, newer), None);
     // Worker 1 is back, still believing in its old token. It catches up by

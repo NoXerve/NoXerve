@@ -1686,6 +1686,7 @@ dependencies = [
  "noxerve-pkg",
  "noxerve-placement",
  "noxerve-replication",
+ "ring",
  "serde",
  "serde_json",
  "tar",

@@ -104,6 +104,7 @@ A `register` sits on rung 3, not rung 2, because confluence says nothing about r
 | R7 | [Scoped composition](#r7-scoped-composition-partly-planned) | parallel, sequence, first-of, otherwise over a tree of scopes | choosing the degree of concurrency; cancelling; deadlines | deadlines built; scopes planned |
 | R8 | [Effect keys](#r8-effect-keys) | a set of keys taken once, with fencing | turning an effect into an idempotent one | built |
 | R9 | [Agreed sequence](#r9-agreed-sequence-planned) | an order agreed by a majority | operations that are not invariant-confluent | planned |
+| R10 | [Epoch counter](#r10-epoch-counter) | a monotone counter held by a quorum, whose increments are unique and ordered in real time | fencing with no clock; a new owner that every sink can tell from an old one | built |
 
 Each runtime primitive gets one property test per law. The service primitives each is used by are in [primitives.md](primitives.md).
 
@@ -136,7 +137,7 @@ Each runtime primitive gets one property test per law. The service primitives ea
 
 **In NoXerve.**
 
-- `map`: per key, the entry with the larger tag (HLC timestamp, then writer id) wins, and equal tags are broken by the larger value. Taking the maximum over a total order is a join, so the map is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-stamp-order) underpins R1.
+- `map`: per key, the entry with the larger tag (Lamport counter, then writer id, then incarnation) wins, and equal tags are broken by the larger value. Taking the maximum over a total order is a join, so the map is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-stamp-order) underpins R1.
 - `log`: the state is a set of entries, merged by union. Readers fold it in (time, writer, sequence) order, which depends only on which entries are held.
 - `blob`: the state is a set of chunks addressed by their hash, merged by union.
 
@@ -170,25 +171,26 @@ Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ i
 **Object.** Total orders on stamps and tags:
 
 - a `Stamp` (epoch, sequence), ordered by epoch, then sequence;
-- a register tag (stamp, writer, boot, operation): the writer's boot is a random number drawn at every start, and its operations are numbered within a boot;
-- a `map` tag (HLC timestamp, writer), and a `log` entry's key (HLC timestamp, writer, sequence); an HLC timestamp is ordered by physical time, then its logical counter.
+- a register tag (stamp, writer, incarnation, operation): the writer's incarnation names one start of its process ([protocol.md, section 2.5](protocol.md#25-incarnation)), and its operations are numbered within it;
+- a `map` tag (counter, writer, incarnation), and a `log` entry's key (counter, writer, sequence), where the counter is the writer's Lamport clock: it rises by one at each write and takes in the largest counter the writer merged. No wall clock enters any of them.
 
 **Laws.**
 
 - Each order is total, and does not depend on when or where a stamp or tag was seen.
 - **Growth per issuer.** Each tag a worker issues is larger than every tag it issued or merged before.
-- **One write per register tag.** Two register writes never share a tag, even with equal stamps: from two writers, the writer differs; from one writer, the boot or the operation does, also after a restart without stable storage. So the largest tag picks one value, whatever order the replies come in.
+- **Causally later writes win.** A `map` write made after its writer merged another write of the same key has a larger tag, so every replica keeps it, whatever the order of delivery.
+- **One write per tag.** Two register writes never share a tag, even with equal stamps: from two writers, the writer differs; from one writer, the incarnation or the operation does, also after a restart without stable storage. Two `map` writes never share a tag either: within one incarnation the counter grows, and incarnations differ. So the largest tag picks one value, whatever order the replies come in.
 - **Fencing.** A sink accepts a token t only if t ≥ m, where m is the largest token it has accepted.
 - **Maximum is a merge.** max over a total order is associative, commutative and idempotent: a semilattice, which [R1](#r1-merge) uses.
 - **The freshest of several replies does not depend on their order**: freshest(π(replies)) = freshest(replies) for every reordering π.
 
 **Licenses.** A deterministic winner without messages; a `log` order that does not depend on arrival; fencing at sinks.
 
-Code: [`lib.rs`](../crates/noxerve-replication/src/lib.rs) (`Stamp`, `freshest`), [`hlc.rs`](../crates/noxerve-replication/src/hlc.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs).
+Code: [`lib.rs`](../crates/noxerve-replication/src/lib.rs) (`Stamp`, `freshest`), [`lamport.rs`](../crates/noxerve-replication/src/lamport.rs), [`map.rs`](../crates/noxerve-replication/src/map.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs).
 
-**Tests today.** `ticks_after_observing_are_larger`, `old_owner_is_fenced_by_epoch`, `read_picks_latest_stamp` (unit tests).
+**Tests today.** `ticks_after_observing_are_larger`, `old_owner_is_fenced_by_epoch`, `read_picks_latest_stamp`, `a_write_after_a_merge_wins_whatever_the_counts`, `a_restarted_writer_never_reuses_a_tag` (unit tests).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): stamp order is a strict total order, consistent with epochs; HLC readings grow strictly; `freshest` picks the largest stamp and does not depend on the order of its replies (ties are broken by stamp, then writer, then value).
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): stamp order is a strict total order, consistent with epochs; `register_tags_order_by_stamp_then_writer_incarnation_and_op`; a Lamport clock is monotone (`lamport_counters_grow_strictly`); under runs of writes, deliveries and restarts that forget everything, `map` tags are unique per writer and incarnation (`map_tags_are_unique_per_writer_and_incarnation`) and causally later writes win (`map_causally_later_writes_win`); `freshest` picks the largest stamp and does not depend on the order of its replies (ties are broken by stamp, then writer, then value).
 
 ### R4. Quorum system
 
@@ -380,6 +382,29 @@ Combined with fencing ([R3](#r3-stamp-order)): a sink refuses a token smaller th
 
 **Tests planned.** Linearizability of `queue` histories; uniqueness of `lock` grants; tokens that only grow.
 
+### R10. Epoch counter
+
+**Object.** A monotone counter kept by a replica set with intersecting read and write quorums ([R4](#r4-quorum-system)). Its values are epochs `(number, maker, incarnation)`, ordered lexicographically ([R3](#r3-stamp-order)), where the maker is the worker that made the epoch and the incarnation names that worker's start. Three operations: `read`, `increment`, and `advance_if(expected)`, a compare-and-set that moves the counter to a new epoch of its caller only if it holds `expected`. Every change of value is a round of single-value Paxos whose ballot is an epoch, and a new value is the round's own ballot; a read returns the epoch accepted under the largest ballot, as an ABD read does ([protocol.md, section 7.8](protocol.md#78-epochs-version-0-provisional)).
+
+**Laws.** With fewer than a quorum of replicas without their state at once:
+
+1. **Monotone.** A replica's accepted ballot and promise never decrease, restarts included, and neither does the counter's value.
+2. **Unique.** No two completed increments return the same epoch.
+3. **Ordered in real time.** An increment that completes before another starts returns a smaller epoch, with a smaller number.
+4. **Reads see completed increments.** A read that starts after an increment completed returns that epoch or a larger one.
+5. **Quorum only.** Only a side of a partition that holds a quorum of the replicas completes an increment or a read. Epochs made on different sides at different times are still ordered, so a sink that took the larger refuses the smaller.
+6. **Recovery before answers.** A replica that restarts with its stored state goes on at once. One that lost its state answers nothing but `recovering` until it has read enough other replicas that every quorum includes one of them, and then holds every epoch completed before its recovery started. The replicas it read record the recovery and name it in their replies, so an operation drops an answer whose state was lost.
+
+A compare-and-set swaps only when the counter holds the expected epoch, and at most one swaps from a given epoch; one that ends in a conflict may or may not take effect, as an increment would.
+
+**Licenses.** Fencing with no clock: a sink that has taken an epoch refuses every smaller one, so a new owner is told apart from an old one by an order every worker shares, not by a timeout. In NoXerve, each `register` key has an epoch counter on its replica set: a worker that finds the key's replica set changed increments it before its operation, and the epoch number fences the key's operations.
+
+**In NoXerve.** [`epoch.rs`](../crates/noxerve-replication/src/epoch.rs): `EpochReplica`, `EpochClient`, `EpochOp`, `Recovery`; the runtime library's use for registers is in [`replicas.rs`](../crates/noxerve-runtime/src/replicas.rs).
+
+**Tests today.** Unit tests in `epoch.rs`, among them `an_answer_lost_in_a_recovery_does_not_count` and `a_passed_round_does_not_swap`.
+
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs), over seeded runs of three replicas and three clients on a network that loses, duplicates and reorders messages, with restarts that keep or lose state, and partitions: `epoch_replicas_are_monotone` (1), `epoch_increments_are_unique` (2), `epoch_increments_are_ordered_in_real_time` (3), `epoch_reads_see_completed_increments` (4, with the compare-and-set's rules), `epoch_needs_a_quorum` (5), `epoch_recovery_reads_a_quorum_first` (6). `epoch_runs_cover_recovery_and_compare_and_set` checks that the runs reach recoveries, swaps and mismatches.
+
 ## Composition laws
 
 The combinators of [R7](#r7-scoped-composition-partly-planned) obey these laws, where 0 is the expression that publishes nothing and ends:
@@ -432,9 +457,10 @@ What they mean for NoXerve:
 The tests follow the tiers.
 
 - **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists its law tests; they are in `tests/laws.rs` in the replication, placement and membership crates. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
-- **Runtime primitives also get deterministic simulations** under reordering, duplication, loss, crashes and clock drift. They exist today for membership, `register`, `lease`, `blob` and the fan-out tree (see [replication.md](replication.md#how-it-is-tested)).
+- **Runtime primitives also get deterministic simulations** under reordering, duplication, loss, crashes and clock drift. They exist today for membership, `register`, `lease`, the epoch counter, `blob` and the fan-out tree (see [replication.md](replication.md#how-it-is-tested)).
+- **The epoch counter is model checked.** The `noxerve-check` crate runs three real epoch counter replicas and two clients with Stateright, with lost requests and replies, duplicates, restarts that keep the stored state, and a replica that loses its state and recovers. It checks the counter's laws on the history of every run, that no replica's ballot goes down, that a replica without its state answers nothing, and that a recovered replica holds every completed epoch. Every order of every request is explored for an increment against a read and a compare-and-set against a read (about 50,000 states each), and longer runs of five operations with three faults are explored by random walks (5 million states). A nightly run explores every order for an increment against a read with one fault, and a compare-and-set against an increment (about 5 million states each), and 300 million states of random walks. Two planted bugs are found: an operation that counts an answer whose state a recovery lost, and a replica that answers from nothing after losing its state.
 - **The `lease` runtime primitive is model checked.** The `noxerve-check` crate explores every schedule of the real lease voters and candidates with Stateright, within bounds: 3 voters, 2 candidates and a few ticks of true time, which no member can read. Each member's clock runs fast or slow within the drift that the lease's margin covers. A shared budget of faults is spent on lost, duplicated and delayed messages, late timers, and a voter that crashes and restarts from what it stored. The model checks that no two holders overlap in true time, that tokens grow from tenure to tenure, and that the sink fence never takes an older token after a newer one. Once the faults stop, it also checks that some candidate comes to hold the lease, and that a holder who keeps renewing keeps it. Every change checks a budget of 3 faults (about 1 million states); a nightly run checks 4 (about 6 million).
-- **The `lease` and `register` runtime primitives run together on a seeded simulation bus.** One seed drives real lease voters and candidates and real `register` replicas and clients through loss, duplication, reordering, delays, partitions in one or both directions, paused members, crashes with restarts from stored state, and clocks that drift and take a new rate at every restart. After the fault phase, a majority of the servers heal, and the run must then make progress: a holder within 5 s; no holder stopped by a refusal while its majority grants, and none that runs out of time once the restarted voters answer again; and every register operation complete. Every run checks the lease's safety, measures the share of time the lease is held, and checks the register's history for linearizability. A seed gives the same event log, byte for byte, every time. The bus also checks that no register tag is ever stored with two values. Every change runs 64 fixed seeds and every seed that once failed; a nightly run sweeps 200,000 new seeds.
+- **The `lease`, `register` and epoch counter runtime primitives run together on a seeded simulation bus.** One seed drives real lease voters and candidates and real `register` replicas and clients through loss, duplication, reordering, delays, partitions in one or both directions, paused members, crashes with restarts from stored state, and clocks that drift and take a new rate at every restart. After the fault phase, a majority of the servers heal, and the run must then make progress: a holder within 5 s; no holder stopped by a refusal while its majority grants, and none that runs out of time once the restarted voters answer again; and every register operation complete. Every run checks the lease's safety, measures the share of time the lease is held, and checks the register's history for linearizability. A seed gives the same event log, byte for byte, every time. The bus also checks that no register tag is ever stored with two values. Its clients also read, increment and compare-and-set an epoch counter on the servers, some of which lose their counter state in a crash and recover; every run checks the counter's laws on its history and that every recovery holds every epoch completed before it, and once healed, every counter operation must complete. Every change runs 64 fixed seeds and every seed that once failed; a nightly run sweeps 200,000 new seeds.
 - **Service primitives get refusal tests and simulations** (planned): tests that the SDK and `cargo noxerve pack` refuse code that relies on a law it was not given, and simulations of services under every arrival order of small gathers, duplicated delivery of idempotent calls, a crash at every await point, forced second copies, and deadlines. See [primitives.md](primitives.md#declaring-laws).
 - **The checks are themselves checked** (planned): a combiner declared commutative that is not, and an increment declared idempotent, must each be caught, the first by a law test and the second by a simulation within a fixed number of seeds.
 

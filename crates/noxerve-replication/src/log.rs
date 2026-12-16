@@ -3,8 +3,8 @@
 //!
 //! Each writer appends only to its own log, so writers never contend and an
 //! append never waits for anyone. An [`Entry`] carries its writer, a
-//! sequence number (1, 2, 3... per writer), the writer's hybrid logical
-//! time and opaque payload bytes.
+//! sequence number (1, 2, 3... per writer), the writer's Lamport counter
+//! ([`lamport`](crate::lamport)) and opaque payload bytes.
 //!
 //! Replicas exchange entries in two ways:
 //!
@@ -18,13 +18,13 @@
 //!   above the other's marks.
 //!
 //! A reader [folds](Log::fold) the logs: it takes each writer's entries up
-//! to its high-water mark and merges them by (time, writer, sequence), the
+//! to its high-water mark and merges them by (counter, writer, sequence), the
 //! entry's [`Key`]. The order depends only on the entries, never on the
 //! order they arrived in, so every replica with the same digest yields the
-//! same sequence. A writer's times grow with its sequence numbers, so the
+//! same sequence. A writer's counters grow with its sequence numbers, so the
 //! fold keeps each writer's own order; and an entry appended after its
-//! writer received another entry has a larger time, so the fold also keeps
-//! that order.
+//! writer received another entry has a larger counter, so the fold also
+//! keeps that order. No clock takes part.
 //!
 //! Entries beyond a gap are kept but not folded until the gap is filled, so
 //! a reader never sees a writer's entry without the ones before it.
@@ -56,13 +56,13 @@
 //! 1. The holder of the log's lease runs a [`Compactor`] under its fencing
 //!    token. It asks every replica of the set for an [`Ack`]: the replica's
 //!    marks, the last sequence number it appended itself, and its clock's
-//!    last time, its **floor**. Every entry the replica appends later has a
-//!    time above its floor.
+//!    last counter, its **floor**. Every entry the replica appends later has
+//!    a counter above its floor.
 //! 2. With an ack from every replica, the holder takes, per writer, the
 //!    smallest mark `A` among the acks: every replica holds that writer's
 //!    entries `1..=A`. For a replica whose own appends are all within `A`,
-//!    the bound is its floor; for any other writer, the time of its entry
-//!    `A`, since its later entries have larger times. The cut is the
+//!    the bound is its floor; for any other writer, the counter of its entry
+//!    `A`, since its later entries have larger counters. The cut is the
 //!    smallest bound ([`Compactor::choose`]). So every entry at or below the
 //!    cut, now or later, is already held by every replica.
 //! 3. The holder compacts its own log and sends the [`Cut`] (with the
@@ -71,7 +71,7 @@
 //!
 //! A replica refuses every entry at or below its cut that the snapshot does
 //! not hold, and a writer refuses to append below the cut: on learning a cut
-//! its clock takes in the cut's time, so its next entry lands above it. A
+//! its clock takes in the cut's counter, so its next entry lands above it. A
 //! replica that is behind the cut (it lacks entries the snapshot holds)
 //! catches up from a peer with the snapshot plus the entries after it
 //! ([`LogMessage::Install`]).
@@ -80,15 +80,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
-use crate::hlc::{Clock, Timestamp};
+use crate::lamport::Clock;
 use crate::{Error, Stamp};
 
-/// A position in the fold order: (time, writer, sequence number).
-pub type Key = (Timestamp, WorkerId, u64);
+/// A position in the fold order: (counter, writer, sequence number).
+pub type Key = (u64, WorkerId, u64);
 
-/// The largest key with time `t`: every entry with time `t` or less is at
-/// or below it.
-fn ceiling(t: Timestamp) -> Key {
+/// The largest key with counter `t`: every entry with counter `t` or less is
+/// at or below it.
+fn ceiling(t: u64) -> Key {
     (t, WorkerId::MAX, u64::MAX)
 }
 
@@ -99,8 +99,8 @@ pub struct Entry {
     pub writer: WorkerId,
     /// The entry's position in its writer's log, from 1.
     pub seq: u64,
-    /// The writer's hybrid logical time when it appended the entry.
-    pub time: Timestamp,
+    /// The writer's Lamport counter when it appended the entry.
+    pub counter: u64,
     /// The payload.
     pub payload: Vec<u8>,
 }
@@ -108,14 +108,14 @@ pub struct Entry {
 impl Entry {
     /// The key the fold orders entries by.
     pub fn order(&self) -> Key {
-        (self.time, self.writer, self.seq)
+        (self.counter, self.writer, self.seq)
     }
 
     /// Whether `self` replaces `other`, an entry at the same position. Only
-    /// a writer that reused a sequence number produces two; the larger time,
+    /// a writer that reused a sequence number produces two; the larger counter,
     /// then the larger payload, wins, so merging stays deterministic.
     fn beats(&self, other: &Entry) -> bool {
-        (self.time, &self.payload) > (other.time, &other.payload)
+        (self.counter, &self.payload) > (other.counter, &other.payload)
     }
 }
 
@@ -224,9 +224,9 @@ pub struct Ack {
     pub digest: Digest,
     /// The largest sequence number the replica appended itself.
     pub appended: u64,
-    /// The replica's clock's last time: everything it appends from now on
-    /// has a larger time.
-    pub floor: Timestamp,
+    /// The replica's clock's last counter: everything it appends from now
+    /// on has a larger counter.
+    pub floor: u64,
 }
 
 /// Messages between log replicas. Provisional: the wire format is defined
@@ -471,7 +471,7 @@ impl Log {
     }
 
     /// Every writer's entries above the cut and up to its high-water mark,
-    /// merged by (time, writer, sequence). Replicas with the same digest
+    /// merged by (counter, writer, sequence). Replicas with the same digest
     /// return the same sequence.
     pub fn fold(&self) -> Vec<&Entry> {
         let mut all: Vec<&Entry> = self
@@ -687,8 +687,9 @@ impl Compactor {
     /// Per writer `w`, let `A` be the smallest of the acked marks: every
     /// replica holds `w`'s entries `1..=A`. If `w` is a replica that had
     /// appended nothing above `A` when it acked, its later entries all have
-    /// times above its floor, which bounds the cut. Otherwise its entries
-    /// above `A` have times above that of entry `A`, which bounds the cut.
+    /// counters above its floor, which bounds the cut. Otherwise its entries
+    /// above `A` have counters above that of entry `A`, which bounds the
+    /// cut.
     /// The cut is the smallest bound.
     pub fn choose(&self, log: &Log) -> Option<Key> {
         if !self.missing().is_empty() {
@@ -701,10 +702,7 @@ impl Compactor {
             .chain(self.replicas.iter().copied())
             .chain(log.writers.keys().copied())
             .collect();
-        let mut key = ceiling(Timestamp {
-            physical: u64::MAX,
-            logical: u64::MAX,
-        });
+        let mut key = ceiling(u64::MAX);
         for w in writers {
             let all = self
                 .acks
@@ -717,7 +715,7 @@ impl Compactor {
             }
             let bound = match self.acks.get(&w) {
                 Some(own) if own.appended <= all => ceiling(own.floor),
-                _ => ceiling(log.entry(w, all)?.time),
+                _ => ceiling(log.entry(w, all)?.counter),
             };
             key = key.min(bound);
         }
@@ -770,16 +768,17 @@ impl LogReplica {
         self.log.state(self.fold)
     }
 
-    /// Appends `payload` to this worker's own log at physical time `now`.
+    /// Appends `payload` to this worker's own log, with a counter above
+    /// every counter the replica issued or merged.
     /// Returns the delta to send to the other replicas. Never waits for
     /// anyone. Refuses with [`Error::BelowCut`] an entry that would land at
     /// or below the cut; the clock takes in every cut it learns, so that
     /// does not happen to a replica whose clock survived with its log.
-    pub fn append(&mut self, payload: Vec<u8>, now: u64) -> Result<LogMessage, Error> {
+    pub fn append(&mut self, payload: Vec<u8>) -> Result<LogMessage, Error> {
         let entry = Entry {
             writer: self.id,
             seq: self.log.last(self.id) + 1,
-            time: self.clock.tick(now),
+            counter: self.clock.tick(),
             payload,
         };
         if !self.log.insert(&entry) {
@@ -829,12 +828,12 @@ impl LogReplica {
         Ok(Some(LogMessage::Cut(cut)))
     }
 
-    /// Merges entries from elsewhere, and takes their times into the
+    /// Merges entries from elsewhere, and takes their counters into the
     /// clock. Returns the entries that strictly changed the log (see
     /// [`Log::merge`]): what is worth passing on.
     pub fn merge(&mut self, entries: &[Entry]) -> Vec<Entry> {
         for e in entries.iter().filter(|e| e.seq != 0) {
-            self.clock.observe(e.time);
+            self.clock.observe(e.counter);
         }
         self.log.merge(entries)
     }
@@ -945,9 +944,9 @@ impl LogReplica {
                 (!entries.is_empty()).then_some(LogMessage::Delta(entries))
             }),
             LogMessage::Install { snapshot, entries } => {
-                let time = snapshot.cut.key.0;
+                let counter = snapshot.cut.key.0;
                 if self.log.install(snapshot).is_ok() {
-                    self.clock.observe(time);
+                    self.clock.observe(counter);
                 }
                 self.merge(&entries);
                 None
@@ -987,8 +986,8 @@ mod tests {
         log.fold().iter().map(|e| (e.writer, e.seq)).collect()
     }
 
-    fn delta(r: &mut LogReplica, payload: &[u8], now: u64) -> LogMessage {
-        r.append(payload.to_vec(), now).expect("append")
+    fn delta(r: &mut LogReplica, payload: &[u8]) -> LogMessage {
+        r.append(payload.to_vec()).expect("append")
     }
 
     /// Exchanges digests between every pair until nothing changes.
@@ -1038,26 +1037,26 @@ mod tests {
     fn writers_append_to_their_own_logs() {
         let mut a = replica(1);
         let mut b = replica(2);
-        let LogMessage::Delta(da) = delta(&mut a, b"a1", 10) else {
+        let LogMessage::Delta(da) = delta(&mut a, b"a1") else {
             panic!()
         };
-        let LogMessage::Delta(db) = delta(&mut b, b"b1", 10) else {
+        let LogMessage::Delta(db) = delta(&mut b, b"b1") else {
             panic!()
         };
         assert_eq!((da[0].writer, da[0].seq), (1, 1));
         assert_eq!((db[0].writer, db[0].seq), (2, 1));
-        delta(&mut a, b"a2", 11);
+        delta(&mut a, b"a2");
         assert_eq!(a.log().mark(1), 2);
         assert_eq!(a.log().mark(2), 0);
     }
 
     #[test]
-    fn fold_orders_by_time_writer_and_sequence() {
+    fn fold_orders_by_counter_writer_and_sequence() {
         let mut a = replica(1);
         let mut b = replica(2);
-        let d1 = delta(&mut a, b"x", 5);
-        let d2 = delta(&mut b, b"y", 5);
-        let d3 = delta(&mut b, b"z", 3); // clock behind: still after y
+        let d1 = delta(&mut a, b"x");
+        let d2 = delta(&mut b, b"y");
+        let d3 = delta(&mut b, b"z");
         for d in [d2.clone(), d3.clone()] {
             assert_eq!(a.handle(d), None);
         }
@@ -1070,19 +1069,26 @@ mod tests {
     fn an_append_after_reading_sorts_after_what_was_read() {
         let mut a = replica(1);
         let mut b = replica(2);
-        let d = delta(&mut a, b"first", 1_000);
+        for _ in 0..9 {
+            delta(&mut a, b"earlier");
+        }
+        let d = delta(&mut a, b"first");
         b.handle(d);
-        // b's physical clock is far behind, but it has seen a's entry.
-        delta(&mut b, b"reply", 1);
-        assert_eq!(payloads(b.log()), vec![(1, 1), (2, 1)]);
+        // b has appended nothing, but it has seen a's entry. Its first
+        // entry sorts after it, though a's earlier entries never came.
+        let LogMessage::Delta(reply) = delta(&mut b, b"reply") else {
+            panic!()
+        };
+        assert_eq!(reply[0].counter, 11);
+        assert_eq!(b.log().len(), 2);
     }
 
     #[test]
     fn a_gap_is_pulled_and_hides_later_entries() {
         let mut a = replica(1);
         let mut b = replica(2);
-        let first = delta(&mut a, b"1", 1);
-        let second = delta(&mut a, b"2", 2);
+        let first = delta(&mut a, b"1");
+        let second = delta(&mut a, b"2");
         drop(first); // lost
         let pull = b.handle(second).expect("a pull for the gap");
         assert_eq!(
@@ -1104,8 +1110,8 @@ mod tests {
     fn anti_entropy_exchanges_both_ways() {
         let mut a = replica(1);
         let mut b = replica(2);
-        delta(&mut a, b"a", 1);
-        delta(&mut b, b"b", 2);
+        delta(&mut a, b"a");
+        delta(&mut b, b"b");
         let repair = b.handle(a.sync()).expect("b has what a lacks");
         let back = a.handle(repair).expect("a has what b lacks");
         assert_eq!(b.handle(back), None);
@@ -1118,7 +1124,7 @@ mod tests {
     fn duplicates_change_nothing() {
         let mut a = replica(1);
         let mut b = replica(2);
-        let d = delta(&mut a, b"once", 1);
+        let d = delta(&mut a, b"once");
         b.handle(d.clone());
         let before = b.log().clone();
         b.handle(d);
@@ -1127,7 +1133,7 @@ mod tests {
         let zero = Entry {
             writer: 1,
             seq: 0,
-            time: Timestamp::default(),
+            counter: 0,
             payload: vec![],
         };
         assert!(!log.insert(&zero), "sequence 0 is not valid");
@@ -1136,8 +1142,8 @@ mod tests {
     #[test]
     fn compaction_keeps_the_state_and_frees_entries() {
         let mut rs: Vec<LogReplica> = (1..=3).map(replica).collect();
-        for (i, now) in [(0, 10), (1, 11), (2, 12), (0, 13), (1, 14)] {
-            delta(&mut rs[i], b"x", now);
+        for i in [0, 1, 2, 0, 1] {
+            delta(&mut rs[i], b"x");
         }
         settle(&mut rs);
         let before = rs[0].state();
@@ -1155,7 +1161,7 @@ mod tests {
         }
         // Appends go on above the cut, and anything at or below it is
         // refused.
-        let d = delta(&mut rs[2], b"after", 1);
+        let d = delta(&mut rs[2], b"after");
         let LogMessage::Delta(ref e) = d else {
             panic!()
         };
@@ -1163,7 +1169,7 @@ mod tests {
         assert!(e[0].order() > cut.key);
         let mut late = e[0].clone();
         late.seq = 3;
-        late.time = cut.key.0;
+        late.counter = cut.key.0;
         assert!(!rs[0].log.insert(&late), "below the cut");
         rs[0].handle(d);
         assert_eq!(rs[0].log().len(), 1);
@@ -1174,12 +1180,12 @@ mod tests {
     #[test]
     fn an_entry_not_everywhere_holds_the_cut_back() {
         let mut rs: Vec<LogReplica> = (1..=3).map(replica).collect();
-        let d1 = delta(&mut rs[0], b"a", 10);
+        let d1 = delta(&mut rs[0], b"a");
         rs[1].handle(d1.clone());
         rs[2].handle(d1);
-        // Writer 3's entry has an early time but reaches nobody.
-        let lost = delta(&mut rs[2], b"early", 11);
-        let d2 = delta(&mut rs[1], b"b", 50);
+        // Writer 3's entry reaches nobody.
+        let lost = delta(&mut rs[2], b"early");
+        let d2 = delta(&mut rs[1], b"b");
         rs[0].handle(d2.clone());
         rs[2].handle(d2);
         assert_eq!(compact(&mut rs, 0, token(1)), None, "writer 3 blocks it");
@@ -1196,17 +1202,17 @@ mod tests {
     #[test]
     fn the_cut_stays_below_entries_not_everywhere() {
         let mut rs: Vec<LogReplica> = (1..=3).map(replica).collect();
-        for (i, now) in [(0, 10), (1, 20), (2, 30)] {
-            delta(&mut rs[i], b"x", now);
+        for i in 0..3 {
+            delta(&mut rs[i], b"x");
+            settle(&mut rs);
         }
-        settle(&mut rs);
         // Writer 1 appends twice more; only its own replica has them.
-        delta(&mut rs[0], b"y", 40);
-        delta(&mut rs[0], b"z", 50);
+        delta(&mut rs[0], b"y");
+        delta(&mut rs[0], b"z");
         let Some(LogMessage::Cut(cut)) = compact(&mut rs, 0, token(1)) else {
             panic!("a cut")
         };
-        assert_eq!(cut.key.0.physical, 10, "bounded by writer 1's entry 1");
+        assert_eq!(cut.key.0, 1, "bounded by writer 1's entry 1");
         assert_eq!(cut.marks, BTreeMap::from([(1, 1)]));
         settle(&mut rs);
         let full = rs[0].state();
@@ -1216,13 +1222,15 @@ mod tests {
     }
 
     #[test]
-    fn a_writer_with_a_slow_clock_appends_above_the_cut() {
+    fn a_writer_that_appended_nothing_appends_above_the_cut() {
         let mut rs: Vec<LogReplica> = (1..=2).map(replica).collect();
-        delta(&mut rs[0], b"x", 1_000_000);
+        for _ in 0..50 {
+            delta(&mut rs[0], b"x");
+        }
         settle(&mut rs);
         compact(&mut rs, 0, token(1)).expect("a cut");
         let key = rs[1].log().cut().unwrap().key;
-        let LogMessage::Delta(e) = delta(&mut rs[1], b"y", 5) else {
+        let LogMessage::Delta(e) = delta(&mut rs[1], b"y") else {
             panic!()
         };
         assert!(e[0].order() > key);
@@ -1232,11 +1240,11 @@ mod tests {
     fn a_replica_behind_the_cut_installs_the_snapshot() {
         let mut rs: Vec<LogReplica> = (1..=3).map(replica).collect();
         for i in 0..9 {
-            delta(&mut rs[i % 3], &[i as u8], 10 + i as u64);
+            delta(&mut rs[i % 3], &[i as u8]);
         }
         settle(&mut rs);
         compact(&mut rs, 2, token(1)).expect("a cut");
-        delta(&mut rs[0], b"after", 100);
+        delta(&mut rs[0], b"after");
         // A new replica outside the set, holding nothing.
         let mut fresh = replica(9);
         let Some(LogMessage::Install { snapshot, entries }) = rs[0].handle(fresh.sync()) else {
@@ -1260,7 +1268,7 @@ mod tests {
     #[test]
     fn a_corrupt_snapshot_is_refused() {
         let mut rs: Vec<LogReplica> = (1..=2).map(replica).collect();
-        delta(&mut rs[0], b"x", 1);
+        delta(&mut rs[0], b"x");
         settle(&mut rs);
         compact(&mut rs, 0, token(1)).expect("a cut");
         let mut snapshot = rs[0].log().snapshot().unwrap().clone();
@@ -1273,8 +1281,8 @@ mod tests {
     #[test]
     fn a_replica_whose_fold_disagrees_takes_the_snapshot() {
         let mut rs = vec![replica(1), LogReplica::new(2, other)];
-        delta(&mut rs[0], b"x", 1);
-        delta(&mut rs[1], b"y", 2);
+        delta(&mut rs[0], b"x");
+        delta(&mut rs[1], b"y");
         settle(&mut rs);
         let ids = [1, 2];
         let mut c = Compactor::new(ids, token(1)).unwrap();
@@ -1295,7 +1303,7 @@ mod tests {
     #[test]
     fn an_older_token_is_fenced() {
         let mut rs: Vec<LogReplica> = (1..=2).map(replica).collect();
-        delta(&mut rs[0], b"x", 1);
+        delta(&mut rs[0], b"x");
         settle(&mut rs);
         // Replica 2 has answered a newer holder.
         assert!(rs[1].handle(LogMessage::Query(token(5))).is_some());
@@ -1327,7 +1335,7 @@ mod tests {
 
     #[derive(Clone, Debug)]
     enum Step {
-        Append { writer: usize, now: u64 },
+        Append { writer: usize },
         Deliver { pick: usize, duplicate: bool },
         Drop { pick: usize },
         Sync { from: usize, to: usize },
@@ -1338,7 +1346,7 @@ mod tests {
 
     fn step(replicas: usize) -> impl Strategy<Value = Step> {
         prop_oneof![
-            3 => (0..replicas, 0u64..50).prop_map(|(writer, now)| Step::Append { writer, now }),
+            3 => (0..replicas).prop_map(|writer| Step::Append { writer }),
             12 => (any::<usize>(), any::<bool>())
                 .prop_map(|(pick, duplicate)| Step::Deliver { pick, duplicate }),
             1 => any::<usize>().prop_map(|pick| Step::Drop { pick }),
@@ -1397,9 +1405,9 @@ mod tests {
         let mut appended = 0;
         for s in steps {
             match *s {
-                Step::Append { writer, now } => {
+                Step::Append { writer } => {
                     appended += 1;
-                    let d = rs[writer].append(vec![appended as u8], now).unwrap();
+                    let d = rs[writer].append(vec![appended as u8]).unwrap();
                     let LogMessage::Delta(ref e) = d else {
                         unreachable!()
                     };
@@ -1512,7 +1520,7 @@ mod tests {
             let steps: Vec<Step> = steps
                 .into_iter()
                 .map(|s| match s {
-                    Step::Append { writer, now } => Step::Append { writer: writer % n, now },
+                    Step::Append { writer } => Step::Append { writer: writer % n },
                     Step::Sync { from, to } => Step::Sync { from: from % (n + 1), to: to % (n + 1) },
                     Step::Query { holder } => Step::Query { holder: holder % n },
                     Step::Compact { holder } => Step::Compact { holder: holder % n },
@@ -1551,10 +1559,7 @@ mod tests {
         let mut steps = Vec::new();
         for round in 0..20u64 {
             for w in 0..3 {
-                steps.push(Step::Append {
-                    writer: w,
-                    now: round * 10 + w as u64,
-                });
+                steps.push(Step::Append { writer: w });
             }
             for pick in 0..12 {
                 steps.push(Step::Deliver {

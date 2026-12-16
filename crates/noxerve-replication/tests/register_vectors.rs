@@ -16,26 +16,34 @@ fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/register.json")
 }
 
-/// A tag of writer `writer`'s first operation in its boot 1.
+/// A tag of writer `writer`'s first operation in its incarnation 1.
 fn tag(epoch: u64, sequence: u64, writer: u64) -> Tag {
     full_tag(epoch, sequence, writer, 1, 1)
 }
 
-fn full_tag(epoch: u64, sequence: u64, writer: u64, boot: u64, op: u64) -> Tag {
+fn full_tag(epoch: u64, sequence: u64, writer: u64, incarnation: u64, op: u64) -> Tag {
     Tag {
         stamp: Stamp { epoch, sequence },
         writer,
-        boot,
+        incarnation,
         op,
     }
 }
 
 fn tag_json(t: Tag) -> Json {
-    json!([t.stamp.epoch, t.stamp.sequence, t.writer, t.boot, t.op])
+    json!([
+        t.stamp.epoch,
+        t.stamp.sequence,
+        t.writer,
+        t.incarnation,
+        t.op
+    ])
 }
 
 fn tag_of(j: &Json) -> Tag {
-    let a = j.as_array().expect("[epoch, sequence, writer, boot, op]");
+    let a = j
+        .as_array()
+        .expect("[epoch, sequence, writer, incarnation, op]");
     let n = |i: usize| a[i].as_u64().unwrap();
     full_tag(n(0), n(1), n(2), n(3), n(4))
 }
@@ -167,7 +175,7 @@ fn cases() -> Vec<(&'static str, Vec<Request<Vec<u8>>>)> {
             ],
         ),
         (
-            "equal stamps of one writer are ordered by boot, then by operation",
+            "equal stamps of one writer are ordered by incarnation, then by operation",
             vec![
                 s(1, full_tag(1, 1, 10, 7, 1), Some(b"a")),
                 s(1, full_tag(1, 1, 10, 3, 9), Some(b"b")),
@@ -219,7 +227,7 @@ fn generate_vectors() {
         .map(|(name, requests)| json!({ "name": name, "steps": run(&requests) }))
         .collect();
     let vectors = json!({
-        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica, and lists the reply to each. A tag or ballot is [epoch, sequence, writer, boot, op]; a value is hex bytes, or null for a register never written. Request ids are left out: a reply carries its request's.",
+        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica, and lists the reply to each. A tag or ballot is [epoch, sequence, writer, incarnation, op]; a value is hex bytes, or null for a register never written. Request ids are left out: a reply carries its request's.",
         "replica": replica,
     });
     let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";

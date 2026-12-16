@@ -72,6 +72,15 @@ That is, the first 8 bytes of the peer ID read as a big-endian unsigned integer,
 
 A worker MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any deployment size.
 
+### 2.5 Incarnation
+
+An **incarnation** names one start of a worker's process: an unsigned 64-bit integer that differs from every incarnation an earlier start of the same worker id used. A worker takes its incarnation when it starts, before it sends anything:
+
+- With a data directory, it reads the last incarnation it stored there (0 if none), adds one, and stores the result on stable storage, synced, before it uses it. The reference implementation keeps it as decimal text in the file `incarnation`, and refuses to start if the file is damaged or the counter would overflow.
+- Without one, it takes 64 bits from a cryptographically secure random source.
+
+Incarnations from a data directory grow from start to start; random ones are only distinct with overwhelming probability. Incarnations keep the tags, request ids and lease rounds of one start apart from those of every other start (sections 7.5, 7.6, 7.8, 9.5), with no clock. They are not membership incarnations (section 9.2), which a member raises to refute a suspicion.
+
 ## 3. Frames
 
 A link carries **frames**: byte strings delivered whole, in order, or not at all. Their content is defined in section 9; this section defines only how frames travel on links that carry a byte stream (both links in section 4).
@@ -554,7 +563,7 @@ This section and the next are provisional. They fix the fields of the messages a
 
 A **lease** is held by a majority of a fixed set of `n` **voters**; `q = floor(n / 2) + 1`. The members that may hold it are **candidates**. A lease has four parameters, in the unit of the clocks below: `lease`, `margin`, `step` and `renew_every`, with `0 < margin < lease` and `0 < renew_every < lease - margin`.
 
-**Clocks.** Every member reads a monotonic clock. A reading is a pair `(boot, at)`: `boot` identifies the lifetime of the process (it changes at every restart) and `at` is the clock's value. Readings with different `boot` values MUST NOT be compared. Clocks are not synchronized; the lease is safe if every clock's rate is within `±ρ` of real time, where
+**Clocks.** Every member reads a monotonic clock. A reading is a pair `(boot, at)`: `boot` is the member's incarnation (section 2.5), which changes at every restart, and `at` is the clock's value. Readings with different `boot` values MUST NOT be compared. Clocks are not synchronized; the lease is safe if every clock's rate is within `±ρ` of real time, where
 
 ```text
 ρ <= margin / (2 * lease - margin)
@@ -562,7 +571,7 @@ A **lease** is held by a majority of a fixed set of `n` **voters**; `q = floor(n
 
 **Tokens.** A fencing token is a stamp (section 7.1). A candidate makes a new token from `h`, the largest stamp it has seen in replies, and the epoch `e` of its view: `(max(e, h.epoch), h.sequence + 1)`.
 
-**Rounds.** Requests and replies carry a round `(boot, seq)`: the candidate's boot and a counter of its rounds within that boot.
+**Rounds.** Requests and replies carry a round `(incarnation, seq)`: the candidate's incarnation (section 2.5) and a counter of its rounds within that incarnation, which every candidate of one start numbers on from the last.
 
 **Messages.** From a candidate to a voter:
 
@@ -620,7 +629,7 @@ Between candidates:
 
 A **log** is one append-only log per writer, replicated without coordination.
 
-**Entries.** An entry is `(writer, seq, time, payload)`: the writer's member identifier, a sequence number starting at 1, the writer's hybrid logical timestamp `(physical, logical)` (two unsigned 64-bit integers, ordered lexicographically) and opaque bytes. A writer appends only to its own log, with `seq` one more than the largest it has used and a timestamp larger than every timestamp it has issued or received. A writer MUST NOT use a sequence number twice.
+**Entries.** An entry is `(writer, seq, counter, payload)`: the writer's member identifier, a sequence number starting at 1, the writer's Lamport counter (an unsigned 64-bit integer) and opaque bytes. A writer appends only to its own log, with `seq` one more than the largest it has used and a counter larger than every counter it has issued or received. No wall clock enters an entry. A writer MUST NOT use a sequence number twice.
 
 **Marks.** A replica's **high-water mark** for a writer is the largest `m` such that it holds every entry `1..=m` of that writer, or 0. Its **digest** is the list of its non-zero marks, one per writer.
 
@@ -635,11 +644,11 @@ A **log** is one append-only log per writer, replicated without coordination.
 
 A `pull` names, for each such writer, the first gap: from `mark + 1` to one less than the smallest sequence number held above the mark.
 
-**Merging.** A replica stores each entry it receives, unless it already holds the same `(writer, seq)`. Of two different entries at the same position, it keeps the one with the larger `(time, payload)`, payloads compared as byte strings. On every entry it receives, its clock takes in the entry's time. Entries with `seq = 0` MUST be ignored.
+**Merging.** A replica stores each entry it receives, unless it already holds the same `(writer, seq)`. Of two different entries at the same position, it keeps the one with the larger `(counter, payload)`, payloads compared as byte strings. On every entry it receives, its clock takes in the entry's counter: it becomes the larger of the two. Entries with `seq = 0` MUST be ignored.
 
-**Fold.** Readers fold, for each writer, the entries `1..=mark`, sorted by `(time, writer, seq)`, smallest first. Replicas with the same digest MUST produce the same sequence.
+**Fold.** Readers fold, for each writer, the entries `1..=mark`, sorted by `(counter, writer, seq)`, smallest first. Replicas with the same digest MUST produce the same sequence.
 
-**Compaction.** A replica MAY replace the entries at or below a **cut** with a **snapshot**. Keys `(time, writer, seq)` are ordered as in the fold. A cut is `(token, key, marks, hash)`: the fencing token (section 7.5) of the holder of the log's lease, a key, per writer the largest `seq` the snapshot holds (writers with none left out), and the BLAKE3 hash of the snapshot's state. The snapshot holds exactly the entries whose key is at most the cut's key. Its state is the result of a fold function, supplied by the service and the same on every replica, applied in fold order to those entries, starting from the empty byte string; for a later cut, it starts from the previous snapshot's state and takes the entries between the two cuts. A snapshot is `(cut, state)`. A replica's high-water mark for a writer counts the entries in its snapshot.
+**Compaction.** A replica MAY replace the entries at or below a **cut** with a **snapshot**. Keys `(counter, writer, seq)` are ordered as in the fold. A cut is `(token, key, marks, hash)`: the fencing token (section 7.5) of the holder of the log's lease, a key, per writer the largest `seq` the snapshot holds (writers with none left out), and the BLAKE3 hash of the snapshot's state. The snapshot holds exactly the entries whose key is at most the cut's key. Its state is the result of a fold function, supplied by the service and the same on every replica, applied in fold order to those entries, starting from the empty byte string; for a later cut, it starts from the previous snapshot's state and takes the entries between the two cuts. A snapshot is `(cut, state)`. A replica's high-water mark for a writer counts the entries in its snapshot.
 
 Compaction adds these messages:
 
@@ -651,13 +660,13 @@ Compaction adds these messages:
 | `fetch` | marks, cut key (optional) | `install` |
 | `install` | snapshot, entries | none |
 
-`appended` is the largest `seq` the replica appended itself; `floor` is the largest timestamp its clock has issued or received. A digest also carries the key of the sender's cut, if any, and a `repair` carries the answerer's cut if it is newer than the asker's.
+`appended` is the largest `seq` the replica appended itself; `floor` is the largest counter its clock has issued or received. A digest also carries the key of the sender's cut, if any, and a `repair` carries the answerer's cut if it is newer than the asker's.
 
-The holder chooses a cut only with an `ack` under its token from every replica of the set. For each writer `w` that appears in the acks or in the holder's log, and each replica, let `A` be the smallest of the acked marks for `w`. The bound of `w` is `(floor, M, M)` from `w`'s own ack if `w` is a replica and that ack's `appended <= A`; otherwise it is `(t, M, M)`, where `t` is the time of `w`'s entry `A`, and there is no cut if `A = 0` or the holder does not hold that entry. `M` is `2^64 - 1`. There is no cut either if the holder's own mark for some writer is below `A`. The cut's key is the smallest bound, and MUST be larger than the key of the holder's current cut. Its marks are, per writer, the largest `seq` whose key is at most the cut's key. The holder applies the cut to its own log and sends `cut` to the other replicas.
+The holder chooses a cut only with an `ack` under its token from every replica of the set. For each writer `w` that appears in the acks or in the holder's log, and each replica, let `A` be the smallest of the acked marks for `w`. The bound of `w` is `(floor, M, M)` from `w`'s own ack if `w` is a replica and that ack's `appended <= A`; otherwise it is `(t, M, M)`, where `t` is the counter of `w`'s entry `A`, and there is no cut if `A = 0` or the holder does not hold that entry. `M` is `2^64 - 1`. There is no cut either if the holder's own mark for some writer is below `A`. The cut's key is the smallest bound, and MUST be larger than the key of the holder's current cut. Its marks are, per writer, the largest `seq` whose key is at most the cut's key. The holder applies the cut to its own log and sends `cut` to the other replicas.
 
 A replica MUST ignore a `cut` whose token is older than the newest token it has seen, or whose key is not larger than its own cut's. Otherwise it applies the cut if it holds every entry `1..=marks[w]` of every writer, the entries it holds up to those marks have keys at or below the cut's key, the next entry it holds of each writer has a larger key, and folding the entries gives the cut's hash. Otherwise it MUST NOT change its log, and answers `fetch`. A replica that receives `install` MUST check the snapshot's state against the cut's hash, and installs a snapshot whose cut is newer than its own: it drops the entries up to the cut's marks, and raises its marks to at least them.
 
-Once a replica has a cut, it MUST ignore every entry with `seq <= marks[writer]`, and every entry whose key is at or below the cut's key. On applying or installing a cut, its clock MUST take in the cut's time. A writer MUST NOT append an entry whose key is at or below its cut's key. A replica answers a `digest` with `install` (its snapshot and the entries above the asker's marks), instead of `repair`, if the asker's mark for some writer is below the cut's; it does the same for the answerer's marks in a `repair`. A `pull` is answered only with entries held, never from a snapshot.
+Once a replica has a cut, it MUST ignore every entry with `seq <= marks[writer]`, and every entry whose key is at or below the cut's key. On applying or installing a cut, its clock MUST take in the cut's counter. A writer MUST NOT append an entry whose key is at or below its cut's key. A replica answers a `digest` with `install` (its snapshot and the entries above the asker's marks), instead of `repair`, if the asker's mark for some writer is below the cut's; it does the same for the answerer's marks in a `repair`. A `pull` is answered only with entries held, never from a snapshot.
 
 ### 7.7 Blobs (version 0, provisional)
 
@@ -696,6 +705,48 @@ A holder is an opaque byte string, naming whatever references the blob; sources 
 **Pieces.** An item is sent as `item` messages of at most 65536 bytes each, in order and on one link: the first has offset 0, each next one starts where the one before ended, and every one carries the item's whole `size`. A receiver takes the pieces of an item only from the source it asked for it, and only up to a size of 16 MiB; it puts them together, checks the whole item as above, and drops the pieces of an item that does not continue where it left off. The deadline of a `get` is the time the asker waits for the first piece: a source MUST NOT start sending an item after it.
 
 The reference implementation uses a timeout of 2 s, back-offs from 250 ms to 30 s, 5 s before asking a source again for an item, 16 requests in flight and 4 per source, and a grace period of 10 minutes.
+
+### 7.8 Epochs (version 0, provisional)
+
+An **epoch counter** is a monotone counter kept by a replica set with read quorum `r` and write quorum `w`, `r + w > n` and `2w > n` (section 7.4); the runtime library uses majorities. Its values are **epochs** `(number, maker, incarnation)`: three unsigned 64-bit integers, ordered lexicographically, where `maker` is the worker id of the worker that made the epoch and `incarnation` that worker's incarnation (section 2.5). The zero epoch `(0, 0, 0)` is the value of a counter never incremented. An epoch fences: a sink that has taken an epoch refuses every smaller one, with no clock.
+
+Every change of the counter's value is a round of single-value Paxos whose ballot is an epoch: a round prepares its ballot on a read quorum, then stores a value under it on a write quorum. The **value** of the counter is the epoch accepted under the largest ballot.
+
+**Replica state.** A replica keeps `epoch`, the epoch it accepted last; `accepted`, the ballot it accepted `epoch` under; `promised`, the largest ballot it promised, never below `accepted`; and `recovered`, for each replica that recovered from it, the latest incarnation it recovered in. All start empty or at zero. A replica MUST store a change to them on stable storage before the reply that follows from it leaves.
+
+**Requests.** Each carries an `id` as register requests do (section 9.5): the sender's incarnation, an operation number unique within it, and an attempt.
+
+| Request | Fields | Answer |
+|---|---|---|
+| `query` | `id` | `query` with `epoch`, `accepted` and `promised` |
+| `recover` | `id`, whose incarnation is the recovering replica's | the replica first sets `recovered[sender]` to at least that incarnation, then answers as `query` |
+| `prepare` | `id`, `ballot` | if `ballot` is above `promised`: sets `promised = ballot` and answers `promise` with `epoch` and `accepted`; otherwise `rejected` with `promised` |
+| `store` | `id`, `epoch`, `ballot` | if `ballot` is below `promised`: `rejected` with `promised`; otherwise sets `promised` and `accepted` to `ballot` and `epoch` to the request's `epoch`, and answers `stored` |
+
+Every reply carries the request's `id`, the replica's incarnation and its `recovered` list. A replica that lost its state answers every request with `recovering` until it has recovered (below).
+
+**Operations.** A client counts at most one answer per replica in each phase, and drops an answer from a replica whose incarnation is below one that a reply of the same operation names for that replica in `recovered`: the state behind that answer may be lost. Answers `recovering` count as none.
+
+In each phase below, `f` is the `epoch` of the answer with the largest `accepted`, and `a` that `accepted`.
+
+- **Read**: `query` a read quorum. If a write quorum reported `a`, return `f`; otherwise `store` `f` under ballot `a` on a write quorum, then return `f`. If that store is `rejected`, the read goes on as a round: `prepare` a ballot above everything seen, then `store` the `f` of the promises under it unless a write quorum reported its `a`, and return it.
+- **Increment**: `query` a read quorum; let `n` be the largest `number` among the `accepted` and `promised` reported. `prepare` the ballot `e = (n + 1, me, my incarnation)` on a read quorum, then `store` `e` under `e` on a write quorum, and return `e`. A store under a ballot that no read quorum promised could pass a round of a smaller ballot that runs at the same time, so an increment always prepares.
+- **Compare-and-set** from `expected`: `prepare` a ballot `b` above everything seen (at first `expected` with the number raised by one, maker and incarnation the client's) on a read quorum. If `f = expected`, `store` `b` under `b` on a write quorum and return **swapped** `b`. If `f` is an epoch the operation stored as its own in an earlier round, it took: write it back under `b` unless a write quorum reported it, and return **swapped** `f`. Otherwise, if the operation stored no epoch of its own yet, write `f` back under `b` unless a write quorum reported it, and return **mismatch** `f`; if it did, return **conflict**: it may or may not take effect, also later.
+
+An increment whose promises show an epoch it stored as its own in an earlier round returns that epoch, after writing it back under its ballot unless a write quorum reported it. A phase that gets `rejected` starts the operation over, in a new attempt, as a round with a ballot above everything it has seen. A client MUST run at most one increment or compare-and-set of a counter at a time; reads may run alongside. Since its next one reads its last one, an epoch it makes is never made twice.
+
+**Recovery.** A replica that restarts with its stored state goes on at once. A replica that lost its state takes a new incarnation and answers `recovering` until it has sent `recover` to the other replicas and received `query` answers from `n + 1 - min(r, w)` of them, other than replicas that answered `recovering`; with majorities, that is a majority of the whole set. It then takes the `epoch` and `accepted` of the answer with the largest `accepted`, the largest `promised` and, per replica, the largest `recovered` incarnation among the answers, stores them, and answers again.
+
+**Laws.** With fewer than `min(r, w)` replicas without their state at once:
+
+1. a replica's `accepted` and `promised` never decrease, restarts included, and neither does the counter's value;
+2. no two completed increments return the same epoch;
+3. an increment that completes before another starts returns a smaller epoch, with a smaller number;
+4. a read that starts after an increment completed returns that epoch or a larger one;
+5. only a side of a partition that holds a quorum completes an increment or a read;
+6. a replica that lost its state answers nothing but `recovering` until it holds every epoch completed before its recovery started.
+
+The vectors in `spec/vectors/epoch.json` give the order of epochs and a replica's answers. Section 9.5 gives the encoding of the messages, and how registers use one counter per key.
 
 ## 8. Packages
 
@@ -927,7 +978,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Kind | Fields | Sent by |
 |---|---|---|
-| `hello` | `version`, `service`, `digest`, `listen`, `credential`, `detail` | each side, as its first frame |
+| `hello` | `version`, `service`, `digest`, `listen`, `credential`, `detail`, `incarnation` | each side, as its first frame |
 | `join` | `id` (section 9.7) | a newcomer, to the member it contacts |
 | `admitted` | `id`, `worker`, `epoch`, `members`, `seed` (section 9.7) | the member, admitting the newcomer |
 | `refused` | `id`, `reason`, `message` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
@@ -958,6 +1009,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `listen` | text, optional | the sender's member address: the link address (section 4.1) at which other workers reach it; absent for a client |
 | `credential` | byte string, optional | what the sender presents for admission (section 9.7), such as an admission credential (section 14.8); absent means empty |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
+| `incarnation` | unsigned integer, optional | the sending worker's incarnation (section 2.5); absent for a client |
 
 On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `lease` and `blob` frames from a peer that is not a member, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
@@ -1113,14 +1165,16 @@ k = min([workers] replicas, number of members in the view)
 | `{"watch-close": {...}}` | `id` | none |
 | `{"register-request": {...}}` | `key`, `request` | `register-reply`, or nothing (below) |
 | `{"register-reply": {...}}` | `key`, `reply` | none |
+| `{"epoch-request": {...}}` | `key`, `request` | `epoch-reply`, or nothing (below) |
+| `{"epoch-reply": {...}}` | `key`, `reply` | none |
 
 Answers go back over the link the message came in on.
 
-**Map.** An entry is a map of `key` (bytes), `physical` and `logical` (the hybrid logical time of the write; `physical` in milliseconds since the Unix epoch), `writer` (a worker id) and `value` (bytes, or null for a tombstone). Merging follows [replication.md](replication.md#map-coordination-free): the entry with the larger tag (`physical`, `logical`, `writer`) wins. A digest is 1024 bytes: 64 buckets of 16 bytes, each the big-endian encoding of a 128-bit value. A key's bucket is the first byte of `BLAKE3-derive-key("noxerve 2026 map bucket", key)` modulo 64, and a bucket's value is the XOR of the hashes of its entries, where an entry's hash is the first 16 bytes, big-endian, of
+**Map.** An entry is a map of `key` (bytes), `counter` (the writer's Lamport counter when it wrote), `writer` (a worker id), `incarnation` (the writer's incarnation, section 2.5) and `value` (bytes, or null for a tombstone). Merging follows [replication.md](replication.md#map-coordination-free): the entry with the larger tag (`counter`, `writer`, `incarnation`) wins. A worker's counter starts at 0 at every start, rises by one at each of its writes, and takes in the counter of every entry it merges: it becomes the larger of the two. So a write made after a worker merged another write of the same key wins over it, and no wall clock decides anything. A digest is 1024 bytes: 64 buckets of 16 bytes, each the big-endian encoding of a 128-bit value. A key's bucket is the first byte of `BLAKE3-derive-key("noxerve 2026 map bucket", key)` modulo 64, and a bucket's value is the XOR of the hashes of its entries, where an entry's hash is the first 16 bytes, big-endian, of
 
 ```text
 BLAKE3-derive-key("noxerve 2026 map entry",
-    u64be(len(key)) || key || u64be(physical) || u64be(logical) || u64be(writer) ||
+    u64be(len(key)) || key || u64be(counter) || u64be(writer) || u64be(incarnation) ||
     (0x00 for a tombstone, or 0x01 || u64be(len(value)) || value))
 ```
 
@@ -1134,18 +1188,18 @@ The watcher's worker chooses the serving worker by placing `prefix` as a key of 
 
 | Message | Fields |
 |---|---|
-| request `{"query": {...}}` | `id` (`boot`, `op`, `attempt`), `epoch` |
+| request `{"query": {...}}` | `id` (`incarnation`, `op`, `attempt`), `epoch` |
 | request `{"prepare": {...}}` | `id`, `epoch`, `ballot`: a tag |
-| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `boot`, `op`), `value` (bytes or null) |
+| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `incarnation`, `op`), `value` (bytes or null) |
 | reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is all zeros |
 | reply `{"promise": {...}}` | `id`, `tag`, `value` |
 | reply `{"rejected": {...}}` | `id`, `above`: a tag |
 | reply `{"stored": {...}}` | `id` |
 | reply `{"fenced": {...}}` | `id`, `epoch` |
 
-A client draws `boot`, a random 64-bit number, each time its process starts, and numbers its operations within a boot (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts over after being fenced; so a reply to a request of a client's earlier start never matches one of its present operations.
+A client numbers its operations within its incarnation (section 2.5) (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts over after being fenced; so a reply to a request of a client's earlier start never matches one of its present operations.
 
-A tag is a map of five unsigned integers. `epoch` and `sequence` form its stamp (section 7.1); `writer` is the worker id of the client that made it; `boot` and `op` are those of the operation that made it. A tag therefore names one write: a client MUST make every tag with its current `boot` and the operation's `op`, so that two writes never share a tag, also when a client restarts with no memory of the tags it used, or runs operations at the same time. Tags are ordered by `epoch`, then `sequence`, `writer`, `boot` and `op`.
+A tag is a map of five unsigned integers. `epoch` and `sequence` form its stamp (section 7.1); `writer` is the worker id of the client that made it; `incarnation` and `op` are those of the operation that made it. A tag therefore names one write: a client MUST make every tag with its current `incarnation` and the operation's `op`, so that two writes never share a tag, also when a client restarts with no memory of the tags it used, or runs operations at the same time. Tags are ordered by `epoch`, then `sequence`, `writer`, `incarnation` and `op`.
 
 A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
 
@@ -1155,9 +1209,31 @@ A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` a
 
 A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store` of the new value, or of the value found if it differs from the expected one, under the ballot. An operation whose phase gets `rejected` goes on as such a round, with a ballot above every tag and promise seen, unless that would store its own value a second time after another value came (then it fails with `failed`: it may or may not have taken effect). The vectors in `spec/vectors/register.json` give a replica's answers.
 
-A worker with a data directory MUST store a replica's epoch, promise, tag and value on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts; a replica that cannot store a change sends no reply. A worker without one keeps its replicas in memory.
+A worker with a data directory MUST store a replica's epoch, promise, tag and value, and the state of the key's epoch counter replica (below), on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts; a replica that cannot store a change sends no reply. A worker without one keeps its replicas in memory.
 
-The client's epoch is the larger of its view's epoch and the largest epoch it was fenced with. An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds.
+**Register epochs.** Each key also has an epoch counter (section 7.8), kept by the key's replica set with majority quorums and carried by `epoch-request` and `epoch-reply` frames. The epoch a register operation carries is an epoch **number** of that counter:
+
+1. A client keeps, per key, the replica set of its last operation on the key and the largest epoch number it knows for the key, which starts at 0 and takes in every epoch it is fenced with.
+2. When the replica set it computes for a key differs from the one of its last operation on it, the client first increments the key's counter on the new set, and takes the number of the epoch it made.
+3. A replica raises its register's epoch to the number of its counter's `accepted` whenever that changes. So once an increment completes, a write quorum of the new set fences every operation that carries an older number.
+
+A worker without a data directory whose worker id the `admitted` answer it joined with lists as a member may have answered for counters in an earlier start: its counter replicas start out without their state, and each recovers (section 7.8) before it answers. Any other worker without a data directory starts its counter replicas at zero.
+
+An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds, increment included.
+
+`request` and `reply` of the epoch frames carry the messages of section 7.8. An epoch is a map of `number`, `maker` and `incarnation`; `id` is as above.
+
+| Message | Fields |
+|---|---|
+| request `{"query": {...}}` | `id` |
+| request `{"recover": {...}}` | `id` |
+| request `{"prepare": {...}}` | `id`, `ballot`: an epoch |
+| request `{"store": {...}}` | `id`, `epoch`, `ballot`: epochs |
+| reply | a map of `id`; `incarnation`: the replica's; `recovered`: an array of maps of `worker` and `incarnation`, absent when empty; `answer` |
+| answer `{"query": {...}}` | `epoch`, `accepted`, `promised`: epochs |
+| answer `{"promise": {...}}` | `epoch`, `accepted` |
+| answer `{"rejected": {...}}` | `above` |
+| answer `{"stored": {}}`, `{"recovering": {}}` | |
 
 **Lease.** A declared lease (section 7.5) named `name` is carried by `lease` frames: `{"lease": {"name": name, "message": message}}`, between members of the group. Every member runs a voter, and a candidate while its program contends for the lease.
 
@@ -1169,7 +1245,7 @@ The client's epoch is the larger of its view's epoch and the largest epoch it wa
 | `{"peer": {...}}` | `voters`; `message` | a candidate, to another | none |
 | `{"holder": {...}}` | `token`; `holding`: a boolean | the holder, to every other member, when it acquires, renews or stops | none |
 
-The messages of section 7.5 are encoded as follows. A token is a map of `epoch` and `sequence`; a round is a map of `boot` and `seq`.
+The messages of section 7.5 are encoded as follows. A token is a map of `epoch` and `sequence`; a round is a map of `incarnation` and `seq`.
 
 | Message | Encoding |
 |---|---|
@@ -1187,9 +1263,9 @@ Answers go back over the link the request came in on. A member ignores a `reques
 3. A candidate uses, in this order: the set its own voter is pinned to; a set that another member advertises in its metadata (section 9.2), the one most members advertise if they differ; or, if it contends and knows none, a set it chooses from its view. It chooses only once its view holds the members listed in the `admitted` frame it joined with, and at least `k` members when `k` is set. It SHOULD take a set a voter answers with.
 4. Every member advertises the set its voter is pinned to.
 
-**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage and store a change before the reply that follows from it leaves. A member that cannot store state MUST answer every request as a voter that is restarting: with a `pre-vote` reply or a `refused` reply whose refusal is `restarting` and whose `highest` is `(0, 0)`. A member that starts with stored state takes a new boot and starts its quiet period (section 7.5, voter rule 1).
+**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage and store a change before the reply that follows from it leaves. A member that cannot store state MUST answer every request as a voter that is restarting: with a `pre-vote` reply or a `refused` reply whose refusal is `restarting` and whose `highest` is `(0, 0)`. A member that starts with stored state has a new incarnation and starts its quiet period (section 7.5, voter rule 1).
 
-**Clocks and timing.** Readings are microseconds of a monotonic clock since the worker started; the boot is a random 64-bit number drawn at every start. The reference implementation uses a lease of 2 s, a margin of 200 ms and a step of a tenth of the lease unless the program sets them; renewals every third of a lease, a new attempt half a lease after a failed one, and unanswered requests sent again every twentieth of a lease. Every member of a group MUST run a lease with the same `lease`, `margin`, `step` and `k`.
+**Clocks and timing.** Readings are microseconds of a monotonic clock since the worker started; the boot is the worker's incarnation (section 2.5). The reference implementation uses a lease of 2 s, a margin of 200 ms and a step of a tenth of the lease unless the program sets them; renewals every third of a lease, a new attempt half a lease after a failed one, and unanswered requests sent again every twentieth of a lease. Every member of a group MUST run a lease with the same `lease`, `margin`, `step` and `k`.
 
 A `holder` frame lets the others know who holds the lease; a member believes it for one lease period after it arrives. It plays no part in safety.
 
@@ -1524,11 +1600,13 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
 | `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
+| `epoch.json` | epoch order, an epoch counter replica's answers, recoveries recorded and answers while recovering (section 7.8) |
+| `state.json` | `hello` frames with an incarnation, `map` entries with their digests, and `register` and `epoch` frames byte for byte (sections 2.5, 9.1 and 9.5) |
 | `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
 | `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
-The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs` and `crates/noxerve-runtime/tests/blob_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
+The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
 
 ## 13. Open questions
 
@@ -1555,20 +1633,19 @@ The points below describe what the code does today where its behaviour looks acc
 19. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
 20. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 21. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
-22. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
-23. **Trust set distribution.** How the trust set and the policy reach each runtime is not specified (section 14.5): the program that embeds a runtime library sets them. Two workers of a group that hold different epochs disagree about a credential until both have the newer one.
-24. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
-25. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
-26. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
-27. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
-28. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
-29. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
-30. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
-31. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
-32. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
-33. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
-34. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
-35. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
+22. **Trust set distribution.** How the trust set and the policy reach each runtime is not specified (section 14.5): the program that embeds a runtime library sets them. Two workers of a group that hold different epochs disagree about a credential until both have the newer one.
+23. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
+24. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
+25. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
+26. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
+27. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
+28. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
+29. **Load is what each caller sees.** A worker balances from the calls it routes itself (section 6.9). Members do not report their load to each other, so a caller cannot see the load that other callers put on a member, and a member's own load counts only the calls it chose to run itself.
+30. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to the member's worker id (section 2.4): 63 bits. A member that gossiped another member's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
+31. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
+32. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
+33. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
+34. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
 
 ## 14. Caller credentials (version 0, provisional)
 

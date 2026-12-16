@@ -101,7 +101,16 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Chaos tests for services on the deterministic network simulator
 - [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [x] Protocol checks (`noxerve-check`): a Stateright model of the real lease voters and candidates under message faults, crashes and clock drift, and a seeded simulation bus over the lease and `register` with a linearizability check and a liveness phase; on every change and in a nightly sweep (see [foundations.md](foundations.md#how-the-laws-are-tested))
-- [x] Rules checked by `noxerve-check`: a lease holder stops before its deadline only when a voter shows its state behind, and ignores a refusal of its own older request; a register tag carries the writer's boot and operation, so a writer keeps its tags apart across restarts without a data directory
+- [x] Rules checked by `noxerve-check`: a lease holder stops before its deadline only when a voter shows its state behind, and ignores a refusal of its own older request; a register tag carries the writer's incarnation and operation, so a writer keeps its tags apart across restarts without a data directory
+- [x] Zero time, incarnations: every start of a worker has an incarnation, one more than the last with a data directory and random without one; `hello` carries it, and register tags, request ids and lease rounds use it
+- [x] Zero time, Lamport counters: `map` tags are (counter, writer, incarnation) and `log` keys (counter, writer, sequence), with no wall clock in either; law tests for growth, unique tags and causally later writes
+- [x] Zero time, the epoch counter (runtime primitive R10): read, increment and compare-and-set on a quorum, epochs that name their maker and its incarnation, recovery of a replica that lost its state, stored atomically in the data directory; six law tests, a Stateright model with two planted bugs, the simulation bus, `spec/vectors/epoch.json`; each `register` key is fenced by its own counter, shared by every worker
+- [ ] Zero time, membership: suspicion and failure counted in rounds of messages, not timeouts
+- [ ] Zero time, leases: a lease fenced by epoch, with no deadline and no clock drift bound
+- [ ] Zero time, fences everywhere: registers and `log` compaction refuse older lease epochs
+- [ ] Zero time, replica sets: moving a register or a lease to a new set by compare-and-set on the old set's epoch counter
+- [ ] Zero time, calls: a `cancel` frame instead of a deadline on the wire
+- [ ] Zero time, blob collection by pin version, not by a grace period
 - [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, scopes, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
 ## M5: data and native programs

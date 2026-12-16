@@ -37,3 +37,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The model checks explore millions of states on every change; optimized,
+# they take seconds instead of many minutes.
+[profile.dev.package.noxerve-check]
+opt-level = 3
+
+[profile.dev.package.stateright]
+opt-level = 3
