@@ -55,6 +55,14 @@ pub const FUNCTIONS: &str = "functions";
 /// node each runs on and its addresses.
 pub const MEMBERS: &str = "members";
 
+/// The request name that asks a worker for its service's description: what
+/// it exports, with types and laws (protocol.md, section 9.9).
+pub const DESCRIBE: &str = "describe";
+
+/// The request name that closes one session the caller holds on the
+/// worker, given as its only argument, `session:<n>`.
+pub const DROP_SESSION: &str = "drop-session";
+
 /// One frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

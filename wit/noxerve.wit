@@ -29,9 +29,14 @@
 /// manifest lists the same interfaces under `[interfaces]`, and the imports
 /// double as the permission list.
 ///
-/// This package only holds what every service needs: lifecycle, information
-/// about this worker and its group, replicated state, logging, untyped callables
-/// and a dynamic escape hatch for shells and gateways.
+/// The package has two worlds. `service-worker`, the user world, holds what
+/// every service needs: lifecycle, information about this worker and its
+/// group, replicated state, logging and untyped callables. `kernel-worker`,
+/// the kernel world, adds the interfaces that reach across services:
+/// `dynamic`, to describe and call any service by name, and `manage`, to
+/// manage the deployment's services. A host links the kernel world only into
+/// a component whose manifest declares `mode = "kernel"` and whose host
+/// program granted it kernel mode.
 package noxerve:platform@0.1.0;
 
 /// Shared types.
@@ -148,26 +153,6 @@ interface state {
     }
 }
 
-/// Calling services by name with NoxDataType values, for shells, gateways and
-/// scripts. Typed imports are the normal way to use a service.
-interface dynamic {
-    use types.{payload, error};
-
-    /// The WIT of a service's exported interfaces.
-    describe: func(service-id: string) -> result<string, error>;
-
-    /// Calls `interface.function` on some worker of `service-id`.
-    call: func(service-id: string, function: string, args: payload) -> result<payload, error>;
-
-    /// A session opened by name: the dynamic form of a typed session handle.
-    resource session {
-        /// Constructs the exported resource `interface.resource` with `args`.
-        open: static func(service-id: string, %resource: string, args: payload) -> result<session, error>;
-        /// Calls a method of the session.
-        call: func(method: string, args: payload) -> result<payload, error>;
-    }
-}
-
 /// Structured logging through the host.
 interface log {
     /// Severity.
@@ -199,14 +184,229 @@ interface callables {
     drop: func(local-id: u64);
 }
 
-/// The base world of every NoXerve service. A service includes it and adds
-/// its own exports (and imports of other services' interfaces).
+/// Kernel mode. Calling any service of the deployment by name, with
+/// NoxDataType values: what shells, gateways and AI tools use to reach
+/// services whose interfaces they do not know when they are built. Typed
+/// imports are the normal way to use a service.
+///
+/// The host finds the deployment's services through the directory its host
+/// program gave it with the grant of kernel mode; the runtime library
+/// chooses the worker that runs each call. A call is sent again, to another
+/// worker, only when the law that the callee declares for the function
+/// allows it (`read-only` or `idempotent`); a `once` function is sent once.
+interface dynamic {
+    use types.{payload, error};
+
+    /// A service the deployment runs.
+    record service-info {
+        /// Its id, `[service].id` of its manifest.
+        id: string,
+        /// Its version.
+        version: string,
+        /// The BLAKE3 digest of its package, hex.
+        digest: string,
+        /// The interfaces it exports.
+        exports: list<string>,
+        /// Whether its host runs it in kernel mode.
+        kernel: bool,
+    }
+
+    /// The services of the deployment, as the host's directory lists them.
+    services: func() -> result<list<service-info>, error>;
+
+    /// What `service-id` exports: its functions with their parameters,
+    /// results and laws, the records, variants and resources they use, and
+    /// the WIT text, as one NoxDataType value (a service description,
+    /// protocol.md section 9.9). It comes from the service's package when
+    /// the directory has it, and otherwise from one of its workers.
+    describe: func(service-id: string) -> result<payload, error>;
+
+    /// What a call returned.
+    record returned {
+        /// The value, converted from the function's WIT result as for any
+        /// call. Each session in it is the text `session:<i>`, which names
+        /// entry `i` of `sessions`.
+        value: payload,
+        /// The sessions the value holds. Each stays open on the worker that
+        /// holds it until its handle is dropped.
+        sessions: list<session>,
+    }
+
+    /// Calls `function`, as `interface.function` with the interface's
+    /// short or full name, on a worker of `service-id`. `args` is a list
+    /// with one value per parameter, in order, and its callables go with
+    /// it.
+    call: func(service-id: string, function: string, args: payload) -> result<returned, error>;
+
+    /// A session that a worker of another service holds for this worker:
+    /// the dynamic form of a typed session handle. Dropping it closes the
+    /// session on that worker.
+    resource session {
+        /// Opens the session `%resource`, as `interface.resource`, of
+        /// `service-id`: calls the resource's constructor with `args`. A
+        /// constructor that refuses with `err(e)` fails with `remote`.
+        open: static func(service-id: string, %resource: string, args: payload) -> result<session, error>;
+        /// Calls the session's method `method` with `args`, one value per
+        /// parameter after the session itself, on the worker that holds it.
+        call: func(method: string, args: payload) -> result<returned, error>;
+    }
+}
+
+/// Kernel mode. Managing the deployment's services: the contract between
+/// the deployment's service manager, which implements it, and the
+/// kernel-mode services that call it, such as shells and AI tools. NoXerve
+/// defines it and implements no service manager, so it works with whichever
+/// one the deployment runs.
+///
+/// The manager's workers answer calls named `manage.<function>`, with the
+/// arguments and the value of `ok` converted as for any call (protocol.md,
+/// section 9.10); an `error` is the call's failure. The laws are part of
+/// the contract: `status` and `logs` are `read-only`; `start`, `stop` and
+/// `apply` are `idempotent`, because a change that leaves the deployment as
+/// it is writes no new generation; `rollback` is `once`.
+interface manage {
+    use types.{worker-id, error};
+
+    /// Bounds on the number of a service's workers.
+    record bounds {
+        /// At least this many.
+        min: option<u32>,
+        /// At most this many.
+        max: option<u32>,
+    }
+
+    /// A service of the deployment.
+    record service-status {
+        /// Its id.
+        id: string,
+        /// Its version.
+        version: string,
+        /// The BLAKE3 digest of its package, hex.
+        digest: string,
+        /// The interfaces it exports.
+        exports: list<string>,
+        /// Whether it runs in kernel mode.
+        kernel: bool,
+        /// The bounds on its workers, from its manifest and the deployment.
+        bounds: bounds,
+        /// How many of its workers serve now.
+        running: u32,
+    }
+
+    /// What a worker is doing.
+    enum worker-state {
+        /// Its process is starting.
+        starting,
+        /// It waits for another worker of its service to join through.
+        waiting,
+        /// It serves.
+        running,
+        /// It stopped unexpectedly and starts again.
+        restarting,
+        /// It is leaving.
+        stopping,
+    }
+
+    /// One worker of a service.
+    record worker-status {
+        /// Its service.
+        service: string,
+        /// The digest of the package it runs.
+        digest: string,
+        /// The node it runs on, as the node's host names it.
+        node: string,
+        /// Its worker id, once it serves.
+        worker: option<worker-id>,
+        /// What it is doing.
+        state: worker-state,
+        /// Where it listens, its member address first.
+        addrs: list<string>,
+        /// How often it was started again.
+        restarts: u32,
+    }
+
+    /// The deployment and its workers.
+    record deployment {
+        /// The deployment's generation.
+        generation: u64,
+        /// Its services.
+        services: list<service-status>,
+        /// Their workers, on every node the manager reached.
+        workers: list<worker-status>,
+        /// The nodes the manager could not reach, by name.
+        unreachable: list<string>,
+    }
+
+    /// A service the deployment should run: a package and bounds.
+    record wanted {
+        /// The digest of an installed package, hex.
+        digest: string,
+        /// Bounds that narrow the manifest's own.
+        bounds: bounds,
+    }
+
+    /// New output of one worker.
+    record log-part {
+        /// Its service.
+        service: string,
+        /// The node it runs on.
+        node: string,
+        /// Its worker id, if it has one.
+        worker: option<worker-id>,
+        /// The text.
+        text: string,
+    }
+
+    /// Output of a service's workers, and where to continue.
+    record output {
+        /// New output, per worker.
+        parts: list<log-part>,
+        /// Where the next read starts. Opaque: only the manager reads it.
+        cursor: string,
+    }
+
+    /// The deployment, its services and their workers. `read-only`.
+    status: func() -> result<deployment, error>;
+
+    /// Runs `service-id` within `bounds`: adds it to the deployment, or
+    /// changes its bounds. Returns the generation. `idempotent`.
+    start: func(service-id: string, bounds: bounds) -> result<u64, error>;
+
+    /// Stops `service-id` everywhere: removes it from the deployment.
+    /// Returns the generation. `idempotent`.
+    stop: func(service-id: string) -> result<u64, error>;
+
+    /// Makes `services` the deployment's services; those not listed stop.
+    /// Returns the generation. `idempotent`.
+    apply: func(services: list<wanted>) -> result<u64, error>;
+
+    /// Returns to the services of the previous generation, as a new
+    /// generation, which it returns. `once`.
+    rollback: func() -> result<u64, error>;
+
+    /// Output of the workers of `service-id` written since `cursor`; the
+    /// empty cursor starts with the latest output. `read-only`.
+    logs: func(service-id: string, cursor: string) -> result<output, error>;
+}
+
+/// The base world of every NoXerve service, the user world. A service
+/// includes it and adds its own exports (and imports of other services'
+/// interfaces).
 world service-worker {
     import group;
     import peer;
     import state;
-    import dynamic;
     import log;
     export lifecycle;
     export callables;
+}
+
+/// The kernel world: the user world plus the kernel interfaces. A
+/// kernel-mode service includes it instead of `service-worker`. Its
+/// manifest declares `mode = "kernel"`, and its host links these imports
+/// only when the host program granted it kernel mode.
+world kernel-worker {
+    include service-worker;
+    import dynamic;
+    import manage;
 }

@@ -486,6 +486,8 @@ pub struct Wasm {
     digest: String,
     root: PathBuf,
     assets: Option<PathBuf>,
+    description: noxerve_pkg::Description,
+    kernel: Option<crate::kernel::Kernel>,
 }
 
 impl Wasm {
@@ -499,13 +501,18 @@ impl Wasm {
         digest: impl Into<String>,
         root: impl Into<PathBuf>,
     ) -> Result<Self, WorkerError> {
+        let digest = digest.into();
+        let description = noxerve_pkg::Description::of_component(wasm, &manifest, &digest)
+            .map_err(|e| WorkerError::Invalid(format!("the component: {e}")))?;
         Ok(Wasm {
             component: host.compile(wasm)?,
             host,
             manifest,
-            digest: digest.into(),
+            digest,
             root: root.into(),
             assets: None,
+            description,
+            kernel: None,
         })
     }
 
@@ -530,6 +537,24 @@ impl Wasm {
     /// The manifest.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Grants the component kernel mode: the runtime library links the
+    /// kernel world, `noxerve:platform/kernel-worker`, into it, with
+    /// `kernel` saying where the deployment's services are (see
+    /// [`crate::kernel`]). The host program decides, for example because
+    /// root granted the service kernel mode in the deployment; a package
+    /// only asks, with `[service] mode = "kernel"`. A component whose
+    /// manifest does not declare kernel mode does not start with the
+    /// grant, and one that declares it does not start without it.
+    pub fn kernel(mut self, kernel: crate::kernel::Kernel) -> Self {
+        self.kernel = Some(kernel);
+        self
+    }
+
+    /// What the component exports, with its types and laws.
+    pub fn description(&self) -> &noxerve_pkg::Description {
+        &self.description
     }
 }
 
@@ -951,15 +976,15 @@ impl WorkerBuilder {
         let worker = Worker { inner };
         let task = match handler {
             Handler::Native(functions) => {
-                mesh.set_functions(
-                    functions.map.keys().cloned().collect(),
-                    functions
-                        .map
-                        .iter()
-                        .map(|(name, (law, _))| (name.clone(), *law))
-                        .collect(),
-                    Vec::new(),
+                let laws: Vec<(String, Law)> = functions
+                    .map
+                    .iter()
+                    .map(|(name, (law, _))| (name.clone(), *law))
+                    .collect();
+                mesh.set_description(
+                    noxerve_pkg::Description::native(&self.service, &self.digest, &laws).to_value(),
                 );
+                mesh.set_functions(functions.map.keys().cloned().collect(), laws, Vec::new());
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
             Handler::Wasm(w) => {
@@ -968,8 +993,10 @@ impl WorkerBuilder {
                     inbox,
                     root: w.root.clone(),
                     assets: w.assets.clone(),
+                    kernel: w.kernel.clone(),
                 };
                 let w = *w;
+                mesh.set_description(w.description.to_value());
                 let mut hosted = Hosted::spawn(&w.host, &w.component, w.manifest, config).await?;
                 hosted.start().await?.map_err(|e| {
                     WorkerError::Invalid(format!("the component did not start: {e:?}"))
