@@ -1494,6 +1494,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-example-local"
+version = "0.1.0-dev"
+dependencies = [
+ "clap",
+ "noxerve-runtime",
+ "tokio",
+]
+
+[[package]]
 name = "noxerve-example-pair"
 version = "0.1.0-dev"
 dependencies = [

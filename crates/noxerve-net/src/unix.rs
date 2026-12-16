@@ -31,6 +31,13 @@
 //!
 //! After the handshake, each frame is a 4-byte big-endian length and the
 //! frame's bytes, as on the QUIC link.
+//!
+//! # The process at the other end
+//!
+//! Each connection also records what the kernel says about the process at
+//! the other end, its effective user and group and its process id
+//! ([`Connection::local_peer`]), read once when the connection is set up.
+//! The process cannot change or forge it.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -49,7 +56,7 @@ use tokio::task::JoinHandle;
 use crate::frame::Framed;
 use crate::{
     Admission, AdmitAll, Connection, DEFAULT_MAX_FRAME_SIZE, Link, LinkAddr, LinkError,
-    LinkProperties, Listener, PeerId, PeerKey, SharedAdmission,
+    LinkProperties, Listener, LocalPeer, PeerId, PeerKey, SharedAdmission,
 };
 
 /// The handshake header of the Unix-socket link.
@@ -414,17 +421,30 @@ impl Drop for UnixLinkListener {
 /// An authenticated Unix-socket connection.
 struct UnixConnection {
     peer: PeerId,
+    local: Option<LocalPeer>,
     framed: Framed<OwnedReadHalf, OwnedWriteHalf>,
 }
 
 impl UnixConnection {
     fn new(stream: UnixStream, peer: PeerId, max_frame_size: usize) -> Self {
+        let local = local_peer(&stream);
         let (read, write) = stream.into_split();
         UnixConnection {
             peer,
+            local,
             framed: Framed::new(read, write, max_frame_size),
         }
     }
+}
+
+/// What the kernel says about the process at the other end of `stream`.
+pub(crate) fn local_peer(stream: &UnixStream) -> Option<LocalPeer> {
+    let cred = stream.peer_cred().ok()?;
+    Some(LocalPeer {
+        uid: cred.uid(),
+        gid: cred.gid(),
+        pid: cred.pid(),
+    })
 }
 
 #[async_trait]
@@ -443,5 +463,9 @@ impl Connection for UnixConnection {
 
     async fn close(&self) {
         let _ = self.framed.shutdown().await;
+    }
+
+    fn local_peer(&self) -> Option<LocalPeer> {
+        self.local
     }
 }

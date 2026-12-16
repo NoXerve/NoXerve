@@ -1,0 +1,298 @@
+"""End to end: three `local` worker processes (examples/local) in one group,
+and Python programs on the same node that call them and hold their lease
+through them over Unix sockets.
+
+The worker binary is found in $NOXERVE_LOCAL_BIN, or in the Cargo target
+directory; build it with `cargo build -p noxerve-example-local`.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from noxerve import Client, Refused
+
+if sys.platform == "win32":
+    pytest.skip("Unix sockets only", allow_module_level=True)
+
+SERVICE = "org.noxerve.example.local"
+LEASE = "leader"
+LEASE_MS = 2_000
+# How much later than the lease's end a new holder may appear: a failed
+# attempt's wait before the next (half a lease), the rank's wait, the rounds,
+# and slack for a busy machine.
+BOUND_MS = 3_000
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+
+
+def binary() -> str:
+    given = os.environ.get("NOXERVE_LOCAL_BIN")
+    if given:
+        assert os.path.exists(given), f"NOXERVE_LOCAL_BIN={given} does not exist"
+        return given
+    targets = [os.environ.get("CARGO_TARGET_DIR"), str(REPO / "target")]
+    for t in filter(None, targets):
+        path = os.path.join(t, "debug", "local")
+        if os.path.exists(path):
+            return path
+    pytest.skip("build the worker first: cargo build -p noxerve-example-local")
+
+
+class Lines:
+    """Every line of every process, in the order they arrive."""
+
+    def __init__(self):
+        self.q: queue.Queue = queue.Queue()
+        self.seen: list[tuple[str, str]] = []
+
+    def follow(self, name: str, stream) -> None:
+        def pump():
+            for line in stream:
+                self.q.put((name, line.rstrip("\n")))
+
+        threading.Thread(target=pump, daemon=True).start()
+
+    def expect(self, match, timeout: float = 20.0) -> tuple[str, str]:
+        """The first line, seen or to come, that `match(name, line)` accepts."""
+        for item in self.seen:
+            if match(*item):
+                self.seen.remove(item)
+                return item
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise AssertionError(f"timed out; lines so far: {self.seen[-30:]}")
+            try:
+                item = self.q.get(timeout=left)
+            except queue.Empty:
+                continue
+            print(f"{item[0]}: {item[1]}")
+            if match(*item):
+                return item
+            self.seen.append(item)
+
+    def drain(self) -> None:
+        while True:
+            try:
+                item = self.q.get_nowait()
+            except queue.Empty:
+                return
+            print(f"{item[0]}: {item[1]}")
+            self.seen.append(item)
+
+
+class Process:
+    def __init__(self, name: str, args: list[str], lines: Lines, env: dict | None = None):
+        self.name = name
+        self.proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        lines.follow(name, self.proc.stdout)
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGKILL)
+        self.proc.wait()
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.write("quit\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                self.kill()
+
+
+def at(line: str) -> int:
+    """The milliseconds at the end of `... at <ms>`."""
+    return int(line.rsplit(" at ", 1)[1])
+
+
+def token(line: str) -> tuple[int, int]:
+    """The `<epoch>.<sequence>` after the first word."""
+    e, s = line.split()[1].split(".")
+    return int(e), int(s)
+
+
+@pytest.fixture(scope="module")
+def group():
+    """Three workers of the example in one group, each with its own socket."""
+    exe = binary()
+    # Socket paths must fit `sun_path` (104 bytes on macOS).
+    root = tempfile.mkdtemp(prefix="nx", dir="/tmp")
+    lines = Lines()
+    workers: dict[str, dict] = {}
+    procs: list[Process] = []
+    try:
+        for i, name in enumerate(["w0", "w1", "w2"]):
+            sock = os.path.join(root, f"{name}.sock")
+            args = [exe, "--data", os.path.join(root, name), "--socket", sock]
+            args += ["--lease-ms", str(LEASE_MS)]
+            if i > 0:
+                args += ["--join", workers["w0"]["listen"]]
+            procs.append(Process(name, args, lines))
+            worker = lines.expect(lambda p, l, n=name: p == n and l.startswith("worker: "))[1]
+            listen = lines.expect(lambda p, l, n=name: p == n and l.startswith("listen: "))[1]
+            workers[name] = {
+                "id": int(worker.split()[1]),
+                "listen": listen.split()[1],
+                "socket": sock,
+            }
+        for name in workers:
+            lines.expect(lambda p, l, n=name: p == n and l == "view 3")
+        yield {"workers": workers, "lines": lines, "procs": procs, "exe": exe, "root": root}
+    finally:
+        for p in procs:
+            p.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def contender(socket: str, name: str, lines: Lines) -> Process:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(HERE.parent), env.get("PYTHONPATH")]))
+    return Process(name, [sys.executable, "-u", str(HERE / "contender.py"), socket, LEASE], lines, env)
+
+
+def test_a_call_sees_this_process_from_the_kernel(group):
+    w0 = group["workers"]["w0"]
+    with Client.connect_unix(w0["socket"]) as c:
+        assert c.worker == w0["id"]
+        assert c.service == SERVICE
+        assert "jobs.whoami" in c.functions()
+        me = c.call(SERVICE, "jobs.whoami")
+        assert me == {"worker": w0["id"], "uid": os.getuid(), "gid": os.getegid(), "pid": os.getpid()}
+    group["lines"].expect(lambda p, l: p == "w0" and l == f"admit uid {os.getuid()} pid {os.getpid()}")
+
+
+def test_another_uid_is_refused(group):
+    """A worker that admits another user refuses this process."""
+    root = group["root"]
+    lines = Lines()
+    sock = os.path.join(root, "other.sock")
+    other = Process(
+        "other",
+        [group["exe"], "--data", os.path.join(root, "other"), "--socket", sock, "--uid", str(os.getuid() + 1)],
+        lines,
+    )
+    try:
+        lines.expect(lambda p, l: l.startswith("socket: "))
+        with pytest.raises(Refused) as refused:
+            Client.connect_unix(sock)
+        assert refused.value.reason == "denied"
+        lines.expect(lambda p, l: l == f"refuse uid {os.getuid()} pid {os.getpid()}")
+    finally:
+        other.stop()
+
+
+def contend(group, sockets: list[str]) -> None:
+    """Two Python processes contend for the lease through `sockets`: one holds
+    it at a time; when the holder is killed, the other holds it under a
+    larger token, soon."""
+    lines = Lines()
+    a = contender(sockets[0], "a", lines)
+    b = contender(sockets[1], "b", lines)
+    procs = {"a": a, "b": b}
+    try:
+        first = lines.expect(lambda p, l: l.startswith("held "))
+        holder, other = first[0], "b" if first[0] == "a" else "a"
+        # The holder keeps it while it polls; the other waits.
+        last = first
+        for _ in range(10):
+            last = lines.expect(lambda p, l: p == holder and l.startswith("held "))
+        assert token(last[1]) == token(first[1])
+        lines.drain()
+        assert not any(p == other and l.startswith("held ") for p, l in lines.seen), lines.seen
+        # SIGKILL: no release, no goodbye. The worker sees the socket close.
+        lines.drain()
+        procs[holder].kill()
+        killed_at = int(time.time() * 1000)
+        lines.drain()
+        last_held = max(
+            [at(l) for p, l in lines.seen if p == holder and l.startswith("held ")] + [at(last[1])]
+        )
+        taken = lines.expect(lambda p, l: p == other and l.startswith("held "), timeout=15)
+        print(
+            f"killed {holder} holding {token(first[1])} at {killed_at}; "
+            f"{other} held {token(taken[1])} at {at(taken[1])}, {at(taken[1]) - killed_at} ms later"
+        )
+        assert token(taken[1]) > token(first[1])
+        assert at(taken[1]) > last_held, "two holders at once"
+        assert at(taken[1]) - killed_at < LEASE_MS + BOUND_MS
+    finally:
+        for p in procs.values():
+            p.kill()
+
+
+def test_two_processes_contend_through_two_workers(group):
+    w = group["workers"]
+    contend(group, [w["w0"]["socket"], w["w1"]["socket"]])
+
+
+def test_two_processes_contend_through_one_worker(group):
+    w = group["workers"]
+    contend(group, [w["w2"]["socket"], w["w2"]["socket"]])
+
+
+def test_the_clients_own_deadline_comes_first(group):
+    """A client that stops asking stops holding by its own clock before the
+    worker's deadline passes; then the worker releases the lease."""
+    w0 = group["workers"]["w0"]
+    lines = group["lines"]
+    lines.drain()
+    with Client.connect_unix(w0["socket"]) as c:
+        lease = c.lease(LEASE, wait=30, margin=0.1)
+        tok = lease.token
+        assert lease.held(refresh=False)
+        # No more questions: only the local clock.
+        while lease.held(refresh=False):
+            time.sleep(0.001)
+        stopped = int(time.time() * 1000)
+        lost = lines.expect(lambda p, l: p == "w0" and l.startswith(f"lost {tok} at "))
+        print(f"client stopped at {stopped}; worker w0 released {tok} at {at(lost[1])}")
+        assert stopped < at(lost[1]), "the client's deadline came after the worker's"
+        assert at(lost[1]) - stopped < LEASE_MS
+        assert not lease.refresh()
+
+
+def test_asyncio(group):
+    """The asyncio variant: a call, then the lease held, watched and released."""
+    import asyncio
+
+    from noxerve.aio import AsyncClient
+
+    w1 = group["workers"]["w1"]
+
+    async def main():
+        async with await AsyncClient.connect_unix(w1["socket"]) as c:
+            me = await c.call(SERVICE, "jobs.whoami")
+            assert me["pid"] == os.getpid() and me["worker"] == w1["id"]
+            async with await c.lease(LEASE, wait=30) as lease:
+                assert await lease.held()
+                holder = await c.holder(LEASE)
+                assert holder.worker == w1["id"] and holder.yours and holder.token == lease.token
+                watch = await lease.watch()
+                assert await lease.release()
+                event = await watch.next(timeout=5)
+                assert event.kind == "lost" and event.token == lease.token
+            assert not await lease.held()
+
+    asyncio.run(main())

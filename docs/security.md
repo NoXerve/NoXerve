@@ -25,10 +25,13 @@ Inside that boundary:
 - **Outbound reach.** A destination of `public` means globally routable addresses only. The address is checked on every connection and again on every redirect, and the socket is pinned to the address that was checked.
 - **Callables are capabilities.** Holding a callable is the permission to invoke it. A service can grant access to one function by handing out a callable, without granting access to the whole service.
 
-## Programs outside the sandbox (planned)
+## Programs outside the sandbox
 
-- **Caller proof from the kernel.** A client that talks to a worker on the same node over a Unix socket is identified by the operating system (the peer credentials of the local socket), never by anything it sends or its environment.
-- **Sandboxed by the operating system.** Native programs started through the kernel `exec` interface get only their declared files, devices, limits and outbound reach.
+- **Caller proof from the kernel.** A client that talks to a worker on the same node over a Unix socket is identified by the operating system, never by anything it sends or its environment. When the connection is set up, the worker reads the effective user id, the effective group id and the process id of the process at the other end from the kernel (`SO_PEERCRED` on Linux, `getpeereid` and `LOCAL_PEEREPID` on macOS). The program's admission decision sees them next to the credential and the detail, and the worker's functions see them on each call that client makes directly; a call forwarded to another worker does not carry them. See [protocol.md, section 9.7](protocol.md#97-admission-and-joining).
+- **What it proves.** The identity is that of an account on the node: every process of the same user is the same identity, and the node's root can be anyone. A process id names a process only while it runs, so what a worker grants a local client (such as a lease, below) belongs to the connection, which the operating system closes when the process ends.
+- **Leases held through a worker.** A worker can lend a lease to a local client. The worker stays the candidate the voters see; it releases the lease as soon as the client's connection closes, and when the client stops asking in time. The client stops by a deadline derived from the worker's, so it never acts after the worker would have stopped. See [protocol.md, section 9.5.1](protocol.md#951-leases-lent-to-local-clients-version-0-provisional).
+- **Windows.** The runtime library has no Unix sockets on Windows, so it offers no local identity there, and a worker that would lend a lease fails to start. Named pipes would be needed.
+- **Sandboxed by the operating system** (planned). Native programs started through the kernel `exec` interface get only their declared files, devices, limits and outbound reach.
 
 ## Caller credentials
 

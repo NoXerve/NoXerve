@@ -727,6 +727,9 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
 | `state` | `name`, `message` (section 9.5) | workers of the same group |
 | `lease` | `name`, `message` (section 9.5) | workers of the same group |
+| `local-lease` | `id`, `name`, `op` (section 9.5.1) | a local client, to the worker it is connected to |
+| `local-lease-reply` | `id`, `result` (section 9.5.1) | the worker, answering a `local-lease` |
+| `local-lease-event` | `id`, `name`, `event` (section 9.5.1) | the worker, to a local client that watches a lease |
 
 **Hello.** Each side sends a hello as its first frame, without waiting for the other's.
 
@@ -939,6 +942,88 @@ A `holder` frame lets the others know who holds the lease; a member believes it 
 
 **Values.** The value of a map entry or a register is the CBOR encoding of a stored value: a map of `data` (bytes: the NoxDataType data of section 5.1) and `callables` (an array of `[owner, local-id]` pairs, absent when empty). In a register, null stands for a removed value.
 
+#### 9.5.1 Leases lent to local clients (version 0, provisional)
+
+A worker MAY **lend** a lease it declares to the clients on its own node, so that a program that is not a worker can hold the lease through it. A client is **local** when its link is a Unix-socket link (section 4.3) and the worker learned the client's process from the operating system (section 9.7, local identity). The worker answers a request from any other peer, members of its group included, with the failure `denied`, and a request about a lease it does not lend with `not-found`.
+
+The worker is the lease's candidate (section 7.5); the voters see only the worker, never the client. The worker holds the lease for one client at a time, the **lessee**, and keeps its own deadline as any holder does. The client keeps a deadline of its own, derived from the worker's, by the rule below.
+
+**Frames.** A client sends `local-lease` requests; the worker answers each with one `local-lease-reply` that carries the same `id`. The client chooses `id`, unique among its requests still open on the connection, calls and invocations included.
+
+| Frame | Fields |
+|---|---|
+| `local-lease` | `id`: unsigned integer; `name`: the lease's name; `op`: the operation |
+| `local-lease-reply` | `id`; `result`: `{"Ok": answer}` or `{"Err": failure}`, with `failure` as in section 9.1 |
+| `local-lease-event` | `id`: the id of the client's `watch` request; `name`; `event` |
+
+| `op` | The client asks | Answers |
+|---|---|---|
+| `{"acquire": {"wait-ms": w}}` | hold the lease for this client, waiting up to `w` milliseconds; with `w = 0`, make one attempt | `held`; `refused`; the failure `timeout` |
+| `"held"` | whether this client holds the lease, and for how long | `held`; `"not-held"` |
+| `"release"` | this client has stopped acting under the lease; release it | `"done"`; `"not-held"` |
+| `{"handover": {"to": id}}` | this client has stopped acting; hand the lease over to worker `id` of the same group (section 7.5, candidate rule 6) | `"done"`; `"not-held"`; the failure `timeout` |
+| `"holder"` | who holds the lease, as the worker knows it | `holder` |
+| `"watch"` | send this connection the lease's news | `"done"`, then `local-lease-event` frames until the connection closes |
+
+| Answer | Meaning |
+|---|---|
+| `{"held": {"token": t, "remaining-us": r}}` | this client holds the lease under token `t` (a map of `epoch` and `sequence`, section 9.5); `r` is the number of microseconds left before the worker's own deadline, read when the worker built this answer |
+| `"not-held"` | this client does not hold the lease |
+| `{"refused": refusal}` | the voters refused the attempt; `refusal` is encoded as in section 9.5, the most telling of the voters' refusals |
+| `"done"` | the request was carried out |
+| `{"holder": h}` | `h` is null, or a map of `worker` (the holder's worker id), `token` and `yours` (a boolean: the worker holds the lease for the client that asked) |
+
+| `event` | Meaning |
+|---|---|
+| `{"held": t}` | the client that watches now holds the lease under `t` |
+| `{"lost": t}` | the client that watches no longer holds the lease it held under `t` |
+| `{"holder": {"worker": id, "token": t}}` | worker `id` holds the lease under `t`, for itself or for one of its clients |
+
+**Worker rules.**
+
+1. The worker lends the lease to one client at a time. It takes requests to acquire in the order they arrive; a client whose turn has not come within its wait gets `timeout`.
+2. Every lending is a grant of its own. When a lending ends, the worker MUST release the lease to the voters (section 7.5, candidate rule 6) before it acquires the lease for the next client, so that each lessee holds a token larger than every token before it. It MUST NOT pass a token from one client to another.
+3. In a `held` answer, `r = D - t`, where `D` is the worker's own deadline (section 7.5, candidate rules 3 and 4) and `t` is the worker's reading taken when it builds the answer. The worker answers `"not-held"` once it has passed `D` or stopped holding the lease.
+4. The worker keeps `T = t + r`, the end of the last deadline it told the lessee. If `T` passes without a newer `held` answer, the client has stopped asking: the worker MUST end the lending and release the lease.
+5. When the lessee's connection closes, because the client closed it or because its process ended and the operating system closed the socket, the worker MUST end the lending and release the lease at once.
+6. When the worker loses the lease (its deadline passed, or a voter refused a renewal), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the lease again for that client.
+7. A lease the worker holds while it lends it to no client, such as one handed over to it while no client waits, it releases, unless a client is waiting; then that client becomes the lessee.
+
+**Client rules.** The client derives its own deadline from the worker's, on its own monotonic clock:
+
+```text
+s = the client's clock, read before it sends the `acquire` or `held` request
+r = remaining-us of the answer to that request
+deadline = s + r - m
+```
+
+where `m >= 0` is the client's own safety margin. The client MUST NOT act under the lease at or after its deadline, and MUST stop at once when an answer is `"not-held"` or an event is `lost`. It MUST take `s` from the request whose answer it uses, never from a later one. It sends `t` with every effect, for the sink fence (section 7.5).
+
+The rule is safe because the worker reads `t` after the client read `s`: the request's trip, the worker's work and the answer's trip all lie between `s` and the moment `r` reaches the client, so they come out of `r` and never add to it. In real time, `s + r` is no later than the worker's deadline `D`, and so the client stops no later than the worker would; section 7.5 makes the worker's deadline safe. The margin `m` covers what the rule cannot: a difference between the rates of the two clocks (both run on the same node), and the time between the client's last check of its deadline and the effect it then sends. The reference client uses `m` = 100 ms and asks again at most every 200 ms while it checks its deadline.
+
+A client that stops asking loses the lease when `T` passes (worker rule 4); its own deadline has passed before then. A client SHOULD ask well before its deadline, so that renewals by the worker carry over.
+
+```mermaid
+sequenceDiagram
+    participant P as client process
+    participant W as worker
+    participant V as voters
+    Note over P: s0 = clock
+    P->>W: local-lease acquire, wait 30000 ms
+    W->>V: pre-vote, grant (section 7.5)
+    V-->>W: granted, token t
+    Note over W: r0 = D - now
+    W-->>P: held, token t, remaining r0
+    Note over P: deadline = s0 + r0 - m
+    Note over P: s1 = clock
+    P->>W: local-lease held
+    W-->>P: held, token t, remaining r1
+    Note over P: deadline = s1 + r1 - m
+    Note over P: the process dies; the system closes its socket
+    W->>V: release (section 7.5, candidate rule 6)
+    Note over W: the next client's turn: a new grant, a larger token
+```
+
 ### 9.6 The shared-memory link (to be specified)
 
 This section will define the link between two worker processes on the same node that share memory: how the two processes set up the shared region and authenticate each other (with a handshake like section 4.3.1), the layout of the region and its rings, how frames are written, signalled and released, the frame limits, how either side detects that the other has gone, and when a worker falls back to the Unix-socket link.
@@ -952,6 +1037,8 @@ This section will define the link between two worker processes on the same node 
 ```
 
 and the receiver closes the link after it; a peer that receives `refused` closes the link too, and its open requests on it fail. Each side decides about the other, on every link, so admission is mutual and needs no agreement between members. The reference implementation admits every peer when the program gives no decision.
+
+**Local identity.** On a Unix-socket link (section 4.3), the side that accepted the connection asks the operating system who the process at the other end is, when the connection is set up: its effective user id, its effective group id and, where the system reports it, its process id. Linux answers with `SO_PEERCRED`; macOS with `getpeereid` for the user and group and `LOCAL_PEEREPID` for the process. The admission decision sees this identity next to the credential and the detail, and a worker MUST take a local client's identity only from there, never from anything the client sends. A call from that connection carries the identity to the worker's program when the worker runs it itself; a call the worker forwards to another worker does not carry it, since only the operating system of the node can vouch for it. A process id names a process only while it runs, so a worker ties what it grants a local client to the connection, not to the process id. Links of other kinds have no local identity. The reference implementation offers local identity on Linux, macOS and the other systems with Unix sockets; on Windows, which would need named pipes, it has none, and a worker there cannot lend a lease (section 9.5.1).
 
 **Joining.** A newcomer listens first, so that its hello can carry its `listen` address. Then it tries the member addresses it was given, in a random order, so that newcomers spread over the members. On each it opens a link, sends its hello and
 
@@ -1010,6 +1097,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 
 - The QUIC link authenticates both sides by their peer keys and encrypts every frame. Peer IDs are pinned when the connecting side names one; otherwise any peer the admission hook accepts may connect, and in this version that is every peer.
 - The Unix-socket link authenticates both sides but does not encrypt. Any process that can reach the socket can attempt a handshake, and a process that can bind the socket path can relay one; both are processes on the node, which the threat model trusts.
+- A local client's identity (section 9.7) comes from the operating system, which the client cannot forge. It is as trustworthy as the node's kernel and its accounts: any process of the same user is the same identity.
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
 - The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
 - A credential (section 14) is a bearer token: whoever holds it can present it. Credentials are short-lived, travel only over authenticated links, and can be bound to a peer ID. Revocation takes effect at a runtime when its copy of the trust set changes; until then only expiry limits a stolen credential.

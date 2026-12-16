@@ -8,7 +8,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, fenced leases held by a majority of voters with their state stored on disk, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, fenced leases held by a majority of voters with their state stored on disk, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -95,6 +95,20 @@ while let Some(token) = lease.held() {    // `None` once its own deadline has pa
 }
 ```
 
+A worker can also lend its lease to programs on its node (`.lend("scheduler")`, with a `unix://` listen address). From Python, with [`clients/python`](clients/python):
+
+```python
+from noxerve import Client
+
+c = Client.connect_unix("/run/jobs/worker.sock", key_file="me.key")
+print(c.call("org.example.jobs", "jobs.whoami"))   # the worker knows this process's uid and pid from the kernel
+with c.lease("scheduler", wait=30) as lease:      # raises if refused or not granted in time
+    while lease.held():                           # False once this process's own deadline passes
+        run_one_job(lease.token)
+```
+
+The worker releases the lease as soon as the program's connection closes, so a killed program frees it at once, and when the program stops asking in time.
+
 See [docs/architecture.md](docs/architecture.md#the-runtime-library) for the whole API, and [`examples/`](examples) for complete programs.
 
 ## Repository layout
@@ -114,10 +128,13 @@ crates/
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
   noxerve-sim             membership simulations at 1,000 members
   cargo-nox               `cargo nox`: build tools for service authors (pack, inspect, place)
+clients/
+  python                  the client library for Python: calls and leases through a worker on the same node
 examples/
   hello                   a hosted service written with the SDK
   pair                    a native worker; run it twice and the two pair
   lease                   native workers that contend for a lease; kill the holder and another takes over
+  local                   native workers that programs on their node call and hold a lease through, over Unix sockets
   host-wasm               a minimal host that runs one worker of a package
 docs/                     design documentation
 ```

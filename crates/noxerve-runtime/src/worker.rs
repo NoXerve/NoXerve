@@ -69,7 +69,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use noxerve_datatype::{CallableIndex, Value};
-use noxerve_net::{LinkAddr, PeerId, PeerKey};
+use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::{Manifest, StateKind};
 use noxerve_placement::{View, WorkerId};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -79,7 +79,8 @@ use wasmtime::component::Component;
 use crate::callables::{CallableRef, Handle, Route};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::lease::{Lease, LeaseOptions, LeaseRt};
-use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig};
+use crate::lend::Lending;
+use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
 use crate::wire::{self, Admitted, Failure, FailureKind, Frame, Join, RefusedReason, Stored};
@@ -110,6 +111,11 @@ pub struct Presented<'a> {
     pub credential: &'a [u8],
     /// The detail it presented.
     pub detail: &'a Detail,
+    /// Who its process is, according to the kernel, when it is on this
+    /// node and connected over a Unix socket (on Linux, macOS and the
+    /// BSDs); `None` on every other link. The peer cannot forge it: unlike
+    /// the credential and the detail, it is not something the peer sent.
+    pub local: Option<LocalPeer>,
 }
 
 /// What a peer says it is.
@@ -259,6 +265,11 @@ pub struct Request {
     /// The callables the arguments refer to: [`Value::Callable`] `i` is
     /// `callables[i]`.
     pub callables: Vec<Callable>,
+    /// Who the caller's process is, according to the kernel, for a call
+    /// from a client connected directly to this worker over a Unix socket;
+    /// `None` for every other call, including calls forwarded by another
+    /// worker.
+    pub local: Option<LocalPeer>,
 }
 
 impl Request {
@@ -478,6 +489,7 @@ pub struct WorkerBuilder {
     replicas: usize,
     state: BTreeMap<String, StateKind>,
     leases: BTreeMap<String, LeaseOptions>,
+    lend: Vec<String>,
     data_dir: Option<PathBuf>,
     admit: Option<Admit>,
     on_event: Option<OnEvent>,
@@ -577,6 +589,21 @@ impl WorkerBuilder {
         self
     }
 
+    /// Lets the clients on this worker's node hold the declared lease
+    /// `name` through this worker, over a Unix socket it listens on (see
+    /// [`crate::lend`]). The worker contends for the lease on behalf of one
+    /// client at a time, and releases it when that client says so, closes
+    /// its connection, dies, or stops asking whether it holds the lease.
+    /// The program should not contend for a lease it lends.
+    ///
+    /// Local clients are identified by the kernel, which only Unix sockets
+    /// offer here: on other systems, such as Windows, [`start`](Self::start)
+    /// fails.
+    pub fn lend(mut self, name: impl Into<String>) -> Self {
+        self.lend.push(name.into());
+        self
+    }
+
     /// Keeps the worker's durable state under `path`, created if needed:
     /// today, each lease voter's state. Without it, the worker does not
     /// vote on leases (see [`crate::lease`]). Give each worker a directory
@@ -643,6 +670,19 @@ impl WorkerBuilder {
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
+        for name in &self.lend {
+            if !self.leases.contains_key(name) {
+                return Err(WorkerError::Invalid(format!(
+                    "the worker lends the lease {name}, which it does not declare"
+                )));
+            }
+            if cfg!(not(unix)) {
+                return Err(WorkerError::Invalid(format!(
+                    "lending the lease {name} to local clients needs Unix sockets, \
+                     which this system does not offer to the runtime library"
+                )));
+            }
+        }
         for (name, options) in &self.leases {
             if self.state.contains_key(name) {
                 return Err(WorkerError::Invalid(format!(
@@ -705,6 +745,15 @@ impl WorkerBuilder {
             leases.insert(name, Arc::new(rt));
         }
 
+        let lending = self
+            .lend
+            .iter()
+            .filter_map(|name| {
+                let rt = leases.get(name)?.clone();
+                Some((name.clone(), Arc::new(Lending::new(rt))))
+            })
+            .collect();
+
         let (channel, _) = broadcast::channel(1024);
         let events = Events {
             channel,
@@ -718,6 +767,7 @@ impl WorkerBuilder {
             replicas: self.replicas,
             state: self.state.clone(),
             leases,
+            lending,
             credential: self.credential.clone(),
             detail: self.detail.clone(),
             admit: self.admit.take(),
@@ -894,6 +944,7 @@ impl Worker {
             replicas: 3,
             state: BTreeMap::new(),
             leases: BTreeMap::new(),
+            lend: Vec::new(),
             data_dir: None,
             admit: None,
             on_event: None,
@@ -967,7 +1018,13 @@ impl Worker {
         let answer = if worker == self.id() {
             let deadline = Instant::now() + CALL_DEADLINE;
             self.mesh()
-                .call_local(function.to_string(), args, handles, None, deadline)
+                .call_local(
+                    function.to_string(),
+                    args,
+                    handles,
+                    Origin::default(),
+                    deadline,
+                )
                 .await
         } else {
             self.mesh().peer_call(worker, function, args, handles).await
@@ -996,7 +1053,7 @@ impl Worker {
                 key.to_vec(),
                 deadline,
                 idempotent,
-                None,
+                Origin::default(),
             )
             .await
             .map(Reply::from_answer)
@@ -1221,15 +1278,16 @@ async fn run_native(
                 None => break,
             },
         };
-        let (f, args, handles, reply) = match job {
+        let (f, args, handles, local, reply) = match job {
             Job::Call {
                 function,
                 args,
                 handles,
+                local,
                 reply,
                 ..
             } => match functions.map.get(&function) {
-                Some(f) => (f.clone(), args, handles, reply),
+                Some(f) => (f.clone(), args, handles, local, reply),
                 None => {
                     let _ = reply.send(Err(Failure::new(
                         FailureKind::NotFound,
@@ -1252,7 +1310,7 @@ async fn run_native(
                     .get(&local_id)
                     .cloned();
                 match f {
-                    Some(f) => (f, vec![args], handles, reply),
+                    Some(f) => (f, vec![args], handles, None, reply),
                     None => {
                         let _ = reply.send(Err(Failure::new(
                             FailureKind::NotFound,
@@ -1282,6 +1340,7 @@ async fn run_native(
             worker: worker.clone(),
             args,
             callables: handles.into_iter().map(Callable).collect(),
+            local,
         };
         tokio::spawn(async move {
             let answer: Answer = f(request).await.map(Reply::into_answer);

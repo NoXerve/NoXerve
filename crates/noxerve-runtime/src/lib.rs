@@ -16,6 +16,7 @@
 //!   one;
 //! * [`host`]: the wasmtime engine that hosts components;
 //! * [`lease`]: declared leases, fenced and held by a majority of voters;
+//! * [`lend`]: leases that a worker holds for the clients on its node;
 //! * [`packages`]: a content-addressed store of `.nox` packages, for hosts
 //!   that install packages;
 //! * [`wire`]: the frames on a link (version 0, provisional);
@@ -61,6 +62,7 @@ mod callables;
 pub mod client;
 pub mod host;
 pub mod lease;
+pub mod lend;
 mod mesh;
 pub mod packages;
 mod replicas;
@@ -84,7 +86,7 @@ pub use noxerve_datatype as datatype;
 pub use noxerve_datatype::Value;
 pub use noxerve_membership as membership;
 pub use noxerve_net as net;
-pub use noxerve_net::{PeerId, PeerKey};
+pub use noxerve_net::{LocalPeer, PeerId, PeerKey};
 pub use noxerve_pkg as pkg;
 pub use noxerve_placement as placement;
 pub use noxerve_placement::{View, WorkerId};

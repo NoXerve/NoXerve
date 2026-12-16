@@ -158,6 +158,32 @@ pub trait Connection: Send + Sync {
     /// QUIC, within a grace period of two seconds), then the peer's `recv`
     /// returns `Ok(None)`. Sending after `close` fails.
     async fn close(&self);
+
+    /// The operating-system identity of the process at the other end, as
+    /// the kernel reported it when the connection was set up: only on links
+    /// within one node that can ask the kernel (the Unix-socket link on
+    /// Linux, macOS and the BSDs). `None` on every other link.
+    fn local_peer(&self) -> Option<LocalPeer> {
+        None
+    }
+}
+
+/// Who the process at the other end of a connection within one node is,
+/// according to the kernel: never from anything the process sent.
+///
+/// On Linux it comes from `SO_PEERCRED`, on macOS from `getpeereid` and
+/// `LOCAL_PEEREPID`, read when the connection was set up. The user and group
+/// are the effective ones of the process that opened the connection. A
+/// process id names a process only while it runs: after it exits, the
+/// system may give the same id to another process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LocalPeer {
+    /// The effective user id.
+    pub uid: u32,
+    /// The effective group id.
+    pub gid: u32,
+    /// The process id, where the system reports one.
+    pub pid: Option<i32>,
 }
 
 /// What can go wrong on a link.

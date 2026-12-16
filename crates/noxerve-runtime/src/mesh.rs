@@ -32,17 +32,21 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use noxerve_datatype::Value;
 use noxerve_membership::{Config as MembershipConfig, Event as MemberEvent, Membership, Output};
-use noxerve_net::{Connection, LinkAddr, LinkError, Listener, PeerId, PeerKey, QuicLink};
+use noxerve_net::{
+    Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey, QuicLink,
+};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::lease::LeaseRt;
+use crate::lend::Lending;
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, LeaseFrame,
-    Refused, RefusedReason, Release, Reply, Returned, StateFrame, Target,
+    LocalLease, LocalLeaseAnswer, LocalLeaseReply, Refused, RefusedReason, Release, Reply,
+    Returned, StateFrame, Target,
 };
 use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
 
@@ -98,6 +102,8 @@ pub(crate) struct MeshConfig {
     pub state: BTreeMap<String, noxerve_pkg::StateKind>,
     /// The declared leases.
     pub leases: BTreeMap<String, Arc<LeaseRt>>,
+    /// The leases this worker lends to local clients.
+    pub lending: BTreeMap<String, Arc<Lending>>,
     /// What this worker presents for admission.
     pub credential: Vec<u8>,
     /// Facts about this worker, gossiped to the group.
@@ -139,6 +145,7 @@ pub(crate) struct Mesh {
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
     pub(crate) leases: BTreeMap<String, Arc<LeaseRt>>,
+    lending: BTreeMap<String, Arc<Lending>>,
 }
 
 impl std::fmt::Debug for Mesh {
@@ -185,6 +192,7 @@ impl Mesh {
             quic: OnceLock::new(),
             state: Replicas::new(me, config.state),
             leases: config.leases,
+            lending: config.lending,
         });
         (mesh, inbox)
     }
@@ -411,6 +419,13 @@ impl Mesh {
                 .expect("tasks lock")
                 .push(task.abort_handle());
         }
+        for lending in self.lending.values() {
+            let task = tokio::spawn(lending.clone().drive(Arc::downgrade(self)));
+            self.tasks
+                .lock()
+                .expect("tasks lock")
+                .push(task.abort_handle());
+        }
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut every = tokio::time::interval(crate::replicas::ANTI_ENTROPY);
@@ -481,6 +496,8 @@ impl Mesh {
             id,
             peer,
             worker: worker_id(&peer),
+            local: conn.local_peer(),
+            gone: Notify::new(),
             hello: OnceLock::new(),
             dialed: OnceLock::new(),
             admitted: AtomicBool::new(false),
@@ -528,7 +545,7 @@ impl Mesh {
     }
 
     /// A link closed: forget it, and everything it lent or borrowed.
-    fn closed(&self, link: &Arc<Link>) {
+    fn closed(self: &Arc<Self>, link: &Arc<Link>) {
         self.links.lock().expect("links lock").remove(&link.id);
         {
             let mut pool = self.pool.lock().expect("pool lock");
@@ -537,6 +554,9 @@ impl Mesh {
             }
         }
         link.shut();
+        for lending in self.lending.values() {
+            lending.closed(self, link.id);
+        }
         let _ = self.jobs.send(Job::Closed(link.id));
     }
 
@@ -782,6 +802,7 @@ impl Mesh {
                             role: &role,
                             credential: &hello.credential,
                             detail: &hello.detail,
+                            local: link.local,
                         })
                     }
                 };
@@ -936,7 +957,41 @@ impl Mesh {
                     lease.receive(self, link, message);
                 }
             }
+            Frame::LocalLease(request) => {
+                let mesh = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move {
+                    let result = mesh.local_lease(&link, &request).await;
+                    let _ = link.post(&Frame::LocalLeaseReply(LocalLeaseReply {
+                        id: request.id,
+                        result,
+                    }));
+                });
+            }
+            Frame::LocalLeaseReply(_) | Frame::LocalLeaseEvent(_) => {}
         }
+    }
+
+    /// Answers a client's request about a lease this worker lends: only a
+    /// client on this node, whose process the kernel named.
+    async fn local_lease(
+        self: &Arc<Self>,
+        link: &Arc<Link>,
+        request: &LocalLease,
+    ) -> Result<LocalLeaseAnswer, Failure> {
+        if link.is_member() || link.local.is_none() {
+            return Err(Failure::new(
+                FailureKind::Denied,
+                "a lease is lent only to clients on this node, over a Unix socket",
+            ));
+        }
+        let Some(lending) = self.lending.get(&request.name) else {
+            return Err(Failure::new(
+                FailureKind::NotFound,
+                format!("this worker lends no lease {}", request.name),
+            ));
+        };
+        lending.handle(self, link, request.id, request.op).await
     }
 
     /// Refuses the peer on `link`: tells it why, then closes the link.
@@ -1022,14 +1077,18 @@ impl Mesh {
                 vec![],
             ));
         }
-        // Sessions stay with the clients that open them directly.
-        let sessions = (!link.is_member()).then_some(link.id);
+        // Sessions stay with the clients that open them directly, and so
+        // does what the kernel says about a client's process.
+        let from = Origin {
+            sessions: (!link.is_member()).then_some(link.id),
+            local: link.local.filter(|_| !link.is_member()),
+        };
         let Some(key) = key else {
             return self
-                .call_local(function, args, handles, sessions, deadline)
+                .call_local(function, args, handles, from, deadline)
                 .await;
         };
-        self.route(function, args, handles, key, deadline, idempotent, sessions)
+        self.route(function, args, handles, key, deadline, idempotent, from)
             .await
     }
 
@@ -1045,7 +1104,7 @@ impl Mesh {
         key: Vec<u8>,
         deadline: Instant,
         idempotent: bool,
-        sessions: Option<u64>,
+        from: Origin,
     ) -> Answer {
         let view = self.view();
         let ranked = self.place(&key, view.members().len());
@@ -1065,7 +1124,7 @@ impl Mesh {
             }
             .unwrap_or_default();
             let answer = if target == self.me {
-                self.call_local(function.clone(), args.clone(), these, sessions, deadline)
+                self.call_local(function.clone(), args.clone(), these, from, deadline)
                     .await
             } else {
                 match self.member_link(target).await {
@@ -1090,7 +1149,7 @@ impl Mesh {
         function: String,
         args: Vec<Value>,
         handles: Vec<Handle>,
-        sessions: Option<u64>,
+        from: Origin,
         deadline: Instant,
     ) -> Answer {
         let (reply, answer) = oneshot::channel();
@@ -1099,7 +1158,8 @@ impl Mesh {
                 function,
                 args,
                 handles,
-                sessions,
+                sessions: from.sessions,
+                local: from.local,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
@@ -1297,6 +1357,16 @@ impl Mesh {
     }
 }
 
+/// Where a call that this worker runs came from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Origin {
+    /// The client connection whose sessions the call may use and return.
+    pub sessions: Option<u64>,
+    /// What the kernel says about the client's process, for a client
+    /// connected directly over a Unix socket.
+    pub local: Option<LocalPeer>,
+}
+
 async fn wait(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Answer {
     match tokio::time::timeout_at(deadline.into(), answer).await {
         Ok(Ok(answer)) => answer,
@@ -1318,6 +1388,10 @@ pub(crate) struct Link {
     pub(crate) id: u64,
     peer: PeerId,
     pub(crate) worker: WorkerId,
+    /// What the kernel says about the process at the other end.
+    pub(crate) local: Option<LocalPeer>,
+    /// Woken when the link closes.
+    gone: Notify,
     hello: OnceLock<Hello>,
     dialed: OnceLock<String>,
     admitted: AtomicBool,
@@ -1357,8 +1431,21 @@ impl Link {
         self.admitted.load(Ordering::Relaxed)
     }
 
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Completes once the link has closed.
+    pub(crate) async fn gone(&self) {
+        loop {
+            let woken = self.gone.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Queues a frame. Fails if it is too large or the link is closed.
@@ -1523,6 +1610,7 @@ impl Link {
     /// The connection is gone: fail what waits, and drop the tables.
     fn shut(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.gone.notify_waiters();
         self.pending.lock().expect("pending lock").clear();
         let exports = std::mem::take(&mut *self.exports.lock().expect("exports lock"));
         drop(exports);

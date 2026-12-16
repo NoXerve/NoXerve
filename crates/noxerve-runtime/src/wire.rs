@@ -22,6 +22,9 @@
 //! | [`Frame::Release`] | gives back references to a callable that the receiver lent |
 //! | [`Frame::State`] | replicates declared state between workers of one service |
 //! | [`Frame::Lease`] | runs a declared lease between workers of one service |
+//! | [`Frame::LocalLease`] | a local client asks about a lease the worker lends |
+//! | [`Frame::LocalLeaseReply`] | the answer to a [`Frame::LocalLease`] |
+//! | [`Frame::LocalLeaseEvent`] | news of a lent lease, for a client that watches it |
 //!
 //! Callables travel as [`Desc`]riptors, in a table next to the value, as in
 //! a NoxDataType payload: inside the value a callable is its index in that
@@ -70,6 +73,12 @@ pub enum Frame {
     State(StateFrame),
     /// A message of one declared lease.
     Lease(LeaseFrame),
+    /// A local client's request about a lease the worker lends.
+    LocalLease(LocalLease),
+    /// The answer to a [`LocalLease`].
+    LocalLeaseReply(LocalLeaseReply),
+    /// News of a lent lease, for a client that watches it.
+    LocalLeaseEvent(LocalLeaseEvent),
 }
 
 /// Who the sender is.
@@ -632,6 +641,123 @@ pub enum LeasePeer {
     },
 }
 
+/// A local client's request about the lease `name`, which the receiving
+/// worker lends to the clients on its node (protocol.md, section 9.5.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LocalLease {
+    /// Chosen by the client, unique among its open requests on this
+    /// connection; the reply carries it back.
+    pub id: u64,
+    /// The lease's name.
+    pub name: String,
+    /// What the client asks.
+    pub op: LocalLeaseOp,
+}
+
+/// What a local client asks about a lent lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LocalLeaseOp {
+    /// "Hold the lease for me." With a wait of 0, one attempt; otherwise
+    /// the worker contends until it holds the lease for this client or the
+    /// wait ends.
+    Acquire {
+        /// How long to wait, in milliseconds.
+        wait_ms: u64,
+    },
+    /// "Do I still hold it, and for how long?"
+    Held,
+    /// "I have stopped acting; release it."
+    Release,
+    /// "I have stopped acting; hand it over to worker `to`."
+    Handover {
+        /// The worker of the same service that takes the lease.
+        to: WorkerId,
+    },
+    /// "Who holds it?"
+    Holder,
+    /// "Send me its news on this connection."
+    Watch,
+}
+
+/// The answer to a [`LocalLease`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LocalLeaseReply {
+    /// The request's id.
+    pub id: u64,
+    /// The answer, or why there is none.
+    pub result: Result<LocalLeaseAnswer, Failure>,
+}
+
+/// What a worker answers about a lent lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LocalLeaseAnswer {
+    /// The client holds the lease under `token`, for `remaining-us`
+    /// microseconds: the time left before the worker's own deadline, read
+    /// when the worker sent this answer.
+    Held {
+        /// The fencing token.
+        token: LeaseToken,
+        /// Microseconds left before the worker's deadline.
+        remaining_us: u64,
+    },
+    /// The client does not hold the lease.
+    NotHeld,
+    /// The voters refused the attempt; the most telling reason.
+    Refused(LeaseRefusal),
+    /// Done.
+    Done,
+    /// The holder the worker knows of, if any.
+    Holder(Option<LocalLeaseHolder>),
+}
+
+/// A holder of a lease, as a worker knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LocalLeaseHolder {
+    /// The worker that holds it.
+    pub worker: WorkerId,
+    /// Its token.
+    pub token: LeaseToken,
+    /// Whether it holds it for the client that asked.
+    #[serde(default)]
+    pub yours: bool,
+}
+
+/// News of a lent lease, sent to a client that asked to watch it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LocalLeaseEvent {
+    /// The id of the client's `watch` request.
+    pub id: u64,
+    /// The lease's name.
+    pub name: String,
+    /// What happened.
+    pub event: LocalLeaseNews,
+}
+
+/// What happened to a lent lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum LocalLeaseNews {
+    /// The client that watches now holds the lease under the token.
+    Held(LeaseToken),
+    /// The client that watches no longer holds the lease it held under the
+    /// token.
+    Lost(LeaseToken),
+    /// A worker, or another client through this worker, holds the lease
+    /// under the token.
+    Holder {
+        /// The worker.
+        worker: WorkerId,
+        /// The token.
+        token: LeaseToken,
+    },
+}
+
 /// A value as replicated state keeps it: the NoxDataType data and the
 /// callables it refers to, by name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -992,7 +1118,84 @@ mod tests {
                 },
             },
         }));
+        round_trip(Frame::LocalLease(LocalLease {
+            id: 1,
+            name: "leader".into(),
+            op: LocalLeaseOp::Acquire { wait_ms: 30_000 },
+        }));
+        round_trip(Frame::LocalLease(LocalLease {
+            id: 2,
+            name: "leader".into(),
+            op: LocalLeaseOp::Handover { to: 7 },
+        }));
+        round_trip(Frame::LocalLeaseReply(LocalLeaseReply {
+            id: 1,
+            result: Ok(LocalLeaseAnswer::Held {
+                token: LeaseToken {
+                    epoch: 2,
+                    sequence: 1,
+                },
+                remaining_us: 1_800_000,
+            }),
+        }));
+        round_trip(Frame::LocalLeaseReply(LocalLeaseReply {
+            id: 3,
+            result: Ok(LocalLeaseAnswer::Refused(LeaseRefusal::Held { holder: 4 })),
+        }));
+        round_trip(Frame::LocalLeaseReply(LocalLeaseReply {
+            id: 4,
+            result: Ok(LocalLeaseAnswer::Holder(Some(LocalLeaseHolder {
+                worker: 4,
+                token: LeaseToken::default(),
+                yours: false,
+            }))),
+        }));
+        round_trip(Frame::LocalLeaseEvent(LocalLeaseEvent {
+            id: 5,
+            name: "leader".into(),
+            event: LocalLeaseNews::Holder {
+                worker: 4,
+                token: LeaseToken::default(),
+            },
+        }));
         assert!(decode(b"\xff").is_err());
+    }
+
+    #[test]
+    fn local_lease_frames_have_the_documented_form() {
+        use ciborium::cbor;
+        // protocol.md, section 9.5.1.
+        let frame = Frame::LocalLease(LocalLease {
+            id: 1,
+            name: "leader".into(),
+            op: LocalLeaseOp::Held,
+        });
+        let mut expected = Vec::new();
+        ciborium::into_writer(
+            &cbor!({"local-lease" => {"id" => 1, "name" => "leader", "op" => "held"}}).unwrap(),
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(encode(&frame).unwrap().as_ref(), expected.as_slice());
+        let frame = Frame::LocalLeaseReply(LocalLeaseReply {
+            id: 1,
+            result: Ok(LocalLeaseAnswer::Held {
+                token: LeaseToken {
+                    epoch: 2,
+                    sequence: 1,
+                },
+                remaining_us: 5,
+            }),
+        });
+        let mut expected = Vec::new();
+        ciborium::into_writer(
+            &cbor!({"local-lease-reply" => {"id" => 1, "result" => {"Ok" => {"held" => {
+                "token" => {"epoch" => 2, "sequence" => 1}, "remaining-us" => 5}}}}})
+            .unwrap(),
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(encode(&frame).unwrap().as_ref(), expected.as_slice());
     }
 
     #[test]

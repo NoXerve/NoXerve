@@ -32,7 +32,12 @@
 //! however many workers they came through. The client can invoke them or
 //! pass them back in arguments while the connection is open; when it
 //! closes, the worker gives them up.
+//!
+//! A client on the worker's node, connected over a Unix socket, can also
+//! hold a lease that the worker lends ([`Client::lease`], see
+//! [`crate::lend`]).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,8 +45,11 @@ use noxerve_datatype::Value;
 use noxerve_net::{Connection, LinkAddr, LinkError, PeerId, PeerKey};
 
 use crate::callables::CallableRef;
-use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, Reply, Target};
-pub use crate::wire::{FUNCTIONS, Failure, FailureKind, RefusedReason};
+use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, LocalLease, Reply, Target};
+pub use crate::wire::{
+    FUNCTIONS, Failure, FailureKind, LeaseRefusal, LeaseToken, LocalLeaseAnswer, LocalLeaseEvent,
+    LocalLeaseHolder, LocalLeaseNews, LocalLeaseOp, RefusedReason,
+};
 use crate::worker::Detail;
 
 /// How a client connects.
@@ -139,6 +147,7 @@ pub struct Client {
     conn: Box<dyn Connection>,
     next_id: u64,
     hello: Option<Hello>,
+    events: VecDeque<LocalLeaseEvent>,
 }
 
 impl Client {
@@ -187,6 +196,7 @@ impl Client {
             conn,
             next_id: 1,
             hello: None,
+            events: VecDeque::new(),
         })
     }
 
@@ -275,7 +285,9 @@ impl Client {
         }
     }
 
-    async fn answer(&mut self, id: u64) -> Result<Returned, ClientError> {
+    /// The next frame that is not a hello or a refusal. Lease news is kept
+    /// for [`lease_event`](Self::lease_event), and returned too.
+    async fn next_frame(&mut self) -> Result<Frame, ClientError> {
         loop {
             let bytes = self.conn.recv().await?.ok_or(ClientError::Closed)?;
             let frame = wire::decode(&bytes).map_err(|f| ClientError::Protocol(f.message))?;
@@ -296,6 +308,18 @@ impl Client {
                         message: refused.message,
                     });
                 }
+                Frame::LocalLeaseEvent(event) => {
+                    self.events.push_back(event.clone());
+                    return Ok(Frame::LocalLeaseEvent(event));
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    async fn answer(&mut self, id: u64) -> Result<Returned, ClientError> {
+        loop {
+            match self.next_frame().await? {
                 Frame::Reply(Reply { id: got, result }) if got == id => {
                     let returned = result.map_err(ClientError::Failed)?;
                     let callables = returned
@@ -324,6 +348,63 @@ impl Client {
                 // does not use.
                 _ => {}
             }
+        }
+    }
+
+    /// Asks the worker about the lease `name` that it lends to the clients
+    /// on its node, and waits for the answer. Only a client connected over
+    /// a Unix socket may ask; see [`crate::lend`] and protocol.md, section
+    /// 9.5.1.
+    ///
+    /// The answer to [`LocalLeaseOp::Acquire`] and [`LocalLeaseOp::Held`]
+    /// gives the time left before the worker's own deadline, read when the
+    /// worker answered. A client that acts under the lease takes its own
+    /// deadline as the time it sent the request, plus that time, minus a
+    /// margin of its own, on its monotonic clock.
+    pub async fn lease(
+        &mut self,
+        name: &str,
+        op: LocalLeaseOp,
+    ) -> Result<LocalLeaseAnswer, ClientError> {
+        let id = self.next();
+        let wait = match op {
+            LocalLeaseOp::Acquire { wait_ms } => {
+                Duration::from_millis(wait_ms).max(crate::mesh::CALL_DEADLINE)
+            }
+            _ => crate::mesh::CALL_DEADLINE,
+        } + Duration::from_secs(2);
+        let frame = Frame::LocalLease(LocalLease {
+            id,
+            name: name.to_string(),
+            op,
+        });
+        self.conn
+            .send(wire::encode(&frame).map_err(ClientError::Failed)?)
+            .await?;
+        let answer = async {
+            loop {
+                if let Frame::LocalLeaseReply(reply) = self.next_frame().await?
+                    && reply.id == id
+                {
+                    return reply.result.map_err(ClientError::Failed);
+                }
+            }
+        };
+        match tokio::time::timeout(wait, answer).await {
+            Ok(answer) => answer,
+            Err(_) => Err(ClientError::Timeout(wait)),
+        }
+    }
+
+    /// The next news of a lease this client watches
+    /// ([`LocalLeaseOp::Watch`]), waiting for it if none has arrived.
+    pub async fn lease_event(&mut self) -> Result<LocalLeaseEvent, ClientError> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(event);
+            }
+            // Other frames have no waiter now.
+            let _ = self.next_frame().await?;
         }
     }
 

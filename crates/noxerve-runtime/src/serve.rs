@@ -193,6 +193,9 @@ pub(crate) enum Job {
         /// The client connection whose sessions the call may use and
         /// return, if it came from a client connected to this worker.
         sessions: Option<u64>,
+        /// What the kernel says about the caller's process, if it is a
+        /// client connected to this worker over a Unix socket.
+        local: Option<noxerve_net::LocalPeer>,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },

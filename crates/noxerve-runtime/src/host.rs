@@ -679,6 +679,7 @@ impl Hosted {
                 handles,
                 sessions,
                 reply,
+                ..
             } => {
                 let answer = match self.call_with(&function, args, handles, sessions).await {
                     Ok(r) => Ok((r.value, r.callables)),
@@ -1124,6 +1125,7 @@ mod tests {
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
             leases: Default::default(),
+            lending: Default::default(),
             credential: Vec::new(),
             detail: Default::default(),
             admit: None,
