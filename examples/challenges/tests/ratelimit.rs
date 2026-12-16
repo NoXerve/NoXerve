@@ -69,13 +69,19 @@ async fn never_more_than_the_limit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_split_by_view_admits_too_much_in_a_partition() {
     let c = Cluster::start(SERVICE, 4, false, |b, _| ratelimit::declare(b)).await;
-    c.net.partition(&[&[0, 1], &[2, 3]]);
-    c.until_views(&[0, 1]).await;
-    c.until_views(&[2, 3]).await;
+    // The majority drops worker 3 and splits the whole limit three ways.
+    // Worker 3, cut off alone, is degraded and accuses nobody, so it keeps
+    // all four in its view and admits its quarter besides.
+    c.net.partition(&[&[0, 1, 2], &[3]]);
+    c.until_views(&[0, 1, 2]).await;
     let mut total = 0;
     for i in 0..4 {
         let split = SplitLimiter::new(c.worker(i), LIMIT);
         total += (0..100).filter(|_| split.admit()).count() as i64;
     }
-    assert_eq!(total, 2 * LIMIT, "each side admits the whole limit");
+    assert_eq!(
+        total,
+        LIMIT + LIMIT / 4,
+        "the majority admits the whole limit, and worker 3 its share"
+    );
 }
