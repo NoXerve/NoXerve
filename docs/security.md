@@ -12,11 +12,13 @@ Inside that boundary:
 ## Between workers
 
 - **Every worker has its own peer key**, a key pair generated for its process; its peer ID is derived from the public key. Peer keys identify workers, not users.
-- **QUIC with mutual TLS 1.3** between nodes (quinn and rustls). Forward secrecy and authenticated encryption come from TLS 1.3.
+- **QUIC with mutual TLS 1.3** between nodes (quinn and rustls). Forward secrecy and authenticated encryption come from TLS 1.3. A connection carries one bidirectional stream, and its transport parameters let the peer open no other.
+- **Proof before identity.** A link looks at who the peer is only once the handshake has proved that the peer holds its key (TLS 1.3's `CertificateVerify`, or the Unix link's signed challenge). The expected peer ID and the link's admission hook never act on a peer ID that was not proven.
 - **Links without their own encryption** (plain TCP, serial, radio) will get it from the runtime library (planned): Noise, or EDHOC on constrained links. See [platform.md](platform.md). Shared-memory and Unix-socket links between workers on one node rely on the operating system's process isolation.
-- **Admission.** Every worker and client presents a credential in its hello, and the program on the other side decides whether to admit it, on every link (see [protocol.md, section 9.7](protocol.md#97-admission-and-joining)). A newcomer joins through any reachable member; no member is a designated entry point. A worker that a member refuses is not admitted to that member's view. What a credential is (a shared secret, a signed token issued by an existing member) is the program's choice; issued credentials are planned.
+- **Admission.** Every worker and client presents a credential in its hello, and the program on the other side decides whether to admit it, on every link (see [protocol.md, section 9.7](protocol.md#97-admission-and-joining)). Admission is required: a worker does not start without an admission decision. Admitting every peer is an explicit choice (`admit_any`), meant for tests, examples and closed networks where reaching a worker is the permission. A newcomer joins through any reachable member; no member is a designated entry point. A worker that a member refuses is not admitted to that member's view. What a credential is (a shared secret, a signed token issued by an existing member) is the program's choice; issued credentials are planned.
 - **Relayed links.** Two members that cannot link directly talk through one or two members that link to both. The ends run TLS 1.3 inside the relayed stream, with the same certificates and peer checks as the QUIC link, so a relay sees only routing fields and ciphertext: it cannot read a frame, and a byte it changes fails the receiver's record check. The opening end pins the other end's peer ID; the accepting end pins the peer ID the stream names as its source. Admission stays with the two ends, on the hello inside the session. See [protocol.md, sections 4.4 and 9.8](protocol.md#44-the-relayed-link).
 - **Nothing a relay says is trusted.** Routing fields and the `via` lists that members gossip only choose a path; they never stand in for the end-to-end checks. A stranger cannot use a relay at all: a member opens and passes on streams only for admitted members of its group, towards members of its view, and the accepting end refuses a source outside its view before the session starts. Each member caps the streams it passes on (256 in all, 32 from one link), and relays at most two hops deep.
+- **Bounded relay buffers.** A relay grants credit for the bytes of each stream, so it holds at most a window for each direction of each stream it passes on, counting the bytes queued on its next link, and it accepts a stream only while both windows fit in its total (128 KiB and 64 MiB by default). Senders wait for credit; a sender that sends more than its credit loses the stream. An end holds at most a window it has not read. See [protocol.md, section 9.8](protocol.md#98-relayed-streams).
 - One connection per pair of workers that talk, with many streams on it.
 
 ## Inside a worker process
@@ -45,6 +47,10 @@ Inside that boundary:
 - **Checks on calls (planned).** Runtimes do not yet carry credentials on calls or check them, and links and membership do not yet ask for admission credentials.
 
 The format and the check are specified in [protocol.md](protocol.md), section 14.
+
+## Fuzzing
+
+The code that reads bytes from peers, packages and callers is fuzzed with libFuzzer (`fuzz/`, cargo-fuzz): the frames between workers, NoxDataType payloads, membership messages between members in memory, both sides of the Unix-link handshake, manifests, the tar stream of a package (nothing may be written or linked outside the destination), and caller credentials with their check. The corpora start from the test vectors in `spec/vectors`. Every target runs each night in CI.
 
 ## Destructive calls (planned)
 

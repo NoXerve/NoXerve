@@ -97,7 +97,7 @@ let worker = Worker::builder("org.example.greeter")
 | an advertised address | the address the other workers dial, when it differs from the first listen address: a socket bound to `0.0.0.0` or `[::]`, a NAT, a published port |
 | join addresses | members to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
-| an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |
+| an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link; required, and `admit_any` admits every peer for tests and closed networks |
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
 | native functions, or a WebAssembly component | what answers calls |
 | declared state | `map`, `register` and `blob` objects, and leases; a component's manifest declares the objects |

@@ -214,6 +214,7 @@ A program declares a `blob` object with `Worker::builder(..).blob(name)`, or `bl
 ```rust
 let worker = Worker::builder("org.example.files")
     .key_file("files.key")
+    .admit(admit)                       // the program's admission decision
     .data_dir("files-data")             // where the chunks and pins live
     .blob_with("files", BlobOptions::new().replicas(3))
     .start()
@@ -438,6 +439,7 @@ A program declares a lease with `Worker::builder(..).lease(name)`, or `lease_wit
 ```rust
 let worker = Worker::builder("org.example.jobs")
     .key_file("jobs.key")
+    .admit(admit)                   // the program's admission decision
     .data_dir("jobs-data")          // where the voter keeps its durable state
     .lease("scheduler")             // or .lease_with("scheduler", LeaseOptions::new().voters(5))
     .start()
