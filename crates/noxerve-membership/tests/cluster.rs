@@ -1,7 +1,8 @@
 //! Whole clusters on the deterministic simulated network.
 //!
-//! Each test runs several seeds. Times are virtual; one protocol period is
-//! the default 1 s.
+//! Each test runs several seeds. Times are virtual, and only the simulated
+//! drivers see them: each member runs one round of its loop per second of
+//! virtual time unless a test changes its pace, so results read as rounds.
 
 use noxerve_membership::sim::{NetConfig, Sim, Slowness};
 use noxerve_membership::{Config, Event, Status};
@@ -15,8 +16,13 @@ fn secs(s: f64) -> Duration {
     Duration::from_secs_f64(s)
 }
 
-fn period() -> Duration {
-    Config::default().probe_interval
+/// `n` rounds of the default pace.
+fn rounds(n: f64) -> Duration {
+    NetConfig::default().round.mul_f64(n)
+}
+
+fn in_rounds(d: Duration) -> f64 {
+    d.as_secs_f64() / NetConfig::default().round.as_secs_f64()
 }
 
 /// Starts `n` workers. Worker 0 starts the cluster; every other one joins
@@ -41,8 +47,8 @@ fn grow(seed: u64, n: u64, loss: f64) -> (Sim, Duration) {
         sim.start(id, vec![Sim::addr(contact)]);
     }
     let took = sim
-        .run_until_true(secs(120.0), secs(0.1), Sim::converged)
-        .unwrap_or_else(|| panic!("seed {seed}: no convergence within 120 s"));
+        .run_until_true(rounds(120.0), secs(0.1), Sim::converged)
+        .unwrap_or_else(|| panic!("seed {seed}: no convergence within 120 rounds"));
     (sim, took)
 }
 
@@ -50,8 +56,9 @@ fn grow(seed: u64, n: u64, loss: f64) -> (Sim, Duration) {
 fn fifty_members_converge_from_joins_through_random_members() {
     for seed in SEEDS {
         let (sim, took) = grow(seed, N, 0.0);
-        eprintln!("seed {seed}: converged {took:?} after the last join");
-        assert!(took <= secs(20.0), "seed {seed}: took {took:?}");
+        let took = in_rounds(took);
+        eprintln!("seed {seed}: converged {took:.1} rounds after the last join");
+        assert!(took <= 20.0, "seed {seed}: took {took} rounds");
         assert_eq!(sim.stats().false_deaths, 0);
         // Every view is the same placement input.
         let view = sim.member(0).view();
@@ -61,13 +68,16 @@ fn fifty_members_converge_from_joins_through_random_members() {
     }
 }
 
-/// The detection bound the tests hold the protocol to: two periods to the
-/// first failed probe, the shortest suspicion timeout (a crashed member is
-/// soon confirmed by many), then `4 × ceil(log10 n)` periods for the
+/// The detection bound the tests hold the protocol to, in rounds: four
+/// rounds to the first missed probe (one for the direct phase, up to three
+/// for the helpers' nacks), the progress a confirmed suspicion waits for
+/// (a crashed member is soon confirmed by its observers), in rounds with
+/// others' progress, then `4 × ceil(log10 n)` rounds for the
 /// verdict to reach everyone.
 fn detection_bound(n: usize) -> Duration {
-    let spread = 4 * (n as f64).log10().ceil() as u32;
-    Config::default().suspicion_timeout(n) + period() * (2 + spread)
+    let spread = 4.0 * (n as f64).log10().ceil();
+    let wait = Config::default().suspicion_rounds(n) as f64;
+    rounds(4.0 + wait + spread)
 }
 
 #[test]
@@ -81,7 +91,11 @@ fn a_crashed_member_is_detected_by_all_within_the_bound() {
         let took = sim
             .run_until_true(bound, secs(0.1), |s| s.all_dropped(victim))
             .unwrap_or_else(|| panic!("seed {seed}: not detected within {bound:?}"));
-        eprintln!("seed {seed}: crash detected by all in {took:?} (bound {bound:?})");
+        eprintln!(
+            "seed {seed}: crash detected by all in {:.1} rounds (bound {:.1})",
+            in_rounds(took),
+            in_rounds(bound)
+        );
         for id in (0..N).filter(|&id| id != victim) {
             let m = sim.member(id);
             assert_eq!(m.status(victim), Some(Status::Dead));
@@ -97,10 +111,11 @@ fn no_false_deaths_at_ten_percent_loss() {
     for seed in SEEDS {
         let (mut sim, took) = grow(seed, N, 0.10);
         let before = sim.stats().clone();
-        sim.run_for(period() * 300);
+        sim.run_for(rounds(300.0));
         let after = sim.stats();
         eprintln!(
-            "seed {seed}: converged in {took:?}; in 300 periods: {} false suspicions, {} false deaths",
+            "seed {seed}: converged in {:.1} rounds; in 300 rounds: {} false suspicions, {} false deaths",
+            in_rounds(took),
             after.false_suspicions - before.false_suspicions,
             after.false_deaths - before.false_deaths
         );
@@ -118,15 +133,15 @@ fn a_suspicion_is_refuted() {
     for seed in SEEDS {
         let (mut sim, _) = grow(seed, N, 0.0);
         let x: WorkerId = 1 + seed % (N - 1);
-        // Cut x off until someone suspects it (a few periods), then
-        // reconnect it, well before the suspicion can time out.
+        // Cut x off until someone suspects it (a few rounds), then
+        // reconnect it, well before a verdict.
         sim.isolate(x, true);
-        sim.run_until_true(period() * 10, secs(0.1), |s| {
+        sim.run_until_true(rounds(10.0), secs(0.1), |s| {
             s.records().iter().any(|r| r.event == Event::Suspected(x))
         })
-        .expect("x is probed within 10 periods");
+        .expect("x is probed within 10 rounds");
         sim.isolate(x, false);
-        sim.run_for(period() * 20);
+        sim.run_for(rounds(20.0));
         let suspected = sim
             .records()
             .iter()
@@ -161,9 +176,12 @@ fn a_graceful_leave_is_seen_by_all_without_a_death() {
         let x: WorkerId = seed * 11 % N;
         sim.leave(x);
         let took = sim
-            .run_until_true(period() * 10, secs(0.1), |s| s.all_dropped(x))
+            .run_until_true(rounds(10.0), secs(0.1), |s| s.all_dropped(x))
             .unwrap_or_else(|| panic!("seed {seed}: the leave did not spread"));
-        eprintln!("seed {seed}: leave seen by all in {took:?}");
+        eprintln!(
+            "seed {seed}: leave seen by all in {:.1} rounds",
+            in_rounds(took)
+        );
         for id in (0..N).filter(|&id| id != x) {
             assert_eq!(sim.member(id).status(x), Some(Status::Left));
         }
@@ -172,12 +190,12 @@ fn a_graceful_leave_is_seen_by_all_without_a_death() {
     }
 }
 
-/// Messages each member sends per period, in a converged cluster of `n`.
+/// Messages each member sends per round, in a converged cluster of `n`.
 fn load(seed: u64, n: u64) -> (f64, f64) {
     let (mut sim, _) = grow(seed, n, 0.0);
     let before: Vec<u64> = (0..n).map(|id| sim.sent_by(id)).collect();
     let periods = 200;
-    sim.run_for(period() * periods);
+    sim.run_for(rounds(periods as f64));
     let sent: Vec<f64> = (0..n)
         .map(|id| (sim.sent_by(id) - before[id as usize]) as f64 / periods as f64)
         .collect();
@@ -191,7 +209,7 @@ fn message_load_per_member_and_period_is_constant() {
     let mut means = Vec::new();
     for n in [10, 50, 150] {
         let (mean, max) = load(5, n);
-        eprintln!("{n} members: {mean:.2} messages per member per period, busiest {max:.2}");
+        eprintln!("{n} members: {mean:.2} messages per member per round, busiest {max:.2}");
         // One ping and, on average, one ack; the full-list exchange adds a
         // little.
         assert!(mean <= 2.5, "{n} members: mean {mean}");
@@ -212,7 +230,7 @@ fn a_run_is_repeatable() {
 }
 
 // Heterogeneous nodes and networks. Each scenario runs with the defaults
-// (local health awareness, site awareness, learned timeouts) and with
+// (local health awareness, site awareness, learned rounds) and with
 // `Config::uniform()`, which turns all three off.
 
 const SITES: [&str; 3] = ["a", "b", "c"];
@@ -234,8 +252,8 @@ fn grow_with(seed: u64, n: u64, net: NetConfig, config: &Config, sites: &[&str],
         sim.run_for(secs(0.1));
         sim.start(id, vec![Sim::addr(pick.below(id))]);
     }
-    sim.run_until_true(secs(120.0), secs(0.1), Sim::converged)
-        .unwrap_or_else(|| panic!("seed {seed}: no convergence within 120 s"));
+    sim.run_until_true(rounds(120.0), secs(0.1), Sim::converged)
+        .unwrap_or_else(|| panic!("seed {seed}: no convergence within 120 rounds"));
     sim.set_loss(loss);
     sim
 }
@@ -270,7 +288,7 @@ fn slow_down_some(sim: &mut Sim, n: u64, seed: u64) -> Vec<WorkerId> {
     slow
 }
 
-/// What a steady run of `periods` periods produced.
+/// What a steady run of `periods` rounds produced.
 #[derive(Debug, Default)]
 struct Steady {
     false_suspicions_of_healthy: u64,
@@ -282,7 +300,7 @@ struct Steady {
 
 fn steady(sim: &mut Sim, periods: u32) -> Steady {
     let before = sim.stats().clone();
-    sim.run_for(period() * periods);
+    sim.run_for(rounds(f64::from(periods)));
     let after = sim.stats();
     let messages = after.messages - before.messages;
     let n = sim.running().len() as f64;
@@ -312,19 +330,19 @@ fn share() -> f64 {
     Config::default().cross_site_share
 }
 
-/// A crash in one site: the bound above, plus `ceil(1 / share)` periods
+/// A crash in one site: the bound above, plus `ceil(1 / share)` rounds
 /// for the verdict to cross to the other sites (each member of the site
 /// sends that share of its probes, which carry gossip, to other sites).
 fn site_detection_bound(n: usize) -> Duration {
-    detection_bound(n) + period() * (1.0 / share()).ceil() as u32
+    detection_bound(n) + rounds((1.0 / share()).ceil())
 }
 
 /// A whole site of `l` members fails. Each of them is probed from outside
-/// about `share` times per period, so all of them are probed at least once
-/// within `(ln l + 5) / share` periods with probability above 99%; then the
+/// about `share` times per round, so all of them are probed at least once
+/// within `(ln l + 5) / share` rounds with probability above 99%; then the
 /// single-crash bound applies.
 fn site_failure_bound(n: usize, l: usize) -> Duration {
-    period().mul_f64(((l as f64).ln() + 5.0) / share()) + detection_bound(n)
+    rounds(((l as f64).ln() + 5.0) / share()) + detection_bound(n)
 }
 
 #[test]
@@ -345,26 +363,28 @@ fn slow_members_do_not_accuse_healthy_ones() {
             let (took, _) = detect(&mut sim, victim, bound)
                 .unwrap_or_else(|| panic!("seed {seed}: crash not detected within {bound:?}"));
             eprintln!(
-                "seed {seed}, local health {}: {} false suspicions of healthy members, {} of slow ones, {} false deaths, {:.2} messages per member per period; crash detected in {took:?}",
+                "seed {seed}, local health {}: {} false suspicions of healthy members, {} of slow ones, {} false deaths, {:.2} messages per member per round; crash detected in {:.1} rounds",
                 if lha { "on" } else { "off" },
                 s.false_suspicions_of_healthy,
                 s.false_suspicions_of_slow,
                 s.false_deaths,
-                s.messages_per_member_period
+                s.messages_per_member_period,
+                in_rounds(took),
             );
+            assert_eq!(s.false_deaths, 0, "seed {seed}");
             if lha {
                 with += s.false_suspicions_of_healthy;
-                assert_eq!(s.false_deaths, 0, "seed {seed}");
             } else {
                 without += s.false_suspicions_of_healthy;
             }
         }
     }
-    assert!(
-        without >= 40,
-        "slow members should accuse healthy ones without LHA"
-    );
-    assert!(with * 10 <= without, "{with} with LHA, {without} without");
+    // A slow member's probes miss nobody: it handles the acks that wait
+    // in its queue before its next round, and its helpers' nacks rank the
+    // target only against members that answered. Local health awareness
+    // only slows its probing further.
+    assert_eq!(with, 0, "with local health awareness");
+    assert_eq!(without, 0, "without local health awareness");
 }
 
 #[test]
@@ -378,12 +398,14 @@ fn three_sites_probe_mostly_inside_and_detect_within_the_bound() {
             let (inside, across) = detect(&mut sim, seed * 7 % n, bound)
                 .unwrap_or_else(|| panic!("seed {seed}: crash not detected within {bound:?}"));
             eprintln!(
-                "seed {seed}, site awareness {}: {:.0}% of messages cross sites, {} false suspicions, {} false deaths, {:.2} messages per member per period; crash detected inside its site in {inside:?}, across sites in {across:?}",
+                "seed {seed}, site awareness {}: {:.0}% of messages cross sites, {} false suspicions, {} false deaths, {:.2} messages per member per round; crash detected inside its site in {:.1} rounds, across sites in {:.1} rounds",
                 if aware { "on" } else { "off" },
                 s.cross_site_share * 100.0,
                 s.false_suspicions_of_healthy,
                 s.false_deaths,
-                s.messages_per_member_period
+                s.messages_per_member_period,
+                in_rounds(inside),
+                in_rounds(across),
             );
             assert_eq!(s.false_deaths, 0, "seed {seed}");
             assert!(s.messages_per_member_period <= 3.0);
@@ -394,13 +416,12 @@ fn three_sites_probe_mostly_inside_and_detect_within_the_bound() {
                     s.cross_site_share
                 );
                 assert!(s.false_suspicions_of_healthy <= 3, "seed {seed}");
-                // Member 0 is in site a: it learned a short timeout there
-                // and a longer one for site b.
+                // Member 0 is in site a: acks from every site come back
+                // within the round, so it waits one round for each.
                 let m = sim.member(0);
-                let c = Config::default();
-                assert_eq!(m.probe_timeout_for(Some("a")), c.probe_timeout_min);
-                let far = m.probe_timeout_for(Some("b"));
-                assert!(far > secs(0.16) && far <= c.probe_timeout_max, "{far:?}");
+                let health = m.local_health();
+                assert_eq!(m.probe_rounds_for(Some("a")), 1 + health);
+                assert_eq!(m.probe_rounds_for(Some("b")), 1 + health);
             }
         }
     }
@@ -423,8 +444,10 @@ fn a_whole_site_failure_is_detected_within_the_bound() {
                 })
                 .unwrap_or_else(|| panic!("seed {seed}: site b not dropped within {bound:?}"));
             eprintln!(
-                "seed {seed}, site awareness {}: all of site b dropped by everyone in {took:?} (bound {bound:?})",
-                if aware { "on" } else { "off" }
+                "seed {seed}, site awareness {}: all of site b dropped by everyone in {:.1} rounds (bound {:.1})",
+                if aware { "on" } else { "off" },
+                in_rounds(took),
+                in_rounds(bound),
             );
             assert_eq!(sim.stats().false_deaths, 0, "seed {seed}");
             assert!(sim.converged());
@@ -449,13 +472,15 @@ fn slow_members_on_three_lossy_sites() {
             let (inside, across) = detect(&mut sim, seed * 7 % n, bound)
                 .unwrap_or_else(|| panic!("seed {seed}: crash not detected within {bound:?}"));
             eprintln!(
-                "seed {seed}, features {}: {} false suspicions of healthy members, {} of slow ones, {} false deaths, {:.2} messages per member per period, {:.0}% across sites; crash detected inside its site in {inside:?}, across sites in {across:?}",
+                "seed {seed}, features {}: {} false suspicions of healthy members, {} of slow ones, {} false deaths, {:.2} messages per member per round, {:.0}% across sites; crash detected inside its site in {:.1} rounds, across sites in {:.1} rounds",
                 if on { "on" } else { "off" },
                 s.false_suspicions_of_healthy,
                 s.false_suspicions_of_slow,
                 s.false_deaths,
                 s.messages_per_member_period,
                 s.cross_site_share * 100.0,
+                in_rounds(inside),
+                in_rounds(across),
             );
             assert_eq!(s.false_deaths, 0, "seed {seed}");
             if on {
@@ -465,8 +490,135 @@ fn slow_members_on_three_lossy_sites() {
             }
         }
     }
-    assert!(
-        with * 4 <= without,
-        "{with} with the features, {without} without"
-    );
+    // Healthy members are suspected only when loss takes an ack and the
+    // helpers' pings or acks too: a handful per seed, with or without the
+    // features.
+    assert!(with <= 40, "{with} with the features");
+    assert!(without <= 60, "{without} without");
+}
+
+// Pauses, isolation and slow loops. Each member's loop runs at its own
+// pace; none of these may make a member accuse a healthy one.
+
+/// Suspicions of members other than `except`, by anyone.
+fn suspicions_of_others(sim: &Sim, except: WorkerId) -> usize {
+    sim.records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::Suspected(x) if x != except))
+        .count()
+}
+
+#[test]
+fn a_paused_member_accuses_nobody() {
+    let n = 30;
+    for seed in SEEDS {
+        let (mut sim, _) = grow(seed, n, 0.0);
+        sim.run_for(rounds(20.0));
+        let p: WorkerId = seed * 5 % n;
+        let before = sim.records().len();
+        // Paused for 20 rounds: its probes, its helpers' nacks and the acks
+        // to its probes all wait in its queue. It handles them before its
+        // next round, so none of its probes misses.
+        sim.pause(p, rounds(20.0));
+        sim.run_for(rounds(40.0));
+        let accused: Vec<_> = sim.records()[before..]
+            .iter()
+            .filter(|r| matches!(r.event, Event::Suspected(x) if x != p))
+            .collect();
+        eprintln!(
+            "seed {seed}: {p} paused for 20 rounds; {} suspicions of others, {} of {p}",
+            accused.len(),
+            sim.records()[before..]
+                .iter()
+                .filter(|r| r.event == Event::Suspected(p))
+                .count()
+        );
+        assert!(accused.is_empty(), "seed {seed}: {accused:?}");
+        // The others suspected it while it was paused; it refuted on
+        // waking, or rejoined after a verdict.
+        assert!(sim.member(p).incarnation() > 0, "seed {seed}");
+        sim.run_until_true(rounds(40.0), secs(0.1), Sim::converged)
+            .unwrap_or_else(|| panic!("seed {seed}: no convergence after the pause"));
+    }
+}
+
+#[test]
+fn an_isolated_member_accuses_nobody_and_marks_itself_degraded() {
+    let n = 30;
+    for seed in SEEDS {
+        let (mut sim, _) = grow(seed, n, 0.0);
+        let x: WorkerId = seed * 3 % n;
+        assert!(!sim.member(x).is_degraded());
+        sim.isolate(x, true);
+        sim.run_for(rounds(40.0));
+        let own: Vec<_> = sim
+            .records()
+            .iter()
+            .filter(|r| r.observer == x && matches!(r.event, Event::Suspected(_) | Event::Died(_)))
+            .collect();
+        let m = sim.member(x);
+        eprintln!(
+            "seed {seed}: {x} isolated for 40 rounds: {} verdicts of its own, degraded {}, view of {}, local health {}",
+            own.len(),
+            m.is_degraded(),
+            m.len(),
+            m.local_health()
+        );
+        assert!(own.is_empty(), "seed {seed}: {own:?}");
+        assert_eq!(m.len(), n as usize, "seed {seed}: it dropped nobody");
+        assert!(m.is_degraded(), "seed {seed}");
+        // The others did drop it. Reconnected, it learns of the verdict,
+        // refutes it and is back.
+        assert!(sim.all_dropped(x), "seed {seed}");
+        assert_eq!(suspicions_of_others(&sim, x), 0, "seed {seed}");
+        sim.isolate(x, false);
+        let took = sim
+            .run_until_true(rounds(60.0), secs(0.1), Sim::converged)
+            .unwrap_or_else(|| panic!("seed {seed}: {x} did not come back"));
+        eprintln!(
+            "seed {seed}: back in the views in {:.1} rounds",
+            in_rounds(took)
+        );
+        assert!(!sim.member(x).is_degraded());
+    }
+}
+
+/// Slow loops: a member whose rounds last `F` times as long as the others',
+/// and which takes 25 ms per message, is never declared dead, on a network
+/// that loses 5% of messages.
+#[test]
+fn a_member_up_to_f_times_slower_is_never_declared_dead() {
+    let n = 30;
+    for seed in SEEDS {
+        for f in [2.0, 4.0, 8.0] {
+            let net = NetConfig {
+                handling: secs(0.0002),
+                ..NetConfig::default()
+            };
+            let mut sim = grow_with(seed, n, net, &Config::default(), &[], 0.05);
+            let slow: Vec<WorkerId> = (0..n).filter(|id| id % 10 == 4).collect();
+            for &id in &slow {
+                sim.set_pace(id, f);
+                sim.slow_down(
+                    id,
+                    Slowness {
+                        factor: 125.0,
+                        stall_every: secs(1.0e6),
+                        stall_min: Duration::ZERO,
+                        stall_max: Duration::ZERO,
+                    },
+                );
+            }
+            let s = steady(&mut sim, 300);
+            eprintln!(
+                "seed {seed}, {f} times slower: {} false suspicions of slow members, {} of healthy ones, {} false deaths",
+                s.false_suspicions_of_slow, s.false_suspicions_of_healthy, s.false_deaths
+            );
+            assert_eq!(s.false_deaths, 0, "seed {seed}, {f} times slower");
+            for &id in &slow {
+                assert!(!sim.member(id).is_degraded(), "seed {seed}");
+            }
+            assert!(sim.converged(), "seed {seed}");
+        }
+    }
 }

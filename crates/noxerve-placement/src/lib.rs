@@ -31,6 +31,7 @@
 //! master group: every worker computes every answer itself.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod balance;
 pub mod fanout;

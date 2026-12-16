@@ -280,13 +280,13 @@ Why this layout:
 
 #### Repair
 
-Each member runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The tree is the fast path; gossip is the safety net.
+Each member runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The caller calls its `tick` at a pace of its choosing, a tick carrying no value, and every wait is a count of those ticks; the defaults suit a tick every 25 ms. The tree is the fast path; gossip is the safety net.
 
 - **Push.** A member that receives a message for the first time delivers it and forwards it to its children, however the message reached it, so a member that was repaired repairs its subtree too.
-- **Gaps.** Sequence numbers are per sender. A member that receives message 9 before message 8 waits briefly for the tree, then pulls 8 from its parent in 8's tree.
-- **Checks.** Shortly after delivering a message, a member sends its digest (the highest sequence number it has delivered, per sender) to its children in that message's tree, and a little later to its grandchildren. A child that a lost copy missed learns of the message from its parent; a member whose parent crashed learns of it from its grandparent. Either pulls it from whoever told it.
-- **Gossip.** For a few rounds after it last delivered something new, a member also sends its digest to one random member per round. This finds what both a parent and a grandparent missed, and the last message of a burst, which no gap reveals.
-- **Pulls.** A pull goes first to the member that revealed the message, then to the parent in the tree, then to random members, until a retry limit, after which the message is reported lost.
+- **Gaps.** Sequence numbers are per sender. A member that receives message 9 before message 8 waits 3 ticks for the tree, then pulls 8 from its parent in 8's tree.
+- **Checks.** 3 ticks after delivering a message, a member sends its digest (the highest sequence number it has delivered, per sender) to its children in that message's tree, and 6 ticks after, to its grandchildren. A child that a lost copy missed learns of the message from its parent; a member whose parent crashed learns of it from its grandparent. Either pulls it from whoever told it.
+- **Gossip.** For 10 digests after it last delivered something new, a member also sends its digest to one random member every 4 ticks. This finds what both a parent and a grandparent missed, and the last message of a burst, which no gap reveals.
+- **Pulls.** A pull goes first to the member that revealed the message, then to the parent in the tree, then to random members. It moves on when the member asked is reported unreachable or leaves the view, or after 5 ticks without an answer, at most 10 times, after which the message is reported lost.
 - **View changes.** When membership removes a member, every member recomputes trees on the new view, and a pull waiting on the removed member is sent again at once, to the parent in the new tree.
 
 A parent crashes before forwarding; the grandparent's check repairs the subtree:
@@ -299,7 +299,7 @@ sequenceDiagram
     participant C as Children of X
     G->>P: data (sender S, seq 7)
     Note over P: crashes before forwarding
-    Note over G: two check delays later
+    Note over G: 6 ticks later
     G->>X: digest: S up to 7
     X->>G: pull S 7
     G->>X: data (S, 7)
@@ -312,25 +312,25 @@ Delivery is eventual and unordered: members deliver a message at different times
 
 #### Measured
 
-A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs)) sends one broadcast to 1,000 members. Each message takes 1 to 20 ms, and 5% of messages are lost. Each member's uplink sends one message at a time: a copy of the 64 KiB payload takes 524 µs (1 Gbit/s), a control message 1 µs. 5% of the members crash at random times in the first 40 ms of the broadcast. The same broadcast also goes out as direct sends (one copy from the sender to every member), with the same repair. Medians over 20 seeds, with the range:
+A deterministic simulation ([`fanout_sim.rs`](../crates/noxerve-placement/tests/fanout_sim.rs)) sends one broadcast to 1,000 members. Each message takes 1 to 20 ms, and 5% of messages are lost. Each member's uplink sends one message at a time: a copy of the 64 KiB payload takes 524 µs (1 Gbit/s), a control message 1 µs. 5% of the members crash at random times in the first 40 ms of the broadcast. Each member ticks its relay every 25 ms, at a phase of its own. The same broadcast also goes out as direct sends (one copy from the sender to every member), with the same repair. Medians over 20 seeds, with the range:
 
 | | Tree, fan-out 8 | Direct sends |
 |---|---|---|
-| half of the live members have it | 45 ms (39 to 104) | 241 ms (236 to 246) |
-| 90% have it | 116 ms (59 to 213) | 423 ms (415 to 438) |
-| 99% have it | 205 ms (147 to 379) | 537 ms (505 to 548) |
-| every live member has it | 389 ms (260 to 639) | 642 ms (554 to 911) |
-| copies of the payload sent | 1,061 (1,040 to 1,116) | 1,378 (1,362 to 1,393) |
-| copies sent by the sender | 9 (8 to 17) | 1,028 (1,021 to 1,037) |
-| duplicate copies received | 11 (0 to 62) | 310 (300 to 328) |
-| pulls | 98 (66 to 205) | 401 (381 to 421) |
-| digests (checks and gossip) | 11,399 | 10,499 |
+| half of the live members have it | 45 ms (37 to 54) | 235 ms (232 to 241) |
+| 90% have it | 130 ms (104 to 171) | 421 ms (404 to 430) |
+| 99% have it | 229 ms (198 to 367) | 532 ms (515 to 551) |
+| every live member has it | 516 ms (379 to 686) | 656 ms (559 to 983) |
+| copies of the payload sent | 1,071 (1,050 to 1,112) | 1,395 (1,384 to 1,419) |
+| copies sent by the sender | 9 (8 to 14) | 1,025 (1,021 to 1,039) |
+| duplicate copies received | 19 (8 to 53) | 334 (315 to 350) |
+| pulls | 121 (80 to 173) | 419 (404 to 438) |
+| digests (checks and gossip) | 11,386 | 10,499 |
 
-Every live member received the message in every run. Without loss or crashes, the tree reaches all 1,000 members in 65 ms with exactly 999 copies and no repair traffic; direct sends take 522 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the members still waiting, and 387 of them pull their copy from members that already have it. Along the tree, the sender sends 8 copies instead of 999, and no member sends more than 8 per message plus the pulls it answers.
+Every live member received the message in every run. Without loss or crashes, the tree reaches all 1,000 members in 64 ms with exactly 999 copies and no repair traffic; direct sends take 531 ms, because the last copy leaves the sender's uplink 999 × 524 µs after the first; meanwhile gossip tells the members still waiting, and 419 of them pull their copy from members that already have it. Along the tree, the sender sends 8 copies instead of 999, and no member sends more than 8 per message plus the pulls it answers.
 
-The cost of the safety net is control messages: about 11 digests per member per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of rounds after the last new delivery, at one digest per round whatever the message rate; checks cost about two digests per member per message, merged per recipient while they wait. The tail ("every live member") is set by gossip, which repairs the members that both their parent and grandparent failed to reach.
+The cost of the safety net is control messages: about 11 digests per member per broadcast, each holding a sender id and a sequence number per sender it lists, which is under 1% of the bytes of the payload copies here. Gossip runs for a fixed number of digests after the last new delivery, at one digest every 4 ticks whatever the message rate; checks cost about two digests per member per message, merged per recipient while they wait. The tail ("every live member") is set by gossip, which repairs the members that both their parent and grandparent failed to reach.
 
-`noxerve-sim` runs the same broadcast with 1,000 members on every change and 5,000 nightly (seed 1); membership drops the crashed members 25 periods after they crash. It counts hops, copies, and relay rounds, the relay's digest interval of 100 ms, and it checks the tree's laws over 10,000 messages from random senders:
+`noxerve-sim` runs the same broadcast with 1,000 members on every change and 5,000 nightly (seed 1); membership drops the crashed members 25 membership rounds after they crash, and each member ticks its relay every 25 ms. It counts hops, copies, and relay rounds, the relay's digest interval of 4 ticks (100 ms), and it checks the tree's laws over 10,000 messages from random senders:
 
 | | 1,000 members | 5,000 members | Limit |
 |---|---|---|---|
@@ -339,12 +339,12 @@ The cost of the safety net is control messages: about 11 digests per member per 
 | copies forwarded per member, busiest / idlest over the mean | 1.08 / 0.92 | 1.10 / 0.89 | 1.2 / 0.8 |
 | crossings between sites beyond one per other site | 0 | 0 | 0 |
 | 5% loss, 5% crashed: live members reached | 950 of 950 | 4,750 of 4,750 | all |
-| 99% have it, tree / direct sends | 1.58 / 5.30 rounds | 2.94 / 10.87 rounds | tree below direct |
-| every live member has it, tree / direct sends | 2.24 / 6.61 rounds | 5.91 / 16.81 rounds | – |
-| copies of the payload per member | 1.06 | 1.09 | 1.5 |
-| copies sent by the sender | 8 | 15 | 50 |
+| 99% have it, tree / direct sends | 2.23 / 5.28 rounds | 3.02 / 11.08 rounds | tree below direct |
+| every live member has it, tree / direct sends | 5.55 / 6.66 rounds | 7.52 / 15.73 rounds | – |
+| copies of the payload per member | 1.05 | 1.09 | 1.5 |
+| copies sent by the sender | 8 | 9 | 50 |
 | without faults: copies of the payload | 999 | 4,999 | one per member |
-| without faults: every member has it | 0.75 rounds | 0.83 rounds | – |
+| without faults: every member has it | 0.72 rounds | 0.90 rounds | – |
 
 ### R7. Scoped composition (partly planned)
 

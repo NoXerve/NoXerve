@@ -1,11 +1,9 @@
 //! Membership messages (protocol section 9.2), between three members run
-//! in memory. The input is a script: advance time, deliver, drop or
-//! change a message in flight, or hand a member bytes of its own. No
-//! message may make a member panic; each member's view keeps it until it
-//! leaves, and its epoch never goes back.
+//! in memory. The input is a script: run rounds, deliver, drop or change a
+//! message in flight, or hand a member bytes of its own. No message may
+//! make a member panic; each member's view keeps it until it leaves, and
+//! its epoch never goes back.
 #![no_main]
-
-use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use noxerve_membership::{Config, Membership, Meta, Outgoing, decode, encode};
@@ -23,7 +21,6 @@ struct Net {
     left: [bool; 3],
     epochs: [u64; 3],
     queue: Vec<(u64, Outgoing)>,
-    now: Duration,
 }
 
 impl Net {
@@ -91,11 +88,10 @@ fuzz_target!(|data: &[u8]| {
         left: [false; 3],
         epochs: [0; 3],
         queue: Vec::new(),
-        now: Duration::ZERO,
     };
     for i in 0..IDS.len() {
         let seeds: Vec<String> = if i == 0 { vec![] } else { vec![addr(IDS[0])] };
-        let out = net.members[i].join(net.now, seeds);
+        let out = net.members[i].join(seeds);
         net.send(IDS[i], out.messages);
     }
     for _ in 0..STEPS {
@@ -103,10 +99,13 @@ fuzz_target!(|data: &[u8]| {
         let arg = script.byte().unwrap_or(0);
         match op % 6 {
             0 => {
-                net.now += Duration::from_millis(u64::from(arg) * 7 + 1);
+                // One round of the members in `arg`'s low bits: members run
+                // at different paces.
                 for i in 0..IDS.len() {
-                    let out = net.members[i].tick(net.now);
-                    net.send(IDS[i], out.messages);
+                    if arg & (1 << i) != 0 || arg == 0 {
+                        let out = net.members[i].tick();
+                        net.send(IDS[i], out.messages);
+                    }
                 }
             }
             1 | 2 if !net.queue.is_empty() => {
@@ -124,7 +123,7 @@ fuzz_target!(|data: &[u8]| {
                 } else {
                     out.message
                 };
-                let reply = net.members[to].receive(net.now, from, message);
+                let reply = net.members[to].receive(from, message);
                 net.send(IDS[to], reply.messages);
             }
             3 if !net.queue.is_empty() => {
@@ -136,7 +135,7 @@ fuzz_target!(|data: &[u8]| {
                 let from = IDS[usize::from(script.byte().unwrap_or(0)) % IDS.len()];
                 let n = usize::from(script.byte().unwrap_or(0));
                 let bytes = script.bytes(n).to_vec();
-                if let Ok(out) = net.members[to].receive_bytes(net.now, from, &bytes) {
+                if let Ok(out) = net.members[to].receive_bytes(from, &bytes) {
                     net.send(IDS[to], out.messages);
                 }
             }
@@ -144,7 +143,7 @@ fuzz_target!(|data: &[u8]| {
                 let i = usize::from(arg) % IDS.len();
                 if !net.left[i] {
                     net.left[i] = true;
-                    let out = net.members[i].leave(net.now);
+                    let out = net.members[i].leave();
                     net.send(IDS[i], out.messages);
                 }
             }

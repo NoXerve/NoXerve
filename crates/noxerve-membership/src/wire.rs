@@ -16,7 +16,7 @@ pub type Meta = BTreeMap<String, String>;
 
 /// The [`Meta`] key under which a member announces its node's site, as set
 /// in the node profile. Membership probes mostly within a site and learns
-/// probe timeouts per site; see [`Config::site_aware`](crate::Config).
+/// round trips per site, in rounds; see [`Config::site_aware`](crate::Config).
 pub const SITE_KEY: &str = "site";
 
 /// What one member believes about another.
@@ -24,8 +24,8 @@ pub const SITE_KEY: &str = "site";
 pub enum Status {
     /// Answering probes, as far as anyone knows.
     Alive,
-    /// A probe failed. The member stays in the view until the suspicion
-    /// times out or the member refutes it.
+    /// The member missed a probe. It stays in the view until it is
+    /// declared dead or refutes the suspicion.
     Suspect,
     /// Declared failed. Only a higher incarnation brings it back.
     Dead,
@@ -70,19 +70,27 @@ pub struct Update {
     pub addr: String,
     /// Its metadata.
     pub meta: Meta,
-    /// For a suspicion: the member whose probe failed. Suspicions of the
-    /// same incarnation by different accusers confirm each other and
-    /// shorten the suspicion timeout.
+    /// For a suspicion: the member whose probe the suspect missed.
+    /// Suspicions of the same incarnation by different accusers confirm
+    /// each other, and lower the progress a verdict waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accuser: Option<WorkerId>,
 }
 
 /// A membership message. Gossip rides on the probe messages.
+///
+/// Every message carries the sender's **heartbeat**: the number of rounds
+/// its membership loop has run. A sender raises it by one every round, so
+/// a receiver that hears a larger heartbeat than before from a member
+/// knows that the member made progress since. A heartbeat is a count, not
+/// a time: no receiver compares it with its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     /// A direct probe. `target` is the member the sender means to reach;
     /// any other receiver ignores it (the address was stale).
     Ping {
+        /// The sender's heartbeat.
+        heartbeat: u64,
         /// Matches the answer to the probe.
         seq: u64,
         /// The intended receiver.
@@ -92,33 +100,35 @@ pub enum Message {
         /// Piggybacked updates.
         gossip: Vec<Update>,
     },
-    /// Asks the receiver to probe `target` and to forward the answer.
+    /// Asks the receiver to probe `target` and to forward the answer. The
+    /// receiver answers with a [`Message::Nack`] once a full round of its
+    /// own has passed without an answer from the target.
     PingReq {
+        /// The sender's heartbeat.
+        heartbeat: u64,
         /// The requester's probe number, returned in the forwarded ack.
         seq: u64,
         /// The member to probe.
         target: WorkerId,
         /// Where to reach it.
         target_addr: String,
-        /// If set, the receiver sends a [`Message::Nack`] when the target
-        /// has not answered this many milliseconds after the request
-        /// arrived. The requester picks it so that the nack reaches it
-        /// within its own probe window.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        nack_after_ms: Option<u32>,
         /// Piggybacked updates.
         gossip: Vec<Update>,
     },
-    /// A helper asked by a `PingReq` got no ack from the target in the
-    /// time the requester asked for. A requester that expects nacks and does not get
-    /// them learns that its own links or processing are slow (Lifeguard's
-    /// local health awareness).
+    /// A helper asked by a `PingReq` got no ack from the target within a
+    /// full round of its own. The nack is a control of the rank probe: the
+    /// target misses the probe only when enough helpers answered and it
+    /// did not.
     Nack {
+        /// The sender's heartbeat.
+        heartbeat: u64,
         /// The requester's probe number, from the `PingReq`.
         seq: u64,
     },
     /// The answer to a `Ping`, or a forwarded answer to a `PingReq`.
     Ack {
+        /// The sender's heartbeat.
+        heartbeat: u64,
         /// The `seq` of the probe being answered.
         seq: u64,
         /// The sender's view digest.
@@ -129,25 +139,58 @@ pub enum Message {
     /// A newcomer asks any member to let it in. `member` is the newcomer's
     /// own record.
     Join {
+        /// The sender's heartbeat.
+        heartbeat: u64,
         /// The newcomer.
         member: Update,
     },
     /// A full exchange of member lists: the answer to a `Join`, and the
     /// periodic anti-entropy exchange that repairs lost gossip.
     Sync {
+        /// The sender's heartbeat.
+        heartbeat: u64,
         /// Everything the sender knows, itself included.
         members: Vec<Update>,
         /// Whether the receiver should answer with its own list.
         reply: bool,
     },
-    /// Updates pushed without a probe, such as a leave announcement.
+    /// Updates pushed without a probe, such as a leave announcement or an
+    /// accusation sent to a suspect's observers.
     Gossip {
+        /// The sender's heartbeat.
+        heartbeat: u64,
         /// The updates.
         gossip: Vec<Update>,
     },
 }
 
 impl Message {
+    /// The sender's heartbeat.
+    pub fn heartbeat(&self) -> u64 {
+        match self {
+            Message::Ping { heartbeat, .. }
+            | Message::PingReq { heartbeat, .. }
+            | Message::Nack { heartbeat, .. }
+            | Message::Ack { heartbeat, .. }
+            | Message::Join { heartbeat, .. }
+            | Message::Sync { heartbeat, .. }
+            | Message::Gossip { heartbeat, .. } => *heartbeat,
+        }
+    }
+
+    /// Sets the sender's heartbeat.
+    pub fn set_heartbeat(&mut self, value: u64) {
+        match self {
+            Message::Ping { heartbeat, .. }
+            | Message::PingReq { heartbeat, .. }
+            | Message::Nack { heartbeat, .. }
+            | Message::Ack { heartbeat, .. }
+            | Message::Join { heartbeat, .. }
+            | Message::Sync { heartbeat, .. }
+            | Message::Gossip { heartbeat, .. } => *heartbeat = value,
+        }
+    }
+
     /// A short name for the kind of message, for statistics and logs.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -197,39 +240,50 @@ mod tests {
         };
         let messages = [
             Message::Ping {
+                heartbeat: 40,
                 seq: 1,
                 target: 7,
                 digest: 0xfeed,
                 gossip: vec![update.clone()],
             },
             Message::PingReq {
+                heartbeat: 41,
                 seq: 2,
                 target: 7,
                 target_addr: update.addr.clone(),
-                nack_after_ms: Some(250),
                 gossip: vec![],
             },
-            Message::Nack { seq: 2 },
+            Message::Nack {
+                heartbeat: 0,
+                seq: 2,
+            },
             Message::Ack {
+                heartbeat: u64::MAX,
                 seq: u64::MAX,
                 digest: 1,
                 gossip: vec![update.clone()],
             },
             Message::Join {
+                heartbeat: 1,
                 member: update.clone(),
             },
             Message::Sync {
+                heartbeat: 2,
                 members: vec![update.clone(), update.clone()],
                 reply: true,
             },
             Message::Gossip {
+                heartbeat: 3,
                 gossip: vec![Update {
                     accuser: None,
                     ..update
                 }],
             },
         ];
-        for m in messages {
+        for mut m in messages {
+            assert_eq!(decode(&encode(&m)).unwrap(), m);
+            m.set_heartbeat(77);
+            assert_eq!(m.heartbeat(), 77);
             assert_eq!(decode(&encode(&m)).unwrap(), m);
         }
     }
