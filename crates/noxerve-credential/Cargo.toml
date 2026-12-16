@@ -1,0 +1,19 @@
+[package]
+name = "noxerve-credential"
+description = "Caller credentials for NoXerve: issue, attenuate and check offline against a trust set"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+biscuit-auth = { version = "7", default-features = false, features = ["pem"] }
+thiserror = "2"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"

@@ -1,6 +1,6 @@
 # NoXerve protocol, version 0 (draft)
 
-Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, is version 0 and provisional: it describes the reference implementation and will change. Sections marked "to be specified" are reserved.
+Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, and section 14, caller credentials, are version 0 and provisional: they describe the reference implementation and will change. Sections marked "to be specified" are reserved.
 
 ## 1. Introduction
 
@@ -13,6 +13,7 @@ This document specifies the bytes that NoXerve workers and clients exchange and 
 - fencing: stamps and quorums, and provisionally the lease and log messages (section 7);
 - packages: the `.nox` file and its manifest (section 8);
 - frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, and admission and joining (section 9, version 0, provisional).
+- caller credentials: their format, attenuation and the offline check (section 14, version 0, provisional).
 
 The shared-memory link is reserved (section 9.6). The reference implementation is the runtime library (`noxerve-runtime`) and the crates it builds on, in this repository; test vectors generated from it are in [`spec/vectors/`](../spec/vectors/README.md) (section 12).
 
@@ -900,6 +901,7 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
 | Platform WIT | `noxerve:platform@0.1.0` | the contract between a hosted service and its host (sections 8.4, 8.5) |
 | Envelope | `version` 0 in the hello | the frames of section 9 |
+| Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:
 
@@ -919,6 +921,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 - The Unix-socket link authenticates both sides but does not encrypt. Any process that can reach the socket can attempt a handshake, and a process that can bind the socket path can relay one; both are processes on the node, which the threat model trusts.
 - Placement is predictable by anyone who knows the salt. It is not a secret, and placement is not a defence against an adversary.
 - The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
+- A credential (section 14) is a bearer token: whoever holds it can present it. Credentials are short-lived, travel only over authenticated links, and can be bound to a peer ID. Revocation takes effect at a runtime when its copy of the trust set changes; until then only expiry limits a stolen credential.
 
 ## 12. Test vectors
 
@@ -931,6 +934,7 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
 | `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
 | `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest; manifest acceptance (section 8) |
+| `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
 The tests in `crates/*/tests/vectors.rs` and `crates/noxerve-replication/tests/fencing_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
 
@@ -965,8 +969,166 @@ The points below describe what the code does today where its behaviour looks acc
 25. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 26. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
 27. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
+28. **Credentials on calls.** Where a call carries its caller's credential, how a runtime caches the credentials it has checked, and how the caller's subject reaches the service are not specified, and runtimes do not yet check credentials on calls or admission credentials on links (section 14).
+29. **Issuer keys.** The trust set has no versions and no validity periods for keys: a key is trusted or revoked as a whole, so rotating keys is adding the new key, then revoking the old one once its credentials have expired. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
+30. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, and its time bound is local, so a credential near the bounds can pass on one runtime and fail on another.
+31. **Credential clocks.** The skew allowance is local, and a credential has no not-before time: it is valid from the moment it is issued, whatever the checker's clock says.
 
-## 14. References
+## 14. Caller credentials (version 0, provisional)
+
+This section is provisional: it describes the reference implementation, the crate `noxerve-credential`, and may change before version 1. Where a call carries a credential is not yet specified (section 13).
+
+A **credential** says who a caller is and limits what it may do. A service issues it (for example [NoxIdentity](https://github.com/NoXerve/NoxIdentity)), signed with a key in the deployment's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any holder can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join a deployment, is a credential in the same format (section 14.8).
+
+Times are seconds since the Unix epoch, 1970-01-01T00:00:00Z.
+
+### 14.1 Format
+
+A credential is a Biscuit token, specification version 3 (section 15), in its binary form. NoXerve adds the following rules.
+
+- The authority block (block 0) MUST be signed by an **issuer key**: an Ed25519 key whose 32-byte public key is in the trust set (section 14.5).
+- The token MUST carry a root key id: `key_id = u32be-decode(public_key[0..4])`, the first four bytes of the issuer's public key read as a big-endian integer.
+- Next keys, the keys that sign the following block, SHOULD be Ed25519 and MUST be fresh for every token and every block.
+- A checker refuses a credential longer than 8192 bytes or with more than 16 blocks.
+
+Example (vector `credentials.json`): the RFC 8032 test 1 public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a` has the key id `0xd75a9801`, in decimal `3613038593`.
+
+A credential's **id** is the revocation identifier of its last block, as Biscuit defines it: for Ed25519, the block's 64-byte signature. A credential derived by attenuation keeps the blocks of the credential it came from, so its **chain**, the ids of its blocks in order, starts with the ids of all its ancestors.
+
+### 14.2 Issuer block
+
+The authority block states, in Datalog:
+
+| Statement | Meaning |
+|---|---|
+| `subject(s)` | the holder, a string: a user, a machine, an AI agent, or a worker. Exactly one. |
+| `group(g)` | a group the holder is in, a string. Zero or more. |
+| `check if time($t), $t < E` | the credential expires at `E`, a date. |
+| restriction checks | as in section 14.3, optional |
+
+An issuer MAY add other facts, rules and checks; the check of section 14.7 ignores facts other than `subject` and `group`, and applies every check.
+
+Example (vector `credentials.json`, `alice`):
+
+```text
+subject("alice");
+group("ops");
+group("staff");
+check if time($t), $t < 2027-01-15T16:00:00Z;
+```
+
+### 14.3 Restrictions
+
+A restriction narrows what a credential allows. An issuer writes restrictions in the authority block; a holder writes them in an attenuation block (section 14.4). Each restriction is one check on the request facts of section 14.6:
+
+| Restriction | Check |
+|---|---|
+| expiry `E` | `check if time($t), $t < E` |
+| peers `p1, ..., pn` | `check if peer(p1) or ... or peer(pn)`, each a 32-byte peer ID (section 2.2) |
+| actions `a1, ..., an` | `check if action(a1) or ... or action(an)` |
+| targets | `check if` the alternatives below, joined by `or` |
+| hints `h1, ..., hn` | `check if hint(h1) or ... or hint(hn)` |
+
+A target pattern (section 14.5) gives the alternatives `service(name) or name(name)` for a name, and `name($n), $n.starts_with(prefix)` for `prefix*`, where `prefix` keeps its trailing dot. A target set that contains `*` adds no check. A restriction with an empty set allows nothing; it is written with its predicate so that a refusal names it: `check if peer($x), false`, `check if action($x), false`, `check if name($x), false` or `check if hint($x), false`. The reference implementation writes restrictions in the order of the table.
+
+Example (vector `credentials.json`, `worker`, after its expiry):
+
+```text
+check if peer(hex:4242424242424242424242424242424242424242424242424242424242424242);
+check if action("admit");
+check if service("org.x.kv") or name("org.x.kv");
+```
+
+### 14.4 Attenuation
+
+Any holder can derive a weaker credential by appending a block, as Biscuit specifies: the block is signed with the token's current next key, and carries a fresh one. The reference implementation's attenuation blocks hold restriction checks only.
+
+Attenuation can only narrow. In Biscuit version 3, the facts of an attenuation block are visible only to the rules and checks of that same block; the authority block's checks and the checker's own rules and queries do not see them. So an attenuation block cannot add a subject, a group or a time that the check uses, and its checks must pass in addition to every other block's. A credential with blocks `0..k` allows a request only if the credential with blocks `0..j`, `j < k`, allows it too.
+
+Example (vector `credentials.json`, `alice-read`, block 1: read-only calls, for ten minutes):
+
+```text
+check if time($t), $t < 2027-01-15T08:10:00Z;
+check if action("read");
+```
+
+### 14.5 Trust set and policy
+
+The **trust set** holds:
+
+- `issuers`: the trusted issuer public keys;
+- `revoked_issuers`: revoked issuer public keys. A credential signed by one is refused, also when the key is still among `issuers`;
+- `revoked`: revoked credential ids. A credential is refused if any id of its chain is revoked, so revoking a credential also revokes every credential derived from it, but not the credential it was derived from.
+
+The service that issues credentials publishes the trust set; how it reaches each runtime is outside this section.
+
+A **policy** is a list of allow rules `(principal, action, target)`. A request is allowed if any rule allows it; an empty policy allows nothing.
+
+- **Principal**: `subject s` or `group g`. It matches if the credential's subject is `s`, or if `g` is among its groups.
+- **Action**: `call` (call a function, whatever its hint), `read` (call a function whose hint is `read-only`), `manage` (install, update, stop or configure a service), `grant` (grant permissions on a target to others) or `admit` (join the deployment as a worker of a service). A rule's action covers a request if it equals the request's action, or if it is `read` and the request is a call with the hint `read-only`.
+- **Target**: a pattern over the request's **full name**: its service id, or `service.function` for a request that names a function. The pattern `*` matches every request. A name, such as `org.noxerve.example.hello` or `org.noxerve.example.hello.greet.say`, matches a request whose service id or full name equals it. A prefix followed by `.*`, such as `org.noxerve.*`, matches a request whose full name starts with the prefix and a dot. A name is non-empty, has no empty dot-separated segment, and contains no `*`, whitespace or control character.
+
+So `org.x.kv` covers the service `org.x.kv` and all its functions, and `org.x.kv.*` covers its functions only.
+
+### 14.6 Requests
+
+A **request** is what the caller asks to do: an action (`call`, `manage`, `grant` or `admit`), a service id, a function for a call and optionally for `grant`, the function's call hint for a call, and the caller's peer ID when its link authenticated one. A function is named `interface.function`, with the interface's short name. A function's hint is `read-only`, `idempotent` or `destructive` as its service declares it, or `plain` if it has none. A runtime MUST build a request from what it knows itself, never from claims in the call.
+
+The checker states a request as facts:
+
+| Fact | Value |
+|---|---|
+| `time(T)` | the checker's time less the skew allowance, as a date; 0 if negative |
+| `action(a)` | the request's action |
+| `action("read")` | also, for a call whose hint is `read-only` |
+| `service(s)` | the service id |
+| `name(n)` | the full name |
+| `hint(h)` | the call hint, for a call |
+| `peer(p)` | the caller's 32-byte peer ID, if known |
+
+The **skew allowance** is local; the reference implementation's default is 60 seconds. A credential with expiry `E` is accepted while `now - skew < E`.
+
+### 14.7 The check
+
+A checker holds a trust set, a policy and a skew allowance. It checks a credential's bytes for a request at a time `now` by the steps below, in order. The first that fails gives the refusal, named as in the vectors.
+
+1. If the bytes are longer than 8192, refuse with `too-large`.
+2. Parse the Biscuit token without verifying it. If that fails, refuse with `malformed`. If the token has more than 16 blocks, refuse with `too-large`. If it has no root key id, refuse with `malformed`.
+3. The **candidates** are the keys in `issuers` or `revoked_issuers` whose key id equals the token's root key id. If there are none, refuse with `unknown-issuer`.
+4. Verify the token's signatures with each candidate as the root key, in ascending byte order of the keys, until one succeeds. If none does, refuse with `bad-signature`; if verification fails for a reason other than a signature, refuse with `malformed`.
+5. If the key that verified is in `revoked_issuers`, refuse with `issuer-revoked`.
+6. If an id of the credential's chain is in `revoked`, refuse with `revoked`, naming the first such id.
+7. Authorize the token, as Biscuit specifies, with the request facts of section 14.6 and the single policy `allow if true`, so that the result is decided by the checks of the token's blocks. The reference implementation bounds the evaluation to 1000 facts and 100 iterations, and to 50 ms as a local guard; if a bound is reached, refuse with `limits`. If any check fails, refuse with the first of the reasons below, in this order, that names a failed check:
+   - `expired`: the check reads `time` and no other request predicate;
+   - `peer`: it reads `peer` only;
+   - `action`: it reads `action` only;
+   - `target`: it reads `service`, `name` or both, and no other;
+   - `hint`: it reads `hint` only;
+   - `restricted`: any other check, including checks that read none of these predicates or several kinds of them.
+
+   The request predicates are `time`, `peer`, `action`, `service`, `name` and `hint`.
+8. Query `subject($s)` and `group($g)` over the authority block and the request facts. Unless there is exactly one subject and it and every group are strings, refuse with `malformed`.
+9. If no rule of the policy allows the request for this subject and these groups, refuse with `not-permitted`.
+10. Allow, with the subject, the groups, the credential's id and the issuer's key.
+
+A credential's restrictions limit it; only the policy grants. A credential without restrictions allows exactly what the policy allows its subject and groups.
+
+### 14.8 Admission credentials
+
+An admission credential lets a worker join a deployment. It is a credential whose subject names the worker, restricted to the action `admit`, to the target of the service the worker belongs to, and to the worker's peer ID:
+
+```text
+subject("worker-42");
+group("workers");
+check if time($t), $t < 2027-01-15T09:00:00Z;
+check if peer(hex:4242424242424242424242424242424242424242424242424242424242424242);
+check if action("admit");
+check if service("org.x.kv") or name("org.x.kv");
+```
+
+A member checks it with the request `admit` for that service and the peer ID that the joining worker's link authenticated, and a policy rule with the action `admit`, such as `group workers admit *`. Since the credential names the peer ID, a copy presented by another worker is refused with `peer`. Links and membership do not yet ask for admission credentials (section 13).
+
+## 15. References
 
 - RFC 2119, RFC 8174: key words for requirement levels.
 - RFC 8032: Edwards-Curve Digital Signature Algorithm (Ed25519).
@@ -979,6 +1141,7 @@ The points below describe what the code does today where its behaviour looks acc
 - RFC 8878: Zstandard compression.
 - The BLAKE3 specification: J. O'Connor, J.-P. Aumasson, S. Neves, Z. Wilcox-O'Hearn, "BLAKE3: one function, fast everywhere", 2020.
 - TOML v1.0.0.
+- Eclipse Biscuit, "Biscuit, a bearer token with offline attenuation and decentralized verification", specification version 3 (`SPECIFICATIONS.md` in the `eclipse-biscuit/biscuit` repository).
 - D. Thaler, C. Ravishankar, "Using name-based mappings to increase hit rates", IEEE/ACM Transactions on Networking, 1998 (rendezvous hashing).
 - H. Attiya, A. Bar-Noy, D. Dolev, "Sharing memory robustly in message-passing systems", JACM, 1995 (ABD).
 - D. K. Gifford, "Weighted voting for replicated data", SOSP 1979.

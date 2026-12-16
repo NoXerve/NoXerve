@@ -1,0 +1,862 @@
+//! Checks credentials against `spec/vectors/credentials.json` (see
+//! `docs/protocol.md`, section 14). Regenerate with:
+//!
+//! ```sh
+//! cargo test -p noxerve-credential --test vectors -- --ignored generate_vectors
+//! ```
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use biscuit_auth::builder::Algorithm;
+use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, UnverifiedBiscuit};
+use noxerve_credential::*;
+use serde_json::{Value as Json, json};
+
+const NOW: u64 = 1_800_000_000;
+const SKEW: u64 = 60;
+const HOUR: u64 = 3600;
+
+/// RFC 8032, section 7.1, tests 1 and 2: the secret keys.
+const ISSUER_A: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const ISSUER_B: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+const WORKER_PEER: [u8; 32] = [0x42; 32];
+
+fn vectors_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/credentials.json")
+}
+
+fn load() -> Json {
+    let text = std::fs::read_to_string(vectors_path()).expect("spec/vectors/credentials.json");
+    serde_json::from_str(&text).expect("valid JSON")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let pairs = text.as_bytes().as_chunks::<2>().0;
+    pairs
+        .iter()
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn key32(text: &str) -> [u8; 32] {
+    unhex(text).try_into().unwrap()
+}
+
+fn issuer(name: &str) -> IssuerKey {
+    IssuerKey::from_seed(&key32(match name {
+        "issuer-a" => ISSUER_A,
+        "issuer-b" => ISSUER_B,
+        _ => panic!("no issuer {name}"),
+    }))
+}
+
+fn next_key(i: u8) -> [u8; 32] {
+    [0x10 + i; 32]
+}
+
+fn t(p: &str) -> Target {
+    Target::parse(p).unwrap()
+}
+
+fn restrictions_json(r: &Restrictions) -> Json {
+    let mut out = serde_json::Map::new();
+    if let Some(e) = r.expires {
+        out.insert("expires".into(), json!(e));
+    }
+    if let Some(p) = &r.peers {
+        out.insert(
+            "peers".into(),
+            json!(p.iter().map(|p| hex(p)).collect::<Vec<_>>()),
+        );
+    }
+    if let Some(a) = &r.actions {
+        out.insert(
+            "actions".into(),
+            json!(a.iter().map(|a| a.as_str()).collect::<Vec<_>>()),
+        );
+    }
+    if let Some(ts) = &r.targets {
+        out.insert(
+            "targets".into(),
+            json!(ts.iter().map(Target::as_str).collect::<Vec<_>>()),
+        );
+    }
+    if let Some(h) = &r.hints {
+        out.insert(
+            "hints".into(),
+            json!(h.iter().map(|h| h.as_str()).collect::<Vec<_>>()),
+        );
+    }
+    Json::Object(out)
+}
+
+/// One credential of the file, made again.
+struct Made {
+    name: &'static str,
+    how: Json,
+    credential: Vec<u8>,
+}
+
+/// Every credential in the file, in order, made from fixed keys.
+fn make_all() -> Vec<Made> {
+    let mut out: Vec<Made> = Vec::new();
+    let find = |out: &[Made], name: &str| {
+        Credential::from_bytes(&out.iter().find(|m| m.name == name).unwrap().credential).unwrap()
+    };
+
+    let issue = |out: &mut Vec<Made>, name, by: &str, claims: Claims, next: u8| {
+        let c = Credential::issue_with_next_key(&issuer(by), &claims, &next_key(next)).unwrap();
+        out.push(Made {
+            name,
+            how: json!({ "issue": {
+                "issuer": by,
+                "subject": claims.subject,
+                "groups": claims.groups,
+                "expires": claims.expires,
+                "restrictions": restrictions_json(&claims.restrictions),
+                "next_key": hex(&next_key(next)),
+            }}),
+            credential: c.to_bytes(),
+        });
+    };
+    issue(
+        &mut out,
+        "alice",
+        "issuer-a",
+        Claims::new("alice", NOW + 8 * HOUR).groups(["ops", "staff"]),
+        1,
+    );
+    issue(
+        &mut out,
+        "bob",
+        "issuer-b",
+        Claims::new("bob", NOW + HOUR).restrictions(
+            Restrictions::none()
+                .targets([t("org.x.kv")])
+                .hints([CallHint::ReadOnly, CallHint::Idempotent]),
+        ),
+        2,
+    );
+    issue(
+        &mut out,
+        "worker",
+        "issuer-a",
+        Claims::new("worker-42", NOW + HOUR)
+            .groups(["workers"])
+            .restrictions(
+                Restrictions::none()
+                    .actions([Action::Admit])
+                    .targets([t("org.x.kv")])
+                    .peers([WORKER_PEER]),
+            ),
+        3,
+    );
+
+    let attenuate = |out: &mut Vec<Made>, name, parent: &str, r: Restrictions, next: u8| {
+        let c = find(out, parent)
+            .attenuate_with_next_key(&r, &next_key(next))
+            .unwrap();
+        out.push(Made {
+            name,
+            how: json!({ "attenuate": {
+                "parent": parent,
+                "restrictions": restrictions_json(&r),
+                "next_key": hex(&next_key(next)),
+            }}),
+            credential: c.to_bytes(),
+        });
+    };
+    attenuate(
+        &mut out,
+        "alice-read",
+        "alice",
+        Restrictions::none().read_only().expires(NOW + 600),
+        4,
+    );
+    attenuate(
+        &mut out,
+        "alice-read-kv",
+        "alice-read",
+        Restrictions::none().targets([t("org.x.kv.*")]),
+        5,
+    );
+    attenuate(
+        &mut out,
+        "alice-none",
+        "alice",
+        Restrictions::none().targets([]),
+        6,
+    );
+
+    // Made with the token library directly, as a holder or an attacker could.
+    let alice = UnverifiedBiscuit::from(find(&out, "alice").to_bytes()).unwrap();
+    let next = |i| PrivateKey::from_bytes(&next_key(i), Algorithm::Ed25519).unwrap();
+    let crafted = |out: &mut Vec<Made>, name, how: &str, credential: Vec<u8>| {
+        out.push(Made {
+            name,
+            how: json!({ "crafted": how }),
+            credential,
+        });
+    };
+    let block = BlockBuilder::new()
+        .code(r#"subject("root"); group("root"); time(2000-01-01T00:00:00Z);"#)
+        .unwrap();
+    crafted(
+        &mut out,
+        "alice-forged-facts",
+        "alice, with an attenuation block that states subject(\"root\"), group(\"root\") and time(2000-01-01T00:00:00Z)",
+        alice
+            .append_with_key(&next(7), block)
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
+    let block = BlockBuilder::new().code(r#"check if right("x");"#).unwrap();
+    crafted(
+        &mut out,
+        "alice-foreign-check",
+        "alice, with an attenuation block holding check if right(\"x\")",
+        alice
+            .append_with_key(&next(8), block)
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
+    let b_key = PrivateKey::from_bytes(&key32(ISSUER_B), Algorithm::Ed25519).unwrap();
+    let wrong = Biscuit::builder()
+        .code(r#"subject("alice"); group("ops");"#)
+        .unwrap()
+        .root_key_id(key_id(&issuer("issuer-a").public_key()))
+        .build_with_key_pair(&b_key, Default::default(), &next(9))
+        .unwrap();
+    crafted(
+        &mut out,
+        "wrong-key",
+        "subject(\"alice\") and group(\"ops\"), signed by issuer-b with issuer-a's root key id",
+        wrong.to_vec().unwrap(),
+    );
+    let a_key = PrivateKey::from_bytes(&key32(ISSUER_A), Algorithm::Ed25519).unwrap();
+    let no_id = Biscuit::builder()
+        .code(r#"subject("alice");"#)
+        .unwrap()
+        .build_with_key_pair(&a_key, Default::default(), &next(10))
+        .unwrap();
+    crafted(
+        &mut out,
+        "no-key-id",
+        "subject(\"alice\"), signed by issuer-a without a root key id",
+        no_id.to_vec().unwrap(),
+    );
+    let mut tampered = find(&out, "alice").to_bytes();
+    let at = tampered.windows(5).position(|w| w == b"alice").unwrap();
+    tampered[at] = b'm';
+    crafted(
+        &mut out,
+        "alice-tampered",
+        "alice, with the subject's first byte changed to \"m\"",
+        tampered,
+    );
+    crafted(
+        &mut out,
+        "garbage",
+        "bytes that are not a credential",
+        b"not a credential".to_vec(),
+    );
+    out
+}
+
+fn request_json(r: &Request) -> Json {
+    json!({
+        "action": r.action().as_str(),
+        "service": r.service(),
+        "function": r.function(),
+        "hint": r.hint().map(CallHint::as_str),
+        "peer": r.peer().map(|p| hex(p)),
+    })
+}
+
+fn request_from(j: &Json) -> Request {
+    let service = j["service"].as_str().unwrap();
+    let function = j["function"].as_str();
+    let r = match j["action"].as_str().unwrap() {
+        "call" => Request::call(
+            service,
+            function.unwrap(),
+            j["hint"].as_str().unwrap().parse().unwrap(),
+        ),
+        "manage" => Request::manage(service),
+        "grant" => Request::grant(service, function),
+        "admit" => Request::admit(service),
+        other => panic!("no action {other}"),
+    };
+    match j["peer"].as_str() {
+        Some(p) => r.with_peer(key32(p)),
+        None => r,
+    }
+}
+
+fn policy_json(p: &Policy) -> Json {
+    json!(
+        p.rules
+            .iter()
+            .map(|r| {
+                let (kind, name) = match &r.principal {
+                    Principal::Subject(s) => ("subject", s),
+                    Principal::Group(g) => ("group", g),
+                };
+                json!({ kind: name, "action": r.action.as_str(), "target": r.target.as_str() })
+            })
+            .collect::<Vec<_>>()
+    )
+}
+
+fn policy_from(j: &Json) -> Policy {
+    Policy::new(
+        j.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let action = r["action"].as_str().unwrap().parse().unwrap();
+                let target = t(r["target"].as_str().unwrap());
+                match (r["subject"].as_str(), r["group"].as_str()) {
+                    (Some(s), None) => Rule::subject(s, action, target),
+                    (None, Some(g)) => Rule::group(g, action, target),
+                    _ => panic!("a rule names a subject or a group: {r}"),
+                }
+            })
+            .collect(),
+    )
+}
+
+fn trust_from(j: &Json) -> TrustSet {
+    let keys = |k: &str| -> BTreeSet<[u8; 32]> {
+        j[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|h| key32(h.as_str().unwrap()))
+            .collect()
+    };
+    TrustSet {
+        issuers: keys("issuers"),
+        revoked_issuers: keys("revoked_issuers"),
+        revoked: j["revoked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| CredentialId(unhex(h.as_str().unwrap())))
+            .collect(),
+    }
+}
+
+fn outcome(result: &Result<Allowed, Refusal>) -> Json {
+    match result {
+        Ok(a) => {
+            json!({ "result": "allow", "subject": a.subject, "groups": a.groups, "id": hex(&a.id.0) })
+        }
+        Err(r) => json!({ "result": r.name() }),
+    }
+}
+
+/// Runs one check case of the file.
+fn run(case: &Json, credentials: &Json) -> Result<Allowed, Refusal> {
+    let bytes = match case["credential"].as_str() {
+        Some(name) => {
+            let c = credentials
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap();
+            unhex(c["bytes"].as_str().unwrap())
+        }
+        None => vec![0; case["zeros"].as_u64().unwrap() as usize],
+    };
+    let checker = Checker {
+        trust: trust_from(&case["trust"]),
+        policy: policy_from(&case["policy"]),
+        skew: case["skew"].as_u64().unwrap(),
+    };
+    checker.check(
+        &bytes,
+        &request_from(&case["request"]),
+        case["now"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn credentials_match() {
+    let file = load();
+    let made = make_all();
+    let listed = file["credentials"].as_array().unwrap();
+    assert_eq!(listed.len(), made.len());
+    for (m, c) in made.iter().zip(listed) {
+        assert_eq!(c["name"], m.name);
+        assert_eq!(c["made"], m.how, "{}", m.name);
+        assert_eq!(c["bytes"], hex(&m.credential), "{}", m.name);
+        if let Ok(parsed) = Credential::from_bytes(&m.credential) {
+            let chain: Vec<String> = parsed.chain().iter().map(|id| hex(&id.0)).collect();
+            assert_eq!(c["chain"], json!(chain), "{}", m.name);
+        }
+    }
+}
+
+#[test]
+fn checks_match() {
+    let file = load();
+    for case in file["checks"].as_array().unwrap() {
+        let got = outcome(&run(case, &file["credentials"]));
+        assert_eq!(case["expect"], got, "{}", case["name"]);
+    }
+}
+
+#[test]
+fn targets_match() {
+    let file = load();
+    for case in file["targets"].as_array().unwrap() {
+        let target = t(case["pattern"].as_str().unwrap());
+        let got = target.matches(
+            case["service"].as_str().unwrap(),
+            case["full_name"].as_str().unwrap(),
+        );
+        assert_eq!(case["matches"].as_bool().unwrap(), got, "{case}");
+    }
+    for bad in file["invalid_targets"].as_array().unwrap() {
+        assert!(Target::parse(bad.as_str().unwrap()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn issuer_keys_match() {
+    let file = load();
+    for k in file["issuers"].as_array().unwrap() {
+        let key = issuer(k["name"].as_str().unwrap());
+        assert_eq!(
+            k["secret"].as_str().unwrap(),
+            match k["name"].as_str().unwrap() {
+                "issuer-a" => ISSUER_A,
+                _ => ISSUER_B,
+            }
+        );
+        assert_eq!(k["public_key"], hex(&key.public_key()));
+        assert_eq!(k["key_id"], key_id(&key.public_key()));
+    }
+}
+
+#[test]
+#[ignore = "generates spec/vectors/credentials.json"]
+fn generate_vectors() {
+    let made = make_all();
+    let credentials: Vec<Json> = made
+        .iter()
+        .map(|m| {
+            let mut entry = json!({ "name": m.name, "made": m.how, "bytes": hex(&m.credential), "size": m.credential.len() });
+            if let Ok(c) = Credential::from_bytes(&m.credential) {
+                entry["key_id"] = json!(c.key_id());
+                entry["chain"] = json!(c.chain().iter().map(|id| hex(&id.0)).collect::<Vec<_>>());
+                entry["blocks"] = json!((0..c.blocks()).map(|i| c.block_source(i).unwrap()).collect::<Vec<_>>());
+            }
+            entry
+        })
+        .collect();
+    let file_credentials = Json::Array(credentials.clone());
+    let id = |name: &str| -> String {
+        let c = made.iter().find(|m| m.name == name).unwrap();
+        hex(&Credential::from_bytes(&c.credential).unwrap().id().0)
+    };
+    let pk = |name: &str| hex(&issuer(name).public_key());
+
+    let policy = Policy::new(vec![
+        Rule::group("ops", Action::Call, t("org.x.*")),
+        Rule::group("staff", Action::Read, Target::any()),
+        Rule::subject("alice", Action::Manage, t("org.x.kv")),
+        Rule::subject("bob", Action::Call, Target::any()),
+        Rule::subject("bob", Action::Manage, Target::any()),
+        Rule::group("workers", Action::Admit, Target::any()),
+        Rule::group("root", Action::Manage, Target::any()),
+    ]);
+    let get = Request::call("org.x.kv", "store.get", CallHint::ReadOnly);
+    let put = Request::call("org.x.kv", "store.put", CallHint::Idempotent);
+    let drop = Request::call("org.x.kv", "store.drop", CallHint::Destructive);
+    let other_get = Request::call("org.x.other", "store.get", CallHint::ReadOnly);
+    let admit = Request::admit("org.x.kv");
+
+    // (name, credential, issuers, revoked issuers, revoked credentials, request, now)
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        Vec<&'a str>,
+        Vec<&'a str>,
+        Vec<&'a str>,
+        Request,
+        u64,
+    );
+    let a = || vec!["issuer-a", "issuer-b"];
+    let cases: Vec<Case> = vec![
+        (
+            "an issued credential",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "a policy rule for the subject",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            Request::manage("org.x.kv"),
+            NOW,
+        ),
+        (
+            "no rule allows it",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            Request::manage("org.y.db"),
+            NOW,
+        ),
+        (
+            "read covers read-only calls anywhere",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            Request::call("org.y.db", "q.get", CallHint::ReadOnly),
+            NOW,
+        ),
+        (
+            "read does not cover other calls",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            Request::call("org.y.db", "q.put", CallHint::Plain),
+            NOW,
+        ),
+        (
+            "last second within the skew",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW + 8 * HOUR + SKEW - 1,
+        ),
+        (
+            "expired",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW + 8 * HOUR + SKEW,
+        ),
+        (
+            "unknown issuer",
+            "alice",
+            vec!["issuer-b"],
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "issuer revoked",
+            "alice",
+            a(),
+            vec!["issuer-a"],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "revoking a child leaves the parent",
+            "alice",
+            a(),
+            vec![],
+            vec!["alice-read"],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "read-only attenuation allows a read",
+            "alice-read",
+            a(),
+            vec![],
+            vec![],
+            get.clone(),
+            NOW,
+        ),
+        (
+            "read-only attenuation refuses a write",
+            "alice-read",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "attenuated expiry",
+            "alice-read",
+            a(),
+            vec![],
+            vec![],
+            get.clone(),
+            NOW + 600 + SKEW,
+        ),
+        (
+            "revoking the parent revokes the child",
+            "alice-read",
+            a(),
+            vec![],
+            vec!["alice"],
+            get.clone(),
+            NOW,
+        ),
+        (
+            "second attenuation, inside",
+            "alice-read-kv",
+            a(),
+            vec![],
+            vec![],
+            get.clone(),
+            NOW,
+        ),
+        (
+            "second attenuation, outside",
+            "alice-read-kv",
+            a(),
+            vec![],
+            vec![],
+            other_get.clone(),
+            NOW,
+        ),
+        (
+            "an empty target set allows nothing",
+            "alice-none",
+            a(),
+            vec![],
+            vec![],
+            get.clone(),
+            NOW,
+        ),
+        (
+            "hint restriction allows",
+            "bob",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "hint restriction refuses",
+            "bob",
+            a(),
+            vec![],
+            vec![],
+            drop.clone(),
+            NOW,
+        ),
+        (
+            "hint restriction refuses requests without a hint",
+            "bob",
+            a(),
+            vec![],
+            vec![],
+            Request::manage("org.x.kv"),
+            NOW,
+        ),
+        (
+            "target restriction",
+            "bob",
+            a(),
+            vec![],
+            vec![],
+            other_get.clone(),
+            NOW,
+        ),
+        (
+            "admission from the bound peer",
+            "worker",
+            a(),
+            vec![],
+            vec![],
+            admit.clone().with_peer(WORKER_PEER),
+            NOW,
+        ),
+        (
+            "admission from another peer",
+            "worker",
+            a(),
+            vec![],
+            vec![],
+            admit.clone().with_peer([0x43; 32]),
+            NOW,
+        ),
+        (
+            "admission without a peer",
+            "worker",
+            a(),
+            vec![],
+            vec![],
+            admit.clone(),
+            NOW,
+        ),
+        (
+            "admission credential used for a call",
+            "worker",
+            a(),
+            vec![],
+            vec![],
+            get.clone().with_peer(WORKER_PEER),
+            NOW,
+        ),
+        (
+            "facts in attenuation blocks are not trusted",
+            "alice-forged-facts",
+            a(),
+            vec![],
+            vec![],
+            Request::manage("org.y.db"),
+            NOW,
+        ),
+        (
+            "a time fact in an attenuation block does not extend expiry",
+            "alice-forged-facts",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW + 9 * HOUR,
+        ),
+        (
+            "a foreign check",
+            "alice-foreign-check",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "signed by another key",
+            "wrong-key",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "no root key id",
+            "no-key-id",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "tampered",
+            "alice-tampered",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+        (
+            "not a credential",
+            "garbage",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            NOW,
+        ),
+    ];
+    let mut checks: Vec<Json> = cases
+        .into_iter()
+        .map(|(name, credential, issuers, revoked_issuers, revoked, request, now)| {
+            let mut case = json!({
+                "name": name,
+                "credential": credential,
+                "trust": {
+                    "issuers": issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
+                    "revoked_issuers": revoked_issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
+                    "revoked": revoked.iter().map(|c| id(c)).collect::<Vec<_>>(),
+                },
+                "policy": policy_json(&policy),
+                "request": request_json(&request),
+                "now": now,
+                "skew": SKEW,
+            });
+            case["expect"] = outcome(&run(&case, &file_credentials));
+            case
+        })
+        .collect();
+    let mut too_large = json!({
+        "name": "too large",
+        "credential": null,
+        "zeros": MAX_CREDENTIAL_SIZE + 1,
+        "trust": { "issuers": [pk("issuer-a")], "revoked_issuers": [], "revoked": [] },
+        "policy": policy_json(&policy),
+        "request": request_json(&put),
+        "now": NOW,
+        "skew": SKEW,
+    });
+    too_large["expect"] = outcome(&run(&too_large, &file_credentials));
+    checks.push(too_large);
+
+    let target_cases = [
+        ("*", "org.x.kv", "org.x.kv.store.get"),
+        ("org.x.kv", "org.x.kv", "org.x.kv.store.get"),
+        ("org.x.kv", "org.x.kv", "org.x.kv"),
+        ("org.x.kv.store.get", "org.x.kv", "org.x.kv.store.get"),
+        ("org.x.kv.store.get", "org.x.kv", "org.x.kv"),
+        ("org.x.kv.store", "org.x.kv", "org.x.kv.store.get"),
+        ("org.x.kv.store.*", "org.x.kv", "org.x.kv.store.get"),
+        ("org.x.kv.*", "org.x.kv", "org.x.kv.store.get"),
+        ("org.x.kv.*", "org.x.kv", "org.x.kv"),
+        ("org.x.*", "org.x.kv", "org.x.kv"),
+        ("org.x.k.*", "org.x.kv", "org.x.kv.store.get"),
+        ("org.x", "org.x.kv", "org.x.kv.store.get"),
+    ];
+    let targets: Vec<Json> = target_cases
+        .iter()
+        .map(|(p, s, n)| json!({ "pattern": p, "service": s, "full_name": n, "matches": t(p).matches(s, n) }))
+        .collect();
+    let invalid_targets = [
+        "", ".", "a.", ".a", "a..b", "a*", "a.*.b", "*.a", ".*", "a b", "a.**",
+    ];
+
+    let issuers: Vec<Json> = [("issuer-a", ISSUER_A), ("issuer-b", ISSUER_B)]
+        .iter()
+        .map(|(name, secret)| {
+            let key = issuer(name);
+            json!({ "name": name, "secret": secret, "public_key": hex(&key.public_key()), "key_id": key_id(&key.public_key()) })
+        })
+        .collect();
+
+    let file = json!({
+        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. Each check gives a trust set (public keys and credential ids), a policy, a request, the time and the skew allowance in seconds since the Unix epoch, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name. A check without `credential` presents `zeros` zero bytes.",
+        "issuers": issuers,
+        "credentials": credentials,
+        "checks": checks,
+        "targets": targets,
+        "invalid_targets": invalid_targets,
+    });
+    let text = serde_json::to_string_pretty(&file).unwrap() + "\n";
+    std::fs::write(vectors_path(), text).unwrap();
+}

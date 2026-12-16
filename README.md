@@ -95,6 +95,7 @@ crates/
   noxerve-runtime         the runtime library: workers (native or hosted), clients, admission, routing, state
   noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory
   noxerve-membership      leaderless gossip membership (SWIM with Lifeguard), sans-IO
+  noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
   noxerve-placement       rendezvous placement, views, node profiles and needs
   noxerve-replication     the coordination ladder: map (CRDT), register (ABD), stamps and quorums
   noxerve-datatype        values that carry callable handles (CBOR + handle table)

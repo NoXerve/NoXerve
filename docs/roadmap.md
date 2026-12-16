@@ -35,7 +35,8 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Sessions held by other workers (today a session is returned only to a client connected directly to its worker), and sessions for native workers
 - [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `cargo nox pack` and the runtime library's linker enforce the boundary, and the host marks which components run in kernel mode
 - [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
-- [ ] Caller credentials on every call: checked locally against the deployment's trust set (issued by whichever identity service the deployment runs)
+- [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
+- [ ] Caller credentials on every call: the runtime library carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
 - [ ] Issued admission credentials (signed by an existing member) as an option next to the program's own decision
 
 ## M2: many nodes
