@@ -267,23 +267,23 @@ sequenceDiagram
 
 Slow members are still suspected while they stall, and refute afterwards. That is correct, since they do not answer. What local health awareness removes is their accusations of healthy members. Site awareness keeps three quarters of the probe traffic inside sites and avoids false suspicions caused by slow links between sites. It costs a slower verdict when a whole site fails, because members outside the site probe it only a quarter of the time.
 
-`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 3,000 nightly, then crashes one member and then all of site b, a third of the members. Nightly runs stop at 3,000 here: at 5,000 members, this scenario needs more memory than one CI machine has. A slow member here stalls for 0.5 to 2.5 periods about every 10 periods. Times are counted in protocol periods. With seed 1:
+`noxerve-sim` runs the same mix (three sites, one member in eight slow, 5% loss) with 1,000 members on every change and 2,000 nightly, then crashes one member and then all of site b, a third of the members. A slow member here stalls for 0.5 to 2.5 periods about every 10 periods. Times are counted in protocol periods. With seed 1:
 
-| Metric | 1,000 on | 1,000 off | 3,000 on | 3,000 off | Limit (on) |
+| Metric | 1,000 on | 1,000 off | 2,000 on | 2,000 off | Limit (on) |
 |---|---|---|---|---|---|
-| views converge after the last join, joins one every 20 ms | 25 | 27 | 28.5 | 29.5 | 1.5 × that of membership: 90 and 105 |
-| wrong suspicions of healthy members per member per period | 0.0012 | 0.0089 | 0.0009 | 0.0074 | a quarter of off |
-| wrong suspicions of slow members per member per period | 0.0047 | 0.0047 | 0.0036 | 0.0038 | – |
-| wrong death verdicts, on running members, slow ones included | 0 | 0 | **4** | 1,799 | 0 |
-| messages per member per period | 3.24 | 3.24 | 3.22 | 3.20 | 4 |
+| views converge after the last join, joins one every 20 ms | 25 | 27 | 28.5 | 30 | 1.5 × that of membership: 90 and 100.5 |
+| wrong suspicions of healthy members per member per period | 0.0012 | 0.0089 | 0.0011 | 0.0081 | a quarter of off |
+| wrong suspicions of slow members per member per period | 0.0047 | 0.0047 | 0.0039 | 0.0042 | – |
+| wrong death verdicts, on running members, slow ones included | 0 | 0 | 0 | 11 | 0 |
+| messages per member per period | 3.24 | 3.24 | 3.25 | 3.21 | 4 |
 | messages between sites | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other sites, 25%, + 5% |
-| a crash: dropped inside its site, and in the other sites, after | 25.7, 29.8 | 48.5, 49.3 | **55.7, 59.5** | 96.0, 100 | the stated bounds: 26 and 30 at 1,000; 31.9 and 35.9 at 3,000 |
-| a whole site fails: each of its members declared dead after | 59.3 | 66.2 | **128** | 202 | the stated bound: 69 at 1,000; 79.5 at 3,000 |
-| a whole site fails: all of it dropped by everyone after | 73.5 | 91.5 | 168 | 246 | 1.25 × off |
+| a crash: dropped inside its site, and in the other sites, after | 25.7, 29.8 | 48.5, 49.3 | **47.5, 48.1** | 81.4, 77.8 | the stated bounds: 26 and 30 at 1,000; 31.2 and 35.2 at 2,000 |
+| a whole site fails: each of its members declared dead after | 59.3 | 66.2 | **102** | 119 | the stated bound: 69 at 1,000; 77.2 at 2,000 |
+| a whole site fails: all of it dropped by everyone after | 73.5 | 91.5 | 137 | 156 | 1.25 × off |
 
 When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the run without site awareness, with a quarter of slack. `--skip-heterogeneous` leaves this scenario out, as it simulates the cluster twice.
 
-At 3,000 members, membership does not meet this scenario's bounds yet (in bold above): with defaults, 4 death verdicts on running members are wrong, a crash takes about twice its bound to be dropped everywhere, and the members of a failed site are declared dead after 128 periods against a bound of 80. Without local health awareness, site awareness and learned timeouts, 1,799 death verdicts are wrong. The nightly run therefore records this part as a baseline (`--report-only`) and does not fail on it; on every change, the 1,000-member run holds every limit.
+Above 1,000 members, membership does not meet this scenario's bounds yet (in bold above). At 2,000 members, a crash takes half as long again as its bound to be dropped everywhere, and the members of a failed site are declared dead after 102 periods against a bound of 77. A single run at 3,000 members went further: with defaults, 4 death verdicts on running members were wrong, a crash was dropped everywhere after 55.7 and 59.5 periods (bounds 31.9 and 35.9), and the failed site's members were declared dead after 128 periods (bound 80); without local health awareness, site awareness and learned timeouts, 1,799 death verdicts were wrong. That run needed 14.6 GB of memory, close to what one CI machine has, so the nightly run stops at 2,000 here. It records this part as a baseline (`--report-only`) and does not fail on it; on every change, the 1,000-member run holds every limit.
 
 #### Failure detection under stress
 
