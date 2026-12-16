@@ -63,12 +63,53 @@ cargo run -p noxerve-cli -- place 13100 -w 1,2,3,4,5,6,7,8,9,10 -k 4
                                            # which 4 of 10 workers own task 13100?
 ```
 
-Build and package the example service:
+Build and package the example service, then install it, run a worker and call it. `make example` builds the component and runs `noxerve pack`:
 
 ```sh
 rustup target add wasm32-wasip2
-make example        # builds the component, writes dist/org.noxerve.example.hello-0.1.0.nox
+make example                              # writes dist/org.noxerve.example.hello-0.1.0.nox
+cargo install --path crates/noxerve-cli   # puts `noxerve` on the PATH
 ```
+
+`install` verifies the package and adds it to the node's package store, keyed by its BLAKE3 digest. Installing it again changes nothing.
+
+```console
+$ noxerve install dist/org.noxerve.example.hello-0.1.0.nox
+installed org.noxerve.example.hello 0.1.0
+digest: blake3:c2574b063882588be19fd1f854f4c6d270fdfa8e8bf00ea82955ff8e5c98deda
+```
+
+`run` starts one worker process of an installed service, named by its id or digest. The worker gets its own peer key, kept in its directory under the data directory (`./noxerve-data` unless `--data-dir` or the settings say otherwise). It listens on a Unix socket, or on QUIC where there are none (`--listen quic://127.0.0.1:43100` chooses), and serves calls until Ctrl-C:
+
+```console
+$ noxerve run org.noxerve.example.hello
+org.noxerve.example.hello 0.1.0 (blake3:c2574b063882588be19fd1f854f4c6d270fdfa8e8bf00ea82955ff8e5c98deda)
+worker: 5403153792272054335
+peer:   95f7b77e6e5c707e1e0212884cb48947c994e9e199a4a7a86021ccc8330a185f
+listen: unix:///private/tmp/noxerve-demo/noxerve-data/run/5403153792272054335.sock
+[Level::Info] org.noxerve.example.hello#5403153792272054335: hello: worker 5403153792272054335 started
+```
+
+`call` connects to that address, calls `interface.function` with one JSON value per argument, and prints the result as JSON. `--list` lists the functions, and `--peer <peer-id>` refuses any other worker:
+
+```console
+$ W=unix:///private/tmp/noxerve-demo/noxerve-data/run/5403153792272054335.sock
+$ noxerve call $W greet.echo '"hello"'
+"hello"
+$ noxerve call $W greet.whoami
+{"peers":[5403153792272054335],"worker":5403153792272054335}
+$ noxerve call $W greet.greeter
+"callable:5403153792272054335/1"
+$ noxerve call $W --list
+greet.[constructor]session
+greet.[method]session.greet
+greet.[method]session.count
+greet.echo
+greet.whoami
+greet.greeter
+```
+
+A callable prints as an opaque handle. The call protocol is provisional (see [`call.rs`](crates/noxerve-runtime/src/call.rs)).
 
 A minimal `manifest.toml`:
 
@@ -95,7 +136,7 @@ min = 2
 replicas = 3
 ```
 
-A node's `settings.toml` states facts, never roles:
+A node's `settings.toml` states facts, never roles. Without one, the node forms a deployment of its own:
 
 ```toml
 deployment-seed = "lab"
