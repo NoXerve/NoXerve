@@ -1,11 +1,13 @@
-//! The first end-to-end path, through the `noxerve` binary: pack the hello
-//! service, install it, run a worker, and call it over its link.
+//! End to end, through the `noxerve` binary: pack the hello service,
+//! install it, run a worker and call it over its link; then run three
+//! workers that form a group, and route calls, callables and state
+//! between them.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NOXERVE: &str = env!("CARGO_BIN_EXE_noxerve");
 
@@ -84,6 +86,13 @@ impl Running {
         running
     }
 
+    /// Kills the worker at once, as a crash would.
+    fn kill(mut self) {
+        let mut child = self.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     /// Stops the worker as Ctrl-C would, and checks that it stopped
     /// cleanly. Where there are no signals to send, it is killed.
     fn stop(mut self) {
@@ -136,18 +145,29 @@ fn exercise(dir: &Path, w: &Running) {
         ),
         "\"pinned\"\n"
     );
-    let whoami: serde_json::Value =
-        serde_json::from_str(&noxerve(dir, &["call", addr, "greet.whoami"])).unwrap();
+    let whoami = json(&noxerve(dir, &["call", addr, "greet.whoami"]));
     assert_eq!(
         whoami,
         serde_json::json!({"worker": w.worker, "peers": [w.worker]})
     );
+    // A session stays open while the client's connection does.
+    assert_eq!(
+        noxerve(
+            dir,
+            &["call", addr, "greet.[constructor]session", "\"ada\""]
+        ),
+        "{\"ok\":\"session:1\"}\n"
+    );
     let functions = noxerve(dir, &["call", addr, "--list"]);
     assert!(functions.lines().any(|f| f == "greet.echo"), "{functions}");
 
-    // A callable prints as an opaque handle.
+    // A callable prints as an opaque handle, and can be invoked.
     let greeter = noxerve(dir, &["call", addr, "greet.greeter"]);
     assert!(greeter.starts_with("\"callable:"), "{greeter}");
+    assert_eq!(
+        noxerve(dir, &["call", addr, "greet.greeter", "--invoke", "null"]),
+        format!("\"hello from worker {}\"\n", w.worker)
+    );
 
     // Failures go to stderr, with a failing exit status.
     let wrong_peer = "0".repeat(64);
@@ -166,8 +186,8 @@ fn exercise(dir: &Path, w: &Running) {
     }
 }
 
-#[test]
-fn install_run_and_call_the_hello_service() {
+/// A temporary directory with the hello service's sources in `hello/`.
+fn workdir() -> tempfile::TempDir {
     // Unix socket paths are short (about 100 bytes), and the default
     // temporary directory of macOS is long.
     let base = if cfg!(unix) {
@@ -176,12 +196,17 @@ fn install_run_and_call_the_hello_service() {
         std::env::temp_dir()
     };
     let dir = tempfile::tempdir_in(base).unwrap();
-    let dir = dir.path();
-    let src = dir.join("hello");
+    let src = dir.path().join("hello");
     std::fs::create_dir(&src).unwrap();
     std::fs::copy(testdata().join("hello.wasm"), src.join("service.wasm")).unwrap();
     std::fs::copy(testdata().join("hello.toml"), src.join("manifest.toml")).unwrap();
+    dir
+}
 
+#[test]
+fn install_run_and_call_the_hello_service() {
+    let dir = workdir();
+    let dir = dir.path();
     let package = noxerve(dir, &["pack", "hello", "-o", "dist"]);
     let package = package.trim();
     let installed = noxerve(dir, &["--data-dir", "data", "install", package]);
@@ -224,4 +249,163 @@ fn install_run_and_call_the_hello_service() {
     assert_eq!((w.worker, w.peer.as_str()), (worker, peer.as_str()));
     exercise(dir, &w);
     w.stop();
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+}
+
+/// The ids of the workers that the worker at `addr` sees.
+fn peers(dir: &Path, addr: &str) -> Vec<u64> {
+    let whoami = json(&noxerve(dir, &["call", addr, "greet.whoami"]));
+    let mut peers: Vec<u64> = whoami["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_u64().unwrap())
+        .collect();
+    peers.sort_unstable();
+    peers
+}
+
+/// Polls `done` every 100 ms until it holds; returns how long that took.
+fn until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Duration {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < limit, "not within {limit:?}: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    start.elapsed()
+}
+
+/// How long the other workers may take to drop a crashed worker from their
+/// views: `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` protocol periods of
+/// one second, with `n = 3` (docs/placement.md).
+const FAILURE_BOUND: Duration = Duration::from_secs(10);
+
+#[test]
+fn three_workers_form_a_group_and_route_between_them() {
+    let dir = workdir();
+    let dir = dir.path();
+    let package = noxerve(dir, &["pack", "hello", "-o", "dist"]);
+    noxerve(dir, &["--data-dir", "data", "install", package.trim()]);
+    let service = "org.noxerve.example.hello";
+
+    // Three workers: the second and third join through the first.
+    let w1 = Running::start(dir, &["--data-dir", "data", "run", service]);
+    let join = [
+        "--data-dir",
+        "data",
+        "run",
+        service,
+        "--worker",
+        "new",
+        "--join",
+    ];
+    let w2 = Running::start(dir, &[&join[..], &[w1.addr.as_str()]].concat());
+    let w3 = Running::start(dir, &[&join[..], &[w1.addr.as_str()]].concat());
+    let mut all = vec![w1.worker, w2.worker, w3.worker];
+    all.sort_unstable();
+    for w in [&w1, &w2, &w3] {
+        until("every worker sees three", Duration::from_secs(20), || {
+            peers(dir, &w.addr) == all
+        });
+    }
+    for w in [&w1, &w2, &w3] {
+        let whoami = json(&noxerve(dir, &["call", &w.addr, "greet.whoami"]));
+        assert_eq!(whoami["worker"], w.worker);
+    }
+
+    // A session on worker 1 records a visitor in the replicated map;
+    // worker 2 reads it.
+    assert_eq!(
+        noxerve(
+            dir,
+            &["call", &w1.addr, "greet.[constructor]session", "\"ada\""]
+        ),
+        "{\"ok\":\"session:1\"}\n"
+    );
+    until(
+        "worker 2 reads the visitor",
+        Duration::from_secs(10),
+        || noxerve(dir, &["call", &w2.addr, "greet.seen", "\"ada\""]) == format!("{}\n", w1.worker),
+    );
+
+    // A key that placement gives to worker 1, called through worker 2.
+    let salt = noxerve_runtime::Settings::local().salt();
+    let view = noxerve_placement::View::new(0, all.clone());
+    let key = (0..)
+        .map(|i| format!("key-{i}"))
+        .find(|k| {
+            noxerve_placement::place(&salt, &view, service.as_bytes(), k.as_bytes(), 1)
+                == [w1.worker]
+        })
+        .unwrap();
+    let whoami = json(&noxerve(
+        dir,
+        &["call", &w2.addr, "--key", &key, "greet.whoami"],
+    ));
+    assert_eq!(whoami["worker"], w1.worker);
+
+    // Worker 1's greeter, through worker 2: lent to the client by proxy,
+    // and invoked through worker 2.
+    let greeting = format!("\"hello from worker {}\"\n", w1.worker);
+    assert_eq!(
+        noxerve(
+            dir,
+            &[
+                "call",
+                &w2.addr,
+                "--key",
+                &key,
+                "greet.greeter",
+                "--invoke",
+                "null"
+            ]
+        ),
+        greeting
+    );
+    // Worker 2 gets it with a peer call and invokes it itself.
+    assert_eq!(
+        noxerve(
+            dir,
+            &["call", &w2.addr, "greet.relay", &w1.worker.to_string()]
+        ),
+        format!("{{\"ok\":{}}}\n", greeting.trim())
+    );
+
+    // Worker 1 crashes. The others drop it within the bound and keep
+    // serving, the key included.
+    let gone = w1.worker;
+    w1.kill();
+    let rest: Vec<u64> = all.iter().copied().filter(|&w| w != gone).collect();
+    let took = until("both drop worker 1", FAILURE_BOUND, || {
+        peers(dir, &w2.addr) == rest && peers(dir, &w3.addr) == rest
+    });
+    eprintln!("worker 1 left both views {took:?} after it was killed");
+    assert_eq!(
+        noxerve(dir, &["call", &w3.addr, "greet.echo", "\"still here\""]),
+        "\"still here\"\n"
+    );
+    let whoami = json(&noxerve(
+        dir,
+        &[
+            "call",
+            &w3.addr,
+            "--key",
+            &key,
+            "--idempotent",
+            "greet.whoami",
+        ],
+    ));
+    assert!(
+        rest.contains(&whoami["worker"].as_u64().unwrap()),
+        "{whoami}"
+    );
+    assert_eq!(
+        noxerve(dir, &["call", &w3.addr, "greet.seen", "\"ada\""]),
+        format!("{gone}\n")
+    );
+    w2.stop();
+    w3.stop();
 }
