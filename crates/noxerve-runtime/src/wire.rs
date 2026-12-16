@@ -11,7 +11,10 @@
 //!
 //! | Frame | Purpose |
 //! |---|---|
-//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address |
+//! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential and detail |
+//! | [`Frame::Join`] | a newcomer asks the member it contacted to let it into the group |
+//! | [`Frame::Admitted`] | the member's yes to a [`Frame::Join`]: what the newcomer needs to start |
+//! | [`Frame::Refused`] | the member's no to a hello or a join, with the reason; the link closes |
 //! | [`Frame::Membership`] | one membership message (`noxerve-membership`), between workers of one service |
 //! | [`Frame::Call`] | calls `interface.function`, here or, with a key, on the worker placement picks |
 //! | [`Frame::Invoke`] | invokes a callable |
@@ -44,6 +47,13 @@ pub const FUNCTIONS: &str = "functions";
 pub enum Frame {
     /// The first frame each way.
     Hello(Hello),
+    /// A newcomer asks to join the sender's group.
+    Join(Join),
+    /// The answer to a [`Join`] that lets the newcomer in.
+    Admitted(Admitted),
+    /// The receiver refused the sender's hello or join. The sender closes
+    /// the link after it.
+    Refused(Refused),
     /// A membership message, accepted only between workers of the same
     /// service and package.
     Membership(noxerve_membership::Message),
@@ -74,6 +84,86 @@ pub struct Hello {
     /// The sending worker's listen address, its member address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
+    /// What the sender presents for admission, such as a token. Its meaning
+    /// is up to the programs on both sides; the protocol only carries it.
+    /// Links are encrypted and authenticated, so it travels to the peer
+    /// that proved its peer ID and to no one else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "plain_bytes")]
+    pub credential: Vec<u8>,
+    /// Facts about the sender for people and programs, such as a name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub detail: BTreeMap<String, String>,
+}
+
+/// A newcomer's request to join the receiver's group. The receiver has
+/// already admitted the newcomer's [`Hello`]; it answers with
+/// [`Frame::Admitted`] or [`Frame::Refused`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Join {
+    /// Matches the answer.
+    pub id: u64,
+}
+
+/// What a newcomer needs to start: the answer to a [`Join`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Admitted {
+    /// The request's id.
+    pub id: u64,
+    /// The newcomer's worker id, as the group knows it.
+    pub worker: WorkerId,
+    /// The epoch of the member's view.
+    pub epoch: u64,
+    /// The workers in the member's view.
+    pub members: Vec<WorkerId>,
+    /// The group's placement seed, from which every member derives the
+    /// same placement salt.
+    #[serde(with = "plain_bytes")]
+    pub seed: Vec<u8>,
+}
+
+/// A refusal, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Refused {
+    /// The request's id, for the answer to a [`Join`]; 0 for a refused
+    /// hello.
+    #[serde(default)]
+    pub id: u64,
+    /// Why.
+    pub reason: RefusedReason,
+    /// A message for people.
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Why a hello or a join was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusedReason {
+    /// The receiver's admission decision refused the credential or detail,
+    /// or the sender runs another service or package.
+    Denied,
+    /// A change for the same worker is already in progress: another live
+    /// process holds the same worker id.
+    Collision,
+    /// The receiver cannot tell the group: it is not in a group yet, or it
+    /// has left.
+    NotAnnounced,
+    /// Any other reason.
+    Unknown,
+}
+
+impl std::fmt::Display for RefusedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RefusedReason::Denied => "denied",
+            RefusedReason::Collision => "collision",
+            RefusedReason::NotAnnounced => "not announced",
+            RefusedReason::Unknown => "unknown",
+        })
+    }
 }
 
 /// A call of `interface.function`.
@@ -455,12 +545,35 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// A metadata map for membership: the service and the package digest.
-pub(crate) fn member_meta(service: &str, digest: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("service".to_string(), service.to_string()),
-        ("digest".to_string(), digest.to_string()),
-    ])
+/// The membership metadata key of the service id.
+pub(crate) const META_SERVICE: &str = "service";
+/// The membership metadata key of the package digest.
+pub(crate) const META_DIGEST: &str = "digest";
+/// The membership metadata key of the addresses a worker advertises
+/// besides its member address, separated by spaces.
+pub(crate) const META_ADDRS: &str = "addrs";
+/// The prefix of the membership metadata keys that hold a worker's detail.
+pub(crate) const META_DETAIL: &str = "detail.";
+
+/// A metadata map for membership: the service, the package digest, the
+/// other addresses and the detail.
+pub(crate) fn member_meta(
+    service: &str,
+    digest: &str,
+    addrs: &[String],
+    detail: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut meta = BTreeMap::from([
+        (META_SERVICE.to_string(), service.to_string()),
+        (META_DIGEST.to_string(), digest.to_string()),
+    ]);
+    if !addrs.is_empty() {
+        meta.insert(META_ADDRS.to_string(), addrs.join(" "));
+    }
+    for (k, v) in detail {
+        meta.insert(format!("{META_DETAIL}{k}"), v.clone());
+    }
+    meta
 }
 
 /// `Vec<u8>` as a CBOR byte string.
@@ -558,12 +671,29 @@ mod tests {
             service: Some("org.example.a".into()),
             digest: Some("ab".into()),
             listen: Some("quic://127.0.0.1:1".into()),
+            credential: b"secret".to_vec(),
+            detail: [("name".to_string(), "a".to_string())].into(),
         }));
         round_trip(Frame::Hello(Hello {
             version: VERSION,
             service: None,
             digest: None,
             listen: None,
+            credential: vec![],
+            detail: BTreeMap::new(),
+        }));
+        round_trip(Frame::Join(Join { id: 1 }));
+        round_trip(Frame::Admitted(Admitted {
+            id: 1,
+            worker: 7,
+            epoch: 3,
+            members: vec![1, 7],
+            seed: b"lab".to_vec(),
+        }));
+        round_trip(Frame::Refused(Refused {
+            id: 0,
+            reason: RefusedReason::NotAnnounced,
+            message: "not in a group".into(),
         }));
         round_trip(Frame::Call(Call {
             id: 3,

@@ -200,7 +200,7 @@ impl Drop for Host {
 }
 
 /// Where a worker runs and what it can reach.
-pub struct WorkerConfig {
+pub(crate) struct WorkerConfig {
     /// The worker's mesh: its id, view, links and replicated state.
     pub mesh: Arc<Mesh>,
     /// The jobs the mesh gives the worker, from [`Mesh::new`].
@@ -213,7 +213,7 @@ pub struct WorkerConfig {
 }
 
 /// The per-worker data the platform imports work on.
-pub struct WorkerState {
+pub(crate) struct WorkerState {
     wasi: WasiCtx,
     table: ResourceTable,
     limits: StoreLimits,
@@ -396,30 +396,9 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
-        // Every member directly, all at once.
-        let mut calls = tokio::task::JoinSet::new();
-        for (i, &w) in others.iter().enumerate() {
-            let mesh = self.mesh.clone();
-            let function = function.clone();
-            let args = args.clone();
-            let handles: Vec<Handle> = handles.iter().map(Handle::duplicate).collect();
-            calls.spawn(async move { (i, mesh.peer_call(w, &function, args, handles).await) });
-        }
-        drop(handles);
-        let mut answers: Vec<Option<Answer>> = others.iter().map(|_| None).collect();
-        while let Some(done) = calls.join_next().await {
-            if let Ok((i, answer)) = done {
-                answers[i] = Some(answer);
-            }
-        }
-        let mut out = Vec::with_capacity(others.len());
-        for (w, answer) in others.into_iter().zip(answers) {
-            let answer = answer.unwrap_or_else(|| {
-                Err(Failure::new(
-                    FailureKind::Unavailable,
-                    "the call did not finish",
-                ))
-            });
+        let answers = self.mesh.broadcast(&function, args, handles).await;
+        let mut out = Vec::with_capacity(answers.len());
+        for (w, answer) in answers {
             out.push((w, self.answer(answer)?));
         }
         Ok(out)
@@ -586,7 +565,7 @@ pub struct Reply {
 }
 
 /// One running worker.
-pub struct Worker {
+pub(crate) struct Worker {
     store: Store<WorkerState>,
     instance: Instance,
     bindings: bindings::ServiceWorker,
@@ -652,18 +631,15 @@ impl Worker {
     }
 
     /// This worker's id.
+    #[cfg(test)]
     pub fn id(&self) -> WorkerId {
         self.store.data().me
     }
 
     /// The worker's mesh.
+    #[cfg(test)]
     pub fn mesh(&self) -> &Arc<Mesh> {
         &self.mesh
-    }
-
-    /// The manifest this worker runs under.
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
     }
 
     /// Calls `lifecycle.start`.
@@ -734,6 +710,7 @@ impl Worker {
 
     /// Applies the references the runtime took or gave back, without
     /// waiting, and keeps other jobs for later.
+    #[cfg(test)]
     pub async fn settle(&mut self) -> Result<(), HostError> {
         while let Ok(job) = self.inbox.try_recv() {
             match job {
@@ -759,6 +736,7 @@ impl Worker {
 
     /// Invokes one of this worker's callables, as if a holder of the
     /// handle had called it.
+    #[cfg(test)]
     pub async fn invoke(
         &mut self,
         local_id: u64,
@@ -819,6 +797,7 @@ impl Worker {
     /// `function` is `interface.function`, where `interface` is either the
     /// short name (`greet`) or the full name (`example:hello/greet@0.1.0`)
     /// of one of the interfaces the manifest declares under `[interfaces]`.
+    #[cfg(test)]
     pub async fn call(&mut self, function: &str, args: &[Val]) -> Result<Vec<Val>, HostError> {
         let func = self.func(function)?;
         let mut results = vec![Val::Bool(false); func.ty(&self.store).results().len()];
@@ -834,6 +813,7 @@ impl Worker {
     /// Callables in the result become [`Value::Callable`] entries of the
     /// reply. Other handles, such as sessions, cannot be returned this way:
     /// the worker drops them and the call fails with [`HostError::Types`].
+    #[cfg(test)]
     pub async fn call_value(&mut self, function: &str, args: &[Value]) -> Result<Reply, HostError> {
         self.call_with(function, args.to_vec(), Vec::new(), None)
             .await
@@ -1039,6 +1019,7 @@ impl Worker {
     /// worker, those in export tables of its connections, and those it gave
     /// the worker back. Handles the worker made itself and kept are not
     /// counted.
+    #[cfg(test)]
     pub async fn release(&mut self, callable: Handle) -> Result<(), HostError> {
         drop(callable);
         self.settle().await
@@ -1046,6 +1027,7 @@ impl Worker {
 
     /// Drops a resource handle (a session, for instance) that a call
     /// returned, which tells the worker that its holder is gone.
+    #[cfg(test)]
     pub async fn drop_handle(&mut self, value: Val) -> Result<(), HostError> {
         if let Val::Resource(any) = value {
             any.resource_drop_async(&mut self.store).await?;
@@ -1119,9 +1101,8 @@ fn sandbox(storage: &Storage, root: &Path, assets: Option<&Path>) -> Result<Wasi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::MeshConfig;
+    use crate::mesh::{Events, MeshConfig};
     use noxerve_net::PeerKey;
-    use noxerve_placement::ClusterSalt;
 
     const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
@@ -1134,13 +1115,20 @@ mod tests {
             key: Arc::new(PeerKey::generate().unwrap()),
             service: manifest.service.id.clone(),
             digest: "test".into(),
-            salt: ClusterSalt::derive(b"test"),
+            seed: b"test".to_vec(),
             replicas: 3,
             state: manifest
                 .state
                 .iter()
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
+            credential: Vec::new(),
+            detail: Default::default(),
+            admit: None,
+            events: Events {
+                channel: tokio::sync::broadcast::channel(16).0,
+                callback: None,
+            },
         });
         let config = WorkerConfig {
             mesh,

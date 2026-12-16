@@ -1,7 +1,9 @@
-//! A worker process: its directory and peer key, its link, and serving it:
-//! the mesh around it ([`crate::mesh`]) and the jobs the mesh gives it.
+//! Worker directories and peer keys, opening links, and the jobs the mesh
+//! gives a worker.
 //!
-//! Each worker keeps its own directory under the node's data directory:
+//! A host that runs several workers on one machine (such as a service
+//! manager's daemon) can keep each worker's files in its own directory
+//! under a data directory of its choice:
 //!
 //! ```text
 //! workers/<service-id>/<worker-id>/peer.key   the worker's peer key (PEM, PKCS#8)
@@ -9,7 +11,6 @@
 //! workers/<service-id>/<worker-id>/cache/     /cache, if the manifest declares it
 //! ```
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +20,6 @@ use noxerve_placement::WorkerId;
 use tokio::sync::oneshot;
 
 use crate::callables::Handle;
-use crate::host::{HostError, Worker};
 use crate::mesh::Answer;
 
 /// The peer key file in a worker's directory.
@@ -37,9 +37,6 @@ pub enum ServeError {
     /// The link failed.
     #[error("{0}")]
     Link(#[from] LinkError),
-    /// The worker failed.
-    #[error("{0}")]
-    Host(#[from] HostError),
     /// The request cannot be met.
     #[error("{0}")]
     Invalid(String),
@@ -55,11 +52,11 @@ pub fn worker_id(peer: &PeerId) -> WorkerId {
     u64::from_be_bytes(first) & !(1 << 63)
 }
 
-/// Which worker of a service to run on this node.
+/// Which worker of a service to open in a data directory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WorkerChoice {
-    /// The worker this node already has (the lowest id, if it has several),
-    /// or a new one.
+    /// The worker the data directory already has (the lowest id, if it
+    /// has several), or a new one.
     #[default]
     Any,
     /// A new worker, with a new peer key.
@@ -127,24 +124,14 @@ pub fn worker_home(
     }
 }
 
-/// Where a worker listens unless told otherwise: on Unix, the socket
-/// `run/<worker-id>.sock` under the data directory; elsewhere, QUIC on a
-/// free port of the loopback address.
-pub fn default_listen(data_dir: &Path, id: WorkerId) -> Result<LinkAddr, ServeError> {
-    if cfg!(unix) {
-        let dir = std::path::absolute(data_dir)?;
-        Ok(LinkAddr::unix(dir.join("run").join(format!("{id}.sock"))))
-    } else {
-        let _ = (data_dir, id);
-        Ok("quic://127.0.0.1:0".parse()?)
-    }
-}
-
-/// Starts listening on `addr` as the worker with peer key `key`.
+/// Starts listening on `addr` with peer key `key`.
 ///
 /// A Unix socket's directory is created, private to this account, and a
 /// socket file that no process listens on any more is removed first.
-pub async fn listen(key: Arc<PeerKey>, addr: &LinkAddr) -> Result<Box<dyn Listener>, ServeError> {
+pub(crate) async fn listen(
+    key: Arc<PeerKey>,
+    addr: &LinkAddr,
+) -> Result<Box<dyn Listener>, ServeError> {
     match addr {
         LinkAddr::Quic { .. } => Ok(QuicLink::new(&key)?.listen(addr).await?),
         #[cfg(unix)]
@@ -155,7 +142,7 @@ pub async fn listen(key: Arc<PeerKey>, addr: &LinkAddr) -> Result<Box<dyn Listen
             if path.as_os_str().len() > max {
                 return Err(ServeError::Invalid(format!(
                     "the socket path {} is too long for a Unix socket; \
-                     use a shorter data directory or --listen",
+                     use a shorter path",
                     path.display()
                 )));
             }
@@ -192,10 +179,9 @@ pub async fn connect(
     }
 }
 
-/// What the mesh asks of the worker. The worker runs one job at a time,
-/// in order.
+/// What the mesh asks of the worker.
 #[derive(Debug)]
-pub enum Job {
+pub(crate) enum Job {
     /// Run `function`.
     Call {
         /// `interface.function`.
@@ -226,39 +212,6 @@ pub enum Job {
     Count(u64, i32),
     /// A client connection closed: its sessions end.
     Closed(u64),
-}
-
-/// Serves the worker on `listener` until `shutdown` completes: runs the
-/// mesh (membership, joining through `join`; calls; replication) and the
-/// jobs it gives the worker, one at a time.
-///
-/// On shutdown the worker leaves the group and closes its links. Does not
-/// call `lifecycle.stop`.
-pub async fn serve(
-    worker: &mut Worker,
-    listener: Box<dyn Listener>,
-    join: Vec<String>,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), HostError> {
-    let mesh = worker.mesh().clone();
-    mesh.set_functions(worker.functions());
-    mesh.start(listener, join);
-    tokio::pin!(shutdown);
-    loop {
-        let job = tokio::select! {
-            biased;
-            () = &mut shutdown => break,
-            job = worker.next_job() => match job {
-                Some(job) => job,
-                None => break,
-            },
-        };
-        if let Err(e) = worker.run(job).await {
-            eprintln!("noxerve: the worker failed: {e}");
-        }
-    }
-    mesh.leave().await;
-    Ok(())
 }
 
 /// Creates `dir` and its parents; on Unix, `dir` itself is readable by

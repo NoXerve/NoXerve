@@ -1143,21 +1143,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "noxerve-cli"
-version = "0.1.0-dev"
-dependencies = [
- "clap",
- "noxerve-datatype",
- "noxerve-net",
- "noxerve-pkg",
- "noxerve-placement",
- "noxerve-runtime",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "noxerve-datatype"
 version = "0.1.0-dev"
 dependencies = [
@@ -1252,7 +1237,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml",
  "wasmtime",
  "wasmtime-wasi",
  "wit-parser 0.264.0",
