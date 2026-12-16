@@ -15,8 +15,12 @@ use noxerve_pkg::signing::{
 static TRUST: LazyLock<PackageTrust> = LazyLock::new(|| {
     let key = |hex| from_hex(hex).expect("a public key");
     PackageTrust::new(
-        [key("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")],
-        [key("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")],
+        [key(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        )],
+        [key(
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        )],
     )
 });
 
