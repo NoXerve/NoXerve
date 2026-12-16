@@ -58,6 +58,7 @@ async fn answers_are_exact_or_say_what_is_missing() {
     // overlap counts twice.
     c.net.partition(&[&[0, 1, 2], &[3]]);
     c.until_views(&[0, 1, 2]).await;
+    c.until_degraded(3).await;
     let mut parts = Vec::new();
     for i in 0..4 {
         parts.push(aggregate::part(c.worker(i)).await.unwrap());

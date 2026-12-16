@@ -120,7 +120,7 @@ async fn a_minority_cannot_swap() {
     history.record("k", Op::Write(1), call, true);
 
     c.net.partition(&[&[0], &[1, 2]]);
-    c.until_views(&[0]).await;
+    c.until_degraded(0).await;
     c.until_views(&[1, 2]).await;
     for (w, new) in [(&w0, 10), (&w1, 20)] {
         let call = history.now();
