@@ -24,7 +24,7 @@ Every service primitive and pattern is described the same way:
 | [Declaring laws](#declaring-laws) | function laws, combiner laws, ordered and unordered results | built: `[laws]` in the manifest, combiner laws with generated tests, compile-time refusals; effect keys and stream laws planned |
 | [Talking](#talking) | [call](#call), [stream](#stream), [event](#event), [peer call](#peer-call) | calls and peer calls built between processes; streams and service events planned |
 | [Doing several things at once](#doing-several-things-at-once) | [scope](#scope-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other member built; scopes, gather and reduce planned |
-| [Keeping state](#keeping-state) | [shared state](#shared-state) | `map`, `register` and `lease` run by the runtime library; `log` and `blob` built as state machines; other kinds and custom kinds planned |
+| [Keeping state](#keeping-state) | [shared state](#shared-state) | `map`, `register`, `lease` and `blob` run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
 | [Choosing and acting alone](#choosing-and-acting-alone) | [choice](#choice), [lease](#lease), [lock and queue](#lock-and-queue-planned), [fenced effects](#fenced-effects) | choice and leases built; the sink fence built; lock and queue planned |
 | [Growing](#growing) | [workers](#workers-planned) | planned |
 | [Patterns](#patterns) | [pool](#pool), [room](#room), [scatter-gather](#scatter-gather), [pipeline](#pipeline) | planned |
@@ -191,7 +191,7 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
   |---|---|---|---|
   | `map` | 2: coordination-free | `put` of a whole value, `remove`; last writer wins per key | run by the runtime library |
   | `log` | 2: coordination-free | `append` to the writer's own log; compaction below a cut chosen by a lease holder | built as a state machine |
-  | `blob` | 2: coordination-free | `put` of an immutable object addressed by its hash; pins | built as a state machine |
+  | `blob` | 2: coordination-free | `put` of an immutable object addressed by its hash, streamed in chunks; pins | run by the runtime library (not yet in the WIT) |
   | `counter`, `set` | 2: coordination-free | increments; additions and removals | planned |
   | `register` | 3: leaderless quorum | linearizable `get` and `put` | run by the runtime library |
   | `lease` | 3: leaderless quorum | see [lease](#lease) | run by the runtime library |
