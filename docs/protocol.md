@@ -887,7 +887,7 @@ k = min([workers] replicas, number of members in the view)
 | `{"map-repair": {...}}` | `delta`: entries in the buckets that differ; `digest`: the answerer's digest | `map-delta` with what the answerer lacks, or nothing |
 | `{"map-get": {...}}` | `id`, `key` | `map-got` |
 | `{"map-got": {...}}` | `id`, `entry`: the entry, tombstones included, or null | none |
-| `{"register-request": {...}}` | `key`, `request` | `register-reply` |
+| `{"register-request": {...}}` | `key`, `request` | `register-reply`, or nothing (below) |
 | `{"register-reply": {...}}` | `key`, `reply` | none |
 
 Answers go back over the link the message came in on.
@@ -907,10 +907,23 @@ A worker applies a write to its own copy and sends the delta to the other worker
 | Message | Fields |
 |---|---|
 | request `{"query": {...}}` | `id` (`op`, `attempt`), `epoch` |
+| request `{"prepare": {...}}` | `id`, `epoch`, `ballot`: a tag |
 | request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`), `value` (bytes or null) |
-| reply `{"query": {...}}` | `id`, `tag`, `value` |
+| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is `(0, 0, 0)` |
+| reply `{"promise": {...}}` | `id`, `tag`, `value` |
+| reply `{"rejected": {...}}` | `id`, `above`: a tag |
 | reply `{"stored": {...}}` | `id` |
 | reply `{"fenced": {...}}` | `id`, `epoch` |
+
+A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. Tags are ordered by `epoch`, then `sequence`, then `writer`. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+
+1. `query`: answers with its tag, value and promise.
+2. `prepare`: if `ballot` is above both its promise and its tag, promises it and answers `promise` with its tag and value; otherwise answers `rejected` with the larger of its promise and its tag.
+3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`.
+
+A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store` of the new value, or of the value found if it differs from the expected one, under the ballot. An operation whose phase gets `rejected` goes on as such a round, with a ballot above every tag and promise seen, unless that would store its own value a second time after another value came (then it fails with `failed`: it may or may not have taken effect). The vectors in `spec/vectors/register.json` give a replica's answers.
+
+A worker with a data directory MUST store a replica's epoch, promise, tag and value on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts; a replica that cannot store a change sends no reply. A worker without one keeps its replicas in memory.
 
 The client's epoch is the larger of its view's epoch and the largest epoch it was fenced with. An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds.
 

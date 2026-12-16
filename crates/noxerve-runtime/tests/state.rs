@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use noxerve_runtime::{FailureKind, Value, Worker};
+use noxerve_runtime::{FailureKind, Reply, Swap, Value, Worker};
 
 async fn pair(
     service: &str,
@@ -75,4 +75,129 @@ async fn a_map_lists_its_keys_by_prefix_in_pages() {
     assert_eq!(failure.kind, FailureKind::Invalid);
     b.shutdown().await;
     a.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_compares_and_sets() {
+    let (a, b) = pair("org.example.cas", |w| w.register("deploy").map("m")).await;
+    let ra = a.register("deploy").unwrap();
+    let rb = b.register("deploy").unwrap();
+    let int = |r: &Reply| match r.value {
+        Value::Int(i) => i,
+        ref v => panic!("{v:?}"),
+    };
+
+    // Nothing there yet: only a compare-and-set that expects nothing swaps.
+    assert!(matches!(
+        ra.compare_and_set(b"current", None, Some(&Value::Int(1)), vec![])
+            .await
+            .unwrap(),
+        Swap::Done
+    ));
+    match rb
+        .compare_and_set(b"current", None, Some(&Value::Int(2)), vec![])
+        .await
+        .unwrap()
+    {
+        Swap::Found(Some(r)) => assert_eq!(int(&r), 1),
+        other => panic!("{other:?}"),
+    }
+
+    // Two at once from the same value: never both.
+    let one = Value::Int(1);
+    let (x, y) = tokio::join!(
+        ra.compare_and_set(b"current", Some(&one), Some(&Value::Int(10)), vec![]),
+        rb.compare_and_set(b"current", Some(&one), Some(&Value::Int(20)), vec![]),
+    );
+    let done: Vec<i64> = [(x, 10), (y, 20)]
+        .into_iter()
+        .filter_map(|(r, v)| matches!(r, Ok(Swap::Done)).then_some(v))
+        .collect();
+    assert!(done.len() <= 1, "both swapped");
+    let now = int(&ra.get(b"current").await.unwrap().unwrap());
+    if let [v] = done[..] {
+        assert_eq!(now, v);
+    }
+
+    // A removed register holds nothing, as one never written.
+    ra.remove(b"current").await.unwrap();
+    assert!(matches!(
+        rb.compare_and_set(b"current", None, Some(&Value::Int(3)), vec![])
+            .await
+            .unwrap(),
+        Swap::Done
+    ));
+    assert_eq!(int(&ra.get(b"current").await.unwrap().unwrap()), 3);
+
+    // A map does not compare and set.
+    let failure = a
+        .map("m")
+        .unwrap()
+        .compare_and_set(b"k", None, Some(&one), vec![])
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, FailureKind::Invalid);
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_survives_a_restart_of_every_worker_with_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = "org.example.durable";
+    let start = |i: usize, join: Option<String>| {
+        let d = dir.path().join(format!("w{i}"));
+        let mut b = Worker::builder(service)
+            .key_file(d.join("key"))
+            .data_dir(d.join("data"))
+            .register("deploy");
+        if let Some(j) = join {
+            b = b.join(j);
+        }
+        b.start()
+    };
+    let group = async || {
+        let a = start(0, None).await.unwrap();
+        let at = a.addrs()[0].clone();
+        let b = start(1, Some(at.clone())).await.unwrap();
+        let c = start(2, Some(at)).await.unwrap();
+        for w in [&a, &b, &c] {
+            w.view_complete().await;
+        }
+        until_three(&a).await;
+        [a, b, c]
+    };
+
+    let workers = group().await;
+    let r = workers[1].register("deploy").unwrap();
+    r.put(b"current", &Value::Text("generation 7".into()), vec![])
+        .await
+        .unwrap();
+    for w in workers {
+        w.shutdown().await;
+    }
+
+    // Every replica lost its memory; each reads its state back from disk.
+    let workers = group().await;
+    let got = workers[2]
+        .register("deploy")
+        .unwrap()
+        .get(b"current")
+        .await
+        .unwrap()
+        .expect("the value survived");
+    assert_eq!(got.value, Value::Text("generation 7".into()));
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+async fn until_three(w: &Worker) {
+    for _ in 0..200 {
+        if w.peers().len() == 3 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the group did not form");
 }

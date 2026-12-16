@@ -11,14 +11,17 @@
 //!   back to its own copy. Every [`ANTI_ENTROPY`], each worker exchanges
 //!   digests with one random worker and both repair what differs, so every
 //!   copy converges, also after lost deltas or a new worker.
-//! * `register`: each key is an ABD register held by its replica set. Reads
-//!   and writes are operations of the quorum client, sent to the replicas,
-//!   repeated with `resend` every [`RESEND`], and failed with `timeout` at
-//!   [`STATE_DEADLINE`].
+//! * `register`: each key is an ABD register held by its replica set. Reads,
+//!   writes and compare-and-sets are operations of the quorum client, sent
+//!   to the replicas, repeated with `resend` every [`RESEND`], and failed
+//!   with `timeout` at [`STATE_DEADLINE`]. A worker with a data directory
+//!   keeps each register replica's state there, written before every reply
+//!   that follows from a change.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use noxerve_pkg::StateKind;
@@ -31,6 +34,7 @@ use noxerve_replication::register::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::lease::hex;
 use crate::mesh::{Link, Mesh};
 use crate::wire::{
     self, Failure, FailureKind, Frame, MapEntry, RegisterId, RegisterReply, RegisterRequest,
@@ -66,6 +70,29 @@ pub(crate) struct Replicas {
     reads: Mutex<HashMap<u64, oneshot::Sender<Option<MapEntry>>>>,
     next: AtomicU64,
     epoch: AtomicU64,
+    /// Where register replicas keep their state, if anywhere.
+    dir: OnceLock<PathBuf>,
+}
+
+/// A register operation, as the runtime library runs it.
+pub(crate) enum RegisterOp {
+    Read,
+    Write(Vec<u8>),
+    Cas {
+        expected: Option<Vec<u8>>,
+        new: Vec<u8>,
+    },
+}
+
+/// A register replica's state on disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct DurableRegister {
+    epoch: u64,
+    promised: RegisterTag,
+    tag: RegisterTag,
+    #[serde(default, with = "crate::wire::opt_bytes")]
+    value: Option<Vec<u8>>,
 }
 
 impl Replicas {
@@ -84,7 +111,44 @@ impl Replicas {
             reads: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
+            dir: OnceLock::new(),
         }
+    }
+
+    /// Keeps register replicas' state under `dir` from now on, and loads
+    /// what an earlier run of this worker stored there.
+    pub(crate) fn open_dir(&self, dir: &Path) -> std::io::Result<()> {
+        let root = dir.join("registers");
+        let mut registers = self.registers.lock().expect("registers lock");
+        for (name, kind) in &self.kinds {
+            if *kind != StateKind::Register {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(root.join(hex(name.as_bytes()))) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry?;
+                let file = entry.file_name();
+                let Some(key) = file.to_str().and_then(unhex) else {
+                    continue;
+                };
+                let bytes = std::fs::read(entry.path())?;
+                let d: DurableRegister = wire::from_cbor(&bytes)
+                    .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
+                registers.insert(
+                    (name.clone(), key),
+                    RegisterReplica::from_parts(
+                        d.epoch,
+                        tag_from_wire(d.promised),
+                        tag_from_wire(d.tag),
+                        d.value,
+                    ),
+                );
+            }
+        }
+        let _ = self.dir.set(root);
+        Ok(())
     }
 
     /// The kind of the object declared as `name`.
@@ -117,11 +181,11 @@ impl Replicas {
                     .transpose()
             }
             Some(StateKind::Register) => {
-                let value = self.run(mesh, name, key, None).await?;
-                Ok(match value {
-                    Some(bytes) => wire::from_cbor::<Slot>(&bytes)?,
-                    None => None,
-                })
+                let value = match self.run(mesh, name, key, RegisterOp::Read).await? {
+                    Outcome::Read { value, .. } => value,
+                    _ => None,
+                };
+                slot(value)
             }
             _ => Err(undeclared(name)),
         }
@@ -164,12 +228,60 @@ impl Replicas {
             }
             Some(StateKind::Register) => {
                 let slot: Slot = value;
-                self.run(mesh, name, &key, Some(wire::to_cbor(&slot)))
+                self.run(mesh, name, &key, RegisterOp::Write(wire::to_cbor(&slot)))
                     .await
                     .map(|_| ())
             }
             _ => Err(undeclared(name)),
         }
+    }
+
+    /// Writes `new` (or, with `None`, removes) `key` of the register `name`
+    /// if it holds `expected` (`None`: nothing, never written or removed).
+    /// Returns `Ok(())` if it did, or the value found.
+    pub(crate) async fn compare_and_set(
+        &self,
+        mesh: &Arc<Mesh>,
+        name: &str,
+        key: &[u8],
+        expected: Option<Stored>,
+        new: Option<Stored>,
+    ) -> Result<Result<(), Option<Stored>>, Failure> {
+        if self.kind(name) != Some(StateKind::Register) {
+            return Err(match self.kind(name) {
+                Some(_) => Failure::new(
+                    FailureKind::Invalid,
+                    format!("[state.{name}] is not a register; only a register compares and sets"),
+                ),
+                None => undeclared(name),
+            });
+        }
+        let new = wire::to_cbor::<Slot>(&new);
+        // A register never written holds nothing at all; a removed one
+        // holds an empty slot. Both are "nothing".
+        let mut expect = expected.map(|s| wire::to_cbor::<Slot>(&Some(s)));
+        for _ in 0..2 {
+            let op = RegisterOp::Cas {
+                expected: expect.clone(),
+                new: new.clone(),
+            };
+            match self.run(mesh, name, key, op).await? {
+                Outcome::Swapped { .. } => return Ok(Ok(())),
+                Outcome::Mismatch { value, .. } => {
+                    let found = slot(value.clone())?;
+                    if found.is_none() && expect.is_none() && value.is_some() {
+                        expect = value;
+                        continue;
+                    }
+                    return Ok(Err(found));
+                }
+                _ => break,
+            }
+        }
+        Err(Failure::new(
+            FailureKind::Failed,
+            format!("[state.{name}]: the compare-and-set did not settle"),
+        ))
     }
 
     /// Up to `limit` keys of the map `name` that start with `prefix`, after
@@ -228,14 +340,14 @@ impl Replicas {
         replica.handle(MapMessage::Delta(from_entries(entries)))
     }
 
-    /// Runs one register operation: a read, or with `write` a write.
+    /// Runs one register operation.
     async fn run(
         &self,
         mesh: &Arc<Mesh>,
         name: &str,
         key: &[u8],
-        write: Option<Vec<u8>>,
-    ) -> Result<Option<Vec<u8>>, Failure> {
+        operation: RegisterOp,
+    ) -> Result<Outcome<Vec<u8>>, Failure> {
         let config =
             register::Config::majority(self.replica_set(mesh, name, key)).map_err(|e| {
                 Failure::new(
@@ -245,9 +357,12 @@ impl Replicas {
             })?;
         let epoch = mesh.epoch().max(self.epoch.load(Ordering::Relaxed));
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let (mut op, out) = match write {
-            Some(v) => Operation::write(self.me, config, epoch, op_no, v),
-            None => Operation::read(self.me, config, epoch, op_no),
+        let (mut op, out) = match operation {
+            RegisterOp::Write(v) => Operation::write(self.me, config, epoch, op_no, v),
+            RegisterOp::Read => Operation::read(self.me, config, epoch, op_no),
+            RegisterOp::Cas { expected, new } => {
+                Operation::compare_and_set(self.me, config, epoch, op_no, expected, new)
+            }
         };
         let (tx, mut replies) = mpsc::unbounded_channel();
         self.operations
@@ -257,8 +372,9 @@ impl Replicas {
         let send = |out: Vec<(WorkerId, Request<Vec<u8>>)>| {
             for (to, request) in out {
                 if to == self.me {
-                    let reply = self.handle_request(name, key, request);
-                    let _ = tx.send((self.me, reply));
+                    if let Some(reply) = self.handle_request(mesh, name, key, request) {
+                        let _ = tx.send((self.me, reply));
+                    }
                 } else {
                     mesh.send_state(
                         to,
@@ -276,11 +392,18 @@ impl Replicas {
         send(out);
         let deadline = Instant::now() + STATE_DEADLINE;
         let result = loop {
-            if let Some(outcome) = op.outcome() {
-                break Ok(match outcome {
-                    Outcome::Read { value, .. } => value.clone(),
-                    Outcome::Written { .. } => None,
-                });
+            match op.outcome() {
+                Some(Outcome::Conflict) => {
+                    break Err(Failure::new(
+                        FailureKind::Failed,
+                        format!(
+                            "[state.{name}]: another write or compare-and-set came first; \
+                             this one may or may not have taken effect"
+                        ),
+                    ));
+                }
+                Some(outcome) => break Ok(outcome.clone()),
+                None => {}
             }
             tokio::select! {
                 reply = replies.recv() => match reply {
@@ -304,13 +427,46 @@ impl Replicas {
         result
     }
 
-    fn handle_request(&self, name: &str, key: &[u8], request: Request<Vec<u8>>) -> Reply<Vec<u8>> {
-        self.registers
-            .lock()
-            .expect("registers lock")
+    /// Handles a request to this worker's replica of `key` of `name`. With a
+    /// data directory, a change is stored before the reply is returned; if
+    /// it cannot be, there is no reply, as from a replica that is down.
+    fn handle_request(
+        &self,
+        mesh: &Mesh,
+        name: &str,
+        key: &[u8],
+        request: Request<Vec<u8>>,
+    ) -> Option<Reply<Vec<u8>>> {
+        let mut registers = self.registers.lock().expect("registers lock");
+        let replica = registers
             .entry((name.to_string(), key.to_vec()))
-            .or_default()
-            .handle(request)
+            .or_default();
+        let before = (replica.epoch(), replica.promised(), replica.tag());
+        let reply = replica.handle(request);
+        let Some(root) = self.dir.get() else {
+            return Some(reply);
+        };
+        if before == (replica.epoch(), replica.promised(), replica.tag()) {
+            return Some(reply);
+        }
+        let durable = DurableRegister {
+            epoch: replica.epoch(),
+            promised: tag_to_wire(replica.promised()),
+            tag: tag_to_wire(replica.tag()),
+            value: replica.value().cloned(),
+        };
+        let path = root.join(hex(name.as_bytes())).join(hex(key));
+        match crate::lease::write_atomic(&path, &wire::to_cbor(&durable)) {
+            Ok(()) => Some(reply),
+            Err(e) => {
+                // Forget the change, so that memory never runs ahead of
+                // the disk.
+                registers.remove(&(name.to_string(), key.to_vec()));
+                drop(registers);
+                mesh.fault(format!("cannot store register [state.{name}]: {e}"));
+                None
+            }
+        }
     }
 
     /// Handles a state frame from worker `link` of this service.
@@ -330,7 +486,6 @@ impl Replicas {
                 message,
             }));
         };
-        let _ = mesh;
         match message {
             StateMessage::MapDelta(entries) => {
                 self.merge(&name, &entries);
@@ -377,18 +532,23 @@ impl Replicas {
                 }
             }
             StateMessage::RegisterRequest { key, request } => {
-                let reply = self.handle_request(&name, &key, request_from_wire(request));
-                answer(StateMessage::RegisterReply {
-                    key,
-                    reply: reply_to_wire(reply),
-                });
+                if let Some(reply) =
+                    self.handle_request(mesh, &name, &key, request_from_wire(request))
+                {
+                    answer(StateMessage::RegisterReply {
+                        key,
+                        reply: reply_to_wire(reply),
+                    });
+                }
             }
             StateMessage::RegisterReply { reply, .. } => {
                 let reply = reply_from_wire(reply);
                 let op = match &reply {
-                    Reply::Query { id, .. } | Reply::Stored { id } | Reply::Fenced { id, .. } => {
-                        id.op
-                    }
+                    Reply::Query { id, .. }
+                    | Reply::Promise { id, .. }
+                    | Reply::Rejected { id, .. }
+                    | Reply::Stored { id }
+                    | Reply::Fenced { id, .. } => id.op,
                 };
                 if let Some(tx) = self.operations.lock().expect("operations lock").get(&op) {
                     let _ = tx.send((link.worker, reply));
@@ -407,6 +567,26 @@ impl Replicas {
             })
             .collect()
     }
+}
+
+/// The slot that a register value holds: `None` for a register never
+/// written.
+fn slot(value: Option<Vec<u8>>) -> Result<Slot, Failure> {
+    match value {
+        Some(bytes) => wire::from_cbor::<Slot>(&bytes),
+        None => Ok(None),
+    }
+}
+
+/// The bytes that `text` names in hex, as [`hex`] writes them.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 fn undeclared(name: &str) -> Failure {
@@ -513,6 +693,11 @@ fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
             id: id_to_wire(id),
             epoch,
         },
+        Request::Prepare { id, epoch, ballot } => RegisterRequest::Prepare {
+            id: id_to_wire(id),
+            epoch,
+            ballot: tag_to_wire(ballot),
+        },
         Request::Store {
             id,
             epoch,
@@ -533,6 +718,11 @@ fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
             id: id_from_wire(id),
             epoch,
         },
+        RegisterRequest::Prepare { id, epoch, ballot } => Request::Prepare {
+            id: id_from_wire(id),
+            epoch,
+            ballot: tag_from_wire(ballot),
+        },
         RegisterRequest::Store {
             id,
             epoch,
@@ -549,10 +739,25 @@ fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
 
 fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
     match r {
-        Reply::Query { id, tag, value } => RegisterReply::Query {
+        Reply::Query {
+            id,
+            tag,
+            value,
+            promised,
+        } => RegisterReply::Query {
             id: id_to_wire(id),
             tag: tag_to_wire(tag),
             value,
+            promised: tag_to_wire(promised),
+        },
+        Reply::Promise { id, tag, value } => RegisterReply::Promise {
+            id: id_to_wire(id),
+            tag: tag_to_wire(tag),
+            value,
+        },
+        Reply::Rejected { id, above } => RegisterReply::Rejected {
+            id: id_to_wire(id),
+            above: tag_to_wire(above),
         },
         Reply::Stored { id } => RegisterReply::Stored { id: id_to_wire(id) },
         Reply::Fenced { id, epoch } => RegisterReply::Fenced {
@@ -564,10 +769,25 @@ fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
 
 fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
     match r {
-        RegisterReply::Query { id, tag, value } => Reply::Query {
+        RegisterReply::Query {
+            id,
+            tag,
+            value,
+            promised,
+        } => Reply::Query {
             id: id_from_wire(id),
             tag: tag_from_wire(tag),
             value,
+            promised: tag_from_wire(promised),
+        },
+        RegisterReply::Promise { id, tag, value } => Reply::Promise {
+            id: id_from_wire(id),
+            tag: tag_from_wire(tag),
+            value,
+        },
+        RegisterReply::Rejected { id, above } => Reply::Rejected {
+            id: id_from_wire(id),
+            above: tag_from_wire(above),
         },
         RegisterReply::Stored { id } => Reply::Stored {
             id: id_from_wire(id),

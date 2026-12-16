@@ -52,6 +52,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] State kind `map` (CRDT, last writer wins per key): sans-IO replicas with deltas and digest anti-entropy in `noxerve-replication`, replicated between members by the runtime library
 - [x] Listing a map's keys by prefix, a page at a time, from the worker's own copy (`Store::keys`)
 - [x] State kind `register` (leaderless quorum, ABD): sans-IO replicas and operations with epoch fencing in `noxerve-replication`, used by the runtime library with timeouts and resends
+- [x] Register compare-and-set, as a round of single-value Paxos over the same replicas (checked for linearizability in the simulated network with reads and writes), and register replicas kept in the worker's data directory across restarts
 - [x] End-to-end test with three worker processes on one machine: the group forms, `whoami` sees three peers, a session on one worker, replicated state read on another, a routed call, a callable invoked through another worker, and a killed worker dropped within the bound while the others keep serving
 - [ ] Placement wired to node profiles and service needs, with the profile stated by the host
 - [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-node"`; a client reaches the worker of a per-node service on its own node, or one picked by key

@@ -30,6 +30,30 @@
 //! carries the epoch in which it was made, so a tag made in a later epoch is
 //! larger than every tag made in an earlier one.
 //!
+//! # Compare-and-set
+//!
+//! A compare-and-set writes a new value only if the register holds the
+//! expected one. That needs agreement, which ABD's reads and writes do not
+//! give, so it runs as a round of single-value Paxos over the same
+//! replicas, as in CASPaxos (Rystsov, 2018), with tags as ballots:
+//!
+//! - **prepare**: ask a read quorum to promise the operation's ballot, a
+//!   tag larger than any they hold or promised. A replica that promised a
+//!   ballot refuses every store with a smaller tag, so no write that the
+//!   operation did not see can complete under it.
+//! - **store**: compare the value with the largest tag among the promises
+//!   with the expected one, and store the new value, or the value found if
+//!   it differs, under the ballot on a write quorum. The write-back is
+//!   skipped when a write quorum already reported that tag.
+//!
+//! A replica answers a store whose tag is below its promise with
+//! [`Reply::Rejected`]. Reads then start over; ABD writes pick their tags
+//! above the promises their query saw, so only a compare-and-set that runs
+//! at the same time rejects them. A write or a compare-and-set whose store
+//! a quorum rejected ends in [`Outcome::Conflict`]: it may or may not have
+//! taken effect, and is not repeated, since repeating it could make it take
+//! effect twice.
+//!
 //! Everything here is sans-IO: replicas and operations take messages and
 //! return messages. Timers are the caller's: when an operation has waited
 //! long enough, the caller calls [`Operation::resend`], which sends the
@@ -71,6 +95,16 @@ pub enum Request<V> {
         /// The client's epoch.
         epoch: u64,
     },
+    /// "Promise not to store anything older than `ballot`, and tell me
+    /// what you hold." The first phase of a compare-and-set.
+    Prepare {
+        /// Matches the reply.
+        id: RequestId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The ballot: the tag the operation will store under.
+        ballot: Tag,
+    },
     /// "Hold this value unless you hold a newer one."
     Store {
         /// Matches the reply.
@@ -96,6 +130,25 @@ pub enum Reply<V> {
         tag: Tag,
         /// The value the replica holds; `None` if never written.
         value: Option<V>,
+        /// The largest ballot the replica promised.
+        promised: Tag,
+    },
+    /// The answer to [`Request::Prepare`]: the replica promised the ballot.
+    Promise {
+        /// Matches the request.
+        id: RequestId,
+        /// The tag the replica holds.
+        tag: Tag,
+        /// The value the replica holds; `None` if never written.
+        value: Option<V>,
+    },
+    /// The replica refuses a prepare whose ballot is not above what it
+    /// holds or promised, or a store whose tag is below its promise.
+    Rejected {
+        /// Matches the request.
+        id: RequestId,
+        /// The larger of the tag it holds and the ballot it promised.
+        above: Tag,
     },
     /// The answer to [`Request::Store`]: the replica now holds that tag or a
     /// newer one.
@@ -116,6 +169,7 @@ pub enum Reply<V> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegisterReplica<V> {
     epoch: u64,
+    promised: Tag,
     tag: Tag,
     value: Option<V>,
 }
@@ -125,9 +179,26 @@ impl<V: Clone> RegisterReplica<V> {
     pub fn new() -> Self {
         Self {
             epoch: 0,
+            promised: Tag::default(),
             tag: Tag::default(),
             value: None,
         }
+    }
+
+    /// A replica with the state it had: from stable storage after a
+    /// restart, for example.
+    pub fn from_parts(epoch: u64, promised: Tag, tag: Tag, value: Option<V>) -> Self {
+        Self {
+            epoch,
+            promised,
+            tag,
+            value,
+        }
+    }
+
+    /// The largest ballot promised.
+    pub fn promised(&self) -> Tag {
+        self.promised
     }
 
     /// The largest epoch seen.
@@ -147,7 +218,9 @@ impl<V: Clone> RegisterReplica<V> {
 
     /// Handles a request and returns the reply to send back.
     pub fn handle(&mut self, request: Request<V>) -> Reply<V> {
-        let (Request::Query { id, epoch } | Request::Store { id, epoch, .. }) = request;
+        let (Request::Query { id, epoch }
+        | Request::Prepare { id, epoch, .. }
+        | Request::Store { id, epoch, .. }) = request;
         if epoch < self.epoch {
             return Reply::Fenced {
                 id,
@@ -160,7 +233,33 @@ impl<V: Clone> RegisterReplica<V> {
                 id,
                 tag: self.tag,
                 value: self.value.clone(),
+                promised: self.promised,
             },
+            Request::Prepare { ballot, .. } => {
+                if ballot > self.promised && ballot > self.tag {
+                    self.promised = ballot;
+                    Reply::Promise {
+                        id,
+                        tag: self.tag,
+                        value: self.value.clone(),
+                    }
+                } else {
+                    Reply::Rejected {
+                        id,
+                        above: self.promised.max(self.tag),
+                    }
+                }
+            }
+            // A store below the promise would let a write complete that
+            // the promised compare-and-set did not see. The tag held
+            // already is acknowledged again: it was stored before the
+            // promise.
+            Request::Store { tag, .. } if tag < self.promised && tag != self.tag => {
+                Reply::Rejected {
+                    id,
+                    above: self.promised,
+                }
+            }
             Request::Store { tag, value, .. } => {
                 if tag > self.tag {
                     self.tag = tag;
@@ -243,11 +342,37 @@ pub enum Outcome<V> {
         /// The tag the value was stored with.
         tag: Tag,
     },
+    /// A compare-and-set found the expected value and replaced it; the new
+    /// value holds this tag.
+    Swapped {
+        /// The tag the new value was stored with.
+        tag: Tag,
+    },
+    /// A compare-and-set found another value, and changed nothing.
+    Mismatch {
+        /// The value's tag.
+        tag: Tag,
+        /// The value found; `None`: never written.
+        value: Option<V>,
+    },
+    /// A write or a compare-and-set ran into other operations: a replica
+    /// refused its store, and another value came after it before it could
+    /// try again. It may or may not have taken effect.
+    Conflict,
+}
+
+/// What an operation does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Kind<V> {
+    Read,
+    Write(V),
+    Cas { expected: Option<V>, new: V },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Query,
+    Prepare,
     Store,
     Done,
 }
@@ -260,11 +385,19 @@ pub struct Operation<V> {
     config: Config,
     epoch: u64,
     id: RequestId,
-    /// The value to write; `None` for a read.
-    write: Option<V>,
+    kind: Kind<V>,
     phase: Phase,
     /// Replicas that answered the current phase of this attempt.
     answered: BTreeSet<WorkerId>,
+    /// The largest tag or promise any replica reported.
+    above: Tag,
+    /// The ballot of the current round of Paxos, and whether a
+    /// compare-and-set's store swaps.
+    ballot: Tag,
+    swaps: bool,
+    /// The tags under which the operation stored its own value (a write's,
+    /// or a compare-and-set's new one).
+    mine: Vec<Tag>,
     /// Largest tag and value seen in the query phase, and how many replicas
     /// reported that tag.
     max: (Tag, Option<V>),
@@ -274,35 +407,54 @@ pub struct Operation<V> {
     outcome: Option<Outcome<V>>,
 }
 
-impl<V: Clone> Operation<V> {
+impl<V: Clone + PartialEq> Operation<V> {
     fn start(
         client: WorkerId,
         config: Config,
         epoch: u64,
         op: u64,
-        write: Option<V>,
+        kind: Kind<V>,
     ) -> (Self, Outgoing<V>) {
-        let this = Self {
+        let cas = matches!(kind, Kind::Cas { .. });
+        let mut this = Self {
             client,
             config,
             epoch,
             id: RequestId { op, attempt: 0 },
-            write,
+            kind,
             phase: Phase::Query,
             answered: BTreeSet::new(),
+            above: Tag::default(),
+            ballot: Tag::default(),
+            swaps: false,
+            mine: Vec::new(),
             max: (Tag::default(), None),
             max_count: 0,
             store: (Tag::default(), None),
             outcome: None,
         };
-        let out = this.resend();
+        let out = if cas { this.prepare() } else { this.resend() };
         (this, out)
     }
 
     /// Starts a read by `client`, as its operation number `op`, at `epoch`.
     /// Returns the operation and the requests to send.
     pub fn read(client: WorkerId, config: Config, epoch: u64, op: u64) -> (Self, Outgoing<V>) {
-        Self::start(client, config, epoch, op, None)
+        Self::start(client, config, epoch, op, Kind::Read)
+    }
+
+    /// Starts a compare-and-set by `client`, as its operation number `op`,
+    /// at `epoch`: stores `new` if the register holds `expected` (`None`:
+    /// never written). Returns the operation and the requests to send.
+    pub fn compare_and_set(
+        client: WorkerId,
+        config: Config,
+        epoch: u64,
+        op: u64,
+        expected: Option<V>,
+        new: V,
+    ) -> (Self, Outgoing<V>) {
+        Self::start(client, config, epoch, op, Kind::Cas { expected, new })
     }
 
     /// Starts a write of `value` by `client`, as its operation number `op`,
@@ -314,7 +466,7 @@ impl<V: Clone> Operation<V> {
         op: u64,
         value: V,
     ) -> (Self, Outgoing<V>) {
-        Self::start(client, config, epoch, op, Some(value))
+        Self::start(client, config, epoch, op, Kind::Write(value))
     }
 
     /// The operation's number and current attempt.
@@ -341,6 +493,11 @@ impl<V: Clone> Operation<V> {
                 id: self.id,
                 epoch: self.epoch,
             },
+            Phase::Prepare => Request::Prepare {
+                id: self.id,
+                epoch: self.epoch,
+                ballot: self.ballot,
+            },
             Phase::Store => Request::Store {
                 id: self.id,
                 epoch: self.epoch,
@@ -362,12 +519,47 @@ impl<V: Clone> Operation<V> {
         self.resend()
     }
 
+    /// A tag larger than every tag and promise seen, at the current epoch
+    /// or later.
+    fn next_tag(&self) -> Tag {
+        let max = self.max.0.max(self.above).stamp;
+        Tag {
+            stamp: Stamp {
+                epoch: self.epoch.max(max.epoch),
+                sequence: max.sequence + 1,
+            },
+            writer: self.client,
+        }
+    }
+
+    /// Starts the query phase over, in a new attempt.
+    fn query_again(&mut self) -> Outgoing<V> {
+        self.id.attempt += 1;
+        self.max = (Tag::default(), None);
+        self.max_count = 0;
+        self.enter(Phase::Query)
+    }
+
+    /// Starts a compare-and-set's prepare phase, in a new attempt, with a
+    /// ballot above everything seen.
+    fn prepare(&mut self) -> Outgoing<V> {
+        self.ballot = self.next_tag();
+        self.id.attempt += 1;
+        self.max = (Tag::default(), None);
+        self.max_count = 0;
+        self.enter(Phase::Prepare)
+    }
+
     /// Handles a reply from replica `from`. Returns the requests to send
     /// next. Replies from other replicas, to other requests or to an earlier
     /// phase are ignored.
     pub fn handle(&mut self, from: WorkerId, reply: Reply<V>) -> Outgoing<V> {
         let id = match &reply {
-            Reply::Query { id, .. } | Reply::Stored { id } | Reply::Fenced { id, .. } => *id,
+            Reply::Query { id, .. }
+            | Reply::Promise { id, .. }
+            | Reply::Rejected { id, .. }
+            | Reply::Stored { id }
+            | Reply::Fenced { id, .. } => *id,
         };
         if id != self.id
             || self.phase == Phase::Done
@@ -381,52 +573,67 @@ impl<V: Clone> Operation<V> {
                 if epoch <= self.epoch {
                     return Vec::new();
                 }
-                // Repeat the current phase in the newer epoch. A query
-                // starts over. A store keeps its tag: some replicas may
-                // already hold the value, and storing it again under a new
-                // tag could make it reappear after a newer write.
+                // Repeat the current phase in the newer epoch. A query or a
+                // prepare starts over. A store keeps its tag: some replicas
+                // may already hold the value, and storing it again under a
+                // new tag could make it reappear after a newer write.
                 self.epoch = epoch;
-                self.id.attempt += 1;
-                if self.phase == Phase::Query {
-                    self.max = (Tag::default(), None);
-                    self.max_count = 0;
+                match self.phase {
+                    Phase::Query => self.query_again(),
+                    Phase::Prepare => self.prepare(),
+                    _ => {
+                        self.id.attempt += 1;
+                        self.enter(self.phase)
+                    }
                 }
-                self.enter(self.phase)
             }
-            (Phase::Query, Reply::Query { tag, value, .. }) => {
+            (
+                Phase::Query,
+                Reply::Query {
+                    tag,
+                    value,
+                    promised,
+                    ..
+                },
+            ) => {
                 self.answered.insert(from);
-                if tag > self.max.0 {
-                    self.max = (tag, value);
-                    self.max_count = 1;
-                } else if tag == self.max.0 {
-                    self.max_count += 1;
-                }
+                self.above = self.above.max(promised);
+                self.see(tag, value);
                 if self.answered.len() < self.config.quorum.read() {
                     return Vec::new();
                 }
-                match self.write.clone() {
-                    Some(value) => {
-                        let max = self.max.0.stamp;
-                        let tag = Tag {
-                            stamp: Stamp {
-                                epoch: self.epoch.max(max.epoch),
-                                sequence: max.sequence + 1,
-                            },
-                            writer: self.client,
-                        };
-                        self.store = (tag, Some(value));
+                match self.kind.clone() {
+                    Kind::Write(value) => {
+                        self.store = (self.next_tag(), Some(value));
+                        self.mine.push(self.store.0);
                         self.enter(Phase::Store)
                     }
-                    None if self.max_count >= self.config.quorum.write() => {
+                    _ if self.max_count >= self.config.quorum.write() => {
                         // A write quorum already holds this tag.
                         self.finish();
                         Vec::new()
                     }
-                    None => {
+                    _ => {
                         self.store = self.max.clone();
                         self.enter(Phase::Store)
                     }
                 }
+            }
+            (Phase::Prepare, Reply::Promise { tag, value, .. }) => {
+                self.answered.insert(from);
+                self.see(tag, value);
+                if self.answered.len() < self.config.quorum.read() {
+                    return Vec::new();
+                }
+                self.decide()
+            }
+            // One rejection ends the phase: the replica will not change its
+            // mind, and the others may be down for good. The operation
+            // goes on as a round of Paxos, with a ballot above everything
+            // seen.
+            (Phase::Prepare | Phase::Store, Reply::Rejected { above, .. }) => {
+                self.above = self.above.max(above);
+                self.prepare()
             }
             (Phase::Store, Reply::Stored { .. }) => {
                 self.answered.insert(from);
@@ -439,11 +646,78 @@ impl<V: Clone> Operation<V> {
         }
     }
 
+    /// Decides what to store under the ballot, once a read quorum promised
+    /// it, from the value with the largest tag among the promises.
+    fn decide(&mut self) -> Outgoing<V> {
+        let found = self.max.0;
+        let chosen = self.max_count >= self.config.quorum.write();
+        // The operation stored its own value before, under the tags in
+        // `mine`. If the value found is one of those, it is the
+        // operation's own; if it is older than the first, none of them was
+        // ever read, and the operation can start afresh. Anything else
+        // means another operation came after one of its stores, which may
+        // have been read: storing again could make it take effect twice.
+        let own = self.mine.contains(&found);
+        let fresh = self.mine.first().is_none_or(|&first| found < first);
+        let value = match self.kind.clone() {
+            Kind::Read if chosen => {
+                self.finish();
+                return Vec::new();
+            }
+            Kind::Read => self.max.1.clone(),
+            Kind::Write(v) if own || fresh => Some(v),
+            Kind::Cas { new, .. } if own => {
+                self.swaps = true;
+                Some(new)
+            }
+            Kind::Cas { expected, new } if fresh => {
+                self.swaps = self.max.1 == expected;
+                if self.swaps {
+                    Some(new)
+                } else if chosen {
+                    self.finish();
+                    return Vec::new();
+                } else {
+                    // Store the value found again under the ballot: a value
+                    // that a minority holds might vanish, and the mismatch
+                    // reported must stay true.
+                    self.max.1.clone()
+                }
+            }
+            _ => {
+                self.phase = Phase::Done;
+                self.outcome = Some(Outcome::Conflict);
+                return Vec::new();
+            }
+        };
+        let writes = matches!(self.kind, Kind::Write(_)) || self.swaps;
+        if writes {
+            self.mine.push(self.ballot);
+        }
+        self.store = (self.ballot, value);
+        self.enter(Phase::Store)
+    }
+
+    /// Notes a tag and value a replica reported.
+    fn see(&mut self, tag: Tag, value: Option<V>) {
+        if tag > self.max.0 {
+            self.max = (tag, value);
+            self.max_count = 1;
+        } else if tag == self.max.0 {
+            self.max_count += 1;
+        }
+    }
+
     fn finish(&mut self) {
         self.phase = Phase::Done;
-        self.outcome = Some(match self.write {
-            Some(_) => Outcome::Written { tag: self.store.0 },
-            None => Outcome::Read {
+        self.outcome = Some(match &self.kind {
+            Kind::Write(_) => Outcome::Written { tag: self.store.0 },
+            Kind::Read => Outcome::Read {
+                tag: self.max.0,
+                value: self.max.1.clone(),
+            },
+            Kind::Cas { .. } if self.swaps => Outcome::Swapped { tag: self.store.0 },
+            Kind::Cas { .. } => Outcome::Mismatch {
                 tag: self.max.0,
                 value: self.max.1.clone(),
             },
@@ -488,14 +762,24 @@ impl RegisterClient {
         self.next_op
     }
 
+    /// Starts a compare-and-set: `new` if the register holds `expected`.
+    pub fn compare_and_set<V: Clone + PartialEq>(
+        &mut self,
+        expected: Option<V>,
+        new: V,
+    ) -> (Operation<V>, Outgoing<V>) {
+        let op = self.op();
+        Operation::compare_and_set(self.id, self.config.clone(), self.epoch, op, expected, new)
+    }
+
     /// Starts a read.
-    pub fn read<V: Clone>(&mut self) -> (Operation<V>, Outgoing<V>) {
+    pub fn read<V: Clone + PartialEq>(&mut self) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
         Operation::read(self.id, self.config.clone(), self.epoch, op)
     }
 
     /// Starts a write of `value`.
-    pub fn write<V: Clone>(&mut self, value: V) -> (Operation<V>, Outgoing<V>) {
+    pub fn write<V: Clone + PartialEq>(&mut self, value: V) -> (Operation<V>, Outgoing<V>) {
         let op = self.op();
         Operation::write(self.id, self.config.clone(), self.epoch, op, value)
     }
@@ -555,6 +839,86 @@ mod tests {
                 value: Some(7)
             })
         );
+    }
+
+    #[test]
+    fn compare_and_set_swaps_only_the_expected_value() {
+        let mut rs = replicas(&[true, true, false]);
+        let config = Config::majority([1, 2, 3]).unwrap();
+        let mut a = RegisterClient::new(10, config.clone(), 1);
+        let mut b = RegisterClient::new(20, config, 1);
+
+        // Never written: `None` is expected.
+        let (mut c, out) = a.compare_and_set(None, 1);
+        run(&mut c, out, &mut rs);
+        assert!(matches!(c.outcome(), Some(Outcome::Swapped { .. })));
+        // Two from the same value: the first swaps, the second finds it.
+        let (mut c1, out1) = a.compare_and_set(Some(1), 2);
+        let (mut c2, out2) = b.compare_and_set(Some(1), 3);
+        run(&mut c1, out1, &mut rs);
+        run(&mut c2, out2, &mut rs);
+        assert!(matches!(c1.outcome(), Some(Outcome::Swapped { .. })));
+        assert!(matches!(
+            c2.outcome(),
+            Some(Outcome::Mismatch { value: Some(2), .. })
+        ));
+        let (mut r, out) = b.read::<u32>();
+        run(&mut r, out, &mut rs);
+        assert!(matches!(
+            r.outcome(),
+            Some(Outcome::Read { value: Some(2), .. })
+        ));
+    }
+
+    #[test]
+    fn a_promise_refuses_older_stores_and_reads_go_on() {
+        let mut rs = replicas(&[true, true, true]);
+        let config = Config::majority([1, 2, 3]).unwrap();
+        let mut a = RegisterClient::new(10, config.clone(), 1);
+        let mut b = RegisterClient::new(20, config, 1);
+        let (mut w, out) = a.write(5);
+        run(&mut w, out, &mut rs);
+        // A compare-and-set promises a large ballot and stops there.
+        let ballot = Tag {
+            stamp: Stamp {
+                epoch: 1,
+                sequence: 9,
+            },
+            writer: 20,
+        };
+        for (_, r, _) in &mut rs {
+            let reply = r.handle(Request::Prepare {
+                id: RequestId::default(),
+                epoch: 1,
+                ballot,
+            });
+            assert!(matches!(reply, Reply::Promise { .. }));
+        }
+        // A store under it is refused.
+        let below = Tag {
+            stamp: Stamp {
+                epoch: 1,
+                sequence: 3,
+            },
+            writer: 10,
+        };
+        let reply = rs[0].1.handle(Request::Store {
+            id: RequestId::default(),
+            epoch: 1,
+            tag: below,
+            value: Some(6),
+        });
+        assert!(matches!(reply, Reply::Rejected { above, .. } if above == ballot));
+        // A write queries the promise and stores above it.
+        let (mut w, out) = b.write(7);
+        run(&mut w, out, &mut rs);
+        assert!(matches!(w.outcome(), Some(Outcome::Written { tag }) if *tag > ballot));
+        let (mut r, out) = a.read::<u32>();
+        run(&mut r, out, &mut rs);
+        assert!(matches!(
+            r.outcome(),
+            Some(Outcome::Read { value: Some(7), .. })
+        ));
     }
 
     #[test]

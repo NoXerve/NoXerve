@@ -660,10 +660,12 @@ impl WorkerBuilder {
     }
 
     /// Keeps the worker's durable state under `path`, created if needed:
-    /// today, each lease voter's state. Without it, the worker does not
-    /// vote on leases (see [`crate::lease`]). Give each worker a directory
-    /// of its own, and keep it with the worker's peer key: it belongs to
-    /// the worker id.
+    /// each lease voter's state, and the state of each register replica it
+    /// holds, written before every reply that follows from a change, so
+    /// that both survive a restart. Without it, the worker does not vote
+    /// on leases (see [`crate::lease`]), and its register replicas live in
+    /// memory only. Give each worker a directory of its own, and keep it
+    /// with the worker's peer key: it belongs to the worker id.
     pub fn data_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(path.into());
         self
@@ -828,6 +830,9 @@ impl WorkerBuilder {
             admit: self.admit.take(),
             events: events.clone(),
         });
+        if let Some(dir) = &self.data_dir {
+            mesh.state.open_dir(dir)?;
+        }
         let (stop, stopped) = oneshot::channel();
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());
         let complete = Arc::new(watch::channel(false).0);
@@ -1345,21 +1350,66 @@ impl Store {
     /// and are invoked through their owner.
     pub async fn get(&self, key: &[u8]) -> Result<Option<Reply>, Failure> {
         let mesh = self.worker.mesh();
-        let Some(stored) = mesh.state.get(mesh, &self.name, key).await? else {
-            return Ok(None);
+        mesh.state
+            .get(mesh, &self.name, key)
+            .await?
+            .map(reply_of)
+            .transpose()
+    }
+
+    /// For a `register`: stores `new` under `key` (removes it, with `None`)
+    /// if the register holds `expected` (`None`: nothing, never written or
+    /// removed), as one atomic step; otherwise changes nothing and returns
+    /// the value it holds. Values are compared by their encoding, so a
+    /// value that holds callables never matches.
+    ///
+    /// It runs as a round of Paxos over the key's replica set: two
+    /// compare-and-sets from the same value never both succeed. Under
+    /// contention it may fail with `failed`, having taken effect or not;
+    /// read the register to find out. A `put` on the same register at the
+    /// same time may fail the same way. A `map` fails with `invalid`.
+    pub async fn compare_and_set(
+        &self,
+        key: &[u8],
+        expected: Option<&Value>,
+        new: Option<&Value>,
+        callables: Vec<Callable>,
+    ) -> Result<Swap, Failure> {
+        let mesh = self.worker.mesh();
+        let encode = |value: &Value, n: usize| {
+            noxerve_datatype::Payload::encode(value, vec![(); n])
+                .map(|p| p.data)
+                .map_err(|e| Failure::new(FailureKind::Invalid, e.to_string()))
         };
-        let handles: Vec<Handle> = stored
-            .callables
-            .iter()
-            .map(|&(owner, local_id)| Handle::named(CallableRef { owner, local_id }))
-            .collect();
-        let value = noxerve_datatype::Payload {
-            data: stored.data,
-            callables: vec![(); handles.len()],
+        let expected = expected
+            .map(|v| {
+                encode(v, 0).map(|data| Stored {
+                    data,
+                    callables: Vec::new(),
+                })
+            })
+            .transpose()?;
+        let new = match new {
+            Some(v) => Some(Stored {
+                data: encode(v, callables.len())?,
+                callables: callables
+                    .into_iter()
+                    .map(|c| {
+                        let n = c.0.pin(mesh.counts());
+                        (n.owner, n.local_id)
+                    })
+                    .collect(),
+            }),
+            None => None,
+        };
+        match mesh
+            .state
+            .compare_and_set(mesh, &self.name, key, expected, new)
+            .await?
+        {
+            Ok(()) => Ok(Swap::Done),
+            Err(found) => Ok(Swap::Found(found.map(reply_of).transpose()?)),
         }
-        .decode()
-        .map_err(|e| Failure::new(FailureKind::Invalid, e.to_string()))?;
-        Ok(Some(Reply::from_answer((value, handles))))
     }
 
     /// Stores `value`, whose [`Value::Callable`]s refer to `callables`,
@@ -1417,6 +1467,33 @@ impl Store {
         let next = if more { keys.last().cloned() } else { None };
         Ok(Keys { keys, next })
     }
+}
+
+/// What [`Store::compare_and_set`] did.
+#[derive(Debug)]
+pub enum Swap {
+    /// The register held the expected value; it holds the new one now.
+    Done,
+    /// The register held this value instead (`None`: nothing), and was not
+    /// changed.
+    Found(Option<Reply>),
+}
+
+/// A stored value as a reply: callables come back by name, and are invoked
+/// through their owner.
+fn reply_of(stored: Stored) -> Result<Reply, Failure> {
+    let handles: Vec<Handle> = stored
+        .callables
+        .iter()
+        .map(|&(owner, local_id)| Handle::named(CallableRef { owner, local_id }))
+        .collect();
+    let value = noxerve_datatype::Payload {
+        data: stored.data,
+        callables: vec![(); handles.len()],
+    }
+    .decode()
+    .map_err(|e| Failure::new(FailureKind::Invalid, e.to_string()))?;
+    Ok(Reply::from_answer((value, handles)))
 }
 
 /// A page of keys, from [`Store::keys`].

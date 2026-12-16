@@ -99,7 +99,7 @@ let worker = Worker::builder("org.example.greeter")
 | an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
 | native functions, or a WebAssembly component | what answers calls |
 | declared state | `map` and `register` objects, and leases; a component's manifest declares the objects |
-| a data directory | where the worker keeps durable state: each lease voter's |
+| a data directory | where the worker keeps durable state: each lease voter's, and each register replica's |
 
 | The program calls | Does |
 |---|---|
@@ -107,7 +107,7 @@ let worker = Worker::builder("org.example.greeter")
 | `call_key(key, ...)` | calls the member placement picks for `key` |
 | `broadcast(function, ...)` | calls every other member at once |
 | `callable(f)`, `invoke(callable, arg, ...)` | lends a native callable; invokes any callable, wherever its owner is |
-| `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys` |
+| `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove`; a map also lists its keys by prefix, a page at a time, with `keys`; a register also has `compare_and_set` |
 | `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member, placement |
 | `view_complete()` | waits until the first view is complete (below) |

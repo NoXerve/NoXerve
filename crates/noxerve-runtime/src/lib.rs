@@ -81,7 +81,7 @@ pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
     Callable, Decision, Detail, Event, Functions, Gone, JoinError, Keys, PeerInfo, Presented,
-    Reply, Request, Role, Store, Wasm, Worker, WorkerBuilder, WorkerError,
+    Reply, Request, Role, Store, Swap, Wasm, Worker, WorkerBuilder, WorkerError,
 };
 
 pub use noxerve_datatype as datatype;

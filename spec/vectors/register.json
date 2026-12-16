@@ -1,0 +1,478 @@
+{
+  "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica, and lists the reply to each. A tag or ballot is [epoch, sequence, writer]; a value is hex bytes, or null for a register never written. Request ids are left out: a reply carries its request's.",
+  "replica": [
+    {
+      "name": "a store, then a query",
+      "steps": [
+        {
+          "reply": {
+            "query": {
+              "promised": [
+                0,
+                0,
+                0
+              ],
+              "tag": [
+                0,
+                0,
+                0
+              ],
+              "value": null
+            }
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          }
+        },
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          }
+        },
+        {
+          "reply": {
+            "query": {
+              "promised": [
+                0,
+                0,
+                0
+              ],
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "an older store changes nothing and is acknowledged",
+      "steps": [
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                2,
+                10
+              ],
+              "value": "62"
+            }
+          }
+        },
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                1,
+                20
+              ],
+              "value": "61"
+            }
+          }
+        },
+        {
+          "reply": {
+            "query": {
+              "promised": [
+                0,
+                0,
+                0
+              ],
+              "tag": [
+                1,
+                2,
+                10
+              ],
+              "value": "62"
+            }
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a promise refuses older stores and older ballots",
+      "steps": [
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          }
+        },
+        {
+          "reply": {
+            "promise": {
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          },
+          "request": {
+            "prepare": {
+              "ballot": [
+                1,
+                5,
+                20
+              ],
+              "epoch": 1
+            }
+          }
+        },
+        {
+          "reply": {
+            "rejected": {
+              "above": [
+                1,
+                5,
+                20
+              ]
+            }
+          },
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                3,
+                10
+              ],
+              "value": "63"
+            }
+          }
+        },
+        {
+          "reply": {
+            "rejected": {
+              "above": [
+                1,
+                5,
+                20
+              ]
+            }
+          },
+          "request": {
+            "prepare": {
+              "ballot": [
+                1,
+                4,
+                30
+              ],
+              "epoch": 1
+            }
+          }
+        },
+        {
+          "reply": {
+            "rejected": {
+              "above": [
+                1,
+                5,
+                20
+              ]
+            }
+          },
+          "request": {
+            "prepare": {
+              "ballot": [
+                1,
+                5,
+                20
+              ],
+              "epoch": 1
+            }
+          }
+        },
+        {
+          "reply": {
+            "query": {
+              "promised": [
+                1,
+                5,
+                20
+              ],
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "the tag held is acknowledged again under a promise",
+      "steps": [
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          }
+        },
+        {
+          "reply": {
+            "promise": {
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          },
+          "request": {
+            "prepare": {
+              "ballot": [
+                1,
+                5,
+                20
+              ],
+              "epoch": 1
+            }
+          }
+        },
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a store under the ballot is the accept of a compare-and-set",
+      "steps": [
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          }
+        },
+        {
+          "reply": {
+            "promise": {
+              "tag": [
+                1,
+                1,
+                10
+              ],
+              "value": "61"
+            }
+          },
+          "request": {
+            "prepare": {
+              "ballot": [
+                1,
+                2,
+                20
+              ],
+              "epoch": 1
+            }
+          }
+        },
+        {
+          "reply": "stored",
+          "request": {
+            "store": {
+              "epoch": 1,
+              "tag": [
+                1,
+                2,
+                20
+              ],
+              "value": "62"
+            }
+          }
+        },
+        {
+          "reply": {
+            "promise": {
+              "tag": [
+                1,
+                2,
+                20
+              ],
+              "value": "62"
+            }
+          },
+          "request": {
+            "prepare": {
+              "ballot": [
+                1,
+                2,
+                30
+              ],
+              "epoch": 1
+            }
+          }
+        },
+        {
+          "reply": {
+            "query": {
+              "promised": [
+                1,
+                2,
+                30
+              ],
+              "tag": [
+                1,
+                2,
+                20
+              ],
+              "value": "62"
+            }
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "an older epoch is fenced, whatever the request",
+      "steps": [
+        {
+          "reply": {
+            "query": {
+              "promised": [
+                0,
+                0,
+                0
+              ],
+              "tag": [
+                0,
+                0,
+                0
+              ],
+              "value": null
+            }
+          },
+          "request": {
+            "query": {
+              "epoch": 3
+            }
+          }
+        },
+        {
+          "reply": {
+            "fenced": {
+              "epoch": 3
+            }
+          },
+          "request": {
+            "query": {
+              "epoch": 2
+            }
+          }
+        },
+        {
+          "reply": {
+            "fenced": {
+              "epoch": 3
+            }
+          },
+          "request": {
+            "prepare": {
+              "ballot": [
+                9,
+                9,
+                9
+              ],
+              "epoch": 2
+            }
+          }
+        },
+        {
+          "reply": {
+            "fenced": {
+              "epoch": 3
+            }
+          },
+          "request": {
+            "store": {
+              "epoch": 2,
+              "tag": [
+                9,
+                9,
+                9
+              ],
+              "value": "7a"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
