@@ -1,4 +1,4 @@
-//! Both link drivers over loopback: frames both ways, authenticated peer IDs,
+//! Every link driver over loopback: frames both ways, authenticated peer IDs,
 //! peer pinning, admission and frame limits.
 
 use std::future::Future;
@@ -234,5 +234,203 @@ mod unix {
         assert!(dir.path().join("a.sock").exists());
         drop(listener);
         assert!(!dir.path().join("a.sock").exists());
+    }
+}
+
+#[cfg(unix)]
+mod shm {
+    use super::*;
+    use noxerve_net::ShmLink;
+
+    /// The environment variable that turns `peer_process` into the peer of
+    /// `peer_death_ends_the_connection`.
+    const PEER_ADDR: &str = "NOXERVE_SHM_TEST_PEER_ADDR";
+
+    fn socket(dir: &tempfile::TempDir) -> LinkAddr {
+        LinkAddr::shm(dir.path().join("a.sock"))
+    }
+
+    #[tokio::test]
+    async fn frames_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb) = (key(), key());
+        let (a_id, b_id) = (ka.peer_id(), kb.peer_id());
+        let a = ShmLink::new(ka);
+        let b = ShmLink::new(kb);
+        super::frames_both_ways(&a, a_id, &b, b_id, &socket(&dir)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frames_both_ways_on_two_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb) = (key(), key());
+        let (a_id, b_id) = (ka.peer_id(), kb.peer_id());
+        let a = ShmLink::new(ka);
+        let b = ShmLink::new(kb);
+        super::frames_both_ways(&a, a_id, &b, b_id, &socket(&dir)).await;
+    }
+
+    /// Many frames through small rings: the sender waits for room, and
+    /// frames wrap around the end of the ring at every offset.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn small_rings_wrap_and_wait_for_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = ShmLink::new(key()).with_ring_size(4096);
+        let b = ShmLink::new(key()).with_ring_size(8192);
+        assert_eq!(a.properties().max_frame_size, 4092);
+        let (_listener, a_end, b_end) = pair(&a, &b, &socket(&dir), None).await;
+        let frame = |i: u32| -> Bytes {
+            let len = (i as usize * 37) % 4093;
+            Bytes::from((0..len).map(|j| (j as u32 ^ i) as u8).collect::<Vec<u8>>())
+        };
+        within(async {
+            let a_to_b = async {
+                for i in 0..3000 {
+                    a_end.send(frame(i)).await.unwrap();
+                }
+            };
+            let b_from_a = async {
+                for i in 0..3000 {
+                    assert_eq!(b_end.recv().await.unwrap().unwrap(), frame(i));
+                }
+            };
+            let b_to_a = async {
+                for i in 0..3000 {
+                    b_end.send(frame(i)).await.unwrap();
+                }
+            };
+            let a_from_b = async {
+                for i in 0..3000 {
+                    assert_eq!(a_end.recv().await.unwrap().unwrap(), frame(i));
+                }
+            };
+            tokio::join!(a_to_b, b_from_a, b_to_a, a_from_b);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn wrong_expected_peer_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb) = (key(), key());
+        let a_id = ka.peer_id();
+        super::wrong_peer_is_rejected(&ShmLink::new(ka), a_id, &ShmLink::new(kb), &socket(&dir))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn admission_hook_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb) = (key(), key());
+        let refused = kb.peer_id();
+        let a = ShmLink::new(ka).with_admission(move |peer: &PeerId| *peer != refused);
+        let b = ShmLink::new(kb);
+        let listener = a.listen(&socket(&dir)).await.unwrap();
+        match within(b.connect(&listener.local_addr(), None)).await {
+            Err(LinkError::NotAdmitted(peer)) => assert_eq!(peer, refused),
+            Err(other) => panic!("expected NotAdmitted, got {other}"),
+            Ok(_) => panic!("an unadmitted peer connected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = ShmLink::new(key()).with_max_frame_size(1024);
+        let b = ShmLink::new(key());
+        super::oversized_frames(&a, &b, &socket(&dir)).await;
+    }
+
+    #[tokio::test]
+    async fn the_ring_bounds_the_frame_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = ShmLink::new(key())
+            .with_ring_size(5000)
+            .with_max_frame_size(1 << 20);
+        assert_eq!(a.properties().max_frame_size, 8192 - 4);
+        let b = ShmLink::new(key());
+        let (_listener, a_end, b_end) = pair(&a, &b, &socket(&dir), None).await;
+        within(async {
+            match a_end.send(Bytes::from(vec![0u8; 8189])).await {
+                Err(LinkError::FrameTooLarge {
+                    size: 8189,
+                    max: 8188,
+                }) => {}
+                other => panic!("expected FrameTooLarge, got {other:?}"),
+            }
+            a_end.send(Bytes::from(vec![3u8; 8188])).await.unwrap();
+            assert_eq!(b_end.recv().await.unwrap().unwrap().len(), 8188);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejects_other_schemes() {
+        let a = ShmLink::new(key());
+        let addr = LinkAddr::unix("/tmp/x.sock");
+        assert!(matches!(
+            a.listen(&addr).await,
+            Err(LinkError::WrongScheme { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_unix_link_cannot_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sock");
+        let listener = ShmLink::new(key())
+            .listen(&LinkAddr::shm(&path))
+            .await
+            .unwrap();
+        assert_eq!(listener.local_addr(), LinkAddr::shm(&path));
+        let unix = noxerve_net::UnixLink::new(key());
+        assert!(
+            within(unix.connect(&LinkAddr::unix(&path), None))
+                .await
+                .is_err()
+        );
+    }
+
+    /// The peer of `peer_death_ends_the_connection`, run in its own process:
+    /// connects, sends three frames and waits to be killed. Does nothing
+    /// in an ordinary test run.
+    #[tokio::test]
+    async fn peer_process() {
+        let Ok(addr) = std::env::var(PEER_ADDR) else {
+            return;
+        };
+        let link = ShmLink::new(key());
+        let conn = link.connect(&addr.parse().unwrap(), None).await.unwrap();
+        for frame in ["one", "two", "three"] {
+            conn.send(Bytes::from_static(frame.as_bytes()))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    #[tokio::test]
+    async fn peer_death_ends_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = ShmLink::new(key());
+        let listener = link.listen(&socket(&dir)).await.unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["shm::peer_process", "--exact", "--test-threads=1"])
+            .env(PEER_ADDR, listener.local_addr().to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let conn = within(listener.accept()).await.unwrap();
+        within(async {
+            for frame in ["one", "two", "three"] {
+                assert_eq!(conn.recv().await.unwrap().unwrap(), frame);
+            }
+        })
+        .await;
+        // SIGKILL: the peer gets no chance to close anything itself.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(within(conn.recv()).await.unwrap().is_none());
+        assert!(within(conn.recv()).await.unwrap().is_none());
     }
 }

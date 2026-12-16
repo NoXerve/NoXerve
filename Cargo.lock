@@ -1190,6 +1190,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "ring",
+ "rustix",
  "rustls",
  "serde_json",
  "tempfile",
