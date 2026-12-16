@@ -12,20 +12,18 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 ## What the properties mean
 
-The README names five properties. Each is a precise guarantee with conditions, not a slogan.
+The README names four properties. Each is a precise guarantee with conditions, not a slogan.
 
-**Fully distributed.** Every member of a group runs the same code and holds the same role. Placement spreads calls and state over the members, and any member can serve any call.
-
-**Zero center.** No member, process or address is special: there is no master, coordinator, registry, leader or name service. Any member can start a group and any member can admit others. A worker joins through the addresses it is given, so it is given several.
-
-**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. Leases, membership and blob collection still read local timers; moving them to counters is under way ([roadmap](roadmap.md)).
-
-**No single point of failure.** A service whose workers are on three or more nodes, with state at its default of three replicas, keeps serving when any one worker, node or link fails, and loses no state that had reached a second replica. The guarantee does not cover:
+**Fully distributed.** Every member of a group runs the same code and holds the same role. Placement spreads calls and state over the members, and any member can serve any call. A service whose workers are on three or more nodes, with state at its default of three replicas, keeps serving when any one worker, node or link fails, and loses no state that had reached a second replica. The guarantee does not cover:
 
 - a deployment smaller than that: one worker, workers all on one node, or `replicas = 1`;
 - one switch, power feed or site under every node: placement spreads replicas over sites only when there are several;
 - a bug in code that every member runs;
 - something that exists once, such as a device attached to one node, or a program that reaches the group only through its own node's worker.
+
+**Zero center.** No member, process or address is special: there is no master, coordinator, registry, leader or name service. Any member can start a group and any member can admit others. A worker joins through the addresses it is given, so it is given several.
+
+**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. Leases, membership and blob collection still read local timers; moving them to counters is under way ([roadmap](roadmap.md)).
 
 **No planned downtime.** Installing, updating, restarting and scaling a service never stop it from serving. Unplanned failures are survived up to the limits in [updates.md](updates.md#the-goal): coordination-free state needs one live worker, quorum state a majority.
 
