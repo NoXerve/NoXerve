@@ -28,7 +28,8 @@ Next is networking between workers, starting with the workers on one node.
 - [ ] Unix-socket link between worker processes on one node
 - [ ] Route typed calls, sessions and peer calls between those worker processes
 - [ ] Callable import and export tables between worker processes; `callables.drop` when the last remote handle is gone
-- [ ] The `dynamic` interface: describe, call and open sessions by name, granted with the `admin` capability (what shells and gateways use)
+- [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `pack`, `install` and the runtime's linker enforce the boundary
+- [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
 - [ ] Client library for activities (Rust first): connect to any worker of a service, call it, hold callables and sessions
 
 ## M2: many nodes

@@ -128,18 +128,45 @@ Patterns are composed from the primitives above. They add no new mechanism, so a
 
 # User mode and kernel mode
 
-Every primitive above is a **user primitive**: every service gets it, and it reaches only the service's own interfaces, workers, group and state. Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
+NoXerve's interfaces (WIT package `noxerve:platform`) come in two worlds. Every service gets the user world; root grants the kernel world to a few services ([kernel mode](architecture.md#kernel-mode-and-user-mode-planned)). A user primitive reaches only the service's own interfaces, workers, group and state. A kernel primitive reaches across services or into the platform.
 
-**Kernel primitives** reach across services or into the platform. Root grants them to a few services ([kernel mode](architecture.md#kernel-mode-and-user-mode-planned)); the rest of the deployment never sees them.
+## User world: `service-worker`
 
-| Kernel primitive | Allows | Used by |
+Imported by every service:
+
+| Interface | Functions | Status |
 |---|---|---|
-| **Process** | starting, stopping and watching any worker process on its node | the init service |
-| **Deployment** | changing the desired state and installing packages into nodes' stores | a service manager |
-| **Any-service call** | describing and calling any service by name, on behalf of a user | shells, gateways, AI tools |
-| **Introspection** | reading any service's view, the routing table and link statistics; sending frames on a link directly | monitoring, debugging, a service manager |
-| **Shared memory** | mapping zero-copy memory regions with other worker processes on its node | file and data services |
-| **Privilege** | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service |
-| **Resource control** | setting other workers' limits and priority; skipping per-call metering for itself; shipping ahead-of-time code | a service manager, services on hot paths |
+| `types` | `payload`, `callable`, `error` | built |
+| `node` | `my-id`, `peers`, `place`, over its own service's view | built |
+| `peer` | `call`, `broadcast`, to its own service's workers | in the WIT; routing in progress |
+| `state` | `store`: its own declared state (`map`, `register`, later `lock`, `queue`) | built within a worker; replication in progress |
+| `log` | structured logging | built |
+| `workers` | `spawn`, `stop`, `list`, its own workers | planned |
+| streams and events | WASI 0.3 streams; event exports | planned |
 
-No kernel primitive adds a center. Process, shared memory and resource control act only on their own node. Deployment and privilege change the deployment only through quorum-replicated state, so no single worker holds that power alone. All kernel primitives are planned.
+Implemented by every service: `lifecycle` (`start`, `stop`, later `health`, `drain`) and `callables` (`invoke`, `drop`).
+
+Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
+
+## Kernel world: `kernel-worker`
+
+The user world plus:
+
+| Interface | Allows | Used by | Status |
+|---|---|---|---|
+| `dynamic` | `describe`, `call` and `session` on any service by name, on behalf of a user | shells, gateways, AI tools | in the WIT; moves from the user world to the kernel world |
+| `process` | starting, stopping and watching any worker process on its node | the init service | planned |
+| `manage` | changing the desired state, installing packages, generations | a service manager | planned |
+| `introspect` | any service's view, the routing table, link statistics; sending frames on a link directly | monitoring, debugging, a service manager | planned |
+| `shm` | mapping zero-copy memory regions with other worker processes on its node | file and data services | planned |
+| `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
+| `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
+
+## How the boundary is enforced
+
+A WebAssembly component lists its imports in its binary, so the boundary is checked before anything runs, at no cost per call:
+
+1. `noxerve pack` and `install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. The deployment refuses it unless root granted kernel mode.
+2. The runtime links kernel interfaces only into workers of services that hold kernel mode. Anywhere else those imports cannot be satisfied, so the component does not start.
+
+No kernel primitive adds a center. `process`, `shm` and `resources` act only on their own node. `manage` and `privilege` change the deployment only through quorum-replicated state, so no single worker holds that power alone.
