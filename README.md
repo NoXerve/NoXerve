@@ -25,6 +25,22 @@ No interface lets a service name a node, an address, a number of workers per nod
 
 The contract has two sides. The service follows the [service rules](docs/updates.md#the-rules-every-service-follows). In return, the runtime library guarantees that the service behaves the same wherever its workers run, and keeps it available and elastic while enough nodes that meet its needs are up and connected. This is NoXerve's first [design principle](docs/README.md#design-principles); its full contract is in [docs/contract.md](docs/contract.md).
 
+## Parallel by default, coordinated only where correctness requires it
+
+Every operation a service writes states the laws it obeys, and each law lets the runtime library do one thing without changing any result:
+
+| The service declares | The runtime library may then, with the same results |
+|---|---|
+| a function is `read-only` or `idempotent` | retry it on another worker, or send a second copy when the first is slow |
+| a function is `once` and names an effect key | retry it, because the effect is taken once per key |
+| a combiner is associative and has an identity | split the work anywhere, combine the parts in any grouping, and batch |
+| the combiner is also commutative | combine the parts in whatever order they arrive |
+| state whose updates merge | apply each update on any copy, in any order, any number of times, with no agreement |
+
+Parts of a call may always run one after another or at once, on any worker. The runtime library takes these freedoms by default. It coordinates, by waiting for or agreeing with other workers, only where the declared laws cannot keep a result or a declared invariant correct, and then in the weakest form of the [coordination ladder](docs/zero-center.md#the-coordination-ladder) that is correct.
+
+The SDK is to refuse code that relies on a law it has not been given: a retry of a `once` function, a reduction over parts in arrival order with a combiner not declared commutative, a read-modify-write on state that merges. Today a caller can only mark a call idempotent, and state merges only in its built-in kinds; declared laws and these refusals are planned. Parallel work is never free: work that waits for every part runs at the pace of the slowest, so every wait says how many answers it needs and by when. This is NoXerve's second [design principle](docs/README.md#design-principles); the laws are in [docs/foundations.md](docs/foundations.md), and the building blocks that use them in [docs/primitives.md](docs/primitives.md).
+
 ## What it is
 
 NoXerve is two things, and nothing that runs by itself:
@@ -279,6 +295,8 @@ Start with [docs/README.md](docs/README.md). Highlights:
 - [Architecture](docs/architecture.md): the protocol and the runtime library, workers and hosts, joining, and how a call travels
 - [Protocol](docs/protocol.md): the bytes on the wire, version 0 (draft)
 - [Zero center](docs/zero-center.md): no special node, and the coordination ladder
+- [Service primitives](docs/primitives.md): the building blocks services are written with, the laws each asks for, and the patterns composed from them
+- [Foundations](docs/foundations.md): the runtime primitives, their laws and tests, when coordination is needed, and what parallelism costs
 - [Placement and membership](docs/placement.md): who does what, computed from shared inputs and node profiles
 - [Replication](docs/replication.md): state kinds, from CRDTs to leaderless quorums
 - [Platform](docs/platform.md): what the runtime library needs from a node, and link drivers

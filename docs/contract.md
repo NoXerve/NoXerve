@@ -1,8 +1,10 @@
 # The contract between a service and the runtime library
 
-Status: design. Guarantees G2 and G10 depend on parts that are planned; see [roadmap.md](roadmap.md).
+Status: design. Guarantees G2 and G10 depend on parts that are planned; see [roadmap.md](roadmap.md). So do most of the laws that rule S8 and guarantee G11 cover: today a service can declare only that a call is idempotent, and the caller declares it (see [primitives.md](primitives.md#declaring-laws)).
 
 **Principle.** A service declares only what it is: its interfaces, its state and the kind of that state, what a node must offer to run it, and the bounds of its scale. The runtime library alone decides, and hides from the service, which worker serves each call, where workers and copies of state live, and how many workers run and when they start, stop or move.
+
+**Second principle.** Parallel by default, coordinated only where correctness requires it. The service declares the laws its operations obey; the runtime library repeats, reorders, regroups or runs at once only what those laws allow, and coordinates only where they cannot keep a result or a declared invariant correct. See [foundations.md](foundations.md).
 
 ## Definitions
 
@@ -13,6 +15,7 @@ Status: design. Guarantees G2 and G10 depend on parts that are planned; see [roa
 - **Placement.** Which worker serves each call; on which nodes workers and copies of state live; how many workers run; and when each starts, stops or moves.
 - **Placement transparency.** No interface lets the service name a node, an address, a number of workers per node or a moment to act; and the service gives the same results under every placement, except that a call may fail by its deadline.
 - **Deadline.** The time by which a call returns a result or fails. A call that fails may or may not have taken effect.
+- **Law.** An equation that an operation satisfies for all inputs: associative, commutative, idempotent, has an identity, read-only. A service declares the laws of its functions, combiners and state.
 - **Available.** Every call from a client that can reach an eligible worker of the service is eventually answered.
 - **Elastic.** The runtime library changes the number of workers to follow the load, within `min` and `max`, without the service acting.
 - **Safety property.** Something that never goes wrong, in any run.
@@ -33,6 +36,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | S5 | **Start and stop fast,** within the limits the manifest declares. |
 | S6 | **Any worker may vanish.** The service is correct if any worker stops at any instant. |
 | S7 | **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state. |
+| S8 | **Declared laws hold.** A function declared `read-only` or `idempotent` is so; a combiner declared associative, commutative or with an identity is so; a state type declared to merge has a merge that is associative, commutative and idempotent. |
 
 **Assumptions about the environment.**
 
@@ -53,6 +57,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | G4 | No call waits past its deadline: it returns a result or fails by then. |
 | G5 | Workers that share the same view of their group agree on which worker serves each key. |
 | G6 | Declared state keeps the semantics of its kind: a `register` behaves as a single copy; copies of a `map` that received the same updates hold the same value; a `lease` accepts writes from at most one holder at a time. |
+| G11 | The runtime library repeats, reorders, regroups or runs at once only operations whose declared laws allow it, so a result never depends on how many times, in what order, in what grouping or how concurrently the parts of an operation ran. G3 is the case of repetition. |
 
 **Guarantees: liveness.** These hold eventually, whenever E2–E4 hold.
 
@@ -71,6 +76,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 - Failure detection without mistakes: a slow worker can be taken for a stopped one. S4 and S6 make this safe.
 - `[workers] min` when fewer eligible nodes exist than it needs.
 - Behaviour under workers that do not follow the protocol.
+- A speed-up in proportion to the number of workers: work that waits for every part runs at the pace of the slowest part, and coordination costs grow with the number of workers that take part.
 
 ## References
 

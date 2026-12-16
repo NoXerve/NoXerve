@@ -234,6 +234,7 @@ You declare **what** the service is: its interfaces, its state, its `[needs]` an
 | **No singletons.** | `place(key, k)` picks the workers responsible for a key, and every worker gets the same answer. `peers()` is the current view, which changes. Use declared registers and locks for anything exclusive. |
 | **Start and stop fast.** | `Service::start` and `stop` do nothing unless the service overrides them. Do expensive work lazily, on the first call that needs it. |
 | **Any worker may vanish.** | Nothing in the SDK assumes this worker survives: state that others need goes to `State`, and a callable is tied to the worker that made it. |
+| **Declared laws hold.** | Planned: function laws beside the WIT interface, combiner laws as Rust traits whose declarations generate their own law tests, and refusals of code that relies on a law it was not given (see [primitives.md](primitives.md#declaring-laws)). |
 
 ## How the SDK is built
 

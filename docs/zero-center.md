@@ -15,7 +15,7 @@ The protocol is fully distributed: nothing in it is tied to one node. Some thing
 
 ## The coordination ladder
 
-Different state needs different amounts of agreement. NoXerve always uses the **weakest form that is correct** for the job, because every step up costs messages, latency and availability.
+Different state needs different amounts of agreement. NoXerve always uses the **weakest form that is correct** for the job, because every step up costs messages, latency and availability. Which form is correct follows from the laws of the operations involved: an operation needs coordination only when the operations that may run concurrently with it are not invariant-confluent (see [foundations.md](foundations.md#when-coordination-is-needed)).
 
 | Level | Form | Messages | Works on the minority side of a partition | Used for |
 |---|---|---|---|---|

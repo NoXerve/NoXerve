@@ -62,6 +62,7 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 | **Start and stop fast,** within the limits the manifest declares. | Waves wait for them. | The service manager stops a worker that overruns. |
 | **Quorum holders last.** Nodes that hold quorums for leases and registers are switched last, one at a time, and never while only a bare majority answers. | Losing one more voter mid-update would stop the quorum. | The service manager's wave order. |
 | **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | Chaos tests (planned). |
+| **Declared laws hold.** A function, combiner or state type declared with a law obeys it (see [foundations.md](foundations.md)). | The runtime library repeats, reorders, regroups and runs work at once on the strength of declared laws. | Law tests generated from each declaration, and simulation (planned). |
 
 Chaos tests (planned) will run a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before deployment.
 

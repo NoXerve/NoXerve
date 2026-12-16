@@ -152,7 +152,7 @@ placement = "distributed"   # default: workers anywhere, work placed by key
 
 Hosted services run in one of two modes. As in Linux, where some processes run in kernel mode, some hosted services run in **kernel mode**:
 
-- **Kernel-mode services** are services that a host trusts, such as a service manager, a shell, an identity service, or base services others build on. The host links privileged platform interfaces into their components: `process` to start worker processes, `dynamic` to call any service by name, `manage` to change the deployment, and the others in [primitives.md](primitives.md#kernel-world-kernel-worker).
+- **Kernel-mode services** are services that a host trusts, such as a service manager, a shell, an identity service, or base services others build on. The host links privileged platform interfaces into their components: `process` to start worker processes, `dynamic` to call any service by name, `manage` to change the deployment, and the others in the [kernel world](#kernel-world-kernel-worker).
 - **User-mode services** are every other hosted service. They see only the platform interfaces every service gets and the interfaces of other services they declare.
 
 Who does what:
@@ -173,6 +173,54 @@ Some mechanisms are **reserved for kernel mode**, so that these services can do 
 - **Ahead-of-time code.** They can ship precompiled for known targets, so they start at once.
 
 Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other, so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
+
+Kernel mode and user mode decide which platform interfaces a host links into a service. They are separate from the two tiers of building block: a kernel interface such as `process` or `exec` is a service primitive (see [primitives.md](primitives.md)) that only kernel-mode services may import.
+
+NoXerve's platform interfaces (WIT package `noxerve:platform`) come in two worlds. Every hosted service gets the user world; its host links the kernel world only into the few services it marks as kernel mode. A user-world interface reaches only the service's own interfaces, workers, group and state. A kernel-world interface reaches across services or into the platform.
+
+#### User world: `service-worker`
+
+Imported by every hosted service:
+
+| Interface | Functions | Status |
+|---|---|---|
+| `types` | `payload`, `callable`, `error` | built |
+| `group` | `my-id`, `peers`, `place`, over its own group's view | built |
+| `peer` | `call`, `broadcast`, to the other members of its group | built |
+| `state` | `store`: its own declared state (`map`, `register`, later `lock`, `queue`) | built, replicated between members |
+| `log` | structured logging | built |
+| `workers` | `spawn`, `stop`, `list`, its own workers | planned |
+| streams and events | WASI 0.3 streams; event exports | planned |
+
+Implemented by every hosted service: `lifecycle` (`start`, `stop`, later `health`, `drain`) and `callables` (`invoke`, `drop`).
+
+Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
+
+#### Kernel world: `kernel-worker`
+
+The user world plus:
+
+| Interface | Allows | Used by | Status |
+|---|---|---|---|
+| `dynamic` | `describe`, `call` and `session` on any service by name, on behalf of a user | shells, gateways, AI tools | in the WIT; moves from the user world to the kernel world |
+| `process` | starting, stopping and watching any worker process on its node | a service manager | planned |
+| `manage` | changing the desired state, installing packages, generations | a service manager | planned |
+| `introspect` | any service's view, the routing table, link statistics; sending frames on a link directly | monitoring, debugging, a service manager | planned |
+| `shm` | mapping zero-copy memory regions with other worker processes on its node | file and data services | planned |
+| `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
+| `exec` | starting a native program in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that hosts native programs | planned |
+| `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
+
+#### How the boundary is enforced
+
+A WebAssembly component lists its imports in its binary, so the boundary is checked before anything runs, at no cost per call:
+
+1. `cargo nox pack` and the runtime library's `PackageStore::install` read the component's imports and refuse a package that imports a kernel interface without declaring kernel mode. A service manager refuses it unless root granted kernel mode.
+2. The runtime library's linker links kernel interfaces only into components that their host marks as kernel mode. Anywhere else those imports cannot be satisfied, so the component does not start.
+
+Both steps are planned. The protocol defines the interfaces, the runtime library provides the mechanism, and the host (a service manager's daemon) decides which services it marks.
+
+No kernel interface adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `manage` and `privilege` change the deployment only through quorum-replicated state, so no single worker holds that power alone.
 
 ### Starting services: the service manager's job
 
