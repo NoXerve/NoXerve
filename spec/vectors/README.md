@@ -9,6 +9,7 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
 | [`fencing.json`](fencing.json) | section 7 | stamp order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
 | [`register.json`](register.json) | section 9.5 | a register replica's answers to queries, prepares and stores: promises, rejections, fencing |
+| [`blob.json`](blob.json) | sections 7.7 and 9.5 | chunk hashes, manifests and blob ids of fixed blobs; manifests a reader must refuse; `blob` frames byte for byte; how an item is cut into pieces |
 | [`credentials.json`](credentials.json) | section 14 | issuer keys and key ids; issued, attenuated and crafted credentials byte for byte; checks with their results, one for every refusal reason; target patterns |
 | [`pkg.json`](pkg.json) | section 8 | a tiny package: its input files, the tar stream's size, hash and first header, the `.nox` digest; accepted and refused manifests |
 
@@ -23,6 +24,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `placement.json` | `crates/noxerve-placement/tests/vectors.rs` |
 | `fencing.json` | `crates/noxerve-replication/tests/fencing_vectors.rs` |
 | `register.json` | `crates/noxerve-replication/tests/register_vectors.rs` |
+| `blob.json` | `crates/noxerve-runtime/tests/blob_vectors.rs` |
 | `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |
 | `credentials.json` | `crates/noxerve-credential/tests/vectors.rs` |
 

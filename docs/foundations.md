@@ -120,9 +120,19 @@ Each runtime primitive gets one property test per law. The service primitives ea
 
 **Deltas.** For a replica's state s, a peer's state t and the peer's digest d(t), the delta Δ(s, d(t)) that the replica sends brings the peer up to the merge: t ⊔ Δ(s, d(t)) = t ⊔ s.
 
+**Optimal deltas.** A state that is the join of parts none of which is a join of smaller ones (single map entries, single log entries, single chunks) has an optimal delta: Δ(a, b) is the set of a's parts that are not already at or below b. It obeys:
+
+- Δ(a, b) ⊔ b = a ⊔ b
+- Δ(a, a) = ⊥, and Δ(a, b) ≤ a
+- minimality: every c with c ⊔ b = a ⊔ b satisfies Δ(a, b) ≤ c, and dropping any part of Δ(a, b) breaks the first law
+- the inflation filter: merging δ into s returns exactly Δ(δ, s), the parts that strictly raised s; so a duplicate delivery returns ⊥, and only real changes are passed on
+- the base: a delta whose parts depend on earlier ones (a `log` entry on its writer's earlier entries) takes effect only on a state that holds its base; a `map` delta has none and takes effect on any state
+
+**Watches.** A watch is a read-only replica of a projection of the state: it applies deltas idempotently, so it tolerates at-least-once delivery, and its cursor, which names writes and never a replica's offsets, never goes back. The values the watch reports are not monotone: they may be overwritten or removed.
+
 **Maps between lattices.** A read that is a monotone function of the state (a ≤ b ⇒ f(a) ≤ f(b)), such as a threshold read, gives answers that never go back.
 
-**Licenses.** Delivering updates in any order, in any batches, any number of times and over any topology; repairing a replica by copying any other; and skipping coordination.
+**Licenses.** Delivering updates in any order, in any batches, any number of times and over any topology; repairing a replica by copying any other; serving a watch from any replica; and skipping coordination.
 
 **In NoXerve.**
 
@@ -132,9 +142,9 @@ Each runtime primitive gets one property test per law. The service primitives ea
 
 Code: [`map.rs`](../crates/noxerve-replication/src/map.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs), [`blob.rs`](../crates/noxerve-replication/src/blob.rs).
 
-**Tests today.** `map`: `merge_is_commutative`, `merge_is_associative`, `merge_is_idempotent`, the delta law, and `replicas_converge_under_loss_and_reordering` (proptest). `log`: `replicas_converge_to_one_fold` (proptest). `blob`: a property test against a model and a deterministic simulation (see [replication.md](replication.md#blob-coordination-free)).
+**Tests today.** Watches: `a_map_watcher_ends_with_the_projection` and `a_log_watcher_ends_with_the_state` (proptest, a watcher that moves between replicas under loss, duplication, reordering and compaction) in [`replication/tests/watch.rs`](../crates/noxerve-replication/tests/watch.rs). `map`: `merge_is_commutative`, `merge_is_associative`, `merge_is_idempotent`, the delta law, and `replicas_converge_under_loss_and_reordering` (proptest). `log`: `replicas_converge_to_one_fold` (proptest). `blob`: a property test against a model and a deterministic simulation (see [replication.md](replication.md#blob-coordination-free)).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): for `map`, `log` and `blob`, merge is associative, commutative and idempotent, the empty state is its identity, it is the least upper bound, and updates are inflationary; a `map` or `log` delta for a peer's digest is that peer's full state; the `log` fold does not depend on insertion order; a `blob` store does not depend on the order chunks arrived in, and a blob's id is determined by its bytes alone. [`membership/tests/laws.rs`](../crates/noxerve-membership/tests/laws.rs): the member list does not depend on the order of updates.
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): for `map`, `log` and `blob`, merge is associative, commutative and idempotent, the empty state is its identity, it is the least upper bound, and updates are inflationary; a `map` or `log` delta for a peer's digest is that peer's full state; for `map` and `log`, the optimal delta laws above (`map_optimal_delta_joined_with_its_base_is_the_join`, `map_optimal_delta_is_minimal`, `map_merge_reports_exactly_the_inflated_entries`, `map_delta_needs_no_base`, and the same for `log`, with `log_delta_is_folded_only_on_its_base`); the `log` fold does not depend on insertion order; a `blob` store does not depend on the order chunks arrived in, and a blob's id is determined by its bytes alone. [`membership/tests/laws.rs`](../crates/noxerve-membership/tests/laws.rs): the member list does not depend on the order of updates.
 
 ### R2. Reduction (planned)
 

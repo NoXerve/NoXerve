@@ -11,6 +11,8 @@
 //! - [`register`]: leaderless quorum. A multi-writer atomic register (ABD).
 //! - [`lease`]: leaderless quorum. A lease held by a majority of voters,
 //!   with fencing tokens, succession by placement and planned handover.
+//! - [`watch`]: read-only replicas of a projection of `map` or `log`
+//!   state, fed by optimal deltas from any replica, with portable cursors.
 //!
 //! Every replica is a plain state machine that takes messages and returns
 //! messages. Nothing here opens a socket, spawns a task or reads a clock;
@@ -29,6 +31,7 @@ pub mod lease;
 pub mod log;
 pub mod map;
 pub mod register;
+pub mod watch;
 
 use noxerve_placement::WorkerId;
 
@@ -138,6 +141,9 @@ pub enum Error {
     /// A manifest that does not hash to the blob id it was given for.
     #[error("the manifest does not match the blob id")]
     ManifestMismatch,
+    /// Text that is not a blob id: 64 hexadecimal digits.
+    #[error("a blob id is 64 hexadecimal digits")]
+    BadBlobId,
     /// A chunk size of 0 or above the largest allowed.
     #[error("chunk size {size}: need 1 to {max} bytes")]
     ChunkSize {

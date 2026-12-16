@@ -15,8 +15,12 @@
 //! * [`client`]: the side of a program that calls workers without being
 //!   one;
 //! * [`host`]: the wasmtime engine that hosts components;
+//! * [`blob`]: declared `blob` objects, content-addressed and replicated
+//!   in chunks;
 //! * [`lease`]: declared leases, fenced and held by a majority of voters;
 //! * [`lend`]: leases that a worker holds for the clients on its node;
+//! * [`watch`]: the changes to a declared `map`, as a stream with a cursor
+//!   that any replica can serve;
 //! * [`packages`]: a content-addressed store of `.nox` packages, for hosts
 //!   that install packages;
 //! * [`wire`]: the frames on a link (version 0, provisional);
@@ -59,6 +63,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blob;
 mod callables;
 pub mod client;
 pub mod host;
@@ -71,14 +76,17 @@ mod replicas;
 mod serve;
 mod settle;
 mod values;
+pub mod watch;
 pub mod wire;
 pub mod worker;
 
+pub use blob::{Blob, BlobOptions, BlobReader};
 pub use callables::CallableRef;
 pub use lease::{
     Lease, LeaseError, LeaseEvent, LeaseOptions, Refusal, SinkFence, SinkRefusal, Token,
 };
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
+pub use watch::{Cursor, Watch};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
     Callable, Decision, Detail, Event, Functions, Gone, Health, JoinError, Keys, PeerInfo,
@@ -95,6 +103,7 @@ pub use noxerve_pkg::Law;
 pub use noxerve_placement as placement;
 pub use noxerve_placement::{View, WorkerId};
 pub use noxerve_replication as replication;
+pub use noxerve_replication::blob::BlobId;
 
 /// How long a call waits for its result by default.
 pub const CALL_DEADLINE: std::time::Duration = mesh::CALL_DEADLINE;

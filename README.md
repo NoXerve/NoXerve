@@ -8,7 +8,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, fenced leases held by a majority of voters with their state stored on disk, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, content-addressed blobs replicated in checked chunks, fenced leases held by a majority of voters with their state stored on disk, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. A program on the same node, such as one in Python with the client library in [`clients/python`](clients/python), calls a worker over its Unix socket and holds a lease through it; the worker learns who the program is from the kernel. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -141,7 +141,7 @@ crates/
   noxerve-membership      leaderless gossip membership (SWIM with Lifeguard), sans-IO
   noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
   noxerve-placement       rendezvous placement, views, node profiles and needs, choosing by load
-  noxerve-replication     the coordination ladder: map (CRDT), register (ABD), stamps and quorums
+  noxerve-replication     the coordination ladder: map (CRDT), log, blob, register (ABD), lease, stamps and quorums
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)

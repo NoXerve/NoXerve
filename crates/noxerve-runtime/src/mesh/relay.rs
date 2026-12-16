@@ -1143,6 +1143,53 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_travels_through_a_relay() {
+        let [ka, kb, kc] = keys();
+        forbid_direct(ka.peer_id(), kc.peer_id());
+        // B relays but keeps no blobs: whatever C reads comes from A,
+        // through B.
+        let opts = crate::BlobOptions::new()
+            .replicas(1)
+            .chunk_size(256 << 10)
+            .timeout(Duration::from_millis(500));
+        let start = async |key: PeerKey, join: Option<&Worker>, blobs: bool| {
+            let mut builder = Worker::builder("org.test.relay").key(key);
+            if blobs {
+                builder = builder.blob_with("files", opts.clone());
+            }
+            if let Some(other) = join {
+                builder = builder.join(other.addrs()[0].clone());
+            }
+            builder.start().await.unwrap()
+        };
+        let a = start(ka, None, true).await;
+        let b = start(kb, Some(&a), false).await;
+        until("b is in the group", async || b.peers().len() > 1).await;
+        let c = start(kc, Some(&b), true).await;
+        until("every worker sees every other", async || {
+            [&a, &b, &c].iter().all(|w| w.peers().len() == 3)
+        })
+        .await;
+        let d: Vec<u8> = (0..(3 << 20) + 7).map(|i| (i * 7 % 251) as u8).collect();
+        let id = a.blob("files").unwrap().put(&d).await.unwrap();
+        let got = c
+            .blob("files")
+            .unwrap()
+            .get(id)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert!(got == d, "C read other bytes than A wrote");
+        let link = c.mesh().pool.lock().unwrap().get(&a.id()).cloned();
+        assert!(link.expect("a link from c to a").relayed);
+        for w in [c, b, a] {
+            w.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn keyed_calls_and_calls_by_load_go_through_relays() {
         let [ka, kb, kc] = keys();
         forbid_direct(ka.peer_id(), kc.peer_id());

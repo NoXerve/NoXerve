@@ -119,9 +119,14 @@ pub struct State {
     /// The kind, which sets the consistency.
     pub kind: StateKind,
     /// The placement key of entries, such as `room-id`: related state and
-    /// work with the same key land on the same workers.
+    /// work with the same key land on the same workers. Not for a `blob`,
+    /// which is placed by its id.
     #[serde(default)]
     pub key: Option<String>,
+    /// How many workers keep each blob, for a `blob` only; by default
+    /// `[workers].replicas`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<u32>,
 }
 
 /// The kind of a state object, from the weakest coordination that is
@@ -138,6 +143,9 @@ pub enum StateKind {
     Map,
     /// Linearizable read/write values through a leaderless quorum.
     Register,
+    /// Immutable byte strings addressed by their content, cut into chunks
+    /// that replicas pull from each other (coordination-free).
+    Blob,
     /// Mutual exclusion; needs a reachable majority.
     Lock,
     /// A FIFO queue; needs a reachable majority.
@@ -485,6 +493,27 @@ impl Manifest {
             {
                 return Err(Error::Manifest(format!(
                     "state name `{name}` must be lowercase kebab-case"
+                )));
+            }
+        }
+        for (name, state) in &self.state {
+            match (state.kind, state.replicas) {
+                (StateKind::Blob, Some(0)) => {
+                    return Err(Error::Manifest(format!(
+                        "state.{name}.replicas must be at least 1"
+                    )));
+                }
+                (StateKind::Blob, _) | (_, None) => {}
+                (kind, Some(_)) => {
+                    return Err(Error::Manifest(format!(
+                        "state.{name}.replicas applies to a blob, not a {kind:?}; \
+                         [workers].replicas sets it for the other kinds"
+                    )));
+                }
+            }
+            if state.kind == StateKind::Blob && state.key.is_some() {
+                return Err(Error::Manifest(format!(
+                    "state.{name}.key does not apply to a blob, which is placed by its id"
                 )));
             }
         }
@@ -947,12 +976,27 @@ world bare {
             format!("{base}[interfaces]\nimports=[\"noxerve:platform/log@0.1.0\"]"),
             format!("{base}[state.Rooms]\nkind=\"map\""),
             format!("{base}[state.rooms]\nkind=\"spreadsheet\""),
+            format!("{base}[state.rooms]\nkind=\"map\"\nreplicas=2"),
+            format!("{base}[state]\nfiles={{kind=\"blob\",replicas=0}}"),
+            format!("{base}[state]\nfiles={{kind=\"blob\",key=\"x\"}}"),
             format!("{base}[storage]\ndata={{size-mb=0}}"),
             format!("{base}[storage]\nhome={{size-mb=1}}"),
             format!("{base}[capabilities]\nstorage=true"),
         ] {
             assert!(Manifest::parse(&bad).is_err(), "accepted:\n{bad}");
         }
+    }
+
+    #[test]
+    fn accepts_blob_state_with_replicas() {
+        let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n";
+        let m = Manifest::parse(&format!(
+            "{base}[state]\nfiles = {{ kind = \"blob\", replicas = 3 }}\nmedia = {{ kind = \"blob\" }}"
+        ))
+        .unwrap();
+        assert_eq!(m.state["files"].kind, StateKind::Blob);
+        assert_eq!(m.state["files"].replicas, Some(3));
+        assert_eq!(m.state["media"].replicas, None);
     }
 
     #[test]

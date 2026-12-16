@@ -240,6 +240,24 @@ exports = ["example:tiny/echo@0.1.0"]
             format!("{base}[state.rooms]\nkind = \"spreadsheet\"\n"),
         ),
         (
+            "blob state",
+            format!(
+                "{base}[state]\nfiles = {{ kind = \"blob\", replicas = 3 }}\nmedia = {{ kind = \"blob\" }}\n"
+            ),
+        ),
+        (
+            "replicas on a map",
+            format!("{base}[state.rooms]\nkind = \"map\"\nreplicas = 2\n"),
+        ),
+        (
+            "zero blob replicas",
+            format!("{base}[state.files]\nkind = \"blob\"\nreplicas = 0\n"),
+        ),
+        (
+            "placement key on a blob",
+            format!("{base}[state.files]\nkind = \"blob\"\nkey = \"room-id\"\n"),
+        ),
+        (
             "storage size 0",
             format!("{base}[storage]\ndata = {{ size-mb = 0 }}\n"),
         ),

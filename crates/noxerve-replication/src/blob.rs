@@ -84,6 +84,34 @@ impl fmt::Debug for BlobId {
     }
 }
 
+impl fmt::Display for BlobId {
+    /// The id as 64 lowercase hexadecimal digits.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in &self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for BlobId {
+    type Err = Error;
+
+    /// Reads 64 hexadecimal digits, in either case.
+    fn from_str(text: &str) -> Result<Self, Error> {
+        let text = text.as_bytes();
+        if text.len() != 64 {
+            return Err(Error::BadBlobId);
+        }
+        let digit = |c: u8| (c as char).to_digit(16).ok_or(Error::BadBlobId);
+        let mut id = [0u8; 32];
+        for (i, pair) in text.as_chunks::<2>().0.iter().enumerate() {
+            id[i] = u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).expect("two hex digits");
+        }
+        Ok(BlobId(id))
+    }
+}
+
 /// The hash of one chunk: plain BLAKE3.
 pub fn chunk_hash(bytes: &[u8]) -> Hash {
     *blake3::hash(bytes).as_bytes()
@@ -123,6 +151,20 @@ impl Manifest {
             chunks: chunks.iter().map(|c| chunk_hash(c)).collect(),
         };
         Ok((manifest, chunks))
+    }
+
+    /// A manifest from its parts, for a writer that hashed the chunks as
+    /// they went by. Refuses the parts [`Manifest::decode`] refuses.
+    pub fn from_parts(size: u64, chunk_size: u32, chunks: Vec<Hash>) -> Result<Self, Error> {
+        check_chunk_size(chunk_size)?;
+        if chunks.len() as u64 != size.div_ceil(u64::from(chunk_size)) {
+            return Err(Error::BadManifest);
+        }
+        Ok(Self {
+            size,
+            chunk_size,
+            chunks,
+        })
     }
 
     /// The blob's size in bytes.
@@ -408,6 +450,9 @@ struct Want {
     asked: Option<(WorkerId, u64)>,
     /// Sources asked for it before.
     tried: BTreeSet<WorkerId>,
+    /// The lowest position of the chunk in a blob that needs it, so that
+    /// chunks are fetched roughly in order and a reader can start early.
+    position: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -621,6 +666,59 @@ impl<S: Storage> BlobStore<S> {
         Some(out)
     }
 
+    /// The sources this store pulls `blob` from.
+    pub fn sources(&self, blob: BlobId) -> impl Iterator<Item = WorkerId> + '_ {
+        self.blobs
+            .get(&blob)
+            .into_iter()
+            .flat_map(|b| b.sources.iter().copied())
+    }
+
+    /// Adds sources to pull `blob` from, such as the members of its replica
+    /// set in a newer view. Does nothing for a blob this store does not
+    /// keep.
+    pub fn add_sources(&mut self, blob: BlobId, sources: &[WorkerId]) {
+        let me = self.id;
+        if let Some(b) = self.blobs.get_mut(&blob) {
+            let before = b.sources.len();
+            b.sources
+                .extend(sources.iter().copied().filter(|&s| s != me));
+            if b.sources.len() != before {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Notes that part of an answer from `from` to the request for `hash`
+    /// arrived: the request's timeout starts again, so a large item on a
+    /// slow link is not taken for a lost one.
+    pub fn touch(&mut self, from: WorkerId, hash: &Hash, now: u64) {
+        if let Some(w) = self.wants.get_mut(hash)
+            && let Some((asked, since)) = &mut w.asked
+            && *asked == from
+        {
+            *since = (*since).max(now);
+        }
+    }
+
+    /// Forgets the item stored under `hash`, which turned out to be lost or
+    /// damaged in the storage. Every pinned blob that uses it wants it
+    /// again, and pulls it from its sources.
+    pub fn lost(&mut self, hash: &Hash) {
+        self.storage.remove(hash);
+        for (id, b) in &mut self.blobs {
+            if id.0 == *hash {
+                // The manifest is known here: store it again.
+                if let Some(m) = &b.manifest {
+                    self.storage.put(*hash, m.encode());
+                }
+            } else if b.manifest.as_ref().is_some_and(|m| m.chunks.contains(hash)) {
+                b.complete = false;
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Times out unanswered requests and sends new ones. Call it
     /// regularly, for example every `timeout / 4`.
     pub fn tick(&mut self, now: u64) -> Vec<BlobOutput> {
@@ -798,7 +896,7 @@ impl<S: Storage> BlobStore<S> {
     /// Brings the wants up to date with the pinned blobs and the storage,
     /// and reports blobs that became complete.
     fn refresh(&mut self) -> Vec<BlobId> {
-        let mut needed: BTreeMap<Hash, (bool, BTreeSet<WorkerId>)> = BTreeMap::new();
+        let mut needed: BTreeMap<Hash, (bool, BTreeSet<WorkerId>, usize)> = BTreeMap::new();
         let mut complete = Vec::new();
         for (&id, b) in &mut self.blobs {
             if b.complete {
@@ -809,7 +907,8 @@ impl<S: Storage> BlobStore<S> {
                     let mut missing = m
                         .chunks
                         .iter()
-                        .filter(|h| !self.storage.contains(h))
+                        .enumerate()
+                        .filter(|(_, h)| !self.storage.contains(h))
                         .peekable();
                     if missing.peek().is_none() {
                         b.complete = true;
@@ -819,9 +918,10 @@ impl<S: Storage> BlobStore<S> {
                     if b.holders.is_empty() {
                         continue;
                     }
-                    for h in missing {
-                        let n = needed.entry(*h).or_default();
+                    for (i, h) in missing {
+                        let n = needed.entry(*h).or_insert((false, BTreeSet::new(), i));
                         n.1.extend(&b.sources);
+                        n.2 = n.2.min(i);
                     }
                 }
                 None if !b.holders.is_empty() => {
@@ -842,10 +942,11 @@ impl<S: Storage> BlobStore<S> {
             self.unask(&h, None);
             self.wants.remove(&h);
         }
-        for (h, (manifest, sources)) in needed {
+        for (h, (manifest, sources, position)) in needed {
             let w = self.wants.entry(h).or_default();
             w.manifest = manifest;
             w.sources = sources;
+            w.position = position;
         }
         complete
     }
@@ -873,17 +974,17 @@ impl<S: Storage> BlobStore<S> {
             self.fail(from, now);
         }
         let mut in_flight = self.wants.values().filter(|w| w.asked.is_some()).count();
-        let order: Vec<Hash> = self
+        if in_flight >= self.config.window {
+            return;
+        }
+        let mut order: Vec<(bool, usize, Hash)> = self
             .wants
             .iter()
-            .filter(|(_, w)| w.asked.is_none() && w.manifest)
-            .chain(
-                self.wants
-                    .iter()
-                    .filter(|(_, w)| w.asked.is_none() && !w.manifest),
-            )
-            .map(|(h, _)| *h)
+            .filter(|(_, w)| w.asked.is_none())
+            .map(|(h, w)| (!w.manifest, w.position, *h))
             .collect();
+        order.sort_unstable();
+        let order = order.into_iter().map(|(_, _, h)| h);
         for h in order {
             if in_flight >= self.config.window {
                 break;
@@ -1204,6 +1305,85 @@ mod tests {
         Unpin { blob: usize, holder: u8 },
         Wait(u64),
         Collect,
+    }
+
+    #[test]
+    fn blob_ids_read_and_print_as_hex() {
+        let (m, _) = Manifest::split(&data(3_000, 9), SMALL).unwrap();
+        let id = m.id();
+        let text = id.to_string();
+        assert_eq!(text.len(), 64);
+        assert_eq!(text.parse::<BlobId>().unwrap(), id);
+        assert_eq!(text.to_uppercase().parse::<BlobId>().unwrap(), id);
+        assert_eq!("ab".parse::<BlobId>(), Err(Error::BadBlobId));
+        assert_eq!("zz".repeat(32).parse::<BlobId>(), Err(Error::BadBlobId));
+        let parts = Manifest::from_parts(m.size(), m.chunk_size(), m.chunks().to_vec()).unwrap();
+        assert_eq!(parts, m);
+        assert_eq!(
+            Manifest::from_parts(m.size() + 5_000, m.chunk_size(), m.chunks().to_vec()),
+            Err(Error::BadManifest)
+        );
+        assert!(Manifest::from_parts(0, 0, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn chunks_are_fetched_in_order_and_lost_ones_again() {
+        let (a, b) = (1, 2);
+        let d = data(20 * SMALL as usize, 4);
+        let mut stores = BTreeMap::new();
+        stores.insert(a, store(a));
+        stores.insert(b, store(b));
+        let m = stores
+            .get_mut(&a)
+            .unwrap()
+            .put(&d, SMALL, b"h", &[b])
+            .unwrap();
+        let id = m.id();
+        stores
+            .get_mut(&b)
+            .unwrap()
+            .pin(id, Some(m.clone()), b"h", &[a])
+            .unwrap();
+        // The first requests ask for the first chunks.
+        let out = stores.get_mut(&b).unwrap().tick(0);
+        let asked: Vec<Hash> = sends(&out)
+            .into_iter()
+            .filter_map(|(_, msg)| match msg {
+                BlobMessage::Get(h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, m.chunks()[..2].to_vec());
+        // Progress keeps a slow request alive past its timeout.
+        stores.get_mut(&b).unwrap().touch(a, &asked[0], 90);
+        let out = stores.get_mut(&b).unwrap().tick(150);
+        assert!(
+            !sends(&out).contains(&(a, BlobMessage::Get(asked[0]))),
+            "a request that made progress is not sent again yet"
+        );
+        let mut now = 200;
+        for _ in 0..40 {
+            let out = stores.get_mut(&b).unwrap().tick(now);
+            pump(&mut stores, b, out, now);
+            now += 10;
+        }
+        assert_eq!(stores[&b].read(id).unwrap(), d);
+        // A chunk lost from the storage is fetched again.
+        let s = stores.get_mut(&b).unwrap();
+        s.lost(&m.chunks()[7]);
+        assert!(!s.is_complete(id));
+        assert_eq!(s.item(&m.chunks()[7]), ItemState::None);
+        let out = s.tick(now);
+        let events = pump(&mut stores, b, out, now);
+        assert!(events.contains(&(b, BlobEvent::Complete(id))));
+        assert_eq!(stores[&b].read(id).unwrap(), d);
+        // A lost manifest is stored again from memory.
+        let s = stores.get_mut(&b).unwrap();
+        s.lost(&id.0);
+        assert!(s.is_complete(id));
+        // New sources are used for the blob.
+        s.add_sources(id, &[3]);
+        assert_eq!(s.sources(id).collect::<Vec<_>>(), vec![a, 3]);
     }
 
     fn op() -> impl proptest::strategy::Strategy<Value = Op> {

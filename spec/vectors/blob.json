@@ -1,0 +1,131 @@
+{
+  "about": "Blobs (docs/protocol.md, sections 7.7 and 9.5). `manifests`: the blob of each case is `size` bytes where byte i is (7 i + seed) mod 251, cut into chunks of `chunk_size`; `chunks` are the chunks' BLAKE3 hashes, `manifest` the manifest's bytes and `id` the blob id. `refused`: manifest bytes a reader must refuse. `frames`: `blob` frames and their CBOR encoding. `pieces`: how an item of `size` bytes is cut into `item` messages of at most `piece` bytes.",
+  "frames": [
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a16370696ea464626c6f625820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1686d616e6966657374582c0500000000000000000010002443f6425f0ef9ff87e5420f85929c1e70c1060b6db10da8be009d3a3665410066686f6c64657248776f726b6572203767736f75726365738307090c",
+      "name": "pin with a manifest"
+    },
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a16370696ea364626c6f625820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b166686f6c646572487265636f7264203167736f75726365738109",
+      "name": "pin without a manifest"
+    },
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a165756e70696ea264626c6f625820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b166686f6c64657248776f726b65722037",
+      "name": "unpin"
+    },
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a16670696e6e6564a264626c6f625820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b166686f6c64657248776f726b65722037",
+      "name": "pinned"
+    },
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a168756e70696e6e6564a264626c6f625820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b166686f6c64657248776f726b65722037",
+      "name": "unpinned"
+    },
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a163676574a264686173685820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b16b646561646c696e652d6d731907d0",
+      "name": "get"
+    },
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a1646974656da464686173685820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1666f66667365741a000100006473697a651a00010003646461746143010203",
+      "name": "item, second piece"
+    },
+    {
+      "cbor": "a164626c6f62a2646e616d656566696c6573676d657373616765a1676d697373696e675820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "name": "missing"
+    }
+  ],
+  "manifests": [
+    {
+      "chunk_size": 1048576,
+      "chunks": [],
+      "id": "9251639a4aae91df1058ecae48f997fe27b9eab2e7343a840a5942a7503fc4c3",
+      "manifest": "000000000000000000001000",
+      "name": "empty",
+      "seed": 0,
+      "size": 0
+    },
+    {
+      "chunk_size": 1048576,
+      "chunks": [
+        "2443f6425f0ef9ff87e5420f85929c1e70c1060b6db10da8be009d3a36654100"
+      ],
+      "id": "f1fdb6a5d805af22db1f4fe7f34c391e74653c7accccab8502f5b6877e90845c",
+      "manifest": "0500000000000000000010002443f6425f0ef9ff87e5420f85929c1e70c1060b6db10da8be009d3a36654100",
+      "name": "one short chunk",
+      "seed": 1,
+      "size": 5
+    },
+    {
+      "chunk_size": 1024,
+      "chunks": [
+        "967259e4667227af7378fc8d2bcfdce0a83e87e171dcac1b36103f6aad7ed340"
+      ],
+      "id": "3358d747f62e5fc02ae2df0058ec7bcf0c7268feab94abf9f2d04f8ad606fd24",
+      "manifest": "000400000000000000040000967259e4667227af7378fc8d2bcfdce0a83e87e171dcac1b36103f6aad7ed340",
+      "name": "one full chunk of 1 KiB",
+      "seed": 2,
+      "size": 1024
+    },
+    {
+      "chunk_size": 1024,
+      "chunks": [
+        "1d299b433a99665838fd11e1a5f18148613ac6984dc9d184e527b17c05a1989f",
+        "b585cfb5f965fdd4b093b16b77dedc5d164d46b9fc4711b624a7ddcfd0355dfc",
+        "bd43513ff2fb39cebfdab4d241ddc5a88b9f04d6f6ec3dd244e2d18c85938162"
+      ],
+      "id": "05c0714bc784f8702bc934178c444a2cce285474bb9b975ea390ed426ee0cd4e",
+      "manifest": "b80b000000000000000400001d299b433a99665838fd11e1a5f18148613ac6984dc9d184e527b17c05a1989fb585cfb5f965fdd4b093b16b77dedc5d164d46b9fc4711b624a7ddcfd0355dfcbd43513ff2fb39cebfdab4d241ddc5a88b9f04d6f6ec3dd244e2d18c85938162",
+      "name": "three chunks of 1 KiB, the last short",
+      "seed": 3,
+      "size": 3000
+    },
+    {
+      "chunk_size": 1048576,
+      "chunks": [
+        "4be8f4142f6a422ea14dd86450fef752a851fe71efaa4c5c68af23e1b54e0f68",
+        "3ad3075cfdd7197acfa5e43beb1affad0e1fbbcb4669ab16013ef66f3bd63c33",
+        "3af67356e2f9a24e06af3533f915bc535e585d740214caec47e3b257b1f76bb0"
+      ],
+      "id": "a72b78b7d4fdc3c1749a0bdd4d83235f3e5a1643a76edc0d0ec472ad575e58d8",
+      "manifest": "1100200000000000000010004be8f4142f6a422ea14dd86450fef752a851fe71efaa4c5c68af23e1b54e0f683ad3075cfdd7197acfa5e43beb1affad0e1fbbcb4669ab16013ef66f3bd63c333af67356e2f9a24e06af3533f915bc535e585d740214caec47e3b257b1f76bb0",
+      "name": "two chunks of 1 MiB and a short one",
+      "seed": 4,
+      "size": 2097169
+    }
+  ],
+  "pieces": {
+    "offsets": [
+      0,
+      65536,
+      131072
+    ],
+    "piece": 65536,
+    "size": 150000
+  },
+  "refused": [
+    {
+      "manifest": "0000000000000000000000",
+      "name": "too short"
+    },
+    {
+      "manifest": "000000000000000000000000",
+      "name": "chunk size 0"
+    },
+    {
+      "manifest": "000000000000000001001000",
+      "name": "chunk size above 1 MiB"
+    },
+    {
+      "manifest": "010000000000000000040000",
+      "name": "one hash missing"
+    },
+    {
+      "manifest": "0000000000000000000400000000000000000000000000000000000000000000000000000000000000000000",
+      "name": "one hash too many"
+    },
+    {
+      "manifest": "01000000000000000004000000000000000000000000000000000000000000000000000000000000000000",
+      "name": "a partial hash"
+    }
+  ]
+}

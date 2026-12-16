@@ -169,6 +169,7 @@ impl Sim {
     }
 
     fn send(&mut self, from: WorkerId, to: WorkerId, mut msg: BlobMessage) {
+        let mut corrupt = false;
         if !self.healed {
             if self.is_cut(from) || self.is_cut(to) || self.rng.chance(self.p.loss) {
                 return;
@@ -180,7 +181,7 @@ impl Sim {
             {
                 let i = self.rng.range(0, bytes.len() as u64 - 1) as usize;
                 bytes[i] ^= 0x40;
-                self.corrupted += 1;
+                corrupt = true;
             }
         }
         let copies = if !self.healed && self.rng.chance(self.p.duplicate) {
@@ -188,6 +189,10 @@ impl Sim {
         } else {
             1
         };
+        // Each copy of a corrupted item that arrives is refused once.
+        if corrupt {
+            self.corrupted += copies;
+        }
         for _ in 0..copies {
             let delay = if !self.healed && self.rng.chance(self.p.slow_share) {
                 self.rng.range(self.p.delay.0, self.p.slow)
@@ -465,9 +470,12 @@ fn replicas_converge_despite_loss_cuts_and_corruption() {
         slowest = slowest.max(o.finished_at);
     }
     assert!(corrupted > 0, "the corrupting replica never corrupted");
-    // Every corrupted chunk that arrived was refused (and the reads above
-    // match); some were lost on the way.
-    assert!(corrupt_events > 0 && corrupt_events <= corrupted);
+    // Every corrupted copy that arrived was refused at most once (and the
+    // reads above match); some were lost on the way.
+    assert!(
+        corrupt_events > 0 && corrupt_events <= corrupted,
+        "corrupted {corrupted}, refused {corrupt_events}"
+    );
     println!("corrupted {corrupted}, refused {corrupt_events}, slowest {slowest} ms");
 }
 

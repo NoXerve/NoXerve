@@ -22,6 +22,7 @@
 //! | [`Frame::Release`] | gives back references to a callable that the receiver lent |
 //! | [`Frame::State`] | replicates declared state between workers of one service |
 //! | [`Frame::Lease`] | runs a declared lease between workers of one service |
+//! | [`Frame::Blob`] | pins, fetches and sends the blobs of a declared `blob` object between workers of one service |
 //! | [`Frame::LocalLease`] | a local client asks about a lease the worker lends |
 //! | [`Frame::LocalLeaseReply`] | the answer to a [`Frame::LocalLease`] |
 //! | [`Frame::LocalLeaseEvent`] | news of a lent lease, for a client that watches it |
@@ -82,6 +83,8 @@ pub enum Frame {
     State(StateFrame),
     /// A message of one declared lease.
     Lease(LeaseFrame),
+    /// A message of one declared `blob` object.
+    Blob(BlobFrame),
     /// A local client's request about a lease the worker lends.
     LocalLease(LocalLease),
     /// The answer to a [`LocalLease`].
@@ -366,6 +369,36 @@ pub enum StateMessage {
         id: u64,
         /// The entry, tombstones included, if the replica has one.
         entry: Option<MapEntry>,
+    },
+    /// `map` watch: "serve my watch `id` of the keys that start with
+    /// `prefix`; this is the digest of my copy of them". Opens a watch,
+    /// resumes one on another replica, and repeated, keeps it served and
+    /// repairs what was lost. Answered with [`StateMessage::WatchBatch`].
+    WatchOpen {
+        /// The watch, among the sender's watches.
+        id: u64,
+        /// The keys watched: those that start with it.
+        #[serde(with = "plain_bytes")]
+        prefix: Vec<u8>,
+        /// The digest of the watcher's copy of those keys.
+        #[serde(with = "plain_bytes")]
+        digest: Vec<u8>,
+    },
+    /// `map` watch: entries for the watch `id`, tombstones included.
+    WatchBatch {
+        /// The watch.
+        id: u64,
+        /// The entries.
+        entries: Vec<MapEntry>,
+        /// Whether it answers a [`StateMessage::WatchOpen`]: once it is
+        /// merged, the watcher holds everything the sender held of the
+        /// keys watched when it answered.
+        synced: bool,
+    },
+    /// `map` watch: "stop serving my watch `id`".
+    WatchClose {
+        /// The watch.
+        id: u64,
     },
     /// `register`: a request from an operation to a replica.
     RegisterRequest {
@@ -701,6 +734,93 @@ pub enum LeasePeer {
         /// The former holder's token.
         token: LeaseToken,
     },
+}
+
+/// A message of the declared `blob` object `name`, between workers of one
+/// service (protocol.md, section 9.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct BlobFrame {
+    /// The object's name, `[state.<name>]`.
+    pub name: String,
+    /// The message.
+    pub message: BlobMessage,
+}
+
+/// The messages of a `blob` object (protocol.md, sections 7.7 and 9.5).
+/// Hashes and blob ids are 32-byte byte strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum BlobMessage {
+    /// From a holder to a replica: "keep this blob for me". Answered with
+    /// [`BlobMessage::Pinned`].
+    Pin {
+        /// The blob id.
+        #[serde(with = "plain_bytes")]
+        blob: Vec<u8>,
+        /// The blob's manifest, if the sender has it and it is small.
+        #[serde(default, with = "opt_bytes", skip_serializing_if = "Option::is_none")]
+        manifest: Option<Vec<u8>>,
+        /// Whoever references the blob.
+        #[serde(with = "plain_bytes")]
+        holder: Vec<u8>,
+        /// The members to pull the blob from.
+        sources: Vec<WorkerId>,
+    },
+    /// From a holder to a replica: "I no longer need this blob". Answered
+    /// with [`BlobMessage::Unpinned`].
+    Unpin {
+        /// The blob id.
+        #[serde(with = "plain_bytes")]
+        blob: Vec<u8>,
+        /// The holder.
+        #[serde(with = "plain_bytes")]
+        holder: Vec<u8>,
+    },
+    /// The answer to a [`BlobMessage::Pin`].
+    Pinned {
+        /// The blob id.
+        #[serde(with = "plain_bytes")]
+        blob: Vec<u8>,
+        /// The holder.
+        #[serde(with = "plain_bytes")]
+        holder: Vec<u8>,
+    },
+    /// The answer to a [`BlobMessage::Unpin`].
+    Unpinned {
+        /// The blob id.
+        #[serde(with = "plain_bytes")]
+        blob: Vec<u8>,
+        /// The holder.
+        #[serde(with = "plain_bytes")]
+        holder: Vec<u8>,
+    },
+    /// "Send me the item stored under this hash": a manifest under its
+    /// blob id, or a chunk under its own hash. Answered with
+    /// [`BlobMessage::Item`] pieces or [`BlobMessage::Missing`].
+    Get {
+        /// The hash.
+        #[serde(with = "plain_bytes")]
+        hash: Vec<u8>,
+        /// How long the asker waits for the first piece, in milliseconds.
+        deadline_ms: u64,
+    },
+    /// One piece of an item: bytes `offset .. offset + data.len()` of the
+    /// `size` bytes stored under `hash`.
+    Item {
+        /// The hash.
+        #[serde(with = "plain_bytes")]
+        hash: Vec<u8>,
+        /// Where the piece starts.
+        offset: u64,
+        /// The whole item's size.
+        size: u64,
+        /// The piece's bytes.
+        #[serde(with = "plain_bytes")]
+        data: Vec<u8>,
+    },
+    /// "I do not have this item, or cannot send it now."
+    Missing(#[serde(with = "plain_bytes")] Vec<u8>),
 }
 
 /// A local client's request about the lease `name`, which the receiving
@@ -1074,7 +1194,7 @@ pub(crate) fn member_meta(
 }
 
 /// `Vec<u8>` as a CBOR byte string.
-mod plain_bytes {
+pub(crate) mod plain_bytes {
     use serde::de::{Deserializer, Error, SeqAccess, Visitor};
     use serde::ser::Serializer;
 
@@ -1246,6 +1366,32 @@ mod tests {
                 }],
                 digest: vec![0; 16],
             },
+        }));
+        round_trip(Frame::State(StateFrame {
+            name: "visitors".into(),
+            message: StateMessage::WatchOpen {
+                id: 4,
+                prefix: b"room/".to_vec(),
+                digest: vec![0; 16],
+            },
+        }));
+        round_trip(Frame::State(StateFrame {
+            name: "visitors".into(),
+            message: StateMessage::WatchBatch {
+                id: 4,
+                entries: vec![MapEntry {
+                    key: b"room/1".to_vec(),
+                    physical: 1,
+                    logical: 0,
+                    writer: 3,
+                    value: Some(vec![1]),
+                }],
+                synced: true,
+            },
+        }));
+        round_trip(Frame::State(StateFrame {
+            name: "visitors".into(),
+            message: StateMessage::WatchClose { id: 4 },
         }));
         round_trip(Frame::State(StateFrame {
             name: "config".into(),
@@ -1471,6 +1617,117 @@ mod tests {
         for (frame, expected) in cases {
             assert_eq!(encode(&frame).unwrap().as_ref(), cbor(expected).as_slice());
             round_trip(frame);
+        }
+    }
+
+    #[test]
+    fn blob_frames_have_the_documented_form() {
+        use ciborium::Value as Cbor;
+        // protocol.md, section 9.5.
+        let bytes = |b: &[u8]| Cbor::Bytes(b.to_vec());
+        let text = |t: &str| Cbor::Text(t.into());
+        let kind = |kind: &str, value: Cbor| Cbor::Map(vec![(text(kind), value)]);
+        let fields = |fields: Vec<(&str, Cbor)>| {
+            Cbor::Map(fields.into_iter().map(|(k, v)| (text(k), v)).collect())
+        };
+        let frame = |message: Cbor| {
+            kind(
+                "blob",
+                fields(vec![("name", text("files")), ("message", message)]),
+            )
+        };
+        let cbor = |v: Cbor| {
+            let mut out = Vec::new();
+            ciborium::into_writer(&v, &mut out).unwrap();
+            out
+        };
+        let id = vec![0xb; 32];
+        let cases = [
+            (
+                BlobMessage::Pin {
+                    blob: id.clone(),
+                    manifest: Some(vec![1, 2]),
+                    holder: b"h".to_vec(),
+                    sources: vec![3, 4],
+                },
+                kind(
+                    "pin",
+                    fields(vec![
+                        ("blob", bytes(&id)),
+                        ("manifest", bytes(&[1, 2])),
+                        ("holder", bytes(b"h")),
+                        ("sources", Cbor::Array(vec![3.into(), 4.into()])),
+                    ]),
+                ),
+            ),
+            (
+                BlobMessage::Pin {
+                    blob: id.clone(),
+                    manifest: None,
+                    holder: vec![],
+                    sources: vec![],
+                },
+                kind(
+                    "pin",
+                    fields(vec![
+                        ("blob", bytes(&id)),
+                        ("holder", bytes(&[])),
+                        ("sources", Cbor::Array(vec![])),
+                    ]),
+                ),
+            ),
+            (
+                BlobMessage::Unpinned {
+                    blob: id.clone(),
+                    holder: b"h".to_vec(),
+                },
+                kind(
+                    "unpinned",
+                    fields(vec![("blob", bytes(&id)), ("holder", bytes(b"h"))]),
+                ),
+            ),
+            (
+                BlobMessage::Get {
+                    hash: id.clone(),
+                    deadline_ms: 2000,
+                },
+                kind(
+                    "get",
+                    fields(vec![("hash", bytes(&id)), ("deadline-ms", 2000.into())]),
+                ),
+            ),
+            (
+                BlobMessage::Item {
+                    hash: id.clone(),
+                    offset: 65536,
+                    size: 70000,
+                    data: vec![7; 3],
+                },
+                kind(
+                    "item",
+                    fields(vec![
+                        ("hash", bytes(&id)),
+                        ("offset", 65536.into()),
+                        ("size", 70000.into()),
+                        ("data", bytes(&[7; 3])),
+                    ]),
+                ),
+            ),
+            (
+                BlobMessage::Missing(id.clone()),
+                kind("missing", bytes(&id)),
+            ),
+        ];
+        for (message, expected) in cases {
+            let f = Frame::Blob(BlobFrame {
+                name: "files".into(),
+                message,
+            });
+            assert_eq!(
+                encode(&f).unwrap().as_ref(),
+                cbor(frame(expected)).as_slice()
+            );
+            round_trip(f);
         }
     }
 

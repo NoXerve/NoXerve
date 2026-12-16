@@ -668,15 +668,17 @@ A manifest with a `chunk_size` outside the range, or another number of hashes, M
 | `unpin` | blob id, holder | `unpinned` |
 | `pinned` | blob id, holder | none |
 | `unpinned` | blob id, holder | none |
-| `get` | hash | `item` if the replica stores an item under the hash, else `missing` |
-| `item` | hash, bytes | none |
+| `get` | hash, deadline | the item as `item` pieces if the replica stores an item under the hash and can start sending it before the deadline, else `missing` |
+| `item` | hash, offset, size, bytes: one piece of the item | none |
 | `missing` | hash | none |
 
 A holder is an opaque byte string, naming whatever references the blob; sources is a list of members, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a holder resends them until it gets the answer.
 
 **Pins.** A replica keeps, per blob, its set of holders and its sources. A blob with at least one holder is **pinned**. A replica fetches the manifest of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last holder unpins a blob, the replica notes the time. After a grace period with no holder, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
 
-**Fetching.** A replica asks for an item with `get`, from one source at a time, and SHOULD limit its requests in flight, in all and per source. A request unanswered within a timeout counts as a failure of the source; the item MAY then be asked of another source. A replica SHOULD back off from a source after a failure, doubling the back-off with every failure in a row, and SHOULD prefer sources it has not yet asked for the item, then those with fewer failures in a row. After `missing`, or an item that fails its check, it SHOULD NOT ask that source for that item again for a while. A replica answers `get` from what it stores, whether or not it pins the blob.
+**Fetching.** A replica asks for an item with `get`, from one source at a time, and SHOULD limit its requests in flight, in all and per source. A request unanswered within a timeout, counted from the request or from the last piece of the answer that arrived, counts as a failure of the source; the item MAY then be asked of another source. A replica SHOULD back off from a source after a failure, doubling the back-off with every failure in a row, and SHOULD prefer sources it has not yet asked for the item, then those with fewer failures in a row. After `missing`, or an item that fails its check, it SHOULD NOT ask that source for that item again for a while. A replica answers `get` from what it stores, whether or not it pins the blob. Before it sends an item, it SHOULD check it against its hash, and it MUST NOT send one that fails: it drops it, answers `missing` and fetches the item again if a blob it pins uses it.
+
+**Pieces.** An item is sent as `item` messages of at most 65536 bytes each, in order and on one link: the first has offset 0, each next one starts where the one before ended, and every one carries the item's whole `size`. A receiver takes the pieces of an item only from the source it asked for it, and only up to a size of 16 MiB; it puts them together, checks the whole item as above, and drops the pieces of an item that does not continue where it left off. The deadline of a `get` is the time the asker waits for the first piece: a source MUST NOT start sending an item after it.
 
 The reference implementation uses a timeout of 2 s, back-offs from 250 ms to 30 s, 5 s before asking a source again for an item, 16 requests in flight and 4 per source, and a grace period of 10 minutes.
 
@@ -743,8 +745,9 @@ written as 64 lowercase hexadecimal digits. The tar stream is fixed by section 8
 | `service.component` | string | `"service.wasm"` | a relative path of normal components only (no `..`, `.`, root) |
 | `interfaces.exports` | array of strings | `[]` | interface names, not in `noxerve:platform/` |
 | `interfaces.imports` | array of strings | `[]` | interface names, not in `noxerve:platform/` |
-| `state.<name>.kind` | string | REQUIRED in each `state.<name>` | `counter`, `set`, `map`, `register`, `lock` or `queue`; `<name>` is not empty and uses `a`-`z`, `0`-`9`, `-` |
-| `state.<name>.key` | string | none | |
+| `state.<name>.kind` | string | REQUIRED in each `state.<name>` | `counter`, `set`, `map`, `register`, `blob`, `lock` or `queue`; `<name>` is not empty and uses `a`-`z`, `0`-`9`, `-` |
+| `state.<name>.key` | string | none | not with `blob` |
+| `state.<name>.replicas` | unsigned 32-bit integer | `workers.replicas` | only with `blob`; at least 1 |
 | `needs.features` | array of strings | `[]` | |
 | `needs.at-least` | table of unsigned integers | `{}` | |
 | `storage.data.size-mb`, `storage.cache.size-mb` | unsigned 32-bit integer | no space | at least 1 |
@@ -801,6 +804,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
 | `state` | `name`, `message` (section 9.5) | workers of the same group |
 | `lease` | `name`, `message` (section 9.5) | workers of the same group |
+| `blob` | `name`, `message` (section 9.5) | workers of the same group |
 | `local-lease` | `id`, `name`, `op` (section 9.5.1) | a local client, to the worker it is connected to |
 | `local-lease-reply` | `id`, `result` (section 9.5.1) | the worker, answering a `local-lease` |
 | `local-lease-event` | `id`, `name`, `event` (section 9.5.1) | the worker, to a local client that watches a lease |
@@ -821,7 +825,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `credential` | byte string, optional | what the sender presents for admission (section 9.7); absent means empty |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 
-On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state` and `lease` frames from a peer that is not a member, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
+On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `lease` and `blob` frames from a peer that is not a member, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -965,6 +969,9 @@ k = min([workers] replicas, number of members in the view)
 | `{"map-repair": {...}}` | `delta`: entries in the buckets that differ; `digest`: the answerer's digest | `map-delta` with what the answerer lacks, or nothing |
 | `{"map-get": {...}}` | `id`, `key` | `map-got` |
 | `{"map-got": {...}}` | `id`, `entry`: the entry, tombstones included, or null | none |
+| `{"watch-open": {...}}` | `id`: the watch, among the sender's; `prefix` (bytes); `digest`: the digest of the watcher's copy of the keys under `prefix` | `watch-batch` with `synced` true |
+| `{"watch-batch": {...}}` | `id`; `entries`; `synced`: a boolean | none |
+| `{"watch-close": {...}}` | `id` | none |
 | `{"register-request": {...}}` | `key`, `request` | `register-reply`, or nothing (below) |
 | `{"register-reply": {...}}` | `key`, `reply` | none |
 
@@ -979,6 +986,10 @@ BLAKE3-derive-key("noxerve 2026 map entry",
 ```
 
 A worker applies a write to its own copy and sends the delta to the other workers of the key's replica set. Every worker keeps a copy of each declared map; a worker outside a key's replica set reads the key with `map-get` from the replica set, merges the first answer, and falls back to its own copy if none comes within a second. Every 2 seconds, each worker sends the digest of each map to one member chosen at random, so that every copy converges, also after lost deltas and when workers join.
+
+**Map watches.** A watch is identified by the watcher's worker id and its `id`. A worker that receives `watch-open` serves the watch: it answers with the entries of its copy of the map whose keys start with `prefix`, in every bucket where the digest of those entries (computed as above, over them alone) differs from `digest`, with `synced` true. Then, until the watch is closed or expires, whenever an entry under `prefix` strictly changes its copy (a write, a `map-delta`, `map-repair` or `map-got` it merges), it sends that entry to the watcher in a `watch-batch` with `synced` false. A worker MAY drop a watch whose `watch-open` it has not received for 10 seconds. The watcher merges every entry it receives into its own copy, as a replica does, and reports to its program only the entries that changed that copy: a value as a put, a tombstone over a value as a removal. It sends `watch-open` with its digest every second to the worker that serves it, and moves to another when that worker leaves the view or has not answered for 3 seconds.
+
+The watcher's worker chooses the serving worker by placing `prefix` as a key of the map: itself if it is one of the `k` workers placed first, else the first of those it has not left for not answering, else the first such member of the whole ranking. A **cursor** is the CBOR map of `name`, `prefix` and `entries`, the watcher's copy, in the form of entries above; any worker serves it, by its digest.
 
 **Register.** Each key is a register (ABD, section 7 and [replication.md](replication.md#register-leaderless-quorum)) kept by its replica set, with majority quorums. `request` and `reply` carry the messages of the register's state machines:
 
@@ -1038,6 +1049,33 @@ Answers go back over the link the request came in on. A member ignores a `reques
 **Clocks and timing.** Readings are microseconds of a monotonic clock since the worker started; the boot is a random 64-bit number drawn at every start. The reference implementation uses a lease of 2 s, a margin of 200 ms and a step of a tenth of the lease unless the program sets them; renewals every third of a lease, a new attempt half a lease after a failed one, and unanswered requests sent again every twentieth of a lease. Every member of a group MUST run a lease with the same `lease`, `margin`, `step` and `k`.
 
 A `holder` frame lets the others know who holds the lease; a member believes it for one lease period after it arrives. It plays no part in safety.
+
+**Blob.** A declared `blob` object `name` (section 7.7) is carried by `blob` frames: `{"blob": {"name": name, "message": message}}`, between members of the group. A blob's replica set is
+
+```text
+replicas = place(salt, view, service_id || "/state/" || name, blob_id, k)
+k = min(state.<name>.replicas, or else [workers] replicas, number of members in the view)
+```
+
+| `message` | Fields | Answer |
+|---|---|---|
+| `{"pin": {...}}` | `blob`: the blob id; `manifest`: the manifest's bytes, absent if the sender leaves it out; `holder`: bytes; `sources`: an array of worker ids | `pinned` |
+| `{"unpin": {...}}` | `blob`, `holder` | `unpinned` |
+| `{"pinned": {...}}` | `blob`, `holder` | none |
+| `{"unpinned": {...}}` | `blob`, `holder` | none |
+| `{"get": {...}}` | `hash`; `deadline-ms`: how long the asker waits for the first piece | `item` pieces, or `missing` |
+| `{"item": {...}}` | `hash`; `offset`, `size`: unsigned integers; `data`: the piece's bytes | none |
+| `{"missing": hash}` | | none |
+
+Blob ids and hashes are 32-byte byte strings; a message with another length is ignored. Answers go back over the link the request came in on.
+
+1. A writer stores every chunk and the manifest, then pins the blob for its holder on itself and on every member of the replica set, with `sources` the replica set and itself. It SHOULD include the manifest when it is at most 256 KiB; a replica fetches a manifest left out with `get`, under the blob id.
+2. A worker that pins a blob for a holder keeps the pin on the current replica set: it sends `pin` to each member of the set that has not answered `pinned` since the view last changed, every second in the reference implementation. When the holder unpins, it sends `unpin` to every member it sent the pin to, until each answers `unpinned`.
+3. A worker with a data directory MUST store a blob's holders before it answers `pinned` or `unpinned`, and every item it stores, and reads them back when it starts.
+4. A worker SHOULD send `item` pieces only when no other frame waits to go out on the link, so that a large item does not hold up calls and other messages. The reference implementation queues the pieces of items apart from other frames and sends one piece at a time between them; it answers `missing` rather than queue more than 32 MiB of pieces on one link, and on a relayed link (section 9.8) it holds pieces back while its direct link to the first relay has more than 256 KiB queued.
+5. A worker adds the members of each blob's current replica set to the blob's sources. A worker that reads a blob it does not hold pins it on itself for the length of the read, with the first `k + 2` workers of the same ranking as sources, and keeps what it fetched for the grace period after.
+
+The reference implementation asks with a deadline of 2 s, uses the timings of section 7.7, and keeps 16 requests in flight, 4 per source.
 
 **Values.** The value of a map entry or a register is the CBOR encoding of a stored value: a map of `data` (bytes: the NoxDataType data of section 5.1) and `callables` (an array of `[owner, local-id]` pairs, absent when empty). In a register, null stands for a removed value.
 
@@ -1267,10 +1305,11 @@ The threat model is the one in [security.md](security.md): nodes and workers may
 | `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_site` results (section 6) |
 | `fencing.json` | stamp order, stamped writes, freshest reads, quorum validity (section 7) |
+| `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
 | `pkg.json` | a tiny package: inputs, tar stream hash, first header, digest; manifest acceptance (section 8) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
-The tests in `crates/*/tests/vectors.rs` and `crates/noxerve-replication/tests/fencing_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
+The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs` and `crates/noxerve-runtime/tests/blob_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
 
 ## 13. Open questions
 

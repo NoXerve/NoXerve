@@ -12,6 +12,18 @@
 //! background exchange of [`Digest`]s (anti-entropy) repairs whatever a
 //! replica missed.
 //!
+//! # Optimal deltas and the inflation filter
+//!
+//! The map's join-irreducible parts are single entries `{key ↦ entry}`:
+//! every map is the join of its entries, and none of them is the join of
+//! others. The optimal delta [`Map::delta`]`(a, b)` is the set of `a`'s
+//! entries that `b` does not already hold or beat: Δ(a, b) ⊔ b = a ⊔ b,
+//! and no smaller delta does that. [`Map::merge`] returns exactly the
+//! entries that strictly changed the map, so a duplicate delivery returns
+//! nothing, and only real changes are passed on (to watchers, for example).
+//! Entries are independent of each other, so a map delta may be merged
+//! into any state: it needs no base.
+//!
 //! # Tombstones
 //!
 //! [`MapReplica::remove`] keeps the key with a tombstone (an entry with no
@@ -110,6 +122,11 @@ impl Delta {
     /// The entries, tombstones included, ordered by key.
     pub fn entries(&self) -> impl Iterator<Item = (&[u8], &Entry)> {
         self.entries.iter().map(|(k, e)| (k.as_slice(), e))
+    }
+
+    /// The entry under `key`, if the delta holds one.
+    pub fn get(&self, key: &[u8]) -> Option<&Entry> {
+        self.entries.get(key)
     }
 
     /// Adds an entry, keeping the winner if the key is already present.
@@ -241,13 +258,49 @@ impl Map {
     }
 
     /// Merges a delta (or another map's [`to_delta`](Self::to_delta)).
-    /// Returns how many entries changed.
-    pub fn merge(&mut self, delta: &Delta) -> usize {
-        delta
+    /// Returns the entries that strictly changed the map: those it did not
+    /// hold and that beat what it held. That is the optimal delta of the
+    /// incoming entries over the map as it was, `Δ(delta, self)`; a delta
+    /// merged a second time returns nothing.
+    pub fn merge(&mut self, delta: &Delta) -> Delta {
+        Delta {
+            entries: delta
+                .entries
+                .iter()
+                .filter(|(k, e)| self.merge_entry(k, e))
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect(),
+        }
+    }
+
+    /// The optimal delta Δ(self, base): the entries of `self` that `base`
+    /// lacks, or holds with an entry they beat. Merged into `base`, it
+    /// gives `self ⊔ base`, and it is the smallest delta that does: each
+    /// of its entries is needed, and any delta `c` with `c ⊔ base = self ⊔
+    /// base` holds an entry at least as large under each of its keys.
+    pub fn delta(&self, base: &Map) -> Delta {
+        Delta {
+            entries: self
+                .entries
+                .iter()
+                .filter(|(k, e)| base.entries.get(*k).is_none_or(|b| e.beats(b)))
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect(),
+        }
+    }
+
+    /// The entries whose keys start with `prefix`, tombstones included, as
+    /// a map of their own: the projection a watch of that prefix holds.
+    pub fn project(&self, prefix: &[u8]) -> Map {
+        let mut m = Map::new();
+        for (k, e) in self
             .entries
-            .iter()
-            .filter(|(k, e)| self.merge_entry(k, e))
-            .count()
+            .range(prefix.to_vec()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+        {
+            m.merge_entry(k, e);
+        }
+        m
     }
 
     /// The whole map as a delta.
@@ -373,32 +426,43 @@ impl MapReplica {
         MapMessage::Digest(self.map.digest())
     }
 
-    fn merge(&mut self, delta: &Delta) {
+    /// Merges entries from elsewhere, and takes their times into the
+    /// clock. Returns the entries that strictly changed the map (see
+    /// [`Map::merge`]): what is worth passing on.
+    pub fn merge(&mut self, delta: &Delta) -> Delta {
         if let Some(t) = Map::max_time(&delta.entries) {
             self.clock.observe(t);
         }
-        self.map.merge(delta);
+        self.map.merge(delta)
     }
 
     /// Handles a message from a peer. Returns the reply to send back to that
     /// peer, if any.
     pub fn handle(&mut self, msg: MapMessage) -> Option<MapMessage> {
+        self.receive(msg).0
+    }
+
+    /// Handles a message from a peer, as [`handle`](Self::handle) does.
+    /// Also returns the entries that strictly changed the map; empty for a
+    /// message that brought nothing new.
+    pub fn receive(&mut self, msg: MapMessage) -> (Option<MapMessage>, Delta) {
         match msg {
-            MapMessage::Delta(delta) => {
-                self.merge(&delta);
-                None
-            }
+            MapMessage::Delta(delta) => (None, self.merge(&delta)),
             MapMessage::Digest(digest) => {
                 let mine = self.map.digest();
-                (mine != digest).then(|| MapMessage::Repair {
+                let reply = (mine != digest).then(|| MapMessage::Repair {
                     delta: self.map.delta_since(&digest),
                     digest: mine,
-                })
+                });
+                (reply, Delta::default())
             }
             MapMessage::Repair { delta, digest } => {
-                self.merge(&delta);
+                let changed = self.merge(&delta);
                 let back = self.map.delta_since(&digest);
-                (!back.is_empty()).then_some(MapMessage::Delta(back))
+                (
+                    (!back.is_empty()).then_some(MapMessage::Delta(back)),
+                    changed,
+                )
             }
         }
     }

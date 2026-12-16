@@ -252,6 +252,70 @@
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[state.rooms]\nkind = \"spreadsheet\"\n"
     },
     {
+      "name": "blob state",
+      "parsed": {
+        "capabilities": {
+          "admin": false,
+          "network": [],
+          "process": false
+        },
+        "interfaces": {
+          "exports": [],
+          "imports": []
+        },
+        "laws": {},
+        "limits": {
+          "memory-mb": 64
+        },
+        "needs": {
+          "at-least": {},
+          "features": []
+        },
+        "service": {
+          "component": "service.wasm",
+          "description": "",
+          "id": "org.example.x",
+          "name": "X",
+          "version": "1.0.0",
+          "world": "noxerve:platform/service-worker@0.1.0"
+        },
+        "state": {
+          "files": {
+            "key": null,
+            "kind": "blob",
+            "replicas": 3
+          },
+          "media": {
+            "key": null,
+            "kind": "blob"
+          }
+        },
+        "storage": {
+          "cache": null,
+          "data": null
+        },
+        "workers": {
+          "max": null,
+          "min": 1,
+          "placement": "distributed",
+          "replicas": 3
+        }
+      },
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[state]\nfiles = { kind = \"blob\", replicas = 3 }\nmedia = { kind = \"blob\" }\n"
+    },
+    {
+      "name": "replicas on a map",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[state.rooms]\nkind = \"map\"\nreplicas = 2\n"
+    },
+    {
+      "name": "zero blob replicas",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[state.files]\nkind = \"blob\"\nreplicas = 0\n"
+    },
+    {
+      "name": "placement key on a blob",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[state.files]\nkind = \"blob\"\nkey = \"room-id\"\n"
+    },
+    {
       "name": "storage size 0",
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[storage]\ndata = { size-mb = 0 }\n"
     },

@@ -17,6 +17,10 @@
 //!   with `timeout` at [`STATE_DEADLINE`]. A worker with a data directory
 //!   keeps each register replica's state there, written before every reply
 //!   that follows from a change.
+//!
+//! A worker also serves watches of its maps ([`crate::watch`]): after every
+//! change to its copy, it passes the entries that strictly changed it on
+//! to the watches whose prefix they fall under.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,10 +36,12 @@ use noxerve_replication::map::{BUCKETS, Delta, Digest, Entry, MapMessage, MapRep
 use noxerve_replication::register::{
     self, Operation, Outcome, RegisterReplica, Reply, Request, RequestId,
 };
+use noxerve_replication::watch::MapBatch;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::lease::hex;
 use crate::mesh::{Link, Mesh};
+use crate::watch::Watches;
 use crate::wire::{
     self, Failure, FailureKind, Frame, MapEntry, RegisterId, RegisterReply, RegisterRequest,
     RegisterTag, Slot, StateFrame, StateMessage, Stored,
@@ -72,6 +78,8 @@ pub(crate) struct Replicas {
     epoch: AtomicU64,
     /// Where register replicas keep their state, if anywhere.
     dir: OnceLock<PathBuf>,
+    /// The watches this worker serves and runs.
+    pub(crate) watches: Watches,
 }
 
 /// A register operation, as the runtime library runs it.
@@ -112,6 +120,7 @@ impl Replicas {
             next: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             dir: OnceLock::new(),
+            watches: Watches::default(),
         }
     }
 
@@ -154,6 +163,44 @@ impl Replicas {
     /// The kind of the object declared as `name`.
     pub(crate) fn kind(&self, name: &str) -> Option<StateKind> {
         self.kinds.get(name).copied()
+    }
+
+    /// Opens or refreshes the watch `id` of worker `from` over the keys of
+    /// the map `name` under `prefix`; returns the batch that answers the
+    /// watcher's `digest`. `None` if `name` is not a declared map.
+    pub(crate) fn watch_open(
+        &self,
+        from: WorkerId,
+        id: u64,
+        name: &str,
+        prefix: &[u8],
+        digest: &Digest,
+    ) -> Option<MapBatch> {
+        let maps = self.maps.lock().expect("maps lock");
+        let map = maps.get(name)?.map();
+        Some(self.watches.open(from, id, name, prefix, map, digest))
+    }
+
+    /// Passes `changed`, what strictly changed this worker's copy of the
+    /// map `name`, on to the watches it serves.
+    fn notify(&self, mesh: &Arc<Mesh>, name: &str, changed: &Delta) {
+        for (to, id, delta) in self.watches.changed(name, changed) {
+            if to == self.me {
+                self.watches.deliver(id, to, delta, false);
+            } else {
+                mesh.send_state(
+                    to,
+                    StateFrame {
+                        name: name.to_string(),
+                        message: StateMessage::WatchBatch {
+                            id,
+                            entries: to_entries(&delta),
+                            synced: false,
+                        },
+                    },
+                );
+            }
+        }
     }
 
     fn replica_set(&self, mesh: &Mesh, name: &str, key: &[u8]) -> Vec<WorkerId> {
@@ -212,6 +259,7 @@ impl Replicas {
                 let MapMessage::Delta(delta) = message else {
                     return Ok(());
                 };
+                self.notify(mesh, name, &delta);
                 let entries = to_entries(&delta);
                 for to in self.replica_set(mesh, name, &key) {
                     if to != self.me {
@@ -327,17 +375,24 @@ impl Replicas {
             self.reads.lock().expect("reads lock").remove(&id);
             if let Ok(Ok(entry)) = answer {
                 if let Some(entry) = entry {
-                    self.merge(name, &[entry]);
+                    self.merge(mesh, name, &[entry]);
                 }
                 return;
             }
         }
     }
 
-    fn merge(&self, name: &str, entries: &[MapEntry]) -> Option<MapMessage> {
-        let mut maps = self.maps.lock().expect("maps lock");
-        let replica = maps.get_mut(name)?;
-        replica.handle(MapMessage::Delta(from_entries(entries)))
+    /// Merges entries into this worker's copy of the map `name`, and
+    /// passes what changed it on to the watches it serves.
+    fn merge(&self, mesh: &Arc<Mesh>, name: &str, entries: &[MapEntry]) {
+        let changed = {
+            let mut maps = self.maps.lock().expect("maps lock");
+            let Some(replica) = maps.get_mut(name) else {
+                return;
+            };
+            replica.merge(&from_entries(entries))
+        };
+        self.notify(mesh, name, &changed);
     }
 
     /// Runs one register operation.
@@ -488,7 +543,7 @@ impl Replicas {
         };
         match message {
             StateMessage::MapDelta(entries) => {
-                self.merge(&name, &entries);
+                self.merge(mesh, &name, &entries);
             }
             StateMessage::MapDigest(digest) => {
                 let reply = {
@@ -504,18 +559,42 @@ impl Replicas {
                 }
             }
             StateMessage::MapRepair { delta, digest } => {
-                let reply = {
+                let (reply, changed) = {
                     let mut maps = self.maps.lock().expect("maps lock");
-                    maps.get_mut(&name).and_then(|m| {
-                        m.handle(MapMessage::Repair {
+                    match maps.get_mut(&name) {
+                        Some(m) => m.receive(MapMessage::Repair {
                             delta: from_entries(&delta),
                             digest: digest_from_bytes(&digest),
-                        })
-                    })
+                        }),
+                        None => return,
+                    }
                 };
+                self.notify(mesh, &name, &changed);
                 if let Some(MapMessage::Delta(delta)) = reply {
                     answer(StateMessage::MapDelta(to_entries(&delta)));
                 }
+            }
+            StateMessage::WatchOpen { id, prefix, digest } => {
+                if let Some(batch) =
+                    self.watch_open(link.worker, id, &name, &prefix, &digest_from_bytes(&digest))
+                {
+                    answer(StateMessage::WatchBatch {
+                        id,
+                        entries: to_entries(&batch.delta),
+                        synced: true,
+                    });
+                }
+            }
+            StateMessage::WatchBatch {
+                id,
+                entries,
+                synced,
+            } => {
+                self.watches
+                    .deliver(id, link.worker, from_entries(&entries), synced);
+            }
+            StateMessage::WatchClose { id } => {
+                self.watches.close(link.worker, id);
             }
             StateMessage::MapGet { id, key } => {
                 let entry = {
@@ -613,11 +692,11 @@ fn entry_to_wire(key: &[u8], e: &Entry) -> MapEntry {
     }
 }
 
-fn to_entries(delta: &Delta) -> Vec<MapEntry> {
+pub(crate) fn to_entries(delta: &Delta) -> Vec<MapEntry> {
     delta.entries().map(|(k, e)| entry_to_wire(k, e)).collect()
 }
 
-fn from_entries(entries: &[MapEntry]) -> Delta {
+pub(crate) fn from_entries(entries: &[MapEntry]) -> Delta {
     let mut delta = Delta::default();
     for e in entries {
         delta.insert(
@@ -637,7 +716,7 @@ fn from_entries(entries: &[MapEntry]) -> Delta {
     delta
 }
 
-fn digest_to_bytes(d: &Digest) -> Vec<u8> {
+pub(crate) fn digest_to_bytes(d: &Digest) -> Vec<u8> {
     d.buckets().iter().flat_map(|b| b.to_be_bytes()).collect()
 }
 

@@ -78,6 +78,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use wasmtime::component::Component;
 
+use crate::blob::{Blob, BlobOptions, BlobRt};
 use crate::callables::{CallableRef, Handle, Route};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::lease::{Lease, LeaseOptions, LeaseRt};
@@ -85,6 +86,7 @@ use crate::lend::Lending;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
+use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, Frame, Join, RefusedReason, Stored};
 
 /// Facts about a worker for people and programs, such as its name. The
@@ -553,6 +555,7 @@ pub struct WorkerBuilder {
     loads: LoadConfig,
     state: BTreeMap<String, StateKind>,
     leases: BTreeMap<String, LeaseOptions>,
+    blobs: BTreeMap<String, BlobOptions>,
     lend: Vec<String>,
     data_dir: Option<PathBuf>,
     admit: Option<Admit>,
@@ -685,6 +688,19 @@ impl WorkerBuilder {
         self
     }
 
+    /// Declares the state object `name` as a `blob`, with the default
+    /// [`BlobOptions`]. See [`crate::blob`].
+    pub fn blob(self, name: impl Into<String>) -> Self {
+        self.blob_with(name, BlobOptions::default())
+    }
+
+    /// Declares the state object `name` as a `blob`. Every worker of the
+    /// service must declare it with the same options.
+    pub fn blob_with(mut self, name: impl Into<String>, options: BlobOptions) -> Self {
+        self.blobs.insert(name.into(), options);
+        self
+    }
+
     /// Lets the clients on this worker's node hold the declared lease
     /// `name` through this worker, over a Unix socket it listens on (see
     /// [`crate::lend`]). The worker contends for the lease on behalf of one
@@ -703,8 +719,9 @@ impl WorkerBuilder {
     /// Keeps the worker's durable state under `path`, created if needed:
     /// each lease voter's state, and the state of each register replica it
     /// holds, written before every reply that follows from a change, so
-    /// that both survive a restart. Without it, the worker does not vote
-    /// on leases (see [`crate::lease`]), and its register replicas live in
+    /// that both survive a restart, and the chunks and pins of its blobs.
+    /// Without it, the worker does not vote on leases (see
+    /// [`crate::lease`]), and its register replicas and blobs live in
     /// memory only. Give each worker a directory of its own, and keep it
     /// with the worker's peer key: it belongs to the worker id.
     pub fn data_dir(mut self, path: impl Into<PathBuf>) -> Self {
@@ -763,7 +780,21 @@ impl WorkerBuilder {
             self.service = m.service.id.clone();
             self.digest = w.digest.clone();
             self.replicas = m.workers.replicas as usize;
-            self.state = m.state.iter().map(|(n, s)| (n.clone(), s.kind)).collect();
+            self.state = m
+                .state
+                .iter()
+                .filter(|(_, s)| s.kind != StateKind::Blob)
+                .map(|(n, s)| (n.clone(), s.kind))
+                .collect();
+            for (name, s) in &m.state {
+                if s.kind == StateKind::Blob {
+                    let mut options = BlobOptions::default();
+                    if let Some(r) = s.replicas {
+                        options = options.replicas(r as usize);
+                    }
+                    self.blobs.insert(name.clone(), options);
+                }
+            }
             if m.workers.placement == noxerve_pkg::Placement::PerNode && self.node.is_none() {
                 return Err(WorkerError::Invalid(format!(
                     "{} runs one worker per node; name the node with WorkerBuilder::node",
@@ -796,6 +827,16 @@ impl WorkerBuilder {
             options
                 .check()
                 .map_err(|e| WorkerError::Invalid(format!("lease {name}: {e}")))?;
+        }
+        for (name, options) in &self.blobs {
+            if self.state.contains_key(name) || self.leases.contains_key(name) {
+                return Err(WorkerError::Invalid(format!(
+                    "{name} is declared as a blob and as another object"
+                )));
+            }
+            options
+                .check()
+                .map_err(|e| WorkerError::Invalid(format!("blob {name}: {e}")))?;
         }
         let key = match (self.key.take(), &self.key_file) {
             (Some(key), _) => key,
@@ -849,6 +890,12 @@ impl WorkerBuilder {
             leases.insert(name, Arc::new(rt));
         }
 
+        let mut blobs = BTreeMap::new();
+        for (name, options) in std::mem::take(&mut self.blobs) {
+            let rt = BlobRt::new(&name, options, me, self.data_dir.as_deref())?;
+            blobs.insert(name, Arc::new(rt));
+        }
+
         let lending = self
             .lend
             .iter()
@@ -872,6 +919,7 @@ impl WorkerBuilder {
             loads: self.loads,
             state: self.state.clone(),
             leases,
+            blobs,
             lending,
             credential: self.credential.clone(),
             detail: self.detail.clone(),
@@ -1125,6 +1173,7 @@ impl Worker {
             loads: LoadConfig::default(),
             state: BTreeMap::new(),
             leases: BTreeMap::new(),
+            blobs: BTreeMap::new(),
             lend: Vec::new(),
             data_dir: None,
             admit: None,
@@ -1416,6 +1465,17 @@ impl Worker {
         }
     }
 
+    /// Opens the declared `blob` object `name`.
+    pub fn blob(&self, name: &str) -> Result<Blob, Failure> {
+        match self.mesh().blobs.get(name) {
+            Some(rt) => Ok(Blob::new(self.mesh().clone(), rt.clone())),
+            None => Err(Failure::new(
+                FailureKind::NotFound,
+                format!("no blob {name} is declared"),
+            )),
+        }
+    }
+
     fn open(&self, name: &str, kind: StateKind) -> Result<Store, Failure> {
         match self.mesh().state.kind(name) {
             Some(k) if k == kind => Ok(Store {
@@ -1596,6 +1656,35 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Watches the keys of a `map` that start with `prefix` (all of them,
+    /// with an empty prefix): a stream of their changes, from the start or
+    /// from where `from`, a [`Cursor`] of an earlier watch, left off.
+    ///
+    /// The watch is a read-only copy of those keys, kept on this worker and
+    /// served by a replica that the runtime library picks and moves when it
+    /// is gone. Delivery is at least once and applied idempotently: a
+    /// batch holds only what changed the copy, so a change is never
+    /// reported twice, a removal comes as [`Change::Removed`], and a
+    /// value overwritten before it was delivered may never be seen. The
+    /// cursor never goes back; the values it reports may be overwritten or
+    /// removed. A `register` cannot be watched yet: it fails with
+    /// `invalid`, and so does a cursor of another map or prefix.
+    ///
+    /// [`Change::Removed`]: crate::watch::Change::Removed
+    pub fn watch(&self, prefix: &[u8], from: Option<Cursor>) -> Result<Watch, Failure> {
+        let mesh = self.worker.mesh();
+        if mesh.state.kind(&self.name) != Some(StateKind::Map) {
+            return Err(Failure::new(
+                FailureKind::Invalid,
+                format!("[state.{}] is not a map; only a map is watched", self.name),
+            ));
+        }
+        let view = crate::watch::view_of(&self.name, prefix, from)?;
+        Ok(Watch::start(mesh, &self.name, view))
+    }
+}
+
 /// What [`Store::compare_and_set`] did.
 #[derive(Debug)]
 pub enum Swap {
@@ -1608,7 +1697,7 @@ pub enum Swap {
 
 /// A stored value as a reply: callables come back by name, and are invoked
 /// through their owner.
-fn reply_of(stored: Stored) -> Result<Reply, Failure> {
+pub(crate) fn reply_of(stored: Stored) -> Result<Reply, Failure> {
     let handles: Vec<Handle> = stored
         .callables
         .iter()
