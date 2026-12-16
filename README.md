@@ -8,7 +8,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** Placement, replication, NoxDataType, packages and links (QUIC with mutual TLS, Unix sockets) work and are tested. The NoXerve runtime hosts a WebAssembly worker in wasmtime, and services are written with the Rust SDK. Membership and routing calls between workers are next. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** Placement, membership, replication (`map` and `register`), NoxDataType, packages and links (QUIC with mutual TLS, Unix sockets) work and are tested. The NoXerve runtime hosts a WebAssembly worker in wasmtime, and services are written with the Rust SDK. Wiring them together, so calls route between workers, is next. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What it is
 
@@ -42,7 +42,8 @@ Each node is a host. Each worker on it is one process: the worker on top of its 
 wit/noxerve.wit           the service ⇄ runtime contract (WIT)
 crates/
   noxerve-placement       rendezvous placement, views, node profiles and needs
-  noxerve-replication     stamps (fencing tokens) and quorum checks
+  noxerve-membership      leaderless gossip membership (SWIM with Lifeguard), sans-IO
+  noxerve-replication     the coordination ladder: map (CRDT), register (ABD), stamps and quorums
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
   noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets

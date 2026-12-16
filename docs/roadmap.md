@@ -33,7 +33,8 @@ Next is networking between workers, starting with the workers on one node.
 ## M2: many nodes
 
 - [x] QUIC link driver with mutual TLS 1.3, and a Unix-socket link driver (`noxerve-net`)
-- [ ] Gossip membership (SWIM style): probing, suspicion, join through any peer with an admission credential, versioned views
+- [x] Gossip membership (SWIM style, `noxerve-membership`): probing, suspicion with Lifeguard timeouts, join through any peer, views with epoch and digest; simulated at 1,000 members
+- [ ] Membership wired to links, with admission credentials
 - [ ] Placement wired to node profiles and service needs
 - [ ] Placement modes: `[workers] placement = "distributed"` (default) or `"per-host"`; clients choose the node of a per-host service (this node, a named node, or by key)
 - [ ] The `noxerve:platform/process` interface, granted with `[capabilities].process`

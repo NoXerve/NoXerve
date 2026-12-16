@@ -2,7 +2,7 @@
 
 | Document | What it covers |
 |---|---|
-| [architecture.md](architecture.md) | Nodes (hosts) and workers, one process per worker, the WIT boundary, per-host services, kernel mode, NoxSystem, spawning workers, how a call travels |
+| [architecture.md](architecture.md) | Nodes (hosts) and workers, one process per worker, the WIT boundary, per-host services, kernel mode, booting a node and service managers, spawning workers, how a call travels |
 | [concepts.md](concepts.md) | Every term: node, worker, peer ID, user, service, interface, activity, session, peer call, state, NoxDataType, view |
 | [zero-center.md](zero-center.md) | No special node; the coordination ladder; what physics allows; static stability and fencing |
 | [placement.md](placement.md) | Computed placement, gossip membership, node profiles, needs, weights and sites |
@@ -10,7 +10,7 @@
 | [primitives.md](primitives.md) | How the workers of a service cooperate. Primitives NoXerve provides: call, stream, event, peer call, group and broadcast, shared state, lock and queue, computed choice, spawn. Patterns composed from them: pool, room |
 | [platform.md](platform.md) | What the runtime needs from a node, link drivers, how NoXerve ships |
 | [datatype.md](datatype.md) | Callable values across nodes and languages |
-| [updates.md](updates.md) | Availability goal, updates without downtime (majority cutover), NoxSystem updating itself, the rules services follow |
+| [updates.md](updates.md) | Availability goal, updates without downtime (majority cutover), the service manager updating itself, the rules services follow |
 | [packages.md](packages.md) | The `.nox` format, `manifest.toml`, planned declarative install |
 | [sdk.md](sdk.md) | The Rust SDK: writing a service with `noxerve::service!`, callables, state, storage, logging, and how it helps with the service rules |
 | [security.md](security.md) | Link security, sandboxing, capabilities, threat model |

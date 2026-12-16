@@ -55,13 +55,13 @@ See [replication.md](replication.md) for the state kinds and the checks the code
 
 Some limits are not design choices:
 
-- **Strong agreement needs a reachable majority.** Locks, compare-and-set and linearizable registers (levels 3 and 4) need a majority of their replicas. This follows from FLP (Fischer, Lynch and Paterson, 1985) and CAP (Brewer 2000; Gilbert and Lynch 2002). During a partition, the minority side cannot take a lock. It can still do levels 1 and 2: compute placement and read and write `map` entries, which merge when the partition heals.
+- **Strong agreement needs a reachable majority.** Locks, compare-and-set and linearizable registers (rungs 3 and 4) need a majority of their replicas. This follows from FLP (Fischer, Lynch and Paterson, 1985) and CAP (Brewer 2000; Gilbert and Lynch 2002). During a partition, the minority side cannot take a lock. It can still use rungs 1 and 2: compute placement and read and write `map` entries, which merge when the partition heals.
 - **Strong agreement needs at least three voters.** With two voters, neither can tell a dead peer from a broken link, so neither can safely decide alone. A deployment that wants locks or registers should have three or more workers that hold replicated state, on different nodes.
 - **Consensus cannot guarantee progress in every schedule** (FLP). NoXerve keeps safety always and uses timeouts and randomized retries for progress, as every practical protocol does.
 
 ## Membership without a coordinator
 
-Membership is planned as **SWIM-style gossip** (Das, Gupta and Motivala, 2002):
+Membership is **SWIM-style gossip** (Das, Gupta and Motivala, 2002), with Lifeguard's suspicion timeouts. The sans-IO state machine is built in `noxerve-membership`; wiring it to links is planned:
 
 - Each worker probes a few random peers at a time. If a peer does not answer, it asks a few others to probe it indirectly.
 - A peer that still does not answer becomes **suspected**. Suspicion and confirmation are piggybacked on ordinary gossip messages. A suspected worker that is alive refutes the suspicion with a higher incarnation number.
@@ -89,8 +89,8 @@ The node's own operating system kernel handles interrupts, schedules threads and
 | Computed placement, with node profiles, needs, weights and sites | built: [`noxerve-placement`](../crates/noxerve-placement/src/lib.rs) |
 | Quorum checks (`2w > n`, `r + w > n`) and stamp fencing | built: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | State kinds declared in the manifest | built: parsed and checked by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) |
-| Gossip membership | planned (milestone 2) |
-| `map` and `register` replication | planned (milestone 2) |
+| Gossip membership | built, not yet wired to links: [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs), simulated at 1,000 members |
+| `map` (CRDT) and `register` (ABD) replication | built, not yet wired between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | `counter`, `set`, `lock`, `queue` | planned (later) |
 
 References: SWIM (2002), CRDTs (Shapiro et al., 2011), ABD (1995), EPaxos (2013), CASPaxos (2018), fencing tokens as described by Kleppmann (2016), static stability as described in the AWS Builders' Library.

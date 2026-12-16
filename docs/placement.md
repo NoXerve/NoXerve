@@ -16,7 +16,7 @@ Every message that depends on placement will carry the sender's view, so two wor
 
 Views are produced by gossip membership (section 3), not by the placement crate. Members are workers: each worker process takes part in membership under its own peer ID, so member ids have the type `WorkerId`.
 
-The prototype had no explicit view. Each worker kept its own list of peers, so "every worker computes the same answer" held only while those lists happened to match. Making the view explicit is the main correction this rewrite makes to the original idea.
+The view is explicit on purpose: "every worker computes the same answer" holds only when every worker computes from the same member list, so the list is a value with an epoch and a digest, never an implicit local list of peers.
 
 ## 2. Placement: who is responsible for a key
 
@@ -30,34 +30,22 @@ let owners = place(&salt, &view, b"task", b"13100", 4);   // e.g. [4, 3, 8, 6]
 - **No duplicates.** The `k` members are always distinct.
 - **Minimal movement.** When a member joins or leaves, only the keys it wins or loses move. Everything else stays put. This is tested in `removing_a_worker_only_moves_its_keys`.
 - **Domains.** `domain` separates unrelated uses (which nodes run a service, which workers handle a task, replica sets) so they do not all land on the same members.
-- **Salt.** The deployment seed is turned into a 32-byte salt. It replaces the prototype's 4096-byte "static global random seed". Different deployments place differently; the salt is not a secret worth protecting.
+- **Salt.** The deployment seed is turned into a 32-byte salt. Different deployments place differently; the salt is not a secret worth protecting.
 
 Placement is used at two levels:
 
-1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). Each chosen node starts a worker process for the service (through NoxSystem, planned).
+1. **Which nodes run a service's workers**: `place_on` over the nodes' profiles, filtered by the service's `[needs]` (section 4). Each chosen node starts a worker process for the service (through the node's init service, planned).
 2. **Which workers of a service handle a key**: `place` over the service's workers. Services reach this through `node.place` in [the WIT](../wit/noxerve.wit).
 
 This is the default placement mode, `distributed`. A per-host service (planned, `[workers] placement = "per-host"`) skips step 1's ranking: it runs one worker on every node that meets its `[needs]`, and a client picks the node (this one, a named one, or by key over the nodes). A service can also spawn extra workers from its own code (planned), and placement then chooses nodes that meet its `[needs]`. See [architecture.md](architecture.md#distributed-core-local-edges).
 
-### Why not the prototype's Global Deterministic Random?
+### Why rendezvous hashing
 
-GDR seeded the ACORN generator with the task id and drew `k` numbers from `1..N`:
-
-```text
-random(seed=13100, begin=1, end=10, length=4) = [4, 3, 8, 6]
-```
-
-The idea, placement computed locally from a shared seed, was sound and is kept. The draw had three problems:
-
-1. Changing `N` remapped almost every task, which is what consistent hashing was invented to avoid (1997).
-2. It could return the same worker twice.
-3. It addressed workers by index in `1..N`, so ids had to be dense.
-
-Rendezvous hashing has none of these problems. Published relatives of GDR: RUSH (2004), CRUSH (Ceph, 2006), jump consistent hash (2014), which literally seeds a generator with the key.
+Placement must stay put when membership changes, never pick the same member twice, and work with any member ids. Rendezvous hashing does all three: a join or leave moves only the keys that member wins or loses, the `k` winners are distinct by construction, and ids are only hashed, never used as indices.
 
 ### Failure handling
 
-If the first member for a key does not answer, a caller tries the next one in the list. In the 2020 example, if worker 6 fails, the others ask 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
+If the first member for a key does not answer, a caller tries the next one in the list. For example, if the list is `[4, 3, 8, 6]` and worker 6 fails, callers use 4, 3 and 8 and report 6 as unreachable. These reports feed membership as suspicions (section 3); they do not change placement directly, because a slow worker is not necessarily a dead one.
 
 ## 3. Agreement without a coordinator
 
