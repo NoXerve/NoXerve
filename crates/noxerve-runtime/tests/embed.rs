@@ -247,9 +247,13 @@ async fn native_workers_pair_call_lend_share_and_leave() {
         )
         .await
         .unwrap();
+    // Each put sends a delta of its own, and deltas arrive when they do
+    // (replication.md, map): B holding "k" says nothing of "greeter",
+    // written after it, so B waits for both.
     let notes = b.map("notes").unwrap();
-    until("b reads the note", async || {
+    until("b reads the note and the greeter", async || {
         notes.get(b"k").await.unwrap().map(|r| r.value) == Some(note.clone())
+            && notes.get(b"greeter").await.unwrap().is_some()
     })
     .await;
     let kept = notes
