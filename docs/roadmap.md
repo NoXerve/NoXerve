@@ -83,8 +83,8 @@ A program embeds the runtime library to become a worker of a service, or a clien
 
 - [x] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [primitives.md](primitives.md#lease-and-queue), and a sink fence for effects (sans-IO; wiring with routing)
 - [x] State kind `log`: one append-only log per writer, folded by readers in an order-independent way (sans-IO; wiring with routing)
-- [ ] `log` compaction: a snapshot plus a compaction point per writer
-- [ ] State kind `blob`: large immutable objects addressed by hash
+- [x] `log` compaction: entries below a cut, chosen by the lease holder from every replica's acks, folded into a snapshot; writers refuse to append below the cut (sans-IO; wiring with routing)
+- [x] State kind `blob`: large immutable objects addressed by hash, pulled in checked 1 MiB chunks from several sources, kept while pinned (sans-IO; wiring with routing)
 - [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
 - [ ] Access labels on records, checked against the caller's credential on every read
 - [ ] Change subscriptions on declared state, delivered as events

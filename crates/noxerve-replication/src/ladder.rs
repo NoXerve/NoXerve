@@ -55,6 +55,8 @@ pub enum StateKind {
     /// One append-only log per writer, folded in one order
     /// ([`crate::log`]).
     Log,
+    /// Large immutable objects addressed by hash ([`crate::blob`]).
+    Blob,
     /// Increments that are never lost.
     Counter,
     /// Adds and removes that both survive merging.
@@ -67,11 +69,12 @@ pub enum StateKind {
 
 impl StateKind {
     /// Every kind.
-    pub const ALL: [StateKind; 8] = [
+    pub const ALL: [StateKind; 9] = [
         StateKind::Map,
         StateKind::Register,
         StateKind::Lease,
         StateKind::Log,
+        StateKind::Blob,
         StateKind::Counter,
         StateKind::Set,
         StateKind::Lock,
@@ -81,9 +84,11 @@ impl StateKind {
     /// The rung this kind uses: the weakest that is correct for it.
     pub fn rung(self) -> Rung {
         match self {
-            StateKind::Map | StateKind::Log | StateKind::Counter | StateKind::Set => {
-                Rung::CoordinationFree
-            }
+            StateKind::Map
+            | StateKind::Log
+            | StateKind::Blob
+            | StateKind::Counter
+            | StateKind::Set => Rung::CoordinationFree,
             StateKind::Register | StateKind::Lease => Rung::LeaderlessQuorum,
             StateKind::Lock | StateKind::Queue => Rung::LeaderlessConsensus,
         }
@@ -93,7 +98,11 @@ impl StateKind {
     pub fn is_built(self) -> bool {
         matches!(
             self,
-            StateKind::Map | StateKind::Register | StateKind::Lease | StateKind::Log
+            StateKind::Map
+                | StateKind::Register
+                | StateKind::Lease
+                | StateKind::Log
+                | StateKind::Blob
         )
     }
 
@@ -104,6 +113,7 @@ impl StateKind {
             StateKind::Register => "register",
             StateKind::Lease => "lease",
             StateKind::Log => "log",
+            StateKind::Blob => "blob",
             StateKind::Counter => "counter",
             StateKind::Set => "set",
             StateKind::Lock => "lock",
@@ -131,6 +141,9 @@ mod tests {
         assert!(StateKind::Lease.is_built() && StateKind::Log.is_built());
         assert_eq!(StateKind::from_name("lease"), Some(StateKind::Lease));
         assert_eq!(StateKind::from_name("log"), Some(StateKind::Log));
+        assert_eq!(StateKind::from_name("blob"), Some(StateKind::Blob));
+        assert_eq!(StateKind::Blob.rung(), Rung::CoordinationFree);
+        assert!(StateKind::Blob.is_built());
         assert!(!StateKind::Map.rung().needs_majority());
         assert!(StateKind::Register.rung().needs_majority());
         for k in StateKind::ALL {

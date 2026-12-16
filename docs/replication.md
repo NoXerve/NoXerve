@@ -97,7 +97,104 @@ A `log` is one append-only log per writer. A worker appends only to its own log,
 
 **Failures.** Like a `map`, a `log` keeps working with one live replica and on every side of a partition: `f = n − 1`. Nothing is ever lost to a conflict, because no two writers write the same entry.
 
-**Truncation.** Every entry is kept. Compaction (a snapshot plus a compaction point per writer) is planned; see [Planned](#planned).
+### Compaction
+
+Code: `Compactor`, `Cut` and `Snapshot` in [`log`](../crates/noxerve-replication/src/log.rs).
+
+A log's entries are folded into a **snapshot** below a **cut**, then dropped. The cut is a position in the fold order, a key (time, writer, sequence): the snapshot holds exactly the entries whose key is at most the cut's. The snapshot's state is an opaque byte string made by a fold function that the service supplies: starting from the empty string, it takes each entry in fold order. A snapshot is that state plus the cut. A replica's state is its snapshot followed by its entries above the cut, and it equals the fold of the whole log as if nothing had been dropped, because no entry can ever join the log at or below the cut.
+
+**Who chooses the cut.** The holder of the log's lease (a `lease` object), under its fencing token. Compaction is the one operation on a log that needs every replica of the set to answer. Appends never wait for it; while a replica is unreachable, the log is not compacted and keeps growing.
+
+**A safe cut.** The holder asks every replica for an **ack**: its high-water marks, the last sequence number it appended itself, and its clock's latest time, its **floor**. Every entry the replica appends later has a time above its floor. With an ack from every replica, the holder takes, per writer, `A`: the smallest of the acked marks. Every replica holds that writer's entries `1..=A`. Each writer then bounds the cut:
+
+- a replica whose own appends were all within `A` when it acked: by its floor;
+- any other writer: by the time of its entry `A`, since its entries above `A` have larger times. While `A` is 0, there is no cut.
+
+The cut is the smallest bound. Every entry at or below it, whether appended already or later, is held by every replica: an entry appended after its writer's ack lies above that writer's floor, and an entry above `A` lies above entry `A`. Marks from a majority would not be enough: a writer outside the majority may already have appended an entry below the cut that nobody else has seen.
+
+**Applying the cut.** The holder compacts its own log and sends the cut, with the per-writer marks of the snapshot and the BLAKE3 hash of its state, to the other replicas. Each folds the same entries, checks the hash, and drops them. A replica that lacks some of those entries, or gets another hash, asks for the snapshot instead (`Fetch`) and receives it with the entries after it (`Install`). A replica ignores a query or a cut under a token older than the newest it has seen, so a former holder cannot move the cut once its successor has acted. Cuts only move forward.
+
+**Writers refuse to append below the cut.** A replica refuses every entry at or below its cut that the snapshot does not hold. When a replica learns a cut, its clock takes in the cut's time, so its next append lands above the cut; an append that would still land at or below it is refused with `BelowCut`. A writer's clock must survive a restart along with its log.
+
+**Catching up.** A replica behind the cut (one that lacks entries the snapshot holds, such as a new replica) catches up with the snapshot plus the entries after it: a replica answers a digest that is behind its cut with `Install` instead of `Repair`. A digest names the sender's cut, and a `Repair` carries the answerer's cut when the asker's is older, so a replica that missed the holder's `Cut` compacts during anti-entropy.
+
+```mermaid
+sequenceDiagram
+    participant H as Lease holder (a replica)
+    participant R2 as Replica 2
+    participant R3 as Replica 3
+    H->>R2: Query(token)
+    H->>R3: Query(token)
+    R2-->>H: Ack(marks, appended, floor)
+    R3-->>H: Ack(marks, appended, floor)
+    Note over H: with its own ack: the cut is the smallest bound
+    Note over H: folds the entries at or below the cut
+    H->>R2: Cut(token, key, marks, hash)
+    H->>R3: Cut(token, key, marks, hash)
+    Note over R2: folds the same entries, checks the hash, drops them
+    R3-->>H: Fetch(digest), if it lacks entries
+    H-->>R3: Install(snapshot, entries after it)
+```
+
+Compaction messages (`LogMessage`), from the holder to the replicas and back, or between any two replicas:
+
+| Message | Carries | Answer |
+|---|---|---|
+| `Query` | the holder's token | `Ack`, unless a newer token was seen |
+| `Ack` | token, marks, last own sequence number, floor | none |
+| `Cut` | token, key, per-writer marks, snapshot hash | `Fetch` if the replica cannot compact, else none |
+| `Fetch` | the asker's digest | `Install` |
+| `Install` | the snapshot, and the entries above the asker's marks | none |
+
+**How compaction is tested.** Unit tests cover each rule above: a cut held back by an entry not yet everywhere, a cut bounded by a writer whose entries are not yet everywhere, a writer with a slow clock appending above the cut, catching up from a snapshot, a corrupt snapshot, a replica whose fold disagrees, and fencing by token. A property test (proptest, 256 cases) runs 2 to 4 replicas, and one replica outside the set that never appends and only syncs, through up to 200 random steps: appends; deliveries reordered, lost and duplicated; anti-entropy; compaction rounds over that lossy network by changing holders under growing tokens; and rounds whose queries and acks get through at once. After every step, every replica's state must equal the fold of the full, never compacted log up to that replica's marks. At the end, after anti-entropy, every replica, including the one outside the set, which catches up from a snapshot, must hold the fold of every entry appended. An integration test drives compaction from a real `lease` that moves from one holder to another.
+
+## `blob`: coordination-free
+
+Code: [`blob`](../crates/noxerve-replication/src/blob.rs).
+
+A `blob` holds large immutable objects: files, images, archives. A blob never changes, so replicas never disagree about its contents; they only differ in which parts of it they hold.
+
+**Addressing.** A blob is cut into chunks of 1 MiB; a writer may choose a smaller size, and the last chunk may be shorter. Its **manifest** lists the blob's size, the chunk size and the BLAKE3 hash of every chunk. The blob's id is the BLAKE3 hash of the manifest, derived with the context `noxerve 2026 blob manifest`. A replica checks a manifest against the id, and every chunk against the manifest, before it stores them, so it never stores a byte it has not checked. Fixed-size chunks keep this simple: a chunk's offset follows from its index, and the manifest costs 32 bytes per MiB.
+
+**Replicas.** Placement picks the blob's replica set on its id, and the set is passed to the store as the blob's **sources**. Each replica runs a `BlobStore` over a `Storage`, which keeps manifests and chunks by hash (`MemoryStorage` keeps them in memory). For every item it knows whether it has it, wants it or is fetching it.
+
+**Pulling.** A replica asks for each missing item (`Get`) from one source at a time, with a limit on requests in flight, in all and per source. It prefers sources it has not yet asked for that item, then those with the fewest failures in a row, then the least busy. A request unanswered within a timeout counts as a failure and goes to another source; a source that failed waits out a back-off that doubles with each failure in a row. A source that answers `Missing`, or sends bytes that do not match the hash, is not asked for that item again for a while. A corrupt item is dropped and reported. Every replica serves the items it holds, so replicas that finished early relieve the writer.
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant R as Replica
+    participant S as Other replica
+    Note over W: put: cuts the blob, stores and pins it
+    W->>R: Pin(id, holder, sources)
+    R-->>W: Pinned
+    R->>W: Get(id)
+    W-->>R: Item(manifest)
+    Note over R: checks the manifest against the id
+    R->>W: Get(chunk 0)
+    R->>S: Get(chunk 1)
+    W-->>R: Item(chunk 0)
+    S-->>R: Missing(chunk 1)
+    R->>W: Get(chunk 1)
+    W-->>R: Item(chunk 1)
+    Note over R: checks each chunk against the manifest
+```
+
+**Pins and garbage collection.** A replica keeps a blob while a **holder** pins it. A holder is whatever references the blob, named by opaque bytes. It pins the blob on every replica of the set (`Pin`, confirmed with `Pinned`) and unpins it there when it drops the reference (`Unpin`, confirmed with `Unpinned`), resending until each replica confirms; both are idempotent. Once no holder pins a blob, the replica removes it after a grace period, with every chunk that no remaining blob uses: blobs with equal chunks share them. A pinned blob, and every chunk it uses, is never removed, and pinning a blob again within the grace period keeps it.
+
+**Failures.** A blob stays readable while one replica that holds it is reachable: `f = n − 1`. Writing needs only the writer's own store; the other replicas pull in the background.
+
+Messages (`BlobMessage`):
+
+| Message | Carries | Answer |
+|---|---|---|
+| `Pin` | blob id, manifest if known, holder, sources | `Pinned` |
+| `Unpin` | blob id, holder | `Unpinned` |
+| `Get` | a hash: a blob id for its manifest, or a chunk's hash | `Item`, or `Missing` |
+| `Item` | hash, bytes | none |
+| `Missing` | hash | none |
+
+**How `blob` is tested.** Unit tests cover manifests (round trip, malformed ones, a manifest that does not match the id), 1 MiB chunks, corrupt chunks, missing and silent sources, and the grace period. A property test (proptest, 256 cases) runs random puts, pins, unpins, waits and collections over six blobs that share chunks, against a model: a pinned blob is never collected and stays readable, a blob nobody has pinned for the grace period is collected, and nothing stays stored that no kept blob uses. A deterministic simulation (40 seeded runs, 3 or 5 replicas, 8 blobs of up to 12 chunks of 4 KiB, every second one sharing the chunks of the one before) writes blobs and pins them on every replica, half of the pins without the manifest. For 20 s it loses 15% of messages, duplicates 3%, delays them 1 to 20 ms or, for 3% of them, up to 400 ms, cuts replicas off for 0.2 to 3 s, and one replica corrupts 30% of the chunks it serves. After the network heals, every replica must hold every blob byte for byte. Then holders unpin half the blobs; after the grace period exactly those are gone, and the chunks they shared with the others are not. Garbage is collected throughout, and every collection is checked to remove nothing a pinned blob uses.
 
 ## `register`: leaderless quorum
 
