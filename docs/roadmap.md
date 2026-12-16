@@ -81,6 +81,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] `cargo nox pack` checks compatibility with the previous version (WIT and state declarations)
 - [ ] Chaos tests for services on the deterministic network simulator
 - [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
+- [x] Protocol checks (`noxerve-check`): a Stateright model of the real lease voters and candidates under message faults, crashes and clock drift, and a seeded simulation bus over the lease and `register` with a linearizability check and a liveness phase; on every change and in a nightly sweep (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, scopes, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
 ## M5: data and native programs
