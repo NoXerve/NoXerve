@@ -467,7 +467,7 @@ Section 9.5 defines the messages that read and write replicas.
 
 ### 7.5 Leases (version 0, provisional)
 
-This section and the next are provisional. They fix the fields of the messages and the rules for handling them, but not their encoding, which section 9 will define. They may change before version 1, and no test vectors cover them yet.
+This section and the next are provisional. They fix the fields of the messages and the rules for handling them. Section 9.5 gives the encoding of the lease messages between workers; the log's encoding is not defined yet. They may change before version 1, and no test vectors cover them yet.
 
 A **lease** is held by a majority of a fixed set of `n` **voters**; `q = floor(n / 2) + 1`. The members that may hold it are **candidates**. A lease has four parameters, in the unit of the clocks below: `lease`, `margin`, `step` and `renew_every`, with `0 < margin < lease` and `0 < renew_every < lease - margin`.
 
@@ -669,6 +669,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `reply` | `id`, `result` (section 9.3) | the side that received a `call` or `invoke` |
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
 | `state` | `name`, `message` (section 9.5) | workers of the same group |
+| `lease` | `name`, `message` (section 9.5) | workers of the same group |
 
 **Hello.** Each side sends a hello as its first frame, without waiting for the other's.
 
@@ -681,7 +682,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `credential` | byte string, optional | what the sender presents for admission (section 9.7); absent means empty |
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 
-On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership` and `state` frames from a peer that is not a member, and MUST refuse invocations by name from it (section 9.4). Calls and invocations of exported callables are accepted from any admitted peer.
+On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **member** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state` and `lease` frames from a peer that is not a member, and MUST refuse invocations by name from it (section 9.4). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -700,7 +701,7 @@ Each worker runs one membership state machine (`noxerve-membership`, described i
 
 - The member identifier is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
 - The member address is the worker's listen address in the text form of section 4.1, as the listener reports it (with a port of 0 resolved).
-- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), and one entry `detail.<key>` for each entry of the worker's detail. A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update.
+- The member metadata is a map of text to text: `service` (the service id), `digest` (the package digest), `addrs` (the worker's other addresses, separated by spaces, when it has any), one entry `detail.<key>` for each entry of the worker's detail, and one entry `lease.<name>` for each lease whose voter set the worker is pinned to, with the worker ids of the set in decimal, separated by spaces (section 9.5). A worker that announces new addresses or a new detail sets new metadata, which membership spreads with a new incarnation; the others report it as an update.
 
 The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it.
 
@@ -845,6 +846,40 @@ A worker applies a write to its own copy and sends the delta to the other worker
 
 The client's epoch is the larger of its view's epoch and the largest epoch it was fenced with. An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds.
 
+**Lease.** A declared lease (section 7.5) named `name` is carried by `lease` frames: `{"lease": {"name": name, "message": message}}`, between members of the group. Every member runs a voter, and a candidate while its program contends for the lease.
+
+| `message` | Fields | Sent by | Answer |
+|---|---|---|---|
+| `{"request": {...}}` | `voters`: the candidate's voter set, an array of worker ids in ascending order; `request` | a candidate, to each voter of its set | `reply` or `voters` |
+| `{"reply": reply}` | a voter's reply | a voter | none |
+| `{"voters": [id, ...]}` | the voter set the voter is pinned to | a voter whose pin differs from the request's set | none |
+| `{"peer": {...}}` | `voters`; `message` | a candidate, to another | none |
+| `{"holder": {...}}` | `token`; `holding`: a boolean | the holder, to every other member, when it acquires, renews or stops | none |
+
+The messages of section 7.5 are encoded as follows. A token is a map of `epoch` and `sequence`; a round is a map of `boot` and `seq`.
+
+| Message | Encoding |
+|---|---|
+| request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"renew": {round, token, version}}`, `{"release": {round, token, successor}}`, with `successor` absent when there is none |
+| reply | `{"pre-vote": {round, refusal, highest}}`, with `refusal` absent when the voter would grant; `{"granted": {round, token}}`; `{"released": {round}}`; `{"refused": {round, refusal, highest}}` |
+| refusal | `"restarting"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `{"reserved": {"successor": id}}`, `"stale"`, `"superseded"` |
+| peer message | `{"back": {rank, version}}`, `{"take-over": {token}}` |
+
+Answers go back over the link the request came in on. A member ignores a `request` whose `voters` does not contain it.
+
+**Voter set.** The voters of a lease are the first `k` members of its succession order (section 7.5) in the view of the member that chooses them, sorted. `k` is a parameter of the lease; by default it is `min(5, n)` for a view of `n` members, minus one if that is even. The set is **pinned**: it does not follow later views.
+
+1. A voter that has not pinned a set pins the request's `voters` when it first grants, and stores the pin with its durable state, before the reply leaves.
+2. A voter pinned to a set answers a request that names another set with `voters` and its own set, and changes nothing.
+3. A candidate uses, in this order: the set its own voter is pinned to; a set that another member advertises in its metadata (section 9.2), the one most members advertise if they differ; or, if it contends and knows none, a set it chooses from its view. It chooses only once its view holds the members listed in the `admitted` frame it joined with, and at least `k` members when `k` is set. It SHOULD take a set a voter answers with.
+4. Every member advertises the set its voter is pinned to.
+
+**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage and store a change before the reply that follows from it leaves. A member that cannot store state MUST answer every request as a voter that is restarting: with a `pre-vote` reply or a `refused` reply whose refusal is `restarting` and whose `highest` is `(0, 0)`. A member that starts with stored state takes a new boot and starts its quiet period (section 7.5, voter rule 1).
+
+**Clocks and timing.** Readings are microseconds of a monotonic clock since the worker started; the boot is a random 64-bit number drawn at every start. The reference implementation uses a lease of 2 s, a margin of 200 ms and a step of a tenth of the lease unless the program sets them; renewals every third of a lease, a new attempt half a lease after a failed one, and unanswered requests sent again every twentieth of a lease. Every member of a group MUST run a lease with the same `lease`, `margin`, `step` and `k`.
+
+A `holder` frame lets the others know who holds the lease; a member believes it for one lease period after it arrives. It plays no part in safety.
+
 **Values.** The value of a map entry or a register is the CBOR encoding of a stored value: a map of `data` (bytes: the NoxDataType data of section 5.1) and `callables` (an array of `[owner, local-id]` pairs, absent when empty). In a register, null stands for a removed value.
 
 ### 9.6 The shared-memory link (to be specified)
@@ -965,6 +1000,9 @@ The points below describe what the code does today where its behaviour looks acc
 25. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 26. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
 27. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
+28. **Choosing a lease's voter set.** Two members that choose a voter set at the same time from views that give different sets could each gather a majority of their own set (section 9.5). Members that see the same view choose the same set; a member that joins later learns the pinned set from the metadata.
+29. **Moving a lease's voter set.** A pinned set never changes, so a lease whose voters have mostly left the group can no longer be granted.
+30. **Lease parameters.** Nothing checks that the members of a group run a lease with the same parameters.
 
 ## 14. References
 

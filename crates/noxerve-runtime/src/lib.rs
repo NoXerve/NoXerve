@@ -15,6 +15,7 @@
 //! * [`client`]: the side of a program that calls workers without being
 //!   one;
 //! * [`host`]: the wasmtime engine that hosts components;
+//! * [`lease`]: declared leases, fenced and held by a majority of voters;
 //! * [`packages`]: a content-addressed store of `.nox` packages, for hosts
 //!   that install packages;
 //! * [`wire`]: the frames on a link (version 0, provisional);
@@ -59,6 +60,7 @@
 mod callables;
 pub mod client;
 pub mod host;
+pub mod lease;
 mod mesh;
 pub mod packages;
 mod replicas;
@@ -68,6 +70,9 @@ pub mod wire;
 pub mod worker;
 
 pub use callables::CallableRef;
+pub use lease::{
+    Lease, LeaseError, LeaseEvent, LeaseOptions, Refusal, SinkFence, SinkRefusal, Token,
+};
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{

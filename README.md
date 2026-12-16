@@ -8,7 +8,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) and the runtime library work and are tested on Linux, macOS and Windows: placement, gossip membership, admission and joining, calls routed by key, callables lent across processes, replicated `map` and `register` state, fenced leases held by a majority of voters with their state stored on disk, `.nox` packages, and links over QUIC with mutual TLS and Unix sockets. A program embeds the library as a native worker or to host a WebAssembly component. Calls between different services, kernel mode and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What it is
 
@@ -65,6 +65,21 @@ let worker = Worker::builder("org.example.echo")
     .await?;
 ```
 
+A lease lets one worker at a time act. Each grant carries a fencing token that only grows, which the worker sends with its effects:
+
+```rust
+let worker = Worker::builder("org.example.jobs")
+    .data_dir("jobs-data")                // where this worker's lease voter keeps its state
+    .lease("scheduler")
+    .start()
+    .await?;
+let lease = worker.lease("scheduler")?;
+lease.acquire().await?;                   // waits until this worker holds it
+while let Some(token) = lease.held() {    // `None` once its own deadline has passed
+    run_one_job(token).await?;
+}
+```
+
 See [docs/architecture.md](docs/architecture.md#the-runtime-library) for the whole API, and [`examples/`](examples) for complete programs.
 
 ## Repository layout
@@ -86,6 +101,7 @@ crates/
 examples/
   hello                   a hosted service written with the SDK
   pair                    a native worker; run it twice and the two pair
+  lease                   native workers that contend for a lease; kill the holder and another takes over
   host-wasm               a minimal host that runs one worker of a package
 docs/                     design documentation
 ```
@@ -146,6 +162,29 @@ error: quic://127.0.0.1:43100 refused the join (denied): wrong secret
 ```
 
 Each side decides admission on every link the other opens, so ada prints `admit` once for bob's join and once for his link to the group. After `quit`, a worker prints `left the group`, and the other reports `event: left`.
+
+### A lease between three processes
+
+`examples/lease` is a native worker that contends for the lease `leader` and prints when it holds or loses it, with the time of the system clock in milliseconds. `--data` is the worker's directory: its peer key and its lease voter's state. Start three, the second and third joining through the first:
+
+```sh
+cargo run -p noxerve-example-lease -- --data lease-ada --listen quic://127.0.0.1:43300
+cargo run -p noxerve-example-lease -- --data lease-bob --join quic://127.0.0.1:43300
+cargo run -p noxerve-example-lease -- --data lease-cy --join quic://127.0.0.1:43300
+```
+
+Once the three are in one view, they pin the voter set and one of them holds the lease. Here cy held it, was killed, and bob held it under a larger token 2.3 s later, once the voters' promises of 2 s had run out:
+
+```console
+cy: held 2.1 at 1797385635995
+cy: voters: [1329621771772575582, 4554591954190187823, 7855105872604505506]
+ada: holder 7855105872604505506 2.1 at 1797385635996
+bob: holder 7855105872604505506 2.1 at 1797385636006
+bob: held 2.2 at 1797385639761
+ada: holder 1329621771772575582 2.2 at 1797385639761
+```
+
+The end-to-end test in [`examples/lease/tests`](examples/lease/tests/lease.rs) does the same with `SIGKILL` (or `TerminateProcess` on Windows), and checks from the printed times that the new holder appears within the lease plus 3 s, with no overlap.
 
 ### Three hosts of a WebAssembly service
 

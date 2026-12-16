@@ -769,6 +769,16 @@ impl LeaseCandidate {
         }
     }
 
+    /// Whether the candidate is idle: not asking, holding or releasing.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.state, State::Idle { .. })
+    }
+
+    /// Whether an attempt (a pre-vote or grant round) is under way.
+    pub fn is_attempting(&self) -> bool {
+        matches!(self.state, State::PreVote { .. } | State::Grant { .. })
+    }
+
     /// The holder's current deadline, if it holds the lease.
     pub fn deadline(&self) -> Option<Instant> {
         match self.state {

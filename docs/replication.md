@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map` and `register` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)); carrying `log` and `lease` messages is planned.
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map`, `register` and `lease` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's durable state; carrying `log` messages is planned.
 
 ## Declaring state
 
@@ -24,7 +24,7 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | `map` | 2: coordination-free | each entry converges; last writer wins per key | `n − 1` (one live replica is enough) | built (replica state machine) |
 | `log` | 2: coordination-free | each writer's log converges; every replica folds the logs in the same order | `n − 1` | built (replica state machine) |
 | `register` | 3: leaderless quorum | linearizable reads and writes | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
-| `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines) |
+| `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
 | `set` | 2: coordination-free | converges (add and remove both kept correctly) | `n − 1` | planned |
 | `lock` | 4: leaderless consensus | mutual exclusion with fencing tokens | `⌊(n − 1) / 2⌋` | planned |
@@ -181,6 +181,52 @@ sequenceDiagram
 
 **Failures.** A lease can be granted and renewed while a majority of voters is up and reachable: `f = ⌊(n − 1) / 2⌋`. Without a majority, the holder stops at its deadline and nobody else is granted the lease. A holder that crashes loses the lease when its voters' promises expire.
 
+### Running a lease between workers
+
+Code: [`lease`](../crates/noxerve-runtime/src/lease.rs) in the runtime library.
+
+A program declares a lease with `Worker::builder(..).lease(name)`, or `lease_with(name, options)` to set the lease length, the margin, the step and the number of voters, and opens it with `worker.lease(name)`. Every worker of the service declares it with the same options. Each worker runs a voter, and a candidate while it contends. The runtime library carries their messages as `lease` frames ([protocol.md, section 9.5](protocol.md#95-replicated-state)) and drives their timers from a monotonic clock; every start of a worker has a new boot id.
+
+```rust
+let worker = Worker::builder("org.example.jobs")
+    .key_file("jobs.key")
+    .data_dir("jobs-data")          // where the voter keeps its durable state
+    .lease("scheduler")             // or .lease_with("scheduler", LeaseOptions::new().voters(5))
+    .start()
+    .await?;
+let lease = worker.lease("scheduler")?;
+let token = lease.acquire().await?;
+while let Some(token) = lease.held() {
+    run_one_job(token).await;       // every effect carries the token
+}
+```
+
+| The program calls | Does |
+|---|---|
+| `acquire()` | contends until this worker holds the lease and returns its token, or fails after a wait; the worker stays a contender, and asks again if it loses the lease, until it releases or hands it over |
+| `try_acquire()` | makes one attempt at once: the token, or the voters' most telling refusal |
+| `held()` | the token while this worker holds the lease; `None` once the holder's own deadline has passed |
+| `watch()` | a stream of `Held(token)`, `Lost(token)` and `Holder(worker, token)` |
+| `holder()` | the holder this worker knows of: itself, or the last worker that said it holds the lease, for one lease period |
+| `release()` | stops contending, stops acting and drops the lease, so the next contender need not wait for it to expire |
+| `handover(worker)` | stops acting and reserves the lease for `worker`, which takes it at once and contends from then on |
+
+`SinkFence` is exported next to them, for the programs that receive a holder's effects.
+
+**Ranks.** A candidate's rank is its position in `succession` over the live view, keyed by the lease's name. When the view changes, an idle candidate takes its new rank.
+
+**The voter set is pinned.** The voters are the first `k` workers of the succession order, with `k` from the options or, by default, `min(5, n)` made odd for a view of `n` workers. Once chosen, the set no longer follows the view. Views are local: two workers that see different views, for example the two sides of a partition, would compute voter sets whose majorities need not overlap, and each side could grant the lease. A pinned set keeps every grant within one set of voters, so any two majorities share a voter.
+
+- The first worker that contends and knows no pinned set chooses one from its view. It waits until its view holds the members its join answer listed, and at least `k` workers when the options set `k`.
+- Every request carries the candidate's voter set. A voter pins the set of the first grant it accepts and stores it with its durable state. It answers a request that names another set with its own, and the candidate uses that one.
+- Every worker advertises the set it is pinned to in its membership metadata (`lease.<name>`), so that a worker that joins later uses the pinned set instead of choosing one.
+
+A voter that fails or leaves still counts: the lease stays available while a majority of the pinned voters is up. The set is chosen safely when the workers that choose it at the same time see the same view; set `k` in the options so that it is chosen only once the group has formed.
+
+**Durable state.** With a data directory (`Worker::builder(..).data_dir(path)`), a voter keeps its `VoterDurable` (the newest token it voted for, its holder and the state version) and its pinned set in `leases/<name in hex>`. It writes a change to a temporary file, syncs it, renames it over the old file and syncs the directory, before its reply leaves. A worker that starts with stored state refuses every grant for one lease period, because it no longer knows what it promised; it still accepts renewals from the holder it last voted for. The state belongs to the worker id, so the data directory goes with the worker's peer key.
+
+A worker without a data directory does not vote: it answers every request as a voter that is restarting. A voter that started without its state and waited one lease period would keep mutual exclusion, since promises are never stored anyway. But it would have forgotten the newest token it granted, and after such restarts a majority could grant a token older than one granted before, which a sink fence then refuses. Fencing tokens must only grow, so a voter needs its stored state.
+
 ## Messages (provisional)
 
 These are the messages the state machines exchange today. They are provisional: the wire format and its versioning will be fixed by the protocol specification. The fields and rules of the `log` and `lease` messages are in [protocol.md, sections 7.5 and 7.6](protocol.md#75-leases-version-0-provisional).
@@ -260,11 +306,13 @@ Two rules are enforced: writes need a majority (`2w > n`), and reads overlap wri
 - **`map`:** property tests (proptest) check that merge is commutative, associative and idempotent; that the incremental digest equals one computed from scratch; that the delta for a peer's digest brings that peer up to the merged state; and that replicas converge after any mix of lost, duplicated and reordered deltas followed by anti-entropy.
 - **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
 - **`lease`:** unit tests for every rule above. A property test sends a voter random pre-votes, grants, renewals and releases, with restarts and waits in between, and checks that it never promises the lease to a member while its promise to another is live, never lowers its token or version, and changes nothing on a pre-vote. A deterministic simulation runs 3 or 5 voters and 2 or 4 candidates for 120 simulated seconds per run (60 seeded runs) with a lease of 1 s and a margin of 50 ms: 10% message loss, 3% duplication, per-link delays of 0.2 to 5 ms or, on 30% of links, 20 to 150 ms, 3% of messages delayed up to 400 ms, members and links cut off for 0.3 to 3 s, crashes about every 15 s per member with 1 ms to 3 s of downtime, clock rates within ±2% of real time that change at every restart, and holders that hand over or release at random. The checker works in real time, which no member can read: no two tenures may overlap, tokens must grow from tenure to tenure, and every moment a candidate says it holds the lease must fall in its tenure. The same simulation with a margin too small for the drift (0.5% against ±8%) finds overlaps.
+- **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; a release lets the next contender in sooner than an expiry; a handover reaches the named worker within milliseconds; a holder whose worker stops is replaced once the voters' promises run out. Workers restarted with their data directories keep their pinned set, refuse grants for one lease period, then grant a token newer than any before; workers without one refuse as restarting. `examples/lease` runs three processes, kills the holder, and checks from the times they print that a new holder appears within the lease plus 3 s, under a larger token, with no overlap.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers (a Wing and Gong search). With a majority down, no operation completes.
 
 ## Planned
 
-- **Running `log` and `lease` in the runtime library:** carrying their messages between workers, timers for lease ticks, and storing a lease voter's durable state.
+- **Running `log` in the runtime library:** carrying its messages between workers.
+- **Moving a lease's voter set:** today the set stays pinned while workers come and go. Moving it safely needs the old set's majority to hand over to the new one, for example through the holder, which already acts alone.
 - **`log` and `lease` in the manifest and the WIT:** accepting the kinds in `[state.<name>]`, and a resource for each.
 - **`log` compaction:** a snapshot plus a compaction point per writer. Compacting needs a cut that no writer can still append below, and knowing that needs every writer to confirm it, as dropping a `map` tombstone does; a lease holder can choose the cut.
 - **Bounded memory in the `SinkFence`:** today it keeps every effect id it has taken.

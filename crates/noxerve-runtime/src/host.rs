@@ -1123,6 +1123,7 @@ mod tests {
                 .iter()
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
+            leases: Default::default(),
             credential: Vec::new(),
             detail: Default::default(),
             admit: None,

@@ -78,6 +78,7 @@ use wasmtime::component::Component;
 
 use crate::callables::{CallableRef, Handle, Route};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
+use crate::lease::{Lease, LeaseOptions, LeaseRt};
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
@@ -476,6 +477,8 @@ pub struct WorkerBuilder {
     detail: Detail,
     replicas: usize,
     state: BTreeMap<String, StateKind>,
+    leases: BTreeMap<String, LeaseOptions>,
+    data_dir: Option<PathBuf>,
     admit: Option<Admit>,
     on_event: Option<OnEvent>,
     handler: Option<Handler>,
@@ -561,6 +564,29 @@ impl WorkerBuilder {
         self
     }
 
+    /// Declares the lease `name`, with the default [`LeaseOptions`]. See
+    /// [`crate::lease`].
+    pub fn lease(self, name: impl Into<String>) -> Self {
+        self.lease_with(name, LeaseOptions::default())
+    }
+
+    /// Declares the lease `name`. Every worker of the service must declare
+    /// it with the same options.
+    pub fn lease_with(mut self, name: impl Into<String>, options: LeaseOptions) -> Self {
+        self.leases.insert(name.into(), options);
+        self
+    }
+
+    /// Keeps the worker's durable state under `path`, created if needed:
+    /// today, each lease voter's state. Without it, the worker does not
+    /// vote on leases (see [`crate::lease`]). Give each worker a directory
+    /// of its own, and keep it with the worker's peer key: it belongs to
+    /// the worker id.
+    pub fn data_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(path.into());
+        self
+    }
+
     /// Decides which peers may talk to this worker, from what they present.
     /// It runs on every link, for workers and clients alike, when the
     /// peer's hello arrives. Without it, every peer is admitted.
@@ -617,6 +643,16 @@ impl WorkerBuilder {
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
+        for (name, options) in &self.leases {
+            if self.state.contains_key(name) {
+                return Err(WorkerError::Invalid(format!(
+                    "{name} is declared as both a lease and a state object"
+                )));
+            }
+            options
+                .check()
+                .map_err(|e| WorkerError::Invalid(format!("lease {name}: {e}")))?;
+        }
         let key = match (self.key.take(), &self.key_file) {
             (Some(key), _) => key,
             (None, Some(path)) => load_or_create_key(path)?,
@@ -658,6 +694,17 @@ impl WorkerBuilder {
             (None, None) => self.service.as_bytes().to_vec(),
         };
 
+        let me = serve::worker_id(&key.peer_id());
+        let listed = admitted
+            .as_ref()
+            .map(|a| a.members.clone())
+            .unwrap_or_default();
+        let mut leases = BTreeMap::new();
+        for (name, options) in std::mem::take(&mut self.leases) {
+            let rt = LeaseRt::new(&name, options, me, self.data_dir.as_deref(), listed.clone())?;
+            leases.insert(name, Arc::new(rt));
+        }
+
         let (channel, _) = broadcast::channel(1024);
         let events = Events {
             channel,
@@ -670,6 +717,7 @@ impl WorkerBuilder {
             seed,
             replicas: self.replicas,
             state: self.state.clone(),
+            leases,
             credential: self.credential.clone(),
             detail: self.detail.clone(),
             admit: self.admit.take(),
@@ -845,6 +893,8 @@ impl Worker {
             detail: Detail::new(),
             replicas: 3,
             state: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            data_dir: None,
             admit: None,
             on_event: None,
             handler: None,
@@ -1026,6 +1076,17 @@ impl Worker {
     /// Opens the declared `register` named `name`.
     pub fn register(&self, name: &str) -> Result<Store, Failure> {
         self.open(name, StateKind::Register)
+    }
+
+    /// Opens the declared lease `name`.
+    pub fn lease(&self, name: &str) -> Result<Lease, Failure> {
+        match self.mesh().leases.get(name) {
+            Some(rt) => Ok(Lease::new(self.mesh().clone(), rt.clone())),
+            None => Err(Failure::new(
+                FailureKind::NotFound,
+                format!("no lease {name} is declared"),
+            )),
+        }
     }
 
     fn open(&self, name: &str, kind: StateKind) -> Result<Store, Failure> {

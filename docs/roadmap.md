@@ -21,7 +21,7 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 
 A program embeds the runtime library to become a worker of a service, or a client of one.
 
-- [x] The embeddable worker API (`Worker::builder`): peer key, service id, listen and join addresses, native Rust functions or a hosted component, declared state, `call`, `call_key`, `broadcast`, `callable` and `invoke`, `map` and `register`, `peers`, `place`, `update`, `shutdown`
+- [x] The embeddable worker API (`Worker::builder`): peer key, service id, listen and join addresses, native Rust functions or a hosted component, declared state, `call`, `call_key`, `broadcast`, `callable` and `invoke`, `map`, `register` and `lease`, a data directory, `peers`, `place`, `update`, `shutdown`
 - [x] Admission: a credential and a detail in every hello, the program's decision on every link, refusals with a typed reason (denied, collision, not announced, unknown)
 - [x] Joining through any member: addresses tried in random order, the answer carries the worker id, the member's view and the group's placement seed
 - [x] Events for the program: joined, updated, left or failed, view changed
@@ -78,7 +78,10 @@ A program embeds the runtime library to become a worker of a service, or a clien
 
 ## M5: data and native programs
 
-- [x] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [primitives.md](primitives.md#lease-and-queue), and a sink fence for effects (sans-IO; wiring with routing)
+- [x] State kind `lease`: quorum-held and fenced, with succession by placement order, planned handover and the voter rules in [primitives.md](primitives.md#lease-and-queue), and a sink fence for effects (sans-IO)
+- [x] Leases run by the runtime library: `Worker::builder(..).lease(name)` and `worker.lease(name)` (`acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover`), lease frames between workers, timers on a monotonic clock with a boot id per start, a pinned voter set, and each voter's durable state stored atomically in the worker's data directory before it replies; tested in one process with 3 and 5 workers and with three processes and a killed holder (`examples/lease`)
+- [ ] Moving a lease's voter set safely when workers come and go (today the set is pinned when the lease is first used)
+- [ ] Leases in the manifest and the WIT, for hosted components
 - [x] State kind `log`: one append-only log per writer, folded by readers in an order-independent way (sans-IO; wiring with routing)
 - [ ] `log` compaction: a snapshot plus a compaction point per writer
 - [ ] State kind `blob`: large immutable objects addressed by hash
