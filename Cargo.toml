@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # The native examples are programs that embed the runtime library.
-members = ["crates/*", "examples/pair", "examples/lease", "examples/host-wasm"]
+members = ["crates/*", "examples/pair", "examples/lease", "examples/local", "examples/host-wasm"]
 # Guest-side crates build for wasm32-wasip2 only, each as its own workspace:
 # the hello service, and the SDK that services use.
 exclude = ["examples/hello", "crates/noxerve-sdk"]

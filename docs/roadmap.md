@@ -93,7 +93,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
 - [ ] Access labels on records, checked against the caller's credential on every read
 - [ ] Change subscriptions on declared state, delivered as events
-- [ ] Client libraries in other languages, Python first; a worker identifies a client on the same node from the operating system (the local socket's peer credentials), never from what it sends
+- [x] Local clients: a worker identifies a client on the same node from the operating system (the Unix socket's peer credentials: user, group and process id), never from what it sends, for its admission decision and its functions; it lends a declared lease to such a client, releases it when the client's connection closes or the client stops asking, and tells it how long it may act (`WorkerBuilder::lend`); tested in one process and end to end with `examples/local`
+- [x] The Python client library (`clients/python`): the Unix-socket handshake, the envelope, calls and callables, and leases held through a worker with the client's own deadline and a sink fence; the protocol's vectors for links and NoxDataType; tested end to end on Linux and macOS, with two Python processes that contend for a lease and a holder killed with `SIGKILL`
+- [ ] Client libraries in more languages, and Python clients that reach workers on other nodes (QUIC)
 - [ ] The kernel `exec` interface: run native programs in an operating-system sandbox (namespaces and cgroups on Linux, the system sandbox on macOS) with declared files, devices, limits and outbound reach
 - [ ] Platforms: a Nix flake for the runtime library and the examples; Linux, Windows, Raspberry Pi and macOS nodes
 

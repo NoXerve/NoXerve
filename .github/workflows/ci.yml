@@ -1,8 +1,9 @@
 # Formatting, lints, tests and the example package, on GitHub's runners
 # instead of the developer's machine. Clippy, tests and the end-to-end tests
 # of the examples (separate processes over QUIC) run on Linux, macOS and
-# Windows; the example's component is the same on every OS, so it is built
-# once, on Linux.
+# Windows, and the Python client library's tests on Linux and macOS; the
+# example's component is the same on every OS, so it is built once, on
+# Linux.
 #
 # Caching: Swatinem/rust-cache keeps ~/.cargo and the compiled dependencies
 # (not the workspace's own crates, which change every commit). Caches are
@@ -86,6 +87,22 @@ jobs:
       # the holder is killed, then three hosts of the hello component.
       - name: End-to-end tests of the examples
         run: cargo test --locked -p noxerve-example-pair -p noxerve-example-lease -p noxerve-example-host-wasm
+        timeout-minutes: 10
+      # The Python client library: the protocol's vectors, then three
+      # workers of examples/local that Python processes call and hold a
+      # lease through over Unix sockets. Not on Windows, which has no Unix
+      # sockets for the runtime library. 3.10 is the oldest Python it
+      # supports.
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Windows'
+        with:
+          python-version: "3.10"
+      - name: Python client library
+        if: runner.os != 'Windows'
+        run: |
+          cargo build --locked -p noxerve-example-local
+          python -m pip install './clients/python[test]'
+          NOXERVE_LOCAL_BIN="$PWD/target/debug/local" python -m pytest -v clients/python
         timeout-minutes: 10
 
   example:

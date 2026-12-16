@@ -264,6 +264,12 @@ impl Lease {
     /// releases or hands over the lease, or the wait ends without the
     /// lease: if it loses the lease, it asks again.
     pub async fn acquire(&self) -> Result<Token, LeaseError> {
+        self.acquire_within(self.rt.options.wait).await
+    }
+
+    /// As [`acquire`](Self::acquire), waiting `wait` instead of
+    /// [`LeaseOptions::wait`].
+    pub async fn acquire_within(&self, wait: Duration) -> Result<Token, LeaseError> {
         {
             let mut st = self.rt.lock();
             if st.stopped {
@@ -280,7 +286,7 @@ impl Lease {
             trying: false,
         };
         self.rt.wake.notify_one();
-        let deadline = tokio::time::Instant::now() + self.rt.options.wait;
+        let deadline = tokio::time::Instant::now() + wait;
         self.wait_until(deadline, |_| None).await
     }
 
@@ -368,6 +374,19 @@ impl Lease {
     pub fn held(&self) -> Option<Token> {
         let st = self.rt.lock();
         self.rt.holding(&st)
+    }
+
+    /// The token under which this worker holds the lease now, and the time
+    /// left before its own deadline, read now; or `None`.
+    pub fn held_for(&self) -> Option<(Token, Duration)> {
+        let st = self.rt.lock();
+        let token = self.rt.holding(&st)?;
+        let now = self.rt.cand_now(&st);
+        let deadline = st.candidate.as_ref()?.deadline()?;
+        Some((
+            token,
+            Duration::from_micros(deadline.at.saturating_sub(now.at)),
+        ))
     }
 
     /// The holder this worker knows of: itself, or the last worker that
@@ -657,6 +676,21 @@ impl LeaseRt {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RtState> {
         self.state.lock().expect("lease lock")
+    }
+
+    /// The lease's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// This worker's id.
+    pub(crate) fn me(&self) -> WorkerId {
+        self.me
+    }
+
+    /// A stream of the lease's events, as [`Lease::watch`] gives.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<LeaseEvent> {
+        self.events.subscribe()
     }
 
     /// The membership metadata entry that advertises the pinned set.
@@ -1214,7 +1248,7 @@ fn parse_ids(text: &str) -> Option<Vec<WorkerId>> {
 
 // ----- wire conversions ------------------------------------------------------
 
-fn token_to_wire(t: Token) -> LeaseToken {
+pub(crate) fn token_to_wire(t: Token) -> LeaseToken {
     LeaseToken {
         epoch: t.epoch,
         sequence: t.sequence,
@@ -1242,7 +1276,7 @@ fn round_from_wire(r: LeaseRound) -> RoundId {
     }
 }
 
-fn refusal_to_wire(r: Refusal) -> LeaseRefusal {
+pub(crate) fn refusal_to_wire(r: Refusal) -> LeaseRefusal {
     match r {
         Refusal::Restarting => LeaseRefusal::Restarting,
         Refusal::Behind { version } => LeaseRefusal::Behind { version },

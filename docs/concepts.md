@@ -25,6 +25,8 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **Client.** A program that calls the workers of a service without being one of them. It connects to any worker over a link, presents a credential, makes calls, and holds the callables and sessions it gets back. A shell is a client; so is a worker of one service when it calls another service (planned). The client side is part of the runtime library.
 
+**Local client.** A client on the same node as the worker it talks to, connected over the worker's Unix socket. The worker learns who it is from the operating system, never from what it sends: its user, group and process id, which the program's admission decision sees. A local client can hold a lease through the worker, which lends it for as long as the client's connection is open and the client keeps asking. NoXerve's Python client library (`clients/python`) is one. See [protocol.md](protocol.md#97-admission-and-joining).
+
 **Service manager.** A service built on NoXerve, not part of it, that installs, places, starts, stops and updates other services on a set of nodes. It usually has a per-node daemon, started by the operating system (systemd, launchd), which embeds the runtime library, joins the manager's own group and hosts the workers it places; and a command for people, which is a client. NoXerve's own is NoxSystem: the daemon `noxsysd` and the command `noxsys`. NoXerve depends on no particular service manager.
 
 **Shell.** A client for people: it calls any service by name and shows the results. NoXerve's own is NoxShell (`noxshell`), built on the client side of the runtime library.
