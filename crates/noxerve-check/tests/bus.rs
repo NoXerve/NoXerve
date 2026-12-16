@@ -62,8 +62,8 @@ const REGRESSIONS: &[(u64, &str)] = &[
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. About one seed in twenty finds it.
-const MISSED_GRANT: &[u64] = &[7, 42, 51];
+/// protocol as it is passes. About one seed in seventeen finds it.
+const MISSED_GRANT: &[u64] = &[2, 17, 21];
 
 #[test]
 fn seeds_pass() {

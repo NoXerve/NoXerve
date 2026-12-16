@@ -587,8 +587,19 @@ impl LeaseVoter {
                 .is_some_and(|&i| i != holder.incarnation)
     }
 
-    /// Whether the voter would grant `candidate` a new token now.
-    fn check(&self, candidate: WorkerId, version: u64) -> Result<(), Refusal> {
+    /// Whether the voter would grant `candidate` a new token now, or
+    /// `token`, if the request names one.
+    ///
+    /// A reservation is made at `highest` and binds the next epoch only: a
+    /// token past that epoch shows that the next epoch was asked for, which
+    /// takes a majority of pre-votes, so the reservation was used or passed
+    /// over elsewhere, and binds no longer.
+    fn check(
+        &self,
+        candidate: WorkerId,
+        version: u64,
+        token: Option<Stamp>,
+    ) -> Result<(), Refusal> {
         let d = &self.durable;
         if version < d.version {
             return Err(Refusal::Behind { version: d.version });
@@ -597,6 +608,7 @@ impl LeaseVoter {
             if let Some(successor) = d.reserved
                 && successor != candidate
                 && !self.dead.contains(&successor)
+                && token.is_none_or(|t| t <= next_token(d.highest))
             {
                 return Err(Refusal::Reserved { successor });
             }
@@ -632,7 +644,7 @@ impl LeaseVoter {
             },
             store: None,
         };
-        if let Err(r) = self.check(from, version) {
+        if let Err(r) = self.check(from, version, Some(token)) {
             return refused(r);
         }
         if token <= d.highest {
@@ -689,7 +701,7 @@ impl LeaseVoter {
             LeaseRequest::PreVote { round, version } => Vote {
                 reply: LeaseReply::PreVote {
                     round,
-                    refusal: self.check(from, version).err(),
+                    refusal: self.check(from, version, None).err(),
                     highest: d.highest,
                 },
                 store: None,
@@ -744,7 +756,7 @@ impl LeaseVoter {
                         reply: LeaseReply::Released { round },
                         store: (released != d).then_some(released),
                     }
-                } else if token > d.highest && self.check(from, u64::MAX).is_ok() {
+                } else if token > d.highest && self.check(from, u64::MAX, Some(token)).is_ok() {
                     // A token this voter never granted, which a grant could
                     // still bring: it takes the release first, so that the
                     // grant, should it arrive, finds the token used.
@@ -1256,8 +1268,22 @@ impl LeaseCandidate {
         let quorum = self.config.quorum();
         let most_no = self.config.voters.len() - quorum;
         let behind = self.is_behind(&reply);
+        let floor = self.last_token(self.highest);
         let ok = match (&self.state, &reply) {
-            (State::PreVote { .. }, LeaseReply::PreVote { refusal, .. }) => refusal.is_none(),
+            (
+                State::PreVote { .. },
+                LeaseReply::PreVote {
+                    refusal, highest, ..
+                },
+            ) => match refusal {
+                None => true,
+                // The voter keeps a reservation made at its `highest`, but
+                // this candidate knows a newer token: the grant will name a
+                // token past the reserved epoch, which the voter takes past
+                // the reservation.
+                Some(Refusal::Reserved { .. }) => floor > *highest,
+                Some(_) => false,
+            },
             (State::Grant { token, .. }, LeaseReply::Granted { token: t, .. })
             | (State::Holding { token, .. }, LeaseReply::Granted { token: t, .. }) => t == token,
             (State::Releasing { .. }, LeaseReply::Released { .. }) => true,
@@ -1297,6 +1323,10 @@ impl LeaseCandidate {
         }
         let (yes, no) = (round.yes.len(), round.no.len());
         match &self.state {
+            // A voter knows a newer state version: a grant under this one
+            // would be stopped at the first confirm, so the attempt ends
+            // until the candidate's version catches up.
+            State::PreVote { .. } | State::Grant { .. } if behind => self.fail_attempt(),
             State::PreVote { .. } => {
                 if yes >= quorum {
                     let floor = self.last_token(self.highest).max(self.highest);
@@ -1392,16 +1422,19 @@ impl LeaseCandidate {
         )
     }
 
-    /// Whether a voter's reply to a confirm means the holder must stop at
-    /// once: the voter knows a state version newer than the holder's own.
-    /// Any other refusal counts against the round, and the holder stops
-    /// only once a majority can no longer confirm: a newer token at one
-    /// voter may be a rival's that never won.
+    /// Whether a voter's reply means the round must end at once: the
+    /// voter knows a state version newer than the candidate's own. Any
+    /// other refusal counts against the round, and a holder stops only once
+    /// a majority can no longer confirm: a newer token at one voter may be
+    /// a rival's that never won.
     fn is_behind(&self, reply: &LeaseReply) -> bool {
         matches!(
             reply,
             LeaseReply::Refused {
                 refusal: Refusal::Behind { version },
+                ..
+            } | LeaseReply::PreVote {
+                refusal: Some(Refusal::Behind { version }),
                 ..
             } if *version > self.version
         )

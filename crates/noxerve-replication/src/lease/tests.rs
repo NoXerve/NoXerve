@@ -808,6 +808,102 @@ fn a_release_takes_a_token_before_a_late_grant_can() {
 }
 
 #[test]
+fn a_reservation_binds_the_next_epoch_only() {
+    // The voter released epoch 7 and reserved the lease for 102.
+    let v = LeaseVoter::from_durable(VoterDurable {
+        highest: token(7),
+        holder: Some(Holder {
+            worker: 30,
+            incarnation: 1,
+        }),
+        released: true,
+        reserved: Some(102),
+        version: 0,
+    });
+    let ask = |epoch| LeaseRequest::Grant {
+        round: r(1),
+        token: token(epoch),
+        version: 0,
+    };
+    assert_eq!(
+        refusal(&v.vote(101, &ask(8)).reply),
+        Some(Refusal::Reserved { successor: 102 })
+    );
+    // Epoch 8 was asked for elsewhere: the reservation was used or passed
+    // over, and 101 may take epoch 9.
+    assert!(matches!(
+        v.vote(101, &ask(9)).reply,
+        LeaseReply::Granted { .. }
+    ));
+}
+
+#[test]
+fn reservations_left_from_two_handovers_do_not_block_each_other() {
+    // 102 took epoch 8 under a reservation for it and handed it over to
+    // 101; voter 3 missed both and still reserves epoch 8 for 102, and
+    // voter 2 is gone. Voters 1 and 3 name different successors.
+    let mut w = World::new(&[(101, 0), (102, 1)]);
+    w.voters.insert(
+        1,
+        LeaseVoter::from_durable(VoterDurable {
+            highest: token(8),
+            holder: Some(Holder {
+                worker: 102,
+                incarnation: 1,
+            }),
+            released: true,
+            reserved: Some(101),
+            version: 0,
+        }),
+    );
+    w.voters.insert(
+        3,
+        LeaseVoter::from_durable(VoterDurable {
+            highest: token(7),
+            holder: Some(Holder {
+                worker: 30,
+                incarnation: 1,
+            }),
+            released: true,
+            reserved: Some(102),
+            version: 0,
+        }),
+    );
+    w.down.insert(2);
+    w.rounds(40);
+    // The newer reservation wins: 101 holds, under epoch 9.
+    assert_eq!(w.holders(), vec![(101, token(9))]);
+}
+
+#[test]
+fn a_voter_with_a_newer_version_ends_the_attempt() {
+    // Voter 1 knows version 5; the candidate is at version 0, and voters 2
+    // and 3 would grant it.
+    let mut w = World::new(&[(10, 0)]);
+    w.voters.insert(
+        1,
+        LeaseVoter::from_durable(VoterDurable {
+            version: 5,
+            ..VoterDurable::default()
+        }),
+    );
+    w.rounds(40);
+    assert!(
+        !w.take_events()
+            .iter()
+            .any(|(_, e)| matches!(e, LeaseEvent::Acquired { .. })),
+        "acquired under a version a voter showed behind"
+    );
+    for v in w.voters.values() {
+        assert_eq!(v.holding(), None);
+    }
+    // Once the candidate's version catches up, it is granted the lease.
+    w.cands.get_mut(&10).unwrap().set_version(5);
+    w.rounds(40);
+    assert_eq!(w.holders().len(), 1);
+}
+
+#[test]
 fn an_abandoned_attempt_leaves_no_grant_behind() {
     // 10 asks for a grant; voters 1 and 2 grant it, but before their
     // replies arrive, 10 no longer wants the lease.
@@ -1196,8 +1292,10 @@ mod voter_properties {
                         {
                             let over = dead.contains(&h.worker)
                                 || lifetimes.get(&h.worker).is_some_and(|&i| i != h.incarnation);
+                            // A reservation binds the next epoch only.
                             let reserved = d.reserved == Some(from)
-                                || d.reserved.is_some_and(|s| dead.contains(&s));
+                                || d.reserved.is_some_and(|s| dead.contains(&s))
+                                || stored.highest > next_token(d.highest);
                             prop_assert!(
                                 over || (d.released && (d.reserved.is_none() || reserved)),
                                 "granted {from} over {h:?} in {d:?}"

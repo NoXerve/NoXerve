@@ -441,11 +441,11 @@ These hold under any pace, pause, loss or clock step. Nothing here claims that t
 
 **Succession.** Candidates are ordered by placement (`succession`, a rendezvous ranking of the view). A candidate of rank `r` waits `r × step` of its own rounds before each attempt, so the preferred live candidate usually asks first and wins without a race. When an earlier candidate comes back while a later one holds the lease, the voters' refusals name the holder; the earlier candidate tells the holder it is back (`Back`), and the holder hands the lease over to it.
 
-**Grant.** An attempt starts with a pre-vote: the candidate asks every voter whether it would grant now. A pre-vote changes nothing on a voter, so a candidate that cannot win disturbs nobody. With a majority of yes answers, the candidate asks for the grant under the next epoch: `(e + 1, 0)` for the newest epoch `e` in the answers. A voter grants if:
+**Grant.** An attempt starts with a pre-vote: the candidate asks every voter whether it would grant now. A pre-vote changes nothing on a voter, so a candidate that cannot win disturbs nobody. With a majority of yes answers, the candidate asks for the grant under the next epoch: `(e + 1, 0)` for the newest epoch `e` in the answers. A voter that knows a newer state version than the candidate's ends the attempt at once. A reservation at a voter whose newest token is older than one the candidate knows counts as a yes, since the grant will name a token past the reserved epoch. A voter grants if:
 
 - the token is newer than every token it has granted;
 - the candidate's state version is not behind its own;
-- no other member's lease is reserved with it;
+- no other member's lease is reserved with it for that epoch: a reservation binds only the epoch after the one released, and a token past it shows that the next epoch was asked for elsewhere;
 - the holder it last granted to has released, or its **lifetime** is over: the voter's membership declared that worker dead, or the voter has heard from a newer start of it (a newer incarnation). A worker that is only suspected is still alive.
 
 A voter that grants stores the new token, the holder and its incarnation before the reply leaves.

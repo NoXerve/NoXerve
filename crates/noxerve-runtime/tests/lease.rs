@@ -187,6 +187,7 @@ async fn one_holder_per_epoch(n: usize) {
     contenders.abort_all();
     let first = leases[a].held().unwrap();
     tokens.push(first);
+    until("the recorder sees the first tenure", || recorder.saw(first)).await;
     for (i, lease) in leases.iter().enumerate() {
         if i != a {
             assert_eq!(lease.release().await, Err(LeaseError::NotHeld));
