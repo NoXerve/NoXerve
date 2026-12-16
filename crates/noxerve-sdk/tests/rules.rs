@@ -2,11 +2,50 @@
 //! one case per file in `tests/ui`, each with the error it expects. The
 //! cases in `tests/pass` are the allowed forms, which compile.
 //!
-//! After changing a message, regenerate the expected errors with
-//! `TRYBUILD=overwrite cargo test --test rules` and review the diff.
+//! The expected errors are rustc's own text, which changes from one Rust
+//! release to the next, so they are written for the release named in
+//! `tests/ui/rustc-version`, and the cases run only under that release:
+//!
+//! ```text
+//! cargo +1.100 test --test rules
+//! ```
+//!
+//! Under another release the test says so and passes, unless
+//! `NOXERVE_UI_TESTS=1` is set, as CI sets it; then it fails. To move to a
+//! new release, change `rustc-version`, regenerate the expected errors with
+//! `TRYBUILD=overwrite cargo +<release> test --test rules` and review the
+//! diff.
+
+use std::process::Command;
+
+/// The Rust release the expected errors are written for: `major.minor`.
+const RUSTC: &str = include_str!("ui/rustc-version");
 
 #[test]
 fn rule_breaking_code_does_not_compile() {
+    let want = RUSTC.trim();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let out = Command::new(&rustc)
+        .arg("--version")
+        .output()
+        .expect("rustc runs");
+    // `rustc 1.100.1 (20ddd0171 2026-11-25)`
+    let version = String::from_utf8_lossy(&out.stdout).into_owned();
+    let release = version
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.rsplit_once('.'))
+        .map(|(release, _patch)| release);
+    if release != Some(want) {
+        let message = format!(
+            "the expected errors are rustc {want}'s; this is {}: \
+             run `cargo +{want} test --test rules`",
+            version.trim()
+        );
+        assert!(std::env::var_os("NOXERVE_UI_TESTS").is_none(), "{message}");
+        eprintln!("skipped: {message}");
+        return;
+    }
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/*.rs");
     t.pass("tests/pass/*.rs");

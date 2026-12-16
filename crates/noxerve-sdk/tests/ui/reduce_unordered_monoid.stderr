@@ -24,8 +24,9 @@ help: the trait `Commutative` is not implemented for `Concat`
 note: required by a bound in `Gather::<T, O>::reduce`
   --> src/gather.rs
    |
+   | impl<T, O> Gather<T, O> {
+...
    |     pub fn reduce(self) -> T
-   |            ------ required by a bound in this associated function
    |     where
    |         T: Reduce<O>,
    |            ^^^^^^^^^ required by this bound in `Gather::<T, O>::reduce`

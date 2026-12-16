@@ -14,8 +14,9 @@ help: the trait `HasDeadline` is implemented for `Deadline`
 note: required by a bound in `Broadcast::<D>::send`
  --> src/call.rs
   |
+  | impl<D: DeadlineState> Broadcast<D> {
+...
   |     pub fn send(self) -> Gather<Payload, Unordered>
-  |            ---- required by a bound in this associated function
   |     where
   |         D: HasDeadline,
   |            ^^^^^^^^^^^ required by this bound in `Broadcast::<D>::send`
