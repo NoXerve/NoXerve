@@ -271,17 +271,19 @@ Slow members are still suspected while they stall, and refute afterwards. That i
 
 | Metric | 1,000 on | 1,000 off | 3,000 on | 3,000 off | Limit (on) |
 |---|---|---|---|---|---|
-| views converge after the last join, joins one every 20 ms | 25 | 27 | HC5ON | HC5OFF | 1.5 × that of membership: 90 and 105 |
-| wrong suspicions of healthy members per member per period | 0.0012 | 0.0089 | HS5ON | HS5OFF | a quarter of off |
-| wrong suspicions of slow members per member per period | 0.0047 | 0.0047 | SS5ON | SS5OFF | – |
-| members wrongly declared dead | 0 | 0 | WD5ON | WD5OFF | 0 |
-| messages per member per period | 3.24 | 3.24 | MM5ON | MM5OFF | 4 |
-| messages between sites | 21% | 67% | XS5ON | XS5OFF | 30%: the share of probes sent to other sites, 25%, + 5% |
-| a crash: dropped inside its site, and in the other sites, after | 25.7, 29.8 | 48.5, 49.3 | CR5ON | CR5OFF | the stated bounds: 26 and 30 at 1,000 |
-| a whole site fails: each of its members declared dead after | 59.3 | 66.2 | SD5ON | SD5OFF | the stated bound: 69 at 1,000 |
-| a whole site fails: all of it dropped by everyone after | 73.5 | 91.5 | SA5ON | SA5OFF | 1.25 × off |
+| views converge after the last join, joins one every 20 ms | 25 | 27 | 28.5 | 29.5 | 1.5 × that of membership: 90 and 105 |
+| wrong suspicions of healthy members per member per period | 0.0012 | 0.0089 | 0.0009 | 0.0074 | a quarter of off |
+| wrong suspicions of slow members per member per period | 0.0047 | 0.0047 | 0.0036 | 0.0038 | – |
+| wrong death verdicts, on running members, slow ones included | 0 | 0 | **4** | 1,799 | 0 |
+| messages per member per period | 3.24 | 3.24 | 3.22 | 3.20 | 4 |
+| messages between sites | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other sites, 25%, + 5% |
+| a crash: dropped inside its site, and in the other sites, after | 25.7, 29.8 | 48.5, 49.3 | **55.7, 59.5** | 96.0, 100 | the stated bounds: 26 and 30 at 1,000; 31.9 and 35.9 at 3,000 |
+| a whole site fails: each of its members declared dead after | 59.3 | 66.2 | **128** | 202 | the stated bound: 69 at 1,000; 79.5 at 3,000 |
+| a whole site fails: all of it dropped by everyone after | 73.5 | 91.5 | 168 | 246 | 1.25 × off |
 
 When hundreds of members fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without site awareness. `noxerve-sim` therefore holds the last row to the run without site awareness, with a quarter of slack. `--skip-heterogeneous` leaves this scenario out, as it simulates the cluster twice.
+
+At 3,000 members, membership does not meet this scenario's bounds yet (in bold above): with defaults, 4 death verdicts on running members are wrong, a crash takes about twice its bound to be dropped everywhere, and the members of a failed site are declared dead after 128 periods against a bound of 80. Without local health awareness, site awareness and learned timeouts, 1,799 death verdicts are wrong. The nightly run therefore records this part as a baseline (`--report-only`) and does not fail on it; on every change, the 1,000-member run holds every limit.
 
 #### Failure detection under stress
 

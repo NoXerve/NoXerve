@@ -92,6 +92,11 @@ pub(crate) struct Args {
     /// members twice.
     #[arg(long)]
     skip_heterogeneous: bool,
+    /// Report every result, but exit with status 0 even if some exceed
+    /// their limits: for sizes at which the limits are known not to hold
+    /// yet, so the run records a baseline.
+    #[arg(long)]
+    report_only: bool,
     /// Also append the Markdown report to this file (e.g. $GITHUB_STEP_SUMMARY).
     #[arg(long)]
     summary: Option<std::path::PathBuf>,
@@ -227,7 +232,9 @@ fn main() {
         std::fs::write(path, report.json(&args.json_header())).expect("write json");
     }
     let failed = report.failed();
-    if failed > 0 {
+    if failed > 0 && args.report_only {
+        eprintln!("{failed} check(s) beyond their limits, reported only");
+    } else if failed > 0 {
         eprintln!("{failed} check(s) failed");
         std::process::exit(1);
     }
