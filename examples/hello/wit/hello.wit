@@ -21,6 +21,14 @@ interface greet {
     /// replicated state and invoked later from anywhere.
     greeter: func() -> callable;
 
+    /// Which worker recorded `name` in `visitors`, the replicated map, if
+    /// any. Any worker answers for every name.
+    seen: func(name: string) -> option<worker-id>;
+
+    /// Gets the greeter of worker `worker` with a peer call, invokes it from
+    /// here, and returns its greeting.
+    relay: func(worker: worker-id) -> result<string, string>;
+
     /// A Session: one per connected activity, holding per-connection state.
     resource session {
         /// Opens a session for `name`. Refuses an empty name: opening a

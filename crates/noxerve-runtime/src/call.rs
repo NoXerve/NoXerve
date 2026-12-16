@@ -1,126 +1,37 @@
-//! The call protocol: how a client calls a worker's functions over a link.
+//! The client side: how a tool calls a worker over a link.
 //!
-//! **Provisional.** This is the smallest protocol that lets a tool call a
-//! running worker. The NoXerve protocol specification will replace it; until
-//! then, this module is the only place that defines it.
+//! A client speaks the envelope of [`crate::wire`]: it sends a hello that
+//! names no service, then calls and invocations, and waits for each reply
+//! in turn. A worker answers any call; with a key, the call runs on the
+//! worker that placement picks for that key, which may be another one.
 //!
-//! Every frame on the connection is one CBOR map. The client sends
-//! requests, and the worker answers each with one response carrying the
-//! same `id`, in order:
-//!
-//! | Frame | Fields |
-//! |---|---|
-//! | request | `id` (unsigned integer), `function` (text), `args` (array of NoxDataType values) |
-//! | response | `id`, then either `result` (a NoxDataType value) and `callables` (array of `{owner, local-id}`), or `error` (`{kind, message}`) |
-//!
-//! Values are encoded as in a NoxDataType payload. `function` is
-//! `interface.function`, with the interface's short or full name, as
-//! [`Worker::call`](crate::host::Worker::call) resolves it. A name without
-//! a dot is a request to the runtime itself; the only one is `functions`,
-//! whose result is the list of the worker's functions.
-//!
-//! The callables in a result stay valid while the connection is open; when
-//! it closes, the worker releases them. Arguments cannot hold callables.
+//! The callables in a result are lent to the client on this connection,
+//! however many workers they came through. The client can invoke them or
+//! pass them back in arguments while the connection is open; when it
+//! closes, the worker gives them up.
 
-use bytes::Bytes;
+use std::time::Duration;
+
 use noxerve_datatype::Value;
 use noxerve_net::{Connection, LinkError};
-use serde::{Deserialize, Serialize};
 
-use crate::host::CallableRef;
+use crate::callables::CallableRef;
+use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, Reply, Target};
+pub use crate::wire::{FUNCTIONS, Failure, FailureKind};
 
-/// The request name that lists the worker's functions.
-pub const FUNCTIONS: &str = "functions";
-
-/// A request frame.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Request {
-    /// Chosen by the client; the response carries it back.
-    pub id: u64,
-    /// `interface.function`, or [`FUNCTIONS`].
-    pub function: String,
-    /// The arguments, one value per parameter.
-    #[serde(default)]
-    pub args: Vec<Value>,
+/// A callable that a worker lent to this client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lent {
+    /// Its entry in the worker's export table on this connection.
+    pub export: u64,
+    /// Its name: the worker that created it, and its id there.
+    pub name: CallableRef,
 }
 
-/// A response frame.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Response {
-    /// The request's id.
-    pub id: u64,
-    /// The result, if the call succeeded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    /// The callables the result refers to.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callables: Vec<CallableRef>,
-    /// Why the call failed, if it did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<Failure>,
-}
-
-/// Why a call failed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("{kind}: {message}")]
-pub struct Failure {
-    /// What kind of failure.
-    pub kind: FailureKind,
-    /// A message for people.
-    pub message: String,
-}
-
-/// The kinds of [`Failure`]. On the wire: `not-found`, `unavailable`,
-/// `denied`, `invalid` or `failed`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FailureKind {
-    /// The function does not exist.
-    NotFound,
-    /// The worker cannot answer right now.
-    Unavailable,
-    /// The caller may not call it.
-    Denied,
-    /// The arguments do not fit the function, or the request is malformed.
-    Invalid,
-    /// The worker trapped or failed while running the call.
-    Failed,
-}
-
-impl std::fmt::Display for FailureKind {
+impl std::fmt::Display for Lent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            FailureKind::NotFound => "not found",
-            FailureKind::Unavailable => "unavailable",
-            FailureKind::Denied => "denied",
-            FailureKind::Invalid => "invalid",
-            FailureKind::Failed => "failed",
-        })
+        self.name.fmt(f)
     }
-}
-
-impl Failure {
-    /// A failure of `kind`.
-    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
-        Failure {
-            kind,
-            message: message.into(),
-        }
-    }
-}
-
-/// Encodes a frame.
-pub fn encode<T: Serialize>(frame: &T) -> Result<Bytes, Failure> {
-    let mut out = Vec::new();
-    ciborium::into_writer(frame, &mut out)
-        .map_err(|e| Failure::new(FailureKind::Invalid, format!("cannot encode: {e}")))?;
-    Ok(out.into())
-}
-
-/// Decodes a frame.
-pub fn decode<T: for<'de> Deserialize<'de>>(frame: &[u8]) -> Result<T, Failure> {
-    ciborium::from_reader(frame)
-        .map_err(|e| Failure::new(FailureKind::Invalid, format!("malformed frame: {e}")))
 }
 
 /// A result that a call returned.
@@ -129,7 +40,29 @@ pub struct Returned {
     /// The value; its [`Value::Callable`] indices refer to `callables`.
     pub value: Value,
     /// The callables the value holds, valid while the connection is open.
-    pub callables: Vec<CallableRef>,
+    pub callables: Vec<Lent>,
+}
+
+/// How a call is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Run the call on the worker placement picks for this key.
+    pub key: Option<Vec<u8>>,
+    /// The call is safe to repeat, so a failed forward may try another
+    /// worker.
+    pub idempotent: bool,
+    /// How long to wait for the result.
+    pub deadline: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            key: None,
+            idempotent: false,
+            deadline: crate::mesh::CALL_DEADLINE,
+        }
+    }
 }
 
 /// What can go wrong for a client.
@@ -147,23 +80,44 @@ pub enum ClientError {
     /// The call failed.
     #[error("{0}")]
     Failed(Failure),
+    /// No answer came in time.
+    #[error("no answer within {0:?}")]
+    Timeout(Duration),
 }
 
 /// The client side of a connection to a worker.
 pub struct Client {
     conn: Box<dyn Connection>,
     next_id: u64,
+    hello: Option<Hello>,
 }
 
 impl Client {
-    /// A client on an open connection.
-    pub fn new(conn: Box<dyn Connection>) -> Self {
-        Client { conn, next_id: 1 }
+    /// A client on an open connection. Sends the hello.
+    pub async fn new(conn: Box<dyn Connection>) -> Result<Self, ClientError> {
+        let hello = Frame::Hello(Hello {
+            version: wire::VERSION,
+            service: None,
+            digest: None,
+            listen: None,
+        });
+        conn.send(wire::encode(&hello).map_err(ClientError::Failed)?)
+            .await?;
+        Ok(Client {
+            conn,
+            next_id: 1,
+            hello: None,
+        })
     }
 
     /// The connection, for its peer ID.
     pub fn connection(&self) -> &dyn Connection {
         &*self.conn
+    }
+
+    /// The service the worker said it runs, once it has answered.
+    pub fn service(&self) -> Option<&str> {
+        self.hello.as_ref().and_then(|h| h.service.as_deref())
     }
 
     /// Calls `function` with `args` and waits for its result.
@@ -172,33 +126,118 @@ impl Client {
         function: &str,
         args: Vec<Value>,
     ) -> Result<Returned, ClientError> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let request = Request {
+        self.call_with(function, args, &[], &Options::default())
+            .await
+    }
+
+    /// Calls `function` with `args`, whose [`Value::Callable`] indices refer
+    /// to `callables` (callables this connection was lent), as `options`
+    /// say.
+    pub async fn call_with(
+        &mut self,
+        function: &str,
+        args: Vec<Value>,
+        callables: &[Lent],
+        options: &Options,
+    ) -> Result<Returned, ClientError> {
+        let id = self.next();
+        let frame = Frame::Call(Call {
             id,
             function: function.to_string(),
             args,
-        };
+            callables: returned(callables),
+            key: options.key.clone(),
+            deadline_ms: millis(options.deadline),
+            idempotent: options.idempotent,
+        });
+        self.request(id, &frame, options.deadline).await
+    }
+
+    /// Invokes a callable this connection was lent, with `args`.
+    pub async fn invoke(
+        &mut self,
+        callable: &Lent,
+        args: Value,
+        callables: &[Lent],
+        deadline: Duration,
+    ) -> Result<Returned, ClientError> {
+        let id = self.next();
+        let frame = Frame::Invoke(Invoke {
+            id,
+            target: Target::Export(callable.export),
+            args,
+            callables: returned(callables),
+            deadline_ms: millis(deadline),
+        });
+        self.request(id, &frame, deadline).await
+    }
+
+    fn next(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    async fn request(
+        &mut self,
+        id: u64,
+        frame: &Frame,
+        deadline: Duration,
+    ) -> Result<Returned, ClientError> {
         self.conn
-            .send(encode(&request).map_err(ClientError::Failed)?)
+            .send(wire::encode(frame).map_err(ClientError::Failed)?)
             .await?;
-        let frame = self.conn.recv().await?.ok_or(ClientError::Closed)?;
-        let response: Response = decode(&frame).map_err(|f| ClientError::Protocol(f.message))?;
-        if response.id != id {
-            return Err(ClientError::Protocol(format!(
-                "answer to request {} while waiting for {id}",
-                response.id
-            )));
+        // The worker may take the whole deadline; allow for the trip.
+        let wait = deadline + Duration::from_secs(2);
+        match tokio::time::timeout(wait, self.answer(id)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(ClientError::Timeout(wait)),
         }
-        match (response.result, response.error) {
-            (_, Some(failure)) => Err(ClientError::Failed(failure)),
-            (Some(value), None) => Ok(Returned {
-                value,
-                callables: response.callables,
-            }),
-            (None, None) => Err(ClientError::Protocol(
-                "a response with neither result nor error".into(),
-            )),
+    }
+
+    async fn answer(&mut self, id: u64) -> Result<Returned, ClientError> {
+        loop {
+            let bytes = self.conn.recv().await?.ok_or(ClientError::Closed)?;
+            let frame = wire::decode(&bytes).map_err(|f| ClientError::Protocol(f.message))?;
+            match frame {
+                Frame::Hello(hello) => {
+                    if hello.version != wire::VERSION {
+                        return Err(ClientError::Protocol(format!(
+                            "the worker speaks envelope version {}, not {}",
+                            hello.version,
+                            wire::VERSION
+                        )));
+                    }
+                    self.hello = Some(hello);
+                }
+                Frame::Reply(Reply { id: got, result }) if got == id => {
+                    let returned = result.map_err(ClientError::Failed)?;
+                    let callables = returned
+                        .callables
+                        .iter()
+                        .map(|d| match *d {
+                            Desc::Lent {
+                                export,
+                                owner,
+                                local_id,
+                            } => Ok(Lent {
+                                export,
+                                name: CallableRef { owner, local_id },
+                            }),
+                            other => Err(ClientError::Protocol(format!(
+                                "a client cannot hold {other:?}"
+                            ))),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    return Ok(Returned {
+                        value: returned.value,
+                        callables,
+                    });
+                }
+                // Late replies to earlier requests, and frames a client
+                // does not use.
+                _ => {}
+            }
         }
     }
 
@@ -217,50 +256,20 @@ impl Client {
         }
     }
 
-    /// Closes the connection. The worker releases the callables it
-    /// returned on it.
+    /// Closes the connection. The worker gives up the callables and
+    /// sessions it lent on it.
     pub async fn close(self) {
         self.conn.close().await;
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn returned(callables: &[Lent]) -> Vec<Desc> {
+    callables
+        .iter()
+        .map(|c| Desc::Returned { export: c.export })
+        .collect()
+}
 
-    #[test]
-    fn frames_round_trip() {
-        let request = Request {
-            id: 3,
-            function: "greet.echo".into(),
-            args: vec![Value::Text("hi".into())],
-        };
-        assert_eq!(
-            decode::<Request>(&encode(&request).unwrap()).unwrap(),
-            request
-        );
-
-        let ok = Response {
-            id: 3,
-            result: Some(Value::Callable(noxerve_datatype::CallableIndex(0))),
-            callables: vec![CallableRef {
-                owner: 9,
-                local_id: 1,
-            }],
-            error: None,
-        };
-        assert_eq!(decode::<Response>(&encode(&ok).unwrap()).unwrap(), ok);
-
-        let failed = Response {
-            id: 4,
-            result: None,
-            callables: vec![],
-            error: Some(Failure::new(FailureKind::NotFound, "no `greet.nope`")),
-        };
-        assert_eq!(
-            decode::<Response>(&encode(&failed).unwrap()).unwrap(),
-            failed
-        );
-        assert!(decode::<Request>(b"\xff").is_err());
-    }
+fn millis(d: Duration) -> u64 {
+    d.as_millis().try_into().unwrap_or(u64::MAX)
 }

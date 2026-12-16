@@ -8,7 +8,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** Placement, membership, replication (`map` and `register`), NoxDataType, packages and links (QUIC with mutual TLS, Unix sockets) work and are tested. The NoXerve runtime hosts a WebAssembly worker in wasmtime, and services are written with the Rust SDK. Wiring them together, so calls route between workers, is next. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** Placement, membership, replication (`map` and `register`), NoxDataType, packages and links (QUIC with mutual TLS, Unix sockets) work and are tested. The NoXerve runtime hosts a WebAssembly worker in wasmtime, and services are written with the Rust SDK. Worker processes of one service join into a group through any member, route calls by key, lend callables to each other and replicate their declared state; the frames between them are version 0 and provisional. Calls between different services, admission and the shared-memory link are next. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What it is
 
@@ -77,21 +77,21 @@ cargo install --path crates/noxerve-cli   # puts `noxerve` on the PATH
 ```console
 $ noxerve install dist/org.noxerve.example.hello-0.1.0.nox
 installed org.noxerve.example.hello 0.1.0
-digest: blake3:c2574b063882588be19fd1f854f4c6d270fdfa8e8bf00ea82955ff8e5c98deda
+digest: blake3:27aad2823504e35413197b0395ed83791c7f15c6749dd7eb1876c9ce6a449896
 ```
 
 `run` starts one worker process of an installed service, named by its id or digest. The worker gets its own peer key, kept in its directory under the data directory (`./noxerve-data` unless `--data-dir` or the settings say otherwise). It listens on a Unix socket, or on QUIC where there are none (`--listen quic://127.0.0.1:43100` chooses), and serves calls until Ctrl-C:
 
 ```console
 $ noxerve run org.noxerve.example.hello
-org.noxerve.example.hello 0.1.0 (blake3:c2574b063882588be19fd1f854f4c6d270fdfa8e8bf00ea82955ff8e5c98deda)
+org.noxerve.example.hello 0.1.0 (blake3:27aad2823504e35413197b0395ed83791c7f15c6749dd7eb1876c9ce6a449896)
 worker: 5403153792272054335
 peer:   95f7b77e6e5c707e1e0212884cb48947c994e9e199a4a7a86021ccc8330a185f
 listen: unix:///private/tmp/noxerve-demo/noxerve-data/run/5403153792272054335.sock
 [Level::Info] org.noxerve.example.hello#5403153792272054335: hello: worker 5403153792272054335 started
 ```
 
-`call` connects to that address, calls `interface.function` with one JSON value per argument, and prints the result as JSON. `--list` lists the functions, and `--peer <peer-id>` refuses any other worker:
+`call` connects to that address, calls `interface.function` with one JSON value per argument, and prints the result as JSON. `--list` lists the functions, `--peer <peer-id>` refuses any other worker, and `--invoke <json>` invokes the callable that the call returns:
 
 ```console
 $ W=unix:///private/tmp/noxerve-demo/noxerve-data/run/5403153792272054335.sock
@@ -101,6 +101,8 @@ $ noxerve call $W greet.whoami
 {"peers":[5403153792272054335],"worker":5403153792272054335}
 $ noxerve call $W greet.greeter
 "callable:5403153792272054335/1"
+$ noxerve call $W greet.greeter --invoke null
+"hello from worker 5403153792272054335"
 $ noxerve call $W --list
 greet.[constructor]session
 greet.[method]session.greet
@@ -108,9 +110,68 @@ greet.[method]session.count
 greet.echo
 greet.whoami
 greet.greeter
+greet.seen
+greet.relay
 ```
 
-A callable prints as an opaque handle. The call protocol is provisional (see [`call.rs`](crates/noxerve-runtime/src/call.rs)).
+A callable prints as an opaque handle, `callable:<owner>/<id>`.
+
+### Three workers
+
+Start more workers of the same service, each joining through one that runs (`--worker new` gives each its own peer key). Any member will do as the address to join; here the second and third join through the first. Each runtime reports who joins its view:
+
+```console
+$ noxerve run org.noxerve.example.hello
+org.noxerve.example.hello 0.1.0 (blake3:27aad2823504e35413197b0395ed83791c7f15c6749dd7eb1876c9ce6a449896)
+worker: 6541516879357713522
+peer:   dac822f17e569c72908c36502a3125b3dc72dfee37a10a7faec735befc81ca45
+listen: unix:///private/tmp/noxerve-demo/noxerve-data/run/6541516879357713522.sock
+[Level::Info] org.noxerve.example.hello#6541516879357713522: hello: worker 6541516879357713522 started
+noxerve: worker 5897041526096432873 joined
+noxerve: 2 workers in view
+noxerve: worker 7186444655375435858 joined
+noxerve: 3 workers in view
+
+$ W1=unix:///private/tmp/noxerve-demo/noxerve-data/run/6541516879357713522.sock
+$ noxerve run org.noxerve.example.hello --worker new --join $W1
+org.noxerve.example.hello 0.1.0 (blake3:27aad2823504e35413197b0395ed83791c7f15c6749dd7eb1876c9ce6a449896)
+worker: 7186444655375435858
+peer:   63bb6156b1a84852e640b5faf4b4367038d456eb2e2fd878c987935a69b74c19
+listen: unix:///private/tmp/noxerve-demo/noxerve-data/run/7186444655375435858.sock
+join:   unix:///private/tmp/noxerve-demo/noxerve-data/run/6541516879357713522.sock
+[Level::Info] org.noxerve.example.hello#7186444655375435858: hello: worker 7186444655375435858 started
+noxerve: worker 6541516879357713522 joined
+noxerve: worker 5897041526096432873 joined
+noxerve: 3 workers in view
+
+$ noxerve run org.noxerve.example.hello --worker new --join $W1    # the third, likewise
+```
+
+Every worker now sees all three. A call with `--key` runs on the worker that placement picks for the key, whichever worker it is sent to; that worker forwards it once. Here the key `bob` belongs to worker 1, and the call goes to worker 2:
+
+```console
+$ W2=unix:///private/tmp/noxerve-demo/noxerve-data/run/7186444655375435858.sock
+$ W3=unix:///private/tmp/noxerve-demo/noxerve-data/run/5897041526096432873.sock
+$ noxerve call $W2 greet.whoami
+{"peers":[5897041526096432873,6541516879357713522,7186444655375435858],"worker":7186444655375435858}
+$ noxerve call $W2 --key bob greet.whoami
+{"peers":[5897041526096432873,6541516879357713522,7186444655375435858],"worker":6541516879357713522}
+$ noxerve call $W2 --key bob greet.greeter --invoke null
+"hello from worker 6541516879357713522"
+```
+
+Worker 1's greeter was lent to the client through worker 2, and invoking it went back to worker 1. A worker can do the same itself: `relay` gets another worker's greeter with a peer call and invokes it. Declared state is replicated: a session opened on worker 1 records its visitor in the `visitors` map, and worker 3 reads it:
+
+```console
+$ noxerve call $W3 greet.relay 6541516879357713522
+{"ok":"hello from worker 6541516879357713522"}
+$ noxerve call $W1 'greet.[constructor]session' '"ada"'
+{"ok":"session:1"}
+$ noxerve call $W3 greet.seen '"ada"'
+6541516879357713522
+```
+
+If a worker crashes, the others drop it from their views within a few seconds (at most 10 for three workers) and place its keys on the workers that remain. A call is never repeated on another worker unless it is marked `--idempotent`; `--timeout <seconds>` sets its deadline (10 by default). The frames between runtimes and clients are version 0 and provisional ([protocol.md, section 9](docs/protocol.md#9-frames-between-runtimes-version-0-provisional)).
 
 A minimal `manifest.toml`:
 

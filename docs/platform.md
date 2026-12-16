@@ -62,7 +62,7 @@ IP addresses belong to the links that use IP, not to the core. Today only `[link
 
 ## Link drivers in the code
 
-[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory. The runtime does not use them yet: wiring links to settings, membership and calls comes with the runtime's main loop (milestone 2). TCP and the core's own framing and encryption for links that lack them are planned.
+[`noxerve-net`](../crates/noxerve-net/src/lib.rs) has the driver interface and three drivers, tested on loopback: QUIC, Unix sockets and shared memory. The runtime uses QUIC and Unix sockets between worker processes, for membership, calls, callables and state ([protocol.md](protocol.md) section 9); shared memory is not used by the runtime yet. TCP and the core's own framing and encryption for links that lack them are planned.
 
 ### The interface
 

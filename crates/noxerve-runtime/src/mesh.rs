@@ -1,0 +1,1349 @@
+//! The mesh: one worker process's links to its peers, membership, call
+//! routing and callable tables.
+//!
+//! Every connection, accepted or opened, becomes a [`Link`] with a reader
+//! and a writer task. The frames are those of [`crate::wire`]. Links to the
+//! other workers of the service are kept in a pool, one per worker, and are
+//! opened again when needed.
+//!
+//! Membership (`noxerve-membership`) runs over these links: the mesh drives
+//! its timers from a tokio timer, sends its messages as
+//! [`Frame::Membership`], and keeps the live [`View`]. Only workers of the
+//! same service and package form a group: membership frames from any other
+//! peer are ignored.
+//!
+//! Calls are routed here. A call with a key goes to the worker that
+//! placement ranks first for it, forwarded once if that is another worker.
+//! The worker itself runs one call at a time; the mesh hands calls to it as
+//! [`Job`]s and keeps forwarding, membership and replication going
+//! meanwhile.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use noxerve_datatype::Value;
+use noxerve_membership::{Config as MembershipConfig, Event, Membership, Output};
+use noxerve_net::{Connection, LinkAddr, LinkError, Listener, PeerId, PeerKey, QuicLink};
+use noxerve_placement::{ClusterSalt, View, WorkerId};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
+use crate::replicas::Replicas;
+use crate::serve::{Job, worker_id};
+use crate::wire::{
+    self, Call, Desc, FUNCTIONS, Failure, FailureKind, Frame, Hello, Invoke, Release, Reply,
+    Returned, StateFrame, Target,
+};
+
+/// How long a call waits by default.
+pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long opening a link may take before the attempt fails.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// After a failed attempt, how long the mesh waits before it dials the
+/// same address again. Messages for it are dropped meanwhile; membership
+/// tolerates lost messages.
+const DIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// The largest frame the mesh sends.
+const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
+
+/// A result with the callables it holds.
+pub(crate) type Answer = Result<(Value, Vec<Handle>), Failure>;
+
+/// What the mesh needs to know about its worker.
+pub struct MeshConfig {
+    /// The worker's peer key; its id is [`worker_id`] of the key's peer ID.
+    pub key: Arc<PeerKey>,
+    /// The service id.
+    pub service: String,
+    /// The package digest (hex). Only workers of the same service and
+    /// digest form a group.
+    pub digest: String,
+    /// The deployment's placement salt.
+    pub salt: ClusterSalt,
+    /// How many replicas each piece of declared state has, at most
+    /// (`[workers] replicas`).
+    pub replicas: usize,
+    /// The declared state objects and their kinds.
+    pub state: BTreeMap<String, noxerve_pkg::StateKind>,
+}
+
+/// One worker process's networking state. See the module documentation.
+pub struct Mesh {
+    me: WorkerId,
+    key: Arc<PeerKey>,
+    service: String,
+    digest: String,
+    salt: ClusterSalt,
+    replicas: usize,
+    started: Instant,
+    listen: OnceLock<String>,
+    view: RwLock<View>,
+    membership: Mutex<Option<Membership>>,
+    wake: Notify,
+    pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
+    links: Mutex<HashMap<u64, Arc<Link>>>,
+    dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    backoff: Mutex<HashMap<String, Instant>>,
+    next_link: AtomicU64,
+    jobs: Counts,
+    functions: OnceLock<Vec<String>>,
+    quic: OnceLock<Arc<QuicLink>>,
+    pub(crate) state: Replicas,
+}
+
+impl std::fmt::Debug for Mesh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mesh")
+            .field("me", &self.me)
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Mesh {
+    /// A mesh that sees only its own worker until it joins others. The
+    /// receiver gets the [`Job`]s for the worker.
+    pub fn new(config: MeshConfig) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        let me = worker_id(&config.key.peer_id());
+        let (jobs, inbox) = mpsc::unbounded_channel();
+        let mesh = Arc::new(Mesh {
+            me,
+            key: config.key,
+            service: config.service,
+            digest: config.digest,
+            salt: config.salt,
+            replicas: config.replicas.max(1),
+            started: Instant::now(),
+            listen: OnceLock::new(),
+            view: RwLock::new(View::new(0, [me])),
+            membership: Mutex::new(None),
+            wake: Notify::new(),
+            pool: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
+            dials: Mutex::new(HashMap::new()),
+            backoff: Mutex::new(HashMap::new()),
+            next_link: AtomicU64::new(0),
+            jobs,
+            functions: OnceLock::new(),
+            quic: OnceLock::new(),
+            state: Replicas::new(me, config.state),
+        });
+        (mesh, inbox)
+    }
+
+    /// This worker's id.
+    pub fn me(&self) -> WorkerId {
+        self.me
+    }
+
+    /// The service id.
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// The current view of the service's workers.
+    pub fn view(&self) -> View {
+        self.view.read().expect("view lock").clone()
+    }
+
+    /// The `k` workers placement ranks first for `key` in `domain`.
+    pub fn place_in(&self, domain: &[u8], key: &[u8], k: usize) -> Vec<WorkerId> {
+        noxerve_placement::place(&self.salt, &self.view(), domain, key, k)
+    }
+
+    /// The `k` workers responsible for `key`, as `node.place` answers.
+    pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
+        self.place_in(self.service.as_bytes(), key, k)
+    }
+
+    /// The membership view's epoch.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.view.read().expect("view lock").epoch()
+    }
+
+    /// How many replicas a piece of state has in the current view.
+    pub(crate) fn replica_count(&self) -> usize {
+        self.replicas.min(self.view().members().len()).max(1)
+    }
+
+    pub(crate) fn counts(&self) -> &Counts {
+        &self.jobs
+    }
+
+    /// Records the worker's functions, for [`FUNCTIONS`] requests.
+    pub fn set_functions(&self, functions: Vec<String>) {
+        let _ = self.functions.set(functions);
+    }
+
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn hello(&self) -> Hello {
+        Hello {
+            version: wire::VERSION,
+            service: Some(self.service.clone()),
+            digest: Some(self.digest.clone()),
+            listen: self.listen.get().cloned(),
+        }
+    }
+
+    // ----- links -----------------------------------------------------------
+
+    /// Starts serving `listener`: accepts connections, runs membership
+    /// (joining through `join`, or starting a group of its own), and keeps
+    /// the state replicas in sync. Returns at once; the work runs in
+    /// tasks.
+    pub fn start(self: &Arc<Self>, listener: Box<dyn Listener>, join: Vec<String>) {
+        let addr = listener.local_addr().to_string();
+        let _ = self.listen.set(addr.clone());
+        let mut membership = Membership::new(
+            self.me,
+            addr,
+            wire::member_meta(&self.service, &self.digest),
+            MembershipConfig::default(),
+            random_u64(),
+        );
+        let out = membership.join(self.now(), join);
+        *self.view.write().expect("view lock") = membership.view();
+        *self.membership.lock().expect("membership lock") = Some(membership);
+        self.handle_output(out, None);
+
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok(conn) => {
+                        mesh.adopt(conn);
+                    }
+                    Err(LinkError::Closed) => break,
+                    Err(_) => {}
+                }
+            }
+        });
+        let mesh = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(m) = mesh.upgrade() else { break };
+                let wait = m.tick();
+                let wake = async { m.wake.notified().await };
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = wake => {}
+                }
+            }
+        });
+        let mesh = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(crate::replicas::ANTI_ENTROPY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let Some(m) = mesh.upgrade() else { break };
+                m.anti_entropy();
+            }
+        });
+    }
+
+    /// Runs the membership timers; returns how long to sleep.
+    fn tick(self: &Arc<Self>) -> Duration {
+        let now = self.now();
+        let (out, next) = {
+            let mut guard = self.membership.lock().expect("membership lock");
+            let Some(m) = guard.as_mut() else {
+                return Duration::from_millis(100);
+            };
+            let out = m.tick(now);
+            (out, m.next_deadline())
+        };
+        self.handle_output(out, None);
+        let wait = next.map_or(Duration::from_millis(250), |d| d.saturating_sub(now));
+        wait.clamp(Duration::from_millis(5), Duration::from_millis(250))
+    }
+
+    /// Leaves the group, tells a few members, and closes every link.
+    pub async fn leave(self: &Arc<Self>) {
+        let out = {
+            let mut guard = self.membership.lock().expect("membership lock");
+            guard.as_mut().map(|m| m.leave(self.now()))
+        };
+        if let Some(out) = out {
+            self.handle_output(out, None);
+            // Let the announcements go out.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let links: Vec<_> = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .cloned()
+            .collect();
+        let mut closing = tokio::task::JoinSet::new();
+        for link in links {
+            closing.spawn(async move { link.conn.close().await });
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), closing.join_all()).await;
+    }
+
+    /// Takes in a new connection: hello first, then frames until it closes.
+    fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
+        let conn: Arc<dyn Connection> = Arc::from(conn);
+        let (out, mut outbox) = mpsc::unbounded_channel::<Bytes>();
+        let id = self.next_link.fetch_add(1, Ordering::Relaxed) + 1;
+        let peer = conn.peer_id();
+        let link = Arc::new(Link {
+            id,
+            peer,
+            worker: worker_id(&peer),
+            hello: OnceLock::new(),
+            dialed: OnceLock::new(),
+            member: AtomicBool::new(false),
+            out,
+            conn: conn.clone(),
+            next_request: AtomicU64::new(0),
+            pending: Mutex::new(HashMap::new()),
+            exports: Mutex::new(Exports::default()),
+            imports: Mutex::new(Imports::default()),
+            closed: AtomicBool::new(false),
+            counts: self.jobs.clone(),
+        });
+        self.links
+            .lock()
+            .expect("links lock")
+            .insert(id, link.clone());
+        let _ = link.post(&Frame::Hello(self.hello()));
+
+        let writer = conn.clone();
+        tokio::spawn(async move {
+            while let Some(bytes) = outbox.recv().await {
+                if writer.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mesh = Arc::downgrade(self);
+        let reader = link.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(bytes)) = reader.conn.recv().await {
+                let Some(m) = mesh.upgrade() else { break };
+                match wire::decode(&bytes) {
+                    Ok(frame) => m.dispatch(&reader, frame),
+                    Err(_) => break,
+                }
+            }
+            if let Some(m) = mesh.upgrade() {
+                m.closed(&reader);
+            } else {
+                reader.shut();
+            }
+        });
+        link
+    }
+
+    /// A link closed: forget it, and everything it lent or borrowed.
+    fn closed(&self, link: &Arc<Link>) {
+        self.links.lock().expect("links lock").remove(&link.id);
+        {
+            let mut pool = self.pool.lock().expect("pool lock");
+            if pool.get(&link.worker).is_some_and(|l| Arc::ptr_eq(l, link)) {
+                pool.remove(&link.worker);
+            }
+        }
+        link.shut();
+        let _ = self.jobs.send(Job::Closed(link.id));
+    }
+
+    /// Opens a link to the worker listening at `addr`.
+    async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
+        let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
+        let gate = self
+            .dials
+            .lock()
+            .expect("dials lock")
+            .entry(addr.to_string())
+            .or_default()
+            .clone();
+        let _turn = gate.lock().await;
+        if let Some(link) = self.pooled_at(addr) {
+            return Ok(link);
+        }
+        if let Some(&failed) = self.backoff.lock().expect("backoff lock").get(addr)
+            && failed.elapsed() < DIAL_BACKOFF
+        {
+            return Err(unavailable(format!("{addr} did not answer just now")));
+        }
+        let parsed: LinkAddr = addr
+            .parse()
+            .map_err(|e| unavailable(format!("{addr}: {e}")))?;
+        let connected = tokio::time::timeout(DIAL_TIMEOUT, self.connect(&parsed)).await;
+        let conn = match connected {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                self.backoff
+                    .lock()
+                    .expect("backoff lock")
+                    .insert(addr.to_string(), Instant::now());
+                return Err(unavailable(format!("{addr}: {e}")));
+            }
+            Err(_) => {
+                self.backoff
+                    .lock()
+                    .expect("backoff lock")
+                    .insert(addr.to_string(), Instant::now());
+                return Err(Failure::new(
+                    FailureKind::Timeout,
+                    format!("{addr} did not answer"),
+                ));
+            }
+        };
+        self.backoff.lock().expect("backoff lock").remove(addr);
+        let link = self.adopt(conn);
+        link.dialed.set(addr.to_string()).ok();
+        self.pool
+            .lock()
+            .expect("pool lock")
+            .entry(link.worker)
+            .or_insert_with(|| link.clone());
+        Ok(link)
+    }
+
+    fn pooled_at(&self, addr: &str) -> Option<Arc<Link>> {
+        self.pool
+            .lock()
+            .expect("pool lock")
+            .values()
+            .find(|l| l.dialed.get().is_some_and(|a| a == addr) && !l.is_closed())
+            .cloned()
+    }
+
+    async fn connect(&self, addr: &LinkAddr) -> Result<Box<dyn Connection>, LinkError> {
+        match addr {
+            LinkAddr::Quic { .. } => {
+                let quic = match self.quic.get() {
+                    Some(q) => q.clone(),
+                    None => {
+                        let q = Arc::new(QuicLink::new(&self.key)?);
+                        self.quic.get_or_init(|| q).clone()
+                    }
+                };
+                noxerve_net::Link::connect(&*quic, addr, None).await
+            }
+            #[cfg(unix)]
+            LinkAddr::Unix { .. } => {
+                noxerve_net::Link::connect(
+                    &noxerve_net::UnixLink::new(self.key.clone()),
+                    addr,
+                    None,
+                )
+                .await
+            }
+            #[allow(unreachable_patterns)]
+            other => Err(LinkError::WrongScheme {
+                driver: "this system",
+                addr: other.clone(),
+            }),
+        }
+    }
+
+    /// A link to worker `id` of this service, opened if needed.
+    pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        if let Some(link) = self.pool.lock().expect("pool lock").get(&id)
+            && !link.is_closed()
+        {
+            return Ok(link.clone());
+        }
+        let addr = {
+            let guard = self.membership.lock().expect("membership lock");
+            guard
+                .as_ref()
+                .and_then(|m| m.member(id))
+                .filter(|m| m.status.in_view())
+                .map(|m| m.addr.to_string())
+        };
+        let addr = addr.ok_or_else(|| {
+            Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
+        })?;
+        let link = self.dial(&addr).await?;
+        if link.worker != id {
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                format!("{addr} is now worker {}, not {id}", link.worker),
+            ));
+        }
+        Ok(link)
+    }
+
+    // ----- membership ------------------------------------------------------
+
+    fn handle_output(self: &Arc<Self>, out: Output, via: Option<&Arc<Link>>) {
+        if !out.events.is_empty() {
+            let view = {
+                let guard = self.membership.lock().expect("membership lock");
+                guard.as_ref().expect("membership runs").view()
+            };
+            let size = view.members().len();
+            *self.view.write().expect("view lock") = view;
+            let mut changed = false;
+            for event in &out.events {
+                let (what, id) = match event {
+                    Event::Joined(id) => ("joined", *id),
+                    Event::Died(id) => ("died", *id),
+                    Event::Left(id) => ("left", *id),
+                    Event::Suspected(id) => ("is suspected", *id),
+                    Event::Recovered(id) => ("recovered", *id),
+                    Event::Updated(_) | Event::Refuted { .. } => continue,
+                };
+                eprintln!("noxerve: worker {id} {what}");
+                changed |= matches!(event, Event::Joined(_) | Event::Died(_) | Event::Left(_));
+                if matches!(event, Event::Died(_) | Event::Left(_)) {
+                    let gone = self.pool.lock().expect("pool lock").remove(&id);
+                    if let Some(link) = gone {
+                        tokio::spawn(async move { link.conn.close().await });
+                    }
+                }
+            }
+            if changed {
+                eprintln!("noxerve: {size} workers in view");
+            }
+        }
+        for message in out.messages {
+            let frame = Frame::Membership(message.message);
+            match (message.addr, message.to, via) {
+                (None, _, Some(link)) => {
+                    let _ = link.post(&frame);
+                }
+                (None, Some(id), None) => {
+                    let mesh = self.clone();
+                    tokio::spawn(async move {
+                        if let Ok(link) = mesh.member_link(id).await {
+                            let _ = link.post(&frame);
+                        }
+                    });
+                }
+                (None, None, None) => {}
+                (Some(addr), to, _) => {
+                    let pooled = to.and_then(|id| {
+                        self.pool
+                            .lock()
+                            .expect("pool lock")
+                            .get(&id)
+                            .filter(|l| !l.is_closed())
+                            .cloned()
+                    });
+                    if let Some(link) = pooled {
+                        let _ = link.post(&frame);
+                        continue;
+                    }
+                    let mesh = self.clone();
+                    tokio::spawn(async move {
+                        if let Ok(link) = mesh.dial(&addr).await
+                            && to.is_none_or(|id| id == link.worker)
+                        {
+                            let _ = link.post(&frame);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // ----- frames ----------------------------------------------------------
+
+    fn dispatch(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
+        match frame {
+            Frame::Hello(hello) => {
+                let member = hello.version == wire::VERSION
+                    && hello.service.as_deref() == Some(self.service.as_str())
+                    && hello.digest.as_deref() == Some(self.digest.as_str())
+                    && hello.listen.is_some()
+                    && link.worker != self.me;
+                if hello.version != wire::VERSION {
+                    eprintln!(
+                        "noxerve: peer {} speaks envelope version {}, not {}",
+                        link.peer,
+                        hello.version,
+                        wire::VERSION
+                    );
+                }
+                link.member.store(member, Ordering::Relaxed);
+                let _ = link.hello.set(hello);
+                if member {
+                    self.pool
+                        .lock()
+                        .expect("pool lock")
+                        .entry(link.worker)
+                        .or_insert_with(|| link.clone());
+                }
+            }
+            Frame::Membership(message) => {
+                if !link.is_member() {
+                    return;
+                }
+                let out = {
+                    let mut guard = self.membership.lock().expect("membership lock");
+                    match guard.as_mut() {
+                        Some(m) => m.receive(self.now(), link.worker, message),
+                        None => return,
+                    }
+                };
+                self.handle_output(out, Some(link));
+                self.wake.notify_one();
+            }
+            Frame::Call(call) => {
+                let handles = match link.resolve_all(&call.callables) {
+                    Ok(h) => h,
+                    Err(f) => {
+                        link.reply(call.id, Err(f));
+                        return;
+                    }
+                };
+                let mesh = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move {
+                    let deadline = Instant::now() + Duration::from_millis(call.deadline_ms);
+                    let answer = mesh
+                        .run_call(
+                            &link,
+                            call.function,
+                            call.args,
+                            handles,
+                            call.key,
+                            deadline,
+                            call.idempotent,
+                        )
+                        .await;
+                    link.reply(call.id, answer);
+                });
+            }
+            Frame::Invoke(invoke) => {
+                let handles = match link.resolve_all(&invoke.callables) {
+                    Ok(h) => h,
+                    Err(f) => {
+                        link.reply(invoke.id, Err(f));
+                        return;
+                    }
+                };
+                let target = match invoke.target {
+                    Target::Export(e) => link.exports.lock().expect("exports lock").target(e),
+                    Target::Named(local) if link.is_member() => Ok(ExportTarget::Own(local)),
+                    Target::Named(_) => Err(Failure::new(
+                        FailureKind::Denied,
+                        "only workers of the service invoke callables by name",
+                    )),
+                };
+                let mesh = self.clone();
+                let link = link.clone();
+                tokio::spawn(async move {
+                    let deadline = Instant::now() + Duration::from_millis(invoke.deadline_ms);
+                    let answer = match target {
+                        Err(f) => Err(f),
+                        Ok(ExportTarget::Own(local)) => {
+                            mesh.invoke_local(local, invoke.args, handles, deadline)
+                                .await
+                        }
+                        Ok(ExportTarget::Proxy(import)) => {
+                            import
+                                .link
+                                .invoke(
+                                    Target::Export(import.export),
+                                    invoke.args,
+                                    handles,
+                                    deadline,
+                                )
+                                .await
+                        }
+                    };
+                    link.reply(invoke.id, answer);
+                });
+            }
+            Frame::Reply(reply) => {
+                let waiter = link.pending.lock().expect("pending lock").remove(&reply.id);
+                let answer = match reply.result {
+                    Ok(Returned { value, callables }) => {
+                        link.resolve_all(&callables).map(|handles| (value, handles))
+                    }
+                    Err(f) => Err(f),
+                };
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(answer);
+                }
+            }
+            Frame::Release(Release { export, count }) => {
+                link.exports
+                    .lock()
+                    .expect("exports lock")
+                    .release(export, count);
+            }
+            Frame::State(StateFrame { name, message }) => {
+                if link.is_member() {
+                    self.state.receive(self, link, name, message);
+                }
+            }
+        }
+    }
+
+    // ----- calls -----------------------------------------------------------
+
+    /// Runs a call that arrived on `link`: here, or with a key on the
+    /// worker placement picks.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_call(
+        self: &Arc<Self>,
+        link: &Arc<Link>,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        key: Option<Vec<u8>>,
+        deadline: Instant,
+        idempotent: bool,
+    ) -> Answer {
+        if function == FUNCTIONS {
+            let names = self.functions.get().cloned().unwrap_or_default();
+            return Ok((
+                Value::List(names.into_iter().map(Value::Text).collect()),
+                vec![],
+            ));
+        }
+        // Sessions stay with the clients that open them directly.
+        let sessions = (!link.is_member()).then_some(link.id);
+        let Some(key) = key else {
+            return self
+                .call_local(function, args, handles, sessions, deadline)
+                .await;
+        };
+        let view = self.view();
+        let ranked = self.place(&key, view.members().len());
+        let tries = if idempotent { ranked.len().min(3) } else { 1 };
+        let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
+        let mut handles = Some(handles);
+        for (i, &target) in ranked.iter().take(tries).enumerate() {
+            let more = i + 1 < tries;
+            // Callables in the arguments go to the first worker tried; a
+            // retry passes copies.
+            let these = if more {
+                handles
+                    .as_ref()
+                    .map(|h| h.iter().map(Handle::duplicate).collect())
+            } else {
+                handles.take()
+            }
+            .unwrap_or_default();
+            let answer = if target == self.me {
+                self.call_local(function.clone(), args.clone(), these, sessions, deadline)
+                    .await
+            } else {
+                match self.member_link(target).await {
+                    Ok(l) => {
+                        l.call(&function, args.clone(), these, None, deadline, idempotent)
+                            .await
+                    }
+                    Err(f) => Err(f),
+                }
+            };
+            match answer {
+                Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
+                other => return other,
+            }
+        }
+        Err(last)
+    }
+
+    /// Hands a call to this worker.
+    pub(crate) async fn call_local(
+        &self,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        sessions: Option<u64>,
+        deadline: Instant,
+    ) -> Answer {
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job::Call {
+                function,
+                args,
+                handles,
+                sessions,
+                reply,
+            })
+            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
+        wait(answer, deadline).await
+    }
+
+    /// Hands an invocation of one of its callables to this worker.
+    pub(crate) async fn invoke_local(
+        &self,
+        local_id: u64,
+        args: Value,
+        handles: Vec<Handle>,
+        deadline: Instant,
+    ) -> Answer {
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job::Invoke {
+                local_id,
+                args,
+                handles,
+                reply,
+            })
+            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
+        wait(answer, deadline).await
+    }
+
+    /// `peer.call`: calls `function` on worker `target` of this service.
+    pub(crate) async fn peer_call(
+        self: &Arc<Self>,
+        target: WorkerId,
+        function: &str,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+    ) -> Answer {
+        if !self.view().contains(target) {
+            return Err(Failure::new(
+                FailureKind::NotFound,
+                format!("no worker {target}"),
+            ));
+        }
+        let deadline = Instant::now() + CALL_DEADLINE;
+        let link = self.member_link(target).await?;
+        link.call(function, args, handles, None, deadline, false)
+            .await
+    }
+
+    /// Invokes a callable held by this worker, wherever it lives. Own
+    /// callables are not handled here.
+    pub(crate) async fn invoke(
+        self: &Arc<Self>,
+        handle: &Handle,
+        args: Value,
+        handles: Vec<Handle>,
+    ) -> Answer {
+        let deadline = Instant::now() + CALL_DEADLINE;
+        match &handle.route {
+            Route::Import(import) => {
+                import
+                    .link
+                    .invoke(Target::Export(import.export), args, handles, deadline)
+                    .await
+            }
+            Route::Named => {
+                let owner = handle.name().owner;
+                let link = self.member_link(owner).await.map_err(|f| {
+                    Failure::new(
+                        FailureKind::Unavailable,
+                        format!("the owner of {} is gone: {}", handle.name(), f.message),
+                    )
+                })?;
+                link.invoke(
+                    Target::Named(handle.name().local_id),
+                    args,
+                    handles,
+                    deadline,
+                )
+                .await
+            }
+            Route::Own(_) => Err(Failure::new(FailureKind::Invalid, "an own callable")),
+        }
+    }
+
+    // ----- state -----------------------------------------------------------
+
+    /// Sends a state frame to worker `to` of this service.
+    pub(crate) fn send_state(self: &Arc<Self>, to: WorkerId, frame: StateFrame) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            if let Ok(link) = mesh.member_link(to).await {
+                let _ = link.post(&Frame::State(frame));
+            }
+        });
+    }
+
+    fn anti_entropy(self: &Arc<Self>) {
+        let others: Vec<WorkerId> = self
+            .view()
+            .members()
+            .iter()
+            .copied()
+            .filter(|&w| w != self.me)
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        let peer = others[(random_u64() % others.len() as u64) as usize];
+        for frame in self.state.digests() {
+            self.send_state(peer, frame);
+        }
+    }
+
+    /// Statistics for tests and diagnostics: (links, exports, imports).
+    pub fn table_sizes(&self) -> (usize, usize, usize) {
+        let links: Vec<_> = self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .cloned()
+            .collect();
+        let exports = links
+            .iter()
+            .map(|l| l.exports.lock().expect("exports lock").len())
+            .sum();
+        let imports = links
+            .iter()
+            .map(|l| l.imports.lock().expect("imports lock").len())
+            .sum();
+        (links.len(), exports, imports)
+    }
+}
+
+async fn wait(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Answer {
+    match tokio::time::timeout_at(deadline.into(), answer).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => Err(Failure::new(FailureKind::Unavailable, "the worker stopped")),
+        Err(_) => Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
+    }
+}
+
+/// A random number from the operating system's hash seeds.
+pub(crate) fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(Instant::now().elapsed().as_nanos());
+    h.finish()
+}
+
+/// One connection, to a worker or a client, with its callable tables.
+pub struct Link {
+    pub(crate) id: u64,
+    peer: PeerId,
+    pub(crate) worker: WorkerId,
+    hello: OnceLock<Hello>,
+    dialed: OnceLock<String>,
+    member: AtomicBool,
+    out: mpsc::UnboundedSender<Bytes>,
+    conn: Arc<dyn Connection>,
+    next_request: AtomicU64,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    pub(crate) exports: Mutex<Exports>,
+    pub(crate) imports: Mutex<Imports>,
+    closed: AtomicBool,
+    counts: Counts,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("id", &self.id)
+            .field("worker", &self.worker)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Link {
+    pub(crate) fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    /// Whether the peer is a worker of the same service and package.
+    pub(crate) fn is_member(&self) -> bool {
+        self.member.load(Ordering::Relaxed)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Queues a frame. Fails if it is too large or the link is closed.
+    pub(crate) fn post(&self, frame: &Frame) -> Result<(), Failure> {
+        let bytes = wire::encode(frame)?;
+        if bytes.len() > MAX_FRAME {
+            return Err(Failure::new(
+                FailureKind::Failed,
+                format!(
+                    "the message takes {} bytes; a frame holds {MAX_FRAME}",
+                    bytes.len()
+                ),
+            ));
+        }
+        self.out
+            .send(bytes)
+            .map_err(|_| Failure::new(FailureKind::Unavailable, "the link closed"))
+    }
+
+    fn resolve(self: &Arc<Self>, desc: &Desc) -> Result<Handle, Failure> {
+        match *desc {
+            Desc::Lent {
+                export,
+                owner,
+                local_id,
+            } => {
+                let import = self
+                    .imports
+                    .lock()
+                    .expect("imports lock")
+                    .receive(self, export);
+                Ok(Handle::imported(
+                    crate::callables::CallableRef { owner, local_id },
+                    import,
+                ))
+            }
+            Desc::Returned { export } => {
+                self.exports.lock().expect("exports lock").returned(export)
+            }
+            Desc::Named { owner, local_id } => Ok(Handle::named(crate::callables::CallableRef {
+                owner,
+                local_id,
+            })),
+        }
+    }
+
+    fn resolve_all(self: &Arc<Self>, descs: &[Desc]) -> Result<Vec<Handle>, Failure> {
+        descs.iter().map(|d| self.resolve(d)).collect()
+    }
+
+    fn export_all(self: &Arc<Self>, handles: Vec<Handle>) -> Vec<Desc> {
+        let mut exports = self.exports.lock().expect("exports lock");
+        handles
+            .into_iter()
+            .map(|h| exports.export(self, h))
+            .collect()
+    }
+
+    /// Answers request `id`.
+    fn reply(self: &Arc<Self>, id: u64, answer: Answer) {
+        let result = answer.map(|(value, handles)| Returned {
+            value,
+            callables: self.export_all(handles),
+        });
+        if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
+            let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
+        }
+    }
+
+    async fn request(&self, frame: impl FnOnce(u64) -> Frame, deadline: Instant) -> Answer {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("pending lock").insert(id, tx);
+        if self.is_closed() {
+            self.pending.lock().expect("pending lock").remove(&id);
+            return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
+        }
+        if let Err(f) = self.post(&frame(id)) {
+            self.pending.lock().expect("pending lock").remove(&id);
+            return Err(f);
+        }
+        let answer = tokio::time::timeout_at(deadline.into(), rx).await;
+        self.pending.lock().expect("pending lock").remove(&id);
+        match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(Failure::new(
+                FailureKind::Unavailable,
+                format!("the link to worker {} closed", self.worker),
+            )),
+            Err(_) => Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
+        }
+    }
+
+    /// Calls `function` on the peer.
+    pub(crate) async fn call(
+        self: &Arc<Self>,
+        function: &str,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        key: Option<Vec<u8>>,
+        deadline: Instant,
+        idempotent: bool,
+    ) -> Answer {
+        let callables = self.export_all(handles);
+        let deadline_ms = remaining_ms(deadline);
+        self.request(
+            |id| {
+                Frame::Call(Call {
+                    id,
+                    function: function.to_string(),
+                    args,
+                    callables,
+                    key,
+                    deadline_ms,
+                    idempotent,
+                })
+            },
+            deadline,
+        )
+        .await
+    }
+
+    /// Invokes a callable on the peer.
+    pub(crate) async fn invoke(
+        self: &Arc<Self>,
+        target: Target,
+        args: Value,
+        handles: Vec<Handle>,
+        deadline: Instant,
+    ) -> Answer {
+        let callables = self.export_all(handles);
+        let deadline_ms = remaining_ms(deadline);
+        self.request(
+            |id| {
+                Frame::Invoke(Invoke {
+                    id,
+                    target,
+                    args,
+                    callables,
+                    deadline_ms,
+                })
+            },
+            deadline,
+        )
+        .await
+    }
+
+    /// The last reference to an import went: give it back.
+    pub(crate) fn drop_import(&self, export: u64) {
+        let count = self
+            .imports
+            .lock()
+            .expect("imports lock")
+            .drop_import(export);
+        if let Some(count) = count
+            && !self.is_closed()
+        {
+            let _ = self.post(&Frame::Release(Release { export, count }));
+        }
+    }
+
+    /// The connection is gone: fail what waits, and drop the tables.
+    fn shut(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.pending.lock().expect("pending lock").clear();
+        let exports = std::mem::take(&mut *self.exports.lock().expect("exports lock"));
+        drop(exports);
+    }
+}
+
+fn remaining_ms(deadline: Instant) -> u64 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::call::{Client, Options};
+    use crate::host::{Host, Worker, WorkerConfig};
+    use noxerve_pkg::Manifest;
+
+    const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
+    const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
+
+    /// Starts a hello worker on QUIC, joining through `join`; returns its
+    /// mesh and address.
+    async fn worker(host: &Host, root: &std::path::Path, join: Vec<String>) -> (Arc<Mesh>, String) {
+        let component = host.compile(HELLO_WASM).unwrap();
+        let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let (mesh, inbox) = Mesh::new(MeshConfig {
+            key: key.clone(),
+            service: manifest.service.id.clone(),
+            digest: "test".into(),
+            salt: ClusterSalt::derive(b"test"),
+            replicas: 3,
+            // The hello service declares a map; the mesh also keeps a
+            // register, which the tests use directly.
+            state: manifest
+                .state
+                .iter()
+                .map(|(name, s)| (name.clone(), s.kind))
+                .chain([("config".to_string(), noxerve_pkg::StateKind::Register)])
+                .collect(),
+        });
+        let config = WorkerConfig {
+            mesh: mesh.clone(),
+            inbox,
+            root: root.into(),
+            assets: None,
+        };
+        let mut w = Worker::spawn(host, &component, manifest, config)
+            .await
+            .unwrap();
+        w.start().await.unwrap().unwrap();
+        let addr: LinkAddr = "quic://127.0.0.1:0".parse().unwrap();
+        let listener = crate::serve::listen(key, &addr).await.unwrap();
+        let at = listener.local_addr().to_string();
+        tokio::spawn(async move {
+            crate::serve::serve(&mut w, listener, join, std::future::pending())
+                .await
+                .unwrap();
+        });
+        (mesh, at)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    async fn client(addr: &str) -> Client {
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let conn = crate::serve::connect(key, &addr.parse().unwrap(), None)
+            .await
+            .unwrap();
+        Client::new(conn).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_workers_route_calls_lend_callables_and_replicate_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::new(None).unwrap();
+        let (a, at_a) = worker(&host, &dir.path().join("a"), vec![]).await;
+        let (b, at_b) = worker(&host, &dir.path().join("b"), vec![at_a.clone()]).await;
+        until("both see both", || {
+            a.view().members().len() == 2 && b.view().members().len() == 2
+        })
+        .await;
+
+        // A key that placement gives to A, called through B.
+        let key = (0..)
+            .map(|i| format!("k{i}").into_bytes())
+            .find(|k| b.place(k, 1) == [a.me()])
+            .unwrap();
+        let mut c = client(&at_b).await;
+        let options = Options {
+            key: Some(key),
+            ..Options::default()
+        };
+        let whoami = c
+            .call_with("greet.whoami", vec![], &[], &options)
+            .await
+            .unwrap();
+        let Value::Map(info) = whoami.value else {
+            panic!("{whoami:?}")
+        };
+        assert_eq!(info["worker"], Value::Int(a.me() as i64));
+
+        // A's greeter, lent to the client through B, invoked through B.
+        let greeter = c
+            .call_with("greet.greeter", vec![], &[], &options)
+            .await
+            .unwrap();
+        let [lent] = greeter.callables[..] else {
+            panic!("{greeter:?}")
+        };
+        assert_eq!(lent.name.owner, a.me());
+        let greeting = c
+            .invoke(&lent, Value::Null, &[], CALL_DEADLINE)
+            .await
+            .unwrap();
+        assert_eq!(
+            greeting.value,
+            Value::Text(format!("hello from worker {}", a.me()))
+        );
+        let (_, b_exports, b_imports) = b.table_sizes();
+        let (_, a_exports, _) = a.table_sizes();
+        assert_eq!((b_exports, b_imports, a_exports), (1, 1, 1));
+
+        // B's worker gets A's greeter with a peer call and invokes it.
+        let relayed = c
+            .call("greet.relay", vec![Value::Int(a.me() as i64)])
+            .await
+            .unwrap();
+        assert_eq!(
+            relayed.value,
+            Value::Map([("ok".to_string(), greeting.value.clone())].into())
+        );
+
+        // Closing the client gives everything back, down to the owner,
+        // whose worker frees the callables.
+        c.close().await;
+        until("the tables are empty", || {
+            a.table_sizes().1 == 0 && b.table_sizes().1 == 0 && b.table_sizes().2 == 0
+        })
+        .await;
+        let deadline = Instant::now() + CALL_DEADLINE;
+        let freed = a
+            .invoke_local(lent.name.local_id, Value::Null, vec![], deadline)
+            .await;
+        assert!(
+            matches!(&freed, Err(f) if f.kind == FailureKind::NotFound),
+            "{freed:?}"
+        );
+
+        // A session on A records a visitor, which B reads.
+        let mut c = client(&at_a).await;
+        let session = c
+            .call(
+                "greet.[constructor]session",
+                vec![Value::Text("ada".into())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session.value,
+            Value::Map([("ok".to_string(), Value::Text("session:1".into()))].into())
+        );
+        let greeted = c
+            .call(
+                "greet.[method]session.greet",
+                vec![Value::Text("session:1".into())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            greeted.value,
+            Value::Text(format!("hello, ada, from worker {}", a.me()))
+        );
+        c.close().await;
+        // The write reached B with A's delta, or reaches it by
+        // anti-entropy.
+        let mut c = client(&at_b).await;
+        let mut seen = Value::Null;
+        for _ in 0..50 {
+            seen = c
+                .call("greet.seen", vec![Value::Text("ada".into())])
+                .await
+                .unwrap()
+                .value;
+            if seen != Value::Null {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(seen, Value::Int(a.me() as i64));
+
+        // A register: written on A, read on B through the quorum, removed
+        // on B, read on A.
+        let stored = crate::wire::Stored {
+            data: vec![1, 2, 3],
+            callables: vec![],
+        };
+        a.state
+            .put(&a, "config", b"mode".to_vec(), Some(stored.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            b.state.get(&b, "config", b"mode").await.unwrap(),
+            Some(stored)
+        );
+        b.state
+            .put(&b, "config", b"mode".to_vec(), None)
+            .await
+            .unwrap();
+        assert_eq!(a.state.get(&a, "config", b"mode").await.unwrap(), None);
+        c.close().await;
+    }
+}

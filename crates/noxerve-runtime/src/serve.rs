@@ -1,5 +1,5 @@
-//! A worker process: its directory and peer key, its link, and serving
-//! calls from clients over that link (see [`crate::call`]).
+//! A worker process: its directory and peer key, its link, and serving it:
+//! the mesh around it ([`crate::mesh`]) and the jobs the mesh gives it.
 //!
 //! Each worker keeps its own directory under the node's data directory:
 //!
@@ -13,13 +13,14 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use noxerve_datatype::Value;
 use noxerve_net::{Connection, Link, LinkAddr, LinkError, Listener, PeerId, PeerKey, QuicLink};
 use noxerve_placement::WorkerId;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::sync::oneshot;
 
-use crate::call::{FUNCTIONS, Failure, FailureKind, Request, Response, decode, encode};
-use crate::host::{CallableRef, HostError, Worker};
+use crate::callables::Handle;
+use crate::host::{HostError, Worker};
+use crate::mesh::Answer;
 
 /// The peer key file in a worker's directory.
 pub const PEER_KEY: &str = "peer.key";
@@ -44,12 +45,14 @@ pub enum ServeError {
     Invalid(String),
 }
 
-/// A worker's id: the first 63 bits of its peer ID, so that it fits a
-/// signed 64-bit integer in every language and in NoxDataType.
+/// A worker's id: the first 8 bytes of its peer ID, read as a big-endian
+/// unsigned integer, with the top bit cleared, so that it fits a signed
+/// 64-bit integer in every language and in NoxDataType. Membership,
+/// placement and the WIT `worker-id` use it (docs/protocol.md, section 2.4).
 pub fn worker_id(peer: &PeerId) -> WorkerId {
     let mut first = [0u8; 8];
     first.copy_from_slice(&peer.as_bytes()[..8]);
-    u64::from_be_bytes(first) >> 1
+    u64::from_be_bytes(first) & !(1 << 63)
 }
 
 /// Which worker of a service to run on this node.
@@ -189,176 +192,73 @@ pub async fn connect(
     }
 }
 
-/// What a connection asks of the worker.
-enum Job {
-    Call(Request, oneshot::Sender<Response>),
-    /// A connection closed: the callables it was given.
-    Release(Vec<CallableRef>),
+/// What the mesh asks of the worker. The worker runs one job at a time,
+/// in order.
+#[derive(Debug)]
+pub enum Job {
+    /// Run `function`.
+    Call {
+        /// `interface.function`.
+        function: String,
+        /// The arguments, one per parameter.
+        args: Vec<Value>,
+        /// The callables the arguments refer to.
+        handles: Vec<Handle>,
+        /// The client connection whose sessions the call may use and
+        /// return, if it came from a client connected to this worker.
+        sessions: Option<u64>,
+        /// Where the answer goes.
+        reply: oneshot::Sender<Answer>,
+    },
+    /// Invoke one of the worker's callables.
+    Invoke {
+        /// Its local id.
+        local_id: u64,
+        /// The argument.
+        args: Value,
+        /// The callables the argument refers to.
+        handles: Vec<Handle>,
+        /// Where the answer goes.
+        reply: oneshot::Sender<Answer>,
+    },
+    /// The runtime took (`+1`) or gave back (`-1`) a reference to the
+    /// worker's callable with this local id.
+    Count(u64, i32),
+    /// A client connection closed: its sessions end.
+    Closed(u64),
 }
 
-/// Serves calls on `listener` until `shutdown` completes. The worker
-/// answers one call at a time, in the order they arrive. Callables
-/// returned on a connection are released when it closes.
+/// Serves the worker on `listener` until `shutdown` completes: runs the
+/// mesh (membership, joining through `join`; calls; replication) and the
+/// jobs it gives the worker, one at a time.
 ///
-/// Returns when `shutdown` completes, after closing the listener and every
-/// connection. Does not call `lifecycle.stop`.
+/// On shutdown the worker leaves the group and closes its links. Does not
+/// call `lifecycle.stop`.
 pub async fn serve(
     worker: &mut Worker,
     listener: Box<dyn Listener>,
+    join: Vec<String>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), HostError> {
-    let (jobs, mut incoming) = mpsc::channel::<Job>(64);
-    let accept = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok(conn) => {
-                        connections.spawn(connection(conn, jobs.clone()));
-                    }
-                    Err(LinkError::Closed) => break,
-                    Err(_) => {}
-                },
-                // Reap finished connections as they end.
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            }
-        }
-    });
-
+    let mesh = worker.mesh().clone();
+    mesh.set_functions(worker.functions());
+    mesh.start(listener, join);
     tokio::pin!(shutdown);
-    let result = loop {
+    loop {
         let job = tokio::select! {
             biased;
-            () = &mut shutdown => break Ok(()),
-            job = incoming.recv() => match job {
+            () = &mut shutdown => break,
+            job = worker.next_job() => match job {
                 Some(job) => job,
-                None => break Ok(()),
+                None => break,
             },
         };
-        match job {
-            Job::Call(request, reply) => {
-                let _ = reply.send(answer(worker, request).await);
-            }
-            Job::Release(callables) => {
-                if let Err(e) = release_all(worker, callables).await {
-                    break Err(e);
-                }
-            }
+        if let Err(e) = worker.run(job).await {
+            eprintln!("noxerve: the worker failed: {e}");
         }
-    };
-    // Dropping the task drops the listener and every connection.
-    accept.abort();
-    let _ = accept.await;
-    result
-}
-
-async fn release_all(worker: &mut Worker, callables: Vec<CallableRef>) -> Result<(), HostError> {
-    for c in callables {
-        worker.release(c).await?;
     }
+    mesh.leave().await;
     Ok(())
-}
-
-/// Serves one connection: requests in, responses out.
-async fn connection(conn: Box<dyn Connection>, jobs: mpsc::Sender<Job>) {
-    let mut held = Vec::new();
-    while let Ok(Some(frame)) = conn.recv().await {
-        let response = match decode::<Request>(&frame) {
-            Ok(request) => {
-                let (reply, answer) = oneshot::channel();
-                if jobs.send(Job::Call(request, reply)).await.is_err() {
-                    break;
-                }
-                match answer.await {
-                    Ok(response) => response,
-                    Err(_) => break,
-                }
-            }
-            Err(failure) => failed(0, failure),
-        };
-        held.extend(response.callables.iter().copied());
-        let id = response.id;
-        let sent = match encode(&response) {
-            Ok(bytes) => conn.send(bytes).await,
-            Err(failure) => send_failure(&*conn, id, failure).await,
-        };
-        let sent = match sent {
-            Err(LinkError::FrameTooLarge { size, max }) => {
-                let message = format!("the result takes {size} bytes; a frame holds {max}");
-                send_failure(&*conn, id, Failure::new(FailureKind::Failed, message)).await
-            }
-            other => other,
-        };
-        if sent.is_err() {
-            break;
-        }
-    }
-    conn.close().await;
-    if !held.is_empty() {
-        let _ = jobs.send(Job::Release(held)).await;
-    }
-}
-
-async fn send_failure(conn: &dyn Connection, id: u64, failure: Failure) -> Result<(), LinkError> {
-    match encode(&failed(id, failure)) {
-        Ok(bytes) => conn.send(bytes).await,
-        Err(_) => Err(LinkError::Closed),
-    }
-}
-
-fn failed(id: u64, failure: Failure) -> Response {
-    Response {
-        id,
-        result: None,
-        callables: Vec::new(),
-        error: Some(failure),
-    }
-}
-
-/// Runs one request on the worker.
-async fn answer(worker: &mut Worker, request: Request) -> Response {
-    let id = request.id;
-    if request.function == FUNCTIONS {
-        let names = worker
-            .functions()
-            .into_iter()
-            .map(noxerve_datatype::Value::Text)
-            .collect();
-        return Response {
-            id,
-            result: Some(noxerve_datatype::Value::List(names)),
-            callables: Vec::new(),
-            error: None,
-        };
-    }
-    if !request.function.contains('.') {
-        return failed(
-            id,
-            Failure::new(
-                FailureKind::NotFound,
-                format!(
-                    "no request `{}`; call `interface.function`, or `{FUNCTIONS}`",
-                    request.function
-                ),
-            ),
-        );
-    }
-    match worker.call_value(&request.function, &request.args).await {
-        Ok(reply) => Response {
-            id,
-            result: Some(reply.value),
-            callables: reply.callables,
-            error: None,
-        },
-        Err(e) => {
-            let kind = match e {
-                HostError::NoSuchFunction(_) => FailureKind::NotFound,
-                HostError::Types { .. } => FailureKind::Invalid,
-                _ => FailureKind::Failed,
-            };
-            failed(id, Failure::new(kind, e.to_string()))
-        }
-    }
 }
 
 /// Creates `dir` and its parents; on Unix, `dir` itself is readable by
@@ -382,6 +282,16 @@ mod tests {
         let id = worker_id(&PeerId([0xff; 32]));
         assert_eq!(id, i64::MAX as u64);
         assert_eq!(worker_id(&PeerId([0; 32])), 0);
+        // The first 8 bytes, big-endian, top bit cleared; the rest is
+        // ignored.
+        let mut bytes = [0xee; 32];
+        bytes[..8].copy_from_slice(&[0x81, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(worker_id(&PeerId(bytes)), 0x0102_0304_0506_0708);
+        // The peer ID of RFC 8032's test 1 key (docs/protocol.md, 2.3).
+        let peer: PeerId = "6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f0062"
+            .parse()
+            .unwrap();
+        assert_eq!(worker_id(&peer), 0x6c31_0412_68f4_7160);
     }
 
     #[test]

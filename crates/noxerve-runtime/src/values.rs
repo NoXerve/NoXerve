@@ -15,7 +15,8 @@
 //! | `enum` | `Text` |
 //! | `result<T, E>` | `Map` `{"ok": T}` or `{"err": E}`, `Null` without a payload |
 //! | `flags` | `List` of `Text` |
-//! | `callable` (results only) | `Callable` |
+//! | `callable` | `Callable` |
+//! | a session (`own`, `borrow`) | `Text`, `session:<n>`, for a client connected to the worker |
 
 use std::collections::BTreeMap;
 
@@ -23,8 +24,12 @@ use noxerve_datatype::Value;
 use wasmtime::component::types::{Case, Field};
 use wasmtime::component::{ResourceAny, Type, Val};
 
-/// Converts an argument to the component value of type `ty`.
-pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
+/// A converter for arguments of handle types (`own<T>`, `borrow<T>`).
+pub(crate) type Handles<'a> = dyn FnMut(&Value, &Type) -> Result<Val, String> + 'a;
+
+/// Converts an argument to the component value of type `ty`. `handles`
+/// converts the arguments of handle types, or refuses them.
+pub(crate) fn to_val(value: &Value, ty: &Type, handles: &mut Handles<'_>) -> Result<Val, String> {
     let mismatch = || format!("expected {}, got {}", type_name(ty), describe(value));
     Ok(match ty {
         Type::Bool => match value {
@@ -58,7 +63,7 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
                 Value::List(items) => Val::List(
                     items
                         .iter()
-                        .map(|v| to_val(v, &elem))
+                        .map(|v| to_val(v, &elem, handles))
                         .collect::<Result<_, _>>()?,
                 ),
                 _ => return Err(mismatch()),
@@ -70,7 +75,7 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
                 Value::List(items) if items.len() == list.len() as usize => Val::FixedLengthList(
                     items
                         .iter()
-                        .map(|v| to_val(v, &elem))
+                        .map(|v| to_val(v, &elem, handles))
                         .collect::<Result<_, _>>()?,
                 ),
                 _ => return Err(mismatch()),
@@ -80,13 +85,13 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
             Value::Map(entries) if map.key() == Type::String => Val::Map(
                 entries
                     .iter()
-                    .map(|(k, v)| Ok((Val::String(k.clone()), to_val(v, &map.value())?)))
+                    .map(|(k, v)| Ok((Val::String(k.clone()), to_val(v, &map.value(), handles)?)))
                     .collect::<Result<_, String>>()?,
             ),
             _ => return Err(mismatch()),
         },
         Type::Record(record) => match value {
-            Value::Map(entries) => Val::Record(fields(entries, record.fields())?),
+            Value::Map(entries) => Val::Record(fields(entries, record.fields(), handles)?),
             _ => return Err(mismatch()),
         },
         Type::Tuple(tuple) => match value {
@@ -94,7 +99,7 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
                 items
                     .iter()
                     .zip(tuple.types())
-                    .map(|(v, t)| to_val(v, &t))
+                    .map(|(v, t)| to_val(v, &t, handles))
                     .collect::<Result<_, _>>()?,
             ),
             _ => return Err(mismatch()),
@@ -111,7 +116,7 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
             };
             let payload = match (found.ty, payload) {
                 (None, None | Some(Value::Null)) => None,
-                (Some(t), Some(p)) => Some(Box::new(to_val(p, &t)?)),
+                (Some(t), Some(p)) => Some(Box::new(to_val(p, &t, handles)?)),
                 (Some(t), None) => return Err(format!("case `{name}` needs a {}", type_name(&t))),
                 (None, Some(_)) => return Err(format!("case `{name}` has no payload")),
             };
@@ -130,7 +135,7 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
         },
         Type::Option(option) => match value {
             Value::Null => Val::Option(None),
-            v => Val::Option(Some(Box::new(to_val(v, &option.ty())?))),
+            v => Val::Option(Some(Box::new(to_val(v, &option.ty(), handles)?))),
         },
         Type::Result(result) => {
             let (name, payload) = case(value).ok_or_else(mismatch)?;
@@ -145,7 +150,7 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
             };
             let payload = match (side, payload) {
                 (None, None | Some(Value::Null)) => None,
-                (Some(t), Some(p)) => Some(Box::new(to_val(p, &t)?)),
+                (Some(t), Some(p)) => Some(Box::new(to_val(p, &t, handles)?)),
                 (Some(t), None) => return Err(format!("`{name}` needs a {}", type_name(&t))),
                 (None, Some(_)) => return Err(format!("`{name}` has no payload")),
             };
@@ -167,9 +172,7 @@ pub(crate) fn to_val(value: &Value, ty: &Type) -> Result<Val, String> {
             ),
             _ => return Err(mismatch()),
         },
-        Type::Own(_) | Type::Borrow(_) => {
-            return Err("handles cannot be passed as arguments here yet".into());
-        }
+        Type::Own(_) | Type::Borrow(_) => handles(value, ty)?,
         Type::Future(_) | Type::Stream(_) | Type::ErrorContext => {
             return Err(format!("{} cannot be passed as an argument", type_name(ty)));
         }
@@ -272,13 +275,16 @@ pub(crate) fn from_val(
 fn fields<'a>(
     entries: &BTreeMap<String, Value>,
     declared: impl Iterator<Item = Field<'a>>,
+    handles: &mut Handles<'_>,
 ) -> Result<Vec<(String, Val)>, String> {
     let mut out = Vec::new();
     let mut known = Vec::new();
     for field in declared {
         known.push(field.name);
         let val = match entries.get(field.name) {
-            Some(v) => to_val(v, &field.ty).map_err(|e| format!("field `{}`: {e}", field.name))?,
+            Some(v) => {
+                to_val(v, &field.ty, handles).map_err(|e| format!("field `{}`: {e}", field.name))?
+            }
             None if matches!(field.ty, Type::Option(_)) => Val::Option(None),
             None => return Err(format!("missing field `{}`", field.name)),
         };

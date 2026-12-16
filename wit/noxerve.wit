@@ -35,7 +35,9 @@ package noxerve:platform@0.1.0;
 
 /// Shared types.
 interface types {
-    /// Identifies a worker across the whole deployment.
+    /// Identifies a worker across the whole deployment: the first 8 bytes of
+    /// the worker's peer ID, big-endian, with the top bit cleared, so that it
+    /// also fits a signed 64-bit integer.
     type worker-id = u64;
 
     /// Errors returned by the platform and by dynamic calls.
@@ -84,25 +86,30 @@ interface node {
     /// This worker's id.
     my-id: func() -> worker-id;
 
-    /// The workers of this service in the current view.
+    /// The workers of this service in the current view, this one included:
+    /// the members that membership reports alive or suspected.
     peers: func() -> list<worker-id>;
 
     /// Deterministic placement: the `k` distinct workers of this service
-    /// responsible for `key`. Every worker computes the same answer without
-    /// communicating.
+    /// responsible for `key`, over the current view. Every worker with the
+    /// same view computes the same answer without communicating.
     place: func(key: list<u8>, k: u32) -> list<worker-id>;
 }
 
 /// Calling other workers of the same service. `function` names one of this
 /// service's own exports as `interface.function`; the node converts the
-/// NoxDataType arguments to its declared types.
+/// NoxDataType arguments to its declared types. The value of `args` is a
+/// list with one value per parameter, in order, and its callables go with
+/// it. A call to a worker that is not in the current view fails with
+/// `not-found`.
 interface peer {
     use types.{worker-id, payload, error};
 
     /// Calls one peer.
     call: func(target: worker-id, function: string, args: payload) -> result<payload, error>;
 
-    /// Calls every peer in the current view and collects the replies.
+    /// Calls every other worker in the current view, all at once, and
+    /// collects the replies.
     broadcast: func(function: string, args: payload) -> list<tuple<worker-id, result<payload, error>>>;
 }
 

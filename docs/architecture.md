@@ -166,7 +166,48 @@ Installing is planned to be declarative too: a deployment file pinned by hash, w
 
 ## How a call travels
 
-A worker of service A calls a function on a worker of service B. Each is its own process, with its own runtime:
+Every call between processes is a frame on a link: a client's call to a worker, a worker's call to another worker of its service, and an invocation of a callable. The frames are defined in [protocol.md, section 9](protocol.md#9-frames-between-runtimes-version-0-provisional).
+
+**Joining.** A worker starts with the addresses of one or more workers of its service (`noxerve run <service> --join <link-addr>`, or `join` in the settings) and joins through any of them; no worker is special. Its runtime greets every peer with a hello that names the service and its package digest, so only workers of the same service and package form a group. The runtimes then run gossip membership over their links, with a timer driving the protocol periods. The result is the **view**: the workers each runtime considers alive. `node.peers` and `node.place` read it, and a crashed worker leaves every view within a bound that grows with the logarithm of the group's size (10 seconds for three workers).
+
+**Choosing the worker.** A call that carries a key runs on the worker that placement ranks first for that key, over the receiving runtime's view, with the service id as the domain. If that is another worker, the receiving runtime forwards the call once, over a pooled link to that worker, and passes its reply back. A call without a key runs where it arrives. Every call has a deadline, and the time left travels with each hop. Only a call marked idempotent is tried again, on the next worker in placement order, when its worker cannot be reached or does not answer in time.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R2 as Runtime of worker 2
+    participant R1 as Runtime of worker 1
+    participant W1 as Worker 1 (wasm)
+    C->>R2: call greet.greeter, key "ada"
+    Note over R2: placement ranks worker 1 first for "ada"
+    R2->>R1: call greet.greeter (forwarded once, remaining deadline)
+    R1->>W1: greet.greeter()
+    W1-->>R1: a callable
+    Note over R1: export it on the link to worker 2
+    R1-->>R2: reply with the callable lent
+    Note over R2: import it, and lend it on to the client as a proxy
+    R2-->>C: reply with the callable lent
+    C->>R2: invoke the callable
+    R2->>R1: invoke it
+    R1->>W1: callables.invoke(local id)
+    W1-->>R1: "hello from worker 1"
+    R1-->>R2: reply
+    R2-->>C: reply
+```
+
+**Callables.** A callable always belongs to the worker that created it. When one crosses a link, the sending runtime adds it to that connection's export table and the receiving runtime to its import table; a runtime that passes on a callable it borrowed lends it as a proxy, and invocations follow the chain back to the owner. When the last holder on a connection lets go, its runtime releases the import, counting what it received so that a release never overtakes a new loan. When no table, handle or stored value refers to a callable any more, the owner's runtime calls the worker's `callables.drop`.
+
+**Sessions.** A function that returns a session to a client returns it as an opaque handle that stays valid while the client's connection is open; the session's methods run on the worker that holds it.
+
+**Peer calls.** A worker calls another worker of its service with `peer.call`, which sends the same call frame to that worker without a key, and `peer.broadcast`, which sends it to every other worker in the view at once.
+
+**State.** A write to declared state is not a call to a particular worker. The runtime applies it and replicates it to the key's replica set, which placement picks from the view: a `map` sends the change to the other replicas at once and repairs any difference by comparing digests on a timer, and a `register` reads and writes through majority quorums of its replica set, fenced by the view epoch. See [replication.md](replication.md).
+
+A worker runs one call or invocation at a time. While it waits for the reply to its own outgoing call, its runtime keeps forwarding calls, answering membership and replicating state.
+
+### Calls to other services (planned)
+
+A worker of service A calls a function on a worker of service B in the same way. A imports the interface `example:kv/store` and B exports it; each runtime encodes and decodes the arguments, and callables and resource handles in them become entries in the runtimes' tables, so they keep working on the other side:
 
 ```mermaid
 sequenceDiagram
@@ -176,15 +217,13 @@ sequenceDiagram
     participant B as Worker of B (wasm)
     A->>NA: put(k, v) on its import of example:kv/store
     Note over NA: pick B's worker by placement<br/>(a session stays with its worker)<br/>export callables and handles in the arguments
-    NA->>NB: the call, on a stream of their link
+    NA->>NB: the call, on their link
     Note over NB: import those callables and handles as proxies
     NB->>B: put(k, v) on its export of example:kv/store
     B-->>NB: result
     NB-->>NA: result
     NA-->>A: result
 ```
-
-A imports the interface `example:kv/store` and B exports it. Each runtime encodes and decodes the arguments; callables and resource handles in them become entries in the runtimes' tables, so they keep working on the other side.
 
 The path is the same whether the two workers share a node or not; only the link differs.
 

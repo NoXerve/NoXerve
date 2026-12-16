@@ -2,24 +2,33 @@
 //! (`noxerve:platform`), and dynamic calls into the worker's own exports.
 //!
 //! Each worker is its own process, so a [`Worker`] owns its whole wasmtime
-//! store. Several workers never share a process.
+//! store. Several workers never share a process. The platform imports
+//! reach other workers through the worker's [`Mesh`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noxerve_datatype::Value;
 use noxerve_pkg::{Manifest, StateKind, Storage};
-use noxerve_placement::{ClusterSalt, View, WorkerId};
+use noxerve_placement::WorkerId;
+use tokio::sync::mpsc;
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{
     Component, Func, HasSelf, Instance, Linker, Resource, ResourceAny, ResourceTable, ResourceType,
-    Val,
+    Type, Val,
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+use crate::callables::{Handle, Route};
+use crate::mesh::{Answer, Mesh};
+use crate::serve::Job;
+use crate::wire::{Failure, FailureKind, Stored};
+
+pub use crate::callables::CallableRef;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -28,7 +37,7 @@ mod bindings {
         imports: { default: async | trappable },
         exports: { default: async },
         with: {
-            "noxerve:platform/types.callable": super::CallableRef,
+            "noxerve:platform/types.callable": crate::callables::Handle,
             "noxerve:platform/state.store": super::StoreRef,
             "noxerve:platform/dynamic.session": super::SessionRef,
         },
@@ -54,23 +63,9 @@ const EPOCH_TICK: Duration = Duration::from_millis(10);
 /// callables, since those were moved to the node with the call.
 pub const OWN_CALLABLE: &str = "own-callable:";
 
-/// A callable handle: which worker created it, and its id there. This is
-/// all a handle is, wherever it travels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct CallableRef {
-    /// The worker that created the callable and answers its calls.
-    pub owner: WorkerId,
-    /// The id that worker chose for it.
-    pub local_id: u64,
-}
-
-impl std::fmt::Display for CallableRef {
-    /// An opaque name for the handle: `callable:<owner>/<local-id>`.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "callable:{}/{}", self.owner, self.local_id)
-    }
-}
+/// How a session handle that a client holds is written in values:
+/// `session:<n>`, valid on the connection that opened it.
+pub const SESSION: &str = "session:";
 
 /// An open `state.store` handle.
 #[derive(Debug)]
@@ -79,24 +74,9 @@ pub struct StoreRef {
 }
 
 /// An open `dynamic.session` handle. Not reachable yet: dynamic sessions
-/// need routing between nodes.
+/// need calls to other services.
 #[derive(Debug)]
 pub struct SessionRef;
-
-/// A stored value: encoded data plus the callables it refers to.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StoredValue {
-    /// CBOR encoding of a NoxDataType value.
-    pub data: Vec<u8>,
-    /// The callables the value refers to.
-    pub callables: Vec<CallableRef>,
-}
-
-/// This node's copy of the declared state objects: object name, then key.
-///
-/// Only the local copy for now. Replication across nodes follows the
-/// coordination ladder (see docs/replication.md).
-pub type LocalState = Arc<Mutex<BTreeMap<String, BTreeMap<Vec<u8>, StoredValue>>>>;
 
 /// Errors from hosting.
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +101,44 @@ pub enum HostError {
         /// What does not fit.
         reason: String,
     },
+}
+
+impl HostError {
+    /// The failure a caller sees.
+    pub fn failure(&self) -> Failure {
+        let kind = match self {
+            HostError::NoSuchFunction(_) => FailureKind::NotFound,
+            HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
+            _ => FailureKind::Failed,
+        };
+        Failure::new(kind, self.to_string())
+    }
+}
+
+impl From<Failure> for CallError {
+    fn from(f: Failure) -> Self {
+        match f.kind {
+            FailureKind::NotFound => CallError::NotFound(f.message),
+            FailureKind::Unavailable => CallError::Unavailable(f.message),
+            FailureKind::Denied => CallError::Denied(f.message),
+            FailureKind::Invalid => CallError::Invalid(f.message),
+            FailureKind::Timeout => CallError::Timeout,
+            FailureKind::Failed => CallError::Remote(f.message),
+        }
+    }
+}
+
+impl From<CallError> for Failure {
+    fn from(e: CallError) -> Self {
+        match e {
+            CallError::NotFound(m) => Failure::new(FailureKind::NotFound, m),
+            CallError::Unavailable(m) => Failure::new(FailureKind::Unavailable, m),
+            CallError::Denied(m) => Failure::new(FailureKind::Denied, m),
+            CallError::Invalid(m) => Failure::new(FailureKind::Invalid, m),
+            CallError::Timeout => Failure::new(FailureKind::Timeout, "the deadline passed"),
+            CallError::Remote(m) => Failure::new(FailureKind::Failed, m),
+        }
+    }
 }
 
 /// The engine and the platform imports. One per node process.
@@ -181,21 +199,17 @@ impl Drop for Host {
     }
 }
 
-/// Where a worker runs and what it can see.
+/// Where a worker runs and what it can reach.
 pub struct WorkerConfig {
-    /// This worker's id.
-    pub me: WorkerId,
-    /// The deployment's placement salt.
-    pub salt: ClusterSalt,
-    /// The current membership view of this service.
-    pub view: View,
+    /// The worker's mesh: its id, view, links and replicated state.
+    pub mesh: Arc<Mesh>,
+    /// The jobs the mesh gives the worker, from [`Mesh::new`].
+    pub inbox: mpsc::UnboundedReceiver<Job>,
     /// This worker's own directory. `data/` and `cache/` are created under
     /// it when the manifest declares them.
     pub root: PathBuf,
     /// The package's read-only assets, if it has any.
     pub assets: Option<PathBuf>,
-    /// This node's copy of the declared state.
-    pub state: LocalState,
 }
 
 /// The per-worker data the platform imports work on.
@@ -205,10 +219,8 @@ pub struct WorkerState {
     limits: StoreLimits,
     me: WorkerId,
     service: String,
-    salt: ClusterSalt,
-    view: View,
+    mesh: Arc<Mesh>,
     declared: BTreeMap<String, StateKind>,
-    state: LocalState,
 }
 
 impl WasiView for WorkerState {
@@ -221,75 +233,94 @@ impl WasiView for WorkerState {
 }
 
 impl WorkerState {
-    /// Takes ownership of the callables a guest passed in.
-    fn take_callables(
-        &mut self,
-        handles: Vec<Resource<CallableRef>>,
-    ) -> wasmtime::Result<Vec<CallableRef>> {
+    /// Takes the callables a guest passed in. Each own callable that leaves
+    /// the worker is counted from now on.
+    fn take_callables(&mut self, handles: Vec<Resource<Handle>>) -> wasmtime::Result<Vec<Handle>> {
         handles
             .into_iter()
-            .map(|h| Ok(self.table.delete(h)?))
+            .map(|h| Ok(self.table.delete(h)?.counted(self.mesh.counts())))
             .collect()
     }
 
     /// Hands callables to the guest as new handles.
-    fn give_callables(
-        &mut self,
-        refs: &[CallableRef],
-    ) -> wasmtime::Result<Vec<Resource<CallableRef>>> {
-        refs.iter().map(|r| Ok(self.table.push(*r)?)).collect()
+    fn give_callables(&mut self, handles: Vec<Handle>) -> wasmtime::Result<Vec<Resource<Handle>>> {
+        handles
+            .into_iter()
+            .map(|h| Ok(self.table.push(h)?))
+            .collect()
     }
 
-    fn take(&mut self, p: WitPayload) -> wasmtime::Result<StoredValue> {
-        Ok(StoredValue {
+    /// A payload from the guest: its value and its callables.
+    fn take(&mut self, p: WitPayload) -> wasmtime::Result<Result<(Value, Vec<Handle>), WitError>> {
+        let handles = self.take_callables(p.callables)?;
+        let decoded = noxerve_datatype::Payload {
             data: p.data,
-            callables: self.take_callables(p.callables)?,
+            callables: vec![(); handles.len()],
+        }
+        .decode();
+        Ok(match decoded {
+            Ok(value) => Ok((value, handles)),
+            Err(e) => Err(WitError::Invalid(e.to_string())),
         })
     }
 
-    fn give(&mut self, v: &StoredValue) -> wasmtime::Result<WitPayload> {
+    /// A payload for the guest.
+    fn give(&mut self, value: &Value, handles: Vec<Handle>) -> wasmtime::Result<WitPayload> {
+        let n = handles.len();
+        let data = noxerve_datatype::Payload::encode(value, vec![(); n])?.data;
         Ok(WitPayload {
-            data: v.data.clone(),
-            callables: self.give_callables(&v.callables)?,
+            data,
+            callables: self.give_callables(handles)?,
         })
     }
 
-    fn not_routed(&self, what: &str) -> WitError {
-        WitError::Unavailable(format!("{what}: calls between nodes are not routed yet"))
+    /// An answer from the mesh, for the guest.
+    fn answer(&mut self, answer: Answer) -> wasmtime::Result<Result<WitPayload, WitError>> {
+        Ok(match answer {
+            Ok((value, handles)) => Ok(self.give(&value, handles)?),
+            Err(f) => Err(f.into()),
+        })
     }
 }
 
 impl types::Host for WorkerState {}
 
 impl types::HostCallable for WorkerState {
-    async fn new(&mut self, local_id: u64) -> wasmtime::Result<Resource<CallableRef>> {
-        Ok(self.table.push(CallableRef {
+    async fn new(&mut self, local_id: u64) -> wasmtime::Result<Resource<Handle>> {
+        Ok(self.table.push(Handle::own_uncounted(CallableRef {
             owner: self.me,
             local_id,
-        })?)
+        }))?)
     }
 
     async fn call(
         &mut self,
-        callable: Resource<CallableRef>,
+        callable: Resource<Handle>,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let target = *self.table.get(&callable)?;
-        let args = self.take(args)?;
-        if target.owner == self.me {
+        let handle = self.table.get(&callable)?;
+        let name = handle.name();
+        let own = name.owner == self.me && !matches!(handle.route, Route::Import(_));
+        let target = handle.duplicate();
+        let (value, handles) = match self.take(args)? {
+            Ok(taken) => taken,
+            Err(e) => return Ok(Err(e)),
+        };
+        if own {
             // The SDK runs its own closure when it sees this answer.
-            return Ok(Err(WitError::Invalid(if args.callables.is_empty() {
-                format!("{OWN_CALLABLE}{}", target.local_id)
+            return Ok(Err(WitError::Invalid(if handles.is_empty() {
+                format!("{OWN_CALLABLE}{}", name.local_id)
             } else {
                 "this callable belongs to the calling worker, which cannot pass it \
                  callables through the node; call the function directly"
                     .into()
             })));
         }
-        Ok(Err(self.not_routed("callable")))
+        let answer = self.mesh.invoke(&target, value, handles).await;
+        self.answer(answer)
     }
 
-    async fn drop(&mut self, callable: Resource<CallableRef>) -> wasmtime::Result<()> {
+    async fn drop(&mut self, callable: Resource<Handle>) -> wasmtime::Result<()> {
         self.table.delete(callable)?;
         Ok(())
     }
@@ -301,17 +332,22 @@ impl node::Host for WorkerState {
     }
 
     async fn peers(&mut self) -> wasmtime::Result<Vec<WorkerId>> {
-        Ok(self.view.members().to_vec())
+        Ok(self.mesh.view().members().to_vec())
     }
 
     async fn place(&mut self, key: Vec<u8>, k: u32) -> wasmtime::Result<Vec<WorkerId>> {
-        Ok(noxerve_placement::place(
-            &self.salt,
-            &self.view,
-            self.service.as_bytes(),
-            &key,
-            k as usize,
-        ))
+        Ok(self.mesh.place(&key, k as usize))
+    }
+}
+
+/// The arguments of a peer call: the payload's value is the list of
+/// arguments, one per parameter.
+fn arguments(value: Value) -> Result<Vec<Value>, WitError> {
+    match value {
+        Value::List(args) => Ok(args),
+        _ => Err(WitError::Invalid(
+            "the arguments of a peer call are a list, one value per parameter".into(),
+        )),
     }
 }
 
@@ -322,16 +358,21 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.take(args)?;
+        let (value, handles) = match self.take(args)? {
+            Ok(taken) => taken,
+            Err(e) => return Ok(Err(e)),
+        };
         if target == self.me {
             return Ok(Err(WitError::Invalid(format!(
                 "`{function}` is this worker's own function; call it directly"
             ))));
         }
-        if !self.view.contains(target) {
-            return Ok(Err(WitError::NotFound(format!("no worker {target}"))));
-        }
-        Ok(Err(self.not_routed(&function)))
+        let args = match arguments(value) {
+            Ok(args) => args,
+            Err(e) => return Ok(Err(e)),
+        };
+        let answer = self.mesh.peer_call(target, &function, args, handles).await;
+        self.answer(answer)
     }
 
     async fn broadcast(
@@ -339,18 +380,49 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Vec<(WorkerId, Result<WitPayload, WitError>)>> {
-        self.take(args)?;
-        let others: Vec<_> = self
-            .view
+        let others: Vec<WorkerId> = self
+            .mesh
+            .view()
             .members()
             .iter()
             .copied()
             .filter(|&w| w != self.me)
             .collect();
-        Ok(others
-            .into_iter()
-            .map(|w| (w, Err(self.not_routed(&function))))
-            .collect())
+        let (value, handles) = match self.take(args)? {
+            Ok(taken) => taken,
+            Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
+        };
+        let args = match arguments(value) {
+            Ok(args) => args,
+            Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
+        };
+        // Every member directly, all at once.
+        let mut calls = tokio::task::JoinSet::new();
+        for (i, &w) in others.iter().enumerate() {
+            let mesh = self.mesh.clone();
+            let function = function.clone();
+            let args = args.clone();
+            let handles: Vec<Handle> = handles.iter().map(Handle::duplicate).collect();
+            calls.spawn(async move { (i, mesh.peer_call(w, &function, args, handles).await) });
+        }
+        drop(handles);
+        let mut answers: Vec<Option<Answer>> = others.iter().map(|_| None).collect();
+        while let Some(done) = calls.join_next().await {
+            if let Ok((i, answer)) = done {
+                answers[i] = Some(answer);
+            }
+        }
+        let mut out = Vec::with_capacity(others.len());
+        for (w, answer) in others.into_iter().zip(answers) {
+            let answer = answer.unwrap_or_else(|| {
+                Err(Failure::new(
+                    FailureKind::Unavailable,
+                    "the call did not finish",
+                ))
+            });
+            out.push((w, self.answer(answer)?));
+        }
+        Ok(out)
     }
 }
 
@@ -366,11 +438,6 @@ impl state::HostStore for WorkerState {
                 "no [state.{name}] in the manifest"
             )))),
             Some(StateKind::Map | StateKind::Register) => {
-                self.state
-                    .lock()
-                    .expect("state lock")
-                    .entry(name.clone())
-                    .or_default();
                 Ok(Ok(self.table.push(StoreRef { name })?))
             }
             Some(kind) => Ok(Err(WitError::Invalid(format!(
@@ -385,16 +452,21 @@ impl state::HostStore for WorkerState {
         key: Vec<u8>,
     ) -> wasmtime::Result<Result<Option<WitPayload>, WitError>> {
         let name = self.table.get(&store)?.name.clone();
-        let value = self
-            .state
-            .lock()
-            .expect("state lock")
-            .get(&name)
-            .and_then(|m| m.get(&key))
-            .cloned();
-        match value {
-            Some(v) => Ok(Ok(Some(self.give(&v)?))),
-            None => Ok(Ok(None)),
+        let mesh = self.mesh.clone();
+        match mesh.state.get(&mesh, &name, &key).await {
+            Ok(Some(stored)) => {
+                let handles = stored
+                    .callables
+                    .iter()
+                    .map(|&(owner, local_id)| Handle::named(CallableRef { owner, local_id }))
+                    .collect();
+                Ok(Ok(Some(WitPayload {
+                    data: stored.data,
+                    callables: self.give_callables(handles)?,
+                })))
+            }
+            Ok(None) => Ok(Ok(None)),
+            Err(f) => Ok(Err(f.into())),
         }
     }
 
@@ -405,14 +477,25 @@ impl state::HostStore for WorkerState {
         value: WitPayload,
     ) -> wasmtime::Result<Result<(), WitError>> {
         let name = self.table.get(&store)?.name.clone();
-        let value = self.take(value)?;
-        self.state
-            .lock()
-            .expect("state lock")
-            .entry(name)
-            .or_default()
-            .insert(key, value);
-        Ok(Ok(()))
+        let handles = self.take_callables(value.callables)?;
+        // State keeps callables by name, and keeps this worker's own alive.
+        let callables = handles
+            .into_iter()
+            .map(|h| {
+                let n = h.pin(self.mesh.counts());
+                (n.owner, n.local_id)
+            })
+            .collect();
+        let stored = Stored {
+            data: value.data,
+            callables,
+        };
+        let mesh = self.mesh.clone();
+        Ok(mesh
+            .state
+            .put(&mesh, &name, key, Some(stored))
+            .await
+            .map_err(Into::into))
     }
 
     async fn remove(
@@ -421,10 +504,12 @@ impl state::HostStore for WorkerState {
         key: Vec<u8>,
     ) -> wasmtime::Result<Result<(), WitError>> {
         let name = self.table.get(&store)?.name.clone();
-        if let Some(m) = self.state.lock().expect("state lock").get_mut(&name) {
-            m.remove(&key);
-        }
-        Ok(Ok(()))
+        let mesh = self.mesh.clone();
+        Ok(mesh
+            .state
+            .put(&mesh, &name, key, None)
+            .await
+            .map_err(Into::into))
     }
 
     async fn drop(&mut self, store: Resource<StoreRef>) -> wasmtime::Result<()> {
@@ -433,9 +518,15 @@ impl state::HostStore for WorkerState {
     }
 }
 
+fn not_routed(what: &str) -> WitError {
+    WitError::Unavailable(format!(
+        "{what}: calls to other services are not routed yet"
+    ))
+}
+
 impl dynamic::Host for WorkerState {
     async fn describe(&mut self, service_id: String) -> wasmtime::Result<Result<String, WitError>> {
-        Ok(Err(self.not_routed(&service_id)))
+        Ok(Err(not_routed(&service_id)))
     }
 
     async fn call(
@@ -444,8 +535,8 @@ impl dynamic::Host for WorkerState {
         _function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.take(args)?;
-        Ok(Err(self.not_routed(&service_id)))
+        self.take_callables(args.callables)?;
+        Ok(Err(not_routed(&service_id)))
     }
 }
 
@@ -456,8 +547,8 @@ impl dynamic::HostSession for WorkerState {
         _resource: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<Resource<SessionRef>, WitError>> {
-        self.take(args)?;
-        Ok(Err(self.not_routed(&service_id)))
+        self.take_callables(args.callables)?;
+        Ok(Err(not_routed(&service_id)))
     }
 
     async fn call(
@@ -466,8 +557,8 @@ impl dynamic::HostSession for WorkerState {
         method: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        self.take(args)?;
-        Ok(Err(self.not_routed(&method)))
+        self.take_callables(args.callables)?;
+        Ok(Err(not_routed(&method)))
     }
 
     async fn drop(&mut self, session: Resource<SessionRef>) -> wasmtime::Result<()> {
@@ -484,14 +575,14 @@ impl log::Host for WorkerState {
 }
 
 /// A call's result as a NoxDataType value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Reply {
     /// The result; `Null` for a function without one. Its
     /// [`Value::Callable`] indices refer to `callables`.
     pub value: Value,
-    /// The callables the result holds. The caller owns them now, and gives
-    /// each back with [`Worker::release`] when it no longer holds it.
-    pub callables: Vec<CallableRef>,
+    /// The callables the result holds. The caller owns them; dropping a
+    /// handle gives it back.
+    pub callables: Vec<Handle>,
 }
 
 /// One running worker.
@@ -501,9 +592,15 @@ pub struct Worker {
     bindings: bindings::ServiceWorker,
     component: Component,
     manifest: Manifest,
-    /// How many handles to each of this worker's callables the host took
-    /// with [`Worker::callable`] and has not released, by local id.
-    held: BTreeMap<u64, u32>,
+    mesh: Arc<Mesh>,
+    inbox: mpsc::UnboundedReceiver<Job>,
+    backlog: VecDeque<Job>,
+    /// How many references the runtime holds to each of this worker's
+    /// callables, by local id.
+    counts: BTreeMap<u64, i64>,
+    /// Sessions that clients hold, by connection, then by number.
+    sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
+    next_session: u64,
 }
 
 impl Worker {
@@ -524,16 +621,14 @@ impl Worker {
             wasi,
             table: ResourceTable::new(),
             limits,
-            me: config.me,
+            me: config.mesh.me(),
             service: manifest.service.id.clone(),
-            salt: config.salt,
-            view: config.view,
+            mesh: config.mesh.clone(),
             declared: manifest
                 .state
                 .iter()
                 .map(|(name, s)| (name.clone(), s.kind))
                 .collect(),
-            state: config.state,
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -547,13 +642,23 @@ impl Worker {
             bindings,
             component: component.clone(),
             manifest,
-            held: BTreeMap::new(),
+            mesh: config.mesh,
+            inbox: config.inbox,
+            backlog: VecDeque::new(),
+            counts: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            next_session: 0,
         })
     }
 
     /// This worker's id.
     pub fn id(&self) -> WorkerId {
         self.store.data().me
+    }
+
+    /// The worker's mesh.
+    pub fn mesh(&self) -> &Arc<Mesh> {
+        &self.mesh
     }
 
     /// The manifest this worker runs under.
@@ -579,6 +684,79 @@ impl Worker {
             .await?)
     }
 
+    /// The next job from the mesh.
+    pub async fn next_job(&mut self) -> Option<Job> {
+        match self.backlog.pop_front() {
+            Some(job) => Some(job),
+            None => self.inbox.recv().await,
+        }
+    }
+
+    /// Runs one job from the mesh. Errors of a call go back to its caller;
+    /// only a failure of the worker itself is returned.
+    pub async fn run(&mut self, job: Job) -> Result<(), HostError> {
+        match job {
+            Job::Call {
+                function,
+                args,
+                handles,
+                sessions,
+                reply,
+            } => {
+                let answer = match self.call_with(&function, args, handles, sessions).await {
+                    Ok(r) => Ok((r.value, r.callables)),
+                    Err(e) => Err(e.failure()),
+                };
+                let _ = reply.send(answer);
+            }
+            Job::Invoke {
+                local_id,
+                args,
+                handles,
+                reply,
+            } => {
+                let answer = match self.invoke_with(local_id, &args, handles).await {
+                    Ok(Ok(r)) => Ok((r.value, r.callables)),
+                    Ok(Err(e)) => Err(e.into()),
+                    Err(e) => Err(e.failure()),
+                };
+                let _ = reply.send(answer);
+            }
+            Job::Count(local_id, delta) => self.count(local_id, delta).await?,
+            Job::Closed(link) => {
+                for (_, session) in self.sessions.remove(&link).unwrap_or_default() {
+                    session.resource_drop_async(&mut self.store).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the references the runtime took or gave back, without
+    /// waiting, and keeps other jobs for later.
+    pub async fn settle(&mut self) -> Result<(), HostError> {
+        while let Ok(job) = self.inbox.try_recv() {
+            match job {
+                Job::Count(local_id, delta) => self.count(local_id, delta).await?,
+                other => self.backlog.push_back(other),
+            }
+        }
+        Ok(())
+    }
+
+    async fn count(&mut self, local_id: u64, delta: i32) -> Result<(), HostError> {
+        let count = self.counts.entry(local_id).or_default();
+        *count += i64::from(delta);
+        if *count <= 0 {
+            self.counts.remove(&local_id);
+            self.bindings
+                .noxerve_platform_callables()
+                .call_drop(&mut self.store, local_id)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Invokes one of this worker's callables, as if a holder of the
     /// handle had called it.
     pub async fn invoke(
@@ -586,26 +764,30 @@ impl Worker {
         local_id: u64,
         args: &Value,
     ) -> Result<Result<Value, CallError>, HostError> {
-        let encoded = noxerve_datatype::Payload::<CallableRef>::encode(args, vec![])?;
-        let args = self.store.data_mut().give(&StoredValue {
-            data: encoded.data,
-            callables: encoded.callables,
-        })?;
+        Ok(self
+            .invoke_with(local_id, args, Vec::new())
+            .await?
+            .map(|r| r.value))
+    }
+
+    /// [`Worker::invoke`], with the callables `args` refers to.
+    pub async fn invoke_with(
+        &mut self,
+        local_id: u64,
+        args: &Value,
+        handles: Vec<Handle>,
+    ) -> Result<Result<Reply, CallError>, HostError> {
+        let args = self.store.data_mut().give(args, handles)?;
         let reply = self
             .bindings
             .noxerve_platform_callables()
             .call_invoke(&mut self.store, local_id, &args)
             .await?;
         match reply {
-            Ok(p) => {
-                let stored = self.store.data_mut().take(p)?;
-                let value = noxerve_datatype::Payload {
-                    data: stored.data,
-                    callables: stored.callables,
-                }
-                .decode()?;
-                Ok(Ok(value))
-            }
+            Ok(p) => match self.store.data_mut().take(p)? {
+                Ok((value, callables)) => Ok(Ok(Reply { value, callables })),
+                Err(e) => Ok(Err(e)),
+            },
             Err(e) => Ok(Err(e)),
         }
     }
@@ -650,10 +832,24 @@ impl Worker {
     /// `{"ok": ..}` or `{"err": ..}`, `option` is `Null` or the value.
     ///
     /// Callables in the result become [`Value::Callable`] entries of the
-    /// reply. Other handles, such as sessions, cannot be returned this way
-    /// yet: the worker drops them and the call fails with
-    /// [`HostError::Types`].
+    /// reply. Other handles, such as sessions, cannot be returned this way:
+    /// the worker drops them and the call fails with [`HostError::Types`].
     pub async fn call_value(&mut self, function: &str, args: &[Value]) -> Result<Reply, HostError> {
+        self.call_with(function, args.to_vec(), Vec::new(), None)
+            .await
+    }
+
+    /// [`Worker::call_value`], with the callables the arguments refer to
+    /// (for parameters of type `callable`). With `sessions`, the number of
+    /// a client's connection, sessions in the result are kept for that
+    /// connection and written `session:<n>`, and arguments may name them.
+    pub async fn call_with(
+        &mut self,
+        function: &str,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        sessions: Option<u64>,
+    ) -> Result<Reply, HostError> {
         let func = self.func(function)?;
         let mismatch = |reason: String| HostError::Types {
             function: function.to_string(),
@@ -669,23 +865,101 @@ impl Worker {
                 args.len()
             )));
         }
-        let params = ty
-            .params()
-            .zip(args)
-            .map(|((name, t), v)| {
-                crate::values::to_val(v, &t).map_err(|e| mismatch(format!("`{name}`: {e}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut results = vec![Val::Bool(false); ty.results().len()];
-        func.call_async(&mut self.store, &params, &mut results)
-            .await?;
 
-        let callable_type = ResourceType::host::<CallableRef>();
+        // The callables in the arguments, as handles the guest can take.
+        let callable_type = ResourceType::host::<Handle>();
+        let mut offered: Vec<Option<ResourceAny>> = Vec::new();
+        for handle in handles {
+            let r = self
+                .store
+                .data_mut()
+                .table
+                .push(handle)
+                .map_err(|e| HostError::Wasm(e.into()))?;
+            offered.push(Some(ResourceAny::try_from_resource(r, &mut self.store)?));
+        }
+        let mut moved_sessions: Vec<u64> = Vec::new();
+        let table = sessions.and_then(|c| self.sessions.get(&c));
+        let converted = ty
+            .params()
+            .zip(&args)
+            .map(|((name, t), v)| {
+                let mut resource = |v: &Value, t: &Type| -> Result<Val, String> {
+                    let (rt, owned) = match t {
+                        Type::Own(rt) => (*rt, true),
+                        Type::Borrow(rt) => (*rt, false),
+                        _ => return Err("not a handle".into()),
+                    };
+                    match v {
+                        Value::Callable(i) if rt == callable_type => {
+                            let slot = offered
+                                .get_mut(i.0 as usize)
+                                .ok_or_else(|| format!("no callable {}", i.0))?;
+                            let any =
+                                slot.ok_or_else(|| format!("callable {} passed twice", i.0))?;
+                            // A borrowed callable stays offered, and comes
+                            // back after the call.
+                            if owned {
+                                *slot = None;
+                            }
+                            Ok(Val::Resource(any))
+                        }
+                        Value::Text(s) if s.starts_with(SESSION) => {
+                            let n: u64 = s[SESSION.len()..]
+                                .parse()
+                                .map_err(|_| format!("not a session: {s}"))?;
+                            let any = table
+                                .and_then(|t| t.get(&n))
+                                .copied()
+                                .ok_or_else(|| format!("no {s} on this connection"))?;
+                            if owned {
+                                moved_sessions.push(n);
+                            }
+                            Ok(Val::Resource(any))
+                        }
+                        _ => Err(
+                            "expected a handle: a callable, or a session as `session:<n>`".into(),
+                        ),
+                    }
+                };
+                crate::values::to_val(v, &t, &mut resource)
+                    .map_err(|e| mismatch(format!("`{name}`: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>();
+        // Callables the guest did not take (or only borrowed) come back.
+        let unused: Vec<ResourceAny> = offered.into_iter().flatten().collect();
+        let params = match converted {
+            Ok(p) => p,
+            Err(e) => {
+                for any in unused {
+                    self.forget_offered(any)?;
+                }
+                return Err(e);
+            }
+        };
+        if let Some(c) = sessions {
+            for n in moved_sessions {
+                if let Some(t) = self.sessions.get_mut(&c) {
+                    t.remove(&n);
+                }
+            }
+        }
+        let mut results = vec![Val::Bool(false); ty.results().len()];
+        let called = func
+            .call_async(&mut self.store, &params, &mut results)
+            .await;
+        for any in unused {
+            self.forget_offered(any)?;
+        }
+        called?;
+
         let mut callables = Vec::new();
         let mut others: Vec<ResourceAny> = Vec::new();
+        let mut kept: Vec<ResourceAny> = Vec::new();
         let mut taken: Vec<ResourceAny> = Vec::new();
         let mut value = Value::Null;
         let mut failed = None;
+        let next_session = &mut self.next_session;
         for result in results {
             let converted = crate::values::from_val(result, &mut |any| {
                 if any.ty() == callable_type {
@@ -693,11 +967,15 @@ impl Worker {
                     Ok(Value::Callable(noxerve_datatype::CallableIndex(
                         (taken.len() - 1) as u32,
                     )))
+                } else if sessions.is_some() {
+                    *next_session += 1;
+                    kept.push(any);
+                    Ok(Value::Text(format!("{SESSION}{next_session}")))
                 } else {
                     others.push(any);
                     Err(
-                        "returns a handle other than a callable, which cannot leave the \
-                         worker yet"
+                        "returns a session, which only a client connected to this worker \
+                         can hold"
                             .into(),
                     )
                 }
@@ -710,64 +988,60 @@ impl Worker {
         for any in others {
             any.resource_drop_async(&mut self.store).await?;
         }
+        if let Some(c) = sessions {
+            let first = self.next_session + 1 - kept.len() as u64;
+            let table = self.sessions.entry(c).or_default();
+            for (i, any) in kept.into_iter().enumerate() {
+                table.insert(first + i as u64, any);
+            }
+        }
         for any in taken {
             callables.push(self.callable(Val::Resource(any))?);
         }
         if let Some(reason) = failed {
-            for c in callables {
-                self.release(c).await?;
-            }
             return Err(mismatch(reason));
         }
         Ok(Reply { value, callables })
     }
 
-    /// Reads a callable handle that a call returned. The host holds the
-    /// handle from now on; [`Worker::release`] gives it back.
-    pub fn callable(&mut self, value: Val) -> Result<CallableRef, HostError> {
+    /// Takes back a callable handle offered to the guest that it did not
+    /// keep.
+    fn forget_offered(&mut self, any: ResourceAny) -> Result<(), HostError> {
+        if let Ok(r) = any.try_into_resource::<Handle>(&mut self.store) {
+            let _ = self.store.data_mut().table.delete(r);
+        }
+        Ok(())
+    }
+
+    /// Reads a callable handle that a call returned. The runtime holds it
+    /// from now on; dropping it gives it back (see [`Worker::release`]).
+    pub fn callable(&mut self, value: Val) -> Result<Handle, HostError> {
         let Val::Resource(any) = value else {
             return Err(HostError::Wasm(wasmtime::format_err!(
                 "not a resource: {value:?}"
             )));
         };
-        let handle: Resource<CallableRef> = any.try_into_resource(&mut self.store)?;
-        let callable = self
+        let handle: Resource<Handle> = any.try_into_resource(&mut self.store)?;
+        let handle = self
             .store
             .data_mut()
             .table
             .delete(handle)
             .map_err(|e| HostError::Wasm(e.into()))?;
-        if callable.owner == self.id() {
-            *self.held.entry(callable.local_id).or_default() += 1;
-        }
-        Ok(callable)
+        Ok(handle.counted(self.mesh.counts()))
     }
 
-    /// Releases a handle that [`Worker::callable`] took. Once the host
-    /// holds no handle to one of this worker's callables, the worker's
+    /// Gives back a handle that [`Worker::callable`] took. Once the runtime
+    /// holds no reference to one of this worker's callables, the worker's
     /// `callables.drop` frees it.
     ///
-    /// Only the handles the host took are counted. Handles that the worker
-    /// keeps itself, or stores in declared state, are not, so a worker must
-    /// not hand out a callable that it also keeps elsewhere. Counting every
-    /// holder, on every node, comes with the callable tables between
-    /// worker processes (see docs/roadmap.md).
-    pub async fn release(&mut self, callable: CallableRef) -> Result<(), HostError> {
-        if callable.owner != self.id() {
-            return Ok(());
-        }
-        let Some(count) = self.held.get_mut(&callable.local_id) else {
-            return Ok(());
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.held.remove(&callable.local_id);
-            self.bindings
-                .noxerve_platform_callables()
-                .call_drop(&mut self.store, callable.local_id)
-                .await?;
-        }
-        Ok(())
+    /// The runtime counts the handles it holds: those it took from the
+    /// worker, those in export tables of its connections, and those it gave
+    /// the worker back. Handles the worker made itself and kept are not
+    /// counted.
+    pub async fn release(&mut self, callable: Handle) -> Result<(), HostError> {
+        drop(callable);
+        self.settle().await
     }
 
     /// Drops a resource handle (a session, for instance) that a call
@@ -845,21 +1119,34 @@ fn sandbox(storage: &Storage, root: &Path, assets: Option<&Path>) -> Result<Wasi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::MeshConfig;
+    use noxerve_net::PeerKey;
+    use noxerve_placement::ClusterSalt;
 
     const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
 
-    async fn hello(me: WorkerId, state: LocalState, root: &Path) -> Worker {
+    async fn hello(root: &Path) -> Worker {
         let host = Host::new(None).unwrap();
         let component = host.compile(HELLO_WASM).unwrap();
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
-        let config = WorkerConfig {
-            me,
+        let (mesh, inbox) = Mesh::new(MeshConfig {
+            key: Arc::new(PeerKey::generate().unwrap()),
+            service: manifest.service.id.clone(),
+            digest: "test".into(),
             salt: ClusterSalt::derive(b"test"),
-            view: View::new(0, [me]),
+            replicas: 3,
+            state: manifest
+                .state
+                .iter()
+                .map(|(name, s)| (name.clone(), s.kind))
+                .collect(),
+        });
+        let config = WorkerConfig {
+            mesh,
+            inbox,
             root: root.into(),
             assets: None,
-            state,
         };
         Worker::spawn(&host, &component, manifest, config)
             .await
@@ -876,12 +1163,20 @@ mod tests {
     #[tokio::test]
     async fn hosts_the_hello_service() {
         let dir = tempfile::tempdir().unwrap();
-        let state = LocalState::default();
-        let mut w = hello(7, state.clone(), dir.path()).await;
+        let mut w = hello(dir.path()).await;
+        let me = w.id();
         w.start().await.unwrap().unwrap();
 
         let names = w.functions();
-        assert!(names.contains(&"greet.echo".to_string()), "{names:?}");
+        for f in [
+            "greet.echo",
+            "greet.whoami",
+            "greet.greeter",
+            "greet.seen",
+            "greet.relay",
+        ] {
+            assert!(names.contains(&f.to_string()), "{f} in {names:?}");
+        }
 
         // Plain typed functions, by short and by full interface name.
         let hi = vec![Val::String("hi".into())];
@@ -893,8 +1188,8 @@ mod tests {
         assert_eq!(
             w.call("greet.whoami", &[]).await.unwrap(),
             vec![Val::Record(vec![
-                ("worker".into(), Val::U64(7)),
-                ("peers".into(), Val::List(vec![Val::U64(7)])),
+                ("worker".into(), Val::U64(me)),
+                ("peers".into(), Val::List(vec![Val::U64(me)])),
             ])]
         );
         assert!(matches!(
@@ -919,7 +1214,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(greet, vec![Val::String("hello, ada, from worker 7".into())]);
+        assert_eq!(
+            greet,
+            vec![Val::String(format!("hello, ada, from worker {me}"))]
+        );
         let count = w
             .call(
                 "greet.[method]session.count",
@@ -929,7 +1227,33 @@ mod tests {
             .unwrap();
         assert_eq!(count, vec![Val::U32(1)]);
         w.drop_handle(session).await.unwrap();
-        assert!(state.lock().unwrap()["visitors"].contains_key(b"ada".as_slice()));
+        let mesh = w.mesh().clone();
+        let visitor = mesh.state.get(&mesh, "visitors", b"ada").await.unwrap();
+        let visitor = noxerve_datatype::Payload::<()>::decode(&noxerve_datatype::Payload {
+            data: visitor.expect("ada visited").data,
+            callables: vec![],
+        })
+        .unwrap();
+        assert_eq!(visitor, Value::Int(me as i64));
+        assert_eq!(
+            w.call("greet.seen", &[Val::String("ada".into())])
+                .await
+                .unwrap(),
+            vec![Val::Option(Some(Box::new(Val::U64(me))))]
+        );
+        assert_eq!(
+            w.call("greet.seen", &[Val::String("bob".into())])
+                .await
+                .unwrap(),
+            vec![Val::Option(None)]
+        );
+        // A peer call to this worker itself is refused: there is nobody
+        // else in its view.
+        let relayed = w.call("greet.relay", &[Val::U64(me)]).await.unwrap();
+        assert!(
+            matches!(&relayed[..], [Val::Result(Err(Some(_)))]),
+            "{relayed:?}"
+        );
 
         // The service refuses a session without a name.
         let refused = w
@@ -947,26 +1271,27 @@ mod tests {
         // the guest's `callables.invoke`.
         let handle = w.call("greet.greeter", &[]).await.unwrap().remove(0);
         let greeter = w.callable(handle).unwrap();
+        let name = greeter.name();
         assert_eq!(
-            greeter,
+            name,
             CallableRef {
-                owner: 7,
+                owner: me,
                 local_id: 1
             }
         );
         assert_eq!(
-            w.invoke(greeter.local_id, &Value::Null)
+            w.invoke(name.local_id, &Value::Null)
                 .await
                 .unwrap()
                 .unwrap(),
-            Value::Text("hello from worker 7".into())
+            Value::Text(format!("hello from worker {me}"))
         );
         assert!(w.invoke(99, &Value::Null).await.unwrap().is_err());
 
         // Released by the host, the callable is freed in the worker.
         w.release(greeter).await.unwrap();
         assert!(matches!(
-            w.invoke(greeter.local_id, &Value::Null).await.unwrap(),
+            w.invoke(name.local_id, &Value::Null).await.unwrap(),
             Err(CallError::NotFound(_))
         ));
 
@@ -976,7 +1301,8 @@ mod tests {
     #[tokio::test]
     async fn calls_with_noxdatatype_values() {
         let dir = tempfile::tempdir().unwrap();
-        let mut w = hello(7, LocalState::default(), dir.path()).await;
+        let mut w = hello(dir.path()).await;
+        let me = w.id();
         w.start().await.unwrap().unwrap();
 
         let echo = w
@@ -990,8 +1316,8 @@ mod tests {
         assert_eq!(
             whoami.value,
             Value::Map(BTreeMap::from([
-                ("worker".into(), Value::Int(7)),
-                ("peers".into(), Value::List(vec![Value::Int(7)])),
+                ("worker".into(), Value::Int(me as i64)),
+                ("peers".into(), Value::List(vec![Value::Int(me as i64)])),
             ]))
         );
 
@@ -1010,25 +1336,21 @@ mod tests {
             greeter.value,
             Value::Callable(noxerve_datatype::CallableIndex(0))
         );
-        let [handle] = greeter.callables[..] else {
-            panic!("one callable expected: {greeter:?}");
-        };
-        assert_eq!(handle.owner, 7);
-        assert!(
-            w.invoke(handle.local_id, &Value::Null)
-                .await
-                .unwrap()
-                .is_ok()
-        );
+        let mut callables = greeter.callables;
+        assert_eq!(callables.len(), 1, "one callable expected");
+        let handle = callables.remove(0);
+        let name = handle.name();
+        assert_eq!(name.owner, me);
+        assert!(w.invoke(name.local_id, &Value::Null).await.unwrap().is_ok());
         w.release(handle).await.unwrap();
         assert!(
-            w.invoke(handle.local_id, &Value::Null)
+            w.invoke(name.local_id, &Value::Null)
                 .await
                 .unwrap()
                 .is_err()
         );
 
-        // A session cannot leave the worker this way yet; it is closed.
+        // Without a client connection to keep it, a session is closed.
         assert!(matches!(
             w.call_value("greet.[constructor]session", &[Value::Text("ada".into())])
                 .await,
@@ -1040,7 +1362,7 @@ mod tests {
     #[tokio::test]
     async fn own_callables_are_handed_back_to_the_sdk() {
         let dir = tempfile::tempdir().unwrap();
-        let mut w = hello(7, LocalState::default(), dir.path()).await;
+        let mut w = hello(dir.path()).await;
         let state = w.store.data_mut();
         let empty = || WitPayload {
             data: noxerve_datatype::Payload::<()>::encode(&Value::Null, vec![])
@@ -1072,13 +1394,14 @@ mod tests {
         };
         assert!(!message.starts_with(OWN_CALLABLE), "{message}");
 
-        // Another worker's callable is not routed yet.
+        // Another worker's callable, named as in state: its owner is not
+        // in the view.
         let theirs = state
             .table
-            .push(CallableRef {
+            .push(Handle::named(CallableRef {
                 owner: 8,
                 local_id: 5,
-            })
+            }))
             .unwrap();
         let answer = types::HostCallable::call(state, theirs, empty())
             .await

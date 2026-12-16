@@ -1,19 +1,20 @@
 # NoXerve protocol, version 0 (draft)
 
-Status: draft. This document specifies what the code defines today. Sections marked "to be specified" are reserved.
+Status: draft. This document specifies what the code defines today. Section 9, the frames that runtimes exchange on a link, is version 0 and provisional: it describes the reference implementation and will change. Sections marked "to be specified" are reserved.
 
 ## 1. Introduction
 
 This document specifies the bytes that NoXerve runtimes exchange and the results they compute in agreement, precisely enough that a second, independent implementation interoperates with the first and computes identical placements. It covers:
 
-- identities: peer keys and peer IDs (section 2);
+- identities: peer keys, peer IDs and worker ids (section 2);
 - frames and links: QUIC and Unix sockets (sections 3 and 4);
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
 - fencing: stamps and quorums (section 7);
-- packages: the `.nox` file and its manifest (section 8).
+- packages: the `.nox` file and its manifest (section 8);
+- frames between runtimes: the envelope, membership, calls and their routing, callables across workers, and replicated state (section 9, version 0, provisional).
 
-Membership, call routing, replicated state messages and the shared-memory link are reserved (section 9). The reference implementation is the Rust workspace in this repository; test vectors generated from it are in [`spec/vectors/`](../spec/vectors/README.md) (section 12).
+The shared-memory link is reserved (section 9.6). The reference implementation is the Rust workspace in this repository; test vectors generated from it are in [`spec/vectors/`](../spec/vectors/README.md) (section 12).
 
 ### 1.1 Conventions
 
@@ -56,9 +57,21 @@ The text form of a peer ID is its 32 bytes as 64 lowercase hexadecimal digits (`
 
 Example (vector `net.json`, `peer_keys`): the RFC 8032 test 1 public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a` has the peer ID `6c31041268f471609c79f5f2dbcc38e4a4ab2f4d416109a4e09fcf50fd0f0062`.
 
+### 2.4 Worker id
+
+Membership (section 9.2), placement (section 6.1) and the platform interface's `worker-id` name a worker by its **worker id**, an unsigned 64-bit integer derived from its peer ID:
+
+```text
+worker_id = u64be-decode(peer_id[0..8]) & 0x7fffffffffffffff
+```
+
+That is, the first 8 bytes of the peer ID read as a big-endian unsigned integer, with the most significant bit cleared, so that every worker id also fits a signed 64-bit integer (the NoxDataType `Int` of section 5.1, and the integers of most languages). The peer ID above has the worker id `0x6c31041268f47160`, in decimal `7796016907071811936`.
+
+A runtime MUST derive a peer's worker id from the peer ID its link authenticated (section 4), never from a claim inside a frame. Two workers whose peer IDs agree in their first 63 bits have the same worker id; with peer keys from a secure random source this is negligible for any deployment size.
+
 ## 3. Frames
 
-A link carries **frames**: byte strings delivered whole, in order, or not at all. The content of a frame is reserved (section 9); this section defines only how frames travel on links that carry a byte stream (both links in section 4).
+A link carries **frames**: byte strings delivered whole, in order, or not at all. Their content is defined in section 9; this section defines only how frames travel on links that carry a byte stream (both links in section 4).
 
 ### 3.1 Encoding
 
@@ -128,7 +141,7 @@ The reference implementation issues a certificate with the subject alternative n
 
 The connecting side MAY name an **expected peer ID**. If it does, and the accepting side's certificate yields another peer ID, the connecting side MUST fail the handshake.
 
-Each side then asks its **admission hook** whether the authenticated peer may hold a connection. If the hook refuses, the side MUST fail the TLS handshake (the reference implementation aborts it from the certificate verifier, which sends a TLS alert). In this version the hook admits every authenticated peer; admission credentials and membership plug in here (section 9.1).
+Each side then asks its **admission hook** whether the authenticated peer may hold a connection. If the hook refuses, the side MUST fail the TLS handshake (the reference implementation aborts it from the certificate verifier, which sends a TLS alert). In this version the hook admits every authenticated peer; admission credentials plug in here. Which peers take part in membership is decided after the handshake, by their hello (section 9.1).
 
 #### 4.2.4 The frame stream
 
@@ -269,7 +282,7 @@ A NoxDataType value is ordinary data that may contain **callables**: functions o
 | `data` | exactly one CBOR data item (RFC 8949) encoding the value, as below |
 | `callables` | an ordered table of `n` callable handles |
 
-Inside `data`, a callable is its zero-based index in `callables`. This section defines `data` and the meaning of the indices. How a handle in the table is represented between workers is reserved (section 9.2).
+Inside `data`, a callable is its zero-based index in `callables`. This section defines `data` and the meaning of the indices. How a handle in the table is represented between workers is defined in section 9.4.
 
 ### 5.1 Value kinds
 
@@ -337,7 +350,7 @@ Senders SHOULD NOT nest containers more than 127 deep.
 
 ### 5.5 Semantics
 
-A callable always belongs to the worker that created it. Its runtime keeps, per peer, a table of the callables its worker lends and a table of the callables it borrows; calling a borrowed callable sends the call to the owner's runtime. The messages that do this are reserved (section 9.2).
+A callable always belongs to the worker that created it. Its runtime keeps, per peer, a table of the callables its worker lends and a table of the callables it borrows; calling a borrowed callable sends the call to the owner's runtime. Section 9.4 defines the messages that do this.
 
 ## 6. Placement
 
@@ -348,7 +361,7 @@ Placement answers "which members are responsible for this key?" by computation. 
 | Input | Type |
 |---|---|
 | `salt` | 32 bytes, the same for every runtime of a deployment |
-| member and node identifiers | unsigned 64-bit integers |
+| member and node identifiers | unsigned 64-bit integers; a member is a worker, named by its worker id (section 2.4) |
 | `domain` | a byte string that separates independent uses, such as `"task"` or `"service"` |
 | `key` | a byte string |
 | `k` | how many members to return |
@@ -450,7 +463,7 @@ A replica set of `n` replicas with write quorum `w` and read quorum `r` is valid
 
 An implementation MUST refuse an invalid configuration. The reference implementation checks rule 1 first and reports `no-majority`, then rule 2 and reports `no-overlap`. The usual configuration is the majority, `w = r = floor(n / 2) + 1`.
 
-The messages that read and write replicas are reserved (section 9.3).
+Section 9.5 defines the messages that read and write replicas.
 
 ## 8. Packages
 
@@ -545,23 +558,202 @@ A packer MUST refuse to pack, and a reader MUST refuse to install, a package tha
 
 A reader MUST refuse an entry whose path is absolute or has a component other than a normal name (`..`, `.`, a root or a drive prefix), and MUST refuse a package without `manifest.toml` or without the component the manifest names. Unpacking MUST NOT write outside the destination folder.
 
-## 9. Reserved
+## 9. Frames between runtimes (version 0, provisional)
 
-The following parts of the protocol are to be specified. Their frames travel on the links of section 4, and their values use section 5. Nothing in this version defines their messages.
+This section describes the frames that runtimes, and clients, exchange on the links of section 4: one envelope for every kind of message, membership, calls and their routing, callables across workers, and replicated state. It is **version 0 and provisional**: it records what the reference implementation does, so that the parts fit together, and it will change before version 1. The reference implementation defines every frame in one place, [`crates/noxerve-runtime/src/wire.rs`](../crates/noxerve-runtime/src/wire.rs).
 
-### 9.1 Membership messages (to be specified)
+The timeouts and intervals given here are the reference implementation's local choices (section 10, rule 7).
 
-This section will define how workers find each other and agree on views: the SWIM-style probe, indirect probe and acknowledgement messages, how suspicion and confirmation are piggybacked on them and refuted with incarnation numbers, how a worker joins through any member with an admission credential, how views and their epochs are announced and compared, and how a peer ID maps to the member identifiers placement uses (section 6.1). It will also define what the admission hooks of section 4 check.
+### 9.1 The envelope
 
-### 9.2 Call routing and callables across workers (to be specified)
+Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a single entry, whose key names the frame's kind and whose value is a map of the frame's fields. Field names are text strings in kebab case. Optional fields may be absent; an absent field takes the default given below. Byte strings are CBOR byte strings. NoxDataType values inside frames are the CBOR data items of section 5.1, embedded as they are.
 
-This section will define the frames that carry calls between workers: typed calls on a service's declared interfaces, sessions (resources) and peer calls, their request identifiers, results, errors and deadlines, and how a runtime picks the worker for a call by placement. It will define how callables cross workers: the wire form of the `callables` table of a payload, the per-peer import and export tables, invoking a borrowed callable, proxying through a third worker, and releasing a callable when no table holds it.
+| Kind | Fields | Sent by |
+|---|---|---|
+| `hello` | `version`, `service`, `digest`, `listen` | each side, as its first frame |
+| `membership` | one membership message (section 9.2) | workers of the same group |
+| `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent` (section 9.3) | clients and workers |
+| `invoke` | `id`, `target`, `args`, `callables`, `deadline-ms` (section 9.4) | clients and workers |
+| `reply` | `id`, `result` (section 9.3) | the side that received a `call` or `invoke` |
+| `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
+| `state` | `name`, `message` (section 9.5) | workers of the same group |
 
-### 9.3 Replicated state messages (to be specified)
+**Hello.** Each side sends a hello as its first frame, without waiting for the other's.
 
-This section will define the messages that replicate declared state: entry exchange and merging for coordination-free kinds such as `map` (tags of logical timestamp and writer), the read and write rounds of `register` over the quorums of section 7.4, with stamps and the tie-break between writers, and later the messages of `counter`, `set`, `lock` and `queue`. It will define how replica sets are chosen with section 6 and how messages carry the view epoch.
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | unsigned integer | the envelope version: 0 |
+| `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
+| `digest` | text, optional | the sender's package digest, hex (section 8.3) |
+| `listen` | text, optional | the sender's listen address, a link address (section 4.1); absent for a client |
 
-### 9.4 The shared-memory link (to be specified)
+A receiver treats the peer as a **member** of its group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A runtime MUST ignore `membership` and `state` frames from a peer that is not a member, and MUST refuse invocations by name from it (section 9.4). Calls and invocations of exported callables are accepted from any peer.
+
+**Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
+
+| Map | Fields |
+|---|---|
+| returned | `value`: a NoxDataType value; `callables`: an array of callable descriptors (section 9.4), the table that the value's callable indices refer to; absent means empty |
+| failure | `kind`: one of `not-found`, `unavailable`, `denied`, `invalid`, `timeout`, `failed`; `message`: text for people |
+
+`deadline-ms` is how long, in milliseconds, the sender waits for the reply. The receiver stops waiting for any work done on the request's behalf when it passes, answers with `timeout` if it can, and passes the time that is left on when it forwards the request. A reply that arrives after its deadline is discarded.
+
+A frame that does not decode ends the connection. When a connection ends, every request open on it fails with `unavailable`.
+
+### 9.2 Membership
+
+Each worker runs one membership state machine (`noxerve-membership`, described in [placement.md](placement.md#gossip-membership)), and carries its messages as `membership` frames:
+
+- The member identifier is the worker id (section 2.4). The identifier of a message's sender is the worker id of the peer the link authenticated, never one claimed inside the message.
+- The member address is the worker's listen address in the text form of section 4.1, as the listener reports it (with a port of 0 resolved).
+- The member metadata is the map `{"service": <service id>, "digest": <package digest>}`.
+
+The value of a `membership` frame is the membership message in the serde form of `noxerve-membership`'s `Message`: a CBOR map with one entry whose key is the variant's name (`Ping`, `PingReq`, `Ack`, `Join`, `Sync` or `Gossip`), and whose value maps the variant's field names (`seq`, `target`, `target_addr`, `digest`, `gossip`, `member`, `members`, `reply`) to their values. An update (an element of `gossip` or `members`) is a map of `id`, `incarnation`, `status` (`"Alive"`, `"Suspect"`, `"Dead"` or `"Left"`), `addr`, `meta` and an optional `accuser`. This form is the crate's own and is provisional with it.
+
+Sending:
+
+- A message addressed to a member goes over the pooled link to that worker, opened to the member's address if there is none. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both.
+- A join request, which names an address but no member, goes over a new link to that address. The newcomer tries the addresses it was given (`--join`, and `join` in the settings) in turn.
+- A message that answers a worker not yet in the member list (the `Sync` that answers a `Join`) goes back over the link the request came in on.
+- If a link cannot be opened within 3 seconds, the message is dropped, and the runtime does not dial that address again for 500 ms. Membership tolerates lost messages.
+
+The runtime calls the state machine's `tick` from a timer, at the deadline the state machine asks for and at least every 250 ms. The **view** that placement and the platform interface use (`node.peers`, `node.place`) is the state machine's view: every member that is alive or suspected. Its epoch is local to each worker (section 6.1). When a member is declared dead or leaves, the runtime closes its pooled link to it.
+
+With the default timing (a protocol period of one second), a crashed worker leaves every other member's view within `2 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` periods of `n` members: 10 seconds for three workers. A worker that stops normally announces that it leaves, and the others record it as left at once.
+
+### 9.3 Calls and their routing
+
+A `call` asks the receiving runtime to call `function` of its worker:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | unsigned integer | see section 9.1 |
+| `function` | text | `interface.function`, with the interface's short (`greet`) or full (`example:hello/greet@0.1.0`) name; or `functions` |
+| `args` | array of NoxDataType values | the arguments, one per parameter, in order |
+| `callables` | array of descriptors, optional | the table that the arguments' callable indices refer to (section 9.4) |
+| `key` | byte string, optional | route by placement, as below |
+| `deadline-ms` | unsigned integer | see section 9.1 |
+| `idempotent` | boolean, default false | the caller declares the call safe to repeat |
+
+The runtime converts each argument to the parameter's WIT type and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime itself, with the list of the worker's functions as text values.
+
+**Routing.** A call without `key` runs on the receiving worker. A call with `key` runs on the worker that placement ranks first for the key:
+
+```text
+ranked = place(salt, view, service_id, key, number of members in the view)
+```
+
+with the deployment's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `node.place` gives the service. If `ranked[0]` is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
+
+**Retries.** If the forwarded call fails with `unavailable` or `timeout`, and the call is `idempotent`, the receiver tries the next worker in `ranked`, up to three workers in all, while the deadline allows. A call that is not marked idempotent is never repeated: its failure goes back to the caller. Without per-function hints (planned), only the caller can mark a call idempotent.
+
+**Peer calls.** `peer.call(target, function, args)` of the platform interface sends a `call` without `key` to worker `target` of the same service. Its payload's value MUST be a list, the arguments; its callables become the call's `callables`. `peer.broadcast` sends the same call to every other member of the view directly, all at once, and collects the replies. A call to a worker that is not in the view fails with `not-found` without any message. The reference runtime gives peer calls a deadline of 10 seconds.
+
+**Sessions.** A function that returns a session (a WIT resource other than `callable`) to a client connected directly to the worker returns the text `session:<n>`; the session stays open while that connection does, and later calls on the same connection pass it as an argument to the session's methods with that text. A call that arrives from another worker of the group cannot return a session; it fails with `invalid`. When the connection closes, its sessions are dropped, which tells the worker that the holder is gone.
+
+The worker runs one call or invocation at a time, in the order they arrive. While its own outgoing call waits for a reply, it runs nothing else; the runtime meanwhile keeps forwarding, answering membership and replicating state.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant W2 as Worker 2 (runtime)
+    participant W1 as Worker 1 (runtime)
+    participant G1 as Worker 1 (wasm)
+    C->>W2: call greet.greeter, key "ada", deadline 10000 ms
+    Note over W2: place(salt, view, service, "ada") ranks worker 1 first
+    W2->>W1: call greet.greeter, no key, deadline 9990 ms
+    W1->>G1: greet.greeter()
+    G1-->>W1: callable 1
+    Note over W1: export 1 on the link to worker 2
+    W1-->>W2: reply: Callable 0, [lent export 1]
+    Note over W2: import it; export 1 on the link to the client is a proxy
+    W2-->>C: reply: Callable 0, [lent export 1]
+    C->>W2: invoke export 1
+    W2->>W1: invoke export 1
+    W1->>G1: callables.invoke(1)
+    G1-->>W1: "hello from worker 1"
+    W1-->>W2: reply
+    W2-->>C: reply
+```
+
+### 9.4 Callables across workers
+
+A callable always belongs to the worker that created it, and is named by that worker's id and the **local id** the worker gave it. Between two runtimes, or a runtime and a client, a callable travels as a **descriptor** in the `callables` table next to a value. Each side keeps, per connection:
+
+- an **export table**: the callables it lent on this connection, by **export id**, each with the number of times it sent that export;
+- an **import table**: the callables it borrowed on this connection, by the peer's export id, each with the number of times it received that export.
+
+| Descriptor | Fields | Meaning |
+|---|---|---|
+| `{"lent": {...}}` | `export`, `owner`, `local-id` | entry `export` of the **sender's** export table. `owner` and `local-id` name the callable for people and grant nothing. |
+| `{"returned": {...}}` | `export` | entry `export` of the **receiver's** export table: a callable the receiver lent earlier, given back in a value |
+| `{"named": {...}}` | `owner`, `local-id` | a callable named by owner and local id, as replicated state keeps it; no table counts it |
+
+**Lending.** To put a callable in a frame, the sender looks up its export table: if the callable is already there, it sends the same export id and counts one more sending; otherwise it adds an entry with a new export id and a count of one. A callable that the sender itself borrowed on this same connection is sent as `returned`, and changes no count. A callable it borrowed on another connection is lent as a **proxy**: an entry of this connection's export table whose invocations the sender forwards to the connection it borrowed it on. There is no third-party handoff: calls always follow the chain of proxies back to the owner.
+
+**Receiving.** For each `lent` descriptor the receiver counts one more reception of that export in its import table. A `returned` descriptor that names no entry of the receiver's export table is an error (`not-found`).
+
+**Invoking.** An `invoke` frame names its callable by `target`:
+
+| `target` | Meaning |
+|---|---|
+| `{"export": e}` | entry `e` of the receiver's export table on this connection |
+| `{"named": local-id}` | the receiving worker's own callable `local-id`. Only members of the group (section 9.1) may invoke by name; others get `denied`. |
+
+`args` is one NoxDataType value and `callables` its table. The receiver runs its worker's `callables.invoke(local-id, args)` for its own callable, or forwards the invocation along the proxy, and answers with a `reply`. A callable that the owner has dropped, or a target the receiver does not know, fails with `not-found`.
+
+**Releasing.** When a side holds no more references to a borrowed callable, it removes the import entry and sends `release` with the export id and the number of receptions it recorded. The exporter subtracts `count` from the entry's sendings and removes the entry when that reaches zero. Counting receptions, as CapTP does, keeps a `release` that crosses a new sending of the same export from removing an entry that is still in use. When a connection closes, both of its tables are emptied: the exporter drops its entries, and invocations of the importer's handles fail with `unavailable`.
+
+**Dropping.** A runtime counts its references to each of its worker's own callables: one for each export entry, one for each handle it took from the worker or gave back to it, and one, never given back, for each value stored in replicated state. When the count of a callable falls to zero, the runtime calls the worker's `callables.drop(local-id)`. Handles that the worker created and kept for itself are not counted.
+
+**Named callables.** A value stored in replicated state keeps each callable by name, `(owner, local-id)`. A worker that reads it gets `named` handles, which it invokes by name over a link to the owner. A worker that calls a handle to one of its own callables gets the answer `invalid("own-callable:<local-id>")` and runs the callable itself (the SDK does this).
+
+### 9.5 Replicated state
+
+A `state` frame carries one message of the declared state object `name` (`[state.<name>]`, section 8.4) between members of the group. Each key of an object has a **replica set**:
+
+```text
+replicas = place(salt, view, service_id || "/state/" || name, key, k)
+k = min([workers] replicas, number of members in the view)
+```
+
+| `message` | Fields | Answer |
+|---|---|---|
+| `{"map-delta": [entry, ...]}` | entries to merge | none |
+| `{"map-digest": digest}` | the sender's digest | `map-repair`, or nothing if the digests are equal |
+| `{"map-repair": {...}}` | `delta`: entries in the buckets that differ; `digest`: the answerer's digest | `map-delta` with what the answerer lacks, or nothing |
+| `{"map-get": {...}}` | `id`, `key` | `map-got` |
+| `{"map-got": {...}}` | `id`, `entry`: the entry, tombstones included, or null | none |
+| `{"register-request": {...}}` | `key`, `request` | `register-reply` |
+| `{"register-reply": {...}}` | `key`, `reply` | none |
+
+Answers go back over the link the message came in on.
+
+**Map.** An entry is a map of `key` (bytes), `physical` and `logical` (the hybrid logical time of the write; `physical` in milliseconds since the Unix epoch), `writer` (a worker id) and `value` (bytes, or null for a tombstone). Merging follows [replication.md](replication.md#map-coordination-free): the entry with the larger tag (`physical`, `logical`, `writer`) wins. A digest is 1024 bytes: 64 buckets of 16 bytes, each the big-endian encoding of a 128-bit value. A key's bucket is the first byte of `BLAKE3-derive-key("noxerve 2026 map bucket", key)` modulo 64, and a bucket's value is the XOR of the hashes of its entries, where an entry's hash is the first 16 bytes, big-endian, of
+
+```text
+BLAKE3-derive-key("noxerve 2026 map entry",
+    u64be(len(key)) || key || u64be(physical) || u64be(logical) || u64be(writer) ||
+    (0x00 for a tombstone, or 0x01 || u64be(len(value)) || value))
+```
+
+A worker applies a write to its own copy and sends the delta to the other workers of the key's replica set. Every worker keeps a copy of each declared map; a worker outside a key's replica set reads the key with `map-get` from the replica set, merges the first answer, and falls back to its own copy if none comes within a second. Every 2 seconds, each worker sends the digest of each map to one member chosen at random, so that every copy converges, also after lost deltas and when workers join.
+
+**Register.** Each key is a register (ABD, section 7 and [replication.md](replication.md#register-leaderless-quorum)) kept by its replica set, with majority quorums. `request` and `reply` carry the messages of the register's state machines:
+
+| Message | Fields |
+|---|---|
+| request `{"query": {...}}` | `id` (`op`, `attempt`), `epoch` |
+| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`), `value` (bytes or null) |
+| reply `{"query": {...}}` | `id`, `tag`, `value` |
+| reply `{"stored": {...}}` | `id` |
+| reply `{"fenced": {...}}` | `id`, `epoch` |
+
+The client's epoch is the larger of its view's epoch and the largest epoch it was fenced with. An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds.
+
+**Values.** The value of a map entry or a register is the CBOR encoding of a stored value: a map of `data` (bytes: the NoxDataType data of section 5.1) and `callables` (an array of `[owner, local-id]` pairs, absent when empty). In a register, null stands for a removed value.
+
+### 9.6 The shared-memory link (to be specified)
 
 This section will define the link between two worker processes on the same node that share memory: how the two processes set up the shared region and authenticate each other (with a handshake like section 4.3.1), the layout of the region and its rings, how frames are written, signalled and released, the frame limits, how either side detects that the other has gone, and when a runtime falls back to the Unix-socket link.
 
@@ -577,14 +769,15 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Unix labels | `"noxerve unix link v1: ..."` | the signed transcripts (section 4.3.2) |
 | Salt context | `"noxerve 2026 cluster salt"` | the salt and every placement result (section 6) |
 | Platform WIT | `noxerve:platform@0.1.0` | the service-runtime contract (sections 8.4, 8.5) |
+| Envelope | `version` 0 in the hello | the frames of section 9 |
 
 Rules:
 
 1. A change to the bytes of a link's handshake, header or framing MUST come with a new ALPN ID or header, and for the Unix link new labels. A side MUST refuse an ALPN ID or header it does not know; it MUST NOT guess.
 2. A link MAY offer several ALPN IDs to let peers of different versions meet; the connection then follows the version TLS negotiated.
-3. Frame contents are reserved for section 9, which will define how a frame names its message type and how unknown types are handled.
+3. A frame names its kind by the single key of its CBOR map (section 9.1). In version 0, a frame that does not decode ends the connection; a runtime that receives a hello with another version takes no part in membership or state with that peer.
 4. Any change to the salt or score functions of section 6 changes almost every placement, so it MUST come with a new salt context string, and all runtimes that place work together MUST use the same one.
-5. NoxDataType receivers refuse unknown kind names (section 5.4), so a new kind MUST NOT be sent to a peer that has not shown it understands it. How peers show that is part of section 9.2.
+5. NoxDataType receivers refuse unknown kind names (section 5.4), so a new kind MUST NOT be sent to a peer that has not shown it understands it. Peers will show it with a higher envelope version in their hello (section 9.1).
 6. Manifest readers refuse unknown keys (section 8.4), so a manifest that uses a new key is readable only by runtimes that know it. New keys MUST be optional, with defaults that behave as a runtime that does not know the key.
 7. Values in this document marked as the reference implementation's local choices (timeouts, keep-alive intervals) MAY differ between implementations.
 
@@ -615,28 +808,33 @@ The tests in `crates/*/tests/vectors.rs` and `crates/noxerve-replication/tests/f
 
 The points below describe what the code does today where its behaviour looks accidental or is not pinned down. They are candidates for change before version 1.
 
-1. **Member identifiers.** Peer IDs are 32 bytes (section 2.2), but placement and the WIT `worker-id` use unsigned 64-bit integers (section 6.1). How a peer ID becomes a member identifier is not defined.
-2. **Frame size negotiation.** `M` is local and not negotiated (section 3.2). A sender with a larger `M` than its peer breaks the connection by sending a frame the peer refuses.
-3. **Unix link errors.** After an oversized frame, the Unix link stops reading but does not shut the socket down or tell the peer (section 4.3.5). A failed signature check closes the socket without a status byte, so the peer cannot tell why. On refusal the connecting side's error names its own peer ID.
-4. **Admission before proof.** On the QUIC link, the admission hook and the expected-peer check run when the certificate arrives, before TLS has verified `CertificateVerify`. A failed proof still fails the handshake, but a hook with side effects sees peer IDs that were never proven.
-5. **Extra QUIC streams.** The accepting side allows the QUIC default of 100 concurrent bidirectional streams and never reads streams after the first, instead of limiting the peer to one.
-6. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
-7. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
-8. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
-9. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
-10. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
-11. **Duplicate nodes in `place_on`.** The reference implementation removes duplicate node identifiers only when they end up next to each other after sorting, so the same identifier with two different weights can appear twice in the result.
-12. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
-13. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
-14. **Deployment seed.** The settings describe the seed as "hex or any text", but the salt is always derived from the setting's UTF-8 bytes; hex is not decoded.
-15. **Equal stamps.** A write with the stamp the replica already holds is refused, even when it repeats the same write from the same writer, so an idempotent retry fails as stale.
-16. **Freshest ties.** Between replies with equal stamps, the last one in input order wins, not the one with the larger writer identifier that the planned register protocol needs.
-17. **Unattainable quorums.** A configuration with `w > n` or `r > n` is accepted (for example `n = 3, w = 5, r = 5`), and `majority(0)` gives `w = r = 1`.
-18. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
-19. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts link and folder entries within the destination.
-20. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
-21. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
-22. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
+1. **Frame size negotiation.** `M` is local and not negotiated (section 3.2). A sender with a larger `M` than its peer breaks the connection by sending a frame the peer refuses.
+2. **Unix link errors.** After an oversized frame, the Unix link stops reading but does not shut the socket down or tell the peer (section 4.3.5). A failed signature check closes the socket without a status byte, so the peer cannot tell why. On refusal the connecting side's error names its own peer ID.
+3. **Admission before proof.** On the QUIC link, the admission hook and the expected-peer check run when the certificate arrives, before TLS has verified `CertificateVerify`. A failed proof still fails the handshake, but a hook with side effects sees peer IDs that were never proven.
+4. **Extra QUIC streams.** The accepting side allows the QUIC default of 100 concurrent bidirectional streams and never reads streams after the first, instead of limiting the peer to one.
+5. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
+6. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
+7. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
+8. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
+9. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.
+10. **Duplicate nodes in `place_on`.** The reference implementation removes duplicate node identifiers only when they end up next to each other after sorting, so the same identifier with two different weights can appear twice in the result.
+11. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
+12. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
+13. **Deployment seed.** The settings describe the seed as "hex or any text", but the salt is always derived from the setting's UTF-8 bytes; hex is not decoded.
+14. **Equal stamps.** A write with the stamp the replica already holds is refused, even when it repeats the same write from the same writer, so an idempotent retry fails as stale.
+15. **Freshest ties.** Between replies with equal stamps, the last one in input order wins, not the one with the larger writer identifier that the planned register protocol needs.
+16. **Unattainable quorums.** A configuration with `w > n` or `r > n` is accepted (for example `n = 3, w = 5, r = 5`), and `majority(0)` gives `w = r = 1`.
+17. **Package digest.** The digest covers the compressed bytes, so it depends on the Zstandard encoder's version and parameters. A digest over the tar stream would be reproducible from section 8.2 alone.
+18. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts link and folder entries within the destination.
+19. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
+20. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
+21. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
+22. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
+23. **Joining without admission.** Any peer that sends a matching hello takes part in membership and state (section 9.1); nothing yet checks that it may.
+24. **Sessions across workers.** Sessions are returned only to clients connected directly to the worker (section 9.3); a session cannot be passed to another worker.
+25. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
+26. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
+27. **Register epochs.** The epoch that fences register operations is each worker's local view epoch, which other workers do not share (sections 6.1, 9.5).
 
 ## 14. References
 
