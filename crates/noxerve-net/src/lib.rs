@@ -15,16 +15,20 @@
 //! |---|---|---|
 //! | [`QuicLink`] | `quic://host:port` | reliable, ordered, encrypted, authenticated (mutual TLS 1.3) |
 //! | [`UnixLink`] (Unix only) | `unix:///path` | reliable, ordered, authenticated (signed challenge), same node only |
+//! | [`ShmLink`] (Unix only) | `shm:///path` | reliable, ordered, authenticated (signed challenge), same node only; frames go through memory shared by the two processes |
 //!
 //! A frame is one message of at most [`LinkProperties::max_frame_size`]
 //! bytes. A connection delivers frames whole, in order, or not at all.
 
-#![forbid(unsafe_code)]
+// Only the shared-memory region (`shm::region`) allows `unsafe` code.
+#![deny(unsafe_code)]
 
 mod addr;
 mod frame;
 mod peer;
 mod quic;
+#[cfg(unix)]
+mod shm;
 #[cfg(unix)]
 mod unix;
 
@@ -36,6 +40,8 @@ use bytes::Bytes;
 pub use addr::LinkAddr;
 pub use peer::{KeyError, PeerId, PeerKey};
 pub use quic::QuicLink;
+#[cfg(unix)]
+pub use shm::ShmLink;
 #[cfg(unix)]
 pub use unix::UnixLink;
 

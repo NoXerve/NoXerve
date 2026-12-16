@@ -1174,6 +1174,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "ring",
+ "rustix",
  "rustls",
  "tempfile",
  "thiserror 2.0.21",

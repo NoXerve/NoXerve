@@ -1,4 +1,5 @@
-//! Link-qualified addresses: `quic://host:port` and `unix:///path`.
+//! Link-qualified addresses: `quic://host:port`, `unix:///path` and
+//! `shm:///path`.
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -16,6 +17,8 @@ use crate::LinkError;
 ///   required.
 /// * `unix:///path`: a Unix domain socket at the absolute path `/path`. The
 ///   path is taken literally (no percent-decoding).
+/// * `shm:///path`: shared memory between two worker processes on the same
+///   node, set up over a Unix domain socket at the absolute path `/path`.
 ///
 /// `Display` writes the same form back, so an address survives a round trip
 /// through a settings file.
@@ -34,6 +37,11 @@ pub enum LinkAddr {
         /// The socket's absolute path.
         path: PathBuf,
     },
+    /// Shared memory, set up over a Unix domain socket.
+    Shm {
+        /// The absolute path of the socket the link is set up over.
+        path: PathBuf,
+    },
 }
 
 impl LinkAddr {
@@ -50,11 +58,17 @@ impl LinkAddr {
         LinkAddr::Unix { path: path.into() }
     }
 
-    /// The scheme: `"quic"` or `"unix"`.
+    /// A shared-memory address, set up over the Unix socket at `path`.
+    pub fn shm(path: impl Into<PathBuf>) -> Self {
+        LinkAddr::Shm { path: path.into() }
+    }
+
+    /// The scheme: `"quic"`, `"unix"` or `"shm"`.
     pub fn scheme(&self) -> &'static str {
         match self {
             LinkAddr::Quic { .. } => "quic",
             LinkAddr::Unix { .. } => "unix",
+            LinkAddr::Shm { .. } => "shm",
         }
     }
 }
@@ -104,8 +118,17 @@ impl FromStr for LinkAddr {
                 return Err(invalid("a Unix socket path must be absolute: unix:///path"));
             }
             Ok(LinkAddr::Unix { path: path.into() })
+        } else if let Some(path) = s.strip_prefix("shm://") {
+            if !path.starts_with('/') {
+                return Err(invalid(
+                    "a shared-memory socket path must be absolute: shm:///path",
+                ));
+            }
+            Ok(LinkAddr::Shm { path: path.into() })
         } else {
-            Err(invalid("unknown scheme (expected quic:// or unix://)"))
+            Err(invalid(
+                "unknown scheme (expected quic://, unix:// or shm://)",
+            ))
         }
     }
 }
@@ -121,6 +144,7 @@ impl fmt::Display for LinkAddr {
                 }
             }
             LinkAddr::Unix { path } => write!(f, "unix://{}", path.display()),
+            LinkAddr::Shm { path } => write!(f, "shm://{}", path.display()),
         }
     }
 }
@@ -158,6 +182,10 @@ mod tests {
             LinkAddr::unix("/run/noxerve/w1.sock")
         );
         assert_eq!(
+            round_trip("shm:///run/noxerve/w1.sock"),
+            LinkAddr::shm("/run/noxerve/w1.sock")
+        );
+        assert_eq!(
             LinkAddr::quic("[::1]:5".parse().unwrap()).to_string(),
             "quic://[::1]:5"
         );
@@ -176,6 +204,7 @@ mod tests {
             "quic://[nothost]:5",
             "quic://host/path:5",
             "unix://relative.sock",
+            "shm://relative.sock",
         ] {
             assert!(bad.parse::<LinkAddr>().is_err(), "{bad} should not parse");
         }

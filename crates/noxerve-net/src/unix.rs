@@ -18,6 +18,9 @@
 //! signature can never be replayed as the other's, and the fresh challenges
 //! keep an old handshake from being replayed.
 //!
+//! The shared-memory driver runs the same handshake, with its own header,
+//! before it sets up its memory region (see `shm`).
+//!
 //! The link does not encrypt. It relies on the operating system: only
 //! processes on the node can reach the socket, and the socket's directory
 //! should be readable by the worker's account only. A process that can
@@ -29,6 +32,7 @@
 //! After the handshake, each frame is a 4-byte big-endian length and the
 //! frame's bytes, as on the QUIC link.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,8 +52,10 @@ use crate::{
     LinkProperties, Listener, PeerId, PeerKey, SharedAdmission,
 };
 
+/// The handshake header of the Unix-socket link.
 const HEADER: [u8; 4] = *b"NXU1";
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a handshake may take, including what a driver adds after it.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LABEL_ACCEPTING: &[u8] = b"noxerve unix link v1: accepting side";
 const LABEL_CONNECTING: &[u8] = b"noxerve unix link v1: connecting side";
 const ADMITTED: u8 = 0;
@@ -126,20 +132,19 @@ impl Link for UnixLink {
 
     async fn listen(&self, addr: &LinkAddr) -> Result<Box<dyn Listener>, LinkError> {
         let path = self.path_of(addr)?.to_path_buf();
-        let listener = UnixListener::bind(&path)?;
-        let (tx, rx) = mpsc::channel(16);
-        let task = tokio::spawn(accept_loop(
-            listener,
-            tx,
+        let max_frame_size = self.max_frame_size;
+        listen_authenticated(
+            LinkAddr::unix(path.clone()),
+            path,
+            HEADER,
             self.key.clone(),
             self.admission.clone(),
-            self.max_frame_size,
-        ));
-        Ok(Box::new(UnixLinkListener {
-            path,
-            incoming: tokio::sync::Mutex::new(rx),
-            task,
-        }))
+            move |stream, peer| async move {
+                let conn: Box<dyn Connection> =
+                    Box::new(UnixConnection::new(stream, peer, max_frame_size));
+                Ok(conn)
+            },
+        )
     }
 
     async fn connect(
@@ -148,14 +153,18 @@ impl Link for UnixLink {
         expected_peer: Option<PeerId>,
     ) -> Result<Box<dyn Connection>, LinkError> {
         let path = self.path_of(addr)?;
-        let stream = UnixStream::connect(path).await?;
-        let attempt = handshake_connecting(
-            stream,
-            &self.key,
-            expected_peer,
-            &*self.admission,
-            self.max_frame_size,
-        );
+        let attempt = async {
+            let mut stream = UnixStream::connect(path).await?;
+            let peer = handshake_connecting(
+                &mut stream,
+                HEADER,
+                &self.key,
+                expected_peer,
+                &*self.admission,
+            )
+            .await?;
+            Ok::<_, LinkError>(UnixConnection::new(stream, peer, self.max_frame_size))
+        };
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
             Ok(result) => Ok(Box::new(result?)),
             Err(_) => Err(LinkError::Handshake("timed out".into())),
@@ -163,15 +172,54 @@ impl Link for UnixLink {
     }
 }
 
-async fn accept_loop(
-    listener: UnixListener,
-    tx: mpsc::Sender<Box<dyn Connection>>,
+/// Binds a Unix socket at `path` and accepts connections on it: each runs
+/// the signed-challenge handshake with `header`, then `upgrade` turns the
+/// authenticated, admitted stream into a connection. Both steps together
+/// must finish within [`HANDSHAKE_TIMEOUT`]. The listener reports `addr` as
+/// its address and removes the socket file when dropped.
+pub(crate) fn listen_authenticated<F, Fut>(
+    addr: LinkAddr,
+    path: PathBuf,
+    header: [u8; 4],
     key: Arc<PeerKey>,
     admission: SharedAdmission,
-    max_frame_size: usize,
-) {
+    upgrade: F,
+) -> Result<Box<dyn Listener>, LinkError>
+where
+    F: Fn(UnixStream, PeerId) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Box<dyn Connection>, LinkError>> + Send + 'static,
+{
+    let listener = UnixListener::bind(&path)?;
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(accept_loop(
+        listener,
+        tx,
+        header,
+        key,
+        admission,
+        Arc::new(upgrade),
+    ));
+    Ok(Box::new(UnixLinkListener {
+        addr,
+        path,
+        incoming: tokio::sync::Mutex::new(rx),
+        task,
+    }))
+}
+
+async fn accept_loop<F, Fut>(
+    listener: UnixListener,
+    tx: mpsc::Sender<Box<dyn Connection>>,
+    header: [u8; 4],
+    key: Arc<PeerKey>,
+    admission: SharedAdmission,
+    upgrade: Arc<F>,
+) where
+    F: Fn(UnixStream, PeerId) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Box<dyn Connection>, LinkError>> + Send + 'static,
+{
     loop {
-        let stream = match listener.accept().await {
+        let mut stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             // Out of file descriptors and the like: back off and retry.
             Err(_) => {
@@ -179,12 +227,16 @@ async fn accept_loop(
                 continue;
             }
         };
-        let (tx, key, admission) = (tx.clone(), key.clone(), admission.clone());
+        let (tx, key, admission, upgrade) =
+            (tx.clone(), key.clone(), admission.clone(), upgrade.clone());
         tokio::spawn(async move {
-            let attempt = handshake_accepting(stream, &key, &*admission, max_frame_size);
+            let attempt = async {
+                let peer = handshake_accepting(&mut stream, header, &key, &*admission).await?;
+                upgrade(stream, peer).await
+            };
             // A failed or slow handshake only drops that one connection.
             if let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt).await {
-                let _ = tx.send(Box::new(conn)).await;
+                let _ = tx.send(conn).await;
             }
         });
     }
@@ -210,10 +262,13 @@ fn transcript(
 }
 
 /// The first message of each side: header, public key, challenge.
-async fn read_hello(stream: &mut UnixStream) -> Result<([u8; 32], [u8; 32]), LinkError> {
+async fn read_hello(
+    stream: &mut UnixStream,
+    header: [u8; 4],
+) -> Result<([u8; 32], [u8; 32]), LinkError> {
     let mut hello = [0u8; 4 + 32 + 32];
     stream.read_exact(&mut hello).await?;
-    if hello[..4] != HEADER {
+    if hello[..4] != header {
         return Err(LinkError::Handshake("bad header".into()));
     }
     let key = hello[4..36].try_into().expect("32 bytes");
@@ -221,22 +276,26 @@ async fn read_hello(stream: &mut UnixStream) -> Result<([u8; 32], [u8; 32]), Lin
     Ok((key, challenge))
 }
 
-fn hello(key: &[u8; 32], challenge: &[u8; 32]) -> Vec<u8> {
-    [&HEADER[..], key, challenge].concat()
+fn hello(header: [u8; 4], key: &[u8; 32], challenge: &[u8; 32]) -> Vec<u8> {
+    [&header[..], key, challenge].concat()
 }
 
-async fn handshake_connecting(
-    mut stream: UnixStream,
+/// The connecting side of the handshake. Returns the authenticated,
+/// admitted peer; the stream then carries whatever the driver sends next.
+pub(crate) async fn handshake_connecting(
+    stream: &mut UnixStream,
+    header: [u8; 4],
     key: &PeerKey,
     expected: Option<PeerId>,
     admission: &dyn Admission,
-    max_frame_size: usize,
-) -> Result<UnixConnection, LinkError> {
+) -> Result<PeerId, LinkError> {
     let own_key = key.public_key();
     let own_challenge = challenge()?;
-    stream.write_all(&hello(&own_key, &own_challenge)).await?;
+    stream
+        .write_all(&hello(header, &own_key, &own_challenge))
+        .await?;
 
-    let (their_key, their_challenge) = read_hello(&mut stream).await?;
+    let (their_key, their_challenge) = read_hello(stream, header).await?;
     let mut their_signature = [0u8; 64];
     stream.read_exact(&mut their_signature).await?;
     let signed = transcript(
@@ -271,21 +330,23 @@ async fn handshake_connecting(
     ));
     stream.write_all(&signature).await?;
     match stream.read_u8().await? {
-        ADMITTED => Ok(UnixConnection::new(stream, peer, max_frame_size)),
+        ADMITTED => Ok(peer),
         NOT_ADMITTED => Err(LinkError::NotAdmitted(key.peer_id())),
         _ => Err(LinkError::Handshake("bad status byte".into())),
     }
 }
 
+/// The accepting side of the handshake. Returns the authenticated,
+/// admitted peer; the stream then carries whatever the driver sends next.
 async fn handshake_accepting(
-    mut stream: UnixStream,
+    stream: &mut UnixStream,
+    header: [u8; 4],
     key: &PeerKey,
     admission: &dyn Admission,
-    max_frame_size: usize,
-) -> Result<UnixConnection, LinkError> {
+) -> Result<PeerId, LinkError> {
     let own_key = key.public_key();
     let own_challenge = challenge()?;
-    let (their_key, their_challenge) = read_hello(&mut stream).await?;
+    let (their_key, their_challenge) = read_hello(stream, header).await?;
 
     let signature = key.sign(&transcript(
         LABEL_ACCEPTING,
@@ -294,7 +355,7 @@ async fn handshake_accepting(
         &own_key,
         &their_key,
     ));
-    let mut reply = hello(&own_key, &own_challenge);
+    let mut reply = hello(header, &own_key, &own_challenge);
     reply.extend_from_slice(&signature);
     stream.write_all(&reply).await?;
 
@@ -316,11 +377,12 @@ async fn handshake_accepting(
         return Err(LinkError::NotAdmitted(peer));
     }
     stream.write_u8(ADMITTED).await?;
-    Ok(UnixConnection::new(stream, peer, max_frame_size))
+    Ok(peer)
 }
 
 /// A listening Unix socket. Dropping it removes the socket file.
 struct UnixLinkListener {
+    addr: LinkAddr,
     path: PathBuf,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Box<dyn Connection>>>,
     task: JoinHandle<()>,
@@ -329,7 +391,7 @@ struct UnixLinkListener {
 #[async_trait]
 impl Listener for UnixLinkListener {
     fn local_addr(&self) -> LinkAddr {
-        LinkAddr::unix(self.path.clone())
+        self.addr.clone()
     }
 
     async fn accept(&self) -> Result<Box<dyn Connection>, LinkError> {
