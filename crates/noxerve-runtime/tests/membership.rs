@@ -93,13 +93,13 @@ async fn the_first_view_completes_once_gossip_settles() {
 
 /// Run by [`a_worker_that_restarts_with_its_key_is_admitted_again`] in a
 /// process of its own, which it kills: a worker with the key in
-/// `NOX_TEST_KEY` that joins `NOX_TEST_JOIN` and runs until killed.
+/// `NOXERVE_TEST_KEY` that joins `NOXERVE_TEST_JOIN` and runs until killed.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run as a child process by the restart test"]
 async fn restarting_child() {
     let (Ok(key), Ok(join)) = (
-        std::env::var("NOX_TEST_KEY"),
-        std::env::var("NOX_TEST_JOIN"),
+        std::env::var("NOXERVE_TEST_KEY"),
+        std::env::var("NOXERVE_TEST_JOIN"),
     ) else {
         return;
     };
@@ -117,8 +117,8 @@ const RESTART_SERVICE: &str = "org.example.restart";
 fn spawn_child(key: &std::path::Path, join: &str) -> std::process::Child {
     std::process::Command::new(std::env::current_exe().unwrap())
         .args(["restarting_child", "--exact", "--ignored", "--nocapture"])
-        .env("NOX_TEST_KEY", key)
-        .env("NOX_TEST_JOIN", join)
+        .env("NOXERVE_TEST_KEY", key)
+        .env("NOXERVE_TEST_JOIN", join)
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap()

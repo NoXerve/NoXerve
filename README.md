@@ -146,7 +146,7 @@ crates/
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
   noxerve-sim             placement, routing and membership simulations at 1,000 members
-  cargo-nox               `cargo nox`: build tools for service authors (pack, inspect, place)
+  cargo-noxerve           `cargo noxerve`: build tools for service authors (pack, inspect, place)
 clients/
   python                  the client library for Python: calls and leases through a worker on the same node
 examples/
@@ -164,7 +164,7 @@ Requires Rust 1.88+ (edition 2024). The programs below are examples, not tools f
 
 ```sh
 cargo test --workspace                     # every test, the examples' end-to-end tests included
-cargo install --path crates/cargo-nox      # adds `cargo nox`
+cargo install --path crates/cargo-noxerve      # adds `cargo noxerve`
 ```
 
 ### Two native workers
@@ -240,14 +240,14 @@ The end-to-end test in [`examples/lease/tests`](examples/lease/tests/lease.rs) d
 
 ### Three hosts of a WebAssembly service
 
-Build the example service, a WebAssembly component, and pack it with `cargo nox pack` (`make example` does both):
+Build the example service, a WebAssembly component, and pack it with `cargo noxerve pack` (`make example` does both):
 
 ```sh
 rustup target add wasm32-wasip2
 cargo build --release --target wasm32-wasip2 --manifest-path examples/hello/Cargo.toml
 cp examples/hello/target/wasm32-wasip2/release/noxerve_example_hello.wasm examples/hello/service.wasm
-cargo nox pack examples/hello -o dist      # writes dist/org.noxerve.example.hello-0.1.0.nox
-cargo nox inspect dist/org.noxerve.example.hello-0.1.0.nox
+cargo noxerve pack examples/hello -o dist      # writes dist/org.noxerve.example.hello-0.1.0.nox
+cargo noxerve inspect dist/org.noxerve.example.hello-0.1.0.nox
 ```
 
 `examples/host-wasm` is a minimal host: it installs the package, runs one worker of it and prints the group's events. Start three, the second and third joining through the first (any member will do):
@@ -275,10 +275,10 @@ event: 2 worker(s) in view
 
 A killed worker leaves every view within a bound that grows with the logarithm of the group's size, at most 10 seconds for three workers, and the others keep serving. The end-to-end test in [`examples/host-wasm/tests`](examples/host-wasm/tests/three_hosts.rs) drives the same three processes through the client library: every worker sees three peers, a session opened on one worker records a visitor that another reads from the replicated map, a call with a key runs on the worker placement picks, and a callable lent by one worker is invoked through another.
 
-`cargo nox place` shows which workers placement picks for a key, here the two that hold the key `bob` among the three workers above:
+`cargo noxerve place` shows which workers placement picks for a key, here the two that hold the key `bob` among the three workers above:
 
 ```console
-$ cargo nox place bob --service org.noxerve.example.hello -w 4919038813703210518,8130669781134969928,9076053794273897316 -k 2
+$ cargo noxerve place bob --service org.noxerve.example.hello -w 4919038813703210518,8130669781134969928,9076053794273897316 -k 2
 [9076053794273897316, 8130669781134969928]
 ```
 
@@ -292,7 +292,7 @@ version = "0.1.0"
 
 world = "example:hello/service@0.1.0"
 
-[interfaces]            # the API, declared; `cargo nox pack` checks it against the component
+[interfaces]            # the API, declared; `cargo noxerve pack` checks it against the component
 exports = ["example:hello/greet@0.1.0"]
 imports = []            # other services' interfaces it may call
 
@@ -322,7 +322,7 @@ Start with [docs/README.md](docs/README.md). Highlights:
 - [Platform](docs/platform.md): what the runtime library needs from a node, and link drivers
 - [NoxDataType](docs/datatype.md): passing functions between processes, nodes and languages
 - [Availability and updates](docs/updates.md): no planned downtime; majority cutover; the rules services follow
-- [Packages](docs/packages.md): the `.nox` format, the manifest and `cargo nox`
+- [Packages](docs/packages.md): the `.nox` format, the manifest and `cargo noxerve`
 
 ## License
 

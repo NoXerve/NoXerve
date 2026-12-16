@@ -10,9 +10,9 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 - [x] `noxerve-replication`: stamps, strict quorum checks, stale-write fencing, freshest read
 - [x] `noxerve-datatype`: CBOR values with a callable table, nested callables
 - [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
-- [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `cargo nox pack`
+- [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `cargo noxerve pack`
 - [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
-- [x] `cargo nox`: `pack`, `inspect`, `place`, as build tools for service authors
+- [x] `cargo noxerve`: `pack`, `inspect`, `place`, as build tools for service authors
 - [x] Hosting a WebAssembly component in the runtime library (wasmtime, component model, `service-worker` world): typed and dynamic calls, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
@@ -36,7 +36,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Examples that pair: `examples/pair` (native, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
 - [ ] Grant declared `[capabilities]` (today no hosted component gets sockets, even with `network` declared)
 - [ ] Sessions held by other workers (today a session is returned only to a client connected directly to its worker), and sessions for native workers
-- [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `cargo nox pack` and the runtime library's linker enforce the boundary, and the host marks which components run in kernel mode
+- [ ] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus kernel interfaces); move `dynamic` to the kernel world; `cargo noxerve pack` and the runtime library's linker enforce the boundary, and the host marks which components run in kernel mode
 - [ ] The `dynamic` interface: describe, call and open sessions by any service's name (what shells, gateways and AI tools use)
 - [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation, expiry, restrictions and policy against a trust set; admission credentials in the same format; test vectors
 - [ ] Caller credentials on every call: the runtime library carries the caller's credential and checks it locally against the deployment's trust set and policy (issued by whichever identity service the deployment runs)
@@ -78,8 +78,8 @@ A program embeds the runtime library to become a worker of a service, or a clien
 
 - [ ] Worker version (generation) in membership, and a per-service serving epoch written by fenced quorum
 - [x] Health in membership (serving, degraded, draining): keyed calls prefer healthier workers; a draining worker finishes its calls, then leaves
-- [ ] `health` and `drain` lifecycle exports; `cargo nox pack` requires them
-- [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo nox pack` refuse a function without one, and the callee's law alone decides retries
+- [ ] `health` and `drain` lifecycle exports; `cargo noxerve pack` requires them
+- [x] Function laws in the manifest (`[laws]`: `read-only`, `idempotent` or `once` per function): `service!` and `cargo noxerve pack` refuse a function without one, and the callee's law alone decides retries
 - [ ] Effect keys: a `once` function's key taken once by the callee, so that callers may retry it
 - [ ] A `destructive` flag per function for shells and AI tools to show, orthogonal to the laws
 - [ ] Routing fenced by the serving epoch: new calls go only to workers of the serving version
@@ -87,7 +87,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] `[workers] surge` capacity
 - [ ] A majority-cutover test on the simulator, driven by a test service manager
 - [ ] Session handoff, or automatic reconnect in the client library
-- [ ] `cargo nox pack` checks compatibility with the previous version (WIT and state declarations)
+- [ ] `cargo noxerve pack` checks compatibility with the previous version (WIT and state declarations)
 - [ ] Chaos tests for services on the deterministic network simulator
 - [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, scopes, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
