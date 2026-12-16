@@ -13,11 +13,18 @@
 //!   process pauses, then heals the faults and requires progress. The same
 //!   seed always gives the same event log.
 //!
-//! [`linearizable`] checks the register histories the bus records.
+//! - [`epoch_model`]: a Stateright model of the epoch counter. It explores
+//!   every interleaving of three replicas and two clients over a network
+//!   that loses, duplicates and reorders messages, with restarts that keep
+//!   or lose a replica's state, and checks the counter's laws.
+//!
+//! [`linearizable`] checks the register and epoch counter histories the bus
+//! and the models record.
 
 #![forbid(unsafe_code)]
 
 pub mod bus;
+pub mod epoch_model;
 pub mod lease_model;
 pub mod linearizable;
 

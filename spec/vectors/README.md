@@ -8,7 +8,9 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`datatype.json`](datatype.json) | section 5 | NoxDataType payloads: every kind, nested and repeated callables, map key order, float widths; decoding of non-canonical and invalid inputs; dangling callable indices |
 | [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
 | [`fencing.json`](fencing.json) | section 7 | stamp order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
-| [`register.json`](register.json) | section 9.5 | a register replica's answers to queries, prepares and stores: promises, rejections, fencing |
+| [`register.json`](register.json) | section 9.5 | a register replica's answers to queries, prepares and stores: promises, rejections, fencing; tags carry the writer's incarnation |
+| [`epoch.json`](epoch.json) | section 7.8 | epoch order; an epoch counter replica's answers to queries, prepares and stores, the recoveries it records and names in its replies, and a replica without its state answering `recovering` |
+| [`state.json`](state.json) | sections 2.5, 9.1 and 9.5 | a `hello` with its incarnation; `map` entries with Lamport tags and the digest of a map that holds them; `register` and `epoch` frames byte for byte |
 | [`blob.json`](blob.json) | sections 7.7 and 9.5 | chunk hashes, manifests and blob ids of fixed blobs; manifests a reader must refuse; `blob` frames byte for byte; how an item is cut into pieces |
 | [`signing.json`](signing.json) | sections 8.7 to 8.9 | publisher and revocation keys (RFC 8032 test keys); the signature file of the tiny package of `pkg.json`, byte for byte; revocation lists byte for byte; the install check with every result; lists a host accepts or refuses, one for every refusal reason |
 | [`credentials.json`](credentials.json) | section 14 | issuer keys and key ids; issued, attenuated and crafted credentials byte for byte; checks with their results, one for every refusal reason; target patterns |
@@ -25,6 +27,8 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `placement.json` | `crates/noxerve-placement/tests/vectors.rs` |
 | `fencing.json` | `crates/noxerve-replication/tests/fencing_vectors.rs` |
 | `register.json` | `crates/noxerve-replication/tests/register_vectors.rs` |
+| `epoch.json` | `crates/noxerve-replication/tests/epoch_vectors.rs` |
+| `state.json` | `crates/noxerve-runtime/tests/state_vectors.rs` |
 | `blob.json` | `crates/noxerve-runtime/tests/blob_vectors.rs` |
 | `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |
 | `signing.json` | `crates/noxerve-pkg/tests/signing_vectors.rs` |

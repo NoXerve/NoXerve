@@ -1,4 +1,5 @@
-//! A seeded simulation bus over the real lease and register state machines.
+//! A seeded simulation bus over the real lease, register and epoch counter
+//! state machines.
 //!
 //! One seed drives everything: the order of events, every delay, loss and
 //! duplicate, partitions, crashes, process pauses and clock rates. There
@@ -7,12 +8,17 @@
 //!
 //! # Members
 //!
-//! - **Servers** (`1..=servers`) each run a [`LeaseVoter`] and a
-//!   [`RegisterReplica`]. Both keep their state across crashes: the voter
-//!   its [`VoterDurable`], the replica everything.
-//! - **Clients** (`101..`) each run a [`LeaseCandidate`] and a
-//!   [`RegisterClient`] that reads and writes one register, one operation at
-//!   a time. A client that holds the lease sends effects to the sink.
+//! - **Servers** (`1..=servers`) each run a [`LeaseVoter`], a
+//!   [`RegisterReplica`] and an [`EpochReplica`]. The voter keeps its
+//!   [`VoterDurable`] across crashes and the register replica everything;
+//!   the epoch replica keeps its [`EpochDurable`], or loses it in some
+//!   crashes and recovers ([`Recovery`]) when it restarts. Only one server
+//!   at a time is without its epoch state.
+//! - **Clients** (`101..`) each run a [`LeaseCandidate`], a
+//!   [`RegisterClient`] that reads and writes one register, and an
+//!   [`EpochClient`] that reads, increments and compares-and-sets one epoch
+//!   counter, one operation of each at a time. A client that holds the
+//!   lease sends effects to the sink. Its incarnation is its clock's boot.
 //! - **The sink** (`0`) is a [`SinkFence`] outside the group.
 //!
 //! # Faults
@@ -30,14 +36,22 @@
 //! end, and the core's links stop losing messages; servers outside the
 //! core stay crashed. Some client must then hold the lease within a bound,
 //! a tenure that starts after healing must not end unless its holder gives
-//! the lease up, and every register operation must complete.
+//! the lease up, and every register operation must complete. So must every
+//! epoch counter operation, unless a server of the core is still without
+//! its epoch state and too few others are in the core for it to recover.
 //!
 //! # Checks
 //!
 //! In true time, which no member reads: no two tenures overlap, tokens grow
 //! from tenure to tenure, every effect is sent inside its sender's tenure,
 //! and the sink never takes a token older than one it took. The register's
-//! history must be linearizable ([`crate::linearizable`]). A run can keep
+//! history must be linearizable ([`crate::linearizable`]), and the epoch
+//! counter's history must keep the counter's laws
+//! ([`check_epochs`](crate::linearizable::check_epochs)); a recovered epoch
+//! replica must hold every epoch completed before its recovery started.
+//! The epoch counter draws its faults and delays from a second generator
+//! of the same seed, so that it leaves the lease's and the register's runs
+//! as they were. A run can keep
 //! its event log, so that two runs of one seed can be compared byte for
 //! byte.
 
@@ -46,6 +60,10 @@ use std::fmt::Write as _;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
+use noxerve_replication::epoch::{
+    Epoch, EpochClient, EpochDurable, EpochOp, EpochOutcome, EpochReplica, EpochReply,
+    EpochRequest, Recovery,
+};
 use noxerve_replication::lease::{
     BootId, Instant, LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter,
     Output, PeerMessage, SinkFence, StopReason, VoterDurable,
@@ -55,7 +73,7 @@ use noxerve_replication::register::{
     Tag,
 };
 
-use crate::linearizable::{self, Op, RegisterOp};
+use crate::linearizable::{self, EpochCall, Op, RegisterOp};
 use crate::{Mutant, answer};
 
 /// SplitMix64: small, fast and the same everywhere.
@@ -207,6 +225,8 @@ enum Msg {
     Peer(PeerMessage),
     Register(Request<u64>),
     RegisterReply(Reply<u64>),
+    Epoch(EpochRequest),
+    EpochReply(EpochReply),
     /// An effect of a holder: its token and the effect's id.
     Effect(Stamp, (WorkerId, u64)),
 }
@@ -219,6 +239,7 @@ enum Ev {
         msg: Msg,
     },
     Wake(WorkerId),
+    EpochWake(WorkerId),
     Crash,
     Restart(WorkerId),
     Partition,
@@ -237,6 +258,14 @@ struct Client {
     next_op: u64,
     /// When the holder acts next.
     next_act: u64,
+    epoch: EpochClient,
+    /// The epoch operation in flight, its index in the epoch history, and
+    /// when it was last sent.
+    epoch_op: Option<(EpochOp, usize, u64)>,
+    /// When to start the next epoch operation.
+    epoch_next: u64,
+    /// The largest epoch it saw: what its compare-and-sets expect.
+    epoch_seen: Epoch,
 }
 
 struct Node {
@@ -254,6 +283,16 @@ struct Node {
     replica: RegisterReplica<u64>,
     /// A client's state while it is up.
     client: Option<Client>,
+    /// A server's epoch replica, and what it stored.
+    epoch: EpochReplica,
+    epoch_durable: EpochDurable,
+    /// The server lost its epoch state, and has not recovered yet.
+    lost: bool,
+    /// Its recovery while it runs, and the largest epoch completed when it
+    /// started.
+    recovery: Option<(Recovery, Epoch)>,
+    /// The pending epoch wake-up, if any.
+    epoch_wake: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -291,6 +330,10 @@ pub struct Report {
     pub held_settled: f64,
     /// Register operations completed, and in the history.
     pub ops: (usize, usize),
+    /// Epoch counter operations completed, and in the history.
+    pub epochs: (usize, usize),
+    /// Epoch replicas that lost their state and recovered.
+    pub recoveries: u64,
     /// Messages sent.
     pub messages: u64,
     /// Crashes.
@@ -303,6 +346,8 @@ pub struct Report {
 pub struct Bus {
     p: Params,
     rng: Rng,
+    /// The epoch counter's faults and delays.
+    erng: Rng,
     now: u64,
     seq: u64,
     /// Logical time of the register history: counts its events.
@@ -329,6 +374,12 @@ pub struct Bus {
     /// with two values.
     tags: BTreeMap<Tag, Option<u64>>,
     tag_reused: Option<Tag>,
+    epochs: Vec<EpochCall>,
+    /// When each epoch operation started, and whether its client crashed
+    /// before it returned.
+    epoch_started: Vec<(u64, bool)>,
+    /// Whether every epoch operation must complete once healed.
+    epoch_live: bool,
     errors: Vec<String>,
     report: Report,
 }
@@ -345,6 +396,7 @@ impl Bus {
         let mut bus = Self {
             p,
             rng: Rng::new(seed),
+            erng: Rng::new(seed ^ 0x6570_6f63_6873),
             now: 0,
             seq: 0,
             steps: 0,
@@ -364,6 +416,9 @@ impl Bus {
             started: Vec::new(),
             tags: BTreeMap::new(),
             tag_reused: None,
+            epochs: Vec::new(),
+            epoch_started: Vec::new(),
+            epoch_live: true,
             errors: Vec::new(),
             report: Report {
                 log: log.then(String::new),
@@ -383,6 +438,11 @@ impl Bus {
                 durable: VoterDurable::default(),
                 replica: RegisterReplica::new(),
                 client: None,
+                epoch: EpochReplica::default(),
+                epoch_durable: EpochDurable::default(),
+                lost: false,
+                recovery: None,
+                epoch_wake: None,
             };
             bus.nodes.insert(id, node);
             bus.start(id, &register);
@@ -463,12 +523,57 @@ impl Bus {
                 op: None,
                 next_op: self.now,
                 next_act: self.now,
+                epoch: EpochClient::new(id, boot, register.clone()),
+                epoch_op: None,
+                epoch_next: self.now,
+                epoch_seen: Epoch::ZERO,
             });
             self.wake(id, self.now);
-        } else if self.now == 0 {
+            self.epoch_wake(id, self.now);
+            return;
+        }
+        if self.now == 0 {
             node.voter = Some(LeaseVoter::new(lease, now));
         } else {
             node.voter = Some(LeaseVoter::recover(lease, node.durable, now));
+        }
+        if node.lost {
+            node.epoch = EpochReplica::recovering(boot);
+            let (rec, out) = Recovery::start(id, boot, register.clone(), 1);
+            let floor = self.completed_epoch();
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.recovery = Some((rec, floor));
+            self.log(format_args!("{id} recovers its epoch state"));
+            for (to, req) in out {
+                self.send(id, to, Msg::Epoch(req));
+            }
+            self.epoch_wake(id, self.now + 100_000);
+        } else {
+            node.epoch = EpochReplica::from_durable(node.epoch_durable.clone(), boot);
+        }
+    }
+
+    /// The largest epoch an increment or a swap completed with so far.
+    fn completed_epoch(&self) -> Epoch {
+        self.epochs
+            .iter()
+            .filter_map(|c| match c.ret {
+                Some((_, EpochOutcome::Incremented(e) | EpochOutcome::Swapped(e))) => Some(e),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(Epoch::ZERO)
+    }
+
+    /// Asks for an epoch wake-up of `id` at `t`, unless an earlier one is
+    /// pending.
+    fn epoch_wake(&mut self, id: WorkerId, t: u64) {
+        let jitter = self.erng.range(0, 2_000);
+        let node = self.nodes.get_mut(&id).unwrap();
+        let t = t.max(self.now) + jitter;
+        if node.epoch_wake.is_none_or(|w| t < w) {
+            node.epoch_wake = Some(t);
+            self.at(t, Ev::EpochWake(id));
         }
     }
 
@@ -496,21 +601,30 @@ impl Bus {
         // Once healed, the core's links lose and duplicate nothing; the
         // servers outside it are down.
         let healthy = self.healed.is_some();
-        if !healthy && (self.cut(from, to) || self.rng.chance(self.p.loss)) {
+        let cut = self.cut(from, to);
+        let p = self.p;
+        let rng = match msg {
+            Msg::Epoch(_) | Msg::EpochReply(_) => &mut self.erng,
+            _ => &mut self.rng,
+        };
+        if !healthy && (cut || rng.chance(p.loss)) {
             return;
         }
-        let copies = if !healthy && self.rng.chance(self.p.duplicate) {
+        let copies = if !healthy && rng.chance(p.duplicate) {
             2
         } else {
             1
         };
-        for _ in 0..copies {
-            let (lo, hi) = self.p.delay;
-            let delay = if self.rng.chance(self.p.slow_share) {
-                self.rng.range(lo, self.p.slow)
+        let mut delays = [0; 2];
+        for d in delays.iter_mut().take(copies) {
+            let (lo, hi) = p.delay;
+            *d = if rng.chance(p.slow_share) {
+                rng.range(lo, p.slow)
             } else {
-                self.rng.range(lo, hi)
+                rng.range(lo, hi)
             };
+        }
+        for &delay in &delays[..copies] {
             let t = self.now + delay;
             self.at(
                 t,
@@ -610,6 +724,22 @@ impl Bus {
                 }
                 self.on_wake(id);
             }
+            Ev::EpochWake(id) => {
+                let node = self.nodes.get_mut(&id).unwrap();
+                if node.epoch_wake != Some(self.now) {
+                    return;
+                }
+                node.epoch_wake = None;
+                if !node.up {
+                    return;
+                }
+                if node.paused_until > self.now {
+                    let t = node.paused_until;
+                    self.epoch_wake(id, t);
+                    return;
+                }
+                self.on_epoch_wake(id);
+            }
             Ev::Crash => {
                 let t = self.now + self.rng.range(1, 2 * self.p.crash_every);
                 self.at(t, Ev::Crash);
@@ -668,13 +798,27 @@ impl Bus {
         }
         node.up = false;
         node.wake = None;
+        node.epoch_wake = None;
         node.paused_until = 0;
         node.voter = None;
-        if let Some(c) = node.client.take()
-            && let Some((_, i, _)) = c.op
-        {
-            // The operation may or may not have taken effect.
-            self.started[i].1 = true;
+        node.recovery = None;
+        if let Some(c) = node.client.take() {
+            // The operations may or may not have taken effect.
+            if let Some((_, i, _)) = c.op {
+                self.started[i].1 = true;
+            }
+            if let Some((_, i, _)) = c.epoch_op {
+                self.epoch_started[i].1 = true;
+            }
+        }
+        // A server loses its epoch state in some crashes, while no other
+        // server is without it.
+        let others_lost = self.nodes.iter().any(|(&o, n)| o != id && n.lost);
+        if !Self::is_client(id) && !others_lost && self.erng.chance(300) {
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.lost = true;
+            node.epoch_durable = EpochDurable::default();
+            self.log(format_args!("{id} loses its epoch state"));
         }
         self.report.crashes += 1;
         self.log(format_args!("crash {id}"));
@@ -708,6 +852,11 @@ impl Bus {
             self.nodes.get_mut(&out).unwrap().gone = true;
         }
         self.log(format_args!("heal, core servers {servers:?}"));
+        // A server of the core without its epoch state recovers from
+        // `n + 1 − quorum` others of the core.
+        let n = self.lease.voters().len();
+        let lost = servers.iter().filter(|s| self.nodes[s].lost).count();
+        self.epoch_live = lost == 0 || servers.len() - lost > n - quorum;
         self.healed = Some(self.now);
         self.partition = None;
         for id in self.members() {
@@ -794,8 +943,137 @@ impl Bus {
                     self.wake_client(to);
                 }
             }
+            Msg::Epoch(r) => {
+                let node = self.nodes.get_mut(&to).unwrap();
+                let reply = node.epoch.handle(from, r);
+                // Stored before the reply leaves.
+                if !node.epoch.is_recovering() {
+                    node.epoch_durable = node.epoch.durable().clone();
+                }
+                self.send(to, from, Msg::EpochReply(reply));
+            }
+            Msg::EpochReply(r) if Self::is_client(to) => self.epoch_reply(from, to, r),
+            Msg::EpochReply(r) => {
+                let node = self.nodes.get_mut(&to).unwrap();
+                let Some((rec, floor)) = node.recovery.as_mut() else {
+                    return;
+                };
+                let floor = *floor;
+                rec.handle(from, r);
+                let Some(found) = rec.done().cloned() else {
+                    return;
+                };
+                node.epoch.recover(&found);
+                node.epoch_durable = node.epoch.durable().clone();
+                node.recovery = None;
+                node.lost = false;
+                self.report.recoveries += 1;
+                self.log(format_args!("{to} recovered {:?}", found.epoch));
+                if found.epoch < floor {
+                    self.errors.push(format!(
+                        "{to} recovered {:?}, below {floor:?} completed before",
+                        found.epoch
+                    ));
+                }
+            }
             Msg::Effect(..) => {}
         }
+    }
+
+    fn epoch_reply(&mut self, from: WorkerId, to: WorkerId, r: EpochReply) {
+        let Some(c) = self.client(to) else { return };
+        let Some((op, i, _)) = c.epoch_op.as_mut() else {
+            return;
+        };
+        let i = *i;
+        let out = op.handle(from, r);
+        let outcome = op.outcome();
+        for (to2, req) in out {
+            self.send(to, to2, Msg::Epoch(req));
+        }
+        let Some(outcome) = outcome else { return };
+        let ret = self.step();
+        self.epochs[i].ret = Some((ret, outcome));
+        self.log(format_args!("{to} done {outcome:?}"));
+        let next = self.now + self.erng.range(1_000, 50_000);
+        let c = self.client(to).unwrap();
+        c.epoch_op = None;
+        c.epoch_next = next;
+        if let EpochOutcome::Read(e)
+        | EpochOutcome::Incremented(e)
+        | EpochOutcome::Swapped(e)
+        | EpochOutcome::Mismatch(e) = outcome
+        {
+            c.epoch_seen = c.epoch_seen.max(e);
+        }
+        self.epoch_wake(to, next);
+    }
+
+    /// An epoch wake-up: a recovering server or a client sends its current
+    /// phase again, and a client starts its next operation.
+    fn on_epoch_wake(&mut self, id: WorkerId) {
+        let real = self.now;
+        if !Self::is_client(id) {
+            let Some((rec, _)) = &self.nodes[&id].recovery else {
+                return;
+            };
+            for (to, req) in rec.resend() {
+                self.send(id, to, Msg::Epoch(req));
+            }
+            self.epoch_wake(id, real + 100_000);
+            return;
+        }
+        let kind = self.erng.range(0, 2);
+        let c = self.client(id).unwrap();
+        let mut requests = Vec::new();
+        let mut started = None;
+        match &mut c.epoch_op {
+            Some((op, _, sent)) if real >= *sent + 100_000 => {
+                *sent = real;
+                requests = op.resend();
+            }
+            Some(_) => {}
+            None if real >= c.epoch_next => {
+                let (op, out, expected) = match kind {
+                    0 => {
+                        let (op, out) = c.epoch.read();
+                        (op, out, None)
+                    }
+                    1 => {
+                        let (op, out) = c.epoch.increment();
+                        (op, out, None)
+                    }
+                    _ => {
+                        let (op, out) = c.epoch.advance_if(c.epoch_seen);
+                        (op, out, Some(c.epoch_seen))
+                    }
+                };
+                requests = out;
+                started = Some((op, expected));
+            }
+            None => {}
+        }
+        if let Some((op, expected)) = started {
+            let call = self.step();
+            let i = self.epochs.len();
+            self.epochs.push(EpochCall {
+                maker: id,
+                expected,
+                call,
+                ret: None,
+            });
+            self.epoch_started.push((real, false));
+            self.log(format_args!("{id} starts epoch {i}"));
+            self.client(id).unwrap().epoch_op = Some((op, i, real));
+        }
+        for (to, req) in requests {
+            self.send(id, to, Msg::Epoch(req));
+        }
+        let next = match &self.client(id).unwrap().epoch_op {
+            Some((_, _, sent)) => sent + 100_000,
+            None => self.client(id).unwrap().epoch_next,
+        };
+        self.epoch_wake(id, next);
     }
 
     fn client(&mut self, id: WorkerId) -> Option<&mut Client> {
@@ -1028,7 +1306,22 @@ impl Bus {
                     "liveness: {late} register operations never completed"
                 ));
             }
+            let late = self
+                .epochs
+                .iter()
+                .zip(&self.epoch_started)
+                .filter(|&(o, &(at, crashed))| o.ret.is_none() && !crashed && at + 2_000_000 < end)
+                .count();
+            if late > 0 && self.epoch_live {
+                return Err(format!(
+                    "liveness: {late} epoch counter operations never completed"
+                ));
+            }
         }
+        let done = self.epochs.iter().filter(|o| o.ret.is_some()).count();
+        self.report.epochs = (done, self.epochs.len());
+        linearizable::check_epochs(&self.epochs)
+            .map_err(|e| format!("the epoch counter's history breaks a law: {e}"))?;
         let done = self.history.iter().filter(|o| o.ret.is_some()).count();
         self.report.ops = (done, self.history.len());
         if !linearizable::check(&self.history) {

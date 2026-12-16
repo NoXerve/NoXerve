@@ -2067,6 +2067,7 @@ mod tests {
             service: None,
             digest: None,
             listen: None,
+            incarnation: None,
             credential: vec![],
             detail: BTreeMap::new(),
         }))

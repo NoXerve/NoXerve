@@ -3,8 +3,15 @@
 //! an order of the operations that respects real time and the register's
 //! sequential behaviour, and never visits the same set of linearized
 //! operations with the same register value twice.
+//!
+//! [`check_epochs`] checks epoch counter histories against the counter's
+//! laws, pair by pair: its values are totally ordered, so no search is
+//! needed.
 
 use std::collections::HashSet;
+
+use noxerve_placement::WorkerId;
+use noxerve_replication::epoch::{Epoch, EpochOutcome};
 
 /// What an operation did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,6 +114,98 @@ pub fn check(history: &[Op]) -> bool {
         }
     }
     true
+}
+
+/// One operation of an epoch counter's history. Times as in [`Op`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EpochCall {
+    /// The worker that ran it.
+    pub maker: WorkerId,
+    /// For a compare-and-set, the epoch it expected.
+    pub expected: Option<Epoch>,
+    /// When it was invoked.
+    pub call: u64,
+    /// When it returned, and how; `None` if it never did.
+    pub ret: Option<(u64, EpochOutcome)>,
+}
+
+impl EpochCall {
+    /// The epoch a completed increment or swap made.
+    fn made(&self) -> Option<(u64, Epoch)> {
+        match self.ret {
+            Some((t, EpochOutcome::Incremented(e) | EpochOutcome::Swapped(e))) => Some((t, e)),
+            _ => None,
+        }
+    }
+
+    /// The epoch a completed read or mismatch found.
+    fn found(&self) -> Option<(u64, Epoch)> {
+        match self.ret {
+            Some((t, EpochOutcome::Read(e) | EpochOutcome::Mismatch(e))) => Some((t, e)),
+            _ => None,
+        }
+    }
+}
+
+/// Checks an epoch counter's history against the counter's laws: completed
+/// increments and swaps make distinct epochs of their own maker, ordered in
+/// real time; reads and mismatches see every epoch made before they
+/// started and none made after they returned, and never go back; a swap
+/// leaves nothing between the epoch it expected and the one it made, and a
+/// mismatch never finds the epoch it expected. Returns the first broken
+/// law.
+pub fn check_epochs(history: &[EpochCall]) -> Result<(), String> {
+    let mut made = std::collections::BTreeSet::new();
+    for a in history {
+        if let Some((_, e)) = a.made() {
+            if !made.insert(e) {
+                return Err(format!("{e:?} made twice"));
+            }
+            if e.maker != a.maker {
+                return Err(format!("{e:?} returned to worker {}", a.maker));
+            }
+        }
+        if let (Some((_, e)), Some(x)) = (a.found(), a.expected)
+            && e == x
+        {
+            return Err(format!("a mismatch found the epoch it expected, {x:?}"));
+        }
+        if let (Some((_, e)), Some(x)) = (a.made(), a.expected)
+            && e <= x
+        {
+            return Err(format!("a swap from {x:?} made {e:?}"));
+        }
+        for b in history {
+            let Some((ta, ea)) = a.made().or(a.found()) else {
+                continue;
+            };
+            if ta >= b.call {
+                continue;
+            }
+            // `a` returned before `b` started.
+            if let Some((_, eb)) = b.made()
+                && (eb <= ea || (a.made().is_some() && eb.number <= ea.number))
+            {
+                return Err(format!("{eb:?} made after {ea:?} returned"));
+            }
+            if let Some((_, eb)) = b.found()
+                && eb < ea
+            {
+                return Err(format!("{eb:?} found after {ea:?} returned"));
+            }
+        }
+        if let (Some((_, es)), Some(x)) = (a.made(), a.expected) {
+            for o in history {
+                if let Some((_, eo)) = o.made().or(o.found())
+                    && x < eo
+                    && eo < es
+                {
+                    return Err(format!("{eo:?} inside a swap from {x:?} to {es:?}"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

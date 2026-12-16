@@ -25,6 +25,7 @@ noxerve-placement.workspace = true
 noxerve-replication.workspace = true
 wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "async", "cache", "parallel-compilation"] }
 wasmtime-wasi = "51"
+ring = "0.17"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process", "signal"] }
 
 [dev-dependencies]

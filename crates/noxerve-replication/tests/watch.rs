@@ -20,7 +20,6 @@ enum Step {
         at: usize,
         key: u8,
         value: Option<u8>,
-        now: u64,
     },
     /// Delivers a message between replicas, maybe keeping a copy.
     Deliver { pick: usize, duplicate: bool },
@@ -40,8 +39,8 @@ enum Step {
 
 fn step(n: usize) -> impl Strategy<Value = Step> {
     prop_oneof![
-        4 => (0..n, 0u8..6, prop::option::of(any::<u8>()), 0u64..60)
-            .prop_map(|(at, key, value, now)| Step::Write { at, key, value, now }),
+        4 => (0..n, 0u8..6, prop::option::of(any::<u8>()))
+            .prop_map(|(at, key, value)| Step::Write { at, key, value }),
         6 => (any::<usize>(), any::<bool>()).prop_map(|(pick, duplicate)| Step::Deliver { pick, duplicate }),
         6 => (any::<usize>(), any::<bool>()).prop_map(|(pick, duplicate)| Step::Batch { pick, duplicate }),
         2 => (any::<usize>(), any::<bool>()).prop_map(|(pick, batch)| Step::Drop { pick, batch }),
@@ -83,7 +82,7 @@ struct MapRun {
 }
 
 fn run_map(n: usize, steps: &[Step]) -> MapRun {
-    let mut rs: Vec<MapReplica> = (1..=n as WorkerId).map(MapReplica::new).collect();
+    let mut rs: Vec<MapReplica> = (1..=n as WorkerId).map(|w| MapReplica::new(w, 1)).collect();
     let mut net: Vec<(usize, usize, MapMessage)> = Vec::new();
     // Batches to the watcher: (from replica, batch).
     let mut batches: Vec<(usize, MapBatch)> = Vec::new();
@@ -106,16 +105,11 @@ fn run_map(n: usize, steps: &[Step]) -> MapRun {
         // The replica changed by this step, and its state before.
         let mut touched: Option<(usize, _)> = None;
         match *s {
-            Step::Write {
-                at,
-                key: k,
-                value,
-                now,
-            } => {
+            Step::Write { at, key: k, value } => {
                 touched = Some((at, rs[at].map().clone()));
                 let d = match value {
-                    Some(v) => rs[at].put(key(k), vec![v], now),
-                    None => rs[at].remove(key(k), now),
+                    Some(v) => rs[at].put(key(k), vec![v]),
+                    None => rs[at].remove(key(k)),
                 };
                 for to in (0..n).filter(|&t| t != at) {
                     net.push((to, at, d.clone()));
@@ -218,16 +212,10 @@ proptest! {
 
 fn clamp(s: Step, n: usize) -> Step {
     match s {
-        Step::Write {
-            at,
-            key,
-            value,
-            now,
-        } => Step::Write {
+        Step::Write { at, key, value } => Step::Write {
             at: at % n,
             key,
             value,
-            now,
         },
         Step::Sync { from, to } => Step::Sync {
             from: from % n,
@@ -317,10 +305,10 @@ fn run_log(n: usize, steps: &[Step]) -> LogRun {
     for s in steps {
         let mut touched: Option<(usize, log::Log)> = None;
         match *s {
-            Step::Write { at, now, .. } => {
+            Step::Write { at, .. } => {
                 touched = Some((at, rs[at].log().clone()));
                 appended = appended.wrapping_add(1);
-                let d = rs[at].append(vec![appended], now).unwrap();
+                let d = rs[at].append(vec![appended]).unwrap();
                 for to in (0..n).filter(|&t| t != at) {
                     net.push((to, at, d.clone()));
                 }
@@ -455,8 +443,7 @@ fn a_log_watcher_below_the_cut_gets_a_reset() {
     let mut current = LogWatch::new();
     let mut all = Vec::new();
     for i in 0..6u64 {
-        let LogMessage::Delta(e) = rs[(i % 3) as usize].append(vec![i as u8], 10 + i).unwrap()
-        else {
+        let LogMessage::Delta(e) = rs[(i % 3) as usize].append(vec![i as u8]).unwrap() else {
             panic!()
         };
         for r in rs.iter_mut() {
@@ -476,7 +463,7 @@ fn a_log_watcher_below_the_cut_gets_a_reset() {
     for r in &mut rs[1..] {
         r.handle(LogMessage::Cut(cut.clone()));
     }
-    let LogMessage::Delta(after) = rs[1].append(b"after".to_vec(), 100).unwrap() else {
+    let LogMessage::Delta(after) = rs[1].append(b"after".to_vec()).unwrap() else {
         panic!()
     };
     rs[0].handle(LogMessage::Delta(after.clone()));
@@ -510,15 +497,23 @@ fn a_log_watcher_below_the_cut_gets_a_reset() {
 fn a_replica_behind_the_watcher_declines_a_reset() {
     let mut a = LogReplica::new(1, concat);
     let mut b = LogReplica::new(2, concat);
-    let d1 = a.append(b"a1".to_vec(), 10).unwrap();
-    b.handle(d1);
-    // Only a has its second entry.
-    a.append(b"a2".to_vec(), 11).unwrap();
-    let mut w = LogWatch::new();
-    // The watcher sees b's entry from a replica that has it.
-    let LogMessage::Delta(e) = b.append(b"b1".to_vec(), 20).unwrap() else {
+    let mut c = LogReplica::new(3, concat);
+    let d1 = a.append(b"a1".to_vec()).unwrap();
+    b.handle(d1.clone());
+    // Only a and c have a's second entry, and c's entry comes after it.
+    let d2 = a.append(b"a2".to_vec()).unwrap();
+    c.handle(d1);
+    c.handle(d2);
+    let LogMessage::Delta(from_c) = c.append(b"c1".to_vec()).unwrap() else {
         panic!()
     };
+    b.handle(LogMessage::Delta(from_c.clone()));
+    let mut w = LogWatch::new();
+    // The watcher sees b's entry from a replica that has it.
+    let LogMessage::Delta(mut e) = b.append(b"b1".to_vec()).unwrap() else {
+        panic!()
+    };
+    e.extend(from_c);
     w.apply(&watch::serve_log(b.log(), &w.cursor()).unwrap());
     // Replica a compacts alone (as the only replica of its set) without
     // b's entry.
@@ -549,7 +544,6 @@ fn the_log_simulation_compacts_and_resets() {
                 at,
                 key: 0,
                 value: None,
-                now: round * 10 + at as u64,
             });
         }
         for pick in 0..8 {

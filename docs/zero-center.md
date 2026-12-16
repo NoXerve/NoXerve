@@ -21,7 +21,7 @@ Different state needs different amounts of agreement. NoXerve always uses the **
 |---|---|---|---|---|
 | 1 | **Computed** | none | yes | placement, replica sets, which worker handles a key |
 | 2 | **Coordination-free** (CRDTs) | gossip, in the background | yes | state kinds `map` (last writer wins per key) and `log` (one log per writer); later `counter`, `set` |
-| 3 | **Leaderless quorum** | one or two round trips to a majority | no | state kinds `register` and `lease` |
+| 3 | **Leaderless quorum** | one or two round trips to a majority | no | state kinds `register` and `lease`; the epoch counter that fences each `register` key |
 | 4 | **Leaderless consensus** | a consensus round on a majority | no | state kinds `lock` and `queue` (planned) |
 
 ```mermaid
@@ -43,9 +43,9 @@ flowchart TD
 
 **Level 1: computed.** When every worker can work out the answer from inputs it already has (the deployment salt, the membership view, the node profiles), it does not ask anyone. Rendezvous placement is the main example. See [placement.md](placement.md).
 
-**Level 2: coordination-free.** A CRDT (conflict-free replicated data type) accepts writes on any replica and merges replicas in any order to the same result. A `map` entry carries a tag of (logical timestamp, writer id); on merge, the higher tag wins. The timestamp is a logical clock, never a synchronized wall clock (see [platform.md](platform.md)).
+**Level 2: coordination-free.** A CRDT (conflict-free replicated data type) accepts writes on any replica and merges replicas in any order to the same result. A `map` entry carries a tag of (counter, writer id, incarnation), where the counter is the writer's Lamport clock; on merge, the higher tag wins. No wall clock enters the tag (see [platform.md](platform.md)).
 
-**Level 3: leaderless quorum.** A `register` gives linearizable reads and writes without a leader, as in the ABD algorithm (Attiya, Bar-Noy and Dolev, 1995). A write asks a majority for the highest tag, then stores the value with a higher (timestamp, writer) tag on a majority. A read collects a majority, takes the highest tag, and writes it back to a majority before it returns, so a later read cannot see an older value.
+**Level 3: leaderless quorum.** A `register` gives linearizable reads and writes without a leader, as in the ABD algorithm (Attiya, Bar-Noy and Dolev, 1995). A write asks a majority for the highest tag, then stores the value with a higher tag on a majority; a tag is a (epoch, sequence) stamp and the writer. A read collects a majority, takes the highest tag, and writes it back to a majority before it returns, so a later read cannot see an older value. The epoch that fences a key's operations comes from an epoch counter on the same replicas, run the same way, so every worker shares it.
 
 **Level 4: leaderless consensus.** Locks and queues need every replica to agree on one order of operations. This needs consensus. NoXerve will use a leaderless protocol (EPaxos and CASPaxos are candidates), so that any replica can propose. This is planned, not built.
 
@@ -90,7 +90,7 @@ The node's own operating system kernel handles interrupts, schedules threads and
 | Quorum checks (`2w > n`, `r + w > n`) and stamp fencing | built: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | State kinds declared in the manifest | built: parsed and checked by [`noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) |
 | Gossip membership | built and run by the runtime library over links: [`noxerve-membership`](../crates/noxerve-membership/src/lib.rs), simulated at 1,000 members |
-| `map` (CRDT), `register` (ABD) and `lease` (fenced quorum) replication | built and run by the runtime library between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs), [`noxerve-runtime`](../crates/noxerve-runtime/src/lease.rs) |
+| `map` (CRDT), `register` (ABD), epoch counters and `lease` (fenced quorum) replication | built and run by the runtime library between workers: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs), [`noxerve-runtime`](../crates/noxerve-runtime/src/lease.rs) |
 | `log` (coordination-free) replication | built as a state machine, not yet run by the runtime library: [`noxerve-replication`](../crates/noxerve-replication/src/lib.rs) |
 | `counter`, `set`, `lock`, `queue` | planned (later) |
 

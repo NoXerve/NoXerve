@@ -309,9 +309,9 @@ mod tests {
 
     #[test]
     fn a_map_watch_reports_puts_overwrites_and_removals_once() {
-        let mut r = MapReplica::new(1);
-        r.put(b"room/1".to_vec(), b"a".to_vec(), 10);
-        r.put(b"other".to_vec(), b"x".to_vec(), 10);
+        let mut r = MapReplica::new(1, 1);
+        r.put(b"room/1".to_vec(), b"a".to_vec());
+        r.put(b"other".to_vec(), b"x".to_vec());
         let mut w = MapWatch::new(b"room/".to_vec());
         let first = serve_map(r.map(), w.prefix(), &w.digest());
         assert!(first.synced);
@@ -324,10 +324,10 @@ mod tests {
         );
         assert_eq!(w.apply(&first), vec![], "a repeated batch reports nothing");
 
-        let map::MapMessage::Delta(put) = r.put(b"room/1".to_vec(), b"b".to_vec(), 20) else {
+        let map::MapMessage::Delta(put) = r.put(b"room/1".to_vec(), b"b".to_vec()) else {
             panic!()
         };
-        let map::MapMessage::Delta(rm) = r.remove(b"room/1".to_vec(), 30) else {
+        let map::MapMessage::Delta(rm) = r.remove(b"room/1".to_vec()) else {
             panic!()
         };
         // The removal arrives first; the older put that follows is absorbed.
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(w.apply(&map_live(&put, w.prefix())), vec![]);
         // A removal of a key the watcher never saw holding a value is no
         // change it reports.
-        let map::MapMessage::Delta(gone) = r.remove(b"room/2".to_vec(), 40) else {
+        let map::MapMessage::Delta(gone) = r.remove(b"room/2".to_vec()) else {
             panic!()
         };
         assert_eq!(w.apply(&map_live(&gone, w.prefix())), vec![]);
@@ -359,7 +359,7 @@ mod tests {
         let mut r = log::LogReplica::new(1, concat);
         let mut entries = Vec::new();
         for i in 0..3 {
-            let log::LogMessage::Delta(e) = r.append(vec![i], 10 + i as u64).unwrap() else {
+            let log::LogMessage::Delta(e) = r.append(vec![i]).unwrap() else {
                 panic!()
             };
             entries.extend(e);

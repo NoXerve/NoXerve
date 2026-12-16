@@ -47,6 +47,7 @@ use noxerve_net::{
 use noxerve_pkg::Law;
 use noxerve_placement::balance::{LoadConfig, Loads, Rng};
 use noxerve_placement::{ClusterSalt, View, WorkerId};
+use noxerve_replication::Incarnation;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::blob::BlobRt;
@@ -146,11 +147,14 @@ pub(crate) struct MeshConfig {
     pub relay_limits: relay::RelayLimits,
     /// Where events go.
     pub events: Events,
+    /// This start's incarnation (protocol.md, section 2.5).
+    pub incarnation: Incarnation,
 }
 
 /// One worker's networking state. See the module documentation.
 pub(crate) struct Mesh {
     me: WorkerId,
+    incarnation: Incarnation,
     key: Arc<PeerKey>,
     service: String,
     digest: String,
@@ -219,6 +223,7 @@ impl Mesh {
         let (jobs, inbox) = mpsc::unbounded_channel();
         let mesh = Arc::new(Mesh {
             me,
+            incarnation: config.incarnation,
             key: config.key,
             service: config.service,
             digest: config.digest,
@@ -255,7 +260,7 @@ impl Mesh {
                 rng: Rng::new(random_u64()),
             }),
             quic: OnceLock::new(),
-            state: Replicas::new(me, config.state),
+            state: Replicas::new(me, config.incarnation, config.state),
             leases: config.leases,
             blobs: config.blobs,
             lending: config.lending,
@@ -365,6 +370,7 @@ impl Mesh {
             service: Some(self.service.clone()),
             digest: Some(self.digest.clone()),
             listen: self.listen.get().cloned(),
+            incarnation: Some(self.incarnation),
             credential: self.credential.clone(),
             detail: self.detail.lock().expect("detail lock").clone(),
         }
@@ -376,6 +382,7 @@ impl Mesh {
         service: &str,
         digest: &str,
         listen: &str,
+        incarnation: Incarnation,
         credential: &[u8],
         detail: &Detail,
     ) -> Hello {
@@ -384,6 +391,7 @@ impl Mesh {
             service: Some(service.to_string()),
             digest: Some(digest.to_string()),
             listen: Some(listen.to_string()),
+            incarnation: Some(incarnation),
             credential: credential.to_vec(),
             detail: detail.clone(),
         }

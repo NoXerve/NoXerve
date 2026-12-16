@@ -70,6 +70,7 @@ mod callables;
 pub mod client;
 pub mod credentials;
 pub mod host;
+mod incarnation;
 pub mod kernel;
 pub mod lease;
 pub mod lend;

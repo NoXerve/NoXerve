@@ -1,5 +1,5 @@
 {
-  "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica, and lists the reply to each. A tag or ballot is [epoch, sequence, writer, boot, op]; a value is hex bytes, or null for a register never written. Request ids are left out: a reply carries its request's.",
+  "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica, and lists the reply to each. A tag or ballot is [epoch, sequence, writer, incarnation, op]; a value is hex bytes, or null for a register never written. Request ids are left out: a reply carries its request's.",
   "replica": [
     {
       "name": "a store, then a query",
@@ -465,7 +465,7 @@
       ]
     },
     {
-      "name": "equal stamps of one writer are ordered by boot, then by operation",
+      "name": "equal stamps of one writer are ordered by incarnation, then by operation",
       "steps": [
         {
           "reply": "stored",
