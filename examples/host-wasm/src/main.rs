@@ -73,6 +73,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Event::ViewChanged(view) => {
                 println!("event: {} worker(s) in view", view.members().len());
             }
+            Event::ViewComplete(view) => {
+                println!("event: view complete, {} worker(s)", view.members().len());
+            }
             Event::Fault(e) => println!("event: fault {e}"),
         })
         .wasm(wasm);

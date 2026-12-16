@@ -365,6 +365,11 @@ impl Mesh {
         }
     }
 
+    /// Runs `f` on the membership state machine, once it runs.
+    pub(crate) fn with_membership<R>(&self, f: impl FnOnce(&Membership) -> R) -> Option<R> {
+        self.membership.lock().expect("membership lock").as_ref().map(f)
+    }
+
     /// What the group knows about worker `id`.
     pub(crate) fn peer_info(&self, id: WorkerId) -> Option<PeerInfo> {
         let guard = self.membership.lock().expect("membership lock");

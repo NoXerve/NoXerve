@@ -96,7 +96,7 @@ let worker = Worker::builder("org.example.greeter")
 | join addresses | members to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link |
-| an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed |
+| an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
 | native functions, or a WebAssembly component | what answers calls |
 | declared state | `map` and `register` objects, and leases; a component's manifest declares the objects |
 | a data directory | where the worker keeps durable state: each lease voter's |
@@ -110,12 +110,20 @@ let worker = Worker::builder("org.example.greeter")
 | `map(name)`, `register(name)` | opens declared state, then `get`, `put`, `remove` |
 | `lease(name)` | opens a declared lease, then `acquire`, `try_acquire`, `held`, `watch`, `holder`, `release`, `handover` |
 | `peers()`, `view()`, `peer(worker)`, `place(key, k)` | the view, what the group knows of a member, placement |
+| `view_complete()` | waits until the first view is complete (below) |
 | `update(addrs, detail)` | announces new addresses or detail |
 | `shutdown()` | leaves the group, tells the others and stops |
 
 The client side is in the same library: `noxerve_runtime::client::Client::connect` connects to any worker of a service over a link, presents a credential, calls functions, holds the callables and sessions it gets back, and invokes callables. A shell and a service manager's command are built on it.
 
 **Joining.** The worker listens first. Then it tries its join addresses in random order, so newcomers spread over the members, and skips those that do not answer. The member that answers runs its program's admission decision on the newcomer's credential and detail, then admits it with what it needs to start (its worker id, the member's view and the group's placement seed) or refuses it with a reason: denied, collision, not announced, or unknown. An admitted newcomer joins the group's gossip membership through that member. See [protocol.md, section 9.7](protocol.md#97-admission-and-joining).
+
+**The first view.** Right after joining, a worker's view fills in as gossip arrives. A program that decides from the view, such as a service manager that places work on the nodes it sees, waits for `view_complete()`, or the `ViewComplete` event, which come once per worker. The view is complete when all of these hold:
+
+1. The member the worker joined through answered with its member list. A worker that starts a group has nothing to wait for: its view is complete at once.
+2. Every worker named in the join answer is in the view, or the worker learned that it died or left.
+3. The view's member set then stayed the same for one protocol period of membership: 1 second by default.
+
 
 ```mermaid
 sequenceDiagram

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use noxerve_runtime::{Worker, WorkerError};
+use noxerve_runtime::{Event, Worker, WorkerError};
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..400 {
@@ -50,4 +50,43 @@ async fn a_worker_listens_on_any_address_and_advertises_a_reachable_one() {
     assert_eq!(b.peer(a.id()).unwrap().addrs[0], member);
     b.shutdown().await;
     a.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_view_completes_once_gossip_settles() {
+    let service = "org.example.complete";
+    let a = Worker::builder(service).start().await.unwrap();
+    // A worker that starts a group has nothing to wait for.
+    let view = tokio::time::timeout(Duration::from_secs(2), a.view_complete())
+        .await
+        .expect("a founder's view is complete at once");
+    assert_eq!(view.members(), &[a.id()]);
+
+    let at = a.addrs()[0].clone();
+    let b = Worker::builder(service).join(&at).start().await.unwrap();
+    b.view_complete().await;
+    let c = Worker::builder(service).join(&at).start().await.unwrap();
+    let mut events = c.events();
+    assert!(!c.is_view_complete());
+    let view = tokio::time::timeout(Duration::from_secs(10), c.view_complete())
+        .await
+        .expect("the view completes");
+    let mut all = vec![a.id(), b.id(), c.id()];
+    all.sort_unstable();
+    assert_eq!(view.members(), &all[..]);
+    assert!(c.is_view_complete());
+    // The event came too, with the same view.
+    let event = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Ok(Event::ViewComplete(v)) = events.recv().await {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("the event came");
+    assert_eq!(event.members(), &all[..]);
+    for w in [c, b, a] {
+        w.shutdown().await;
+    }
 }

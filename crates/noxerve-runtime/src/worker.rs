@@ -73,7 +73,7 @@ use noxerve_datatype::{CallableIndex, Value};
 use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::{Law, Manifest, StateKind};
 use noxerve_placement::{View, WorkerId};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use wasmtime::component::Component;
 
@@ -176,6 +176,11 @@ pub enum Event {
     },
     /// The view changed: who is in the group now.
     ViewChanged(View),
+    /// The worker's first view is complete: it holds every member the
+    /// join answer named that is still alive, and gossip has settled. It
+    /// comes once per worker, before or after the [`Event::ViewChanged`]
+    /// events of joining. See [`Worker::view_complete`].
+    ViewComplete(View),
     /// The hosted WebAssembly worker failed while running a call. The
     /// call's caller got an error; the worker keeps serving.
     Fault(String),
@@ -824,6 +829,8 @@ impl WorkerBuilder {
             events: events.clone(),
         });
         let (stop, stopped) = oneshot::channel();
+        let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());
+        let complete = Arc::new(watch::channel(false).0);
         let inner = Arc::new(Inner {
             mesh: mesh.clone(),
             events,
@@ -831,6 +838,7 @@ impl WorkerBuilder {
             next_local: AtomicU64::new(0),
             is_native: matches!(handler, Handler::Native(_)),
             admitted,
+            complete: complete.clone(),
             stop: Mutex::new(Some(stop)),
             task: Mutex::new(None),
         });
@@ -870,6 +878,12 @@ impl WorkerBuilder {
         };
         *worker.inner.task.lock().expect("task lock") = Some(task);
         mesh.start(listeners, member_addr, seeds);
+        tokio::spawn(crate::settle::watch(
+            Arc::downgrade(&mesh),
+            listed,
+            worker.inner.events.clone(),
+            complete,
+        ));
         Ok(worker)
     }
 }
@@ -1005,6 +1019,7 @@ struct Inner {
     next_local: AtomicU64,
     is_native: bool,
     admitted: Option<Admitted>,
+    complete: Arc<watch::Sender<bool>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1075,6 +1090,24 @@ impl Worker {
     /// one.
     pub fn admitted(&self) -> Option<&Admitted> {
         self.inner.admitted.as_ref()
+    }
+
+    /// Waits until the worker's first view is complete: the member it
+    /// joined through answered, every member that member named is in the
+    /// view (or known to have died or left), and the view then stayed the
+    /// same for one protocol period of membership (1 second by default). A
+    /// worker that started a group has a complete view at once. Returns at
+    /// once after that. [`Event::ViewComplete`] reports the same moment.
+    pub async fn view_complete(&self) -> View {
+        let mut done = self.inner.complete.subscribe();
+        let _ = done.wait_for(|&d| d).await;
+        self.view()
+    }
+
+    /// Whether the worker's first view is complete; see
+    /// [`view_complete`](Self::view_complete).
+    pub fn is_view_complete(&self) -> bool {
+        *self.inner.complete.borrow()
     }
 
     /// The workers in its view, itself included, in ascending order.

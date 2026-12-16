@@ -130,6 +130,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 Event::ViewChanged(view) => {
                     println!("event: view {:?}", view.members());
                 }
+                Event::ViewComplete(view) => {
+                    println!("event: view complete {:?}", view.members());
+                }
                 Event::Fault(e) => println!("event: fault {e}"),
             }
         }

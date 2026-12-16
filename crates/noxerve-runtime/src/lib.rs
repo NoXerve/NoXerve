@@ -68,6 +68,7 @@ mod mesh;
 pub mod packages;
 mod replicas;
 mod serve;
+mod settle;
 mod values;
 pub mod wire;
 pub mod worker;
