@@ -275,10 +275,10 @@ impl EpochModel {
             Msg::Request(req) => {
                 let Some(r) = Self::replica(e.to) else { return };
                 let node = &mut w.replicas[r];
-                let before = node.replica.max();
+                let before = node.replica.accepted();
                 let recovering = node.replica.is_recovering();
                 let mut reply = node.replica.handle(e.from, req);
-                if node.replica.max() < before {
+                if node.replica.accepted() < before {
                     w.regressed = true;
                 }
                 if recovering && reply.answer != EpochAnswer::Recovering {
@@ -329,7 +329,7 @@ impl EpochModel {
                     };
                     rec.handle(e.from, reply);
                     if let Some(found) = rec.done().cloned() {
-                        if found.max < node.floor {
+                        if found.epoch < node.floor {
                             w.recovered_short = true;
                         }
                         node.replica.recover(&found);
@@ -474,9 +474,9 @@ impl Model for EpochModel {
                     let node = &mut w.replicas[r];
                     node.incarnation += 1;
                     let durable = node.replica.durable().clone();
-                    let before = node.replica.max();
+                    let before = node.replica.accepted();
                     node.replica = EpochReplica::from_durable(durable, node.incarnation);
-                    if node.replica.max() < before {
+                    if node.replica.accepted() < before {
                         w.regressed = true;
                     }
                 }
@@ -495,7 +495,7 @@ impl Model for EpochModel {
     fn within_boundary(&self, w: &World) -> bool {
         w.replicas.iter().all(|r| {
             let d = r.replica.durable();
-            d.max.number <= self.max_number && d.promised.number <= self.max_number
+            d.accepted.number <= self.max_number && d.promised.number <= self.max_number
         })
     }
 
@@ -545,7 +545,7 @@ impl EpochModel {
             .iter()
             .zip(REPLICAS)
             .map(|(r, id)| {
-                let e = r.replica.max();
+                let e = r.replica.epoch();
                 let state = if r.replica.is_recovering() {
                     "recovering".to_string()
                 } else {

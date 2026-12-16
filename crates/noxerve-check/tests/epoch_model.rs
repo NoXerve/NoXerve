@@ -100,7 +100,7 @@ fn compare_and_set_keeps_the_laws() {
     check(
         "compare-and-set",
         EpochModel::new(
-            [vec![Script::Increment], vec![Script::AdvanceIf]],
+            [vec![Script::AdvanceIf], vec![Script::Increment]],
             faults,
             1,
         ),

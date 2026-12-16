@@ -165,7 +165,8 @@ fn frames() -> Vec<(&'static str, Frame)> {
                             incarnation: 2,
                         }],
                         answer: EpochAnswer::Query {
-                            max: epoch(4, 10, 7),
+                            epoch: epoch(4, 10, 7),
+                            accepted: epoch(4, 20, 3),
                             promised: epoch(5, 20, 1),
                         },
                     },

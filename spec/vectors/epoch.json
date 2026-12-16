@@ -39,13 +39,18 @@
   ],
   "replica": [
     {
-      "name": "an increment's store, then a query",
+      "name": "a round: prepare, store, then a query",
       "start": "fresh",
       "steps": [
         {
           "answer": {
             "query": {
-              "max": [
+              "accepted": [
+                0,
+                0,
+                0
+              ],
+              "epoch": [
                 0,
                 0,
                 0
@@ -66,35 +71,14 @@
           }
         },
         {
-          "answer": "stored",
-          "recovered": [],
-          "step": {
-            "from": 10,
-            "request": {
-              "store": {
-                "ballot": [
-                  1,
-                  10,
-                  1
-                ],
-                "epoch": [
-                  1,
-                  10,
-                  1
-                ]
-              }
-            }
-          }
-        },
-        {
           "answer": {
-            "query": {
-              "max": [
-                1,
-                10,
-                1
+            "promise": {
+              "accepted": [
+                0,
+                0,
+                0
               ],
-              "promised": [
+              "epoch": [
                 0,
                 0,
                 0
@@ -105,31 +89,10 @@
           "step": {
             "from": 20,
             "request": {
-              "query": {}
-            }
-          }
-        }
-      ]
-    },
-    {
-      "name": "a smaller epoch changes nothing and is acknowledged",
-      "start": "fresh",
-      "steps": [
-        {
-          "answer": "stored",
-          "recovered": [],
-          "step": {
-            "from": 10,
-            "request": {
-              "store": {
+              "prepare": {
                 "ballot": [
-                  2,
-                  10,
-                  1
-                ],
-                "epoch": [
-                  2,
-                  10,
+                  1,
+                  20,
                   1
                 ]
               }
@@ -140,122 +103,7 @@
           "answer": "stored",
           "recovered": [],
           "step": {
-            "from": 10,
-            "request": {
-              "store": {
-                "ballot": [
-                  1,
-                  30,
-                  4
-                ],
-                "epoch": [
-                  1,
-                  30,
-                  4
-                ]
-              }
-            }
-          }
-        },
-        {
-          "answer": {
-            "query": {
-              "max": [
-                2,
-                10,
-                1
-              ],
-              "promised": [
-                0,
-                0,
-                0
-              ]
-            }
-          },
-          "recovered": [],
-          "step": {
             "from": 20,
-            "request": {
-              "query": {}
-            }
-          }
-        }
-      ]
-    },
-    {
-      "name": "epochs of one number are ordered by maker, then incarnation",
-      "start": "fresh",
-      "steps": [
-        {
-          "answer": "stored",
-          "recovered": [],
-          "step": {
-            "from": 10,
-            "request": {
-              "store": {
-                "ballot": [
-                  1,
-                  10,
-                  7
-                ],
-                "epoch": [
-                  1,
-                  10,
-                  7
-                ]
-              }
-            }
-          }
-        },
-        {
-          "answer": "stored",
-          "recovered": [],
-          "step": {
-            "from": 10,
-            "request": {
-              "store": {
-                "ballot": [
-                  1,
-                  10,
-                  3
-                ],
-                "epoch": [
-                  1,
-                  10,
-                  3
-                ]
-              }
-            }
-          }
-        },
-        {
-          "answer": {
-            "query": {
-              "max": [
-                1,
-                10,
-                7
-              ],
-              "promised": [
-                0,
-                0,
-                0
-              ]
-            }
-          },
-          "recovered": [],
-          "step": {
-            "from": 20,
-            "request": {
-              "query": {}
-            }
-          }
-        },
-        {
-          "answer": "stored",
-          "recovered": [],
-          "step": {
-            "from": 10,
             "request": {
               "store": {
                 "ballot": [
@@ -275,15 +123,261 @@
         {
           "answer": {
             "query": {
-              "max": [
+              "accepted": [
+                1,
+                20,
+                1
+              ],
+              "epoch": [
                 1,
                 20,
                 1
               ],
               "promised": [
-                0,
-                0,
-                0
+                1,
+                20,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "query": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a store promises its ballot: a store under a smaller one is refused",
+      "start": "fresh",
+      "steps": [
+        {
+          "answer": "stored",
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  2,
+                  10,
+                  1
+                ],
+                "epoch": [
+                  2,
+                  10,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "rejected": {
+              "above": [
+                2,
+                10,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  1,
+                  30,
+                  4
+                ],
+                "epoch": [
+                  1,
+                  30,
+                  4
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "rejected": {
+              "above": [
+                2,
+                10,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 20,
+            "request": {
+              "prepare": {
+                "ballot": [
+                  2,
+                  10,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "query": {
+              "accepted": [
+                2,
+                10,
+                1
+              ],
+              "epoch": [
+                2,
+                10,
+                1
+              ],
+              "promised": [
+                2,
+                10,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 20,
+            "request": {
+              "query": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ballots of one number are ordered by maker, then incarnation",
+      "start": "fresh",
+      "steps": [
+        {
+          "answer": "stored",
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  1,
+                  10,
+                  7
+                ],
+                "epoch": [
+                  1,
+                  10,
+                  7
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "rejected": {
+              "above": [
+                1,
+                10,
+                7
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  1,
+                  10,
+                  3
+                ],
+                "epoch": [
+                  1,
+                  10,
+                  3
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "query": {
+              "accepted": [
+                1,
+                10,
+                7
+              ],
+              "epoch": [
+                1,
+                10,
+                7
+              ],
+              "promised": [
+                1,
+                10,
+                7
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 20,
+            "request": {
+              "query": {}
+            }
+          }
+        },
+        {
+          "answer": "stored",
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  1,
+                  20,
+                  1
+                ],
+                "epoch": [
+                  1,
+                  20,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "query": {
+              "accepted": [
+                1,
+                20,
+                1
+              ],
+              "epoch": [
+                1,
+                20,
+                1
+              ],
+              "promised": [
+                1,
+                20,
+                1
               ]
             }
           },
@@ -325,7 +419,12 @@
         {
           "answer": {
             "promise": {
-              "max": [
+              "accepted": [
+                1,
+                10,
+                1
+              ],
+              "epoch": [
                 1,
                 10,
                 1
@@ -387,35 +486,6 @@
           },
           "recovered": [],
           "step": {
-            "from": 10,
-            "request": {
-              "store": {
-                "ballot": [
-                  1,
-                  10,
-                  1
-                ],
-                "epoch": [
-                  1,
-                  10,
-                  1
-                ]
-              }
-            }
-          }
-        },
-        {
-          "answer": {
-            "rejected": {
-              "above": [
-                3,
-                20,
-                1
-              ]
-            }
-          },
-          "recovered": [],
-          "step": {
             "from": 20,
             "request": {
               "prepare": {
@@ -455,7 +525,12 @@
         {
           "answer": {
             "query": {
-              "max": [
+              "accepted": [
+                1,
+                10,
+                1
+              ],
+              "epoch": [
                 1,
                 10,
                 1
@@ -478,33 +553,9 @@
       ]
     },
     {
-      "name": "a compare-and-set stores its ballot, or writes back under it",
+      "name": "a round stores an epoch it found under its own ballot",
       "start": "fresh",
       "steps": [
-        {
-          "answer": {
-            "promise": {
-              "max": [
-                0,
-                0,
-                0
-              ]
-            }
-          },
-          "recovered": [],
-          "step": {
-            "from": 20,
-            "request": {
-              "prepare": {
-                "ballot": [
-                  1,
-                  20,
-                  1
-                ]
-              }
-            }
-          }
-        },
         {
           "answer": "stored",
           "recovered": [],
@@ -513,12 +564,12 @@
             "request": {
               "store": {
                 "ballot": [
-                  1,
+                  2,
                   20,
                   1
                 ],
                 "epoch": [
-                  1,
+                  2,
                   20,
                   1
                 ]
@@ -529,8 +580,13 @@
         {
           "answer": {
             "promise": {
-              "max": [
-                1,
+              "accepted": [
+                2,
+                20,
+                1
+              ],
+              "epoch": [
+                2,
                 20,
                 1
               ]
@@ -542,7 +598,7 @@
             "request": {
               "prepare": {
                 "ballot": [
-                  2,
+                  3,
                   30,
                   1
                 ]
@@ -558,12 +614,12 @@
             "request": {
               "store": {
                 "ballot": [
-                  2,
+                  3,
                   30,
                   1
                 ],
                 "epoch": [
-                  1,
+                  2,
                   20,
                   1
                 ]
@@ -574,13 +630,18 @@
         {
           "answer": {
             "query": {
-              "max": [
-                1,
+              "accepted": [
+                3,
+                30,
+                1
+              ],
+              "epoch": [
+                2,
                 20,
                 1
               ],
               "promised": [
-                2,
+                3,
                 30,
                 1
               ]
@@ -589,6 +650,82 @@
           "recovered": [],
           "step": {
             "from": 10,
+            "request": {
+              "query": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a read stores an epoch again under the ballot it was accepted under",
+      "start": "fresh",
+      "steps": [
+        {
+          "answer": "stored",
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  3,
+                  30,
+                  1
+                ],
+                "epoch": [
+                  1,
+                  10,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": "stored",
+          "recovered": [],
+          "step": {
+            "from": 10,
+            "request": {
+              "store": {
+                "ballot": [
+                  3,
+                  30,
+                  1
+                ],
+                "epoch": [
+                  1,
+                  10,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "answer": {
+            "query": {
+              "accepted": [
+                3,
+                30,
+                1
+              ],
+              "epoch": [
+                1,
+                10,
+                1
+              ],
+              "promised": [
+                3,
+                30,
+                1
+              ]
+            }
+          },
+          "recovered": [],
+          "step": {
+            "from": 20,
             "request": {
               "query": {}
             }
@@ -624,15 +761,20 @@
         {
           "answer": {
             "query": {
-              "max": [
+              "accepted": [
+                1,
+                10,
+                1
+              ],
+              "epoch": [
                 1,
                 10,
                 1
               ],
               "promised": [
-                0,
-                0,
-                0
+                1,
+                10,
+                1
               ]
             }
           },
@@ -654,15 +796,20 @@
         {
           "answer": {
             "query": {
-              "max": [
+              "accepted": [
+                1,
+                10,
+                1
+              ],
+              "epoch": [
                 1,
                 10,
                 1
               ],
               "promised": [
-                0,
-                0,
-                0
+                1,
+                10,
+                1
               ]
             }
           },
@@ -684,15 +831,20 @@
         {
           "answer": {
             "query": {
-              "max": [
+              "accepted": [
+                1,
+                10,
+                1
+              ],
+              "epoch": [
                 1,
                 10,
                 1
               ],
               "promised": [
-                0,
-                0,
-                0
+                1,
+                10,
+                1
               ]
             }
           },

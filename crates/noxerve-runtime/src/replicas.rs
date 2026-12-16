@@ -149,7 +149,8 @@ struct DurableRegister {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct DurableCounter {
-    max: EpochValue,
+    epoch: EpochValue,
+    accepted: EpochValue,
     promised: EpochValue,
     #[serde(default)]
     recovered: Vec<Recovered>,
@@ -207,7 +208,8 @@ impl Replicas {
                 let d: DurableRegister = wire::from_cbor(&bytes)
                     .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
                 let counter = EpochDurable {
-                    max: epoch_from_wire(d.counter.max),
+                    epoch: epoch_from_wire(d.counter.epoch),
+                    accepted: epoch_from_wire(d.counter.accepted),
                     promised: epoch_from_wire(d.counter.promised),
                     recovered: d
                         .counter
@@ -636,7 +638,8 @@ impl Replicas {
             tag: tag_to_wire(replica.tag()),
             value: replica.value().cloned(),
             counter: DurableCounter {
-                max: epoch_to_wire(counter.max),
+                epoch: epoch_to_wire(counter.epoch),
+                accepted: epoch_to_wire(counter.accepted),
                 promised: epoch_to_wire(counter.promised),
                 recovered: counter
                     .recovered
@@ -1245,10 +1248,11 @@ fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
     }
 }
 
-/// Raises a key's register epoch to its counter's epoch number: an
-/// operation fenced below the counter is refused.
+/// Raises a key's register epoch to the number of the largest ballot its
+/// counter replica accepted: an operation fenced below the counter is
+/// refused.
 fn raise(replicas: &mut KeyReplicas) {
-    let number = replicas.counter.max().number;
+    let number = replicas.counter.accepted().number;
     let r = &replicas.register;
     if r.epoch() < number {
         replicas.register =
@@ -1324,12 +1328,18 @@ pub(crate) fn epoch_reply_to_wire(r: epoch::EpochReply) -> wire::EpochReply {
             })
             .collect(),
         answer: match r.answer {
-            A::Query { max, promised } => EpochAnswer::Query {
-                max: epoch_to_wire(max),
+            A::Query {
+                epoch,
+                accepted,
+                promised,
+            } => EpochAnswer::Query {
+                epoch: epoch_to_wire(epoch),
+                accepted: epoch_to_wire(accepted),
                 promised: epoch_to_wire(promised),
             },
-            A::Promise { max } => EpochAnswer::Promise {
-                max: epoch_to_wire(max),
+            A::Promise { epoch, accepted } => EpochAnswer::Promise {
+                epoch: epoch_to_wire(epoch),
+                accepted: epoch_to_wire(accepted),
             },
             A::Rejected { above } => EpochAnswer::Rejected {
                 above: epoch_to_wire(above),
@@ -1351,12 +1361,18 @@ pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
             .map(|r| (r.worker, r.incarnation))
             .collect(),
         answer: match r.answer {
-            EpochAnswer::Query { max, promised } => A::Query {
-                max: epoch_from_wire(max),
+            EpochAnswer::Query {
+                epoch,
+                accepted,
+                promised,
+            } => A::Query {
+                epoch: epoch_from_wire(epoch),
+                accepted: epoch_from_wire(accepted),
                 promised: epoch_from_wire(promised),
             },
-            EpochAnswer::Promise { max } => A::Promise {
-                max: epoch_from_wire(max),
+            EpochAnswer::Promise { epoch, accepted } => A::Promise {
+                epoch: epoch_from_wire(epoch),
+                accepted: epoch_from_wire(accepted),
             },
             EpochAnswer::Rejected { above } => A::Rejected {
                 above: epoch_from_wire(above),

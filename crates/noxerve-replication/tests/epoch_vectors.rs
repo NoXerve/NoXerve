@@ -90,10 +90,16 @@ fn step_of(j: &Json) -> Step {
 
 fn answer_json(a: EpochAnswer) -> Json {
     match a {
-        EpochAnswer::Query { max, promised } => json!({ "query": {
-            "max": epoch_json(max), "promised": epoch_json(promised)
+        EpochAnswer::Query {
+            epoch,
+            accepted,
+            promised,
+        } => json!({ "query": {
+            "epoch": epoch_json(epoch), "accepted": epoch_json(accepted), "promised": epoch_json(promised)
         } }),
-        EpochAnswer::Promise { max } => json!({ "promise": { "max": epoch_json(max) } }),
+        EpochAnswer::Promise { epoch, accepted } => json!({ "promise": {
+            "epoch": epoch_json(epoch), "accepted": epoch_json(accepted)
+        } }),
         EpochAnswer::Rejected { above } => json!({ "rejected": { "above": epoch_json(above) } }),
         EpochAnswer::Stored => json!("stored"),
         EpochAnswer::Recovering => json!("recovering"),
@@ -132,21 +138,34 @@ fn cases() -> Vec<(&'static str, Start, Vec<Step>)> {
     };
     vec![
         (
-            "an increment's store, then a query",
+            "a round: prepare, store, then a query",
             Start::Fresh,
-            vec![q(10), s(e(1, 10, 1), e(1, 10, 1)), q(20)],
+            vec![
+                q(10),
+                p(e(1, 20, 1)),
+                Step {
+                    from: 20,
+                    request: EpochRequest::Store {
+                        id: id(1),
+                        epoch: e(1, 20, 1),
+                        ballot: e(1, 20, 1),
+                    },
+                },
+                q(10),
+            ],
         ),
         (
-            "a smaller epoch changes nothing and is acknowledged",
+            "a store promises its ballot: a store under a smaller one is refused",
             Start::Fresh,
             vec![
                 s(e(2, 10, 1), e(2, 10, 1)),
                 s(e(1, 30, 4), e(1, 30, 4)),
+                p(e(2, 10, 1)),
                 q(20),
             ],
         ),
         (
-            "epochs of one number are ordered by maker, then incarnation",
+            "ballots of one number are ordered by maker, then incarnation",
             Start::Fresh,
             vec![
                 s(e(1, 10, 7), e(1, 10, 7)),
@@ -163,28 +182,35 @@ fn cases() -> Vec<(&'static str, Start, Vec<Step>)> {
                 s(e(1, 10, 1), e(1, 10, 1)),
                 p(e(3, 20, 1)),
                 s(e(2, 10, 1), e(2, 10, 1)),
-                s(e(1, 10, 1), e(1, 10, 1)),
                 p(e(2, 30, 1)),
                 p(e(3, 20, 1)),
                 q(10),
             ],
         ),
         (
-            "a compare-and-set stores its ballot, or writes back under it",
+            "a round stores an epoch it found under its own ballot",
             Start::Fresh,
             vec![
-                p(e(1, 20, 1)),
-                s(e(1, 20, 1), e(1, 20, 1)),
-                p(e(2, 30, 1)),
+                s(e(2, 20, 1), e(2, 20, 1)),
+                p(e(3, 30, 1)),
                 Step {
                     from: 30,
                     request: EpochRequest::Store {
                         id: id(1),
-                        epoch: e(1, 20, 1),
-                        ballot: e(2, 30, 1),
+                        epoch: e(2, 20, 1),
+                        ballot: e(3, 30, 1),
                     },
                 },
                 q(10),
+            ],
+        ),
+        (
+            "a read stores an epoch again under the ballot it was accepted under",
+            Start::Fresh,
+            vec![
+                s(e(1, 10, 1), e(3, 30, 1)),
+                s(e(1, 10, 1), e(3, 30, 1)),
+                q(20),
             ],
         ),
         (

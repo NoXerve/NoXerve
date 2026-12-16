@@ -968,11 +968,11 @@ impl Bus {
                 node.recovery = None;
                 node.lost = false;
                 self.report.recoveries += 1;
-                self.log(format_args!("{to} recovered {:?}", found.max));
-                if found.max < floor {
+                self.log(format_args!("{to} recovered {:?}", found.epoch));
+                if found.epoch < floor {
                     self.errors.push(format!(
                         "{to} recovered {:?}, below {floor:?} completed before",
-                        found.max
+                        found.epoch
                     ));
                 }
             }

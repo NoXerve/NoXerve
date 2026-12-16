@@ -384,11 +384,11 @@ Combined with fencing ([R3](#r3-stamp-order)): a sink refuses a token smaller th
 
 ### R10. Epoch counter
 
-**Object.** A monotone counter kept by a replica set with intersecting read and write quorums ([R4](#r4-quorum-system)). Its values are epochs `(number, maker, incarnation)`, ordered lexicographically ([R3](#r3-stamp-order)), where the maker is the worker that made the epoch and the incarnation names that worker's start. Three operations: `read`, `increment`, and `advance_if(expected)`, a compare-and-set that moves the counter to a new epoch of its caller only if it holds `expected`. The counter is a register whose value is its own tag: reads and increments run as ABD, the compare-and-set as a round of single-value Paxos with epochs as ballots ([protocol.md, section 7.8](protocol.md#78-epochs-version-0-provisional)).
+**Object.** A monotone counter kept by a replica set with intersecting read and write quorums ([R4](#r4-quorum-system)). Its values are epochs `(number, maker, incarnation)`, ordered lexicographically ([R3](#r3-stamp-order)), where the maker is the worker that made the epoch and the incarnation names that worker's start. Three operations: `read`, `increment`, and `advance_if(expected)`, a compare-and-set that moves the counter to a new epoch of its caller only if it holds `expected`. Every change of value is a round of single-value Paxos whose ballot is an epoch, and a new value is the round's own ballot; a read returns the epoch accepted under the largest ballot, as an ABD read does ([protocol.md, section 7.8](protocol.md#78-epochs-version-0-provisional)).
 
 **Laws.** With fewer than a quorum of replicas without their state at once:
 
-1. **Monotone.** A replica's epoch never decreases, restarts included.
+1. **Monotone.** A replica's accepted ballot and promise never decrease, restarts included, and neither does the counter's value.
 2. **Unique.** No two completed increments return the same epoch.
 3. **Ordered in real time.** An increment that completes before another starts returns a smaller epoch, with a smaller number.
 4. **Reads see completed increments.** A read that starts after an increment completed returns that epoch or a larger one.
@@ -401,7 +401,7 @@ A compare-and-set swaps only when the counter holds the expected epoch, and at m
 
 **In NoXerve.** [`epoch.rs`](../crates/noxerve-replication/src/epoch.rs): `EpochReplica`, `EpochClient`, `EpochOp`, `Recovery`; the runtime library's use for registers is in [`replicas.rs`](../crates/noxerve-runtime/src/replicas.rs).
 
-**Tests today.** Unit tests in `epoch.rs`, among them `an_answer_lost_in_a_recovery_does_not_count`.
+**Tests today.** Unit tests in `epoch.rs`, among them `an_answer_lost_in_a_recovery_does_not_count` and `a_passed_round_does_not_swap`.
 
 **Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs), over seeded runs of three replicas and three clients on a network that loses, duplicates and reorders messages, with restarts that keep or lose state, and partitions: `epoch_replicas_are_monotone` (1), `epoch_increments_are_unique` (2), `epoch_increments_are_ordered_in_real_time` (3), `epoch_reads_see_completed_increments` (4, with the compare-and-set's rules), `epoch_needs_a_quorum` (5), `epoch_recovery_reads_a_quorum_first` (6). `epoch_runs_cover_recovery_and_compare_and_set` checks that the runs reach recoveries, swaps and mismatches.
 

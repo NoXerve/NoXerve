@@ -509,24 +509,29 @@ pub struct Recovered {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum EpochAnswer {
-    /// The epoch it holds and the largest ballot it promised.
+    /// The epoch it accepted last, the ballot it accepted it under, and
+    /// the largest ballot it promised.
     Query {
         /// The epoch.
-        max: EpochValue,
+        epoch: EpochValue,
+        /// Its ballot.
+        accepted: EpochValue,
         /// The promise.
         promised: EpochValue,
     },
-    /// It promised; the epoch it holds.
+    /// It promised; the epoch it accepted last, and its ballot.
     Promise {
         /// The epoch.
-        max: EpochValue,
+        epoch: EpochValue,
+        /// Its ballot.
+        accepted: EpochValue,
     },
-    /// It refuses: it holds or promised `above`.
+    /// It refuses: it promised `above`.
     Rejected {
-        /// The larger of its epoch and its promise.
+        /// Its promise.
         above: EpochValue,
     },
-    /// It holds the epoch stored or a larger one.
+    /// It accepted the epoch under the ballot.
     Stored {},
     /// It lost its state and has not recovered yet.
     Recovering {},

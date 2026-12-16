@@ -1412,10 +1412,10 @@ impl EpochRun {
                 if self.replicas[r].is_recovering() {
                     self.lose(r);
                 } else {
-                    let before = self.replicas[r].max();
+                    let before = self.replicas[r].accepted();
                     let durable: EpochDurable = self.replicas[r].durable().clone();
                     self.replicas[r] = EpochReplica::from_durable(durable, inc);
-                    if self.replicas[r].max() < before {
+                    if self.replicas[r].accepted() < before {
                         self.monotone = false;
                     }
                 }
@@ -1441,13 +1441,13 @@ impl EpochRun {
     fn deliver(&mut self, now: usize, to: EpochTo, msg: EpochMsg) {
         match (to, msg) {
             (EpochTo::Replica(r), EpochMsg::Request(from, req)) => {
-                let before = self.replicas[r].max();
+                let before = self.replicas[r].accepted();
                 let recovering = self.replicas[r].is_recovering();
                 let reply = self.replicas[r].handle(from, req);
                 if recovering && reply.answer != epoch::EpochAnswer::Recovering {
                     self.answered_while_recovering = true;
                 }
-                if self.replicas[r].max() < before {
+                if self.replicas[r].accepted() < before {
                     self.monotone = false;
                 }
                 let back = match from {
@@ -1486,7 +1486,7 @@ impl EpochRun {
                 };
                 rec.handle(from, reply);
                 if let Some(found) = rec.done().cloned() {
-                    if found.max < self.floors[r] {
+                    if found.epoch < self.floors[r] {
                         self.recovered_short = true;
                     }
                     self.replicas[r].recover(&found);

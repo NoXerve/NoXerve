@@ -4,23 +4,27 @@
 //! that refuses older epochs needs no clock.
 //!
 //! An [`Epoch`] is a number, the worker that made it and that worker's
-//! [`Incarnation`], ordered in that order. The counter is a register whose
-//! value is its own tag, run with the machinery of [`crate::register`]:
+//! [`Incarnation`], ordered in that order. The counter runs the machinery
+//! of [`crate::register`] with epochs as ballots, as in CASPaxos: every
+//! change of value is a round of single-value Paxos whose ballot is an
+//! epoch, and a new value is the round's own ballot.
 //!
-//! - **read**: ask a read quorum for the largest epoch it holds, and store
-//!   the largest one found back on a write quorum before returning it,
-//!   unless a write quorum already reported it (ABD).
-//! - **increment**: ask a read quorum for its epochs and promises, then
-//!   store `(n + 1, me, my incarnation)` on a write quorum, where `n` is the
-//!   largest number reported.
-//! - **compare-and-set** ([`EpochClient::advance_if`]): a round of
-//!   single-value Paxos with epochs as ballots, as in CASPaxos: if the
-//!   counter holds `expected`, it moves to a new epoch the caller makes;
+//! - **read**: ask a read quorum what it accepted; the epoch accepted under
+//!   the largest ballot is the counter's value. Unless a write quorum
+//!   reported that same ballot, store the epoch again under its ballot on
+//!   a write quorum before returning it (as ABD does).
+//! - **increment**: ask a read quorum for its ballots and promises, then
+//!   run a round under the ballot `(n + 1, me, my incarnation)`, where `n`
+//!   is the largest number reported: prepare it on a read quorum, then
+//!   store it on a write quorum as the new value.
+//! - **compare-and-set** ([`EpochClient::advance_if`]): a round as above:
+//!   if the counter holds `expected`, it moves to the round's ballot;
 //!   otherwise nothing changes, and the epoch found is returned.
 //!
-//! A replica keeps the largest epoch it was asked to store, and never goes
-//! back. It stores its state durably before a reply that follows from a
-//! change to it leaves ([`EpochDurable`]).
+//! A replica keeps its promise, and the epoch it accepted last with the
+//! ballot it was accepted under. Its ballots never go back. It stores its
+//! state durably before a reply that follows from a change to it leaves
+//! ([`EpochDurable`]).
 //!
 //! # Replicas that lose their state
 //!
@@ -36,7 +40,8 @@
 //!
 //! # Laws
 //!
-//! 1. **Monotone.** A replica's epoch never decreases, restarts included.
+//! 1. **Monotone.** A replica's accepted ballot and promise never
+//!    decrease, restarts included, and neither does the counter's value.
 //! 2. **Unique.** No two completed increments return the same epoch. An
 //!    epoch names its maker and the maker's incarnation, and a maker runs
 //!    one operation that stores (an increment or a compare-and-set) on a
@@ -126,13 +131,14 @@ pub enum EpochRequest {
         /// The ballot: the epoch the operation may store.
         ballot: Epoch,
     },
-    /// "Hold `epoch` if it is larger than yours", under `ballot`: the epoch
-    /// itself, or the ballot of the compare-and-set that writes back an
-    /// epoch it found.
+    /// "Accept `epoch` under `ballot`": the second phase of a round. The
+    /// ballot is the epoch itself for a new value, the round's ballot when
+    /// a round stores an epoch it found, or the ballot an epoch was already
+    /// accepted under when a read stores it again.
     Store {
         /// Matches the reply.
         id: RequestId,
-        /// The epoch to hold.
+        /// The epoch to accept.
         epoch: Epoch,
         /// The ballot the store is made under.
         ballot: Epoch,
@@ -156,24 +162,28 @@ impl EpochRequest {
 pub enum EpochAnswer {
     /// The answer to [`EpochRequest::Query`] and [`EpochRequest::Recover`].
     Query {
-        /// The epoch the replica holds.
-        max: Epoch,
+        /// The epoch the replica accepted last.
+        epoch: Epoch,
+        /// The ballot it accepted that epoch under.
+        accepted: Epoch,
         /// The largest ballot it promised.
         promised: Epoch,
     },
     /// The answer to [`EpochRequest::Prepare`]: the replica promised.
     Promise {
-        /// The epoch the replica holds.
-        max: Epoch,
+        /// The epoch the replica accepted last.
+        epoch: Epoch,
+        /// The ballot it accepted that epoch under.
+        accepted: Epoch,
     },
-    /// The replica refuses a prepare whose ballot is not above what it holds
-    /// and promised, or a store under a ballot below its promise.
+    /// The replica refuses a prepare whose ballot is not above its promise,
+    /// or a store under a ballot below it.
     Rejected {
-        /// The larger of the epoch it holds and the ballot it promised.
+        /// The ballot it promised.
         above: Epoch,
     },
-    /// The answer to [`EpochRequest::Store`]: the replica holds that epoch or
-    /// a larger one.
+    /// The answer to [`EpochRequest::Store`]: the replica accepted the
+    /// epoch under the ballot.
     Stored,
     /// The replica lost its state and has not recovered yet: it counts as
     /// not having answered.
@@ -199,9 +209,11 @@ pub struct EpochReply {
 /// that follows from a change to it leaves.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EpochDurable {
-    /// The largest epoch stored.
-    pub max: Epoch,
-    /// The largest ballot promised.
+    /// The epoch accepted last.
+    pub epoch: Epoch,
+    /// The ballot `epoch` was accepted under: the largest one accepted.
+    pub accepted: Epoch,
+    /// The largest ballot promised; never below `accepted`.
     pub promised: Epoch,
     /// The recoveries recorded, sorted by worker: the latest incarnation
     /// each replica recovered in.
@@ -217,9 +229,13 @@ impl EpochDurable {
         }
     }
 
-    /// Takes the larger of each part of `self` and `other`.
+    /// Takes the epoch accepted under the larger ballot, the larger
+    /// promise, and every recovery recorded.
     pub fn join(&mut self, other: &EpochDurable) {
-        self.max = self.max.max(other.max);
+        if other.accepted > self.accepted {
+            self.accepted = other.accepted;
+            self.epoch = other.epoch;
+        }
         self.promised = self.promised.max(other.promised);
         for &(w, i) in &other.recovered {
             self.record(w, i);
@@ -270,9 +286,15 @@ impl EpochReplica {
         &self.durable
     }
 
-    /// The epoch held.
-    pub fn max(&self) -> Epoch {
-        self.durable.max
+    /// The epoch accepted last.
+    pub fn epoch(&self) -> Epoch {
+        self.durable.epoch
+    }
+
+    /// The ballot the epoch was accepted under, the largest one accepted:
+    /// it never goes back.
+    pub fn accepted(&self) -> Epoch {
+        self.durable.accepted
     }
 
     /// Whether the replica still waits to recover.
@@ -308,36 +330,37 @@ impl EpochReplica {
         let d = &mut self.durable;
         match request {
             EpochRequest::Query { .. } => EpochAnswer::Query {
-                max: d.max,
+                epoch: d.epoch,
+                accepted: d.accepted,
                 promised: d.promised,
             },
             EpochRequest::Recover { id } => {
                 d.record(from, id.incarnation);
                 EpochAnswer::Query {
-                    max: d.max,
+                    epoch: d.epoch,
+                    accepted: d.accepted,
                     promised: d.promised,
                 }
             }
             EpochRequest::Prepare { ballot, .. } => {
-                if ballot > d.promised && ballot > d.max {
+                if ballot > d.promised {
                     d.promised = ballot;
-                    EpochAnswer::Promise { max: d.max }
-                } else {
-                    EpochAnswer::Rejected {
-                        above: d.promised.max(d.max),
+                    EpochAnswer::Promise {
+                        epoch: d.epoch,
+                        accepted: d.accepted,
                     }
+                } else {
+                    EpochAnswer::Rejected { above: d.promised }
                 }
             }
-            // A store under a ballot below the promise could complete an
-            // operation that the promised compare-and-set did not see, even
-            // one that changes nothing here: an increment whose epoch a
-            // swap already passed would complete with an epoch the counter
-            // never held.
             EpochRequest::Store { ballot, .. } if ballot < d.promised => {
                 EpochAnswer::Rejected { above: d.promised }
             }
-            EpochRequest::Store { epoch, .. } => {
-                d.max = d.max.max(epoch);
+            // Accepting under a ballot promises it too.
+            EpochRequest::Store { epoch, ballot, .. } => {
+                d.promised = ballot;
+                d.accepted = ballot;
+                d.epoch = epoch;
                 EpochAnswer::Stored
             }
         }
@@ -387,8 +410,8 @@ struct Answers {
     /// Per replica: the latest incarnation it recovered in.
     recovered: BTreeMap<WorkerId, Incarnation>,
     /// Per replica that answered the current phase: its incarnation, and
-    /// the epoch it reported holding (zero for a store).
-    current: BTreeMap<WorkerId, (Incarnation, Epoch)>,
+    /// the ballot and epoch it reported accepting (zeros for a store).
+    current: BTreeMap<WorkerId, (Incarnation, Epoch, Epoch)>,
 }
 
 impl Answers {
@@ -401,14 +424,26 @@ impl Answers {
         }
         let recovered = &self.recovered;
         self.current
-            .retain(|w, (inc, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
+            .retain(|w, (inc, _, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
         recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
     }
 
-    /// How many answers stand, and how many of them report `epoch`.
-    fn count(&self, epoch: Epoch) -> (usize, usize) {
-        let with = self.current.values().filter(|(_, e)| *e == epoch).count();
-        (self.current.len(), with)
+    /// The epoch accepted under the largest ballot among the answers that
+    /// stand, with that ballot; how many answers stand; and how many of
+    /// them report that ballot.
+    fn found(&self) -> ((Epoch, Epoch), usize, usize) {
+        let found = self
+            .current
+            .values()
+            .map(|&(_, accepted, epoch)| (accepted, epoch))
+            .max()
+            .unwrap_or_default();
+        let with = self
+            .current
+            .values()
+            .filter(|(_, accepted, _)| *accepted == found.0)
+            .count();
+        (found, self.current.len(), with)
     }
 }
 
@@ -422,13 +457,11 @@ pub struct EpochOp {
     kind: Kind,
     phase: Phase,
     answers: Answers,
-    /// The largest epoch or promise any replica reported.
+    /// The largest ballot, accepted or promised, any replica reported.
     above: Epoch,
-    /// The largest epoch reported in the current phase.
-    found: Epoch,
     /// The ballot of the current round of Paxos.
     ballot: Epoch,
-    /// The epochs a compare-and-set stored as its own.
+    /// The epochs an increment or compare-and-set stored as its own.
     mine: Vec<Epoch>,
     /// What the store phase stores, and under which ballot.
     store: (Epoch, Epoch),
@@ -454,7 +487,6 @@ impl EpochOp {
             phase: Phase::Query,
             answers: Answers::default(),
             above: Epoch::ZERO,
-            found: Epoch::ZERO,
             ballot: Epoch::ZERO,
             mine: Vec::new(),
             store: (Epoch::ZERO, Epoch::ZERO),
@@ -520,18 +552,16 @@ impl EpochOp {
 
     fn enter(&mut self, phase: Phase) -> Outgoing {
         self.phase = phase;
-        self.found = Epoch::ZERO;
         self.answers.current.clear();
         self.resend()
     }
 
-    /// Starts over in a new attempt, above everything seen.
+    /// Starts over in a new attempt, as a round above everything seen: a
+    /// read refused while it stores an epoch again goes on as a round that
+    /// stores it under a ballot of its own.
     fn again(&mut self) -> Outgoing {
         self.id.attempt += 1;
-        match self.kind {
-            Kind::AdvanceIf(_) => self.prepare(),
-            _ => self.enter(Phase::Query),
-        }
+        self.prepare()
     }
 
     /// Starts a round of Paxos with a ballot above everything seen.
@@ -563,12 +593,19 @@ impl EpochOp {
         }
         let quorum = self.config.quorum();
         let reported = match (self.phase, reply.answer) {
-            (Phase::Query, EpochAnswer::Query { max, promised }) => {
+            (
+                Phase::Query,
+                EpochAnswer::Query {
+                    epoch,
+                    accepted,
+                    promised,
+                },
+            ) => {
                 self.above = self.above.max(promised);
-                max
+                (accepted, epoch)
             }
-            (Phase::Prepare, EpochAnswer::Promise { max }) => max,
-            (Phase::Store, EpochAnswer::Stored) => Epoch::ZERO,
+            (Phase::Prepare, EpochAnswer::Promise { epoch, accepted }) => (accepted, epoch),
+            (Phase::Store, EpochAnswer::Stored) => Default::default(),
             // One rejection ends the phase: the replica will not change its
             // mind, and the others may be down for good. The operation
             // starts over above what the replica reported.
@@ -578,27 +615,27 @@ impl EpochOp {
             }
             _ => return Vec::new(),
         };
-        self.above = self.above.max(reported);
-        self.found = self.found.max(reported);
+        self.above = self.above.max(reported.0);
         self.answers
             .current
-            .insert(from, (reply.incarnation, reported));
-        let (answered, with_found) = self.answers.count(self.found);
+            .insert(from, (reply.incarnation, reported.0, reported.1));
+        let ((accepted, found), answered, with_found) = self.answers.found();
         match self.phase {
             Phase::Query if answered >= quorum.read() => match self.kind {
-                Kind::Increment => {
-                    let epoch = self.above.next(self.maker.0, self.maker.1);
-                    self.store = (epoch, epoch);
-                    self.enter(Phase::Store)
-                }
-                _ if with_found >= quorum.write() => self.finish(EpochOutcome::Read(self.found)),
+                // A new value needs a round of its own: a store under a
+                // ballot that no read quorum promised could pass a round
+                // that a smaller ballot is running.
+                Kind::Increment => self.prepare(),
+                _ if with_found >= quorum.write() => self.finish(EpochOutcome::Read(found)),
+                // Accept the epoch again under the ballot it was accepted
+                // under: the same value under the same ballot.
                 _ => {
-                    self.store = (self.found, self.found);
+                    self.store = (found, accepted);
                     self.enter(Phase::Store)
                 }
             },
             Phase::Prepare if answered >= quorum.read() => {
-                self.decide(with_found >= quorum.write())
+                self.decide(found, with_found >= quorum.write())
             }
             Phase::Store if answered >= quorum.write() => {
                 let (epoch, _) = self.store;
@@ -616,22 +653,35 @@ impl EpochOp {
         }
     }
 
-    /// Decides what a compare-and-set stores under its ballot, once a read
-    /// quorum promised it, from the largest epoch among the promises and
-    /// whether a write quorum reported it.
-    fn decide(&mut self, chosen: bool) -> Outgoing {
-        let Kind::AdvanceIf(expected) = self.kind else {
-            unreachable!("only a compare-and-set prepares")
-        };
-        let found = self.found;
+    /// Decides what a round stores under its ballot, once a read quorum
+    /// promised it, from the epoch accepted under the largest ballot among
+    /// the promises, `found`, and whether a write quorum reported that
+    /// ballot.
+    fn decide(&mut self, found: Epoch, chosen: bool) -> Outgoing {
         if self.mine.contains(&found) {
-            // An epoch of its own, stored in an earlier round: it took.
+            // An epoch of its own, stored in an earlier round, is the
+            // value: it took.
             if chosen {
-                return self.finish(EpochOutcome::Swapped(found));
+                let outcome = match self.kind {
+                    Kind::Increment => EpochOutcome::Incremented(found),
+                    _ => EpochOutcome::Swapped(found),
+                };
+                return self.finish(outcome);
             }
             self.store = (found, self.ballot);
             return self.enter(Phase::Store);
         }
+        let expected = match self.kind {
+            Kind::AdvanceIf(expected) => expected,
+            // An increment moves the counter from whatever it holds: the
+            // ballot is above every epoch the promises reported.
+            Kind::Increment => found,
+            Kind::Read if chosen => return self.finish(EpochOutcome::Read(found)),
+            Kind::Read => {
+                self.store = (found, self.ballot);
+                return self.enter(Phase::Store);
+            }
+        };
         if found == expected {
             self.mine.push(self.ballot);
             self.store = (self.ballot, self.ballot);
@@ -794,10 +844,16 @@ impl Recovery {
         {
             return;
         }
-        if let EpochAnswer::Query { max, promised } = reply.answer {
+        if let EpochAnswer::Query {
+            epoch,
+            accepted,
+            promised,
+        } = reply.answer
+        {
             self.answered.insert(from, reply.incarnation);
             self.found.join(&EpochDurable {
-                max,
+                epoch,
+                accepted,
                 promised,
                 recovered: reply.recovered,
             });
@@ -897,7 +953,7 @@ mod tests {
         store(&mut rs[0].1, e);
         let (mut op, out) = EpochClient::new(20, 1, config()).read();
         assert_eq!(run(&mut op, out, &mut rs), Some(EpochOutcome::Read(e)));
-        assert!(rs.iter().filter(|(_, r, _)| r.max() == e).count() >= 2);
+        assert!(rs.iter().filter(|(_, r, _)| r.epoch() == e).count() >= 2);
     }
 
     #[test]
@@ -936,7 +992,7 @@ mod tests {
         rs[0].2 = false;
         let (mut op, out) = EpochClient::new(10, 1, config()).advance_if(Epoch::ZERO);
         assert_eq!(run(&mut op, out, &mut rs), Some(EpochOutcome::Mismatch(e)));
-        assert!(rs.iter().filter(|(_, r, _)| r.max() == e).count() >= 2);
+        assert!(rs.iter().filter(|(_, r, _)| r.epoch() == e).count() >= 2);
     }
 
     #[test]
@@ -970,7 +1026,8 @@ mod tests {
             ballot,
         };
         assert_eq!(answer(&mut r, back), EpochAnswer::Stored);
-        assert_eq!(r.max(), low);
+        assert_eq!(r.epoch(), low);
+        assert_eq!(r.accepted(), ballot);
     }
 
     #[test]
@@ -1004,10 +1061,80 @@ mod tests {
         }
         let found = rec.done().expect("recovered").clone();
         rs[0].1.recover(&found);
-        assert_eq!(rs[0].1.max(), e);
+        assert_eq!(rs[0].1.epoch(), e);
         rs[1].2 = false;
         let (mut op, out) = a.read();
         assert_eq!(run(&mut op, out, &mut rs), Some(EpochOutcome::Read(e)));
+    }
+
+    /// Delivers the requests of `out` addressed to the replicas in `to`,
+    /// from worker `from`, and returns what the operation sends next.
+    fn send(
+        op: &mut EpochOp,
+        rs: &mut Replicas,
+        from: WorkerId,
+        out: &Outgoing,
+        to: &[WorkerId],
+    ) -> Outgoing {
+        let mut next = Vec::new();
+        for &(r, req) in out.iter().filter(|(r, _)| to.contains(r)) {
+            let reply = rs[r as usize - 1].1.handle(from, req);
+            next.extend(op.handle(r, reply));
+        }
+        next
+    }
+
+    /// The value is the epoch accepted under the largest ballot, not the
+    /// largest epoch: an epoch of its own that a round finds on a replica,
+    /// under a smaller ballot than another epoch, did not take.
+    #[test]
+    fn a_passed_round_does_not_swap() {
+        let mut rs = replicas(&[true, true, true]);
+        let a = Epoch::ZERO.next(5, 1);
+        for (_, r, _) in rs.iter_mut() {
+            store(r, a);
+        }
+        let mut p = EpochClient::new(20, 1, config());
+        let mut q = EpochClient::new(10, 1, config());
+        // Worker 20 prepares (2, 20) on replicas 1 and 3, and stores its
+        // epoch on replica 1 only.
+        let (mut slow, out) = p.advance_if(a);
+        let p_stores = send(&mut slow, &mut rs, 20, &out, &[1, 3]);
+        send(&mut slow, &mut rs, 20, &p_stores, &[1]);
+        // Worker 10 is refused by replica 3, then prepares (3, 10) on
+        // replicas 2 and 3, finds `a`, and stores its epoch on replica 2
+        // only.
+        let (mut fast, out) = q.advance_if(a);
+        let out = send(&mut fast, &mut rs, 10, &out, &[3]);
+        let q_stores = send(&mut fast, &mut rs, 10, &out, &[2, 3]);
+        let theirs = rs[1].1.epoch();
+        send(&mut fast, &mut rs, 10, &q_stores, &[2]);
+        assert_eq!(
+            rs[1].1.epoch(),
+            Epoch::ZERO.next(5, 1).next(10, 1).next(10, 1)
+        );
+        // Worker 20's store is refused by replica 3; it prepares (4, 20) on
+        // replicas 1 and 3, finds its own epoch and stores it again: the
+        // swap takes.
+        let out = send(&mut slow, &mut rs, 20, &p_stores, &[3]);
+        let out = send(&mut slow, &mut rs, 20, &out, &[1, 3]);
+        send(&mut slow, &mut rs, 20, &out, &[1, 3]);
+        let Some(EpochOutcome::Swapped(swapped)) = slow.outcome() else {
+            panic!("{:?}", slow.outcome())
+        };
+        // Replica 2 holds worker 10's epoch, larger than the value but
+        // under a smaller ballot. Worker 10's next round must find the
+        // value, and not swap from `a` too.
+        assert_ne!(theirs, swapped);
+        assert!(rs[1].1.epoch() > swapped);
+        let out = send(&mut fast, &mut rs, 10, &q_stores, &[3]);
+        let outcome = run(&mut fast, out, &mut rs);
+        assert_eq!(outcome, Some(EpochOutcome::Conflict));
+        let (mut op, out) = q.read();
+        assert_eq!(
+            run(&mut op, out, &mut rs),
+            Some(EpochOutcome::Read(swapped))
+        );
     }
 
     /// An increment stored on replica 1, which then loses its state, and on
@@ -1018,12 +1145,22 @@ mod tests {
         let mut rs = replicas(&[true, true, true]);
         let mut a = EpochClient::new(10, 1, config());
         let (mut op, out) = a.increment();
-        // The query reaches replicas 1 and 2.
+        // The query and the prepare reach replicas 1 and 2.
+        let mut out = out;
         let mut stores = Vec::new();
-        for (to, req) in out.into_iter().filter(|(to, _)| *to != 3) {
-            let reply = rs[to as usize - 1].1.handle(10, req);
-            stores.extend(op.handle(to, reply));
+        for _ in 0..2 {
+            stores.clear();
+            for (to, req) in out.into_iter().filter(|(to, _)| *to != 3) {
+                let reply = rs[to as usize - 1].1.handle(10, req);
+                stores.extend(op.handle(to, reply));
+            }
+            out = stores.clone();
         }
+        assert!(
+            stores
+                .iter()
+                .all(|(_, r)| matches!(r, EpochRequest::Store { .. }))
+        );
         // The store reaches replica 1, which answers and loses its state.
         let (_, s1) = stores.iter().find(|(to, _)| *to == 1).unwrap();
         let ack1 = rs[0].1.handle(10, *s1);
@@ -1037,7 +1174,7 @@ mod tests {
         }
         let found = rec.done().unwrap().clone();
         rs[0].1.recover(&found);
-        assert_eq!(rs[0].1.max(), Epoch::ZERO);
+        assert_eq!(rs[0].1.epoch(), Epoch::ZERO);
         // Now the store reaches replica 2: its answer names the recovery,
         // which voids replica 1's.
         let (_, s2) = stores.iter().find(|(to, _)| *to == 2).unwrap();

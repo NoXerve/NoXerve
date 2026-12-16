@@ -393,11 +393,11 @@ A promise keeps any write that the compare-and-set did not see from completing u
 
 Code: [`epoch`](../crates/noxerve-replication/src/epoch.rs). An epoch counter is a runtime primitive ([foundations.md, R10](foundations.md#r10-epoch-counter)); services do not declare one.
 
-An epoch counter is a monotone counter whose values are epochs `(number, maker, incarnation)`: the maker is the worker that made the epoch, the incarnation names the maker's start. It is a register whose value is its own tag, run with the register's machinery:
+An epoch counter is a monotone counter whose values are epochs `(number, maker, incarnation)`: the maker is the worker that made the epoch, the incarnation names the maker's start. It runs the register's machinery with epochs as ballots: every change of value is a round of single-value Paxos, as in a register's compare-and-set, and a new value is the round's own ballot. A replica keeps the epoch it accepted last, the ballot it accepted it under, and its promise; the counter's value is the epoch accepted under the largest ballot.
 
-- **`read`** asks a read quorum for the largest epoch it holds, and stores it back on a write quorum unless a write quorum already reported it.
-- **`increment`** asks a read quorum for its epochs and promises, and stores `(n + 1, me, my incarnation)` on a write quorum, where `n` is the largest number reported.
-- **`advance_if(expected)`** is a compare-and-set: a round of single-value Paxos with epochs as ballots. It moves the counter to a new epoch of the caller if the counter holds `expected`, and otherwise reports the epoch it found.
+- **`read`** asks a read quorum what it accepted, and stores the value again under its ballot on a write quorum unless a write quorum already reported that ballot.
+- **`increment`** asks a read quorum for its ballots and promises, then prepares the ballot `(n + 1, me, my incarnation)`, where `n` is the largest number reported, and stores it as the new value. It needs the prepare: a store under a ballot that no quorum promised could pass a compare-and-set of a smaller ballot that runs at the same time, and both would take effect.
+- **`advance_if(expected)`** is a compare-and-set: a round that moves the counter to its ballot if the counter holds `expected`, and otherwise reports the epoch it found.
 
 A worker runs one increment or compare-and-set of a counter at a time, so its next one reads its last one and an epoch is never made twice. Increments that complete one after another return growing epochs, and a read sees every increment that completed before it started. Only a side of a partition with a quorum completes anything.
 
@@ -409,9 +409,13 @@ sequenceDiagram
     participant R3 as replica 3
     C->>R1: query
     C->>R2: query
-    R1-->>C: max (4, 20, 1)
-    R2-->>C: max (3, 30, 2)
-    Note over C: makes (5, 10, its incarnation)
+    R1-->>C: accepted (4, 20, 1)
+    R2-->>C: accepted (3, 30, 2)
+    Note over C: ballot (5, 10, 7)
+    C->>R1: prepare (5, 10, 7)
+    C->>R3: prepare (5, 10, 7)
+    R1-->>C: promise
+    R3-->>C: promise
     C->>R1: store (5, 10, 7)
     C->>R3: store (5, 10, 7)
     R1-->>C: stored
@@ -419,7 +423,7 @@ sequenceDiagram
     Note over C: increment returns (5, 10, 7)
 ```
 
-**Replicas that lose their state.** A replica stores its epoch, its promise and the recoveries it recorded before the reply that follows from a change. One that restarts with them goes on at once. One that lost them answers `recovering` until it has read enough other replicas that every quorum includes one of them (with majorities, a majority of the whole set), and takes the largest epoch and promise among them. Each replica it reads records the incarnation it recovered in, and every reply names the replica's incarnation and the recoveries it recorded. An operation drops an answer from an incarnation older than a recovery it learns of: that answer may have counted for a store the recovery did not see. So an epoch stored on a quorum stays on a quorum as long as fewer than a quorum of replicas lose their state at once. In the runtime library, a worker with a data directory never loses its counters; a worker without one recovers each counter replica before it answers for it if the join answer listed it as a member already, and otherwise starts at zero.
+**Replicas that lose their state.** A replica stores its epoch, ballot and promise and the recoveries it recorded before the reply that follows from a change. One that restarts with them goes on at once. One that lost them answers `recovering` until it has read enough other replicas that every quorum includes one of them (with majorities, a majority of the whole set), and takes the epoch accepted under the largest ballot and the largest promise among them. Each replica it reads records the incarnation it recovered in, and every reply names the replica's incarnation and the recoveries it recorded. An operation drops an answer from an incarnation older than a recovery it learns of: that answer may have counted for a store the recovery did not see. So an epoch stored on a quorum stays on a quorum as long as fewer than a quorum of replicas lose their state at once. In the runtime library, a worker with a data directory never loses its counters; a worker without one recovers each counter replica before it answers for it if the join answer listed it as a member already, and otherwise starts at zero.
 
 ## `lease`: leaderless quorum
 
@@ -543,9 +547,9 @@ Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering 
 
 | Request | Carries | Answer |
 |---|---|---|
-| `Query` | request id | `Query` with the epoch held and the promise, or `Recovering` |
+| `Query` | request id | `Query` with the epoch accepted last, its ballot and the promise, or `Recovering` |
 | `Recover` | request id, with the recovering replica's incarnation | the same, after recording the recovery |
-| `Prepare` | request id, ballot | `Promise` with the epoch held, `Rejected`, or `Recovering` |
+| `Prepare` | request id, ballot | `Promise` with the epoch accepted last and its ballot, `Rejected`, or `Recovering` |
 | `Store` | request id, epoch, ballot | `Stored`, `Rejected`, or `Recovering` |
 
 `log` (`LogMessage`), between any two replicas:

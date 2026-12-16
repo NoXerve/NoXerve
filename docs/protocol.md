@@ -708,32 +708,36 @@ The reference implementation uses a timeout of 2 s, back-offs from 250 ms to 30 
 
 An **epoch counter** is a monotone counter kept by a replica set with read quorum `r` and write quorum `w`, `r + w > n` and `2w > n` (section 7.4); the runtime library uses majorities. Its values are **epochs** `(number, maker, incarnation)`: three unsigned 64-bit integers, ordered lexicographically, where `maker` is the worker id of the worker that made the epoch and `incarnation` that worker's incarnation (section 2.5). The zero epoch `(0, 0, 0)` is the value of a counter never incremented. An epoch fences: a sink that has taken an epoch refuses every smaller one, with no clock.
 
-**Replica state.** A replica keeps `max`, the largest epoch it was asked to hold; `promised`, the largest ballot it promised; and `recovered`, for each replica that recovered from it, the latest incarnation it recovered in. All start empty or at zero. A replica MUST store a change to them on stable storage before the reply that follows from it leaves.
+Every change of the counter's value is a round of single-value Paxos whose ballot is an epoch: a round prepares its ballot on a read quorum, then stores a value under it on a write quorum. The **value** of the counter is the epoch accepted under the largest ballot.
+
+**Replica state.** A replica keeps `epoch`, the epoch it accepted last; `accepted`, the ballot it accepted `epoch` under; `promised`, the largest ballot it promised, never below `accepted`; and `recovered`, for each replica that recovered from it, the latest incarnation it recovered in. All start empty or at zero. A replica MUST store a change to them on stable storage before the reply that follows from it leaves.
 
 **Requests.** Each carries an `id` as register requests do (section 9.5): the sender's incarnation, an operation number unique within it, and an attempt.
 
 | Request | Fields | Answer |
 |---|---|---|
-| `query` | `id` | `query` with `max` and `promised` |
+| `query` | `id` | `query` with `epoch`, `accepted` and `promised` |
 | `recover` | `id`, whose incarnation is the recovering replica's | the replica first sets `recovered[sender]` to at least that incarnation, then answers as `query` |
-| `prepare` | `id`, `ballot` | if `ballot` is above both `promised` and `max`: sets `promised = ballot` and answers `promise` with `max`; otherwise `rejected` with the larger of `promised` and `max` |
-| `store` | `id`, `epoch`, `ballot` | if `ballot` is below `promised`: `rejected` with `promised`; otherwise sets `max` to the larger of `max` and `epoch`, and answers `stored` |
+| `prepare` | `id`, `ballot` | if `ballot` is above `promised`: sets `promised = ballot` and answers `promise` with `epoch` and `accepted`; otherwise `rejected` with `promised` |
+| `store` | `id`, `epoch`, `ballot` | if `ballot` is below `promised`: `rejected` with `promised`; otherwise sets `promised` and `accepted` to `ballot` and `epoch` to the request's `epoch`, and answers `stored` |
 
 Every reply carries the request's `id`, the replica's incarnation and its `recovered` list. A replica that lost its state answers every request with `recovering` until it has recovered (below).
 
 **Operations.** A client counts at most one answer per replica in each phase, and drops an answer from a replica whose incarnation is below one that a reply of the same operation names for that replica in `recovered`: the state behind that answer may be lost. Answers `recovering` count as none.
 
-- **Read**: `query` a read quorum; let `m` be the largest `max` reported. If a write quorum reported `m`, return it; otherwise `store` `m` under ballot `m` on a write quorum, then return it.
-- **Increment**: `query` a read quorum; let `n` be the largest `number` among the `max` and `promised` reported. `store` `e = (n + 1, me, my incarnation)` under ballot `e` on a write quorum, and return `e`.
-- **Compare-and-set** from `expected`: a round of single-value Paxos with epochs as ballots. `prepare` a ballot `b` above everything seen (at first `expected` with the number raised by one, maker and incarnation the client's) on a read quorum; let `f` be the largest `max` among the promises. If `f = expected`, `store` `b` under `b` on a write quorum and return **swapped** `b`. If `f` is an epoch the operation stored as its own in an earlier round, it took: write it back under `b` unless a write quorum reported it, and return **swapped** `f`. Otherwise, if the operation stored no epoch of its own yet, write `f` back under `b` unless a write quorum reported it, and return **mismatch** `f`; if it did, return **conflict**: it may or may not take effect, also later.
+In each phase below, `f` is the `epoch` of the answer with the largest `accepted`, and `a` that `accepted`.
 
-A phase that gets `rejected` starts the operation over, in a new attempt, above everything it has seen. A client MUST run at most one increment or compare-and-set of a counter at a time; reads may run alongside. Since its next one reads its last one, an epoch it makes is never made twice.
+- **Read**: `query` a read quorum. If a write quorum reported `a`, return `f`; otherwise `store` `f` under ballot `a` on a write quorum, then return `f`. If that store is `rejected`, the read goes on as a round: `prepare` a ballot above everything seen, then `store` the `f` of the promises under it unless a write quorum reported its `a`, and return it.
+- **Increment**: `query` a read quorum; let `n` be the largest `number` among the `accepted` and `promised` reported. `prepare` the ballot `e = (n + 1, me, my incarnation)` on a read quorum, then `store` `e` under `e` on a write quorum, and return `e`. A store under a ballot that no read quorum promised could pass a round of a smaller ballot that runs at the same time, so an increment always prepares.
+- **Compare-and-set** from `expected`: `prepare` a ballot `b` above everything seen (at first `expected` with the number raised by one, maker and incarnation the client's) on a read quorum. If `f = expected`, `store` `b` under `b` on a write quorum and return **swapped** `b`. If `f` is an epoch the operation stored as its own in an earlier round, it took: write it back under `b` unless a write quorum reported it, and return **swapped** `f`. Otherwise, if the operation stored no epoch of its own yet, write `f` back under `b` unless a write quorum reported it, and return **mismatch** `f`; if it did, return **conflict**: it may or may not take effect, also later.
 
-**Recovery.** A replica that restarts with its stored state goes on at once. A replica that lost its state takes a new incarnation and answers `recovering` until it has sent `recover` to the other replicas and received `query` answers from `n + 1 - min(r, w)` of them, other than replicas that answered `recovering`; with majorities, that is a majority of the whole set. It then takes the largest `max`, the largest `promised` and, per replica, the largest `recovered` incarnation among the answers, stores them, and answers again.
+An increment whose promises show an epoch it stored as its own in an earlier round returns that epoch, after writing it back under its ballot unless a write quorum reported it. A phase that gets `rejected` starts the operation over, in a new attempt, as a round with a ballot above everything it has seen. A client MUST run at most one increment or compare-and-set of a counter at a time; reads may run alongside. Since its next one reads its last one, an epoch it makes is never made twice.
+
+**Recovery.** A replica that restarts with its stored state goes on at once. A replica that lost its state takes a new incarnation and answers `recovering` until it has sent `recover` to the other replicas and received `query` answers from `n + 1 - min(r, w)` of them, other than replicas that answered `recovering`; with majorities, that is a majority of the whole set. It then takes the `epoch` and `accepted` of the answer with the largest `accepted`, the largest `promised` and, per replica, the largest `recovered` incarnation among the answers, stores them, and answers again.
 
 **Laws.** With fewer than `min(r, w)` replicas without their state at once:
 
-1. a replica's `max` never decreases, restarts included;
+1. a replica's `accepted` and `promised` never decrease, restarts included, and neither does the counter's value;
 2. no two completed increments return the same epoch;
 3. an increment that completes before another starts returns a smaller epoch, with a smaller number;
 4. a read that starts after an increment completed returns that epoch or a larger one;
@@ -1091,7 +1095,7 @@ A worker with a data directory MUST store a replica's epoch, promise, tag and va
 
 1. A client keeps, per key, the replica set of its last operation on the key and the largest epoch number it knows for the key, which starts at 0 and takes in every epoch it is fenced with.
 2. When the replica set it computes for a key differs from the one of its last operation on it, the client first increments the key's counter on the new set, and takes the number of the epoch it made.
-3. A replica raises its register's epoch to the number of its counter's `max` whenever that changes. So once an increment completes, a write quorum of the new set fences every operation that carries an older number.
+3. A replica raises its register's epoch to the number of its counter's `accepted` whenever that changes. So once an increment completes, a write quorum of the new set fences every operation that carries an older number.
 
 A worker without a data directory whose worker id the `admitted` answer it joined with lists as a member may have answered for counters in an earlier start: its counter replicas start out without their state, and each recovers (section 7.8) before it answers. Any other worker without a data directory starts its counter replicas at zero.
 
@@ -1106,8 +1110,8 @@ An operation sends its current phase again to the replicas that have not answere
 | request `{"prepare": {...}}` | `id`, `ballot`: an epoch |
 | request `{"store": {...}}` | `id`, `epoch`, `ballot`: epochs |
 | reply | a map of `id`; `incarnation`: the replica's; `recovered`: an array of maps of `worker` and `incarnation`, absent when empty; `answer` |
-| answer `{"query": {...}}` | `max`, `promised`: epochs |
-| answer `{"promise": {...}}` | `max` |
+| answer `{"query": {...}}` | `epoch`, `accepted`, `promised`: epochs |
+| answer `{"promise": {...}}` | `epoch`, `accepted` |
 | answer `{"rejected": {...}}` | `above` |
 | answer `{"stored": {}}`, `{"recovering": {}}` | |
 
