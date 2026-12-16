@@ -27,7 +27,7 @@ NoXerve is these two things only. Everything that runs is a program that embeds 
 
 **Service manager.** A service built on NoXerve, not part of it, that installs, places, starts, stops and updates other services on a set of nodes. It usually has a per-node daemon, started by the operating system (systemd, launchd), which embeds the runtime library, joins the manager's own group and hosts the workers it places; and a command for people, which is a client. NoXerve's own is [NoxSystem](https://github.com/NoXerve/NoxSystem): the daemon `noxsysd` and the command `noxsys`. NoXerve depends on no particular service manager.
 
-**Shell.** A client for people: it calls any service by name and shows the results. NoXerve's own is [NoxShell](https://github.com/NoXerve/NoxShell) (`noxshell`), built on the client side of the runtime library.
+**Shell.** A client for people: it calls any service by name and shows the results. NoXerve's own is NoxShell (`noxshell`), built on the client side of the runtime library.
 
 **Deployment.** The nodes and services that one operator runs together, usually under one service manager. Deployment files (planned) are the service manager's, see [packages.md](packages.md#planned).
 

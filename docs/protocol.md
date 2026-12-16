@@ -1034,7 +1034,7 @@ The points below describe what the code does today where its behaviour looks acc
 
 This section is provisional: it describes the reference implementation, the crate `noxerve-credential`, and may change before version 1. Where a call carries a credential is not yet specified (section 13).
 
-A **credential** says who a caller is and limits what it may do. A service issues it (for example [NoxIdentity](https://github.com/NoXerve/NoxIdentity)), signed with a key in the deployment's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any holder can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join a deployment, is a credential in the same format (section 14.8).
+A **credential** says who a caller is and limits what it may do. A service issues it (for example NoxIdentity), signed with a key in the deployment's **trust set**. Every runtime checks it locally, with public keys only and no call to the issuer. Any holder can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join a deployment, is a credential in the same format (section 14.8).
 
 Times are seconds since the Unix epoch, 1970-01-01T00:00:00Z.
 
