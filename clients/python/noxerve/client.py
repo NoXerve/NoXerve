@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import queue
 import threading
-import time
 from dataclasses import dataclass
 from typing import Any, Iterator
 
@@ -35,10 +34,6 @@ VERSION = 0
 CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.
 _CREDENTIAL_NUMBER = 1
-#: How much sooner than the worker's deadline a lease holder stops, by default.
-MARGIN = 0.1
-#: How often :meth:`Lease.held` asks the worker again, at most, by default.
-POLL = 0.2
 
 
 @dataclass(frozen=True)
@@ -55,7 +50,8 @@ class Callable:
 
 @dataclass(frozen=True)
 class Refusal:
-    """Why the voters refused to grant a lease (section 7.5)."""
+    """Why the voters refused to grant a lease (section 7.5): ``recovering``,
+    ``behind``, ``held``, ``reserved``, ``stale`` or ``superseded``."""
 
     kind: str
     holder: int | None = None
@@ -307,8 +303,9 @@ class Client:
             q.put(None)
         self._link.close()
 
-    def _request(self, kind: str, body: dict, wait: float) -> tuple[str, dict]:
-        """Sends a request and waits for its reply."""
+    def _request(self, kind: str, body: dict, wait: float | None) -> tuple[str, dict]:
+        """Sends a request and waits for its reply, for `wait` seconds or,
+        with None, until it comes or the connection closes."""
         waiter = _Waiter()
         with self._lock:
             if self._error is not None:
@@ -337,7 +334,7 @@ class Client:
         if not waiter.event.wait(wait):
             with self._lock:
                 self._waiting.pop(body["id"], None)
-            raise CallFailed("timeout", f"no answer within {wait:.1f} s")
+            raise CallFailed("timeout", f"no answer within {wait} s")
         if waiter.frame is None:
             raise self._error or ConnectionClosed("the connection closed")
         return _one(waiter.frame)
@@ -473,44 +470,44 @@ class Client:
 
     # ----- leases -------------------------------------------------------------
 
-    def _lease_op(self, name: str, op, wait: float = CALL_DEADLINE):
+    def _lease_op(self, name: str, op, wait: float | None = CALL_DEADLINE + 2.0):
         body = {"id": self._new_id(), "name": name, "op": op}
-        _, reply = self._request("local-lease", body, wait + 2.0)
+        _, reply = self._request("local-lease", body, wait)
         return body["id"], self._result(reply)
 
-    def lease(
-        self,
-        name: str,
-        wait: float = 30.0,
-        *,
-        margin: float = MARGIN,
-        poll: float = POLL,
-    ) -> Lease:
-        """Holds the lease `name` through the worker, waiting up to `wait`
-        seconds; with a `wait` of 0, makes one attempt.
+    def lease(self, name: str, wait: float | None = None) -> Lease:
+        """Holds the lease `name` through the worker.
+
+        With `wait` None, the worker contends until it holds the lease for
+        this client; with a `wait` of 0, it makes one attempt. With another
+        `wait`, this client gives up after that many seconds of its own: it
+        tells the worker to stop contending for it, and raises
+        :class:`~noxerve.errors.LeaseTimeout`. The wait is this client's
+        patience; nothing in the lease depends on it.
 
         Returns a :class:`Lease`, which releases the lease when it is used as
         a context manager and the block ends. Raises
-        :class:`~noxerve.errors.LeaseRefused` if the voters refused the
-        attempt, or :class:`~noxerve.errors.LeaseTimeout` if the lease was
-        not granted in time.
+        :class:`~noxerve.errors.LeaseRefused` if the voters refused the one
+        attempt, and :class:`~noxerve.errors.NotHeld` if the lease was not
+        granted.
         """
-        sent = time.monotonic()
-        try:
-            _, answer = self._lease_op(
-                name, {"acquire": {"wait-ms": int(wait * 1000)}}, max(wait, CALL_DEADLINE)
-            )
-        except CallFailed as e:
-            if e.kind == "timeout":
-                raise LeaseTimeout(e.message) from e
-            raise
+        if wait == 0:
+            _, answer = self._lease_op(name, "try")
+        else:
+            try:
+                _, answer = self._lease_op(name, "acquire", wait)
+            except CallFailed as e:
+                if e.kind != "timeout":
+                    raise
+                # Stop the worker contending for this client; if it won the
+                # lease meanwhile, this releases it.
+                self._lease_op(name, "release")
+                raise LeaseTimeout(f"the lease {name} was not granted within {wait} s") from e
         if isinstance(answer, dict) and "refused" in answer:
             raise LeaseRefused(_refusal(answer["refused"]))
         if not (isinstance(answer, dict) and "held" in answer):
-            raise LeaseTimeout(f"the lease {name} was not granted: {answer!r}")
-        lease = Lease(self, name, margin, poll)
-        lease._update(sent, answer["held"])
-        return lease
+            raise NotHeld(f"the lease {name} was not granted: {answer!r}")
+        return Lease(self, name, _token(answer["held"]["token"]))
 
     def holder(self, name: str) -> Holder | None:
         """The holder of the lease `name` that the worker knows of, if any."""
@@ -572,92 +569,69 @@ class Watch:
 
 
 class Lease:
-    """A lease this client holds through the worker.
+    """A lease this client holds through the worker, under :attr:`token`.
 
-    The client keeps its own deadline on its monotonic clock: the time it sent
-    the request that the worker last answered, plus the ``remaining`` time
-    the worker reported, minus `margin`. The round trip and the margin come
-    out of the time the worker allowed, never on top of it.
-    :meth:`held` asks the worker again at most every `poll` seconds, which
-    moves the deadline forward while the worker renews the lease. A client
-    that stops asking loses the lease when the deadline the worker last told
-    it runs out.
+    The worker holds the lease for this client while the client keeps
+    asking: each question (:meth:`held`, :meth:`confirm`) is a sign of
+    life, and a client that asks nothing for a number of the worker's own
+    rounds loses the lease. No clock decides whether the client holds it:
+    the worker's answer does. Send :attr:`token` with every action, to a
+    sink that fences by it (:class:`~noxerve.fence.SinkFence`): a newer
+    holder may exist that the worker has not heard of yet, and only the
+    sink's fence refuses the former holder's actions.
     """
 
-    def __init__(self, client: Client, name: str, margin: float, poll: float):
+    def __init__(self, client: Client, name: str, token: Token):
         self._client = client
         self.name = name
-        self.margin = margin
-        self.poll = poll
-        self.token: Token | None = None
-        self._deadline = 0.0
-        self._asked = 0.0
+        self.token: Token | None = token
         self._ended = False
 
-    def _update(self, sent: float, held: dict) -> None:
-        token = _token(held["token"])
-        remaining = int(held["remaining-us"]) / 1_000_000
-        if self.token is not None and token != self.token:
-            # Not the grant this object stands for.
-            self._lose()
-            return
-        self.token = token
-        self._deadline = sent + remaining - self.margin
-        self._asked = sent
-
-    def _lose(self) -> None:
-        self._deadline = 0.0
+    def _answer(self, answer) -> bool:
+        held = answer.get("held") if isinstance(answer, dict) else None
+        if held is not None and _token(held["token"]) == self.token:
+            return True
         self._ended = True
+        return False
 
-    @property
-    def deadline(self) -> float:
-        """The time, on ``time.monotonic()``, at which this client must stop acting."""
-        return self._deadline
-
-    def remaining(self) -> float:
-        """Seconds left before this client's own deadline, or 0."""
-        return max(0.0, self._deadline - time.monotonic())
-
-    def refresh(self) -> bool:
-        """Asks the worker now; returns whether this client still holds the lease."""
+    def _ask(self, op: str) -> bool:
         if self._ended:
             return False
-        sent = time.monotonic()
+        # A confirm waits for a majority of the voters, however long.
+        wait = None if op == "confirm" else CALL_DEADLINE + 2.0
         try:
-            _, answer = self._client._lease_op(self.name, "held")
+            _, answer = self._client._lease_op(self.name, op, wait)
         except ConnectionClosed:
-            self._lose()
+            self._ended = True
             return False
-        if isinstance(answer, dict) and "held" in answer:
-            self._update(sent, answer["held"])
-        else:
-            self._lose()
-        return time.monotonic() < self._deadline
+        return self._answer(answer)
 
     def held(self, refresh: bool = True) -> bool:
-        """Whether this client may act under the lease now.
+        """Whether this client still holds the lease, as the worker says.
 
-        False once its own deadline has passed, or once the worker said it no
-        longer holds the lease. With `refresh`, asks the worker first if the
-        last answer is older than `poll` seconds. Check it before every
-        action, and send :attr:`token` with the action.
+        With `refresh`, asks the worker, which counts as a sign of life;
+        without, answers from what the worker last said. Check it before
+        every action, and send :attr:`token` with the action.
         """
-        if self._ended:
-            return False
-        if refresh and time.monotonic() - self._asked >= self.poll:
-            try:
-                self.refresh()
-            except CallFailed:
-                pass
-        return time.monotonic() < self._deadline
+        if not refresh:
+            return not self._ended
+        return self._ask("held")
+
+    def confirm(self) -> bool:
+        """Asks the worker to have a majority of the voters confirm that
+        :attr:`token` is still their newest and this worker's; True once
+        they did, False if the lease was lost. It narrows, before an action
+        on a sink that cannot check tokens, the time in which a newer holder
+        may exist unknown to the worker; it cannot close it. It waits until
+        a majority answers."""
+        return self._ask("confirm")
 
     def release(self) -> bool:
-        """Stops acting and releases the lease, so that another contender need
-        not wait for it to expire. Returns False if this client no longer
-        held it."""
+        """Stops acting and releases the lease, so that another contender is
+        granted it at once. Returns False if this client no longer held it."""
         if self._ended:
             return False
-        self._lose()
+        self._ended = True
         _, answer = self._client._lease_op(self.name, "release")
         return answer == "done"
 
@@ -667,7 +641,7 @@ class Lease:
         Raises :class:`~noxerve.errors.NotHeld` if this client no longer held it."""
         if self._ended:
             raise NotHeld(f"this client no longer holds {self.name}")
-        self._lose()
+        self._ended = True
         _, answer = self._client._lease_op(self.name, {"handover": {"to": int(worker)}})
         if answer != "done":
             raise NotHeld(f"this client no longer held {self.name}")

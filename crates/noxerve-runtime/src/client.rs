@@ -392,11 +392,11 @@ impl Client {
     /// a Unix socket may ask; see [`crate::lend`] and protocol.md, section
     /// 9.5.1.
     ///
-    /// The answer to [`LocalLeaseOp::Acquire`] and [`LocalLeaseOp::Held`]
-    /// gives the time left before the worker's own deadline, read when the
-    /// worker answered. A client that acts under the lease takes its own
-    /// deadline as the time it sent the request, plus that time, minus a
-    /// margin of its own, on its monotonic clock.
+    /// [`LocalLeaseOp::Acquire`] waits until the worker holds the lease for
+    /// this client: to give up, drop the future and ask
+    /// [`LocalLeaseOp::Release`]. A client that holds the lease sends its
+    /// token with every effect, and asks [`LocalLeaseOp::Held`] or
+    /// [`LocalLeaseOp::Confirm`] often enough that the worker keeps it.
     pub async fn lease(
         &mut self,
         name: &str,
@@ -404,11 +404,9 @@ impl Client {
     ) -> Result<LocalLeaseAnswer, ClientError> {
         let id = self.next();
         let wait = match op {
-            LocalLeaseOp::Acquire { wait_ms } => {
-                Duration::from_millis(wait_ms).max(crate::mesh::CALL_DEADLINE)
-            }
-            _ => crate::mesh::CALL_DEADLINE,
-        } + Duration::from_secs(2);
+            LocalLeaseOp::Acquire => None,
+            _ => Some(crate::mesh::CALL_DEADLINE + Duration::from_secs(2)),
+        };
         let frame = Frame::LocalLease(LocalLease {
             id,
             name: name.to_string(),
@@ -425,6 +423,9 @@ impl Client {
                     return reply.result.map_err(ClientError::Failed);
                 }
             }
+        };
+        let Some(wait) = wait else {
+            return answer.await;
         };
         match tokio::time::timeout(wait, answer).await {
             Ok(answer) => answer,

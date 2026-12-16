@@ -2,7 +2,7 @@
 
 A service keeps shared data in **state objects** declared in its manifest. Each object's **kind** picks the weakest coordination that is correct for it, following the coordination ladder in [zero-center.md](zero-center.md). There is no owner or leader per object.
 
-Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where time matters (`lease`), the caller passes a reading of its monotonic clock into every call. The runtime library carries `map`, `register`, `lease` and `blob` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's and register replica's durable state and each worker's blobs; carrying `log` messages is planned.
+Code: [`crates/noxerve-replication`](../crates/noxerve-replication/src/lib.rs) (the replicas and operations of each kind), [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs) (the declarations). The `map`, `log`, `blob`, `register` and `lease` kinds are built as sans-IO state machines: each replica takes messages and returns messages, and opens no socket, starts no task and reads no clock. Where something must happen again (a `lease` candidate's attempts and confirm rounds), the caller ticks the state machine at its own pace, and every wait is a count of ticks. The runtime library carries `map`, `register`, `lease` and `blob` messages between the members of a group ([protocol.md, section 9.5](protocol.md#95-replicated-state)), and stores each lease voter's and register replica's durable state and each worker's blobs; carrying `log` messages is planned.
 
 ## Declaring state
 
@@ -29,7 +29,7 @@ In code, a worker opens the object by name (`store.open("visitors")` in the `sta
 | `log` | 2: coordination-free | each writer's log converges; every replica folds the logs in the same order | `n − 1` | built (replica state machine) |
 | `blob` | 2: coordination-free | immutable and addressed by content, so replicas only differ in what they hold | `n − 1` (one replica that holds it) | built (store state machine), run by the runtime library |
 | `register` | 3: leaderless quorum (compare-and-set: 4) | linearizable reads, writes and compare-and-sets | `⌊(n − 1) / 2⌋` | built (replica and operation state machines) |
-| `lease` | 3: leaderless quorum | at most one holder at a time, fenced by tokens | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
+| `lease` | 3: leaderless quorum | at most one holder per epoch; epochs grow, and fenced sinks take them in order | `⌊(n − 1) / 2⌋` voters | built (voter, candidate and sink-fence state machines), run by the runtime library |
 | epoch counter | 3: leaderless quorum (compare-and-set: 4) | a monotone counter; increments unique and ordered in real time | `⌊(n − 1) / 2⌋` | built (replica, operation and recovery state machines); a runtime primitive, used by the runtime library for each `register` key |
 | `counter` | 2: coordination-free | converges; increments never lost | `n − 1` | planned |
 | `set` | 2: coordination-free | converges (add and remove both kept correctly) | `n − 1` | planned |
@@ -429,19 +429,40 @@ sequenceDiagram
 
 Code: [`lease`](../crates/noxerve-replication/src/lease.rs).
 
-A `lease` lets at most one member act at a time. It is held by a majority of a fixed set of **voters**; the members that may hold it are **candidates**. There is no leader among the voters, and a candidate needs no other candidate's help.
+A `lease` names one member that acts for the group, and orders its tenures. It is held by a majority of a fixed set of **voters**; the members that may hold it are **candidates**. There is no leader among the voters, and a candidate needs no other candidate's help. No clock decides anything: a member's only notion of time is its own **round**, which paces its own loop and is never sent or compared.
 
-**Succession.** Candidates are ordered by placement (`succession`, a rendezvous ranking of the view). A candidate of rank `r` waits `r × step` before each attempt, so the preferred live candidate asks first and wins without a race. When an earlier candidate comes back while a later one holds the lease, the voters' refusals name the holder; the earlier candidate tells the holder it is back (`Back`), and the holder hands the lease over to it.
+**Authority is the epoch.** A grant carries a **fencing token**, a `Stamp` `(epoch, 0)`. A voter grants only a token newer than every token it has granted, and stores it before it answers, so the voters keep an epoch counter, and since two majorities share a voter:
 
-**Grant.** An attempt starts with a pre-vote: the candidate asks every voter whether it would grant now. A pre-vote changes nothing on a voter, so a candidate that cannot win disturbs nobody. With a majority of yes answers, the candidate asks for the grant under a new **fencing token**, a `Stamp` larger than every stamp it saw in the answers. A voter grants if it has no live promise to another member, no live reservation for another member, has not restarted within one lease period, and the candidate's state version is not behind its own; the token must be newer than any it has granted. A voter that grants promises the lease to the candidate for `lease`, counted on its own clock from when the request arrived.
+- epochs are unique and grow from tenure to tenure;
+- each epoch has at most one holder;
+- each fenced sink takes effects in epoch order, and never takes an older epoch after a newer one.
 
-**The holder stops first.** The holder's deadline is `lease − margin`, counted on its own monotonic clock from the *start* of the round that granted or last renewed the lease. Every voter of that round received the request after the round started, so its promise outlasts the holder's deadline, as long as clock rates do not drift apart too far: with rates within `±ρ` of real time, the condition is `ρ ≤ margin / (2 × lease − margin)` (`LeaseConfig::max_drift_ppm`). For a lease of 1 s and a margin of 50 ms, that is 2.56%. The holder renews in a new round every `renew_every`. The deadline alone keeps the lease safe: any majority shares a voter with the majority that granted the holder's last round, and that voter promises the lease to nobody else until after the holder's deadline. So a refusal can only make the holder stop sooner, and it does so in one case: a voter knows a newer state version than the holder's own, so the holder's state is behind. Every other refusal counts against the round, and a holder that no majority renews stops at its deadline. A refusal that carries a newer token is one of these: a rival's attempt that failed can leave its token at a voter outside the holder's majority, which then refuses every renewal while the majority keeps granting. A refusal as behind a version the holder has already reached answers an older copy of its request, sent before its version rose, and is ignored; the current copy is sent to that voter again. A voter that missed the grant, which a majority gave without it, takes the renewal as that grant, under the same checks; if it cannot grant (it is restarting, or still keeps an older promise), its refusal only counts against the round.
+These hold under any pace, pause, loss or clock step. Nothing here claims that two members never act at the same instant: a holder that pauses may act once more after a newer holder began, and only the sink's fence stops that effect. A lease without fenced sinks orders tenures; it does not exclude them in real time.
 
-**Voters stay honest.** A voter's newest granted token, its holder and the state version are durable: the runtime library stores them before replying. Its promises are not: a voter that restarts (a new boot id on its clock) refuses every new grant for one lease period, until every promise it might have made has expired. It still accepts renewals from the holder it last voted for, which promise nothing to anyone new.
+**Succession.** Candidates are ordered by placement (`succession`, a rendezvous ranking of the view). A candidate of rank `r` waits `r × step` of its own rounds before each attempt, so the preferred live candidate usually asks first and wins without a race. When an earlier candidate comes back while a later one holds the lease, the voters' refusals name the holder; the earlier candidate tells the holder it is back (`Back`), and the holder hands the lease over to it.
 
-**Planned handover.** The holder stops acting, then asks the voters to drop its lease and reserve it for a named successor. A voter that holds a reservation grants only to that successor, at once and without waiting for an expiry. Once a majority has reserved it, the former holder tells the successor to ask (`TakeOver`). There is no overlap, because the holder stopped before any voter could grant, and no gap, because the successor need not wait. Releasing without a successor works the same way.
+**Grant.** An attempt starts with a pre-vote: the candidate asks every voter whether it would grant now. A pre-vote changes nothing on a voter, so a candidate that cannot win disturbs nobody. With a majority of yes answers, the candidate asks for the grant under the next epoch: `(e + 1, 0)` for the newest epoch `e` in the answers. A voter grants if:
 
-**Fencing at the sink.** Effects outside the group carry the holder's token and an id derived from the request they answer. The receiver keeps a `SinkFence`: it takes each id at most once and refuses tokens older than the newest it has seen. A new holder redoes what the old one left unanswered, and nothing happens twice.
+- the token is newer than every token it has granted;
+- the candidate's state version is not behind its own;
+- no other member's lease is reserved with it;
+- the holder it last granted to has released, or its **lifetime** is over: the voter's membership declared that worker dead, or the voter has heard from a newer start of it (a newer incarnation). A worker that is only suspected is still alive.
+
+A voter that grants stores the new token, the holder and its incarnation before the reply leaves.
+
+**Holding.** The holder keeps the lease until it releases it or hands it over, or a newer epoch supersedes it, which a majority grants only once the holder's lifetime is over for them. No grant runs out. The holder learns that it is behind, and stops:
+
+- a **confirm** round, which asks the voters whether its token is still their newest and its own, gets refusals from a majority (`Superseded`), or a voter knows a newer state version (`Behind`);
+- it learns of a newer epoch from elsewhere (`observe`): the new holder's announcement, or a sink's refusal that names the newest token it took;
+- it learns that its own lifetime was suspected: it stops, and holds again only under a new grant, with a newer epoch.
+
+The holder runs a confirm round every `confirm_every` of its rounds. It also stops after `stop_after` of its rounds without a successful confirm. That rule is local and serves liveness only: a holder cut off from the voters stops acting on its own. A program that is about to act on a sink that cannot check tokens can ask for a confirm round at once: it narrows the time in which a newer holder may exist unknown to this one, and cannot close it.
+
+A voter that missed the grant, which a majority gave without it, takes a confirm with a newer token as that grant, under the same checks.
+
+**Planned handover.** The holder stops acting, then asks the voters to release its lease and reserve it for a named successor. A voter that holds a reservation grants only to that successor. Once a majority has reserved it, the former holder tells the successor to ask (`TakeOver`), and the successor is granted the next epoch at once. Releasing without a successor works the same way: the next contender is granted the next epoch at once.
+
+**Fencing at the sink.** Effects outside the group carry the holder's token and an id derived from the request they answer. The receiver keeps a `SinkFence`: it takes each id at most once and refuses tokens older than the newest it has seen. A new holder first raises the fence of every sink it will read or write (`raise`), then reads: whatever it reads then comes after every effect of an older epoch the sink will ever take. A new holder redoes what the old one left unanswered, and nothing happens twice. A refusal names the newest token, which the former holder passes to `observe`.
 
 ```mermaid
 sequenceDiagram
@@ -449,29 +470,48 @@ sequenceDiagram
     participant V as Voters (a majority)
     participant B as Candidate B (rank 1)
     A->>V: PreVote
-    V-->>A: would grant; newest token (1, 4)
-    Note over A: round starts at t0
-    A->>V: Grant (1, 5)
+    V-->>A: would grant; newest token (4, 0)
+    A->>V: Grant (5, 0)
     V-->>A: Granted
-    Note over A: holds until t0 + lease − margin
-    A->>V: Renew (1, 5), round starts at t1
+    Note over A: holds epoch 5
+    A->>V: Confirm (5, 0)
     V-->>A: Granted
-    Note over A: holds until t1 + lease − margin
     Note over A: stops acting
-    A->>V: Release (1, 5), successor B
+    A->>V: Release (5, 0), successor B
     V-->>A: Released (reserved for B)
     A->>B: TakeOver
-    B->>V: PreVote, then Grant (1, 6)
+    B->>V: PreVote, then Grant (6, 0)
     V-->>B: Granted
 ```
 
-**Failures.** A lease can be granted and renewed while a majority of voters is up and reachable: `f = ⌊(n − 1) / 2⌋`. Without a majority, the holder stops at its deadline and nobody else is granted the lease. A holder that crashes loses the lease when its voters' promises expire.
+When the holder fails instead, the voters' membership declares it dead, and the next candidate is granted the next epoch:
+
+```mermaid
+sequenceDiagram
+    participant A as Holder A
+    participant V as Voters (a majority)
+    participant B as Candidate B
+    participant S as Sink
+    Note over A: holds epoch 5, then pauses
+    B->>V: Grant (6, 0)
+    V-->>B: Refused: held by A
+    Note over V: membership declares A dead
+    B->>V: Grant (6, 0)
+    V-->>B: Granted
+    B->>S: raise (6, 0), then effects under (6, 0)
+    Note over A: resumes
+    A->>S: effect under (5, 0)
+    S-->>A: Stale: newest (6, 0)
+    Note over A: observes epoch 6, stops
+```
+
+**Failures.** A lease can be granted and confirmed while a majority of voters is up and reachable: `f = ⌊(n − 1) / 2⌋`. Without a majority, nobody is granted the lease, and a holder that cannot confirm stops after `stop_after` of its rounds. A holder that crashes loses the lease once the voters' membership declares it dead, or once it restarts: a new start is a new incarnation, and the voters that hear from it know the old lifetime is over.
 
 ### Running a lease between workers
 
 Code: [`lease`](../crates/noxerve-runtime/src/lease.rs) in the runtime library.
 
-A program declares a lease with `Worker::builder(..).lease(name)`, or `lease_with(name, options)` to set the lease length, the margin, the step and the number of voters, and opens it with `worker.lease(name)`. Every worker of the service declares it with the same options. Each worker runs a voter, and a candidate while it contends. The runtime library carries their messages as `lease` frames ([protocol.md, section 9.5](protocol.md#95-replicated-state)) and drives their timers from a monotonic clock; every start of a worker has a new incarnation, which is the boot id of its clock readings.
+A program declares a lease with `Worker::builder(..).lease(name)`, or `lease_with(name, options)` to set the pace of the worker's rounds, the counts of rounds (`step`, `confirm_every`, `stop_after`) and the number of voters, and opens it with `worker.lease(name)`. The options pace this worker only: workers may run with different paces and counts. Each worker runs a voter, and a candidate while it contends. The runtime library carries their messages as `lease` frames ([protocol.md, section 9.5](protocol.md#95-replicated-state)), ticks the candidate once a round, and feeds the voter membership's verdicts: a worker that joined or recovered is alive, a suspected one is alive, one that died or left is dead, and a worker that membership does not know once the worker has settled is dead. A voter learns a worker's lifetime from the incarnation in its `hello`.
 
 ```rust
 let worker = Worker::builder("org.example.jobs")
@@ -490,15 +530,17 @@ while let Some(token) = lease.held() {
 
 | The program calls | Does |
 |---|---|
-| `acquire()` | contends until this worker holds the lease and returns its token, or fails after a wait; the worker stays a contender, and asks again if it loses the lease, until it releases or hands it over |
+| `acquire()` | contends until this worker holds the lease and returns its token; the worker stays a contender, and asks again if it loses the lease, until it releases or hands it over |
 | `try_acquire()` | makes one attempt at once: the token, or the voters' most telling refusal |
-| `held()` | the token while this worker holds the lease; `None` once the holder's own deadline has passed |
-| `watch()` | a stream of `Held(token)`, `Lost(token)` and `Holder(worker, token)` |
-| `holder()` | the holder this worker knows of: itself, or the last worker that said it holds the lease, for one lease period |
-| `release()` | stops contending, stops acting and drops the lease, so the next contender need not wait for it to expire |
+| `held()` | the token while this worker holds the lease, as far as it knows |
+| `confirm()` | asks a majority of the voters now whether the token is still theirs; the token once they answer yes |
+| `observe(token)` | takes in a token learned elsewhere, such as the newest one a sink names when it refuses an effect; a newer one makes this worker stop |
+| `watch()` | a stream of `Held(token)`, `Confirmed(token)`, `Lost(token, reason)` and `Holder(worker, token)` |
+| `holder()` | the holder this worker knows of: itself, or the worker that last announced the newest epoch, until it announces that it stopped |
+| `release()` | stops contending, stops acting and releases the lease; the next contender is granted the next epoch at once |
 | `handover(worker)` | stops acting and reserves the lease for `worker`, which takes it at once and contends from then on |
 
-`SinkFence` is exported next to them, for the programs that receive a holder's effects.
+`Lost` says why: `Superseded` (a newer epoch), `Behind` (a newer state version), `Suspected` (this worker's lifetime was suspected; it asks again), `Unconfirmed` (no confirm for `stop_after` rounds), `Released`, `HandedOver`, or `Stopped` (the worker stops). `SinkFence` is exported next to them, for the programs that receive a holder's effects. The holder announces its epoch to every other member in a `holder` frame; a receiver that holds an older epoch stops.
 
 **Ranks.** A candidate's rank is its position in `succession` over the live view, keyed by the lease's name. When the view changes, an idle candidate takes its new rank.
 
@@ -510,9 +552,9 @@ while let Some(token) = lease.held() {
 
 A voter that fails or leaves still counts: the lease stays available while a majority of the pinned voters is up. The set is chosen safely when the workers that choose it at the same time see the same view; set `k` in the options so that it is chosen only once the group has formed.
 
-**Durable state.** With a data directory (`Worker::builder(..).data_dir(path)`), a voter keeps its `VoterDurable` (the newest token it voted for, its holder and the state version) and its pinned set in `leases/<name in hex>`. It writes a change to a temporary file, syncs it, renames it over the old file and syncs the directory, before its reply leaves. A worker that starts with stored state refuses every grant for one lease period, because it no longer knows what it promised; it still accepts renewals from the holder it last voted for. The state belongs to the worker id, so the data directory goes with the worker's peer key.
+**Durable state.** With a data directory (`Worker::builder(..).data_dir(path)`), a voter keeps its `VoterDurable` (the newest token it granted, its holder and the holder's incarnation, whether it was released, a reservation, and the state version) and its pinned set in `leases/<name in hex>`. A voter decides without changing anything, writes the new state to a temporary file, syncs it, renames it over the old file and syncs the directory, and only then takes the new state in memory and sends its reply. A write that fails changes nothing and sends nothing. The write runs off the worker's async threads and holds no lock that other work waits on; a voter's decisions on one lease are taken one at a time, so the next waits for the write before it. A worker that starts with stored state votes at once: it promised nothing for a time. A stored state that does not say whether its holder released is read as released, and its newest token may carry a sequence; the next grant takes the next epoch either way. The state belongs to the worker id, so the data directory goes with the worker's peer key.
 
-A worker without a data directory does not vote: it answers every request as a voter that is restarting. A voter that started without its state and waited one lease period would keep mutual exclusion, since promises are never stored anyway. But it would have forgotten the newest token it granted, and after such restarts a majority could grant a token older than one granted before, which a sink fence then refuses. Fencing tokens must only grow, so a voter needs its stored state.
+A worker without a data directory does not vote: it answers every request with `recovering`. It would have forgotten the newest token it granted, and after such restarts a majority could grant an epoch granted before, to a second holder. Epochs must be unique, so a voter needs its stored state.
 
 ## Messages (provisional)
 
@@ -567,7 +609,7 @@ Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering 
 |---|---|---|
 | `PreVote` | round, state version | `PreVote`: would grant, or why not; the newest token granted |
 | `Grant` | round, new token, state version | `Granted`, or `Refused` with a reason and the newest token |
-| `Renew` | round, token, state version | `Granted`, or `Refused` |
+| `Confirm` | round, token, state version | `Granted`, or `Refused` |
 | `Release` | round, token, successor if any | `Released`, or `Refused` |
 
 | Peer message | Carries | Effect |
@@ -575,7 +617,7 @@ Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering 
 | `Back` | rank, state version | the holder hands the lease over if the sender ranks earlier and is not behind |
 | `TakeOver` | the former holder's token | the successor asks for the lease at once |
 
-A round is the candidate's incarnation and a counter that candidates of one start number on, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Restarting`, `Behind`, `Held`, `Reserved`, `Stale` and `Superseded`.
+A round is the candidate's incarnation and a counter that candidates of one start number on, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Recovering`, `Behind`, `Held`, `Reserved`, `Stale` and `Superseded`.
 
 ## Building blocks
 
@@ -592,7 +634,7 @@ replica.apply(writer, Stamp { epoch: 2, sequence: 0 }, value)?;   // accepted
 replica.apply(other, Stamp { epoch: 1, sequence: 50 }, v)?;       // Err(Stale): fenced
 ```
 
-For a lease, the whole stamp is the fencing token: its epoch is the epoch of the view the grant was made in, and its sequence grows with every grant, as with register tags. `freshest` picks the value with the highest stamp from a set of replies; between equal stamps the larger writer wins, so the choice never depends on the order the replies came in.
+For a lease, the whole stamp is the fencing token: `(epoch, 0)`, with a newer epoch for every grant. `freshest` picks the value with the highest stamp from a set of replies; between equal stamps the larger writer wins, so the choice never depends on the order the replies came in.
 
 ### `Quorum`: sizes that overlap
 
@@ -610,8 +652,9 @@ Three rules are enforced: writes need a majority (`2w > n`), reads overlap write
 
 - **`map`:** property tests (proptest) check that merge is commutative, associative and idempotent; that the incremental digest equals one computed from scratch; that the delta for a peer's digest brings that peer up to the merged state; and that replicas converge after any mix of lost, duplicated and reordered deltas followed by anti-entropy.
 - **`log`:** unit tests for appends, gaps and pulls, and anti-entropy; a property test (proptest) runs 2 to 4 replicas through random appends and random deliveries, with messages reordered, lost and duplicated, then anti-entropy, and checks that every replica holds every entry and folds the same sorted sequence, keeping each writer's order. Replicas with the same digest must fold the same sequence at any point, not only at the end.
-- **`lease`:** unit tests for every rule above. A property test sends a voter random pre-votes, grants, renewals and releases, with restarts and waits in between, and checks that it never promises the lease to a member while its promise to another is live, never lowers its token or version, and changes nothing on a pre-vote. A deterministic simulation runs 3 or 5 voters and 2 or 4 candidates for 120 simulated seconds per run (60 seeded runs) with a lease of 1 s and a margin of 50 ms: 10% message loss, 3% duplication, per-link delays of 0.2 to 5 ms or, on 30% of links, 20 to 150 ms, 3% of messages delayed up to 400 ms, members and links cut off for 0.3 to 3 s, crashes about every 15 s per member with 1 ms to 3 s of downtime, clock rates within ±2% of real time that change at every restart, and holders that hand over or release at random. The checker works in real time, which no member can read: no two tenures may overlap, tokens must grow from tenure to tenure, and every moment a candidate says it holds the lease must fall in its tenure. The same simulation with a margin too small for the drift (0.5% against ±8%) finds overlaps. The lease is also model checked, and runs with `register` on a seeded simulation bus that requires progress once a majority heals (see [foundations.md](foundations.md#how-the-laws-are-tested)).
-- **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; an attempt the voters refuse while the holder keeps the lease succeeds as soon as the holder releases it, without waiting for an expiry; a handover gives the lease to the named worker, which was not contending; a holder whose worker stops is replaced once the voters' promises run out. Workers restarted with their data directories keep their pinned set, refuse grants for one lease period, then grant a token newer than any before; workers without one refuse as restarting. `examples/lease` runs three processes, kills the holder, and checks from the times they print that a new holder appears within the lease plus 3 s, under a larger token, with no overlap.
+- **`lease`:** unit tests for every rule above, driven by rounds alone: a candidate waits its rank in rounds, a holder keeps the lease until it lets go or is declared dead, a holder cut off from the voters stops after its rounds, a voter grants another candidate only after a release, a death or a new lifetime, a vote changes nothing until it is stored, any stored token, whatever its sequence, yields the next epoch, a voter that missed the grant takes the confirm as the grant, and a holder ignores a refusal of its own older confirm. A property test sends a voter random pre-votes, grants, confirms, releases and verdicts, with restarts in between, and checks that it never grants one token twice, never lowers its token or version, changes nothing on a pre-vote or before it stores, and grants over a holder that has not let go only once that holder's lifetime is over or the lease is reserved for the asker. The lease is also model checked, and runs with `register` on a seeded simulation bus with adversarial pacing that requires progress once a majority heals (see [foundations.md](foundations.md#how-the-laws-are-tested)).
+- **Lease voters' stored state:** a voter whose write fails changes nothing and answers nothing; a slow write holds its answer and the voter's next decision, but no async thread; a voter without storage answers `recovering`; a stored state that does not say whether its holder released is read as released.
+- **`lease` between workers:** in one process, groups of 3 and 5 workers contend while a recorder polls every worker's `held()` in turn and checks that the tokens it sees never go down and that each token belongs to one worker; the first-ranked worker ends with the lease; an attempt the voters refuse while the holder keeps the lease is granted the next epoch as soon as the holder releases it; a handover gives the lease to the named worker, which was not contending; a holder whose worker stops is replaced once membership declares it gone; a holder that observes a newer epoch stops. Workers restarted with their data directories keep their pinned set and grant at once, a newer epoch than any before; workers without one answer `recovering`. No test bounds how long anything takes. `examples/lease` runs three processes, kills the holder, and checks from what they print that a new holder appears under a newer epoch, that each epoch has one holder, and that each process holds ever newer epochs.
 - **Laws:** `tests/laws.rs` holds one property test per law of the runtime primitives in this crate, named after the law: `map`, `log` and `blob` merges are associative, commutative and idempotent, with the empty state as identity, merge as the least upper bound, inflationary updates, and deltas bounded by the full state; for `map` and `log`, the optimal delta brings its base up to the join, is minimal, and is empty between equal states, merge returns exactly the entries that inflated the state so that a duplicate delivery returns nothing, a `map` delta needs no base, and a `log` entry is folded only on its base; the map's digest is a homomorphism to XOR; stamps and tags are a strict total order consistent with epochs, Lamport clocks grow strictly, `map` tags are unique per writer and incarnation and causally later writes win, and `freshest` is invariant under permutation; the epoch counter's six laws hold over seeded runs with loss, duplication, restarts that keep or lose state, and partitions; every two quorums intersect (exhaustively up to 9 replicas), and accepted quorums can be gathered; the sink fence takes each effect id at most once, refuses stale tokens and is idempotent under duplicate delivery, and so are repeated stamped writes and register stores. Placement and fan-out laws are in `noxerve-placement`'s `tests/laws.rs`.
 - **`register`:** a deterministic simulated network runs 3 or 5 replicas and 3 to 5 concurrent clients doing reads, writes and compare-and-sets, with random delays, 15% message loss, duplicated messages, `⌊(n − 1) / 2⌋` replicas crashing at random times, and clients moving to newer epochs. Every run must complete every operation, and every history must pass a linearizability checker for registers with compare-and-set (a Wing and Gong search), where an operation that failed may or may not have taken effect. With a majority down, no operation completes. `spec/vectors/register.json` fixes a replica's answers.
 - **Epoch counter:** a Stateright model in `noxerve-check` runs three replicas and two clients, exploring every order of the requests of small runs and longer ones by random walks, with lost requests and replies, duplicates, restarts, and a replica that loses its state and recovers, and checks the counter's laws on every history; it finds both planted bugs, an answer lost in a recovery that still counts and a replica that answers from nothing. The simulation bus runs counters next to leases and registers. `spec/vectors/epoch.json` fixes a replica's answers.

@@ -23,7 +23,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Zero center.** No member, process or address is special: there is no master, coordinator, registry, leader or name service. Any member can start a group and any member can admit others. A worker joins through the addresses it is given, so it is given several.
 
-**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, and a worker's starts are told apart by its incarnation, not by a clock. Leases, membership and blob collection still read local timers; moving them to counters is under way ([roadmap](roadmap.md)).
+**Zero time.** Physical time never decides correctness. Order, uniqueness and authority come from counters: epochs, tokens, versions and incarnations. A member's clock only paces its own loop and is never compared with another member's. `map` and `log` entries are ordered by Lamport counters, a register's fencing epoch comes from an epoch counter that every worker shares, a lease's authority is its epoch, held until a newer epoch supersedes it, and a worker's starts are told apart by its incarnation, not by a clock. Membership and blob collection still read local timers; moving them to counters is under way ([roadmap](roadmap.md)).
 
 **No planned downtime.** Installing, updating, restarting and scaling a service never stop it from serving. Unplanned failures are survived up to the limits in [updates.md](updates.md#the-goal): coordination-free state needs one live worker, quorum state a majority.
 
@@ -42,7 +42,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Client.** A program that calls the workers of a service without being one of them. It connects to any worker over a link, presents a credential, makes calls, and holds the callables and sessions it gets back. A shell is a client; so is a worker of one service when it calls another service (planned). The client side is part of the runtime library.
 
-**Local client.** A client on the same node as the worker it talks to, connected over the worker's Unix socket. The worker learns who it is from the operating system, never from what it sends: its user, group and process id, which the program's admission decision sees. A local client can hold a lease through the worker, which lends it for as long as the client's connection is open and the client keeps asking. NoXerve's Python client library (`clients/python`) is one. See [protocol.md](protocol.md#97-admission-and-joining).
+**Local client.** A client on the same node as the worker it talks to, connected over the worker's Unix socket. The worker learns who it is from the operating system, never from what it sends: its user, group and process id, which the program's admission decision sees. A local client can hold a lease through the worker, which lends it for as long as the client's connection is open and the client keeps asking, counted in the worker's rounds. NoXerve's Python client library (`clients/python`) is one. See [protocol.md](protocol.md#97-admission-and-joining).
 
 **Service manager.** A service built on NoXerve, not part of it, that installs, places, starts, stops and updates other services on a set of nodes. It usually has a per-node daemon, started by the operating system (systemd, launchd), which embeds the runtime library, joins the manager's own group and hosts the workers it places; and a command for people, which is a client. NoXerve's own is NoxSystem: the daemon `noxsysd` and the command `noxsys`. NoXerve depends on no particular service manager.
 
@@ -118,7 +118,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Epoch counter.** A counter kept by a quorum of replicas, whose values are epochs (number, maker, incarnation): it can be read, incremented and advanced by compare-and-set, increments are unique and ordered in real time, and a replica that lost its state recovers before it answers. Each `register` key has one, and its number fences the key's operations. A runtime primitive, [R10](foundations.md#r10-epoch-counter).
 
-**Fencing token.** A stamp carried by every lease and lock, larger for every grant. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
+**Fencing token.** A stamp carried by every lease and lock, larger for every grant; a lease's token is `(epoch, 0)`. A resource refuses a request with an older token than one it has seen. In code, a `Stamp`. See [zero-center.md](zero-center.md#rules-that-follow).
 
 ## Permissions
 

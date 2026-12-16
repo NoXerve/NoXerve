@@ -780,7 +780,8 @@ impl WorkerBuilder {
     }
 
     /// Declares the lease `name`. Every worker of the service must declare
-    /// it with the same options.
+    /// it; the options count this worker's own rounds, and may differ from
+    /// worker to worker.
     pub fn lease_with(mut self, name: impl Into<String>, options: LeaseOptions) -> Self {
         self.leases.insert(name.into(), options);
         self
@@ -1053,7 +1054,7 @@ impl WorkerBuilder {
                 self.data_dir.as_deref(),
                 listed.clone(),
             )?;
-            leases.insert(name, Arc::new(rt));
+            leases.insert(name, rt);
         }
 
         let mut blobs = BTreeMap::new();

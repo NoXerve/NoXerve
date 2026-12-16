@@ -1,6 +1,6 @@
-//! Checks `hello` frames, `map` entries and digests, and `register` and
-//! `epoch` frames against `spec/vectors/state.json` (see
-//! `spec/vectors/README.md`).
+//! Checks `hello` frames, `map` entries and digests, `register` and `epoch`
+//! frames, and lease frames, between workers and lent to local clients,
+//! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
 //! writes the file again from the current code.
@@ -10,8 +10,10 @@ use std::path::PathBuf;
 
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, MapEntry, Recovered,
-    RegisterId, RegisterReply, RegisterRequest, RegisterTag, StateFrame, StateMessage,
+    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, LeaseFrame,
+    LeaseMessage, LeasePeer, LeaseRefusal, LeaseReply, LeaseRequest, LeaseRound, LeaseToken,
+    LocalLease, LocalLeaseAnswer, LocalLeaseOp, LocalLeaseReply, MapEntry, Recovered, RegisterId,
+    RegisterReply, RegisterRequest, RegisterTag, StateFrame, StateMessage,
 };
 use serde_json::{Value as Json, json};
 
@@ -42,6 +44,32 @@ const ID: RegisterId = RegisterId {
     op: 3,
     attempt: 1,
 };
+
+fn lease(message: LeaseMessage) -> Frame {
+    Frame::Lease(LeaseFrame {
+        name: "leader".to_string(),
+        message,
+    })
+}
+
+/// A lease request from a candidate that uses the voters 10, 20 and 30.
+fn ask(request: LeaseRequest) -> Frame {
+    lease(LeaseMessage::Request {
+        voters: vec![10, 20, 30],
+        request,
+    })
+}
+
+/// A candidate's round: its incarnation and the round's number in it.
+const ROUND: LeaseRound = LeaseRound {
+    incarnation: 7,
+    seq: 3,
+};
+
+/// A grant's token: an epoch, and sequence 0.
+fn grant(epoch: u64) -> LeaseToken {
+    LeaseToken { epoch, sequence: 0 }
+}
 
 fn epoch(number: u64, maker: u64, incarnation: u64) -> EpochValue {
     EpochValue {
@@ -188,6 +216,100 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 },
             ),
         ),
+        (
+            "lease pre-vote",
+            ask(LeaseRequest::PreVote {
+                round: ROUND,
+                version: 2,
+            }),
+        ),
+        (
+            "lease grant under the next epoch",
+            ask(LeaseRequest::Grant {
+                round: ROUND,
+                token: grant(5),
+                version: 2,
+            }),
+        ),
+        (
+            "lease confirm",
+            ask(LeaseRequest::Confirm {
+                round: ROUND,
+                token: grant(5),
+                version: 2,
+            }),
+        ),
+        (
+            "lease release handing over to a successor",
+            ask(LeaseRequest::Release {
+                round: ROUND,
+                token: grant(5),
+                successor: Some(20),
+            }),
+        ),
+        (
+            "lease reply granted",
+            lease(LeaseMessage::Reply(LeaseReply::Granted {
+                round: ROUND,
+                token: grant(5),
+            })),
+        ),
+        (
+            "lease reply refused: recovering",
+            lease(LeaseMessage::Reply(LeaseReply::Refused {
+                round: ROUND,
+                refusal: LeaseRefusal::Recovering,
+                highest: LeaseToken::default(),
+            })),
+        ),
+        (
+            "lease reply refused: held by a holder whose lifetime is not over",
+            lease(LeaseMessage::Reply(LeaseReply::Refused {
+                round: ROUND,
+                refusal: LeaseRefusal::Held { holder: 10 },
+                highest: grant(5),
+            })),
+        ),
+        (
+            "lease reply refused: superseded",
+            lease(LeaseMessage::Reply(LeaseReply::Refused {
+                round: ROUND,
+                refusal: LeaseRefusal::Superseded,
+                highest: grant(6),
+            })),
+        ),
+        (
+            "lease holder with its epoch",
+            lease(LeaseMessage::Holder {
+                token: grant(5),
+                holding: true,
+            }),
+        ),
+        (
+            "lease peer back",
+            lease(LeaseMessage::Peer {
+                voters: vec![10, 20, 30],
+                message: LeasePeer::Back {
+                    rank: 1,
+                    version: 2,
+                },
+            }),
+        ),
+        (
+            "local-lease confirm",
+            Frame::LocalLease(LocalLease {
+                id: 4,
+                name: "leader".to_string(),
+                op: LocalLeaseOp::Confirm,
+            }),
+        ),
+        (
+            "local-lease-reply held",
+            Frame::LocalLeaseReply(LocalLeaseReply {
+                id: 4,
+                result: Ok(LocalLeaseAnswer::Held { token: grant(5) }),
+            }),
+        ),
     ]
 }
 
@@ -220,7 +342,7 @@ fn digest() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers (docs/protocol.md, sections 2.5, 9.1 and 9.5). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and lease frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.5 and 9.5.1). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))

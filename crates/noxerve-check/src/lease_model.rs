@@ -3,56 +3,67 @@
 //!
 //! # What is modelled
 //!
-//! - **Actors.** Each voter and candidate is the real state machine plus its
-//!   clock. A voter answers requests through [`answer`]; a candidate takes
-//!   replies, peer messages and timer calls. The holder's effects go to a
-//!   real [`SinkFence`].
-//! - **True time.** A global time in ticks, advanced by the `Tick` action.
-//!   No member reads it. Each member's clock reads `rate × time` local units,
-//!   with its own constant rate: [`Clocks`] lists the rate assignments
-//!   explored. The unit is chosen so that readings are exact integers.
-//! - **Network.** Within a tick, the messages in flight are handled one at a
-//!   time in a fixed order. Each one, when its turn comes, is delivered, or
-//!   postponed to a later tick, or lost, or delivered with a copy left in
+//! - **Actors.** Each voter and candidate is the real state machine. A
+//!   voter answers requests through [`answer`]; a candidate takes replies,
+//!   peer messages and its own rounds. The holder's effects go to a real
+//!   [`SinkFence`].
+//! - **Rounds.** The model advances in rounds. In each round, the messages
+//!   in flight are handled one at a time in a fixed order, then every
+//!   candidate takes one round ([`LeaseCandidate::tick`]), in order. No
+//!   member sees the model's round count; a candidate counts only its own.
+//! - **Network.** Each message, when its turn comes, is delivered, or
+//!   postponed to a later round, or lost, or delivered with a copy left in
 //!   flight. Postponing delays and so reorders messages.
-//! - **Timers.** A due timer of a candidate fires, or stalls until the next
-//!   tick (a process pause, or a late timer).
-//! - **Crashes.** Between ticks, a voter can crash, keeping only its
-//!   [`VoterDurable`], and come back through [`LeaseVoter::recover`] at a
-//!   new boot; a candidate can crash and start again at a new boot.
-//! - **Faults.** Every loss, postponement, duplicate, stall and crash
-//!   counts against one budget, [`LeaseModel::faults`]: the model explores
-//!   every placement of up to that many faults, of any kind, at any point
-//!   (at most one of them a crash). Without faults, a run has one schedule.
-//! - **Calm.** Faults are allowed until some tick, at the latest
-//!   [`LeaseModel::calm_by`]; the `Calm` action ends them. From then on
-//!   nothing is lost, postponed, duplicated, stalled or crashed, crashed
-//!   voters are back, and every message is delivered within its tick.
+//! - **Pace.** A candidate's round stalls: it skips it, so that candidates
+//!   run at different paces, and messages take any number of a member's
+//!   rounds to arrive.
+//! - **Membership.** A voter learns a candidate's current incarnation from
+//!   every message it gets from it, as from the link's handshake. Wrong
+//!   verdicts are faults: a voter told that a live holder of record is dead
+//!   (an accusation), and a holder told that it is suspected.
+//! - **Crashes.** Between rounds, a voter can crash, keeping only its
+//!   [`VoterDurable`], and come back through [`LeaseVoter::from_durable`]; a
+//!   candidate can crash and start again at once in a new incarnation.
+//! - **Faults.** Every loss, postponement, duplicate, stall, wrong verdict
+//!   and crash counts against one budget, [`LeaseModel::faults`]: the model
+//!   explores every placement of up to that many faults, of any kind, at
+//!   any point (at most one of them a crash). Without faults, a run has one
+//!   schedule.
+//! - **Calm.** Faults are allowed until some round, at the latest
+//!   [`LeaseModel::calm_by`]; the `Calm` action ends them. Crashed voters
+//!   come back, every voter learns the truth about every candidate (alive,
+//!   in its current incarnation), and from then on nothing is lost,
+//!   postponed, duplicated, stalled, crashed or wrongly judged: every
+//!   message is handled within its round.
 //!
-//! A holder sends one effect to the sink, between ticks, early in each
+//! A holder sends one effect to the sink, between rounds, early in each
 //! tenure.
 //!
 //! # Properties
 //!
-//! - always: at most one candidate holds the lease at any true instant;
-//! - always: each tenure's token is newer than every earlier tenure's;
+//! - always: each epoch is acquired by one candidate at most;
+//! - always: a tenure's epoch is newer than that of every tenure that began
+//!   before its holder started the attempt;
 //! - always: the sink never takes a token older than one it took before;
 //! - leads to: once calm, some candidate holds the lease;
-//! - leads to: once calm, a holder keeps the lease to the end of the run
-//!   unless it gives it up: no holder stops on a voter's refusal, and none
-//!   that acquired or renewed while calm stops as expired;
+//! - leads to: once calm, no holder is superseded unless a voter declared
+//!   it dead before calm and its epoch was granted before calm too, and
+//!   none that acquired or confirmed while calm stops for want of a
+//!   confirm;
 //! - sometimes: a second tenure begins (the model is not vacuous).
 //!
-//! A holder can only stop at a tick or on a message, and every tenure
-//! starts on a message, so checking every state checks every true instant.
+//! Nothing here asks that two candidates never hold at once: a holder that
+//! has not yet learned of a newer epoch still holds in its own eyes, and
+//! the sink's fence is what stops its effects.
 
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::lease::{
-    BootId, Instant, LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter,
-    Output, PeerMessage, SinkFence, StopReason, VoterDurable,
+    LeaseCandidate, LeaseConfig, LeaseEvent, LeaseReply, LeaseRequest, LeaseVoter, Output,
+    PeerMessage, SinkFence, StopReason, Verdict, VoterDurable,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -61,12 +72,10 @@ use crate::{Mutant, answer};
 /// The member that takes the holders' effects.
 pub const SINK: WorkerId = 0;
 
-/// Local clock units per tick at the nominal rate.
-pub const PER_TICK: u64 = 10;
-
-/// Ticks enough to acquire the lease from any state once calm: a stale
-/// promise runs out (a lease), then a retry, a pre-vote and a grant.
-const ACQUIRE: u64 = 7;
+/// Rounds enough to acquire the lease from any state once calm: a release
+/// under way runs out, the wait after it, and an attempt that a stray grant
+/// holds up, with the wait after that.
+const ACQUIRE: u64 = 10;
 
 /// A message in flight.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -93,7 +102,7 @@ pub struct Envelope {
 }
 
 /// The messages in flight: a set in one fixed order (by a hash that is the
-/// same in every run), each marked if postponed to the next tick.
+/// same in every run), each marked if postponed to the next round.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Net(Vec<(u64, Envelope, bool)>);
 
@@ -135,7 +144,7 @@ impl Net {
         }
     }
 
-    /// The next message to handle in this tick.
+    /// The next message to handle in this round.
     fn next(&self) -> Option<&Envelope> {
         self.0
             .iter()
@@ -143,21 +152,11 @@ impl Net {
             .map(|(_, e, _)| e)
     }
 
-    fn new_tick(&mut self) {
+    fn new_round(&mut self) {
         for entry in &mut self.0 {
             entry.2 = false;
         }
     }
-}
-
-/// Clock rates, in local units per tick, of the voters and candidates, in
-/// the order of [`LeaseModel::voters`] and [`LeaseModel::candidates`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Clocks {
-    /// One rate per voter.
-    pub voters: Vec<u64>,
-    /// One rate per candidate.
-    pub candidates: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -166,103 +165,108 @@ enum Voter {
     Down(VoterDurable),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct VoterNode {
-    boot: BootId,
-    rate: u64,
-    voter: Voter,
+impl Voter {
+    fn durable(&self) -> VoterDurable {
+        match self {
+            Self::Up(v) => v.durable(),
+            Self::Down(d) => *d,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CandidateNode {
-    boot: BootId,
-    rate: u64,
+    incarnation: u64,
     candidate: LeaseCandidate,
-    /// Its timer stalls until the next tick.
-    stalled: bool,
-    /// Acquired or renewed the lease while calm, and has not stopped since.
+    /// It has taken (or skipped) its round in this model round.
+    ticked: bool,
+    /// Acquired or confirmed the lease while calm, and has not stopped
+    /// since.
     fresh: bool,
+    /// A voter declared it dead, before calm. A verdict names a worker,
+    /// not one of its lifetimes, so it outlives a crash; calm corrects it.
+    accused: bool,
     /// The token it last sent an effect under.
     acted: Option<Stamp>,
-}
-
-impl CandidateNode {
-    fn now(&self, time: u64) -> Instant {
-        Instant::new(self.boot, self.rate * time)
-    }
-
-    fn holding(&self, time: u64) -> Option<Stamp> {
-        self.candidate.holding(self.now(time))
-    }
-
-    fn due(&self, time: u64) -> bool {
-        !self.stalled && self.candidate.next_wake().at <= self.rate * time
-    }
+    /// An attempt is under way, and the newest epoch acquired by anyone
+    /// when it started.
+    attempting: bool,
+    floor: Option<Stamp>,
 }
 
 /// A state of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct World {
-    /// True time, in ticks.
-    pub time: u64,
+    /// Rounds so far.
+    pub round: u64,
     /// Faults have ended.
     pub calm: bool,
-    voters: Vec<VoterNode>,
+    voters: Vec<Voter>,
     candidates: Vec<CandidateNode>,
     net: Net,
     sink: SinkFence<Stamp>,
     faults: u8,
     crashed: bool,
-    /// The newest token of any tenure so far.
+    /// The epochs acquired so far.
+    pub epochs: BTreeSet<Stamp>,
+    /// The newest epoch of any tenure so far.
     pub newest: Option<Stamp>,
-    /// A tenure began under a token not newer than an earlier tenure's.
+    /// Two tenures began under one epoch.
+    pub shared: bool,
+    /// A tenure began under an epoch not newer than one acquired before its
+    /// attempt started.
     pub regressed: bool,
     /// The sink took a token older than one it took before.
     pub sink_regressed: bool,
-    /// While calm, a holder lost the lease without giving it up.
+    /// While calm, a holder lost the lease without giving it up or being
+    /// declared dead.
     pub lost: bool,
+    /// The newest token any voter had granted when calm began: a newer one
+    /// was granted while calm.
+    pub calm_from: Option<Stamp>,
 }
 
 /// One step of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
-    /// True time advances by one tick.
-    Tick,
-    /// True time advances by one tick, and faults end.
+    /// The next round begins.
+    Round,
+    /// The next round begins, and faults end.
     Calm,
     /// The next message is delivered.
     Deliver(Envelope),
-    /// The next message waits for a later tick.
+    /// The next message waits for a later round.
     Postpone(Envelope),
     /// The next message is delivered, and a copy stays in flight.
     Duplicate(Envelope),
     /// The next message is lost.
     Lose(Envelope),
-    /// A candidate's due timer fires.
-    Timer(WorkerId),
-    /// A candidate's due timer waits for the next tick.
+    /// A candidate takes its round.
+    Tick(WorkerId),
+    /// A candidate skips its round.
     Stall(WorkerId),
     /// The holder sends an effect to the sink.
     Act(WorkerId),
+    /// A voter is told that a candidate it names as holder is dead.
+    Accuse(WorkerId, WorkerId),
+    /// A holder is told that membership suspects it.
+    Suspect(WorkerId),
     /// A member crashes. A candidate starts again at once.
     Crash(WorkerId),
     /// A crashed voter starts again.
     Restart(WorkerId),
 }
 
-/// The lease model: the configuration, the clocks explored, the bounds and
-/// the fault budgets.
+/// The lease model: the configuration, the bounds and the fault budget.
 #[derive(Clone, Debug)]
 pub struct LeaseModel {
-    /// The lease's voters and timing, in local units.
+    /// The lease's voters and round counts.
     pub config: LeaseConfig,
     /// The candidates, best rank first.
     pub candidates: Vec<WorkerId>,
-    /// The clock-rate assignments explored, one initial state each.
-    pub clocks: Vec<Clocks>,
-    /// Faults end at this tick at the latest.
+    /// Faults end at this round at the latest.
     pub calm_by: u64,
-    /// The run ends at this tick.
+    /// The run ends at this round.
     pub horizon: u64,
     /// Faults of any kind per run.
     pub faults: u8,
@@ -274,48 +278,26 @@ pub struct LeaseModel {
 }
 
 impl LeaseModel {
-    /// Three voters and two candidates; a lease of four ticks of which the
-    /// holder uses three, renewed every two; faults during the first
-    /// `calm_by` ticks, at most `faults` of them; a run of `calm_by + 12`
-    /// ticks. Clocks run at the nominal rate or `rho` local
-    /// units per tick off it (`±10%` for `rho = 1`), in the assignments most
-    /// likely to break the lease: the voters' fast and one candidate's slow.
-    pub fn new(calm_by: u64, faults: u8, rho: u64) -> Self {
-        let n = PER_TICK;
-        let config = LeaseConfig::new([1, 2, 3], 4 * n, n)
-            .and_then(|c| c.with_step(n).with_renew_every(2 * n))
-            .map(|c| c.with_retry(2 * n).with_resend(2 * n))
-            .expect("valid lease timing");
-        let (slow, fast) = (n - rho, n + rho);
+    /// Three voters and two candidates; a rank waits one round per place
+    /// and a failed attempt two more, requests go out again every round
+    /// and are given up after three, the holder confirms every two rounds
+    /// and stops after six without a confirm; faults during the first
+    /// `calm_by` rounds, at most `faults` of them; a run of `calm_by + 14`
+    /// rounds.
+    pub fn new(calm_by: u64, faults: u8) -> Self {
+        let config = LeaseConfig::new([1, 2, 3])
+            .map(|c| c.with_step(1).with_retry(2).with_resend(1).with_attempt(3))
+            .and_then(|c| c.with_confirm(2, 6))
+            .expect("valid lease rounds");
         Self {
             config,
             candidates: vec![10, 11],
-            clocks: vec![
-                Clocks {
-                    voters: vec![n; 3],
-                    candidates: vec![n; 2],
-                },
-                Clocks {
-                    voters: vec![fast; 3],
-                    candidates: vec![slow, fast],
-                },
-                Clocks {
-                    voters: vec![fast; 3],
-                    candidates: vec![fast, slow],
-                },
-            ],
             calm_by,
-            horizon: calm_by + 12,
+            horizon: calm_by + ACQUIRE + 4,
             faults,
             mutant: Mutant::None,
             liveness: true,
         }
-    }
-
-    /// The largest clock-rate error the lease's timing allows, in local
-    /// units per tick.
-    pub fn rho_bound(&self) -> f64 {
-        self.config.max_drift_ppm() as f64 / 1e6 * PER_TICK as f64
     }
 
     /// The voters.
@@ -331,42 +313,54 @@ impl LeaseModel {
         self.candidates.iter().position(|&c| c == id)
     }
 
-    fn new_candidate(&self, i: usize, now: Instant) -> LeaseCandidate {
-        LeaseCandidate::new(self.candidates[i], self.config.clone(), i as u32, 1, now)
+    fn new_candidate(&self, i: usize, incarnation: u64) -> CandidateNode {
+        CandidateNode {
+            incarnation,
+            candidate: LeaseCandidate::new(
+                self.candidates[i],
+                incarnation,
+                self.config.clone(),
+                i as u32,
+            ),
+            ticked: false,
+            fresh: false,
+            accused: false,
+            acted: None,
+            attempting: false,
+            floor: None,
+        }
     }
 
-    /// The candidates holding the lease in `w`, with their tokens.
+    /// The candidates that hold the lease in their own eyes, with their
+    /// tokens.
     pub fn holders(&self, w: &World) -> Vec<(WorkerId, Stamp)> {
         w.candidates
             .iter()
             .zip(&self.candidates)
-            .filter_map(|(c, &id)| Some((id, c.holding(w.time)?)))
+            .filter_map(|(c, &id)| Some((id, c.candidate.holding()?)))
             .collect()
     }
 
-    /// One line about `w`: time, voters and candidates.
+    /// One line about `w`: round, voters and candidates.
     pub fn describe(&self, w: &World) -> String {
-        let mut out = format!("t={}{}", w.time, if w.calm { " calm" } else { "" });
+        let mut out = format!("r={}{}", w.round, if w.calm { " calm" } else { "" });
         for (v, id) in w.voters.iter().zip(self.voters()) {
-            let d = match &v.voter {
-                Voter::Up(voter) => voter.durable(),
-                Voter::Down(d) => *d,
-            };
-            let up = if matches!(v.voter, Voter::Up(_)) {
+            let d = v.durable();
+            let up = if matches!(v, Voter::Up(_)) {
                 ""
             } else {
                 " down"
             };
-            out += &format!(
-                " | v{id}{up} {}.{}->{:?}",
-                d.highest.epoch, d.highest.sequence, d.holder
-            );
+            let holder = d
+                .holder
+                .map(|h| format!("{}@{}", h.worker, h.incarnation))
+                .unwrap_or_default();
+            let released = if d.released { " released" } else { "" };
+            out += &format!(" | v{id}{up} e{}->{holder}{released}", d.highest.epoch);
         }
         for (c, id) in w.candidates.iter().zip(&self.candidates) {
-            let h = c
-                .holding(w.time)
-                .map(|t| format!("{}.{}", t.epoch, t.sequence));
-            out += &format!(" | c{id} holds {h:?}");
+            let h = c.candidate.holding().map(|t| t.epoch);
+            out += &format!(" | c{id}@{} holds {h:?}", c.incarnation);
         }
         out += &format!(" | faults left {}", w.faults);
         if w.lost {
@@ -387,11 +381,15 @@ impl LeaseModel {
                 };
                 format!("{verb} {}->{} {:?}", e.from, e.to, e.msg)
             }
+            Action::Stall(_) | Action::Accuse(..) | Action::Suspect(_) | Action::Crash(_) => {
+                format!("{a:?}").to_uppercase()
+            }
             a => format!("{a:?}"),
         }
     }
 
-    /// Carries out what candidate `i` asked for.
+    /// Carries out what candidate `i` asked for, and notes whether an
+    /// attempt began or ended.
     fn outputs(&self, w: &mut World, i: usize, out: Vec<Output>) {
         let from = self.candidates[i];
         for o in out {
@@ -406,42 +404,63 @@ impl LeaseModel {
                     to,
                     msg: Msg::Peer(m),
                 }),
-                Output::Event(LeaseEvent::Acquired { token, .. }) => {
-                    if w.newest.is_some_and(|n| token <= n) {
+                Output::Event(LeaseEvent::Acquired { token }) => {
+                    let c = &mut w.candidates[i];
+                    if c.floor.is_some_and(|f| token <= f) {
                         w.regressed = true;
                     }
+                    if !w.epochs.insert(token) {
+                        w.shared = true;
+                    }
                     w.newest = w.newest.max(Some(token));
-                    w.candidates[i].fresh = w.calm;
+                    c.fresh = w.calm;
+                    // A grant made while calm, on true verdicts, ends an
+                    // accusation; one made before calm may already be
+                    // superseded by it.
+                    if w.calm && w.calm_from.is_none_or(|from| token > from) {
+                        c.accused = false;
+                    }
                 }
-                Output::Event(LeaseEvent::Renewed { .. }) => {
+                Output::Event(LeaseEvent::Confirmed { .. }) => {
                     w.candidates[i].fresh |= w.calm;
                 }
                 Output::Event(LeaseEvent::Stopped { reason, .. }) => {
-                    let fresh = std::mem::take(&mut w.candidates[i].fresh);
-                    match reason {
-                        StopReason::Behind if w.calm => w.lost = true,
-                        StopReason::Expired if fresh => w.lost = true,
-                        _ => {}
-                    }
+                    let c = &mut w.candidates[i];
+                    let fresh = std::mem::take(&mut c.fresh);
+                    let lost = match reason {
+                        StopReason::Superseded | StopReason::Behind | StopReason::Suspected => {
+                            !c.accused
+                        }
+                        StopReason::Unconfirmed => fresh,
+                        StopReason::Released | StopReason::HandingOver { .. } => false,
+                    };
+                    w.lost |= w.calm && lost;
                 }
-                Output::Event(LeaseEvent::HandedOver { .. }) => {}
+                Output::Event(LeaseEvent::HandedOver { .. } | LeaseEvent::Released { .. }) => {}
             }
         }
+        let c = &mut w.candidates[i];
+        let attempting = c.candidate.is_attempting();
+        if attempting && !c.attempting {
+            c.floor = w.newest;
+        }
+        c.attempting = attempting;
     }
 
     fn deliver(&self, w: &mut World, e: Envelope) {
         let Envelope { from, to, msg } = e;
         match msg {
             Msg::Request(request) => {
-                let Some(v) = self.voter_index(to) else {
+                let (Some(v), Some(c)) = (self.voter_index(to), self.candidate_index(from)) else {
                     return;
                 };
-                let node = &mut w.voters[v];
-                let now = Instant::new(node.boot, node.rate * w.time);
-                let Voter::Up(voter) = &mut node.voter else {
+                let incarnation = w.candidates[c].incarnation;
+                let Voter::Up(voter) = &mut w.voters[v] else {
                     return;
                 };
-                let reply = answer(self.mutant, voter, from, request, now);
+                // The link names the sender's lifetime.
+                voter.lifetime(from, incarnation);
+                let reply = answer(self.mutant, voter, from, &request);
                 w.net.insert(Envelope {
                     from: to,
                     to: from,
@@ -452,16 +471,14 @@ impl LeaseModel {
                 let Some(c) = self.candidate_index(to) else {
                     return;
                 };
-                let now = w.candidates[c].now(w.time);
-                let out = w.candidates[c].candidate.handle(from, reply, now);
+                let out = w.candidates[c].candidate.handle(from, reply);
                 self.outputs(w, c, out);
             }
             Msg::Peer(m) => {
                 let Some(c) = self.candidate_index(to) else {
                     return;
                 };
-                let now = w.candidates[c].now(w.time);
-                let out = w.candidates[c].candidate.handle_peer(from, m, now);
+                let out = w.candidates[c].candidate.handle_peer(from, m);
                 self.outputs(w, c, out);
             }
             Msg::Effect(token) => {
@@ -473,21 +490,22 @@ impl LeaseModel {
         }
     }
 
-    fn restart_voter(&self, w: &mut World, v: usize) {
-        let node = &mut w.voters[v];
-        if let Voter::Down(durable) = node.voter {
-            node.boot += 1;
-            let now = Instant::new(node.boot, node.rate * w.time);
-            node.voter = Voter::Up(LeaseVoter::recover(self.config.lease(), durable, now));
+    fn new_round(&self, w: &mut World) {
+        w.round += 1;
+        w.net.new_round();
+        for c in &mut w.candidates {
+            c.ticked = false;
         }
     }
 
-    fn tick(&self, w: &mut World) {
-        w.time += 1;
-        w.net.new_tick();
-        for c in &mut w.candidates {
-            c.stalled = false;
-        }
+    /// Whether voter `v` names candidate `c`'s current lifetime as holder.
+    fn names(&self, w: &World, v: usize, c: usize) -> bool {
+        let Voter::Up(voter) = &w.voters[v] else {
+            return false;
+        };
+        voter.holding().is_some_and(|h| {
+            h.worker == self.candidates[c] && h.incarnation == w.candidates[c].incarnation
+        })
     }
 }
 
@@ -496,68 +514,54 @@ impl Model for LeaseModel {
     type Action = Action;
 
     fn init_states(&self) -> Vec<World> {
-        let start = Instant::new(0, 0);
-        self.clocks
-            .iter()
-            .map(|clocks| World {
-                time: 0,
-                calm: false,
-                voters: clocks
-                    .voters
-                    .iter()
-                    .map(|&rate| VoterNode {
-                        boot: 0,
-                        rate,
-                        voter: Voter::Up(LeaseVoter::new(self.config.lease(), start)),
-                    })
-                    .collect(),
-                candidates: clocks
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &rate)| CandidateNode {
-                        boot: 0,
-                        rate,
-                        candidate: self.new_candidate(i, start),
-                        stalled: false,
-                        fresh: false,
-                        acted: None,
-                    })
-                    .collect(),
-                net: Net::default(),
-                sink: SinkFence::new(),
-                faults: self.faults,
-                crashed: false,
-                newest: None,
-                regressed: false,
-                sink_regressed: false,
-                lost: false,
-            })
-            .collect()
+        vec![World {
+            round: 0,
+            calm: false,
+            voters: self
+                .voters()
+                .iter()
+                .map(|_| Voter::Up(LeaseVoter::new()))
+                .collect(),
+            candidates: (0..self.candidates.len())
+                .map(|i| self.new_candidate(i, 1))
+                .collect(),
+            net: Net::default(),
+            sink: SinkFence::new(),
+            faults: self.faults,
+            crashed: false,
+            epochs: BTreeSet::new(),
+            newest: None,
+            shared: false,
+            regressed: false,
+            sink_regressed: false,
+            lost: false,
+            calm_from: None,
+        }]
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
-        // Within a tick: the next message, then the next due timer.
+        let faulty = !w.calm && w.faults > 0;
+        // Within a round: the next message, then the next candidate's round.
         if let Some(e) = w.net.next() {
             actions.push(Action::Deliver(e.clone()));
-            if !w.calm && w.faults > 0 {
+            if faulty {
                 actions.push(Action::Postpone(e.clone()));
                 actions.push(Action::Duplicate(e.clone()));
                 actions.push(Action::Lose(e.clone()));
             }
             return;
         }
-        if let Some(c) = w.candidates.iter().position(|c| c.due(w.time)) {
-            actions.push(Action::Timer(self.candidates[c]));
-            if !w.calm && w.faults > 0 {
+        if let Some(c) = w.candidates.iter().position(|c| !c.ticked) {
+            actions.push(Action::Tick(self.candidates[c]));
+            if faulty {
                 actions.push(Action::Stall(self.candidates[c]));
             }
             return;
         }
-        // Between ticks.
+        // Between rounds.
         if w.calm {
-            if w.time < self.horizon {
-                actions.push(Action::Tick);
+            if w.round < self.horizon {
+                actions.push(Action::Round);
             }
             return;
         }
@@ -566,18 +570,30 @@ impl Model for LeaseModel {
             .candidates
             .iter()
             .zip(&self.candidates)
-            .find(|(c, _)| c.holding(w.time).is_some_and(|t| c.acted != Some(t)));
+            .find(|(c, _)| c.candidate.holding().is_some_and(|t| c.acted != Some(t)));
         if let Some((_, &id)) = acting {
             actions.push(Action::Act(id));
             return;
         }
-        if w.time < self.calm_by {
-            actions.push(Action::Tick);
+        if w.round < self.calm_by {
+            actions.push(Action::Round);
         }
         actions.push(Action::Calm);
+        if w.faults > 0 {
+            for c in 0..w.candidates.len() {
+                for v in 0..w.voters.len() {
+                    if self.names(w, v, c) {
+                        actions.push(Action::Accuse(self.voters()[v], self.candidates[c]));
+                    }
+                }
+                if w.candidates[c].candidate.holding().is_some() {
+                    actions.push(Action::Suspect(self.candidates[c]));
+                }
+            }
+        }
         let crash = w.faults > 0 && !w.crashed;
         for (v, &id) in w.voters.iter().zip(self.voters()) {
-            match v.voter {
+            match v {
                 Voter::Up(_) if crash => actions.push(Action::Crash(id)),
                 Voter::Up(_) => {}
                 Voter::Down(_) => actions.push(Action::Restart(id)),
@@ -591,12 +607,24 @@ impl Model for LeaseModel {
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
         let mut w = w.clone();
         match action {
-            Action::Tick => self.tick(&mut w),
+            Action::Round => self.new_round(&mut w),
             Action::Calm => {
-                self.tick(&mut w);
+                self.new_round(&mut w);
                 w.calm = true;
-                for v in 0..w.voters.len() {
-                    self.restart_voter(&mut w, v);
+                w.calm_from = w.voters.iter().map(|v| v.durable().highest).max();
+                // Membership is right from now on: every voter is up and
+                // knows every candidate alive, in its current lifetime.
+                for voter in &mut w.voters {
+                    if let Voter::Down(d) = voter {
+                        *voter = Voter::Up(LeaseVoter::from_durable(*d));
+                    }
+                    let Voter::Up(voter) = voter else {
+                        unreachable!()
+                    };
+                    for (c, &id) in w.candidates.iter().zip(&self.candidates) {
+                        voter.verdict(id, Verdict::Alive);
+                        voter.lifetime(id, c.incarnation);
+                    }
                 }
             }
             Action::Deliver(e) => {
@@ -615,19 +643,19 @@ impl Model for LeaseModel {
                 w.faults -= 1;
                 w.net.remove(&e);
             }
-            Action::Timer(id) => {
+            Action::Tick(id) => {
                 let c = self.candidate_index(id)?;
-                let now = w.candidates[c].now(w.time);
-                let out = w.candidates[c].candidate.tick(now);
+                w.candidates[c].ticked = true;
+                let out = w.candidates[c].candidate.tick();
                 self.outputs(&mut w, c, out);
             }
             Action::Stall(id) => {
                 w.faults -= 1;
-                w.candidates[self.candidate_index(id)?].stalled = true;
+                w.candidates[self.candidate_index(id)?].ticked = true;
             }
             Action::Act(id) => {
                 let c = self.candidate_index(id)?;
-                let token = w.candidates[c].holding(w.time)?;
+                let token = w.candidates[c].candidate.holding()?;
                 w.candidates[c].acted = Some(token);
                 w.net.insert(Envelope {
                     from: id,
@@ -635,26 +663,43 @@ impl Model for LeaseModel {
                     msg: Msg::Effect(token),
                 });
             }
+            Action::Accuse(voter, candidate) => {
+                w.faults -= 1;
+                let (v, c) = (self.voter_index(voter)?, self.candidate_index(candidate)?);
+                let Voter::Up(v) = &mut w.voters[v] else {
+                    return None;
+                };
+                v.verdict(candidate, Verdict::Dead);
+                w.candidates[c].accused = true;
+            }
+            Action::Suspect(id) => {
+                w.faults -= 1;
+                let c = self.candidate_index(id)?;
+                let out = w.candidates[c].candidate.suspected();
+                self.outputs(&mut w, c, out);
+            }
             Action::Crash(id) => {
                 w.faults -= 1;
                 w.crashed = true;
                 if let Some(v) = self.voter_index(id) {
-                    let node = &mut w.voters[v];
-                    if let Voter::Up(voter) = &node.voter {
-                        node.voter = Voter::Down(voter.durable());
-                    }
+                    let d = w.voters[v].durable();
+                    w.voters[v] = Voter::Down(d);
                 } else {
                     let c = self.candidate_index(id)?;
-                    let node = &mut w.candidates[c];
-                    node.boot += 1;
-                    node.fresh = false;
-                    let now = node.now(w.time);
-                    node.candidate = self.new_candidate(c, now);
+                    let old = &w.candidates[c];
+                    let (incarnation, ticked, accused) =
+                        (old.incarnation + 1, old.ticked, old.accused);
+                    w.candidates[c] = CandidateNode {
+                        ticked,
+                        accused,
+                        ..self.new_candidate(c, incarnation)
+                    };
                 }
             }
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
-                self.restart_voter(&mut w, v);
+                let d = w.voters[v].durable();
+                w.voters[v] = Voter::Up(LeaseVoter::from_durable(d));
             }
         }
         Some(w)
@@ -662,32 +707,28 @@ impl Model for LeaseModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         let mut properties = vec![
-            Property::always("one holder at a time", |m: &Self, w: &World| {
-                m.holders(w).len() <= 1
-            }),
-            Property::always("tokens grow from tenure to tenure", |_, w: &World| {
+            Property::always("each epoch has one holder", |_, w: &World| !w.shared),
+            Property::always("epochs grow from tenure to tenure", |_, w: &World| {
                 !w.regressed
             }),
             Property::always("the sink never takes an older token", |_, w: &World| {
                 !w.sink_regressed
             }),
-            Property::sometimes("a second tenure", |_, w: &World| {
-                w.newest.is_some_and(|t| t.sequence >= 2)
-            }),
+            Property::sometimes("a second tenure", |_, w: &World| w.epochs.len() >= 2),
         ];
         if self.liveness {
             properties.extend([
-                // From any calm moment that leaves time to acquire the
+                // From any calm moment that leaves rounds to acquire the
                 // lease: a holder may stop, but another follows.
                 Property::leads_to(
-                    "calm leads to a holder",
-                    |m: &Self, w: &World| w.calm && w.time + ACQUIRE <= m.horizon,
+                    "once calm, some candidate holds",
+                    |m: &Self, w: &World| w.calm && w.round + ACQUIRE <= m.horizon,
                     |m: &Self, w: &World| !m.holders(w).is_empty(),
                 ),
                 Property::leads_to(
-                    "a holder keeps the lease while calm",
+                    "once calm, no holder is superseded unless declared dead",
                     |m: &Self, w: &World| w.calm && !m.holders(w).is_empty(),
-                    |m: &Self, w: &World| w.time == m.horizon && !w.lost,
+                    |m: &Self, w: &World| w.round == m.horizon && !w.lost,
                 ),
             ]);
         }
@@ -695,9 +736,9 @@ impl Model for LeaseModel {
     }
 
     fn fairness(&self) -> Vec<Fairness<Self>> {
-        // Time passes, and calm comes.
+        // Rounds pass, and calm comes.
         vec![Fairness::weak(|_, a| {
-            matches!(a, Action::Tick | Action::Calm)
+            matches!(a, Action::Round | Action::Calm)
         })]
     }
 }

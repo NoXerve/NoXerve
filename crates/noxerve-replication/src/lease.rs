@@ -1,84 +1,75 @@
-//! State kind `lease`: a fenced lease held by a majority of a fixed set of
-//! voters, so that at most one member acts at a time.
+//! State kind `lease`: a lease fenced by epoch, held by a majority of a
+//! fixed set of voters. No clock decides anything.
 //!
-//! Two state machines take part. A [`LeaseVoter`] runs on each voter of the
-//! replica set and decides whom it votes for. A [`LeaseCandidate`] runs on
-//! every member that may hold the lease; it asks for the lease, renews it
-//! while it holds it, and releases or hands it over. A third, small one, the
-//! [`SinkFence`], runs wherever the holder's effects land.
+//! Three state machines take part. A [`LeaseVoter`] runs on each voter and
+//! decides whom it grants the lease to. A [`LeaseCandidate`] runs on every
+//! member that may hold the lease; it asks for the lease, confirms it while
+//! it holds it, and releases or hands it over. A [`SinkFence`] runs wherever
+//! the holder's effects land.
 //!
-//! # The rules
+//! # Authority is the epoch
 //!
-//! - **Succession.** Candidates are ordered by a rank, from placement
-//!   ([`succession`]). A candidate of rank `r` waits `r × step` before each
-//!   attempt, so the preferred live candidate asks first and wins without a
-//!   race. A holder yields to an earlier candidate once that candidate is
-//!   back: the candidate tells the holder ([`PeerMessage::Back`]), and the
-//!   holder hands the lease over.
-//! - **Majority votes.** Grant, renewal and release each need a majority of
-//!   the voters. Each grant carries a fencing token, a [`Stamp`], strictly
-//!   larger than every token granted before it.
-//! - **The holder stops first.** The holder's deadline is
-//!   `lease − margin`, counted from the start of the round that granted or
-//!   last renewed the lease, on its own monotonic clock. A voter promises the
-//!   lease for `lease`, counted from when the request reached it, on its own
-//!   clock. With clock rates within `±ρ` of each other's true rate, the
-//!   holder stops before any voter of its majority can vote for someone else
-//!   if `ρ ≤ margin / (2 × lease − margin)` ([`LeaseConfig::max_drift_ppm`]).
-//!   The deadline alone keeps the lease safe. A holder stops before it only
-//!   when a voter knows a newer state version than its own; every other
-//!   refusal of a renewal counts against the round.
-//! - **Voters stay honest.** A voter that restarts (a new [`BootId`] on its
-//!   clock) refuses every grant for one lease period, because it no longer
-//!   knows what it promised. A voter refuses a candidate whose state version
-//!   is behind its own. A pre-vote changes nothing on a voter.
-//! - **Planned handover.** The holder stops acting, then asks the voters to
-//!   reserve the lease for a named successor. A voter that holds a
-//!   reservation grants only to that successor, at once and without waiting
-//!   for the lease to expire, so there is neither an overlap nor a gap.
-//! - **Fencing at the sink.** Effects outside the group carry the holder's
-//!   token and an id; a [`SinkFence`] takes each id at most once and refuses
-//!   tokens older than the newest it has seen.
+//! A grant carries a fencing token, a [`Stamp`] `(epoch, 0)`: the **epoch**.
+//! A voter grants only a token newer than every token it has granted, and
+//! stores it before it answers, so the voters keep an epoch counter: every
+//! epoch is granted by a majority to at most one candidate, and a candidate
+//! that asks after a tenure began asks for a newer epoch. The holder sends
+//! its token with every effect, and a sink refuses an effect older than the
+//! newest it has taken. So:
 //!
-//! # Time
+//! - epochs are unique and grow from tenure to tenure;
+//! - each epoch has at most one holder;
+//! - each fenced sink takes effects in epoch order and never takes an older
+//!   epoch after a newer one.
 //!
-//! Nothing here reads a clock. Every call takes an [`Instant`]: a reading
-//! of the caller's monotonic clock, tagged with the [`BootId`] of the
-//! process lifetime it belongs to. Readings from different boots are never
-//! compared. Durations are in the same unit as the readings.
+//! These hold under any pace, pause and loss. Nothing here claims that two
+//! members never act at the same instant: a holder that pauses may act once
+//! more after a newer holder began, and only a fence stops that effect.
+//!
+//! # Holding
+//!
+//! A voter that granted the lease to a holder grants it to nobody else while
+//! the holder keeps it: until the holder releases it or hands it over, or
+//! the voter's membership declares the holder's lifetime dead ([`Verdict`],
+//! [`LeaseVoter::lifetime`]). Only then can a candidate win a newer epoch,
+//! and the holder learns it is behind and stops:
+//!
+//! - a confirm round ([`LeaseCandidate::confirm`]) that a majority cannot
+//!   answer with the holder's own epoch;
+//! - a newer epoch from elsewhere ([`LeaseCandidate::observe`]): the new
+//!   holder's announcement, or a sink's refusal;
+//! - a suspicion of its own lifetime ([`LeaseCandidate::suspected`]); it
+//!   holds again only under a new grant.
+//!
+//! A holder also stops after [`LeaseConfig::stop_after`] of its own rounds
+//! without a successful confirm. That rule is local and serves liveness
+//! only: a holder cut off from the voters stops acting on its own.
+//!
+//! # Rounds, not time
+//!
+//! A candidate's only notion of time is its own **round**: the caller calls
+//! [`LeaseCandidate::tick`] at whatever pace it likes, and every wait is a
+//! count of ticks: the rank's wait before an attempt, the wait after a
+//! failed one, resends, and the holder's confirm rounds. Voters have no
+//! timers at all. Rounds pace one member's own loop; no message carries
+//! them, and no member compares them with another's.
 //!
 //! # Durable state
 //!
-//! A voter's [`VoterDurable`] (the newest token it voted for, its holder,
-//! and the state version) must survive restarts: the caller stores it
-//! before sending a reply that changed it. Everything else is lost on a
-//! restart, which is why a restarted voter waits one lease period.
+//! A voter's [`VoterDurable`] must survive restarts. [`LeaseVoter::vote`]
+//! decides without changing the voter, and returns the state to store with
+//! the reply; the caller stores it, then hands it to
+//! [`LeaseVoter::stored`], and only then sends the reply. A voter whose
+//! write fails keeps its old state and sends nothing. A voter that restarts
+//! with its stored state goes on at once: it promised nothing for a time. A
+//! voter without durable state answers every request with
+//! [`Refusal::Recovering`] ([`recovering`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::{ClusterSalt, View, WorkerId, place};
 
 use crate::{Error, Incarnation, Stamp};
-
-/// Identifies one lifetime of a process's monotonic clock: the process's
-/// [`Incarnation`]. A restart gives a new one.
-pub type BootId = Incarnation;
-
-/// A reading of a monotonic clock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Instant {
-    /// The process lifetime the reading belongs to.
-    pub boot: BootId,
-    /// The reading, in the caller's unit.
-    pub at: u64,
-}
-
-impl Instant {
-    /// A reading `at` of the clock of boot `boot`.
-    pub fn new(boot: BootId, at: u64) -> Self {
-        Self { boot, at }
-    }
-}
 
 /// Names one round of a candidate's requests, so replies can be matched.
 /// The incarnation keeps the rounds of a restarted candidate apart from
@@ -91,83 +82,82 @@ pub struct RoundId {
     pub seq: u64,
 }
 
-/// The voters and timing of one lease.
+/// The voters of one lease, and the counts of rounds a candidate waits.
+/// Every count is in the candidate's own rounds ([`LeaseCandidate::tick`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeaseConfig {
     voters: Vec<WorkerId>,
-    lease: u64,
-    margin: u64,
     step: u64,
-    renew_every: u64,
     retry: u64,
     resend: u64,
+    attempt: u64,
+    confirm_every: u64,
+    stop_after: u64,
 }
 
 impl LeaseConfig {
-    /// A lease over `voters` lasting `lease`, of which the holder uses
-    /// `lease − margin`. Defaults: `step = lease / 10`, a renewal round every
-    /// `lease / 3`, a new attempt `lease / 2` after a failed one, and
-    /// requests resent every `lease / 20` until answered.
-    pub fn new(
-        voters: impl IntoIterator<Item = WorkerId>,
-        lease: u64,
-        margin: u64,
-    ) -> Result<Self, Error> {
+    /// A lease over `voters`. Defaults: a rank waits 2 rounds per place
+    /// before an attempt, a failed attempt 4 more; unanswered requests go
+    /// out again every 2 rounds; an attempt or a release that no majority
+    /// answers is given up after 10; the holder confirms every 5 rounds and
+    /// stops after 20 without a successful confirm.
+    pub fn new(voters: impl IntoIterator<Item = WorkerId>) -> Result<Self, Error> {
         let voters: BTreeSet<_> = voters.into_iter().collect();
         if voters.is_empty() {
             return Err(Error::NoVoters);
         }
-        let this = Self {
+        Ok(Self {
             voters: voters.into_iter().collect(),
-            lease,
-            margin,
-            step: lease / 10,
-            renew_every: lease / 3,
-            retry: lease / 2,
-            resend: (lease / 20).max(1),
-        };
-        this.check()
+            step: 2,
+            retry: 4,
+            resend: 2,
+            attempt: 10,
+            confirm_every: 5,
+            stop_after: 20,
+        })
     }
 
-    fn check(self) -> Result<Self, Error> {
-        if self.margin == 0
-            || self.margin >= self.lease
-            || self.renew_every == 0
-            || self.renew_every >= self.lease - self.margin
-        {
-            return Err(Error::LeaseTiming {
-                lease: self.lease,
-                margin: self.margin,
-                renew_every: self.renew_every,
-            });
-        }
-        Ok(self)
-    }
-
-    /// Sets the wait per rank before an attempt.
+    /// Sets the rounds a candidate waits per place of its rank before an
+    /// attempt.
     pub fn with_step(mut self, step: u64) -> Self {
         self.step = step;
         self
     }
 
-    /// Sets the time between the starts of two renewal rounds. It must be
-    /// shorter than `lease − margin`.
-    pub fn with_renew_every(mut self, renew_every: u64) -> Result<Self, Error> {
-        self.renew_every = renew_every;
-        self.check()
-    }
-
-    /// Sets the wait before a new attempt after a failed one (the rank's
+    /// Sets the rounds a candidate waits after a failed attempt (the rank's
     /// wait comes on top).
     pub fn with_retry(mut self, retry: u64) -> Self {
         self.retry = retry;
         self
     }
 
-    /// Sets the time after which unanswered requests are sent again.
+    /// Sets the rounds after which unanswered requests are sent again.
     pub fn with_resend(mut self, resend: u64) -> Self {
         self.resend = resend.max(1);
         self
+    }
+
+    /// Sets the rounds after which an attempt or a release that no majority
+    /// answered is given up.
+    pub fn with_attempt(mut self, attempt: u64) -> Self {
+        self.attempt = attempt.max(1);
+        self
+    }
+
+    /// Sets how often the holder confirms its epoch, and after how many
+    /// rounds without a successful confirm it stops. `stop_after = 0`: the
+    /// holder never stops on its own; `confirm_every = 0` as well: it
+    /// confirms only when asked.
+    pub fn with_confirm(mut self, confirm_every: u64, stop_after: u64) -> Result<Self, Error> {
+        if stop_after > 0 && (confirm_every == 0 || confirm_every >= stop_after) {
+            return Err(Error::LeaseRounds {
+                confirm_every,
+                stop_after,
+            });
+        }
+        self.confirm_every = confirm_every;
+        self.stop_after = stop_after;
+        Ok(self)
     }
 
     /// The voters, sorted.
@@ -180,38 +170,35 @@ impl LeaseConfig {
         self.voters.len() / 2 + 1
     }
 
-    /// How long a voter's promise lasts.
-    pub fn lease(&self) -> u64 {
-        self.lease
-    }
-
-    /// How much shorter the holder's deadline is than the lease.
-    pub fn margin(&self) -> u64 {
-        self.margin
-    }
-
-    /// The holder's own deadline after the start of a round: `lease − margin`.
-    pub fn hold(&self) -> u64 {
-        self.lease - self.margin
-    }
-
-    /// The wait per rank before an attempt.
+    /// Rounds per place of rank before an attempt.
     pub fn step(&self) -> u64 {
         self.step
     }
 
-    /// The time between the starts of two renewal rounds.
-    pub fn renew_every(&self) -> u64 {
-        self.renew_every
+    /// Rounds after a failed attempt.
+    pub fn retry(&self) -> u64 {
+        self.retry
     }
 
-    /// The largest relative clock-rate error, in parts per million, under
-    /// which the holder always stops before another candidate can be
-    /// granted the lease: `margin / (2 × lease − margin)`.
-    pub fn max_drift_ppm(&self) -> u64 {
-        let m = u128::from(self.margin);
-        let l = u128::from(self.lease);
-        (m * 1_000_000 / (2 * l - m)) as u64
+    /// Rounds between resends.
+    pub fn resend(&self) -> u64 {
+        self.resend
+    }
+
+    /// Rounds before an unanswered attempt or release is given up.
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    /// Rounds between the holder's confirm rounds; 0 for none.
+    pub fn confirm_every(&self) -> u64 {
+        self.confirm_every
+    }
+
+    /// Rounds without a successful confirm after which the holder stops; 0
+    /// for never.
+    pub fn stop_after(&self) -> u64 {
+        self.stop_after
     }
 }
 
@@ -220,6 +207,15 @@ impl LeaseConfig {
 /// order.
 pub fn succession(salt: &ClusterSalt, view: &View, name: &[u8]) -> Vec<WorkerId> {
     place(salt, view, b"noxerve lease", name, view.members().len())
+}
+
+/// The first token newer than `highest`: the next epoch. Stored voter state
+/// of any earlier form, `(e, s)`, is followed by `(e + 1, 0)`.
+pub fn next_token(highest: Stamp) -> Stamp {
+    Stamp {
+        epoch: highest.epoch.saturating_add(1),
+        sequence: 0,
+    }
 }
 
 /// A request from a candidate to a voter. Provisional: the wire format is
@@ -242,8 +238,8 @@ pub enum LeaseRequest {
         /// The candidate's state version.
         version: u64,
     },
-    /// "Extend my lease." Sent by the holder.
-    Renew {
+    /// "Is my token still your newest, and mine?" Sent by the holder.
+    Confirm {
         /// Matches the reply.
         round: RoundId,
         /// The holder's token.
@@ -256,7 +252,7 @@ pub enum LeaseRequest {
     Release {
         /// Matches the reply.
         round: RoundId,
-        /// The holder's token.
+        /// The token released.
         token: Stamp,
         /// The member the lease is handed to, if any.
         successor: Option<WorkerId>,
@@ -269,7 +265,7 @@ impl LeaseRequest {
         match self {
             Self::PreVote { round, .. }
             | Self::Grant { round, .. }
-            | Self::Renew { round, .. }
+            | Self::Confirm { round, .. }
             | Self::Release { round, .. } => *round,
         }
     }
@@ -278,14 +274,14 @@ impl LeaseRequest {
 /// Why a voter said no.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
-    /// The voter restarted less than one lease period ago.
-    Restarting,
+    /// The voter has no durable state it can vouch for.
+    Recovering,
     /// The candidate's state version is behind the voter's.
     Behind {
         /// The voter's version.
         version: u64,
     },
-    /// The voter's promise to another holder has not expired.
+    /// Another member holds the lease, and its lifetime is not over.
     Held {
         /// That holder.
         holder: WorkerId,
@@ -295,9 +291,9 @@ pub enum Refusal {
         /// That member.
         successor: WorkerId,
     },
-    /// The token is not newer than the newest the voter has voted for.
+    /// The token is not newer than the newest the voter has granted.
     Stale,
-    /// The token of a renewal or release is no longer the voter's newest,
+    /// The token of a confirm or release is no longer the voter's newest,
     /// or belongs to another member.
     Superseded,
 }
@@ -312,14 +308,15 @@ pub enum LeaseReply {
         round: RoundId,
         /// Why the voter would not grant now; `None` if it would.
         refusal: Option<Refusal>,
-        /// The newest token the voter has voted for.
+        /// The newest token the voter has granted.
         highest: Stamp,
     },
-    /// The grant or renewal was accepted.
+    /// The grant was given, or the confirm answered: the token is the
+    /// voter's newest, granted to the candidate.
     Granted {
         /// Matches the request.
         round: RoundId,
-        /// The token accepted.
+        /// The token.
         token: Stamp,
     },
     /// The release was applied, or had already been.
@@ -327,13 +324,13 @@ pub enum LeaseReply {
         /// Matches the request.
         round: RoundId,
     },
-    /// The grant, renewal or release was refused.
+    /// The grant, confirm or release was refused.
     Refused {
         /// Matches the request.
         round: RoundId,
         /// Why.
         refusal: Refusal,
-        /// The newest token the voter has voted for.
+        /// The newest token the voter has granted.
         highest: Stamp,
     },
 }
@@ -350,34 +347,69 @@ impl LeaseReply {
     }
 }
 
+/// The answer of a voter without durable state: `recovering`, whatever the
+/// request.
+pub fn recovering(request: &LeaseRequest) -> LeaseReply {
+    match *request {
+        LeaseRequest::PreVote { round, .. } => LeaseReply::PreVote {
+            round,
+            refusal: Some(Refusal::Recovering),
+            highest: Stamp::default(),
+        },
+        _ => LeaseReply::Refused {
+            round: request.round(),
+            refusal: Refusal::Recovering,
+            highest: Stamp::default(),
+        },
+    }
+}
+
 /// A message between candidates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PeerMessage {
-    /// From a candidate to the holder named in its refusals: "I am back,
-    /// at this rank and state version". The holder yields if the sender
-    /// ranks earlier and is not behind.
+    /// From a candidate to a member that a voter named as holder: "I am
+    /// back, at this rank and state version". A holder yields if the sender
+    /// ranks earlier and is not behind; a member that does not hold the
+    /// lease releases whatever token a voter may still keep for it.
     Back {
         /// The sender's rank.
         rank: u32,
         /// The sender's state version.
         version: u64,
     },
-    /// From a former holder to its successor, once a majority reserved the
-    /// lease for it: "ask now".
+    /// To a successor, from the former holder once a majority reserved the
+    /// lease for it, or from a candidate that a reservation for it held up:
+    /// "ask now".
     TakeOver {
-        /// The former holder's token.
+        /// The newest token the sender knows.
         token: Stamp,
     },
 }
 
+/// What membership says about a member's current lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Verdict {
+    /// Alive, or back with a refutation.
+    Alive,
+    /// Suspected, not declared: a voter treats it as alive.
+    Suspect,
+    /// Declared dead, or left: its lifetime is over.
+    Dead,
+}
+
 /// Why a holder stopped acting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StopReason {
-    /// Its deadline passed before a renewal succeeded.
-    Expired,
+    /// A newer epoch exists, or a majority of the voters no longer answers
+    /// the holder's own.
+    Superseded,
     /// A voter knows a newer state version than the holder's own: the
     /// holder's state is behind.
     Behind,
+    /// Membership suspects this member.
+    Suspected,
+    /// No confirm round succeeded in [`LeaseConfig::stop_after`] rounds.
+    Unconfirmed,
     /// It released the lease.
     Released,
     /// It is handing the lease over to `successor`.
@@ -388,22 +420,19 @@ pub enum StopReason {
 }
 
 /// Something the caller should know about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LeaseEvent {
-    /// This member holds the lease under `token` until `deadline` and may
-    /// act from now on.
+    /// This member holds the lease under `token` and may act from now on,
+    /// sending the token with every effect.
     Acquired {
-        /// The fencing token.
+        /// The fencing token: the epoch.
         token: Stamp,
-        /// When the holder must stop unless renewed.
-        deadline: Instant,
     },
-    /// The lease was renewed; the deadline moved.
-    Renewed {
+    /// A majority of the voters answered that `token` is still their newest
+    /// and this member's.
+    Confirmed {
         /// The fencing token.
         token: Stamp,
-        /// The new deadline.
-        deadline: Instant,
     },
     /// This member must stop acting now.
     Stopped {
@@ -411,6 +440,12 @@ pub enum LeaseEvent {
         token: Stamp,
         /// Why.
         reason: StopReason,
+    },
+    /// A majority took a release of `token`: no voter of it keeps the
+    /// lease for this member.
+    Released {
+        /// The token released.
+        token: Stamp,
     },
     /// A majority reserved the lease for the successor.
     HandedOver {
@@ -436,194 +471,262 @@ pub enum Output {
 // Voter
 // ---------------------------------------------------------------------------
 
+/// A holder of record: a member and the incarnation of its lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Holder {
+    /// The member.
+    pub worker: WorkerId,
+    /// Its incarnation when it was granted the lease.
+    pub incarnation: Incarnation,
+}
+
 /// The part of a voter's state that must survive restarts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct VoterDurable {
-    /// The newest token the voter has voted for.
+    /// The newest token the voter has granted: its epoch counter.
     pub highest: Stamp,
-    /// The member it voted for under `highest`.
-    pub holder: Option<WorkerId>,
+    /// The member it granted `highest` to.
+    pub holder: Option<Holder>,
+    /// The holder released `highest`.
+    pub released: bool,
+    /// With `released`: the member the holder handed the lease to.
+    pub reserved: Option<WorkerId>,
     /// The newest state version the voter knows of.
     pub version: u64,
 }
 
+/// A voter's decision: the reply, and the state to store before it leaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vote {
+    /// The reply to send once `store` is stored.
+    pub reply: LeaseReply,
+    /// The new durable state, if the decision changes it. Store it, hand it
+    /// to [`LeaseVoter::stored`], then send the reply; if it cannot be
+    /// stored, send nothing.
+    pub store: Option<VoterDurable>,
+}
+
 /// One voter of a lease.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LeaseVoter {
-    lease: u64,
     durable: VoterDurable,
-    boot: BootId,
-    /// Grants are refused before this time (after a restart).
-    quiet_until: Option<u64>,
-    /// The promise to `durable.holder` lasts until this time.
-    promise_until: Option<u64>,
-    /// The lease is reserved for this member until this time.
-    reserved: Option<(WorkerId, u64)>,
+    /// Members whose current lifetime membership declared dead or gone.
+    dead: BTreeSet<WorkerId>,
+    /// The incarnation each member is known to run now.
+    lifetimes: BTreeMap<WorkerId, Incarnation>,
 }
 
 impl LeaseVoter {
-    /// A voter that has never voted, for leases lasting `lease`, first
-    /// started at `now`.
-    pub fn new(lease: u64, now: Instant) -> Self {
-        Self {
-            lease,
-            durable: VoterDurable::default(),
-            boot: now.boot,
-            quiet_until: None,
-            promise_until: None,
-            reserved: None,
-        }
+    /// A voter that has never granted anything.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// A voter restarted at `now` with the durable state it stored. It
-    /// refuses grants for one lease period.
-    pub fn recover(lease: u64, durable: VoterDurable, now: Instant) -> Self {
+    /// A voter restarted with the durable state it stored. It goes on at
+    /// once; it learns membership's verdicts again from its caller.
+    pub fn from_durable(durable: VoterDurable) -> Self {
         Self {
-            lease,
             durable,
-            boot: now.boot,
-            quiet_until: Some(now.at.saturating_add(lease)),
-            promise_until: None,
-            reserved: None,
+            ..Self::default()
         }
     }
 
-    /// The state to store durably.
+    /// The state stored.
     pub fn durable(&self) -> VoterDurable {
         self.durable
     }
 
-    /// Raises the voter's state version, for a voter that learns of newer
-    /// state on its own.
-    pub fn observe_version(&mut self, version: u64) {
-        self.durable.version = self.durable.version.max(version);
+    /// Takes in a state that was stored: the `store` of a [`Vote`], or of
+    /// [`observe_version`](Self::observe_version), once it is on stable
+    /// storage.
+    pub fn stored(&mut self, durable: VoterDurable) {
+        self.durable = durable;
     }
 
-    /// Whether the voter refuses grants at `now` because it restarted.
-    pub fn is_quiet(&self, now: Instant) -> bool {
-        now.boot != self.boot || self.quiet_until.is_some_and(|q| now.at < q)
+    /// The state to store if the voter learns of state version `version`
+    /// on its own; `None` if it knows it already.
+    pub fn observe_version(&self, version: u64) -> Option<VoterDurable> {
+        (version > self.durable.version).then_some(VoterDurable {
+            version,
+            ..self.durable
+        })
     }
 
-    /// The member this voter has a promise to at `now`, if the promise has
-    /// not expired.
-    pub fn promised(&self, now: Instant) -> Option<WorkerId> {
-        if now.boot != self.boot {
-            return None;
+    /// Takes in membership's verdict on `member`'s current lifetime.
+    pub fn verdict(&mut self, member: WorkerId, verdict: Verdict) {
+        match verdict {
+            Verdict::Dead => {
+                self.dead.insert(member);
+            }
+            Verdict::Alive | Verdict::Suspect => {
+                self.dead.remove(&member);
+            }
         }
-        self.promise_until
-            .filter(|&u| now.at < u)
-            .and(self.durable.holder)
     }
 
-    /// A reading from a new boot means the process restarted: everything
-    /// not durable is gone.
-    fn observe_clock(&mut self, now: Instant) {
-        if now.boot != self.boot {
-            *self = Self::recover(self.lease, self.durable, now);
-        }
+    /// Takes in that `member` runs incarnation `incarnation` now, as its
+    /// link's handshake shows: a holder of record with another incarnation
+    /// is a lifetime that is over.
+    pub fn lifetime(&mut self, member: WorkerId, incarnation: Incarnation) {
+        self.lifetimes.insert(member, incarnation);
+    }
+
+    /// The member this voter granted the lease to, if it holds it still:
+    /// not released, and its lifetime not over as far as the voter knows.
+    pub fn holding(&self) -> Option<Holder> {
+        let d = &self.durable;
+        d.holder.filter(|&h| !d.released && !self.over(h))
+    }
+
+    /// Whether `holder`'s lifetime is over, as far as this voter knows.
+    fn over(&self, holder: Holder) -> bool {
+        self.dead.contains(&holder.worker)
+            || self
+                .lifetimes
+                .get(&holder.worker)
+                .is_some_and(|&i| i != holder.incarnation)
     }
 
     /// Whether the voter would grant `candidate` a new token now.
-    fn check(&self, candidate: WorkerId, version: u64, now: u64) -> Result<(), Refusal> {
-        if self.quiet_until.is_some_and(|q| now < q) {
-            return Err(Refusal::Restarting);
+    fn check(&self, candidate: WorkerId, version: u64) -> Result<(), Refusal> {
+        let d = &self.durable;
+        if version < d.version {
+            return Err(Refusal::Behind { version: d.version });
         }
-        if version < self.durable.version {
-            return Err(Refusal::Behind {
-                version: self.durable.version,
-            });
-        }
-        if let (Some(until), Some(holder)) = (self.promise_until, self.durable.holder)
-            && now < until
-            && holder != candidate
+        if d.released {
+            if let Some(successor) = d.reserved
+                && successor != candidate
+                && !self.dead.contains(&successor)
+            {
+                return Err(Refusal::Reserved { successor });
+            }
+        } else if let Some(h) = d.holder
+            && h.worker != candidate
+            && !self.over(h)
         {
-            return Err(Refusal::Held { holder });
-        }
-        if let Some((successor, until)) = self.reserved
-            && now < until
-            && successor != candidate
-        {
-            return Err(Refusal::Reserved { successor });
+            return Err(Refusal::Held { holder: h.worker });
         }
         Ok(())
     }
 
-    /// Whether `token` from `from` is the one this voter last voted for.
-    fn of_record(&self, from: WorkerId, token: Stamp) -> bool {
-        self.durable.holder == Some(from) && self.durable.highest == token
+    /// Whether `token` from this lifetime of `from` is the one this voter
+    /// last granted.
+    fn of_record(&self, from: WorkerId, round: RoundId, token: Stamp) -> bool {
+        self.durable.highest == token
+            && self.durable.holder
+                == Some(Holder {
+                    worker: from,
+                    incarnation: round.incarnation,
+                })
     }
 
-    fn promise(&mut self, from: WorkerId, token: Stamp, version: u64, now: u64) {
-        self.durable.highest = token;
-        self.durable.holder = Some(from);
-        self.durable.version = self.durable.version.max(version);
-        self.promise_until = Some(now.saturating_add(self.lease));
-        self.reserved = None;
-    }
-
-    /// Handles a request from candidate `from` at `now` and returns the
-    /// reply.
-    pub fn handle(&mut self, from: WorkerId, request: LeaseRequest, now: Instant) -> LeaseReply {
-        self.observe_clock(now);
-        let at = now.at;
-        let highest = self.durable.highest;
-        let refused = |round, refusal| LeaseReply::Refused {
-            round,
-            refusal,
-            highest,
-        };
-        match request {
-            LeaseRequest::PreVote { round, version } => LeaseReply::PreVote {
+    /// The decision on a grant of `token` to `from`, which the voter has not
+    /// granted before.
+    fn grant(&self, from: WorkerId, round: RoundId, token: Stamp, version: u64) -> Vote {
+        let d = self.durable;
+        let refused = |refusal| Vote {
+            reply: LeaseReply::Refused {
                 round,
-                refusal: self.check(from, version, at).err(),
-                highest,
+                refusal,
+                highest: d.highest,
+            },
+            store: None,
+        };
+        if let Err(r) = self.check(from, version) {
+            return refused(r);
+        }
+        if token <= d.highest {
+            return refused(Refusal::Stale);
+        }
+        Vote {
+            reply: LeaseReply::Granted { round, token },
+            store: Some(VoterDurable {
+                highest: token,
+                holder: Some(Holder {
+                    worker: from,
+                    incarnation: round.incarnation,
+                }),
+                released: false,
+                reserved: None,
+                version: d.version.max(version),
+            }),
+        }
+    }
+
+    /// The decision on a grant or confirm of the token this voter granted
+    /// to `from` already: yes, and the version raised, unless the holder's
+    /// state is behind or it released the lease.
+    fn again(&self, round: RoundId, token: Stamp, version: u64) -> Vote {
+        let d = self.durable;
+        let refusal = if d.released {
+            Some(Refusal::Superseded)
+        } else if version < d.version {
+            Some(Refusal::Behind { version: d.version })
+        } else {
+            None
+        };
+        match refusal {
+            Some(refusal) => Vote {
+                reply: LeaseReply::Refused {
+                    round,
+                    refusal,
+                    highest: d.highest,
+                },
+                store: None,
+            },
+            None => Vote {
+                reply: LeaseReply::Granted { round, token },
+                store: (version > d.version).then_some(VoterDurable { version, ..d }),
+            },
+        }
+    }
+
+    /// Decides on `request` from candidate `from`. Changes nothing: the
+    /// [`Vote`] says what to store before the reply leaves.
+    pub fn vote(&self, from: WorkerId, request: &LeaseRequest) -> Vote {
+        let d = self.durable;
+        match *request {
+            LeaseRequest::PreVote { round, version } => Vote {
+                reply: LeaseReply::PreVote {
+                    round,
+                    refusal: self.check(from, version).err(),
+                    highest: d.highest,
+                },
+                store: None,
             },
             LeaseRequest::Grant {
                 round,
                 token,
                 version,
             } => {
-                // A repeated grant from the holder of record is a renewal.
-                let result = if self.of_record(from, token) {
-                    self.renewable(version)
+                if self.of_record(from, round, token) {
+                    // A copy of a grant already given.
+                    self.again(round, token, version)
                 } else {
-                    self.check(from, version, at).and_then(|()| {
-                        if token > highest {
-                            Ok(())
-                        } else {
-                            Err(Refusal::Stale)
-                        }
-                    })
-                };
-                match result {
-                    Ok(()) => {
-                        self.promise(from, token, version, at);
-                        LeaseReply::Granted { round, token }
-                    }
-                    Err(r) => refused(round, r),
+                    self.grant(from, round, token, version)
                 }
             }
-            LeaseRequest::Renew {
+            LeaseRequest::Confirm {
                 round,
                 token,
                 version,
             } => {
-                let result = if self.of_record(from, token) {
-                    self.renewable(version)
-                } else if token > highest {
+                if self.of_record(from, round, token) {
+                    self.again(round, token, version)
+                } else if token > d.highest {
                     // A grant that a majority gave without this voter: the
-                    // renewal asks for the same promise, under the same
-                    // checks as a grant that arrives late.
-                    self.check(from, version, at)
+                    // confirm asks for it, under the same checks as a grant
+                    // that arrives late.
+                    self.grant(from, round, token, version)
                 } else {
-                    Err(Refusal::Superseded)
-                };
-                match result {
-                    Ok(()) => {
-                        self.promise(from, token, version, at);
-                        LeaseReply::Granted { round, token }
+                    Vote {
+                        reply: LeaseReply::Refused {
+                            round,
+                            refusal: Refusal::Superseded,
+                            highest: d.highest,
+                        },
+                        store: None,
                     }
-                    Err(r) => refused(round, r),
                 }
             }
             LeaseRequest::Release {
@@ -631,31 +734,53 @@ impl LeaseVoter {
                 token,
                 successor,
             } => {
-                if !self.of_record(from, token) {
-                    return refused(round, Refusal::Superseded);
+                let released = VoterDurable {
+                    released: true,
+                    reserved: successor,
+                    ..d
+                };
+                if self.of_record(from, round, token) {
+                    Vote {
+                        reply: LeaseReply::Released { round },
+                        store: (released != d).then_some(released),
+                    }
+                } else if token > d.highest && self.check(from, u64::MAX).is_ok() {
+                    // A token this voter never granted, which a grant could
+                    // still bring: it takes the release first, so that the
+                    // grant, should it arrive, finds the token used.
+                    Vote {
+                        reply: LeaseReply::Released { round },
+                        store: Some(VoterDurable {
+                            highest: token,
+                            holder: Some(Holder {
+                                worker: from,
+                                incarnation: round.incarnation,
+                            }),
+                            ..released
+                        }),
+                    }
+                } else {
+                    Vote {
+                        reply: LeaseReply::Refused {
+                            round,
+                            refusal: Refusal::Superseded,
+                            highest: d.highest,
+                        },
+                        store: None,
+                    }
                 }
-                if self.promise_until.take().is_some() {
-                    self.reserved = successor.map(|s| (s, at.saturating_add(self.lease)));
-                }
-                LeaseReply::Released { round }
             }
         }
     }
 
-    /// Whether the holder of record may renew: renewals are accepted even
-    /// while restarting, since they extend a promise to the member the voter
-    /// already voted for and to nobody else.
-    fn renewable(&self, version: u64) -> Result<(), Refusal> {
-        if version < self.durable.version {
-            return Err(Refusal::Behind {
-                version: self.durable.version,
-            });
+    /// Decides on `request`, stores at once and returns the reply: for
+    /// callers whose storage cannot fail, such as simulations.
+    pub fn handle(&mut self, from: WorkerId, request: &LeaseRequest) -> LeaseReply {
+        let vote = self.vote(from, request);
+        if let Some(durable) = vote.store {
+            self.stored(durable);
         }
-        if self.reserved.is_some() {
-            // The holder of record handed the lease over already.
-            return Err(Refusal::Superseded);
-        }
-        Ok(())
+        vote.reply
     }
 }
 
@@ -666,18 +791,28 @@ impl LeaseVoter {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Round {
     id: RoundId,
-    started: u64,
+    /// Rounds since it started.
+    age: u64,
+    /// Rounds since it was last sent.
+    quiet: u64,
     yes: BTreeSet<WorkerId>,
     no: BTreeSet<WorkerId>,
+    /// Members that voters named as holders in refusals.
+    held_by: BTreeSet<WorkerId>,
+    /// A member a voter named as the successor it reserved the lease for.
+    reserved_for: Option<WorkerId>,
 }
 
 impl Round {
-    fn new(id: RoundId, started: u64) -> Self {
+    fn new(id: RoundId) -> Self {
         Self {
             id,
-            started,
+            age: 0,
+            quiet: 0,
             yes: BTreeSet::new(),
             no: BTreeSet::new(),
+            held_by: BTreeSet::new(),
+            reserved_for: None,
         }
     }
 
@@ -688,27 +823,26 @@ impl Round {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum State {
-    /// Not holding; the next attempt starts at `next`.
-    Idle { next: u64 },
+    /// Not holding; an attempt starts once `wait` more rounds have passed.
+    Idle { wait: u64 },
     /// Asking whether a majority would grant.
-    PreVote {
-        round: Round,
-        holder: Option<WorkerId>,
-    },
+    PreVote { round: Round },
     /// Asking a majority to grant `token`.
     Grant { round: Round, token: Stamp },
-    /// Holding `token` until `deadline`.
+    /// Holding `token`; `unconfirmed` rounds since the grant or the last
+    /// successful confirm; a confirm round, if one is under way.
     Holding {
         token: Stamp,
-        deadline: u64,
-        next_renew: u64,
-        renew: Option<Round>,
+        unconfirmed: u64,
+        confirm: Option<Round>,
     },
-    /// Stopped; dropping the lease, or reserving it for `successor`.
+    /// Releasing `token`, or reserving it for `successor`; then idle for
+    /// `then` rounds.
     Releasing {
         round: Round,
         token: Stamp,
         successor: Option<WorkerId>,
+        then: u64,
     },
 }
 
@@ -718,32 +852,36 @@ pub struct LeaseCandidate {
     id: WorkerId,
     config: LeaseConfig,
     rank: u32,
-    epoch: u64,
-    boot: BootId,
+    incarnation: Incarnation,
     version: u64,
+    /// The newest token it has seen.
     highest: Stamp,
+    /// The newest token it asked for.
+    last: Option<Stamp>,
+    /// A member that a voter names as holder said it is back, while this
+    /// one did not hold the lease: once idle, it releases `last`.
+    stray: bool,
     next_round: u64,
-    last_send: u64,
     state: State,
 }
 
 impl LeaseCandidate {
-    /// A candidate on worker `id` with succession rank `rank` (0 is the
-    /// most preferred), making tokens at view epoch `epoch`, started at
-    /// `now`. Its first attempt is at `now + rank × step`.
-    pub fn new(id: WorkerId, config: LeaseConfig, rank: u32, epoch: u64, now: Instant) -> Self {
-        let next = now.at + u64::from(rank) * config.step;
+    /// A candidate on worker `id`, in its lifetime `incarnation`, with
+    /// succession rank `rank` (0 is the most preferred). Its first attempt
+    /// comes after `rank × step` rounds.
+    pub fn new(id: WorkerId, incarnation: Incarnation, config: LeaseConfig, rank: u32) -> Self {
+        let wait = u64::from(rank) * config.step;
         Self {
             id,
             config,
             rank,
-            epoch,
-            boot: now.boot,
+            incarnation,
             version: 0,
             highest: Stamp::default(),
+            last: None,
+            stray: false,
             next_round: 0,
-            last_send: now.at,
-            state: State::Idle { next },
+            state: State::Idle { wait },
         }
     }
 
@@ -757,6 +895,11 @@ impl LeaseCandidate {
         self.rank
     }
 
+    /// The candidate's lease configuration.
+    pub fn config(&self) -> &LeaseConfig {
+        &self.config
+    }
+
     /// The candidate's state version.
     pub fn version(&self) -> u64 {
         self.version
@@ -767,25 +910,27 @@ impl LeaseCandidate {
         self.version = self.version.max(version);
     }
 
-    /// How many rounds the candidate has numbered in its incarnation.
-    pub fn rounds(&self) -> u64 {
-        self.next_round
+    /// The newest token this candidate has seen.
+    pub fn highest(&self) -> Stamp {
+        self.highest
     }
 
-    /// Numbers the candidate's rounds after `rounds`: for a candidate that
-    /// replaces another of the same incarnation, so that a late reply to a
-    /// round of the one it replaces never matches a round of its own.
-    pub fn resume_rounds(&mut self, rounds: u64) {
-        self.next_round = self.next_round.max(rounds);
+    /// Takes over what an earlier candidate of the same lifetime knew: its
+    /// round numbers, so that a late reply to one of its rounds never
+    /// matches one of this candidate's, the newest token it saw, and the
+    /// last token it asked for, which it releases when asked to.
+    pub fn continue_from(&mut self, earlier: &LeaseCandidate) {
+        self.next_round = self.next_round.max(earlier.next_round);
+        self.highest = self.highest.max(earlier.highest);
+        self.last = self.last.max(earlier.last);
+        self.version = self.version.max(earlier.version);
     }
 
-    /// The token under which this member may act at `now`, if it holds the
-    /// lease. Check it before every action.
-    pub fn holding(&self, now: Instant) -> Option<Stamp> {
+    /// The token under which this member may act, if it holds the lease.
+    /// Check it before every action.
+    pub fn holding(&self) -> Option<Stamp> {
         match self.state {
-            State::Holding {
-                token, deadline, ..
-            } if now.boot == self.boot && now.at < deadline => Some(token),
+            State::Holding { token, .. } => Some(token),
             _ => None,
         }
     }
@@ -800,54 +945,36 @@ impl LeaseCandidate {
         matches!(self.state, State::PreVote { .. } | State::Grant { .. })
     }
 
-    /// The holder's current deadline, if it holds the lease.
-    pub fn deadline(&self) -> Option<Instant> {
-        match self.state {
-            State::Holding { deadline, .. } => Some(Instant::new(self.boot, deadline)),
-            _ => None,
-        }
+    /// Whether a release or handover is under way.
+    pub fn is_releasing(&self) -> bool {
+        matches!(self.state, State::Releasing { .. })
     }
 
-    /// The next time [`tick`](Self::tick) has something to do.
-    pub fn next_wake(&self) -> Instant {
-        let at = match &self.state {
-            State::Idle { next } => *next,
-            State::PreVote { round, .. } | State::Grant { round, .. } => {
-                (round.started + self.config.hold()).min(self.last_send + self.config.resend)
-            }
+    /// Whether a confirm round is under way.
+    pub fn is_confirming(&self) -> bool {
+        matches!(
+            self.state,
             State::Holding {
-                deadline,
-                next_renew,
-                renew,
+                confirm: Some(_),
                 ..
-            } => {
-                let resend = renew
-                    .as_ref()
-                    .map_or(u64::MAX, |_| self.last_send + self.config.resend);
-                (*deadline).min(*next_renew).min(resend)
             }
-            State::Releasing { round, .. } => {
-                (round.started + self.config.lease).min(self.last_send + self.config.resend)
-            }
-        };
-        Instant::new(self.boot, at)
+        )
     }
 
     fn wait(&self) -> u64 {
         u64::from(self.rank) * self.config.step
     }
 
-    fn next_round_id(&mut self) -> RoundId {
-        self.next_round += 1;
-        RoundId {
-            incarnation: self.boot,
-            seq: self.next_round,
-        }
+    fn after_failure(&self) -> u64 {
+        self.config.retry + self.wait()
     }
 
-    fn round(&mut self, now: u64) -> Round {
-        self.last_send = now;
-        Round::new(self.next_round_id(), now)
+    fn new_round(&mut self) -> Round {
+        self.next_round += 1;
+        Round::new(RoundId {
+            incarnation: self.incarnation,
+            seq: self.next_round,
+        })
     }
 
     fn to_all(&self, request: LeaseRequest) -> Vec<Output> {
@@ -858,111 +985,15 @@ impl LeaseCandidate {
             .collect()
     }
 
-    fn start_attempt(&mut self, now: u64) -> Vec<Output> {
-        let round = self.round(now);
-        let request = LeaseRequest::PreVote {
-            round: round.id,
-            version: self.version,
-        };
-        self.state = State::PreVote {
-            round,
-            holder: None,
-        };
-        self.to_all(request)
-    }
-
-    fn next_token(&self) -> Stamp {
-        Stamp {
-            epoch: self.epoch.max(self.highest.epoch),
-            sequence: self.highest.sequence + 1,
-        }
-    }
-
-    /// Gives up the current attempt: tells the voters that granted to drop
-    /// their promise, and the holder that blocked it that this candidate is
-    /// back.
-    fn abandon(&mut self, now: u64) -> Vec<Output> {
-        let mut out = Vec::new();
-        let idle = State::Idle {
-            next: now + self.config.retry + self.wait(),
-        };
-        match std::mem::replace(&mut self.state, idle) {
-            State::Grant { round, token } => {
-                let release = LeaseRequest::Release {
-                    round: self.next_round_id(),
-                    token,
-                    successor: None,
-                };
-                out.extend(
-                    round
-                        .yes
-                        .iter()
-                        .map(|&v| Output::Request(v, release.clone())),
-                );
-            }
-            State::PreVote {
-                holder: Some(h), ..
-            } if h != self.id => out.push(Output::Peer(
-                h,
-                PeerMessage::Back {
-                    rank: self.rank,
-                    version: self.version,
-                },
-            )),
-            _ => {}
-        }
-        out
-    }
-
-    fn stop(&mut self, token: Stamp, reason: StopReason, now: u64) -> Vec<Output> {
-        self.state = State::Idle {
-            next: now + self.config.retry + self.wait(),
-        };
-        vec![Output::Event(LeaseEvent::Stopped { token, reason })]
-    }
-
-    /// Ends the holding if the deadline has passed.
-    fn expire(&mut self, now: u64) -> Vec<Output> {
-        match self.state {
-            State::Holding {
-                token, deadline, ..
-            } if now >= deadline => self.stop(token, StopReason::Expired, now),
-            _ => Vec::new(),
-        }
-    }
-
-    /// A reading from another boot: this machine's state belongs to a
-    /// process that is gone. Start over, holding nothing.
-    fn observe_clock(&mut self, now: Instant) -> Vec<Output> {
-        if now.boot == self.boot {
-            return Vec::new();
-        }
-        let out = match self.state {
-            State::Holding { token, .. } => vec![Output::Event(LeaseEvent::Stopped {
-                token,
-                reason: StopReason::Expired,
-            })],
-            _ => Vec::new(),
-        };
-        self.boot = now.boot;
-        self.next_round = 0;
-        self.last_send = now.at;
-        self.state = State::Idle {
-            next: now.at + self.wait(),
-        };
-        out
-    }
-
-    /// The current round's request, for voters that have not answered.
-    fn resend(&mut self, now: u64) -> Vec<Output> {
-        let (round, request) = match &self.state {
-            State::Idle { .. } => return Vec::new(),
-            State::Holding { renew: None, .. } => return Vec::new(),
-            State::PreVote { round, .. } => (
+    fn request(&self) -> Option<(&Round, LeaseRequest)> {
+        let version = self.version;
+        Some(match &self.state {
+            State::Idle { .. } | State::Holding { confirm: None, .. } => return None,
+            State::PreVote { round } => (
                 round,
                 LeaseRequest::PreVote {
                     round: round.id,
-                    version: self.version,
+                    version,
                 },
             ),
             State::Grant { round, token } => (
@@ -970,25 +1001,26 @@ impl LeaseCandidate {
                 LeaseRequest::Grant {
                     round: round.id,
                     token: *token,
-                    version: self.version,
+                    version,
                 },
             ),
             State::Holding {
                 token,
-                renew: Some(round),
+                confirm: Some(round),
                 ..
             } => (
                 round,
-                LeaseRequest::Renew {
+                LeaseRequest::Confirm {
                     round: round.id,
                     token: *token,
-                    version: self.version,
+                    version,
                 },
             ),
             State::Releasing {
                 round,
                 token,
                 successor,
+                ..
             } => (
                 round,
                 LeaseRequest::Release {
@@ -997,80 +1029,219 @@ impl LeaseCandidate {
                     successor: *successor,
                 },
             ),
+        })
+    }
+
+    fn round_mut(&mut self) -> Option<&mut Round> {
+        match &mut self.state {
+            State::PreVote { round }
+            | State::Grant { round, .. }
+            | State::Releasing { round, .. }
+            | State::Holding {
+                confirm: Some(round),
+                ..
+            } => Some(round),
+            _ => None,
+        }
+    }
+
+    /// Sends the current round's request to every voter.
+    fn send_round(&self) -> Vec<Output> {
+        self.request()
+            .map(|(_, r)| self.to_all(r))
+            .unwrap_or_default()
+    }
+
+    fn start_attempt(&mut self) -> Vec<Output> {
+        let round = self.new_round();
+        self.state = State::PreVote { round };
+        self.send_round()
+    }
+
+    fn start_confirm(&mut self) -> Vec<Output> {
+        let round = self.new_round();
+        if let State::Holding { confirm, .. } = &mut self.state {
+            *confirm = Some(round);
+        }
+        self.send_round()
+    }
+
+    /// Releases `token` to every voter, reserving the lease for
+    /// `successor` if given, then waits `then` rounds.
+    fn start_release(
+        &mut self,
+        token: Stamp,
+        successor: Option<WorkerId>,
+        then: u64,
+    ) -> Vec<Output> {
+        if self.last.is_none_or(|last| token >= last) {
+            self.stray = false;
+        }
+        let round = self.new_round();
+        self.state = State::Releasing {
+            round,
+            token,
+            successor,
+            then,
         };
-        let out = self
-            .config
+        self.send_round()
+    }
+
+    /// The token to release when giving up what this candidate may hold at
+    /// some voter: the newest it asked for. A voter that keeps an older
+    /// one of this lifetime takes the newer release over it.
+    fn last_token(&self, token: Stamp) -> Stamp {
+        self.last.map_or(token, |t| t.max(token))
+    }
+
+    /// A failed attempt: tells the holders that blocked it that this
+    /// candidate is back, nudges a successor that a reservation waits for,
+    /// and releases what a grant round may have left at voters.
+    fn fail_attempt(&mut self) -> Vec<Output> {
+        let then = self.after_failure();
+        let state = std::mem::replace(&mut self.state, State::Idle { wait: then });
+        let (round, token) = match state {
+            State::PreVote { round } => (round, None),
+            State::Grant { round, token } => (round, Some(token)),
+            other => {
+                self.state = other;
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for &h in round.held_by.iter().filter(|&&h| h != self.id) {
+            out.push(Output::Peer(
+                h,
+                PeerMessage::Back {
+                    rank: self.rank,
+                    version: self.version,
+                },
+            ));
+        }
+        if let Some(s) = round.reserved_for.filter(|&s| s != self.id) {
+            out.push(Output::Peer(
+                s,
+                PeerMessage::TakeOver {
+                    token: self.highest,
+                },
+            ));
+        }
+        match (token, self.last) {
+            (Some(token), _) => {
+                let last = self.last_token(token);
+                out.extend(self.start_release(last, None, then));
+            }
+            (None, Some(last)) if self.stray => {
+                out.extend(self.start_release(last, None, then));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The candidate is idle again after a release round: if a member said
+    /// it is back meanwhile, the newest token is released again.
+    fn released(&mut self, then: u64) -> Vec<Output> {
+        self.state = State::Idle { wait: then };
+        match self.last {
+            Some(last) if self.stray => self.start_release(last, None, then),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Stops holding `token` for `reason`, and releases it: then it waits
+    /// `then` rounds before it asks again.
+    fn stop(&mut self, token: Stamp, reason: StopReason, then: u64) -> Vec<Output> {
+        let mut out = vec![Output::Event(LeaseEvent::Stopped { token, reason })];
+        let last = self.last_token(token);
+        out.extend(self.start_release(last, None, then));
+        out
+    }
+
+    /// Drives the candidate by one of its own rounds: attempts, confirms,
+    /// resends, and giving up rounds that no majority answers. Call it at
+    /// the pace of the member's loop; the pace decides nothing but how soon
+    /// things happen.
+    pub fn tick(&mut self) -> Vec<Output> {
+        let resend = self.config.resend;
+        let attempt = self.config.attempt;
+        match &mut self.state {
+            State::Idle { wait } => {
+                if *wait == 0 {
+                    return self.start_attempt();
+                }
+                *wait -= 1;
+                Vec::new()
+            }
+            State::PreVote { round } | State::Grant { round, .. } => {
+                round.age += 1;
+                if round.age >= attempt {
+                    return self.fail_attempt();
+                }
+                self.resend_due(resend)
+            }
+            State::Releasing { round, then, .. } => {
+                round.age += 1;
+                if round.age >= attempt {
+                    let then = *then;
+                    return self.released(then);
+                }
+                self.resend_due(resend)
+            }
+            State::Holding {
+                token,
+                unconfirmed,
+                confirm,
+            } => {
+                let token = *token;
+                *unconfirmed += 1;
+                let stop_after = self.config.stop_after;
+                if stop_after > 0 && *unconfirmed > stop_after {
+                    let then = self.after_failure();
+                    return self.stop(token, StopReason::Unconfirmed, then);
+                }
+                let every = self.config.confirm_every;
+                if confirm.is_some() {
+                    if let Some(round) = confirm {
+                        round.age += 1;
+                    }
+                    self.resend_due(resend)
+                } else if every > 0 && *unconfirmed >= every {
+                    self.start_confirm()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// The current request again to the voters that have not answered, if
+    /// it has gone unanswered for `resend` rounds.
+    fn resend_due(&mut self, resend: u64) -> Vec<Output> {
+        let Some(round) = self.round_mut() else {
+            return Vec::new();
+        };
+        round.quiet += 1;
+        if round.quiet < resend {
+            return Vec::new();
+        }
+        round.quiet = 0;
+        let Some((round, request)) = self.request() else {
+            return Vec::new();
+        };
+        self.config
             .voters
             .iter()
             .filter(|&&v| !round.answered(v))
             .map(|&v| Output::Request(v, request.clone()))
-            .collect();
-        self.last_send = now;
-        out
+            .collect()
     }
 
-    /// Drives the timers: attempts, renewals, deadlines and resends. Call it
-    /// at [`next_wake`](Self::next_wake) or later.
-    pub fn tick(&mut self, now: Instant) -> Vec<Output> {
-        let mut out = self.observe_clock(now);
-        let at = now.at;
-        out.extend(self.expire(at));
-        let hold = self.config.hold();
-        match &mut self.state {
-            State::Idle { next } if at >= *next => {
-                out.extend(self.start_attempt(at));
-                return out;
-            }
-            State::PreVote { round, .. } | State::Grant { round, .. }
-                if at >= round.started + hold =>
-            {
-                out.extend(self.abandon(at));
-                return out;
-            }
-            State::Holding {
-                token,
-                next_renew,
-                renew,
-                ..
-            } if at >= *next_renew => {
-                let token = *token;
-                *next_renew = at + self.config.renew_every;
-                self.next_round += 1;
-                let id = RoundId {
-                    incarnation: self.boot,
-                    seq: self.next_round,
-                };
-                *renew = Some(Round::new(id, at));
-                self.last_send = at;
-                out.extend(self.to_all(LeaseRequest::Renew {
-                    round: id,
-                    token,
-                    version: self.version,
-                }));
-                return out;
-            }
-            State::Releasing { round, .. } if at >= round.started + self.config.lease => {
-                self.state = State::Idle {
-                    next: at + self.config.retry + self.wait(),
-                };
-                return out;
-            }
-            _ => {}
-        }
-        if at >= self.last_send + self.config.resend {
-            out.extend(self.resend(at));
-        }
-        out
-    }
-
-    /// Handles a reply from voter `from` at `now`. Replies from non-voters,
-    /// to other rounds, or repeated, are ignored.
-    pub fn handle(&mut self, from: WorkerId, reply: LeaseReply, now: Instant) -> Vec<Output> {
-        let mut out = self.observe_clock(now);
-        let at = now.at;
-        out.extend(self.expire(at));
+    /// Handles a reply from voter `from`. Replies from non-voters, to other
+    /// rounds, or repeated, are ignored.
+    pub fn handle(&mut self, from: WorkerId, reply: LeaseReply) -> Vec<Output> {
         if self.config.voters.binary_search(&from).is_err() {
-            return out;
+            return Vec::new();
         }
         if let LeaseReply::PreVote { highest, .. } | LeaseReply::Refused { highest, .. } = reply {
             self.highest = self.highest.max(highest);
@@ -1080,23 +1251,11 @@ impl LeaseCandidate {
             // refusal answers an older copy of the request, sent before the
             // version rose. The voter stays unanswered, so the current copy
             // is sent to it again.
-            return out;
+            return Vec::new();
         }
         let quorum = self.config.quorum();
         let most_no = self.config.voters.len() - quorum;
-        let id = reply.round();
-        let round = match &mut self.state {
-            State::Idle { .. } | State::Holding { renew: None, .. } => return out,
-            State::PreVote { round, .. }
-            | State::Grant { round, .. }
-            | State::Releasing { round, .. }
-            | State::Holding {
-                renew: Some(round), ..
-            } => round,
-        };
-        if round.id != id || round.answered(from) {
-            return out;
-        }
+        let behind = self.is_behind(&reply);
         let ok = match (&self.state, &reply) {
             (State::PreVote { .. }, LeaseReply::PreVote { refusal, .. }) => refusal.is_none(),
             (State::Grant { token, .. }, LeaseReply::Granted { token: t, .. })
@@ -1104,109 +1263,117 @@ impl LeaseCandidate {
             (State::Releasing { .. }, LeaseReply::Released { .. }) => true,
             _ => false,
         };
-        let round = match &mut self.state {
-            State::PreVote { round, .. }
-            | State::Grant { round, .. }
-            | State::Releasing { round, .. }
-            | State::Holding {
-                renew: Some(round), ..
-            } => round,
-            _ => unreachable!("checked above"),
+        let Some(round) = self.round_mut() else {
+            return Vec::new();
         };
+        if round.id != reply.round() || round.answered(from) {
+            return Vec::new();
+        }
+        match reply {
+            LeaseReply::PreVote {
+                refusal: Some(Refusal::Held { holder }),
+                ..
+            }
+            | LeaseReply::Refused {
+                refusal: Refusal::Held { holder },
+                ..
+            } => {
+                round.held_by.insert(holder);
+            }
+            LeaseReply::PreVote {
+                refusal: Some(Refusal::Reserved { successor }),
+                ..
+            }
+            | LeaseReply::Refused {
+                refusal: Refusal::Reserved { successor },
+                ..
+            } => round.reserved_for = Some(successor),
+            _ => {}
+        }
         if ok {
             round.yes.insert(from);
         } else {
             round.no.insert(from);
         }
-        let (yes, no, started) = (round.yes.len(), round.no.len(), round.started);
-        let behind = self.is_behind(&reply);
-        match &mut self.state {
-            State::PreVote { holder, .. } => {
-                if let LeaseReply::PreVote {
-                    refusal: Some(Refusal::Held { holder: h }),
-                    ..
-                } = reply
-                {
-                    *holder = Some(h);
-                }
+        let (yes, no) = (round.yes.len(), round.no.len());
+        match &self.state {
+            State::PreVote { .. } => {
                 if yes >= quorum {
-                    let token = self.next_token();
-                    let round = self.round(at);
-                    let request = LeaseRequest::Grant {
-                        round: round.id,
-                        token,
-                        version: self.version,
-                    };
+                    let floor = self.last_token(self.highest).max(self.highest);
+                    let token = next_token(floor);
+                    self.last = Some(token);
+                    let round = self.new_round();
                     self.state = State::Grant { round, token };
-                    out.extend(self.to_all(request));
+                    self.send_round()
                 } else if no > most_no {
-                    out.extend(self.abandon(at));
+                    self.fail_attempt()
+                } else {
+                    Vec::new()
                 }
             }
             State::Grant { token, .. } => {
                 let token = *token;
                 if yes >= quorum {
-                    let deadline = started + self.config.hold();
-                    if at >= deadline {
-                        out.extend(self.abandon(at));
-                    } else {
-                        self.state = State::Holding {
-                            token,
-                            deadline,
-                            next_renew: started + self.config.renew_every,
-                            renew: None,
-                        };
-                        out.push(Output::Event(LeaseEvent::Acquired {
-                            token,
-                            deadline: Instant::new(self.boot, deadline),
-                        }));
-                    }
+                    self.stray = false;
+                    self.state = State::Holding {
+                        token,
+                        unconfirmed: 0,
+                        confirm: None,
+                    };
+                    vec![Output::Event(LeaseEvent::Acquired { token })]
                 } else if no > most_no {
-                    out.extend(self.abandon(at));
+                    self.fail_attempt()
+                } else {
+                    Vec::new()
                 }
             }
-            State::Holding {
-                token,
-                deadline,
-                renew,
-                ..
-            } => {
+            State::Holding { token, .. } => {
                 let token = *token;
                 if behind {
-                    out.extend(self.stop(token, StopReason::Behind, at));
+                    let then = self.after_failure();
+                    self.stop(token, StopReason::Behind, then)
                 } else if yes >= quorum {
-                    *deadline = (*deadline).max(started + self.config.hold());
-                    *renew = None;
-                    out.push(Output::Event(LeaseEvent::Renewed {
+                    self.state = State::Holding {
                         token,
-                        deadline: Instant::new(self.boot, *deadline),
-                    }));
+                        unconfirmed: 0,
+                        confirm: None,
+                    };
+                    vec![Output::Event(LeaseEvent::Confirmed { token })]
+                } else if no > most_no {
+                    let then = self.after_failure();
+                    self.stop(token, StopReason::Superseded, then)
+                } else {
+                    Vec::new()
                 }
             }
             State::Releasing {
-                token, successor, ..
+                token,
+                successor,
+                then,
+                ..
             } => {
-                let (token, successor) = (*token, *successor);
+                let (token, successor, then) = (*token, *successor, *then);
                 if yes >= quorum {
-                    self.state = State::Idle {
-                        next: at + self.config.retry + self.wait(),
+                    let mut out = match successor {
+                        Some(s) => vec![
+                            Output::Peer(s, PeerMessage::TakeOver { token }),
+                            Output::Event(LeaseEvent::HandedOver {
+                                token,
+                                successor: s,
+                            }),
+                        ],
+                        None => vec![Output::Event(LeaseEvent::Released { token })],
                     };
-                    if let Some(s) = successor {
-                        out.push(Output::Peer(s, PeerMessage::TakeOver { token }));
-                        out.push(Output::Event(LeaseEvent::HandedOver {
-                            token,
-                            successor: s,
-                        }));
-                    }
+                    out.extend(self.released(then));
+                    out
                 } else if no > most_no {
-                    self.state = State::Idle {
-                        next: at + self.config.retry + self.wait(),
-                    };
+                    self.released(then)
+                } else {
+                    Vec::new()
                 }
             }
-            State::Idle { .. } => {}
+            State::Idle { .. } => Vec::new(),
         }
-        out
     }
 
     /// Whether `reply` refuses with `behind` a version this candidate has
@@ -1225,15 +1392,11 @@ impl LeaseCandidate {
         )
     }
 
-    /// Whether a voter's reply to a renewal means the holder must stop at
-    /// once: the voter knows a state version newer than the holder's own,
-    /// so the holder's state is behind. Every other refusal counts against
-    /// the round, and the holder stops at its deadline if no majority
-    /// renews. A newer token in a refusal is no reason to stop: a rival that
-    /// left it at one voter may never have won, and one that won a majority
-    /// did so only after the holder's deadline, since every majority shares
-    /// a voter with the majority that last renewed the holder, and that
-    /// voter's promise outlasts the deadline.
+    /// Whether a voter's reply to a confirm means the holder must stop at
+    /// once: the voter knows a state version newer than the holder's own.
+    /// Any other refusal counts against the round, and the holder stops
+    /// only once a majority can no longer confirm: a newer token at one
+    /// voter may be a rival's that never won.
     fn is_behind(&self, reply: &LeaseReply) -> bool {
         matches!(
             reply,
@@ -1245,65 +1408,103 @@ impl LeaseCandidate {
     }
 
     /// Handles a message from another candidate.
-    pub fn handle_peer(&mut self, from: WorkerId, msg: PeerMessage, now: Instant) -> Vec<Output> {
-        let mut out = self.observe_clock(now);
-        out.extend(self.expire(now.at));
+    pub fn handle_peer(&mut self, from: WorkerId, msg: PeerMessage) -> Vec<Output> {
         match msg {
             PeerMessage::Back { rank, version } => {
-                if from != self.id
-                    && rank < self.rank
-                    && version >= self.version
-                    && self.holding(now).is_some()
-                {
-                    out.extend(self.hand_over(from, now));
+                if from == self.id {
+                    return Vec::new();
+                }
+                match self.state {
+                    State::Holding { .. } if rank < self.rank && version >= self.version => {
+                        self.hand_over(from)
+                    }
+                    State::Holding { .. } => Vec::new(),
+                    // A voter still names this member as holder, of a token
+                    // it no longer holds: release the newest it asked for,
+                    // which that voter takes over whatever older token it
+                    // keeps for this member; now if idle, else once idle.
+                    State::Idle { wait } => match self.last {
+                        Some(last) => self.start_release(last, None, wait),
+                        None => Vec::new(),
+                    },
+                    _ => {
+                        self.stray = self.last.is_some();
+                        Vec::new()
+                    }
                 }
             }
             PeerMessage::TakeOver { token } => {
                 self.highest = self.highest.max(token);
-                if matches!(self.state, State::Idle { .. }) {
-                    out.extend(self.start_attempt(now.at));
+                if self.is_idle() {
+                    self.start_attempt()
+                } else {
+                    Vec::new()
                 }
             }
         }
-        out
     }
 
-    fn give_up(&mut self, successor: Option<WorkerId>, now: Instant) -> Vec<Output> {
-        let mut out = self.observe_clock(now);
-        out.extend(self.expire(now.at));
+    /// Takes in a token learned outside the voters' replies: the holder
+    /// that another member announces, or the newest token a sink refused an
+    /// effect for. A holder of an older token stops: it is superseded.
+    pub fn observe(&mut self, token: Stamp) -> Vec<Output> {
+        self.highest = self.highest.max(token);
+        match self.state {
+            State::Holding { token: held, .. } if token > held => {
+                let then = self.after_failure();
+                self.stop(held, StopReason::Superseded, then)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes in that membership suspects this member, or declared it dead.
+    /// A holder stops at once and asks again at once: it holds again only
+    /// under a new grant, which the voters give it unless they declared it
+    /// dead and granted another meanwhile.
+    pub fn suspected(&mut self) -> Vec<Output> {
+        match self.state {
+            State::Holding { token, .. } => self.stop(token, StopReason::Suspected, 0),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Starts a confirm round now, dropping one under way: once a majority
+    /// answers that the token is still theirs, [`LeaseEvent::Confirmed`]
+    /// follows. Narrows, before an effect on a sink that cannot check
+    /// tokens, the time in which a newer holder may exist unknown to this
+    /// one; it cannot close it. Does nothing unless holding.
+    pub fn confirm(&mut self) -> Vec<Output> {
+        if self.holding().is_none() {
+            return Vec::new();
+        }
+        self.start_confirm()
+    }
+
+    fn give_up(&mut self, successor: Option<WorkerId>) -> Vec<Output> {
         let State::Holding { token, .. } = self.state else {
-            return out;
-        };
-        let round = self.round(now.at);
-        let request = LeaseRequest::Release {
-            round: round.id,
-            token,
-            successor,
-        };
-        self.state = State::Releasing {
-            round,
-            token,
-            successor,
+            return Vec::new();
         };
         let reason = match successor {
             Some(successor) => StopReason::HandingOver { successor },
             None => StopReason::Released,
         };
-        out.push(Output::Event(LeaseEvent::Stopped { token, reason }));
-        out.extend(self.to_all(request));
+        let mut out = vec![Output::Event(LeaseEvent::Stopped { token, reason })];
+        let then = self.after_failure();
+        out.extend(self.start_release(token, successor, then));
         out
     }
 
     /// Stops acting and releases the lease, so the next candidate need not
-    /// wait for it to expire. Does nothing unless holding.
-    pub fn release(&mut self, now: Instant) -> Vec<Output> {
-        self.give_up(None, now)
+    /// wait for anything. Does nothing unless holding.
+    pub fn release(&mut self) -> Vec<Output> {
+        self.give_up(None)
     }
 
     /// Stops acting and reserves the lease for `successor`, which is told
     /// to ask once a majority has reserved it. Does nothing unless holding.
-    pub fn hand_over(&mut self, successor: WorkerId, now: Instant) -> Vec<Output> {
-        self.give_up(Some(successor), now)
+    pub fn hand_over(&mut self, successor: WorkerId) -> Vec<Output> {
+        self.give_up(Some(successor))
     }
 }
 
@@ -1312,7 +1513,7 @@ impl LeaseCandidate {
 // ---------------------------------------------------------------------------
 
 /// Why a [`SinkFence`] refused an effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SinkRefusal {
     /// The effect's token is older than the newest seen.
     Stale {
@@ -1326,6 +1527,10 @@ pub enum SinkRefusal {
 /// The receiving side of a holder's effects: takes each effect id at most
 /// once, and refuses effects whose token is older than the newest it has
 /// seen, so a former holder that kept running cannot act through it.
+///
+/// A new holder first [raises](Self::raise) the fence of every sink it will
+/// read or write, then reads: whatever it reads then comes after every
+/// effect of an older epoch that the sink will ever take.
 ///
 /// Effect ids should come from the request an effect answers, so that a new
 /// holder redoing unanswered work produces the same ids. Taken ids are kept
@@ -1366,6 +1571,19 @@ impl<K: Ord> SinkFence<K> {
         self.taken.is_empty()
     }
 
+    /// Raises the fence to `token` without taking an effect: from now on,
+    /// effects under older tokens are refused. Refuses a token older than
+    /// the newest seen; raising to the newest again changes nothing.
+    pub fn raise(&mut self, token: Stamp) -> Result<(), SinkRefusal> {
+        if let Some(newest) = self.newest
+            && token < newest
+        {
+            return Err(SinkRefusal::Stale { newest });
+        }
+        self.newest = Some(token);
+        Ok(())
+    }
+
     /// Takes effect `id` under `token`, or refuses it. An accepted effect
     /// raises the newest token.
     pub fn accept(&mut self, token: Stamp, id: K) -> Result<(), SinkRefusal> {
@@ -1384,1181 +1602,4 @@ impl<K: Ord> SinkFence<K> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    const L: u64 = 1_000;
-    const M: u64 = 100;
-
-    fn config() -> LeaseConfig {
-        LeaseConfig::new([1, 2, 3], L, M)
-            .unwrap()
-            .with_step(100)
-            .with_renew_every(300)
-            .unwrap()
-            .with_retry(500)
-            .with_resend(50)
-    }
-
-    fn at(t: u64) -> Instant {
-        Instant::new(0, t)
-    }
-
-    /// Three voters (1, 2, 3) and some candidates. Every message is
-    /// delivered at once, except to voters that are down.
-    struct World {
-        voters: BTreeMap<WorkerId, (LeaseVoter, BootId)>,
-        down: BTreeSet<WorkerId>,
-        cands: BTreeMap<WorkerId, LeaseCandidate>,
-        events: Vec<(WorkerId, LeaseEvent)>,
-    }
-
-    impl World {
-        fn new(cands: &[(WorkerId, u32)]) -> Self {
-            Self {
-                voters: [1, 2, 3]
-                    .into_iter()
-                    .map(|v| (v, (LeaseVoter::new(L, at(0)), 0)))
-                    .collect(),
-                down: BTreeSet::new(),
-                cands: cands
-                    .iter()
-                    .map(|&(id, rank)| (id, LeaseCandidate::new(id, config(), rank, 1, at(0))))
-                    .collect(),
-                events: Vec::new(),
-            }
-        }
-
-        /// Delivers everything `from` asked for, and what follows from it.
-        fn run(&mut self, from: WorkerId, out: Vec<Output>, now: u64) {
-            let mut queue: Vec<(WorkerId, Output)> = out.into_iter().map(|o| (from, o)).collect();
-            while !queue.is_empty() {
-                let (from, o) = queue.remove(0);
-                let (by, next) = match o {
-                    Output::Request(v, req) => {
-                        if self.down.contains(&v) {
-                            continue;
-                        }
-                        let (voter, boot) = self.voters.get_mut(&v).unwrap();
-                        let reply = voter.handle(from, req, Instant::new(*boot, now));
-                        let c = self.cands.get_mut(&from).unwrap();
-                        (from, c.handle(v, reply, at(now)))
-                    }
-                    Output::Peer(to, msg) => match self.cands.get_mut(&to) {
-                        Some(c) => (to, c.handle_peer(from, msg, at(now))),
-                        None => continue,
-                    },
-                    Output::Event(e) => {
-                        self.events.push((from, e));
-                        continue;
-                    }
-                };
-                queue.extend(next.into_iter().map(|o| (by, o)));
-            }
-        }
-
-        fn tick(&mut self, id: WorkerId, now: u64) {
-            let out = self.cands.get_mut(&id).unwrap().tick(at(now));
-            self.run(id, out, now);
-        }
-
-        /// Ticks every candidate at every multiple of 10 in `from..to`.
-        fn advance(&mut self, from: u64, to: u64) {
-            for now in (from..to).step_by(10) {
-                let ids: Vec<_> = self.cands.keys().copied().collect();
-                for id in ids {
-                    self.tick(id, now);
-                }
-            }
-        }
-
-        fn holders(&self, now: u64) -> Vec<(WorkerId, Stamp)> {
-            self.cands
-                .iter()
-                .filter_map(|(&id, c)| Some((id, c.holding(at(now))?)))
-                .collect()
-        }
-
-        fn take_events(&mut self) -> Vec<(WorkerId, LeaseEvent)> {
-            std::mem::take(&mut self.events)
-        }
-    }
-
-    fn r(seq: u64) -> RoundId {
-        RoundId {
-            incarnation: 0,
-            seq,
-        }
-    }
-
-    fn token(epoch: u64, sequence: u64) -> Stamp {
-        Stamp { epoch, sequence }
-    }
-
-    #[test]
-    fn config_checks_timing() {
-        assert_eq!(
-            LeaseConfig::new(Vec::<WorkerId>::new(), L, M),
-            Err(Error::NoVoters)
-        );
-        assert!(matches!(
-            LeaseConfig::new([1], L, 0),
-            Err(Error::LeaseTiming { .. })
-        ));
-        assert!(matches!(
-            LeaseConfig::new([1], L, L),
-            Err(Error::LeaseTiming { .. })
-        ));
-        assert!(matches!(
-            LeaseConfig::new([1], L, M).unwrap().with_renew_every(900),
-            Err(Error::LeaseTiming { .. })
-        ));
-        let c = LeaseConfig::new([3, 1, 2, 1], 1_000, 50).unwrap();
-        assert_eq!(c.voters(), &[1, 2, 3]);
-        assert_eq!(c.quorum(), 2);
-        assert_eq!(c.hold(), 950);
-        // 50 / 1950 = 2.564...%
-        assert_eq!(c.max_drift_ppm(), 25_641);
-    }
-
-    #[test]
-    fn succession_ranks_every_member_the_same_way() {
-        let salt = ClusterSalt::derive(b"test");
-        let view = View::new(1, [10, 20, 30, 40]);
-        let order = succession(&salt, &view, b"leader");
-        assert_eq!(order.len(), 4);
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, vec![10, 20, 30, 40]);
-        assert_eq!(order, succession(&salt, &view, b"leader"));
-        assert_ne!(
-            (0..8)
-                .map(|i| succession(&salt, &view, &[i])[0])
-                .collect::<BTreeSet<_>>()
-                .len(),
-            1,
-            "different leases prefer different members"
-        );
-    }
-
-    #[test]
-    fn a_candidate_waits_its_rank_times_the_step() {
-        let mut c = LeaseCandidate::new(7, config(), 2, 1, at(1_000));
-        assert!(c.tick(at(1_199)).is_empty());
-        assert_eq!(c.next_wake(), at(1_200));
-        let out = c.tick(at(1_200));
-        assert_eq!(out.len(), 3);
-        assert!(
-            out.iter()
-                .all(|o| matches!(o, Output::Request(_, LeaseRequest::PreVote { .. })))
-        );
-    }
-
-    #[test]
-    fn the_preferred_candidate_wins_without_a_race() {
-        let mut w = World::new(&[(10, 0), (20, 1), (30, 2)]);
-        w.advance(0, 300);
-        assert_eq!(w.holders(300), vec![(10, token(1, 1))]);
-        // The others asked later, were refused, and hold nothing.
-        let acquired: Vec<_> = w
-            .take_events()
-            .into_iter()
-            .filter(|(_, e)| matches!(e, LeaseEvent::Acquired { .. }))
-            .collect();
-        assert_eq!(acquired.len(), 1);
-    }
-
-    #[test]
-    fn the_deadline_counts_from_the_start_of_the_round() {
-        let mut c = LeaseCandidate::new(10, config(), 0, 1, at(0));
-        let mut voters: Vec<LeaseVoter> = (0..3).map(|_| LeaseVoter::new(L, at(0))).collect();
-        // Pre-vote at 0, answered at 5; grant sent at 5, answered at 40.
-        let prevotes = c.tick(at(0));
-        let mut grants = Vec::new();
-        for (i, o) in prevotes.into_iter().enumerate() {
-            let Output::Request(v, req) = o else { panic!() };
-            let reply = voters[i].handle(10, req, at(5));
-            grants.extend(c.handle(v, reply, at(5)));
-        }
-        let mut events = Vec::new();
-        for (i, o) in grants.into_iter().enumerate() {
-            let Output::Request(v, req) = o else { panic!() };
-            let reply = voters[i].handle(10, req, at(40));
-            events.extend(c.handle(v, reply, at(40)));
-        }
-        assert!(events.contains(&Output::Event(LeaseEvent::Acquired {
-            token: token(1, 1),
-            deadline: at(5 + L - M),
-        })));
-        // Renewal starts at 305 and is answered at 390: the deadline is
-        // 305 + lease − margin, not 390 + ...
-        let renews = c.tick(at(305));
-        assert_eq!(renews.len(), 3);
-        let mut events = Vec::new();
-        for (i, o) in renews.into_iter().enumerate() {
-            let Output::Request(v, req) = o else { panic!() };
-            let reply = voters[i].handle(10, req, at(390));
-            events.extend(c.handle(v, reply, at(390)));
-        }
-        assert!(events.contains(&Output::Event(LeaseEvent::Renewed {
-            token: token(1, 1),
-            deadline: at(305 + L - M),
-        })));
-        assert_eq!(c.deadline(), Some(at(305 + L - M)));
-    }
-
-    #[test]
-    fn the_holder_stops_at_its_deadline_without_renewals() {
-        let mut w = World::new(&[(10, 0)]);
-        w.advance(0, 20);
-        assert_eq!(w.holders(20).len(), 1);
-        let deadline = w.cands[&10].deadline().unwrap().at;
-        assert_eq!(deadline, L - M);
-        w.down.extend([1, 2, 3]);
-        w.advance(20, deadline);
-        assert_eq!(w.holders(deadline - 1).len(), 1);
-        assert!(w.holders(deadline).is_empty());
-        w.tick(10, deadline);
-        assert!(w.take_events().contains(&(
-            10,
-            LeaseEvent::Stopped {
-                token: token(1, 1),
-                reason: StopReason::Expired
-            }
-        )));
-    }
-
-    #[test]
-    fn a_voter_grants_another_candidate_only_after_the_promise_expires() {
-        let mut v = LeaseVoter::new(L, at(0));
-        let granted = v.handle(
-            10,
-            LeaseRequest::Grant {
-                round: r(1),
-                token: token(1, 1),
-                version: 0,
-            },
-            at(0),
-        );
-        assert_eq!(
-            granted,
-            LeaseReply::Granted {
-                round: r(1),
-                token: token(1, 1)
-            }
-        );
-        let grant = |t| LeaseRequest::Grant {
-            round: r(2),
-            token: t,
-            version: 0,
-        };
-        assert_eq!(
-            v.handle(20, grant(token(1, 2)), at(L - 1)),
-            LeaseReply::Refused {
-                round: r(2),
-                refusal: Refusal::Held { holder: 10 },
-                highest: token(1, 1)
-            }
-        );
-        // Expired: a newer token is granted, an equal or older one is not.
-        assert!(matches!(
-            v.handle(20, grant(token(1, 1)), at(L)),
-            LeaseReply::Refused {
-                refusal: Refusal::Stale,
-                ..
-            }
-        ));
-        assert!(matches!(
-            v.handle(20, grant(token(0, 9)), at(L)),
-            LeaseReply::Refused {
-                refusal: Refusal::Stale,
-                ..
-            }
-        ));
-        assert!(matches!(
-            v.handle(20, grant(token(1, 2)), at(L)),
-            LeaseReply::Granted { .. }
-        ));
-        assert_eq!(v.durable().highest, token(1, 2));
-        assert_eq!(v.promised(at(L)), Some(20));
-        // The old holder can no longer renew or release.
-        assert!(matches!(
-            v.handle(
-                10,
-                LeaseRequest::Renew {
-                    round: r(3),
-                    token: token(1, 1),
-                    version: 0
-                },
-                at(L + 1)
-            ),
-            LeaseReply::Refused {
-                refusal: Refusal::Superseded,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn a_pre_vote_records_nothing() {
-        let mut v = LeaseVoter::new(L, at(0));
-        v.handle(
-            10,
-            LeaseRequest::Grant {
-                round: r(1),
-                token: token(1, 4),
-                version: 3,
-            },
-            at(0),
-        );
-        for (from, version, now) in [(10, 3, 5), (20, 3, 5), (20, 1, 5), (20, 9, 2_000)] {
-            let before = v.clone();
-            let reply = v.handle(
-                from,
-                LeaseRequest::PreVote {
-                    round: r(9),
-                    version,
-                },
-                at(now),
-            );
-            assert_eq!(v, before, "pre-vote from {from} at {now} changed the voter");
-            assert!(matches!(reply, LeaseReply::PreVote { highest, .. } if highest == token(1, 4)));
-        }
-        // And the answers say what a grant would get.
-        assert!(matches!(
-            v.handle(
-                20,
-                LeaseRequest::PreVote {
-                    round: r(9),
-                    version: 3
-                },
-                at(5)
-            ),
-            LeaseReply::PreVote {
-                refusal: Some(Refusal::Held { holder: 10 }),
-                ..
-            }
-        ));
-        assert!(matches!(
-            v.handle(
-                20,
-                LeaseRequest::PreVote {
-                    round: r(9),
-                    version: 3
-                },
-                at(L)
-            ),
-            LeaseReply::PreVote { refusal: None, .. }
-        ));
-    }
-
-    #[test]
-    fn a_restarted_voter_refuses_grants_for_one_lease_period() {
-        let mut v = LeaseVoter::new(L, at(0));
-        v.handle(
-            10,
-            LeaseRequest::Grant {
-                round: r(1),
-                token: token(1, 1),
-                version: 0,
-            },
-            at(0),
-        );
-        // The process restarts: a new boot, with only the durable state.
-        let durable = v.durable();
-        let mut v = LeaseVoter::recover(L, durable, Instant::new(1, 50));
-        assert!(v.is_quiet(Instant::new(1, 50 + L - 1)));
-        let grant = LeaseRequest::Grant {
-            round: r(2),
-            token: token(1, 2),
-            version: 0,
-        };
-        assert!(matches!(
-            v.handle(20, grant.clone(), Instant::new(1, 50 + L - 1)),
-            LeaseReply::Refused {
-                refusal: Refusal::Restarting,
-                ..
-            }
-        ));
-        // The holder of record may still renew: that promises nothing new.
-        assert!(matches!(
-            v.handle(
-                10,
-                LeaseRequest::Renew {
-                    round: r(3),
-                    token: token(1, 1),
-                    version: 0
-                },
-                Instant::new(1, 60)
-            ),
-            LeaseReply::Granted { .. }
-        ));
-        // After one lease period, grants are possible again (once the
-        // renewed promise has expired too).
-        assert!(!v.is_quiet(Instant::new(1, 50 + L)));
-        assert!(matches!(
-            v.handle(20, grant, Instant::new(1, 60 + L)),
-            LeaseReply::Granted { .. }
-        ));
-
-        // A voter that sees a new boot on its clock restarts by itself.
-        let mut v = LeaseVoter::new(L, at(0));
-        let reply = v.handle(
-            20,
-            LeaseRequest::PreVote {
-                round: r(1),
-                version: 0,
-            },
-            Instant::new(7, 0),
-        );
-        assert!(matches!(
-            reply,
-            LeaseReply::PreVote {
-                refusal: Some(Refusal::Restarting),
-                ..
-            }
-        ));
-        assert!(v.is_quiet(Instant::new(7, L - 1)));
-    }
-
-    #[test]
-    fn a_voter_refuses_a_candidate_whose_state_is_behind() {
-        let mut v = LeaseVoter::new(L, at(0));
-        v.handle(
-            10,
-            LeaseRequest::Grant {
-                round: r(1),
-                token: token(1, 1),
-                version: 5,
-            },
-            at(0),
-        );
-        assert_eq!(v.durable().version, 5);
-        let behind = Refusal::Behind { version: 5 };
-        assert!(matches!(
-            v.handle(20, LeaseRequest::PreVote { round: r(2), version: 4 }, at(L)),
-            LeaseReply::PreVote { refusal: Some(r), .. } if r == behind
-        ));
-        assert!(matches!(
-            v.handle(
-                20,
-                LeaseRequest::Grant {
-                    round: r(2),
-                    token: token(1, 2),
-                    version: 4
-                },
-                at(L)
-            ),
-            LeaseReply::Refused { refusal, .. } if refusal == behind
-        ));
-        v.observe_version(8);
-        assert!(matches!(
-            v.handle(
-                20,
-                LeaseRequest::Grant {
-                    round: r(2),
-                    token: token(1, 2),
-                    version: 5
-                },
-                at(L)
-            ),
-            LeaseReply::Refused {
-                refusal: Refusal::Behind { version: 8 },
-                ..
-            }
-        ));
-        assert!(matches!(
-            v.handle(
-                20,
-                LeaseRequest::Grant {
-                    round: r(2),
-                    token: token(1, 2),
-                    version: 8
-                },
-                at(L)
-            ),
-            LeaseReply::Granted { .. }
-        ));
-    }
-
-    #[test]
-    fn a_behind_candidate_never_acquires() {
-        let mut w = World::new(&[(10, 0), (20, 1)]);
-        w.cands.get_mut(&10).unwrap().set_version(4);
-        w.advance(0, 20);
-        assert_eq!(w.holders(20), vec![(10, token(1, 1))]);
-        // 10 releases; 20 is behind version 4 and is refused.
-        let out = w.cands.get_mut(&10).unwrap().release(at(20));
-        w.run(10, out, 20);
-        w.cands.get_mut(&10).unwrap().set_version(4);
-        w.down.clear();
-        // Keep 10 from trying again: remove it.
-        w.cands.remove(&10);
-        w.advance(20, 3_000);
-        assert!(w.holders(3_000).is_empty());
-        w.cands.get_mut(&20).unwrap().set_version(4);
-        w.advance(3_000, 4_000);
-        assert_eq!(w.holders(4_000).len(), 1);
-        assert_eq!(w.holders(4_000)[0].0, 20);
-    }
-
-    #[test]
-    fn tokens_grow_strictly_from_grant_to_grant() {
-        let mut w = World::new(&[(10, 0), (20, 1)]);
-        let mut tokens = Vec::new();
-        let mut now = 0;
-        for i in 0..6 {
-            w.advance(now, now + 2_000);
-            now += 2_000;
-            let holders = w.holders(now);
-            assert_eq!(holders.len(), 1, "round {i}");
-            let (who, t) = holders[0];
-            tokens.push(t);
-            let out = w.cands.get_mut(&who).unwrap().release(at(now));
-            w.run(who, out, now);
-        }
-        assert!(tokens.windows(2).all(|p| p[0] < p[1]), "{tokens:?}");
-        assert!(tokens.iter().all(|t| t.epoch == 1));
-    }
-
-    #[test]
-    fn release_lets_the_next_candidate_in_at_once() {
-        let mut w = World::new(&[(10, 0), (20, 1)]);
-        w.advance(0, 20);
-        assert_eq!(w.holders(20)[0].0, 10);
-        let out = w.cands.get_mut(&10).unwrap().release(at(20));
-        assert!(
-            w.cands[&10].holding(at(20)).is_none(),
-            "stops before asking"
-        );
-        w.run(10, out, 20);
-        // 20 asks at its next attempt; no voter waits for 10's lease.
-        let next = w.cands[&20].next_wake().at;
-        assert!(next < L, "20 tries again at {next}");
-        w.cands.remove(&10);
-        w.advance(20, next + 10);
-        assert_eq!(w.holders(next + 10)[0].0, 20);
-    }
-
-    #[test]
-    fn a_planned_handover_has_no_gap_and_no_overlap() {
-        let mut w = World::new(&[(10, 0), (20, 1), (30, 2)]);
-        w.advance(0, 100);
-        let (_, old) = w.holders(100)[0];
-        w.take_events();
-        let out = w.cands.get_mut(&10).unwrap().hand_over(30, at(100));
-        assert!(
-            w.cands[&10].holding(at(100)).is_none(),
-            "the holder stops first"
-        );
-        // A third candidate is refused while the lease is reserved.
-        let mut v = w.voters[&1].0.clone();
-        w.run(10, out, 100);
-        let events = w.take_events();
-        assert!(events.contains(&(
-            10,
-            LeaseEvent::Stopped {
-                token: old,
-                reason: StopReason::HandingOver { successor: 30 }
-            }
-        )));
-        assert!(events.contains(&(
-            10,
-            LeaseEvent::HandedOver {
-                token: old,
-                successor: 30
-            }
-        )));
-        // The successor acquired in the same instant: no gap.
-        let holders = w.holders(100);
-        assert_eq!(holders.len(), 1);
-        assert_eq!(holders[0].0, 30);
-        assert!(holders[0].1 > old);
-        // On a voter that has reserved but not yet granted, others are refused.
-        v.handle(
-            10,
-            LeaseRequest::Release {
-                round: r(50),
-                token: old,
-                successor: Some(30),
-            },
-            at(100),
-        );
-        assert!(matches!(
-            v.handle(
-                20,
-                LeaseRequest::PreVote {
-                    round: r(1),
-                    version: 0
-                },
-                at(101)
-            ),
-            LeaseReply::PreVote {
-                refusal: Some(Refusal::Reserved { successor: 30 }),
-                ..
-            }
-        ));
-        assert!(matches!(
-            v.handle(
-                30,
-                LeaseRequest::PreVote {
-                    round: r(1),
-                    version: 0
-                },
-                at(101)
-            ),
-            LeaseReply::PreVote { refusal: None, .. }
-        ));
-    }
-
-    #[test]
-    fn a_holder_yields_to_an_earlier_candidate_that_is_back() {
-        let mut w = World::new(&[(20, 1), (30, 2)]);
-        w.advance(0, 300);
-        assert_eq!(w.holders(300)[0].0, 20);
-        // The preferred member comes back.
-        w.cands
-            .insert(10, LeaseCandidate::new(10, config(), 0, 1, at(300)));
-        w.take_events();
-        w.advance(300, 400);
-        let events = w.take_events();
-        assert!(events.iter().any(|(id, e)| *id == 20
-            && matches!(
-                e,
-                LeaseEvent::Stopped {
-                    reason: StopReason::HandingOver { successor: 10 },
-                    ..
-                }
-            )));
-        assert_eq!(w.holders(400)[0].0, 10);
-        // A later candidate coming back does not take it.
-        w.cands.remove(&30);
-        w.cands
-            .insert(30, LeaseCandidate::new(30, config(), 2, 1, at(400)));
-        w.advance(400, 2_000);
-        assert_eq!(w.holders(2_000)[0].0, 10);
-    }
-
-    #[test]
-    fn a_rival_that_never_won_does_not_stop_the_holder() {
-        let mut w = World::new(&[(10, 0)]);
-        w.advance(0, 20);
-        let (_, t) = w.holders(20)[0];
-        // The holder's renewals miss voter 3 for longer than a lease, so its
-        // promise runs out; a rival's attempt then gets voter 3 alone to
-        // vote for a newer token, and fails.
-        w.down.insert(3);
-        w.advance(20, 1_100);
-        let rival = token(t.epoch, t.sequence + 1);
-        let grant = LeaseRequest::Grant {
-            round: r(1),
-            token: rival,
-            version: 0,
-        };
-        let v3 = &mut w.voters.get_mut(&3).unwrap().0;
-        assert!(matches!(
-            v3.handle(11, grant, at(1_100)),
-            LeaseReply::Granted { .. }
-        ));
-        // Voter 3 refuses every renewal now, with a newer token than the
-        // holder's; voters 1 and 2 keep renewing, and the holder keeps the
-        // lease.
-        w.down.clear();
-        w.take_events();
-        w.advance(1_100, 4_000);
-        assert_eq!(w.holders(4_000), vec![(10, t)]);
-        let events = w.take_events();
-        assert!(
-            !events
-                .iter()
-                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. })),
-            "{events:?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|(_, e)| matches!(e, LeaseEvent::Renewed { .. }))
-        );
-        let d = w.voters[&3].0.durable();
-        assert_eq!((d.highest, d.holder), (rival, Some(11)));
-
-        // Once a majority refuses, the holder stops at its deadline, not
-        // before and not after.
-        let deadline = w.cands[&10].deadline().unwrap().at;
-        w.down.insert(2);
-        w.advance(4_000, deadline);
-        assert_eq!(w.holders(deadline - 1), vec![(10, t)]);
-        w.advance(deadline, deadline + 20);
-        assert!(w.holders(deadline).is_empty());
-        assert!(w.take_events().contains(&(
-            10,
-            LeaseEvent::Stopped {
-                token: t,
-                reason: StopReason::Expired
-            }
-        )));
-    }
-
-    #[test]
-    fn a_holder_ignores_a_refusal_of_its_own_older_renewal() {
-        let mut w = World::new(&[(10, 0)]);
-        w.cands.get_mut(&10).unwrap().set_version(22);
-        w.advance(0, 20);
-        let (_, t) = w.holders(20)[0];
-        w.take_events();
-        let c = w.cands.get_mut(&10).unwrap();
-        // A renewal round starts with version 22, and the holder's version
-        // rises to 23 before any voter answers; the resend carries 23.
-        let first = c.tick(at(300));
-        assert_eq!(first.len(), 3);
-        c.set_version(23);
-        let resend = c.tick(at(350));
-        assert_eq!(resend.len(), 3);
-        let request = |out: &[Output], to: WorkerId| {
-            out.iter()
-                .find_map(|o| match o {
-                    Output::Request(v, req) if *v == to => Some(req.clone()),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        // At voter 1 the resend overtakes the first copy, which is then
-        // refused as behind version 23, and that refusal reaches the holder
-        // first.
-        let v1 = &mut w.voters.get_mut(&1).unwrap().0;
-        let granted = v1.handle(10, request(&resend, 1), at(360));
-        let refused = v1.handle(10, request(&first, 1), at(361));
-        assert!(matches!(
-            refused,
-            LeaseReply::Refused {
-                refusal: Refusal::Behind { version: 23 },
-                ..
-            }
-        ));
-        let c = w.cands.get_mut(&10).unwrap();
-        assert!(c.handle(1, refused, at(362)).is_empty());
-        assert_eq!(c.holding(at(362)), Some(t));
-        assert!(c.handle(1, granted, at(363)).is_empty());
-        let v2 = &mut w.voters.get_mut(&2).unwrap().0;
-        let reply = v2.handle(10, request(&resend, 2), at(364));
-        let c = w.cands.get_mut(&10).unwrap();
-        assert!(matches!(
-            c.handle(2, reply, at(365))[..],
-            [Output::Event(LeaseEvent::Renewed { token, .. })] if token == t
-        ));
-
-        // A voter that knows a newer version than the holder's own stops it
-        // at once: the holder's state is behind.
-        let v3 = &mut w.voters.get_mut(&3).unwrap().0;
-        v3.observe_version(24);
-        let reply = v3.handle(10, request(&resend, 3), at(366));
-        let c = w.cands.get_mut(&10).unwrap();
-        let next = c.tick(at(650));
-        assert_eq!(next.len(), 3);
-        let LeaseReply::Refused {
-            refusal, highest, ..
-        } = reply
-        else {
-            panic!("{reply:?}")
-        };
-        assert_eq!(refusal, Refusal::Behind { version: 24 });
-        let round = request(&next, 3).round();
-        let out = c.handle(
-            3,
-            LeaseReply::Refused {
-                round,
-                refusal,
-                highest,
-            },
-            at(651),
-        );
-        assert_eq!(
-            out,
-            vec![Output::Event(LeaseEvent::Stopped {
-                token: t,
-                reason: StopReason::Behind
-            })]
-        );
-        assert_eq!(c.holding(at(651)), None);
-    }
-
-    #[test]
-    fn a_voter_that_missed_the_grant_takes_the_renewal_as_the_grant() {
-        let mut w = World::new(&[(10, 0)]);
-        w.down.insert(3);
-        w.advance(0, 20);
-        let (_, t) = w.holders(20)[0];
-        assert_eq!(w.voters[&3].0.durable().highest, Stamp::default());
-        // Voter 3 is reachable again before the first renewal.
-        w.down.clear();
-        w.take_events();
-        w.advance(20, 2_000);
-        assert_eq!(w.holders(2_000), vec![(10, t)]);
-        assert!(
-            !w.take_events()
-                .iter()
-                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. })),
-            "the holder kept the lease"
-        );
-        let d = w.voters[&3].0.durable();
-        assert_eq!((d.highest, d.holder), (t, Some(10)));
-
-        // A renewal is not a grant where the voter's own check fails: a
-        // live promise to another member.
-        let mut v = LeaseVoter::new(L, at(0));
-        let grant = |round, token| LeaseRequest::Grant {
-            round,
-            token,
-            version: 0,
-        };
-        v.handle(20, grant(r(1), token(1, 1)), at(0));
-        let renew = LeaseRequest::Renew {
-            round: r(2),
-            token: token(1, 2),
-            version: 0,
-        };
-        assert!(matches!(
-            v.handle(10, renew.clone(), at(10)),
-            LeaseReply::Refused {
-                refusal: Refusal::Held { holder: 20 },
-                ..
-            }
-        ));
-        assert!(matches!(
-            v.handle(10, renew, at(L)),
-            LeaseReply::Granted { .. }
-        ));
-        // Nor is one under a token that is not newer than the voter's.
-        assert!(matches!(
-            v.handle(
-                20,
-                LeaseRequest::Renew {
-                    round: r(3),
-                    token: token(1, 1),
-                    version: 0
-                },
-                at(L)
-            ),
-            LeaseReply::Refused {
-                refusal: Refusal::Superseded,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn a_holder_keeps_the_lease_when_a_voter_that_missed_the_grant_refuses() {
-        let mut w = World::new(&[(10, 0)]);
-        w.down.insert(3);
-        w.advance(0, 20);
-        let (_, t) = w.holders(20)[0];
-        // Voter 3 restarts without the grant, and refuses to promise
-        // anything for one lease period: the holder renews with 1 and 2.
-        w.voters.get_mut(&3).unwrap().0 =
-            LeaseVoter::recover(L, VoterDurable::default(), Instant::new(1, 20));
-        w.voters.get_mut(&3).unwrap().1 = 1;
-        w.down.clear();
-        w.take_events();
-        w.advance(20, 3_000);
-        assert_eq!(w.holders(3_000), vec![(10, t)]);
-        assert!(
-            !w.take_events()
-                .iter()
-                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. }))
-        );
-
-        // A voter outside the majority voted for the same token in a rival's
-        // attempt, which failed: it refuses every renewal, and the holder
-        // keeps the lease with the others.
-        let mut w = World::new(&[(10, 0)]);
-        w.down.insert(3);
-        w.advance(0, 20);
-        let (_, t) = w.holders(20)[0];
-        let v3 = &mut w.voters.get_mut(&3).unwrap().0;
-        let grant = LeaseRequest::Grant {
-            round: r(1),
-            token: t,
-            version: 0,
-        };
-        assert!(matches!(
-            v3.handle(11, grant, at(20)),
-            LeaseReply::Granted { .. }
-        ));
-        let release = LeaseRequest::Release {
-            round: r(2),
-            token: t,
-            successor: None,
-        };
-        v3.handle(11, release, at(20));
-        w.down.clear();
-        w.take_events();
-        w.advance(20, 3_000);
-        assert_eq!(w.holders(3_000), vec![(10, t)]);
-        assert!(
-            !w.take_events()
-                .iter()
-                .any(|(_, e)| matches!(e, LeaseEvent::Stopped { .. }))
-        );
-    }
-
-    #[test]
-    fn a_minority_of_voters_is_not_enough() {
-        let mut w = World::new(&[(10, 0)]);
-        w.down.extend([2, 3]);
-        w.advance(0, 5_000);
-        assert!(w.holders(5_000).is_empty());
-        w.down.remove(&3);
-        w.advance(5_000, 7_000);
-        assert_eq!(w.holders(7_000).len(), 1);
-    }
-
-    #[test]
-    fn a_candidate_ignores_foreign_and_repeated_replies() {
-        let mut c = LeaseCandidate::new(10, config(), 0, 1, at(0));
-        let out = c.tick(at(0));
-        let Output::Request(_, LeaseRequest::PreVote { round, .. }) = out[0] else {
-            panic!()
-        };
-        let yes = |round| LeaseReply::PreVote {
-            round,
-            refusal: None,
-            highest: Stamp::default(),
-        };
-        assert!(c.handle(99, yes(round), at(1)).is_empty(), "not a voter");
-        assert!(
-            c.handle(
-                1,
-                yes(RoundId {
-                    seq: round.seq + 7,
-                    ..round
-                }),
-                at(1)
-            )
-            .is_empty(),
-            "other round"
-        );
-        assert!(c.handle(1, yes(round), at(1)).is_empty());
-        assert!(c.handle(1, yes(round), at(1)).is_empty(), "repeated");
-        let grants = c.handle(2, yes(round), at(1));
-        assert_eq!(grants.len(), 3);
-    }
-
-    #[test]
-    fn unanswered_requests_are_resent() {
-        let mut c = LeaseCandidate::new(10, config(), 0, 1, at(0));
-        assert_eq!(c.tick(at(0)).len(), 3);
-        assert!(c.tick(at(49)).is_empty());
-        let LeaseRequest::PreVote { round, .. } = (match &c.tick(at(50))[..] {
-            [
-                Output::Request(1, r),
-                Output::Request(2, _),
-                Output::Request(3, _),
-            ] => r.clone(),
-            other => panic!("{other:?}"),
-        }) else {
-            panic!()
-        };
-        c.handle(
-            2,
-            LeaseReply::PreVote {
-                round,
-                refusal: None,
-                highest: Stamp::default(),
-            },
-            at(60),
-        );
-        let again = c.tick(at(100));
-        assert_eq!(again.len(), 2, "voter 2 answered");
-    }
-
-    #[test]
-    fn a_restarted_candidate_holds_nothing() {
-        let mut w = World::new(&[(10, 0)]);
-        w.advance(0, 20);
-        let c = w.cands.get_mut(&10).unwrap();
-        assert!(c.holding(at(20)).is_some());
-        assert!(c.holding(Instant::new(1, 20)).is_none());
-        let out = c.tick(Instant::new(1, 0));
-        assert!(matches!(
-            out[0],
-            Output::Event(LeaseEvent::Stopped {
-                reason: StopReason::Expired,
-                ..
-            })
-        ));
-        // It starts over, asking at its rank's time on the new clock.
-        assert!(
-            out[1..]
-                .iter()
-                .all(|o| matches!(o, Output::Request(_, LeaseRequest::PreVote { .. })))
-        );
-    }
-
-    #[test]
-    fn the_sink_takes_each_effect_once_and_fences_old_tokens() {
-        let mut sink = SinkFence::new();
-        assert_eq!(sink.accept(token(1, 1), "a"), Ok(()));
-        assert_eq!(sink.accept(token(1, 1), "a"), Err(SinkRefusal::Duplicate));
-        assert_eq!(sink.accept(token(1, 1), "b"), Ok(()));
-        // A new holder takes over; it redoes "c", which the old one never
-        // got answered.
-        assert_eq!(sink.accept(token(1, 2), "c"), Ok(()));
-        assert_eq!(
-            sink.accept(token(1, 1), "d"),
-            Err(SinkRefusal::Stale {
-                newest: token(1, 2)
-            })
-        );
-        assert_eq!(sink.accept(token(1, 2), "c"), Err(SinkRefusal::Duplicate));
-        assert_eq!(
-            sink.accept(token(1, 1), "a"),
-            Err(SinkRefusal::Stale {
-                newest: token(1, 2)
-            })
-        );
-        assert_eq!(sink.newest(), Some(token(1, 2)));
-        assert_eq!(sink.len(), 3);
-    }
-
-    mod voter_properties {
-        use proptest::prelude::*;
-
-        use super::*;
-
-        #[derive(Clone, Debug)]
-        enum Step {
-            PreVote {
-                from: WorkerId,
-                version: u64,
-            },
-            Grant {
-                from: WorkerId,
-                seq: u64,
-                version: u64,
-            },
-            Renew {
-                from: WorkerId,
-                seq: u64,
-                version: u64,
-            },
-            Release {
-                from: WorkerId,
-                seq: u64,
-                successor: Option<WorkerId>,
-            },
-            Wait(u64),
-            Restart,
-        }
-
-        fn step() -> impl Strategy<Value = Step> {
-            let from = 1u64..4;
-            prop_oneof![
-                (from.clone(), 0u64..4).prop_map(|(from, version)| Step::PreVote { from, version }),
-                (from.clone(), 0u64..8, 0u64..4).prop_map(|(from, seq, version)| Step::Grant {
-                    from,
-                    seq,
-                    version
-                }),
-                (from.clone(), 0u64..8, 0u64..4).prop_map(|(from, seq, version)| Step::Renew {
-                    from,
-                    seq,
-                    version
-                }),
-                (from, 0u64..8, prop::option::of(1u64..4)).prop_map(|(from, seq, successor)| {
-                    Step::Release {
-                        from,
-                        seq,
-                        successor,
-                    }
-                }),
-                (0u64..700).prop_map(Step::Wait),
-                Just(Step::Restart),
-            ]
-        }
-
-        proptest! {
-            /// Whatever the requests, restarts and waits, a voter never
-            /// promises the lease to a member while its promise to another
-            /// is live, never lowers its token or version, and changes
-            /// nothing on a pre-vote.
-            #[test]
-            fn a_voter_never_promises_two_members_at_once(
-                steps in prop::collection::vec(step(), 1..200)
-            ) {
-                let mut now = 0u64;
-                let mut boot = 0;
-                let mut v = LeaseVoter::new(L, Instant::new(boot, now));
-                // The model: who holds a live promise, and until when.
-                let mut promise: Option<(WorkerId, Stamp, u64)> = None;
-                for s in steps {
-                    let before = v.clone();
-                    let t = Instant::new(boot, now);
-                    let reply = match s {
-                        Step::Wait(d) => {
-                            now += d;
-                            continue;
-                        }
-                        Step::Restart => {
-                            boot += 1;
-                            v = LeaseVoter::recover(L, v.durable(), Instant::new(boot, now));
-                            continue;
-                        }
-                        Step::PreVote { from, version } => {
-                            let r = v.handle(from, LeaseRequest::PreVote { round: r(1), version }, t);
-                            prop_assert_eq!(&v, &before);
-                            r
-                        }
-                        Step::Grant { from, seq, version } => v.handle(
-                            from,
-                            LeaseRequest::Grant { round: r(1), token: token(1, seq), version },
-                            t,
-                        ),
-                        Step::Renew { from, seq, version } => v.handle(
-                            from,
-                            LeaseRequest::Renew { round: r(1), token: token(1, seq), version },
-                            t,
-                        ),
-                        Step::Release { from, seq, successor } => v.handle(
-                            from,
-                            LeaseRequest::Release { round: r(1), token: token(1, seq), successor },
-                            t,
-                        ),
-                    };
-                    prop_assert!(v.durable().highest >= before.durable().highest);
-                    prop_assert!(v.durable().version >= before.durable().version);
-                    let from = match s {
-                        Step::Grant { from, .. }
-                        | Step::Renew { from, .. }
-                        | Step::Release { from, .. } => from,
-                        _ => continue,
-                    };
-                    match reply {
-                        LeaseReply::Granted { token: tk, .. } => {
-                            if let Some((h, _, until)) = promise {
-                                prop_assert!(
-                                    h == from || now >= until,
-                                    "promised {} while {} holds until {}", from, h, until
-                                );
-                            }
-                            promise = Some((from, tk, now + L));
-                        }
-                        LeaseReply::Released { .. } => {
-                            if let Some((h, tk, _)) = promise
-                                && h == from
-                                && Some(tk) == match s {
-                                    Step::Release { seq, .. } => Some(token(1, seq)),
-                                    _ => None,
-                                }
-                            {
-                                promise = None;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-}
+mod tests;

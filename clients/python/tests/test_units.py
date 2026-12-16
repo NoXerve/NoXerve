@@ -1,7 +1,6 @@
 """Unit tests that need no worker: BLAKE3, tokens, the sink fence and the
-client's deadline rule (protocol.md, section 9.5.1)."""
-
-import time
+client's lease, which the worker's answers decide (protocol.md, section
+9.5.1)."""
 
 import pytest
 
@@ -35,24 +34,54 @@ def test_sink_fence_refuses_stale_and_duplicate_effects():
     assert fence.newest == Token(2, 1)
 
 
-def test_the_deadline_counts_from_the_request_and_subtracts_the_margin():
-    lease = Lease(client=None, name="leader", margin=0.1, poll=0.2)
-    sent = time.monotonic() - 0.3  # the answer took 0.3 s to come back
-    lease._update(sent, {"token": {"epoch": 2, "sequence": 1}, "remaining-us": 1_000_000})
-    assert lease.token == Token(2, 1)
-    assert lease.deadline == pytest.approx(sent + 1.0 - 0.1)
+def test_a_new_holder_raises_the_fence_before_it_reads():
+    fence = SinkFence()
+    fence.accept(Token(1, 0), "a")
+    fence.raise_to(Token(2, 0))
+    with pytest.raises(Stale):
+        fence.accept(Token(1, 0), "b")
+    with pytest.raises(Stale):
+        fence.raise_to(Token(1, 0))
+    # Raising again to the newest changes nothing; no effect was taken.
+    fence.raise_to(Token(2, 0))
+    assert len(fence) == 1
+
+
+class _Answers:
+    """Stands in for the client: answers lease questions in turn, and keeps
+    what was asked."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.asked = []
+
+    def _lease_op(self, name, op, wait=None):
+        self.asked.append(op)
+        return 0, self.answers.pop(0)
+
+
+def _held(epoch: int) -> dict:
+    return {"held": {"token": {"epoch": epoch, "sequence": 0}}}
+
+
+def test_the_workers_answer_decides():
+    client = _Answers(_held(2), _held(2), "not-held")
+    lease = Lease(client, "leader", Token(2, 0))
+    assert lease.held()
+    assert lease.confirm()
+    # Without a question, the last answer.
     assert lease.held(refresh=False)
-    assert lease.remaining() < 0.61
-    # A later answer moves the deadline; another grant ends this lease.
-    lease._update(sent + 0.5, {"token": {"epoch": 2, "sequence": 1}, "remaining-us": 1_000_000})
-    assert lease.deadline == pytest.approx(sent + 1.4)
-    lease._update(time.monotonic(), {"token": {"epoch": 2, "sequence": 2}, "remaining-us": 1_000_000})
+    assert not lease.held()
     assert not lease.held(refresh=False)
+    # Once lost, no more questions, and nothing to release.
+    assert not lease.confirm()
+    assert not lease.release()
+    assert client.asked == ["held", "confirm", "held"]
 
 
-def test_a_passed_deadline_is_not_held():
-    lease = Lease(client=None, name="leader", margin=0.1, poll=0.2)
-    lease._update(time.monotonic() - 1.0, {"token": {"epoch": 1, "sequence": 1}, "remaining-us": 1_050_000})
+def test_another_grant_ends_this_lease():
+    lease = Lease(_Answers(_held(3)), "leader", Token(2, 0))
+    assert not lease.held()
     assert not lease.held(refresh=False)
 
 

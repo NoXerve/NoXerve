@@ -19,16 +19,16 @@
 //! `jobs.whoami` with what the kernel says about the caller. The client
 //! can hold the lease `leader` through the worker; the worker releases it
 //! when the client releases it, closes its connection, dies, or stops
-//! asking. Each worker prints what it sees, with the time of the system
-//! clock in milliseconds since the Unix epoch:
+//! asking for `--stop-after` of the worker's rounds. Each worker prints
+//! what it sees:
 //!
 //! ```text
 //! admit uid <uid> pid <pid>
 //! refuse uid <uid> pid <pid>
 //! view <number of workers>
-//! held <epoch>.<sequence> at <ms>      (this worker holds it, for a client)
-//! lost <epoch>.<sequence> at <ms>
-//! holder <worker> <epoch>.<sequence> at <ms>
+//! held <epoch>.<sequence>        (this worker holds it, for a client)
+//! lost <epoch>.<sequence> <why>
+//! holder <worker> <epoch>.<sequence>
 //! ```
 //!
 //! With `--trust <issuer public key, hex>`, the worker also checks the
@@ -45,7 +45,6 @@
 //! This is an example of the embedding API, not a tool to run services.
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -76,10 +75,13 @@ struct Args {
     /// How many workers vote on the lease.
     #[arg(long, default_value_t = 3)]
     voters: usize,
-    /// How long a voter's promise lasts, in milliseconds. The holder stops
-    /// a tenth sooner.
-    #[arg(long, default_value_t = 2_000)]
-    lease_ms: u64,
+    /// The time between two of the worker's lease rounds, in milliseconds.
+    #[arg(long, default_value_t = 100)]
+    pace_ms: u64,
+    /// The worker's rounds after which a local client that asks nothing
+    /// loses the lease it holds.
+    #[arg(long, default_value_t = 20)]
+    stop_after: u32,
     /// Admit local clients that run as this user; by default, the owner of
     /// `--data`.
     #[arg(long)]
@@ -128,10 +130,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None => std::fs::metadata(&args.data)?.uid(),
     };
     let options = LeaseOptions::new()
-        .length(Duration::from_millis(args.lease_ms))
-        .margin(Duration::from_millis(args.lease_ms / 10))
-        .voters(args.voters)
-        .wait(Duration::from_secs(3_600));
+        .pace(Duration::from_millis(args.pace_ms))
+        .stop_after(args.stop_after)
+        .voters(args.voters);
     let functions = Functions::new().add("jobs.whoami", |req| async move {
         let mut who = std::collections::BTreeMap::from([(
             "worker".to_string(),
@@ -217,11 +218,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         while let Ok(event) = news.recv().await {
             match event {
-                LeaseEvent::Held(t) => println!("held {}.{} at {}", t.epoch, t.sequence, now_ms()),
-                LeaseEvent::Lost(t) => println!("lost {}.{} at {}", t.epoch, t.sequence, now_ms()),
-                LeaseEvent::Holder(w, t) => {
-                    println!("holder {w} {}.{} at {}", t.epoch, t.sequence, now_ms());
-                }
+                LeaseEvent::Held(t) => println!("held {}.{}", t.epoch, t.sequence),
+                LeaseEvent::Lost(t, why) => println!("lost {}.{} {why:?}", t.epoch, t.sequence),
+                LeaseEvent::Confirmed(_) => {}
+                LeaseEvent::Holder(w, t) => println!("holder {w} {}.{}", t.epoch, t.sequence),
             }
         }
     });
@@ -244,14 +244,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     worker.shutdown().await;
     println!("left the group");
     Ok(())
-}
-
-/// The system clock, in milliseconds since the Unix epoch.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
 }
 
 /// An Ed25519 public key, from 64 hex digits.

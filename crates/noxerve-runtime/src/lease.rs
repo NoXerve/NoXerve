@@ -4,7 +4,8 @@
 //! A program declares a lease with [`WorkerBuilder::lease`] or
 //! [`WorkerBuilder::lease_with`] and opens it with [`Worker::lease`]. The
 //! [`Lease`] handle contends for the lease, says whether this worker holds
-//! it and under which fencing [`Token`], and releases or hands it over:
+//! it and under which fencing [`Token`], confirms it, and releases or hands
+//! it over:
 //!
 //! ```no_run
 //! use noxerve_runtime::{LeaseEvent, Worker};
@@ -26,8 +27,8 @@
 //!     # let _ = token;
 //!     # break;
 //! }
-//! if let Ok(LeaseEvent::Lost(token)) = news.recv().await {
-//!     println!("lost {token:?}");
+//! if let Ok(LeaseEvent::Lost(token, why)) = news.recv().await {
+//!     println!("lost {token:?}: {why:?}");
 //! }
 //! # Ok(())
 //! # }
@@ -37,8 +38,21 @@
 //! [`lease`](noxerve_replication::lease) module: a voter on every worker, a
 //! candidate on every worker that contends, and a [`SinkFence`] wherever a
 //! holder's effects land. This module carries their messages as
-//! [`Frame::Lease`](crate::wire::Frame::Lease) frames, drives their timers
-//! from a monotonic clock, and stores each voter's durable state.
+//! [`Frame::Lease`](crate::wire::Frame::Lease) frames, runs the candidate's
+//! rounds at the pace [`LeaseOptions::pace`] sets, feeds the voter
+//! membership's verdicts, and stores each voter's durable state.
+//!
+//! # Epochs, not time
+//!
+//! Every grant carries a new **epoch**, the fencing token. A holder keeps
+//! the lease until it lets it go, or until membership declares its
+//! lifetime over and a majority of the voters grants a newer epoch to
+//! another worker. It then learns that it was superseded, from a confirm
+//! round, from the new holder's announcement, or from a sink that refused
+//! its effect, and stops ([`LeaseEvent::Lost`]). Until it learns, it still
+//! holds the lease in its own eyes: only the sinks' fences keep its late
+//! effects out. Nothing in the lease reads a clock; the pace decides only
+//! how soon things happen.
 //!
 //! # Voters
 //!
@@ -63,102 +77,122 @@
 //! A voter that leaves the group, or fails, still counts: the lease stays
 //! available while a majority of the pinned voters is up.
 //!
+//! A voter learns which lifetime of a worker runs now from the incarnation
+//! in the worker's handshake, and which have ended from membership: a
+//! worker declared dead or gone. A suspicion alone ends nothing.
+//!
 //! # Durable state
 //!
 //! With a data directory ([`WorkerBuilder::data_dir`]), each voter stores
-//! its [`VoterDurable`] and its pinned set in `leases/<name in hex>` there,
-//! writing a temporary file, syncing it, renaming it over the old one and
-//! syncing the directory, before its reply leaves. A worker that starts
-//! with stored state refuses grants for one lease period, since it no
-//! longer knows what it promised; every start has a new incarnation.
+//! its [`VoterDurable`](noxerve_replication::lease::VoterDurable) and its
+//! pinned set in `leases/<name in hex>` there, writing a temporary file,
+//! syncing it, renaming it over the old one and syncing the directory,
+//! before its answer leaves. Its decisions are taken
+//! one at a time; the write runs on a blocking thread, outside every lock,
+//! and a voter whose write fails keeps its old state and answers nothing. A
+//! worker that starts with stored state votes at once.
 //!
 //! A worker without a data directory does not vote: it answers every
-//! request as a voter that is restarting. Its promises would be safe after
-//! a quiet period, but a voter that forgets the newest token it granted can
-//! help grant an older one, and fencing tokens must only grow.
+//! request with `recovering`. A voter that forgets the newest epoch it
+//! granted could help grant an older one, and epochs must only grow.
 //!
 //! [`WorkerBuilder::lease`]: crate::WorkerBuilder::lease
 //! [`WorkerBuilder::lease_with`]: crate::WorkerBuilder::lease_with
 //! [`WorkerBuilder::data_dir`]: crate::WorkerBuilder::data_dir
 //! [`Worker::lease`]: crate::Worker::lease
 
+mod desk;
+
 use std::collections::VecDeque;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant as StdInstant};
+use std::time::Duration;
 
+use noxerve_membership::Event as MemberEvent;
+use noxerve_membership::Status;
 use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
 use noxerve_replication::lease::{
-    BootId, Instant, LeaseCandidate, LeaseConfig, LeaseEvent as MachineEvent, LeaseReply,
-    LeaseRequest, LeaseVoter, Output, PeerMessage, RoundId, VoterDurable, succession,
+    LeaseCandidate, LeaseConfig, LeaseEvent as MachineEvent, LeaseReply, LeaseRequest, Output,
+    PeerMessage, RoundId, StopReason, Verdict, succession,
 };
 pub use noxerve_replication::lease::{Refusal, SinkFence, SinkRefusal};
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
+use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
 use crate::mesh::{Link, Mesh};
 use crate::wire::{
     self, LeaseFrame, LeaseMessage, LeasePeer, LeaseRefusal, LeaseRound, LeaseToken,
 };
 use crate::worker::WorkerError;
 
-/// A fencing token: strictly larger for every new grant of a lease. Send it
-/// with every effect of the holder, so that a [`SinkFence`] can refuse the
+/// A fencing token: a new epoch for every grant of a lease. Send it with
+/// every effect of the holder, so that a [`SinkFence`] can refuse the
 /// effects of a former holder.
 pub type Token = noxerve_replication::Stamp;
 
-/// How a lease is run. Every worker of a service must declare a lease with
-/// the same options.
+/// How this worker runs a lease. All counts are of this worker's own
+/// rounds, so the options may differ from worker to worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseOptions {
-    length: Duration,
-    margin: Duration,
-    step: Option<Duration>,
+    pace: Duration,
+    step: u32,
+    confirm_every: u32,
+    stop_after: u32,
     voters: Option<usize>,
-    wait: Duration,
 }
 
 impl Default for LeaseOptions {
     fn default() -> Self {
         Self {
-            length: Duration::from_secs(2),
-            margin: Duration::from_millis(200),
-            step: None,
+            pace: Duration::from_millis(100),
+            step: 2,
+            confirm_every: 5,
+            stop_after: 20,
             voters: None,
-            wait: Duration::from_secs(30),
         }
     }
 }
 
 impl LeaseOptions {
-    /// The defaults: a lease of 2 s, a margin of 200 ms, a step of a tenth
-    /// of the lease, voters `min(5, n)` made odd, and `acquire` waiting
-    /// 30 s.
+    /// The defaults: a round every 100 ms; a wait of 2 rounds per place of
+    /// the succession order before an attempt; a confirm round every 5
+    /// rounds while holding, and a stop after 20 rounds without a
+    /// successful one; voters `min(5, n)` made odd.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// How long a voter's promise lasts, counted from when a request
-    /// reaches it.
-    pub fn length(mut self, length: Duration) -> Self {
-        self.length = length;
+    /// The time between two of this worker's rounds: the pace of its own
+    /// loop. It decides how soon things happen, never whether they are
+    /// safe.
+    pub fn pace(mut self, pace: Duration) -> Self {
+        self.pace = pace;
         self
     }
 
-    /// How much sooner than `length` the holder stops: its deadline is
-    /// `length − margin` after the start of the round that granted or last
-    /// renewed the lease. See [`max_drift_ppm`](Self::max_drift_ppm).
-    pub fn margin(mut self, margin: Duration) -> Self {
-        self.margin = margin;
+    /// Rounds a candidate waits per place of its rank in the succession
+    /// order before an attempt.
+    pub fn step(mut self, rounds: u32) -> Self {
+        self.step = rounds;
         self
     }
 
-    /// How long a candidate waits per rank of the succession order before
-    /// each attempt. By default, a tenth of the lease.
-    pub fn step(mut self, step: Duration) -> Self {
-        self.step = Some(step);
+    /// Rounds between the holder's confirm rounds; 0 for none but those
+    /// [`Lease::confirm`] asks for.
+    pub fn confirm_every(mut self, rounds: u32) -> Self {
+        self.confirm_every = rounds;
+        self
+    }
+
+    /// Rounds without a successful confirm after which the holder stops on
+    /// its own, and without a question after which a local client loses
+    /// the lease it holds through this worker; 0 for never. Must exceed
+    /// [`confirm_every`](Self::confirm_every).
+    pub fn stop_after(mut self, rounds: u32) -> Self {
+        self.stop_after = rounds;
         self
     }
 
@@ -171,30 +205,22 @@ impl LeaseOptions {
         self
     }
 
-    /// How long [`Lease::acquire`] waits.
-    pub fn wait(mut self, wait: Duration) -> Self {
-        self.wait = wait;
-        self
-    }
-
-    /// The largest relative error between clock rates, in parts per
-    /// million, under which the holder always stops before another worker
-    /// can be granted the lease: `margin / (2 × length − margin)`.
-    pub fn max_drift_ppm(&self) -> u64 {
-        self.config(vec![0]).map_or(0, |c| c.max_drift_ppm())
+    pub(crate) fn stop_rounds(&self) -> u64 {
+        u64::from(self.stop_after)
     }
 
     fn config(&self, voters: Vec<WorkerId>) -> Result<LeaseConfig, String> {
-        let mut config = LeaseConfig::new(voters, micros(self.length), micros(self.margin))
-            .map_err(|e| e.to_string())?;
-        if let Some(step) = self.step {
-            config = config.with_step(micros(step));
-        }
-        Ok(config)
+        LeaseConfig::new(voters)
+            .map(|c| c.with_step(u64::from(self.step)))
+            .and_then(|c| c.with_confirm(u64::from(self.confirm_every), u64::from(self.stop_after)))
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
         self.config(vec![0])?;
+        if self.pace.is_zero() {
+            return Err("a lease needs a pace above zero".into());
+        }
         match self.voters {
             Some(k) if k == 0 || k % 2 == 0 => {
                 Err(format!("a lease needs an odd number of voters, not {k}"))
@@ -204,15 +230,48 @@ impl LeaseOptions {
     }
 }
 
+/// Why this worker no longer holds a lease it held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostReason {
+    /// A newer epoch exists: another worker was granted the lease.
+    Superseded,
+    /// A voter knows newer state than this worker's.
+    Behind,
+    /// Membership suspected this worker; it asks again at once.
+    Suspected,
+    /// No confirm round succeeded in [`LeaseOptions::stop_after`] rounds.
+    Unconfirmed,
+    /// It released the lease.
+    Released,
+    /// It handed the lease over.
+    HandedOver,
+    /// The worker stopped.
+    Stopped,
+}
+
+impl From<StopReason> for LostReason {
+    fn from(r: StopReason) -> Self {
+        match r {
+            StopReason::Superseded => Self::Superseded,
+            StopReason::Behind => Self::Behind,
+            StopReason::Suspected => Self::Suspected,
+            StopReason::Unconfirmed => Self::Unconfirmed,
+            StopReason::Released => Self::Released,
+            StopReason::HandingOver { .. } => Self::HandedOver,
+        }
+    }
+}
+
 /// What a [`Lease::watch`] stream reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseEvent {
     /// This worker holds the lease under the token, and may act.
     Held(Token),
-    /// This worker no longer holds the lease it held under the token: its
-    /// deadline passed, a voter refused a renewal, or it released or handed
-    /// over the lease.
-    Lost(Token),
+    /// A majority of the voters answered that the token is still theirs
+    /// and this worker's.
+    Confirmed(Token),
+    /// This worker no longer holds the lease it held under the token.
+    Lost(Token, LostReason),
     /// Another worker said it holds the lease under the token.
     Holder(WorkerId, Token),
 }
@@ -223,9 +282,9 @@ pub enum LeaseError {
     /// The voters refused this worker's attempt; the most telling reason.
     #[error("the voters refused: {0:?}")]
     Refused(Refusal),
-    /// No answer, or no majority, in time.
-    #[error("no majority of the voters answered in time")]
-    Timeout,
+    /// No majority of the voters answered the round.
+    #[error("no majority of the voters answered")]
+    NoMajority,
     /// This worker does not hold the lease.
     #[error("this worker does not hold the lease")]
     NotHeld,
@@ -261,24 +320,18 @@ impl Lease {
     }
 
     /// Contends for the lease until this worker holds it, and returns its
-    /// token; fails with [`LeaseError::Timeout`] after
-    /// [`LeaseOptions::wait`]. The worker stays a contender until it
-    /// releases or hands over the lease, or the wait ends without the
-    /// lease: if it loses the lease, it asks again.
+    /// token. The worker stays a contender until it releases or hands over
+    /// the lease: if it loses the lease, it asks again. To give up waiting,
+    /// drop the future: the worker stops contending unless something else
+    /// keeps it a contender.
     pub async fn acquire(&self) -> Result<Token, LeaseError> {
-        self.acquire_within(self.rt.options.wait).await
-    }
-
-    /// As [`acquire`](Self::acquire), waiting `wait` instead of
-    /// [`LeaseOptions::wait`].
-    pub async fn acquire_within(&self, wait: Duration) -> Result<Token, LeaseError> {
         {
             let mut st = self.rt.lock();
             if st.stopped {
                 return Err(LeaseError::Stopped);
             }
             st.contend = true;
-            if let Some(t) = self.rt.holding(&st) {
+            if let Some(t) = LeaseRt::holding(&st) {
                 return Ok(t);
             }
             st.acquiring += 1;
@@ -288,41 +341,28 @@ impl Lease {
             trying: false,
         };
         self.rt.wake.notify_one();
-        let deadline = tokio::time::Instant::now() + wait;
-        self.wait_until(deadline, |_| None).await
+        self.wait_until(|_| None).await
     }
 
-    /// Makes one attempt at once, and returns the token if it succeeds,
-    /// or why the voters refused. The worker contends only for this
-    /// attempt, unless it is already a contender.
+    /// Makes one attempt at once, and returns the token if it succeeds; why
+    /// the voters refused; or [`LeaseError::NoMajority`] if no majority
+    /// answered within the attempt's rounds. The worker contends only for
+    /// this attempt, unless it is already a contender.
     pub async fn try_acquire(&self) -> Result<Token, LeaseError> {
         let failures = {
             let mut st = self.rt.lock();
             if st.stopped {
                 return Err(LeaseError::Stopped);
             }
-            if let Some(t) = self.rt.holding(&st) {
+            if let Some(t) = LeaseRt::holding(&st) {
                 return Ok(t);
             }
             st.keep |= st.contend;
             st.contend = true;
             st.trying += 1;
+            st.kick = true;
             self.rt.refresh(&self.mesh, &mut st);
-            let now = self.rt.now();
-            let me = self.rt.me;
-            let out = match st.candidate.as_mut() {
-                // Ask now, as a successor does, rather than after the
-                // rank's wait.
-                Some(c) if c.is_idle() => c.handle_peer(
-                    me,
-                    PeerMessage::TakeOver {
-                        token: Token::default(),
-                    },
-                    now,
-                ),
-                _ => Vec::new(),
-            };
-            self.rt.run(&self.mesh, &mut st, out);
+            self.rt.kick(&self.mesh, &mut st);
             st.failures
         };
         let _busy = Busy {
@@ -330,21 +370,18 @@ impl Lease {
             trying: true,
         };
         self.rt.wake.notify_one();
-        let deadline = tokio::time::Instant::now() + 2 * self.rt.options.length;
-        self.wait_until(deadline, move |st| {
+        self.wait_until(move |st| {
             (st.failures > failures).then_some(match st.last_failure {
                 Some(r) => LeaseError::Refused(r),
-                None => LeaseError::Timeout,
+                None => LeaseError::NoMajority,
             })
         })
         .await
     }
 
-    /// Waits until this worker holds the lease, `fail` says why not, or
-    /// `deadline` passes.
+    /// Waits until this worker holds the lease, or `fail` says why not.
     async fn wait_until(
         &self,
-        deadline: tokio::time::Instant,
         fail: impl Fn(&RtState) -> Option<LeaseError>,
     ) -> Result<Token, LeaseError> {
         loop {
@@ -356,51 +393,78 @@ impl Lease {
                 if st.stopped {
                     return Err(LeaseError::Stopped);
                 }
-                if let Some(t) = self.rt.holding(&st) {
+                if let Some(t) = LeaseRt::holding(&st) {
                     return Ok(t);
                 }
                 if let Some(e) = fail(&st) {
                     return Err(e);
                 }
             }
-            tokio::select! {
-                () = changed => {}
-                () = tokio::time::sleep_until(deadline) => return Err(LeaseError::Timeout),
-            }
+            changed.await;
         }
     }
 
-    /// The token under which this worker holds the lease now, or `None`.
-    /// It turns `None` when the holder's own deadline passes, even before
-    /// [`LeaseEvent::Lost`] is reported. Check it before every action.
+    /// The token under which this worker holds the lease, as far as it
+    /// knows now, or `None`. Check it before every action, and send the
+    /// token with the action: a newer holder may exist that this worker
+    /// has not heard of yet, and only a sink's fence refuses its effects.
     pub fn held(&self) -> Option<Token> {
-        let st = self.rt.lock();
-        self.rt.holding(&st)
+        LeaseRt::holding(&self.rt.lock())
     }
 
-    /// The token under which this worker holds the lease now, and the time
-    /// left before its own deadline, read now; or `None`.
-    pub fn held_for(&self) -> Option<(Token, Duration)> {
-        let st = self.rt.lock();
-        let token = self.rt.holding(&st)?;
-        let now = self.rt.now();
-        let deadline = st.candidate.as_ref()?.deadline()?;
-        Some((
-            token,
-            Duration::from_micros(deadline.at.saturating_sub(now.at)),
-        ))
+    /// Asks a majority of the voters now whether this worker's token is
+    /// still their newest and this worker's; returns the token once they
+    /// answer yes. Narrows, before an effect on a sink that cannot check
+    /// tokens, the time in which a newer holder may exist unknown to this
+    /// worker; it cannot close it. [`LeaseError::NotHeld`] if this worker
+    /// does not hold the lease, or stops holding it meanwhile.
+    pub async fn confirm(&self) -> Result<Token, LeaseError> {
+        let (token, confirmed) = {
+            let mut st = self.rt.lock();
+            let Some(token) = LeaseRt::holding(&st) else {
+                return Err(LeaseError::NotHeld);
+            };
+            let out = st.candidate.as_mut().map(LeaseCandidate::confirm);
+            let confirmed = st.confirmed;
+            self.rt.run(&self.mesh, &mut st, out.unwrap_or_default());
+            (token, confirmed)
+        };
+        loop {
+            let changed = self.rt.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let st = self.rt.lock();
+                if LeaseRt::holding(&st) != Some(token) {
+                    return Err(LeaseError::NotHeld);
+                }
+                if st.confirmed > confirmed {
+                    return Ok(token);
+                }
+            }
+            changed.await;
+        }
     }
 
-    /// The holder this worker knows of: itself, or the last worker that
-    /// said it holds the lease, for one lease period after it said so.
+    /// Takes in a token learned elsewhere, such as the newest token a sink
+    /// names when it refuses an effect: if it is newer than this worker's,
+    /// this worker stops holding the lease ([`LostReason::Superseded`]).
+    pub fn observe(&self, token: Token) {
+        let mut st = self.rt.lock();
+        if let Some(c) = st.candidate.as_mut() {
+            let out = c.observe(token);
+            self.rt.run(&self.mesh, &mut st, out);
+        }
+    }
+
+    /// The holder this worker knows of: itself, or the worker that last
+    /// announced the newest epoch, until it announces that it stopped.
     pub fn holder(&self) -> Option<(WorkerId, Token)> {
         let st = self.rt.lock();
-        if let Some(t) = self.rt.holding(&st) {
+        if let Some(t) = LeaseRt::holding(&st) {
             return Some((self.rt.me, t));
         }
         st.holder
-            .filter(|&(_, _, until)| StdInstant::now() < until)
-            .map(|(w, t, _)| (w, t))
     }
 
     /// The pinned voter set this worker uses, once it knows one.
@@ -415,67 +479,60 @@ impl Lease {
     }
 
     /// Stops contending, and if this worker holds the lease, stops acting
-    /// under it and releases it, so that another contender need not wait
-    /// for it to expire. Returns once a majority of the voters dropped it,
-    /// or one lease period later; [`LeaseError::NotHeld`] if this worker
+    /// under it and releases it, so that another contender can be granted
+    /// it at once. Returns once a majority of the voters took the release;
+    /// [`LeaseError::NoMajority`] if none did within the round, in which
+    /// case this worker releases it again whenever a contender reports a
+    /// voter that still names it; [`LeaseError::NotHeld`] if this worker
     /// did not hold it.
     pub async fn release(&self) -> Result<(), LeaseError> {
         self.give_up(None).await
     }
 
     /// Stops acting under the lease and hands it over to worker `to`: the
-    /// voters reserve it for `to`, which then takes it at once, with
-    /// neither a gap nor an overlap. This worker stops contending; `to`
-    /// contends from then on, as if it had called
-    /// [`acquire`](Self::acquire). Fails with [`LeaseError::Timeout`] if no
-    /// majority of the voters reserved it within one lease period.
+    /// voters reserve it for `to`, which then takes it at once under the
+    /// next epoch. This worker stops contending; `to` contends from then
+    /// on, as if it had called [`acquire`](Self::acquire). Fails with
+    /// [`LeaseError::NoMajority`] if no majority of the voters reserved it
+    /// within the round.
     pub async fn handover(&self, to: WorkerId) -> Result<(), LeaseError> {
         self.give_up(Some(to)).await
     }
 
     async fn give_up(&self, to: Option<WorkerId>) -> Result<(), LeaseError> {
-        let handed = {
+        let let_go = {
             let mut st = self.rt.lock();
             st.contend = false;
-            if self.rt.holding(&st).is_none() {
+            if LeaseRt::holding(&st).is_none() {
                 return Err(LeaseError::NotHeld);
             }
-            let now = self.rt.now();
             let c = st.candidate.as_mut().expect("a holder has a candidate");
             let out = match to {
-                Some(to) => c.hand_over(to, now),
-                None => c.release(now),
+                Some(to) => c.hand_over(to),
+                None => c.release(),
             };
+            let let_go = st.let_go;
             self.rt.run(&self.mesh, &mut st, out);
-            st.handed
+            let_go
         };
         self.rt.wake.notify_one();
-        let deadline = tokio::time::Instant::now() + self.rt.options.length;
         loop {
             let changed = self.rt.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
                 let st = self.rt.lock();
-                if st.handed > handed {
+                if st.let_go > let_go {
                     return Ok(());
                 }
-                if st.candidate.as_ref().is_none_or(|c| c.is_idle()) {
-                    return match to {
-                        Some(_) => Err(LeaseError::Timeout),
-                        None => Ok(()),
-                    };
+                if st.stopped {
+                    return Err(LeaseError::Stopped);
+                }
+                if st.candidate.as_ref().is_none_or(|c| !c.is_releasing()) {
+                    return Err(LeaseError::NoMajority);
                 }
             }
-            tokio::select! {
-                () = changed => {}
-                () = tokio::time::sleep_until(deadline) => {
-                    return match to {
-                        Some(_) => Err(LeaseError::Timeout),
-                        None => Ok(()),
-                    };
-                }
-            }
+            changed.await;
         }
     }
 }
@@ -484,27 +541,22 @@ impl Lease {
 // The runtime side
 // ---------------------------------------------------------------------------
 
-/// How often the driver looks at the view, at most.
-const LOOK: Duration = Duration::from_millis(200);
+/// Rounds a worker that joined waits for its view to hold the members its
+/// join answer listed, before it may pin a voter set anyway.
+const SETTLE_ROUNDS: u64 = 150;
 
-/// How long a worker that joined waits for its view to hold the members
-/// its join answer listed, before it may pin a voter set anyway.
-const SETTLE: Duration = Duration::from_secs(15);
-
-/// One declared lease on one worker: its voter, its candidate and their
-/// timers.
+/// One declared lease on one worker: its voter, its candidate and its
+/// rounds.
 pub(crate) struct LeaseRt {
+    /// This lease, to hand to the tasks it starts.
+    this: Weak<LeaseRt>,
     name: String,
     options: LeaseOptions,
     me: WorkerId,
-    /// This start's incarnation: the boot id of the voter's and the
-    /// candidate's clocks, and of the candidate's rounds.
-    boot: BootId,
-    /// The origin of every clock reading.
-    clock: StdInstant,
-    /// Where the voter's durable state lives; `None` without a data
-    /// directory.
-    file: Option<PathBuf>,
+    /// This start's incarnation: names the candidate's rounds.
+    incarnation: Incarnation,
+    /// The voter.
+    desk: Desk,
     /// The members the join answer listed: the voter set is not chosen
     /// before they are in the view.
     admitted: Vec<WorkerId>,
@@ -512,37 +564,39 @@ pub(crate) struct LeaseRt {
     /// The pinned set, advertised in membership metadata. Kept apart from
     /// `state`, so that reading the metadata never waits for the lease.
     advert: Mutex<Option<Vec<WorkerId>>>,
+    /// Rounds this worker ran.
+    rounds: AtomicU64,
+    /// Notified after every round.
+    ticked: Notify,
     changed: Notify,
     wake: Notify,
     events: broadcast::Sender<LeaseEvent>,
 }
 
 struct RtState {
-    voter: Option<LeaseVoter>,
-    /// The voter set this worker's voter is pinned to.
-    pinned: Option<Vec<WorkerId>>,
     /// The voter set this worker's candidate uses.
     voters: Option<Vec<WorkerId>>,
     candidate: Option<LeaseCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
-    /// The rounds that the candidates of this start numbered: a new
-    /// candidate numbers its rounds after them.
-    rounds: u64,
     contend: bool,
     acquiring: usize,
     trying: usize,
     keep: bool,
+    /// A `try_acquire` waits for its attempt to start.
+    kick: bool,
     stopped: bool,
-    /// The holder another worker announced, and until when to believe it.
-    holder: Option<(WorkerId, Token, StdInstant)>,
-    /// The current attempt's first round, and the refusals it got.
-    round: Option<RoundId>,
+    /// The holder another worker announced, with the newest epoch.
+    holder: Option<(WorkerId, Token)>,
+    /// The refusals the current attempt got.
     refusals: Vec<Refusal>,
     attempting: bool,
     failures: u64,
     last_failure: Option<Refusal>,
-    handed: u64,
+    /// Releases and handovers a majority took.
+    let_go: u64,
+    /// Confirm rounds a majority answered.
+    confirmed: u64,
     held: Option<Token>,
     conflict: bool,
 }
@@ -569,30 +623,20 @@ impl Drop for Busy<'_> {
         } else {
             st.acquiring -= 1;
         }
-        if self.rt.holding(&st).is_none() && st.busy() == 0 && !st.keep {
+        if LeaseRt::holding(&st).is_none() && st.busy() == 0 && !st.keep {
             st.contend = false;
         }
         if st.trying == 0 {
             st.keep = false;
+            st.kick = false;
         }
     }
 }
 
 /// What a voter answers.
-enum Vote {
+enum Answer {
     Reply(LeaseReply),
     Voters(Vec<WorkerId>),
-}
-
-/// The voter's durable state as stored.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct Stored {
-    worker: WorkerId,
-    voters: Option<Vec<WorkerId>>,
-    highest: (u64, u64),
-    holder: Option<WorkerId>,
-    version: u64,
 }
 
 impl LeaseRt {
@@ -601,81 +645,63 @@ impl LeaseRt {
     pub(crate) fn new(
         name: &str,
         options: LeaseOptions,
-        (me, boot): (WorkerId, Incarnation),
+        (me, incarnation): (WorkerId, Incarnation),
         data_dir: Option<&Path>,
         admitted: Vec<WorkerId>,
-    ) -> Result<Self, WorkerError> {
-        let clock = StdInstant::now();
+    ) -> Result<Arc<Self>, WorkerError> {
         let file = data_dir.map(|d| d.join("leases").join(hex(name.as_bytes())));
-        let length = micros(options.length);
-        let now = Instant::new(boot, 0);
-        let (voter, pinned) = match &file {
-            None => (None, None),
+        let stored = match &file {
+            None => None,
             Some(path) => match std::fs::read(path) {
                 Ok(bytes) => {
                     let stored: Stored = wire::from_cbor(&bytes).map_err(|f| {
                         WorkerError::Invalid(format!("{}: {}", path.display(), f.message))
                     })?;
-                    if stored.worker == me {
-                        let durable = VoterDurable {
-                            highest: Token {
-                                epoch: stored.highest.0,
-                                sequence: stored.highest.1,
-                            },
-                            holder: stored.holder,
-                            version: stored.version,
-                        };
-                        (
-                            Some(LeaseVoter::recover(length, durable, now)),
-                            stored.voters,
-                        )
-                    } else {
-                        // Another worker's state: this worker never voted.
-                        (Some(LeaseVoter::new(length, now)), None)
-                    }
+                    // Another worker's state: this worker never voted.
+                    (stored.worker == me).then(|| (stored.durable(), stored.voters))
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    (Some(LeaseVoter::new(length, now)), None)
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             },
         };
+        let pinned = stored.as_ref().and_then(|(_, p)| p.clone());
+        let store = file.map(|f| Arc::new(FileStore(f)) as Arc<dyn VoterStore>);
         let (events, _) = broadcast::channel(256);
-        Ok(Self {
+        Ok(Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             name: name.to_string(),
             options,
             me,
-            boot,
-            clock,
-            file,
+            incarnation,
+            desk: Desk::new(me, store, stored),
             admitted,
             state: Mutex::new(RtState {
-                voter,
                 voters: pinned.clone(),
-                pinned: pinned.clone(),
                 candidate: None,
                 cand_voters: Vec::new(),
-                rounds: 0,
                 contend: false,
                 acquiring: 0,
                 trying: 0,
                 keep: false,
+                kick: false,
                 stopped: false,
                 holder: None,
-                round: None,
                 refusals: Vec::new(),
                 attempting: false,
                 failures: 0,
                 last_failure: None,
-                handed: 0,
+                let_go: 0,
+                confirmed: 0,
                 held: None,
                 conflict: false,
             }),
             advert: Mutex::new(pinned),
+            rounds: AtomicU64::new(0),
+            ticked: Notify::new(),
             changed: Notify::new(),
             wake: Notify::new(),
             events,
-        })
+        }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RtState> {
@@ -692,6 +718,21 @@ impl LeaseRt {
         self.me
     }
 
+    /// The options this worker runs the lease with.
+    pub(crate) fn options(&self) -> &LeaseOptions {
+        &self.options
+    }
+
+    /// Rounds this worker ran so far.
+    pub(crate) fn rounds(&self) -> u64 {
+        self.rounds.load(Ordering::Relaxed)
+    }
+
+    /// Waits for this worker's next round.
+    pub(crate) async fn next_round(&self) {
+        self.ticked.notified().await;
+    }
+
     /// A stream of the lease's events, as [`Lease::watch`] gives.
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<LeaseEvent> {
         self.events.subscribe()
@@ -706,27 +747,11 @@ impl LeaseRt {
         ))
     }
 
-    fn reading(&self) -> Instant {
-        Instant::new(self.boot, micros(self.clock.elapsed()))
-    }
-
-    /// A reading of the clock, for the voter and the candidate alike.
-    fn now(&self) -> Instant {
-        self.reading()
-    }
-
-    /// Drops the candidate, keeping the count of the rounds it numbered.
-    fn drop_candidate(st: &mut RtState) {
-        if let Some(c) = st.candidate.take() {
-            st.rounds = st.rounds.max(c.rounds());
-        }
-    }
-
-    fn holding(&self, st: &RtState) -> Option<Token> {
+    fn holding(st: &RtState) -> Option<Token> {
         if st.stopped {
             return None;
         }
-        st.candidate.as_ref()?.holding(self.now())
+        st.candidate.as_ref()?.holding()
     }
 
     /// Stops the lease on this worker: it no longer holds it, contends or
@@ -735,55 +760,113 @@ impl LeaseRt {
         let mut st = self.lock();
         st.stopped = true;
         if let Some(t) = st.held.take() {
-            let _ = self.events.send(LeaseEvent::Lost(t));
+            let _ = self.events.send(LeaseEvent::Lost(t, LostReason::Stopped));
         }
-        Self::drop_candidate(&mut st);
+        st.candidate = None;
         drop(st);
         self.changed.notify_waiters();
+        self.ticked.notify_waiters();
     }
 
-    /// Runs the timers until the worker stops.
+    /// Takes in a membership event: the voter's verdicts on other workers'
+    /// lifetimes, and a suspicion of this worker's own, which stops it
+    /// holding the lease until it is granted again.
+    pub(crate) fn member_event(&self, mesh: &Arc<Mesh>, event: &MemberEvent) {
+        match *event {
+            MemberEvent::Joined(id) | MemberEvent::Recovered(id) => {
+                self.desk.verdict(id, Verdict::Alive);
+            }
+            MemberEvent::Suspected(id) => self.desk.verdict(id, Verdict::Suspect),
+            MemberEvent::Died(id) | MemberEvent::Left(id) => {
+                self.desk.verdict(id, Verdict::Dead);
+            }
+            MemberEvent::Refuted { .. } => {
+                let mut st = self.lock();
+                if let Some(c) = st.candidate.as_mut() {
+                    let out = c.suspected();
+                    self.run(mesh, &mut st, out);
+                }
+            }
+            MemberEvent::Updated(_) => {}
+        }
+    }
+
+    /// Takes in that worker `member` runs incarnation `incarnation` now, as
+    /// its handshake said.
+    pub(crate) fn lifetime(&self, member: WorkerId, incarnation: Incarnation) {
+        self.desk.lifetime(member, incarnation);
+    }
+
+    /// Runs this worker's rounds until it stops.
     pub(crate) async fn drive(self: Arc<Self>, mesh: Weak<Mesh>) {
+        let mut every = tokio::time::interval(self.options.pace);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let wait = {
-                let Some(m) = mesh.upgrade() else { break };
-                self.tick(&m)
-            };
             let woken = self.wake.notified();
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = woken => {}
+                _ = every.tick() => {
+                    let Some(m) = mesh.upgrade() else { break };
+                    self.round(&m);
+                }
+                () = woken => {
+                    let Some(m) = mesh.upgrade() else { break };
+                    self.look(&m);
+                }
             }
         }
     }
 
-    /// Does what is due; returns how long to sleep.
-    fn tick(&self, mesh: &Arc<Mesh>) -> Duration {
+    /// One round: the candidate's, if it contends or has a round under
+    /// way.
+    fn round(&self, mesh: &Arc<Mesh>) {
+        self.rounds.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.lock();
+        if !st.stopped {
+            self.refresh(mesh, &mut st);
+            self.kick(mesh, &mut st);
+            let active = st.contend || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
+            match st.candidate.as_mut() {
+                Some(c) if active => {
+                    let out = c.tick();
+                    self.run(mesh, &mut st, out);
+                }
+                _ => self.after(&mut st),
+            }
+        }
+        drop(st);
+        self.ticked.notify_waiters();
+    }
+
+    /// Between rounds: takes in what changed, without taking a round.
+    fn look(&self, mesh: &Arc<Mesh>) {
         let mut st = self.lock();
         if st.stopped {
-            return LOOK;
+            return;
         }
         self.refresh(mesh, &mut st);
-        let active = st.contend || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
-        if !active {
-            self.after(&mut st);
-            return LOOK;
+        self.kick(mesh, &mut st);
+        self.after(&mut st);
+    }
+
+    /// Starts the attempt a `try_acquire` waits for, once there is a
+    /// candidate free to make it.
+    fn kick(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if !st.kick {
+            return;
         }
-        let now = self.now();
-        let Some(c) = st.candidate.as_mut() else {
-            return LOOK;
+        let out = match st.candidate.as_mut() {
+            // Ask now, as a successor does, rather than after the rank's
+            // wait.
+            Some(c) if c.is_idle() => c.handle_peer(
+                self.me,
+                PeerMessage::TakeOver {
+                    token: Token::default(),
+                },
+            ),
+            _ => return,
         };
-        if now.at >= c.next_wake().at {
-            let out = c.tick(now);
-            self.run(mesh, &mut st, out);
-        } else {
-            self.after(&mut st);
-        }
-        let next = st.candidate.as_ref().map_or(u64::MAX, |c| c.next_wake().at);
-        let now = self.now().at;
-        Duration::from_micros(next.saturating_sub(now))
-            .min(LOOK)
-            .max(Duration::from_millis(1))
+        st.kick = false;
+        self.run(mesh, st, out);
     }
 
     /// Learns a pinned voter set, pins one if this worker contends and none
@@ -820,27 +903,26 @@ impl LeaseRt {
             .candidate
             .as_ref()
             .is_some_and(|c| c.is_idle() && (c.rank() != rank || st.cand_voters != voters));
-        if stale || (!st.contend && st.candidate.as_ref().is_some_and(|c| c.is_idle())) {
-            Self::drop_candidate(st);
-        }
-        if st.candidate.is_none() && st.contend {
+        if st.candidate.is_none() || stale {
             let Ok(config) = self.options.config(voters.clone()) else {
                 return;
             };
+            let mut candidate = LeaseCandidate::new(self.me, self.incarnation, config, rank);
+            if let Some(earlier) = &st.candidate {
+                candidate.continue_from(earlier);
+            }
             st.cand_voters = voters;
-            let now = self.now();
-            let mut candidate = LeaseCandidate::new(self.me, config, rank, mesh.epoch(), now);
-            candidate.resume_rounds(st.rounds);
             st.candidate = Some(candidate);
         }
     }
 
-    /// Whether the view has settled enough to choose a voter set from it.
+    /// Whether the view has settled enough to choose a voter set from it,
+    /// or to take a worker it does not hold for gone.
     fn settled(&self, view: &noxerve_placement::View) -> bool {
         let members = view.members();
         let listed = self.admitted.iter().all(|w| members.contains(w));
         let enough = members.len() >= self.options.voters.unwrap_or(1);
-        enough && (listed || self.clock.elapsed() >= SETTLE)
+        enough && (listed || self.rounds() >= SETTLE_ROUNDS)
     }
 
     /// The voter set another member advertises, if any; the one most of
@@ -861,33 +943,17 @@ impl LeaseRt {
         counts.into_iter().next().map(|(s, _)| s)
     }
 
-    /// Carries out what the state machines asked for: sends requests and
-    /// messages, answers this worker's own requests, and reports events.
+    /// Carries out what the candidate asked for: sends requests and
+    /// messages, hands this worker's own requests to its voter, and reports
+    /// events.
     fn run(&self, mesh: &Arc<Mesh>, st: &mut RtState, out: Vec<Output>) {
         let mut queue: VecDeque<Output> = out.into();
         while let Some(o) = queue.pop_front() {
             match o {
                 Output::Request(to, request) => {
-                    if let LeaseRequest::PreVote { round, .. } = request
-                        && st.round != Some(round)
-                        && !st.attempting
-                    {
-                        st.round = Some(round);
-                        st.refusals.clear();
-                    }
                     let voters = st.voters.clone().unwrap_or_default();
                     if to == self.me {
-                        match self.vote(mesh, st, self.me, &voters, request) {
-                            Some(Vote::Reply(reply)) => {
-                                note_refusal(st, &reply);
-                                let now = self.now();
-                                if let Some(c) = st.candidate.as_mut() {
-                                    queue.extend(c.handle(self.me, reply, now));
-                                }
-                            }
-                            Some(Vote::Voters(pinned)) => self.adopt(mesh, st, pinned),
-                            None => {}
-                        }
+                        self.ask_self(mesh, voters, request);
                     } else {
                         self.send(
                             mesh,
@@ -901,9 +967,8 @@ impl LeaseRt {
                 }
                 Output::Peer(to, message) => {
                     if to == self.me {
-                        let now = self.now();
                         if let Some(c) = st.candidate.as_mut() {
-                            queue.extend(c.handle_peer(self.me, message, now));
+                            queue.extend(c.handle_peer(self.me, message));
                         }
                     } else {
                         let voters = st.voters.clone().unwrap_or_default();
@@ -923,45 +988,82 @@ impl LeaseRt {
         self.after(st);
     }
 
+    /// Hands a request of this worker's candidate to its own voter, in a
+    /// task: the voter may have to store first.
+    fn ask_self(&self, mesh: &Arc<Mesh>, voters: Vec<WorkerId>, request: LeaseRequest) {
+        let Some(rt) = self.this.upgrade() else {
+            return;
+        };
+        let mesh = mesh.clone();
+        tokio::spawn(async move {
+            let Some(answer) = rt.answer(&mesh, rt.me, &voters, &request).await else {
+                return;
+            };
+            let mut st = rt.lock();
+            if st.stopped {
+                return;
+            }
+            match answer {
+                Answer::Reply(reply) => rt.take_reply(&mesh, &mut st, rt.me, reply),
+                Answer::Voters(set) => rt.adopt(&mesh, &mut st, set),
+            }
+        });
+    }
+
+    fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: LeaseReply) {
+        if st.attempting {
+            note_refusal(st, &reply);
+        }
+        match st.candidate.as_mut() {
+            Some(c) => {
+                let out = c.handle(from, reply);
+                self.run(mesh, st, out);
+            }
+            None => self.after(st),
+        }
+    }
+
     /// Notes the end of attempts and wakes whoever waits.
     fn after(&self, st: &mut RtState) {
-        let now = self.now();
         let (attempting, holding) = match st.candidate.as_ref() {
-            Some(c) => (c.is_attempting(), c.holding(now).is_some()),
+            Some(c) => (c.is_attempting(), c.holding().is_some()),
             None => (false, false),
         };
+        if attempting && !st.attempting {
+            st.refusals.clear();
+        }
         if st.attempting && !attempting && !holding {
             st.failures += 1;
             st.last_failure = most_telling(&st.refusals);
         }
         st.attempting = attempting;
-        // The deadline may pass between two events.
-        if !holding && let Some(t) = st.held.take() {
-            let _ = self.events.send(LeaseEvent::Lost(t));
-        }
         self.changed.notify_waiters();
     }
 
     fn event(&self, mesh: &Arc<Mesh>, st: &mut RtState, event: MachineEvent) {
         match event {
-            MachineEvent::Acquired { token, .. } => {
+            MachineEvent::Acquired { token } => {
                 st.held = Some(token);
                 let _ = self.events.send(LeaseEvent::Held(token));
                 self.announce(mesh, token, true);
             }
-            MachineEvent::Renewed { token, .. } => self.announce(mesh, token, true),
-            MachineEvent::Stopped { token, .. } => {
+            MachineEvent::Confirmed { token } => {
+                st.confirmed += 1;
+                let _ = self.events.send(LeaseEvent::Confirmed(token));
+                self.announce(mesh, token, true);
+            }
+            MachineEvent::Stopped { token, reason } => {
                 if st.held.take().is_some() {
-                    let _ = self.events.send(LeaseEvent::Lost(token));
+                    let _ = self.events.send(LeaseEvent::Lost(token, reason.into()));
                 }
                 self.announce(mesh, token, false);
             }
-            MachineEvent::HandedOver { .. } => st.handed += 1,
+            MachineEvent::Released { .. } | MachineEvent::HandedOver { .. } => st.let_go += 1,
         }
     }
 
     /// Tells every other member that this worker holds, or stopped holding,
-    /// the lease.
+    /// the lease under `token`.
     fn announce(&self, mesh: &Arc<Mesh>, token: Token, holding: bool) {
         for w in mesh.view().members() {
             if *w != self.me {
@@ -987,102 +1089,101 @@ impl LeaseRt {
         );
     }
 
-    /// The voter's answer to `request` from `from`, which names `voters`.
-    /// Durable changes are stored before the answer is returned; `None`
-    /// means no answer.
-    fn vote(
+    /// The voter's answer to `request` from `from`, which names `voters`,
+    /// once any change it makes is stored; `None` means no answer.
+    async fn answer(
         &self,
         mesh: &Arc<Mesh>,
-        st: &mut RtState,
         from: WorkerId,
         voters: &[WorkerId],
-        request: LeaseRequest,
-    ) -> Option<Vote> {
+        request: &LeaseRequest,
+    ) -> Option<Answer> {
         if !voters.contains(&self.me) {
             return None;
         }
-        let Some(voter) = st.voter.as_mut() else {
-            return Some(Vote::Reply(restarting(&request)));
-        };
-        if let Some(pinned) = &st.pinned
-            && pinned.as_slice() != voters
-        {
-            return Some(Vote::Voters(pinned.clone()));
-        }
-        let before = voter.durable();
-        let reply = voter.handle(from, request, self.now());
-        let durable = voter.durable();
-        if durable != before {
-            let pin = st.pinned.is_none();
-            if pin {
-                st.pinned = Some(voters.to_vec());
+        self.seed(mesh);
+        match self.desk.vote(from, voters, request).await {
+            Decision::Reply { reply, pinned } => {
+                if let Some(set) = pinned {
+                    *self.advert.lock().expect("advert lock") = Some(set.clone());
+                    mesh.publish_meta();
+                    let mut st = self.lock();
+                    if st.voters.as_ref() != Some(&set) {
+                        st.voters = Some(set);
+                    }
+                }
+                Some(Answer::Reply(reply))
             }
-            if let Err(e) = self.store(durable, st.pinned.as_deref()) {
+            Decision::Voters(set) => Some(Answer::Voters(set)),
+            Decision::Failed(e) => {
                 fault(
                     mesh,
                     format!("lease {}: cannot store the voter's state: {e}", self.name),
                 );
-                return None;
-            }
-            if pin {
-                *self.advert.lock().expect("advert lock") = st.pinned.clone();
-                mesh.publish_meta();
-                if st.voters.as_deref() != st.pinned.as_deref() {
-                    st.voters = st.pinned.clone();
-                }
+                None
             }
         }
-        Some(Vote::Reply(reply))
     }
 
-    /// Writes the voter's durable state: a temporary file, synced, renamed
-    /// over the old one, then the directory synced.
-    fn store(&self, durable: VoterDurable, voters: Option<&[WorkerId]>) -> std::io::Result<()> {
-        let Some(path) = &self.file else {
-            return Ok(());
-        };
-        let stored = Stored {
-            worker: self.me,
-            voters: voters.map(<[WorkerId]>::to_vec),
-            highest: (durable.highest.epoch, durable.highest.sequence),
-            holder: durable.holder,
-            version: durable.version,
-        };
-        write_atomic(path, &wire::to_cbor(&stored))
+    /// Tells the voter what membership knows of the workers its state
+    /// names, the holder and the successor: whether their lifetimes are
+    /// over. A worker that membership does not know, once the view has
+    /// settled, counts as gone. A voter that restarted learns this way of
+    /// deaths that happened before it.
+    fn seed(&self, mesh: &Arc<Mesh>) {
+        let d = self.desk.durable();
+        let named = d.holder.map(|h| h.worker).into_iter().chain(d.reserved);
+        let settled = self.settled(&mesh.view());
+        for w in named {
+            if w == self.me {
+                continue;
+            }
+            let status = mesh.with_membership(|ms| ms.status(w)).flatten();
+            let gone = match status {
+                Some(Status::Dead | Status::Left) => true,
+                None => settled,
+                Some(Status::Alive | Status::Suspect) => false,
+            };
+            if gone {
+                self.desk.verdict(w, Verdict::Dead);
+            }
+        }
     }
 
     /// Handles a lease frame from worker `link` of this service.
     pub(crate) fn receive(&self, mesh: &Arc<Mesh>, link: &Arc<Link>, message: LeaseMessage) {
         let from = link.worker;
-        let mut st = self.lock();
-        if st.stopped {
+        if self.lock().stopped {
             return;
         }
         match message {
             LeaseMessage::Request { voters, request } => {
                 let request = request_from_wire(request);
-                let answer = match self.vote(mesh, &mut st, from, &voters, request) {
-                    Some(Vote::Reply(reply)) => LeaseMessage::Reply(reply_to_wire(reply)),
-                    Some(Vote::Voters(pinned)) => LeaseMessage::Voters(pinned),
-                    None => return,
+                let (Some(rt), link, mesh) = (self.this.upgrade(), link.clone(), mesh.clone())
+                else {
+                    return;
                 };
-                // Posting only queues the frame.
-                let _ = link.post(&wire::Frame::Lease(LeaseFrame {
-                    name: self.name.clone(),
-                    message: answer,
-                }));
+                tokio::spawn(async move {
+                    let answer = match rt.answer(&mesh, from, &voters, &request).await {
+                        Some(Answer::Reply(reply)) => LeaseMessage::Reply(reply_to_wire(reply)),
+                        Some(Answer::Voters(pinned)) => LeaseMessage::Voters(pinned),
+                        None => return,
+                    };
+                    // Posting only queues the frame.
+                    let _ = link.post(&wire::Frame::Lease(LeaseFrame {
+                        name: rt.name.clone(),
+                        message: answer,
+                    }));
+                });
+                return;
             }
             LeaseMessage::Reply(reply) => {
-                let reply = reply_from_wire(reply);
-                note_refusal(&mut st, &reply);
-                let now = self.now();
-                if let Some(c) = st.candidate.as_mut() {
-                    let out = c.handle(from, reply, now);
-                    self.run(mesh, &mut st, out);
-                }
+                let mut st = self.lock();
+                self.take_reply(mesh, &mut st, from, reply_from_wire(reply));
             }
-            LeaseMessage::Voters(set) => self.adopt(mesh, &mut st, set),
+            LeaseMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), set),
             LeaseMessage::Peer { voters, message } => {
+                let mut st = self.lock();
                 if st.voters.is_none() && !voters.is_empty() {
                     st.voters = Some(voters);
                 }
@@ -1092,26 +1193,29 @@ impl LeaseRt {
                     st.contend = true;
                     self.refresh(mesh, &mut st);
                 }
-                let now = self.now();
                 if let Some(c) = st.candidate.as_mut() {
-                    let out = c.handle_peer(from, message, now);
+                    let out = c.handle_peer(from, message);
                     self.run(mesh, &mut st, out);
                 }
             }
             LeaseMessage::Holder { token, holding } => {
                 let token = token_from_wire(token);
+                let mut st = self.lock();
                 if holding {
-                    let known = st.holder.map(|(w, t, _)| (w, t));
-                    st.holder = Some((from, token, StdInstant::now() + self.options.length));
-                    if known != Some((from, token)) {
+                    let newest = st.holder.is_none_or(|(_, t)| token >= t);
+                    if newest && st.holder != Some((from, token)) {
+                        st.holder = Some((from, token));
                         let _ = self.events.send(LeaseEvent::Holder(from, token));
                     }
-                } else if st.holder.is_some_and(|(w, t, _)| w == from && t == token) {
+                    if let Some(c) = st.candidate.as_mut() {
+                        let out = c.observe(token);
+                        self.run(mesh, &mut st, out);
+                    }
+                } else if st.holder == Some((from, token)) {
                     st.holder = None;
                 }
             }
         }
-        drop(st);
         self.wake.notify_one();
     }
 
@@ -1121,7 +1225,9 @@ impl LeaseRt {
         if st.voters.as_ref() == Some(&set) {
             return;
         }
-        if st.pinned.as_ref().is_some_and(|p| *p != set) {
+        if let Some(pinned) = self.desk.pinned()
+            && pinned != set
+        {
             if !st.conflict {
                 st.conflict = true;
                 fault(
@@ -1129,7 +1235,7 @@ impl LeaseRt {
                     format!(
                         "lease {}: voters pinned to different sets: {} and {}",
                         self.name,
-                        ids_text(st.pinned.as_deref().unwrap_or_default()),
+                        ids_text(&pinned),
                         ids_text(&set)
                     ),
                 );
@@ -1137,13 +1243,18 @@ impl LeaseRt {
             return;
         }
         st.voters = Some(set);
-        if st
-            .candidate
-            .as_ref()
-            .is_some_and(|c| c.is_idle() || c.is_attempting())
+        // A candidate under way with the old set gives its round up; a new
+        // one with the set the voter named goes on from it.
+        if let Some(c) = st.candidate.as_ref()
+            && (c.is_idle() || c.is_attempting())
         {
-            Self::drop_candidate(st);
+            let earlier = c.clone();
+            st.candidate = None;
             st.attempting = false;
+            self.refresh(mesh, st);
+            if let Some(c) = st.candidate.as_mut() {
+                c.continue_from(&earlier);
+            }
         }
     }
 }
@@ -1171,28 +1282,12 @@ fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
     let order = |r: &Refusal| match r {
         Refusal::Held { .. } => 0,
         Refusal::Reserved { .. } => 1,
-        Refusal::Restarting => 2,
+        Refusal::Recovering => 2,
         Refusal::Behind { .. } => 3,
         Refusal::Stale => 4,
         Refusal::Superseded => 5,
     };
     refusals.iter().min_by_key(|r| order(r)).copied()
-}
-
-/// The answer of a voter that keeps no durable state.
-fn restarting(request: &LeaseRequest) -> LeaseReply {
-    match *request {
-        LeaseRequest::PreVote { round, .. } => LeaseReply::PreVote {
-            round,
-            refusal: Some(Refusal::Restarting),
-            highest: Token::default(),
-        },
-        _ => LeaseReply::Refused {
-            round: request.round(),
-            refusal: Refusal::Restarting,
-            highest: Token::default(),
-        },
-    }
 }
 
 /// Writes `bytes` to `path` so that a crash leaves either the old or the
@@ -1221,10 +1316,6 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
-}
-
-fn micros(d: Duration) -> u64 {
-    d.as_micros().try_into().unwrap_or(u64::MAX)
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -1258,7 +1349,7 @@ pub(crate) fn token_to_wire(t: Token) -> LeaseToken {
     }
 }
 
-fn token_from_wire(t: LeaseToken) -> Token {
+pub(crate) fn token_from_wire(t: LeaseToken) -> Token {
     Token {
         epoch: t.epoch,
         sequence: t.sequence,
@@ -1281,7 +1372,7 @@ fn round_from_wire(r: LeaseRound) -> RoundId {
 
 pub(crate) fn refusal_to_wire(r: Refusal) -> LeaseRefusal {
     match r {
-        Refusal::Restarting => LeaseRefusal::Restarting,
+        Refusal::Recovering => LeaseRefusal::Recovering,
         Refusal::Behind { version } => LeaseRefusal::Behind { version },
         Refusal::Held { holder } => LeaseRefusal::Held { holder },
         Refusal::Reserved { successor } => LeaseRefusal::Reserved { successor },
@@ -1292,7 +1383,7 @@ pub(crate) fn refusal_to_wire(r: Refusal) -> LeaseRefusal {
 
 fn refusal_from_wire(r: LeaseRefusal) -> Refusal {
     match r {
-        LeaseRefusal::Restarting => Refusal::Restarting,
+        LeaseRefusal::Recovering => Refusal::Recovering,
         LeaseRefusal::Behind { version } => Refusal::Behind { version },
         LeaseRefusal::Held { holder } => Refusal::Held { holder },
         LeaseRefusal::Reserved { successor } => Refusal::Reserved { successor },
@@ -1301,7 +1392,7 @@ fn refusal_from_wire(r: LeaseRefusal) -> Refusal {
     }
 }
 
-fn request_to_wire(r: LeaseRequest) -> wire::LeaseRequest {
+pub(crate) fn request_to_wire(r: LeaseRequest) -> wire::LeaseRequest {
     match r {
         LeaseRequest::PreVote { round, version } => wire::LeaseRequest::PreVote {
             round: round_to_wire(round),
@@ -1316,11 +1407,11 @@ fn request_to_wire(r: LeaseRequest) -> wire::LeaseRequest {
             token: token_to_wire(token),
             version,
         },
-        LeaseRequest::Renew {
+        LeaseRequest::Confirm {
             round,
             token,
             version,
-        } => wire::LeaseRequest::Renew {
+        } => wire::LeaseRequest::Confirm {
             round: round_to_wire(round),
             token: token_to_wire(token),
             version,
@@ -1337,7 +1428,7 @@ fn request_to_wire(r: LeaseRequest) -> wire::LeaseRequest {
     }
 }
 
-fn request_from_wire(r: wire::LeaseRequest) -> LeaseRequest {
+pub(crate) fn request_from_wire(r: wire::LeaseRequest) -> LeaseRequest {
     match r {
         wire::LeaseRequest::PreVote { round, version } => LeaseRequest::PreVote {
             round: round_from_wire(round),
@@ -1352,11 +1443,11 @@ fn request_from_wire(r: wire::LeaseRequest) -> LeaseRequest {
             token: token_from_wire(token),
             version,
         },
-        wire::LeaseRequest::Renew {
+        wire::LeaseRequest::Confirm {
             round,
             token,
             version,
-        } => LeaseRequest::Renew {
+        } => LeaseRequest::Confirm {
             round: round_from_wire(round),
             token: token_from_wire(token),
             version,
@@ -1373,7 +1464,7 @@ fn request_from_wire(r: wire::LeaseRequest) -> LeaseRequest {
     }
 }
 
-fn reply_to_wire(r: LeaseReply) -> wire::LeaseReply {
+pub(crate) fn reply_to_wire(r: LeaseReply) -> wire::LeaseReply {
     match r {
         LeaseReply::PreVote {
             round,
@@ -1460,14 +1551,16 @@ mod tests {
         assert!(LeaseOptions::new().check().is_ok());
         assert!(LeaseOptions::new().voters(4).check().is_err());
         assert!(LeaseOptions::new().voters(0).check().is_err());
+        assert!(LeaseOptions::new().pace(Duration::ZERO).check().is_err());
+        assert!(LeaseOptions::new().confirm_every(20).check().is_err());
+        assert!(LeaseOptions::new().confirm_every(0).check().is_err());
         assert!(
             LeaseOptions::new()
-                .margin(Duration::from_secs(3))
+                .confirm_every(0)
+                .stop_after(0)
                 .check()
-                .is_err()
+                .is_ok()
         );
-        // 200 / 3800 = 5.26%
-        assert_eq!(LeaseOptions::new().max_drift_ppm(), 52_631);
     }
 
     #[test]

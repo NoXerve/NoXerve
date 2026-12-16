@@ -90,7 +90,7 @@ pub use blob::{Blob, BlobOptions, BlobReader};
 pub use callables::CallableRef;
 pub use credentials::{Caller, Credentials};
 pub use lease::{
-    Lease, LeaseError, LeaseEvent, LeaseOptions, Refusal, SinkFence, SinkRefusal, Token,
+    Lease, LeaseError, LeaseEvent, LeaseOptions, LostReason, Refusal, SinkFence, SinkRefusal, Token,
 };
 pub use mesh::relay::RelayLimits;
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};

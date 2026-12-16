@@ -43,7 +43,7 @@ class LeaseError(NoxerveError):
 
 
 class LeaseTimeout(LeaseError):
-    """The lease was not granted within the wait."""
+    """The lease was not granted within the wait the caller gave."""
 
 
 class LeaseRefused(LeaseError):

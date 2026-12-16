@@ -11,28 +11,16 @@ use noxerve_check::bus::{self, Bus, Params};
 /// every change.
 const REGRESSIONS: &[(u64, &str)] = &[
     (
-        20803154573,
-        "a lease acquired at healing ran out while a voter restarted",
-    ),
-    (
-        20803005267,
-        "a lease acquired at healing ran out while a voter restarted",
-    ),
-    (
-        20803010930,
-        "a lease acquired at healing ran out while a voter restarted",
-    ),
-    (
         20803142292,
-        "a holder stopped on a refusal of its own older renewal",
+        "a holder stopped on a refusal of its own older confirm",
     ),
     (
         20803154077,
-        "a holder stopped on a refusal of its own older renewal",
+        "a holder stopped on a refusal of its own older confirm",
     ),
     (
         20803124072,
-        "a holder stopped on a refusal of its own older renewal",
+        "a holder stopped on a refusal of its own older confirm",
     ),
     (
         20803019308,
@@ -74,8 +62,8 @@ const REGRESSIONS: &[(u64, &str)] = &[
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. One seed in eight finds it.
-const MISSED_GRANT: &[u64] = &[4, 12, 14];
+/// protocol as it is passes. About one seed in twenty finds it.
+const MISSED_GRANT: &[u64] = &[7, 42, 51];
 
 #[test]
 fn seeds_pass() {
@@ -85,6 +73,7 @@ fn seeds_pass() {
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
+    let (mut overlap, mut fenced) = (0, 0);
     let mut failed = Vec::new();
     for &seed in &seeds {
         match bus::run(Params::for_seed(seed), seed) {
@@ -94,6 +83,8 @@ fn seeds_pass() {
                 ops += r.ops.0;
                 tenures += r.tenures;
                 crashes += r.crashes;
+                overlap = overlap.max(r.overlap.0);
+                fenced += r.fenced;
             }
             Err(e) => failed.push(format!("seed {seed}: {e}")),
         }
@@ -101,7 +92,8 @@ fn seeds_pass() {
     let n = seeds.len() as f64;
     eprintln!(
         "{} seeds: lease held {:.1}% of the time, {:.1}% once settled; \
-         {tenures} tenures, {ops} register operations, {crashes} crashes",
+         {tenures} tenures, {ops} register operations, {crashes} crashes; \
+         holders overlapped for {overlap} µs at most, the sink fenced {fenced} effects",
         seeds.len(),
         100.0 * held / n,
         100.0 * settled / n,
@@ -143,16 +135,18 @@ fn the_missed_grant_bug_is_found() {
     }
 }
 
+/// A holder that has not learned of a newer epoch may act once the next
+/// holder began: the tenures overlap in true time, and the sink's fence
+/// refuses that holder's effects. The runs that show it still pass.
 #[test]
-fn a_margin_below_the_drift_is_caught() {
-    // Clocks 8% off, where the margin covers 2.5%.
-    let found = (0..40).any(|seed| {
-        let p = Params {
-            rho: 80_000,
-            settle: 0,
-            ..Params::for_seed(seed)
-        };
-        bus::run(p, seed).is_err_and(|e| e.starts_with("overlap"))
-    });
-    assert!(found, "no overlap with clocks beyond the bound");
+fn overlapping_holders_are_fenced() {
+    let (mut overlap, mut fenced) = (0, 0);
+    for seed in 0..16 {
+        let r =
+            bus::run(Params::for_seed(seed), seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        overlap = overlap.max(r.overlap.0);
+        fenced += r.fenced;
+    }
+    assert!(overlap > 0, "no two holders ever overlapped");
+    assert!(fenced > 0, "the sink never fenced an effect");
 }

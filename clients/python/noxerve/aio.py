@@ -5,7 +5,7 @@ it never blocks the event loop. The protocol and its rules are the same.
 
 >>> async def main():                                            # doctest: +SKIP
 ...     c = await AsyncClient.connect_unix("/run/app/worker.sock")
-...     async with await c.lease("scheduler", wait=30) as lease:
+...     async with await c.lease("scheduler") as lease:
 ...         while await lease.held():
 ...             await do_work(lease.token)
 """
@@ -29,11 +29,11 @@ class AsyncLease:
     def token(self) -> Token | None:
         return self.lease.token
 
-    def remaining(self) -> float:
-        return self.lease.remaining()
-
     async def held(self, refresh: bool = True) -> bool:
         return await asyncio.to_thread(self.lease.held, refresh)
+
+    async def confirm(self) -> bool:
+        return await asyncio.to_thread(self.lease.confirm)
 
     async def release(self) -> bool:
         return await asyncio.to_thread(self.lease.release)
@@ -97,8 +97,8 @@ class AsyncClient:
     async def functions(self) -> list[str]:
         return await asyncio.to_thread(self.client.functions)
 
-    async def lease(self, name: str, wait: float = 30.0, **options) -> AsyncLease:
-        return AsyncLease(await asyncio.to_thread(self.client.lease, name, wait, **options))
+    async def lease(self, name: str, wait: float | None = None) -> AsyncLease:
+        return AsyncLease(await asyncio.to_thread(self.client.lease, name, wait))
 
     async def holder(self, name: str) -> Holder | None:
         return await asyncio.to_thread(self.client.holder, name)

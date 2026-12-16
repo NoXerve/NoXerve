@@ -95,19 +95,17 @@ pub enum Error {
     /// A lease needs at least one voter.
     #[error("a lease needs at least one voter")]
     NoVoters,
-    /// Lease timing that cannot work: the margin must be positive and
-    /// shorter than the lease, and renewal rounds must start more often
-    /// than the holder's deadline (`lease − margin`).
+    /// Lease round counts that cannot work: a holder that stops after
+    /// `stop_after` rounds without a successful confirm must start a confirm
+    /// round sooner than that.
     #[error(
-        "lease {lease}, margin {margin}, renewal every {renew_every}: need 0 < margin < lease and 0 < renewal < lease − margin"
+        "confirm every {confirm_every} rounds, stop after {stop_after}: need 0 < confirm_every < stop_after, or stop_after = 0"
     )]
-    LeaseTiming {
-        /// The lease period.
-        lease: u64,
-        /// The holder's margin.
-        margin: u64,
-        /// The time between renewal rounds.
-        renew_every: u64,
+    LeaseRounds {
+        /// Rounds between the holder's confirm rounds.
+        confirm_every: u64,
+        /// Rounds without a successful confirm before the holder stops.
+        stop_after: u64,
     },
     /// A replica set with no replicas: a log compaction and a quorum need
     /// at least one.

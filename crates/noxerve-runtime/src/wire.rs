@@ -741,16 +741,19 @@ pub enum LeaseMessage {
         message: LeasePeer,
     },
     /// From the holder to every other member: it holds the lease under
-    /// `token`, or, with `holding` false, it stopped.
+    /// `token`, whose epoch orders holders, or, with `holding` false, it
+    /// stopped. A receiver that holds an older epoch stops.
     Holder {
-        /// The holder's token.
+        /// The holder's token: its epoch.
         token: LeaseToken,
         /// Whether it holds the lease.
         holding: bool,
     },
 }
 
-/// A fencing token: a stamp.
+/// A fencing token: a stamp. A grant's token is `(epoch, 0)`; a voter's
+/// stored newest token may carry a sequence, and the next grant takes the
+/// next epoch all the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct LeaseToken {
@@ -790,8 +793,8 @@ pub enum LeaseRequest {
         /// The candidate's state version.
         version: u64,
     },
-    /// "Extend my lease."
-    Renew {
+    /// "Is my token still your newest, and mine?"
+    Confirm {
         /// Matches the reply.
         round: LeaseRound,
         /// The holder's token.
@@ -823,10 +826,10 @@ pub enum LeaseReply {
         /// Why the voter would not grant now; absent if it would.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refusal: Option<LeaseRefusal>,
-        /// The newest token the voter has voted for.
+        /// The newest token the voter has granted.
         highest: LeaseToken,
     },
-    /// The grant or renewal was accepted.
+    /// The grant was given, or the confirm answered.
     Granted {
         /// The request's round.
         round: LeaseRound,
@@ -844,7 +847,7 @@ pub enum LeaseReply {
         round: LeaseRound,
         /// Why.
         refusal: LeaseRefusal,
-        /// The newest token the voter has voted for.
+        /// The newest token the voter has granted.
         highest: LeaseToken,
     },
 }
@@ -853,15 +856,14 @@ pub enum LeaseReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum LeaseRefusal {
-    /// The voter restarted less than one lease period ago, or keeps no
-    /// durable state.
-    Restarting,
+    /// The voter keeps no durable state it can vouch for.
+    Recovering,
     /// The candidate's state version is behind the voter's.
     Behind {
         /// The voter's version.
         version: u64,
     },
-    /// The voter's promise to another holder has not expired.
+    /// Another member holds the lease, and its lifetime is not over.
     Held {
         /// That holder.
         holder: WorkerId,
@@ -871,7 +873,7 @@ pub enum LeaseRefusal {
         /// That member.
         successor: WorkerId,
     },
-    /// The token is not newer than the newest the voter has voted for.
+    /// The token is not newer than the newest the voter has granted.
     Stale,
     /// The token is no longer the voter's newest, or is another member's.
     Superseded,
@@ -1000,15 +1002,16 @@ pub struct LocalLease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum LocalLeaseOp {
-    /// "Hold the lease for me." With a wait of 0, one attempt; otherwise
-    /// the worker contends until it holds the lease for this client or the
-    /// wait ends.
-    Acquire {
-        /// How long to wait, in milliseconds.
-        wait_ms: u64,
-    },
-    /// "Do I still hold it, and for how long?"
+    /// "Hold the lease for me": the worker contends until it holds the
+    /// lease for this client, or the client sends `release`, or its
+    /// connection closes.
+    Acquire,
+    /// "Try once to hold the lease for me": one attempt.
+    Try,
+    /// "Do I still hold it?"
     Held,
+    /// "Do I still hold it? Ask a majority of the voters."
+    Confirm,
     /// "I have stopped acting; release it."
     Release,
     /// "I have stopped acting; hand it over to worker `to`."
@@ -1036,14 +1039,10 @@ pub struct LocalLeaseReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum LocalLeaseAnswer {
-    /// The client holds the lease under `token`, for `remaining-us`
-    /// microseconds: the time left before the worker's own deadline, read
-    /// when the worker sent this answer.
+    /// The client holds the lease under `token`.
     Held {
         /// The fencing token.
         token: LeaseToken,
-        /// Microseconds left before the worker's deadline.
-        remaining_us: u64,
     },
     /// The client does not hold the lease.
     NotHeld,
@@ -1631,6 +1630,33 @@ mod tests {
         }));
         round_trip(Frame::Lease(LeaseFrame {
             name: "leader".into(),
+            message: LeaseMessage::Request {
+                voters: vec![1, 2, 3],
+                request: LeaseRequest::Confirm {
+                    round: LeaseRound {
+                        incarnation: 7,
+                        seq: 4,
+                    },
+                    token: LeaseToken {
+                        epoch: 5,
+                        sequence: 0,
+                    },
+                    version: 3,
+                },
+            },
+        }));
+        round_trip(Frame::Lease(LeaseFrame {
+            name: "leader".into(),
+            message: LeaseMessage::Holder {
+                token: LeaseToken {
+                    epoch: 5,
+                    sequence: 0,
+                },
+                holding: true,
+            },
+        }));
+        round_trip(Frame::Lease(LeaseFrame {
+            name: "leader".into(),
             message: LeaseMessage::Reply(LeaseReply::Refused {
                 round: LeaseRound {
                     incarnation: 7,
@@ -1653,7 +1679,12 @@ mod tests {
         round_trip(Frame::LocalLease(LocalLease {
             id: 1,
             name: "leader".into(),
-            op: LocalLeaseOp::Acquire { wait_ms: 30_000 },
+            op: LocalLeaseOp::Acquire,
+        }));
+        round_trip(Frame::LocalLease(LocalLease {
+            id: 6,
+            name: "leader".into(),
+            op: LocalLeaseOp::Confirm,
         }));
         round_trip(Frame::LocalLease(LocalLease {
             id: 2,
@@ -1665,9 +1696,8 @@ mod tests {
             result: Ok(LocalLeaseAnswer::Held {
                 token: LeaseToken {
                     epoch: 2,
-                    sequence: 1,
+                    sequence: 0,
                 },
-                remaining_us: 1_800_000,
             }),
         }));
         round_trip(Frame::LocalLeaseReply(LocalLeaseReply {
@@ -1714,15 +1744,14 @@ mod tests {
             result: Ok(LocalLeaseAnswer::Held {
                 token: LeaseToken {
                     epoch: 2,
-                    sequence: 1,
+                    sequence: 0,
                 },
-                remaining_us: 5,
             }),
         });
         let mut expected = Vec::new();
         ciborium::into_writer(
             &cbor!({"local-lease-reply" => {"id" => 1, "result" => {"Ok" => {"held" => {
-                "token" => {"epoch" => 2, "sequence" => 1}, "remaining-us" => 5}}}}})
+                "token" => {"epoch" => 2, "sequence" => 0}}}}}})
             .unwrap(),
             &mut expected,
         )

@@ -300,11 +300,6 @@ impl Mesh {
         &self.salt
     }
 
-    /// The membership view's epoch.
-    pub(crate) fn epoch(&self) -> u64 {
-        self.view.read().expect("view lock").epoch()
-    }
-
     /// How many replicas a piece of state has in the current view.
     pub(crate) fn replica_count(&self) -> usize {
         self.replicas.min(self.view().members().len()).max(1)
@@ -873,6 +868,9 @@ impl Mesh {
                 .retain(|w| view.contains(w));
             let mut changed = false;
             for event in &out.events {
+                for lease in self.leases.values() {
+                    lease.member_event(self, event);
+                }
                 let emitted = match *event {
                     MemberEvent::Joined(id) => self.peer_info(id).map(|info| {
                         self.reported
@@ -1016,6 +1014,12 @@ impl Mesh {
                     detail: &hello.detail,
                     local: link.local,
                 });
+                // The lease voters learn which lifetime of the worker runs.
+                if member && let Some(incarnation) = hello.incarnation {
+                    for lease in self.leases.values() {
+                        lease.lifetime(link.worker, incarnation);
+                    }
+                }
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
                     self.refuse(link, 0, RefusedReason::Denied, why);

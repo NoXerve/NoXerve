@@ -217,14 +217,14 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ### Lease
 
-- **Use it when:** exactly one member may act at a time: run a scheduler, compact a log, talk to a device that allows one client.
-- **Limits:** several message rounds per grant; needs a majority of its voters up.
+- **Use it when:** one member should act for the group: run a scheduler, compact a log, talk to a device that allows one client.
+- **Limits:** several message rounds per grant; needs a majority of its voters up. It orders tenures by epoch; it does not exclude them in real time. A holder that pauses may act once more after a newer holder began, so effects that must not overlap go through a [fenced sink](#fenced-effects).
 - **Laws it asks of you:** none; every effect of the holder carries the holder's token and an effect id ([fenced effects](#fenced-effects)).
-- **What the runtime library may do:** move the lease to another worker when its holder fails, or hand it over on purpose.
-- **Rules it enforces:** S4 and S6: safe under any minority of failures; a holder that dies loses the lease when it expires; tokens only grow, so a slow former holder cannot act.
+- **What the runtime library may do:** move the lease to another worker when membership declares its holder dead, or hand it over on purpose.
+- **Rules it enforces:** S4 and S6: safe under any minority of failures, any pace, pause or clock step; each epoch has one holder, and epochs only grow; the holder keeps the lease until a newer epoch supersedes it, and learns it is behind and stops: from its confirm rounds, from the new holder, or from a sink's refusal.
 - **Built from:** [quorum system](foundations.md#r4-quorum-system), [stamp order](foundations.md#r3-stamp-order), [effect keys](foundations.md#r8-effect-keys), [placement](foundations.md#r5-placement) (succession).
-- **Today:** state kind `lease`, run by the runtime library between native workers, with each voter's state stored in the worker's data directory; leases for hosted components are planned. Succession, the holder stopping first, voters staying honest and planned handover are in [replication.md](replication.md#lease-leaderless-quorum).
-- **Terms:** *lease*, *holder*, *fencing token*, *succession order*.
+- **Today:** state kind `lease`, run by the runtime library between native workers, with each voter's state stored in the worker's data directory; leases for hosted components are planned. Succession, grants, holding, planned handover and the voters' stored state are in [replication.md](replication.md#lease-leaderless-quorum).
+- **Terms:** *lease*, *holder*, *epoch*, *fencing token*, *confirm*, *succession order*.
 
 ### Lock and queue (planned)
 
@@ -239,13 +239,13 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ### Fenced effects
 
-- **Use it when:** a lease holder's effects leave the group: a write to a database, a message to a device, a charge to a card.
+- **Use it when:** a lease holder's effects leave the group: a write to a database, a message to a device, a charge to a card. Under zero time, the fence is what keeps a former holder from acting: the lease orders holders, the sink refuses the older one.
 - **Limits:** the receiver keeps every effect id it has taken (bounded memory is planned).
 - **Laws it asks of you:** every effect carries an id derived from the request it answers.
 - **What the runtime library may do:** let a new holder redo what the old one left unanswered: nothing happens twice.
 - **Rules it enforces:** S4: a write to a fenced sink needs a token that only a held lease or lock can produce (planned in the SDK).
 - **Built from:** [effect keys](foundations.md#r8-effect-keys), [stamp order](foundations.md#r3-stamp-order).
-- **Today:** `SinkFence`, exported by the runtime library for programs that receive a holder's effects: it takes each id at most once and refuses tokens older than the newest it has seen.
+- **Today:** `SinkFence`, exported by the runtime library and the Python client for programs that receive a holder's effects: it takes each id at most once and refuses tokens older than the newest it has seen. A new holder raises the fence to its token before it reads, so what it reads comes after every effect of an older epoch the sink will take. A refusal names the newest token; the former holder passes it to its lease, which stops.
 - **Terms:** *sink*, *effect id*.
 
 ## Growing
