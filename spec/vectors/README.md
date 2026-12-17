@@ -17,6 +17,7 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`effects.json`](effects.json) | sections 9.3 and 9.11 | effect key hashes with their slots and register keys; argument hashes; a root's request id and the request id of a call it sends; slot values and their bytes, each of which decodes to itself |
 | [`membership.json`](membership.json) | section 9.2 | sequences of membership messages and rounds, with the events, progress and statuses each one leads to: fresh and stale heartbeats, suspicions confirmed by several accusers and judged by the fresh heartbeats of other workers, a lone accuser that checks first, refutations, incarnation order, a group of two, a degraded worker, a full list whose dead record counts as a suspicion, tombstones |
 | [`signing.json`](signing.json) | sections 8.7 to 8.9 | publisher and revocation keys (RFC 8032 test keys); the signature file of the tiny package of `pkg.json`, byte for byte; revocation lists byte for byte; the install check with every result; lists a host accepts or refuses, one for every refusal reason |
+| [`threshold.json`](threshold.json) | section 8.10 | threshold keys, 2 of 3: one from a dealer, the RFC 8032 test 1 key split into shares, and one from distributed key generation with every package of both rounds and each holder's seed; key records with the reason each refused one is refused; signings of a package, a revocation list (by two and by three holders) and a credential, with each holder's nonces, the commitments, the request, the signature shares and the signature; the refusals of the signing steps; and the checks of a host that trusts the three keys |
 | [`credentials.json`](credentials.json) | section 14 | issuer keys and key ids; issued, attenuated and crafted credentials byte for byte; checks with their results, one for every refusal reason; target patterns |
 | [`pkg.json`](pkg.json) | sections 8 and 9.9 | a tiny package: its input files, the tar stream's size and first header, the digest (the tar stream's hash), its service description as a value and in CBOR; accepted and refused manifests, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode |
 
@@ -40,6 +41,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `membership.json` | `crates/noxerve-membership/tests/vectors.rs` |
 | `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |
 | `signing.json` | `crates/noxerve-pkg/tests/signing_vectors.rs` |
+| `threshold.json` | `crates/noxerve-pkg/tests/threshold_vectors.rs` |
 | `credentials.json` | `crates/noxerve-credential/tests/vectors.rs` |
 
 `cargo test` checks them. To regenerate one file, run its generator, for example:
@@ -53,6 +55,7 @@ Regenerating changes a file only when the code's behaviour changed; review the d
 The checks go further than comparing outputs:
 
 - `net.json`: the tests play one side of a Unix-socket link, of a QUIC link and of a relayed link's session by hand, with the bytes from the file, against the crate's driver on the other side.
+- `threshold.json`: signing is randomized, so the file fixes each holder's nonces, from which every later value of a signing follows; the test reads the nonces back, recomputes each commitment, request, signature share and signature, and verifies the signature as an ordinary Ed25519 signature. Distributed key generation is rerun from the seeds and must give the file's packages and record byte for byte.
 - `placement.json`: the test file contains a second implementation of section 6, written from the specification. It computes the scores in the file, and both it and the crate must produce every ranking.
 - `select.json`: the test file contains a second implementation of sections 6.11 and 6.12, written from the specification. It computes the ultrametric by its definition, as a minimax closure over every path rather than a spanning tree, and both it and the crate must give every distance, ball, cover and selection.
 

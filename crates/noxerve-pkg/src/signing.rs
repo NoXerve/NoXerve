@@ -30,10 +30,11 @@
 //! # Ok::<(), Refusal>(())
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub use noxerve_credential::SigningKey;
+pub use noxerve_credential::threshold::{KeyRecord, Threshold, TrustRoot};
 use noxerve_credential::verify_signature;
 
 /// What a signature file starts with.
@@ -150,6 +151,26 @@ impl Signature {
         }
     }
 
+    /// The signature `signature` that `publisher` made of the package with
+    /// this digest elsewhere, for example by its key holders together
+    /// ([`noxerve_credential::threshold`]). Refuses one that does not
+    /// verify.
+    pub fn from_parts(
+        publisher: PublicKey,
+        digest: &Digest,
+        signature: [u8; 64],
+    ) -> Result<Self, Refusal> {
+        let s = Signature {
+            publisher,
+            digest: *digest,
+            signature,
+        };
+        if !s.verifies() {
+            return Err(Refusal::BadSignature);
+        }
+        Ok(s)
+    }
+
     /// The bytes a package signature signs: [`SIGNATURE_LABEL`], then the
     /// digest.
     pub fn message(digest: &Digest) -> Vec<u8> {
@@ -245,6 +266,54 @@ impl Revocations {
     pub fn digests(mut self, digests: impl IntoIterator<Item = Digest>) -> Self {
         self.digests.extend(digests);
         self
+    }
+
+    /// The bytes that the revocation key `signer` signs for this list:
+    /// [`REVOCATIONS_LABEL`], then every byte of the list before the
+    /// signature.
+    pub fn message(&self, signer: &PublicKey) -> Vec<u8> {
+        [REVOCATIONS_LABEL, &self.body(signer)].concat()
+    }
+
+    /// The list as `signer` will sign it, without the signature: what a
+    /// revocation key that signs elsewhere, such as a threshold key, is
+    /// given to sign ([`Revocations::from_unsigned`] reads it).
+    pub fn unsigned(&self, signer: &PublicKey) -> Vec<u8> {
+        self.body(signer)
+    }
+
+    /// Reads a list without its signature, as [`Revocations::unsigned`]
+    /// wrote it: the list and the key that is to sign it.
+    pub fn from_unsigned(bytes: &[u8]) -> Result<(Self, PublicKey), Refusal> {
+        let mut whole = bytes.to_vec();
+        whole.extend_from_slice(&[0; 64]);
+        let read = SignedRevocations::from_bytes(&whole)?;
+        Ok((read.list, read.signer))
+    }
+
+    /// The list with the signature `signature` that `signer` made of
+    /// [`Revocations::message`] elsewhere. Refuses one that does not
+    /// verify.
+    pub fn with_signature(
+        self,
+        signer: PublicKey,
+        signature: [u8; 64],
+    ) -> Result<SignedRevocations, Refusal> {
+        let mut bytes = self.body(&signer);
+        bytes.extend_from_slice(&signature);
+        if bytes.len() > MAX_REVOCATIONS_SIZE {
+            return Err(Refusal::Malformed("revocation list"));
+        }
+        let list = SignedRevocations {
+            list: self,
+            signer,
+            signature,
+            bytes,
+        };
+        if !list.verifies() {
+            return Err(Refusal::BadSignature);
+        }
+        Ok(list)
     }
 
     /// The list signed by `key`.
@@ -396,6 +465,12 @@ pub struct PackageTrust {
     /// Revocation keys: a revocation list signed by one of them is
     /// accepted.
     pub revokers: BTreeSet<PublicKey>,
+    /// The declared threshold of each publisher or revocation key that is
+    /// a threshold key, from its key record: how many of its holders sign.
+    /// A key without an entry is a single key. The checks are the same
+    /// either way: a threshold key's signature is an Ed25519 signature by
+    /// the key. The entry states the fault bound of that trust root.
+    pub thresholds: BTreeMap<PublicKey, Threshold>,
 }
 
 impl PackageTrust {
@@ -407,7 +482,41 @@ impl PackageTrust {
         PackageTrust {
             publishers: publishers.into_iter().collect(),
             revokers: revokers.into_iter().collect(),
+            thresholds: BTreeMap::new(),
         }
+    }
+
+    /// A trust set of these publisher and revocation keys, each a single
+    /// key or a threshold key.
+    pub fn from_roots(
+        publishers: impl IntoIterator<Item = TrustRoot>,
+        revokers: impl IntoIterator<Item = TrustRoot>,
+    ) -> Self {
+        let mut trust = PackageTrust::default();
+        for (role, roots) in [
+            (
+                &mut trust.publishers,
+                publishers.into_iter().collect::<Vec<_>>(),
+            ),
+            (&mut trust.revokers, revokers.into_iter().collect()),
+        ] {
+            for root in roots {
+                role.insert(root.key);
+                if root.threshold != Threshold::SINGLE {
+                    trust.thresholds.insert(root.key, root.threshold);
+                }
+            }
+        }
+        trust
+    }
+
+    /// How many holders of `key` sign: its declared threshold, or 1 of 1
+    /// for a single key.
+    pub fn threshold_of(&self, key: &PublicKey) -> Threshold {
+        self.thresholds
+            .get(key)
+            .copied()
+            .unwrap_or(Threshold::SINGLE)
     }
 
     /// Checks the signature `signature` (a signature file's bytes) of the
@@ -488,6 +597,35 @@ impl PackageTrust {
             .into_iter()
             .filter(|l| self.revokers.contains(&l.signer) && l.verifies())
             .max_by_key(|l| l.list.epoch)
+    }
+}
+
+/// What a package-role key is asked to sign, read from the message: a
+/// package's signature or a revocation list. A key holder's tool reads it
+/// to show what it signs, and signs nothing else for these roles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Signable {
+    /// The signature of the package with this digest.
+    Package(Digest),
+    /// A revocation list, to be signed by `signer`.
+    Revocations {
+        /// The key that signs it.
+        signer: PublicKey,
+        /// The list.
+        list: Revocations,
+    },
+}
+
+impl Signable {
+    /// What `message` is, if it is the message of a package signature or of
+    /// a revocation list.
+    pub fn from_message(message: &[u8]) -> Option<Self> {
+        if let Some(digest) = message.strip_prefix(SIGNATURE_LABEL) {
+            return digest.try_into().ok().map(Signable::Package);
+        }
+        let body = message.strip_prefix(REVOCATIONS_LABEL)?;
+        let (list, signer) = Revocations::from_unsigned(body).ok()?;
+        Some(Signable::Revocations { signer, list })
     }
 }
 

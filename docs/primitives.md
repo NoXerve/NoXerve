@@ -43,7 +43,7 @@ Every operation a service writes states the laws it obeys. Each law lets the run
 
 A `once` function may name one of its parameters as its **effect key**. The runtime library on the callee's side then takes each key once ([R8](foundations.md#r8-effect-keys)), so callers may retry it: the first copy to claim the key runs the function, and every other copy, on any worker, answers with that run's outcome, while the key's record is kept (guarantee G12). Records are collected by counted calls, never by time: a record stays until every call tree that used it is 1,024 calls behind on the worker where it began.
 
-- **No default.** `cargo noxerve pack` will refuse an exported function without a law, a law for a function the WIT does not have, and a version whose laws are weaker than its predecessor's (`idempotent` to `once`), which rule S7 forbids.
+- **No default.** `cargo noxerve pack` refuses an exported function without a law and a law for a function the WIT does not have; with `--previous`, it refuses a version whose laws are weaker than its predecessor's (`idempotent` to `once`) without a new major version, which rule S7 requires ([packages.md](packages.md#evolution)).
 - **The callee's law decides.** The runtime library repeats a call only if the law of the function being called allows it, whatever the caller asks. Today the caller marks a call `idempotent` in its frame ([protocol.md, section 9.3](protocol.md#93-calls-and-their-routing)).
 - A function's law is part of its **call hints** ([roadmap.md](roadmap.md)), next to `destructive`, which shells use to ask before a call. `destructive` is not a law: a delete is destructive and yet idempotent.
 

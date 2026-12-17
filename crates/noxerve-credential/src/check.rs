@@ -3,7 +3,7 @@
 //! Nothing here reads a clock. A credential belongs to a revocation epoch,
 //! and stays valid until the trust set's epoch passes it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use biscuit_auth::builder::Algorithm;
@@ -12,7 +12,7 @@ use biscuit_auth::error::{Format, Logic, Token};
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, PublicKey};
 
 use crate::credential::Code;
-use crate::{Credential, CredentialId, Policy, Request, key_id};
+use crate::{Credential, CredentialId, Policy, Request, Threshold, TrustRoot, key_id};
 
 /// The largest credential a checker reads, in bytes.
 pub const MAX_CREDENTIAL_SIZE: usize = 8192;
@@ -38,6 +38,11 @@ pub struct TrustSet {
     pub revoked_issuers: BTreeSet<[u8; 32]>,
     /// Revoked credential ids.
     pub revoked: BTreeSet<CredentialId>,
+    /// The declared threshold of each issuer key that is a threshold key,
+    /// from its key record: how many of its holders sign. A key without an
+    /// entry is a single key. The check of a credential is the same either
+    /// way; the entry states the fault bound of that trust root.
+    pub thresholds: BTreeMap<[u8; 32], Threshold>,
 }
 
 impl TrustSet {
@@ -47,6 +52,28 @@ impl TrustSet {
             issuers: issuers.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// A trust set of these issuer keys, each a single key or a threshold
+    /// key, at epoch 0, with nothing revoked.
+    pub fn from_roots(issuers: impl IntoIterator<Item = TrustRoot>) -> Self {
+        let mut trust = Self::default();
+        for root in issuers {
+            trust.issuers.insert(root.key);
+            if root.threshold != Threshold::SINGLE {
+                trust.thresholds.insert(root.key, root.threshold);
+            }
+        }
+        trust
+    }
+
+    /// How many holders of the issuer key `key` sign: its declared
+    /// threshold, or 1 of 1 for a single key.
+    pub fn threshold_of(&self, key: &[u8; 32]) -> Threshold {
+        self.thresholds
+            .get(key)
+            .copied()
+            .unwrap_or(Threshold::SINGLE)
     }
 
     /// The same trust set at revocation epoch `epoch`.

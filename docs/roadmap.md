@@ -12,13 +12,14 @@ Priorities: build the part that is new (the capability layer) on mechanisms that
 - [x] `noxerve-pkg`: manifest, reproducible `.nox` pack, inspect, safe unpack
 - [x] Package digest over the tar stream, the same whatever compressed it
 - [x] Package signatures: Ed25519 over the digest in a `.nox.sig` file next to the package; a package trust set of publisher and revocation keys next to the credential issuers; `PackageStore` admits only trusted, unrevoked packages (fail closed), or unsigned ones when a development host allows them; signed revocation lists of digests and keys, ordered by epoch, never by date; `cargo noxerve keygen`, `sign`, `pack --sign`, `verify`, `revoke`, and the signer in `inspect`; `spec/vectors/signing.json`
+- [x] Threshold trust roots: publisher, revocation and issuer keys that any `k` of `n` key holders sign with (FROST, RFC 9591), with ordinary Ed25519 signatures; key records that prove the declared `k`; keys by a dealer, by splitting an existing key, or by distributed key generation; signing rounds driven by `cargo noxerve threshold`, with files passed between holders; package and credential trust sets that list each root's `k` and `n`; `spec/vectors/threshold.json`, refusal tests and fuzzing
 - [x] Declarative interfaces: per-service WIT, sessions as resources, `[interfaces]` checked against the component by `cargo noxerve pack`
 - [x] Manifest declarations: `[state.<name>]` with kinds, `[needs]`, `[storage]` spaces, `[capabilities]`
-- [x] `cargo noxerve`: `pack`, `inspect`, `place`, `keygen`, `sign`, `verify`, `revoke`, as build tools for service authors
+- [x] `cargo noxerve`: `pack`, `inspect`, `place`, `keygen`, `sign`, `verify`, `revoke`, `threshold`, `credential prepare`, as build tools for service authors
 - [x] Hosting a WebAssembly component in the runtime library (wasmtime, component model, `service-worker` world): typed calls, calls by name, sessions, declared state, `callables.invoke`, a memory limit, declared storage spaces as the only files, no sockets, compiled components cached on disk; tested with the hello example component
 - [x] `examples/hello`: a service written against the WIT world, built to `wasm32-wasip2` and packed in CI
 - [x] CI: format, clippy and tests on Linux, macOS and Windows
-- [x] Fuzzing (`fuzz/`, cargo-fuzz): frames between workers, NoxDataType payloads, membership messages, both sides of the Unix-link handshake, manifests, unpacking a package's tar stream, and caller credentials; corpora seeded from `spec/vectors`; every target each night in CI
+- [x] Fuzzing (`fuzz/`, cargo-fuzz): frames between workers, NoxDataType payloads, membership messages, both sides of the Unix-link handshake, manifests, unpacking a package's tar stream, package signatures and revocation lists, caller credentials, and the values of threshold keys; corpora seeded from `spec/vectors`; every target each night in CI
 
 ## M1: the runtime library
 
@@ -100,7 +101,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] `[workers] surge` capacity
 - [ ] A majority-cutover test on the simulator, driven by a test service manager
 - [ ] Session handoff, or automatic reconnect in the client library
-- [ ] `cargo noxerve pack` checks compatibility with the previous version (WIT and state declarations)
+- [x] `cargo noxerve pack --previous` and `inspect --previous` check that a version may follow the previous one: the WIT of every exported interface (a preorder on types, functions and interfaces, property-tested for reflexivity, transitivity and soundness against the decoder), the laws and the state declarations, against the semantic versions of the service and of each interface
 - [ ] Chaos tests for services on the deterministic network simulator
 - [x] Law tests: one property test per law of each runtime primitive, which found and fixed the four violations listed in [protocol.md](protocol.md#13-open-questions) that break a law (see [foundations.md](foundations.md#how-the-laws-are-tested))
 - [x] Protocol checks (`noxerve-check`): a Stateright model of the real hold voters and candidates under message faults, crashes, stalls and wrong verdicts, and a seeded simulation bus over the hold and `register` with a linearizability check and a liveness phase; on every change and in a nightly sweep (see [foundations.md](foundations.md#how-the-laws-are-tested))

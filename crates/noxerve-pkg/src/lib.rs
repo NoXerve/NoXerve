@@ -25,6 +25,7 @@
 
 pub mod component;
 pub mod describe;
+pub mod evolution;
 pub mod signing;
 
 pub use component::Interfaces as ComponentInterfaces;
@@ -574,6 +575,10 @@ pub enum Error {
     /// The component and the manifest disagree.
     #[error("the component does not match manifest.toml:\n  - {}", .0.join("\n  - "))]
     Undeclared(Vec<String>),
+    /// The package may not follow the previous version: the version it
+    /// declares is too low for what changed ([`evolution`]).
+    #[error("the package may not follow the previous version:\n  - {}", .0.join("\n  - "))]
+    Evolution(Vec<String>),
 }
 
 impl Manifest {
@@ -814,6 +819,29 @@ pub struct Inspection {
 /// into `out_dir`, returning the path of the new package. Refuses a
 /// component whose interfaces differ from the manifest's declaration.
 pub fn pack(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Error> {
+    pack_checked(source_dir, out_dir, None).map(|(path, _)| path)
+}
+
+/// Packs as [`pack`] does, once the package is found to follow `previous`,
+/// the package of the service's previous version: its version is high
+/// enough for what changed ([`evolution`]). Writes nothing otherwise.
+pub fn pack_after(
+    source_dir: &Path,
+    out_dir: &Path,
+    previous: &Path,
+) -> Result<(PathBuf, evolution::Evolution), Error> {
+    let (path, evolution) = pack_checked(source_dir, out_dir, Some(previous))?;
+    Ok((
+        path,
+        evolution.expect("checked against the previous package"),
+    ))
+}
+
+fn pack_checked(
+    source_dir: &Path,
+    out_dir: &Path,
+    previous: Option<&Path>,
+) -> Result<(PathBuf, Option<evolution::Evolution>), Error> {
     // CRLF line endings (a Windows checkout) are packed as LF, so that one
     // source makes the same package on every OS. TOML reads both alike.
     let manifest_text = std::fs::read_to_string(source_dir.join(MANIFEST))
@@ -824,7 +852,22 @@ pub fn pack(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Error> {
     if !component_path.is_file() {
         return Err(Error::MissingComponent(manifest.service.component.clone()));
     }
-    ComponentInterfaces::of_component(&std::fs::read(&component_path)?)?.check(&manifest)?;
+    let component = std::fs::read(&component_path)?;
+    ComponentInterfaces::of_component(&component)?.check(&manifest)?;
+    let evolution = match previous {
+        Some(previous) => {
+            let previous = inspect(previous)?;
+            let description = Description::of_component(&component, &manifest, "")?;
+            Some(
+                evolution::evolve(
+                    (&previous.description, &previous.manifest),
+                    (&description, &manifest),
+                )?
+                .into_result()?,
+            )
+        }
+        None => None,
+    };
 
     let mut files = vec![MANIFEST.to_string(), manifest.service.component.clone()];
     let assets = source_dir.join("assets");
@@ -854,7 +897,7 @@ pub fn pack(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Error> {
         tar.append_data(&mut header, rel, data.as_slice())?;
     }
     tar.into_inner()?.finish()?;
-    Ok(out)
+    Ok((out, evolution))
 }
 
 fn collect(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<(), Error> {
@@ -912,6 +955,17 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
         digest,
         interfaces,
     })
+}
+
+impl Inspection {
+    /// What changed from `previous`, the package of the service's previous
+    /// version, and whether this package may follow it ([`evolution`]).
+    pub fn evolution_from(&self, previous: &Inspection) -> Result<evolution::Evolution, Error> {
+        evolution::evolve(
+            (&previous.description, &previous.manifest),
+            (&self.description, &self.manifest),
+        )
+    }
 }
 
 /// A reader that hashes what it reads.
