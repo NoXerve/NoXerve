@@ -316,6 +316,9 @@ pub enum HoldRequest {
         token: Stamp,
         /// The lifetime the hold is handed to, if any.
         successor: Option<Holder>,
+        /// The holder's state version: a voter that knows a newer one
+        /// votes no handover under it.
+        version: u64,
     },
 }
 
@@ -816,7 +819,8 @@ impl HoldVoter {
                 round,
                 token,
                 successor,
-            } => self.release(from, round, token, successor),
+                version,
+            } => self.release(from, round, token, successor, version),
         }
     }
 
@@ -824,7 +828,10 @@ impl HoldVoter {
     /// to `successor` if it names one.
     ///
     /// A handover grants the next epoch to the successor at once, unless
-    /// its lifetime is over: then the voter only takes the release. A token
+    /// its lifetime is over: then the voter only takes the release. A
+    /// voter that knows a newer state version than the holder's refuses
+    /// the handover, as it would refuse that version a grant, and keeps the
+    /// hold as it is: the holder then releases it instead. A token
     /// this voter never granted, which a grant could still bring, it takes
     /// as granted and released, so that the grant, should it arrive, finds
     /// the token used.
@@ -834,6 +841,7 @@ impl HoldVoter {
         round: RoundId,
         token: Stamp,
         successor: Option<Holder>,
+        version: u64,
     ) -> Vote {
         let d = self.durable;
         let next = next_token(token);
@@ -859,6 +867,16 @@ impl HoldVoter {
                 reply: HoldReply::Refused {
                     round,
                     refusal: Refusal::Superseded,
+                    highest: d.highest,
+                },
+                store: None,
+            };
+        }
+        if successor.is_some() && version < d.version {
+            return Vote {
+                reply: HoldReply::Refused {
+                    round,
+                    refusal: Refusal::Behind { version: d.version },
                     highest: d.highest,
                 },
                 store: None,
@@ -1209,6 +1227,7 @@ impl HoldCandidate {
                     round: round.id,
                     token: *token,
                     successor: *successor,
+                    version: self.version,
                 },
             ),
         })
@@ -1265,17 +1284,24 @@ impl HoldCandidate {
         self.send_round()
     }
 
+    /// The newest token this candidate asked for or was handed, or
+    /// `token` if newer: the newest it knows a voter may keep for it.
+    fn last_token(&self, token: Stamp) -> Stamp {
+        self.last.map_or(token, |t| t.max(token))
+    }
+
     /// The token to release when giving up what this candidate may hold at
-    /// some voter: the newest it asked for or was handed. A voter that
-    /// keeps an older one of this lifetime takes the newer release over
-    /// it.
+    /// some voter: [`last_token`](Self::last_token). A voter that keeps an
+    /// older one of this lifetime takes the newer release over it.
     ///
     /// The epoch it last handed over is the successor's: released here, it
     /// would make a voter that missed the handover take that epoch as this
     /// member's, and refuse the successor's confirms. It releases its own
-    /// epoch instead.
-    fn last_token(&self, token: Stamp) -> Stamp {
-        let t = self.last.map_or(token, |t| t.max(token));
+    /// epoch instead. (The hint it sends in a `back` stays the newest it
+    /// knows: a successor that never heard of its handover releases it on
+    /// that hint.)
+    fn release_token(&self, token: Stamp) -> Stamp {
+        let t = self.last_token(token);
         match (self.handed, self.last) {
             (Some(h), Some(last)) if t == h && last < h => last,
             _ => t,
@@ -1308,7 +1334,7 @@ impl HoldCandidate {
         }
         match (token, self.stray) {
             (Some(token), _) => {
-                let last = self.last_token(token);
+                let last = self.release_token(token);
                 out.extend(self.start_release(last, None, then));
             }
             (None, Some(stray)) => {
@@ -1333,7 +1359,7 @@ impl HoldCandidate {
     /// `then` rounds before it asks again.
     fn stop(&mut self, token: Stamp, reason: StopReason, then: u64) -> Vec<Output> {
         let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
-        let last = self.last_token(token);
+        let last = self.release_token(token);
         out.extend(self.start_release(last, None, then));
         out
     }
@@ -1589,6 +1615,12 @@ impl HoldCandidate {
             // would be stopped at the first confirm, so the attempt ends
             // until the candidate's version catches up.
             State::PreVote { .. } | State::Grant { .. } if behind => self.fail_attempt(),
+            // A voter knows a newer state version than this member's: the
+            // successor would be refused at its first confirm, so the hold
+            // is released instead, and the successor asks.
+            State::Releasing {
+                successor: Some(_), ..
+            } if behind => self.release_failed(),
             State::PreVote { .. } => {
                 if yes >= quorum {
                     let floor = self.last_token(self.highest).max(self.highest);
@@ -1739,7 +1771,7 @@ impl HoldCandidate {
                     return Vec::new();
                 }
                 self.highest = self.highest.max(token);
-                let mine = self.last_token(token);
+                let mine = self.release_token(token);
                 match self.state {
                     State::Holding { .. } if rank < self.rank && version >= self.version => self
                         .hand_over(Holder {
@@ -1904,7 +1936,7 @@ impl HoldCandidate {
         };
         match token {
             Some(token) => {
-                let last = self.last_token(token);
+                let last = self.release_token(token);
                 self.start_release(last, None, then)
             }
             None => Vec::new(),

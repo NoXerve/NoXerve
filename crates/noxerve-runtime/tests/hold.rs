@@ -478,7 +478,9 @@ async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
         _ => None,
     })
     .await;
-    assert_eq!(next_token.epoch, first.epoch + 1, "handed over, no gap");
+    // Handed over under the next epoch, or, when the next candidate's own
+    // attempt was under way, under the epoch it asked for.
+    assert!(next_token > first, "{next_token:?} after {first:?}");
     for w in workers {
         w.shutdown().await;
     }

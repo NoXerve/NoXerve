@@ -407,6 +407,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     worker: 20,
                     incarnation: 3,
                 }),
+                version: 6,
             }),
         ),
         (

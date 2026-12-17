@@ -273,6 +273,15 @@ pub struct World {
     /// The newest token any voter had granted when calm began: a newer one
     /// was granted while calm.
     pub calm_from: Option<Stamp>,
+    /// The one handover happened.
+    pub handed: bool,
+    /// The one write happened.
+    pub wrote: bool,
+    /// The newest state version written.
+    pub version: u64,
+    /// A successor took a handover while behind its former holder's state
+    /// version.
+    pub blind: bool,
 }
 
 /// One step of the model.
@@ -306,6 +315,10 @@ pub enum Action {
     Forge,
     /// A crashed voter starts again.
     Restart(WorkerId),
+    /// The holder hands the hold to the other candidate's lifetime.
+    HandOver(WorkerId, WorkerId),
+    /// The holder writes: its state version rises past the others'.
+    Write(WorkerId),
 }
 
 /// The hold model: the configuration, the bounds and the fault budget.
@@ -321,6 +334,9 @@ pub struct HoldModel {
     pub horizon: u64,
     /// Faults of any kind per run.
     pub faults: u8,
+    /// The holder may hand the hold to the other candidate once, and write
+    /// once, which raises its state version past the other's.
+    pub handovers: bool,
     /// A planted bug, or none.
     pub mutant: Mutant,
     /// Also check the liveness properties, which take a search of their
@@ -356,6 +372,7 @@ impl HoldModel {
             calm_by,
             horizon: calm_by + ACQUIRE + 4,
             faults,
+            handovers: false,
             mutant: Mutant::None,
             liveness: true,
             liar: None,
@@ -529,12 +546,16 @@ impl HoldModel {
                     w.candidates[i].fresh |= w.calm;
                 }
                 Output::Event(HoldEvent::Stopped { reason, .. }) => {
+                    let newest = w.version;
                     let c = &mut w.candidates[i];
                     let fresh = std::mem::take(&mut c.fresh);
                     let lost = match reason {
-                        StopReason::Superseded | StopReason::Behind | StopReason::Suspected => {
-                            !c.accused
-                        }
+                        StopReason::Superseded | StopReason::Suspected => !c.accused,
+                        // A holder behind the newest write may have been
+                        // granted by a quorum that missed the write: it
+                        // stops once a voter that saw it says so, as it
+                        // must.
+                        StopReason::Behind => !c.accused && c.candidate.version() >= newest,
                         StopReason::Unconfirmed => fresh,
                         StopReason::Released | StopReason::HandingOver { .. } => false,
                     };
@@ -591,7 +612,33 @@ impl HoldModel {
                 let Some(c) = self.candidate_index(to) else {
                     return;
                 };
+                let sent = match &m {
+                    PeerMessage::TakeOver { version, .. } => Some(*version),
+                    PeerMessage::Back { .. } => None,
+                };
+                let before = w.candidates[c].candidate.holding();
+                let m = match (self.mutant, m) {
+                    (
+                        Mutant::BlindHandover,
+                        PeerMessage::TakeOver {
+                            token, certificate, ..
+                        },
+                    ) => PeerMessage::TakeOver {
+                        token,
+                        certificate,
+                        version: 0,
+                    },
+                    (_, m) => m,
+                };
                 let out = w.candidates[c].candidate.handle_peer(from, m);
+                let node = &w.candidates[c].candidate;
+                if let Some(sent) = sent
+                    && before.is_none()
+                    && node.holding().is_some()
+                    && node.version() < sent
+                {
+                    w.blind = true;
+                }
                 self.outputs(w, c, out);
             }
             Msg::Effect(certificate) => {
@@ -682,6 +729,10 @@ impl Model for HoldModel {
             forged: false,
             lost: false,
             calm_from: None,
+            handed: false,
+            wrote: false,
+            version: 0,
+            blind: false,
         }]
     }
 
@@ -723,6 +774,21 @@ impl Model for HoldModel {
         }
         if self.forge && !w.forged {
             actions.push(Action::Forge);
+        }
+        if self.handovers {
+            for (c, &id) in w.candidates.iter().zip(&self.candidates) {
+                if c.candidate.holding().is_none() {
+                    continue;
+                }
+                if !w.wrote {
+                    actions.push(Action::Write(id));
+                }
+                if !w.handed {
+                    for &other in self.candidates.iter().filter(|&&o| o != id) {
+                        actions.push(Action::HandOver(id, other));
+                    }
+                }
+            }
         }
         if w.round < self.calm_by {
             actions.push(Action::Round);
@@ -866,17 +932,38 @@ impl Model for HoldModel {
                     let old = &w.candidates[c];
                     let (incarnation, ticked, accused) =
                         (old.incarnation + 1, old.ticked, old.accused);
+                    // The state version is the member's stored state: it
+                    // survives the crash.
+                    let version = old.candidate.version();
                     w.candidates[c] = CandidateNode {
                         ticked,
                         accused,
                         ..self.new_candidate(c, incarnation)
                     };
+                    w.candidates[c].candidate.set_version(version);
                 }
             }
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
                 w.voters[v] = Voter::Up(HoldVoter::from_durable(d));
+            }
+            Action::HandOver(id, to) => {
+                w.handed = true;
+                let (c, s) = (self.candidate_index(id)?, self.candidate_index(to)?);
+                let successor = Holder {
+                    worker: to,
+                    incarnation: w.candidates[s].incarnation,
+                };
+                let out = w.candidates[c].candidate.hand_over(successor);
+                self.outputs(&mut w, c, out);
+            }
+            Action::Write(id) => {
+                w.wrote = true;
+                let c = &mut w.candidates[self.candidate_index(id)?];
+                let version = c.candidate.version() + 1;
+                c.candidate.set_version(version);
+                w.version = w.version.max(version);
             }
         }
         Some(w)
@@ -897,6 +984,10 @@ impl Model for HoldModel {
             Property::always("the sink takes only certified epochs", |_, w: &World| {
                 !w.sink_forged
             }),
+            Property::always(
+                "a successor takes no handover behind its former holder",
+                |_, w: &World| !w.blind,
+            ),
             Property::sometimes("a second tenure", |_, w: &World| w.epochs.len() >= 2),
         ];
         if self.liar.is_none() {

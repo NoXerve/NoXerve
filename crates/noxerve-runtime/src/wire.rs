@@ -951,6 +951,8 @@ pub enum HoldRequest {
         /// The lifetime the hold is handed to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         successor: Option<HoldHolder>,
+        /// The holder's state version.
+        version: u64,
     },
 }
 
@@ -1853,6 +1855,7 @@ mod tests {
                         worker: 2,
                         incarnation: 9,
                     }),
+                    version: 4,
                 },
             },
         }));

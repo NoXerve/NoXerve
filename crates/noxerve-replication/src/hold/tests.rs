@@ -480,6 +480,7 @@ fn a_restarted_voter_goes_on_at_once() {
             round: r(2),
             token: token(1),
             successor: None,
+            version: 0,
         },
     );
     // The process restarts with only the durable state, and grants at once.
@@ -529,6 +530,7 @@ fn a_voter_refuses_a_candidate_whose_state_is_behind() {
             round: r(2),
             token: token(1),
             successor: None,
+            version: 0,
         },
     );
     assert_eq!(v.durable().version, 5);
@@ -669,6 +671,7 @@ fn a_planned_handover_has_no_gap() {
         round: r(50),
         token: old,
         successor: Some(lifetime(30)),
+        version: 0,
     };
     assert_eq!(
         v.handle(10, &handover),
@@ -703,6 +706,7 @@ fn a_handover_to_a_lifetime_that_is_over_is_a_release() {
         round: r(2),
         token: token(1),
         successor: Some(lifetime(30)),
+        version: 0,
     };
     assert!(matches!(
         v.handle(10, &handover),
@@ -1056,6 +1060,7 @@ fn a_release_takes_a_token_before_a_late_grant_can() {
         round: r(2),
         token: token(5),
         successor: None,
+        version: 0,
     };
     assert!(matches!(v.handle(10, &release), HoldReply::Released { .. }));
     assert_eq!(v.durable().highest, token(5));
@@ -1420,6 +1425,7 @@ mod voter_properties {
             inc: u64,
             epoch: u64,
             successor: Option<(WorkerId, u64)>,
+            version: u64,
         },
         Verdict(WorkerId, Verdict),
         Lifetime(WorkerId, u64),
@@ -1451,13 +1457,15 @@ mod voter_properties {
                 from.clone(),
                 inc.clone(),
                 0u64..8,
-                prop::option::of((1u64..4, 1u64..3))
+                prop::option::of((1u64..4, 1u64..3)),
+                0u64..4
             )
-                .prop_map(|(from, inc, epoch, successor)| Step::Release {
+                .prop_map(|(from, inc, epoch, successor, version)| Step::Release {
                     from,
                     inc,
                     epoch,
                     successor,
+                    version,
                 }),
             (
                 from.clone(),
@@ -1523,10 +1531,11 @@ mod voter_properties {
                         token: token(epoch),
                         version,
                     },
-                    Step::Release { inc, epoch, successor, .. } => HoldRequest::Release {
+                    Step::Release { inc, epoch, successor, version, .. } => HoldRequest::Release {
                         round: RoundId { incarnation: inc, seq: 1 },
                         token: token(epoch),
                         successor: successor.map(|(worker, incarnation)| Holder { worker, incarnation }),
+                        version,
                     },
                 };
                 let from = match s {
@@ -1587,4 +1596,206 @@ mod voter_properties {
             }
         }
     }
+}
+
+#[test]
+fn a_voter_with_a_newer_version_refuses_a_handover() {
+    let mut v = HoldVoter::new();
+    v.handle(
+        10,
+        &HoldRequest::Grant {
+            round: r(1),
+            token: token(1),
+            version: 5,
+        },
+    );
+    let handover = |version| HoldRequest::Release {
+        round: r(2),
+        token: token(1),
+        successor: Some(lifetime(30)),
+        version,
+    };
+    let before = v.durable();
+    assert_eq!(
+        refusal(&v.handle(10, &handover(4))),
+        Some(Refusal::Behind { version: 5 })
+    );
+    assert_eq!(v.durable(), before, "a refused handover changes nothing");
+    // A plain release under an older version is still taken: the holder
+    // lets go.
+    assert!(matches!(
+        v.handle(
+            10,
+            &HoldRequest::Release {
+                round: r(3),
+                token: token(1),
+                successor: None,
+                version: 0,
+            }
+        ),
+        HoldReply::Released { .. }
+    ));
+}
+
+#[test]
+fn a_handover_under_an_older_version_becomes_a_release() {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    w.rounds(3);
+    let (_, old) = w.holders()[0];
+    // Voter 2 learned a newer state version than the holder's.
+    w.voters.get_mut(&2).unwrap().handle(
+        30,
+        &HoldRequest::PreVote {
+            round: r(1),
+            version: 0,
+        },
+    );
+    let mut d = w.voters[&2].durable();
+    d.version = 9;
+    *w.voters.get_mut(&2).unwrap() = HoldVoter::from_durable(d);
+    w.voters.get_mut(&2).unwrap().lifetime(10, 1);
+    w.take_events();
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(20));
+    w.run(10, out);
+    let events = w.take_events();
+    assert!(events.contains(&(
+        10,
+        HoldEvent::NotHandedOver {
+            token: old,
+            successor: lifetime(20)
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|(_, e)| matches!(e, HoldEvent::Acquired { .. }))
+    );
+    assert!(w.holders().is_empty());
+}
+
+#[test]
+fn a_successor_refuses_a_handover_it_cannot_act_on() {
+    let votes = |token: Stamp, holder: Holder| {
+        Certificate::from_votes(
+            token,
+            holder,
+            [1, 2, 3]
+                .iter()
+                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, &Key(v))),
+        )
+    };
+    let take = |c: &mut HoldCandidate, version| {
+        c.handle_peer(
+            10,
+            PeerMessage::TakeOver {
+                token: token(4),
+                certificate: Some(votes(token(4), lifetime(30))),
+                version,
+            },
+        )
+    };
+    // Behind the former holder's state version: it releases the epoch.
+    let mut c = HoldCandidate::new(30, 1, config(), 5);
+    c.set_version(2);
+    let out = take(&mut c, 3);
+    assert_eq!(c.holding(), None);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::Request(_, HoldRequest::Release { token: t, successor: None, .. }) if *t == token(4)
+    )));
+    // Up to date, it holds at once.
+    let mut c = HoldCandidate::new(30, 1, config(), 5);
+    c.set_version(3);
+    take(&mut c, 3);
+    assert_eq!(c.holding(), Some(token(4)));
+    // Knowing a newer epoch, it does not take the older one.
+    let mut c = HoldCandidate::new(30, 1, config(), 5);
+    c.observe(token(6));
+    take(&mut c, 0);
+    assert_eq!(c.holding(), None);
+}
+
+#[test]
+fn a_former_holder_never_releases_its_successors_epoch() {
+    let mut w = World::new(&[(10, 0), (30, 2)]);
+    w.rounds(3);
+    let (_, old) = w.holders()[0];
+    // Voter 3 misses the handover.
+    w.down.insert(3);
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    let next = next_token(old);
+    assert_eq!(w.holders(), vec![(30, next)]);
+    w.down.clear();
+    // A contender tells the former holder it is back, naming the
+    // successor's epoch: the former holder releases its own epoch, not
+    // the successor's.
+    let out = w.cands.get_mut(&10).unwrap().handle_peer(
+        20,
+        PeerMessage::Back {
+            rank: 1,
+            version: 0,
+            incarnation: 1,
+            token: next,
+        },
+    );
+    assert!(out.iter().all(|o| !matches!(
+        o,
+        Output::Request(_, HoldRequest::Release { token: t, .. }) if *t >= next
+    )));
+    w.run(10, out);
+    // Voter 3 then takes the successor's confirm as its grant.
+    let out = w.cands.get_mut(&30).unwrap().confirm();
+    w.run(30, out);
+    assert_eq!(w.voters[&3].holding(), Some(lifetime(30)));
+    assert_eq!(w.holders(), vec![(30, next)]);
+}
+
+#[test]
+fn a_confirm_round_asks_every_voter_again() {
+    let mut w = World::new(&[(10, 0)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    // Voters 2 and 3 are cut off; voter 1 refuses while it names another
+    // holder, then lets go of it.
+    w.down.extend([2, 3]);
+    let mut d = w.voters[&1].durable();
+    d.holder = Some(lifetime(20));
+    *w.voters.get_mut(&1).unwrap() = HoldVoter::from_durable(d);
+    let out = w.cands.get_mut(&10).unwrap().confirm();
+    w.run(10, out);
+    let mut d = w.voters[&1].durable();
+    d.holder = Some(lifetime(10));
+    *w.voters.get_mut(&1).unwrap() = HoldVoter::from_durable(d);
+    w.down.clear();
+    w.take_events();
+    // Within its rounds, the holder asks voter 1 again and is confirmed.
+    for _ in 0..8 {
+        w.tick(10);
+    }
+    assert!(
+        w.take_events()
+            .iter()
+            .any(|(_, e)| matches!(e, HoldEvent::Confirmed { token } if *token == held))
+    );
+    assert_eq!(w.holders(), vec![(10, held)]);
+}
+
+#[test]
+fn a_holder_takes_its_new_rank() {
+    // 20 holds while it ranks first; once it ranks second, it hands the
+    // hold to the first candidate that is back.
+    let mut w = World::new(&[(20, 0)]);
+    w.rounds(3);
+    assert_eq!(w.holders()[0].0, 20);
+    w.cands.insert(10, HoldCandidate::new(10, 1, config(), 0));
+    w.rounds(12);
+    assert_eq!(
+        w.holders()[0].0,
+        20,
+        "two candidates of rank 0: no handover"
+    );
+    w.cands.get_mut(&20).unwrap().set_rank(1);
+    w.rounds(12);
+    assert_eq!(w.holders()[0].0, 10);
 }

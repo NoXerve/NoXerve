@@ -410,6 +410,9 @@ struct Tenure {
     stopped: Option<u64>,
     /// Why it stopped; `None` if it crashed or the run ended.
     reason: Option<StopReason>,
+    /// The holder's state version was behind the newest written when it
+    /// acquired: a quorum that never heard of that write granted it.
+    stale: bool,
 }
 
 impl Tenure {
@@ -417,12 +420,13 @@ impl Tenure {
         self.stopped.unwrap_or(u64::MAX)
     }
 
-    /// The holder released the hold or handed it over.
+    /// The holder released the hold or handed it over, or stopped as it
+    /// must: behind the state, and told so by a voter that saw the write.
     fn planned(&self) -> bool {
         matches!(
             self.reason,
             Some(StopReason::Released | StopReason::HandingOver { .. })
-        )
+        ) || (self.stale && self.reason == Some(StopReason::Behind))
     }
 }
 
@@ -908,6 +912,10 @@ impl Bus {
                 }
                 self.acquired = self.acquired.max(Some(token));
                 self.open.insert(id, self.tenures.len());
+                let newest = self.version;
+                let stale = self
+                    .client(id)
+                    .is_some_and(|c| c.candidate.version() < newest);
                 self.tenures.push(Tenure {
                     holder: id,
                     token,
@@ -915,6 +923,7 @@ impl Bus {
                     start: self.now,
                     stopped: None,
                     reason: None,
+                    stale,
                 });
             }
             HoldEvent::Confirmed { token } => {

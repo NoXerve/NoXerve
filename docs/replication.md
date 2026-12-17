@@ -481,11 +481,11 @@ A voter that grants stores the new epoch, the holder and its incarnation before 
 - it learns of a newer epoch from elsewhere (`observe`): the new holder's announcement, or a sink's refusal that names the newest epoch it took;
 - it learns that its own lifetime was suspected: it stops, and holds again only under a new grant, with a newer epoch.
 
-The holder runs a confirm round every `confirm_every` of its rounds. It also stops after `stop_after` of its rounds without a successful confirm. That rule is local and serves liveness only: a holder cut off from the voters stops acting on its own. A program that is about to act on a sink that cannot check epochs can ask for a confirm round at once: it narrows the time in which a newer holder may exist unknown to this one, and cannot close it.
+The holder runs a confirm round every `confirm_every` of its rounds, and replaces a round that has neither succeeded nor failed after an attempt's rounds with a new one to every voter, since a voter that refused may answer otherwise now. It also stops after `stop_after` of its rounds without a successful confirm. That rule is local and serves liveness only: a holder cut off from the voters stops acting on its own. A program that is about to act on a sink that cannot check epochs can ask for a confirm round at once: it narrows the time in which a newer holder may exist unknown to this one, and cannot close it.
 
 A voter that missed the grant, which a majority gave without it, takes a confirm with a newer epoch as that grant, under the same checks.
 
-**Planned handover.** The holder stops acting, then asks the voters to release its epoch and grant the next one to a named successor, a lifetime. Each voter whose epoch of record is the holder's votes for the next epoch and the successor, and stores it, before it answers. With the votes of a majority, the former holder sends the successor the next epoch with their certificate (`TakeOver`), and the successor holds it at once: no epoch passes between the two, they never hold at once, and the successor's epoch is larger. If too few voters answer within the round, the handover becomes a plain release, and the successor is told to ask. Releasing without a successor works the same way: the next contender is granted the next epoch at once.
+**Planned handover.** The holder stops acting, then asks the voters to release its epoch and grant the next one to a named successor, a lifetime. Each voter whose epoch of record is the holder's votes for the next epoch and the successor, and stores it, before it answers. With the votes of a majority, the former holder sends the successor the next epoch with their certificate (`TakeOver`), and the successor holds it at once: no epoch passes between the two, they never hold at once, and the successor's epoch is larger. If too few voters answer within the round, the handover becomes a plain release, and the successor is told to ask. The release and the `TakeOver` carry the former holder's state version: a voter that knows a newer one refuses the handover (`Behind`), which then becomes a plain release too, and a successor behind it, or one that knows an epoch newer than the one handed over, does not hold it and releases it. A former holder never releases the epoch it handed over: at a voter that missed the handover, that would stand in the successor's way. Releasing without a successor works the same way: the next contender is granted the next epoch at once.
 
 **Fencing at the sink.** Effects outside the group carry the holder's epoch, its certificate and an id derived from the request they answer. A sink that can check signatures keeps a `Fence`: it pins the voters' keys and the instance, takes an epoch only with a valid certificate from a majority of them, takes each id at most once, and refuses epochs older than the newest it has seen. A process that invents an epoch cannot fence the holder out of such a sink, and a second certificate for an epoch it took, naming another holder, gives it the proofs against the voters in both. A sink that cannot check signatures keeps a `SinkFence`, which fences by the epoch alone and trusts whoever can reach it. A new holder first raises the fence of every sink it will read or write (`raise`), then reads: whatever it reads then comes after every effect of an older epoch the sink will ever take. A new holder redoes what the old one left unanswered, and nothing happens twice. A refusal names the newest epoch, which the former holder passes to `observe`.
 
@@ -573,7 +573,7 @@ while let Some(epoch) = hold.held() {
 
 **Contended and assigned holds.** A hold is contended (`Assign::Contend`, the default): workers ask for it in code. An assigned hold (`Assign::Runtime`) is kept by the runtime library on the first live candidate of the succession order, with no worker asking; a worker that leaves hands it to the next candidate under the next epoch, and it is neither released nor handed over by hand. A hosted component hears of it through its `holds` export (`held`, `lost`).
 
-**Ranks.** A candidate's rank is its position in `succession` over the live view, keyed by the hold's name. When the view changes, an idle candidate takes its new rank.
+**Ranks.** A candidate's rank is its position in `succession` over the live view, keyed by the hold's name. When the view changes, every candidate takes its new rank, the holder included: a worker that took the hold while it ranked first in a smaller view hands it to a better-ranked candidate's `Back`.
 
 **The voter set is pinned.** The voters are the first `k` workers of the succession order, with `k` from the options or, by default, `min(5, n)` made odd for a view of `n` workers. Once chosen, the set no longer follows the view. Views are local: two workers that see different views, for example the two sides of a partition, would compute voter sets whose majorities need not overlap, and each side could grant the hold. A pinned set keeps every grant within one set of voters, so any two majorities share a voter.
 
@@ -641,14 +641,14 @@ Epoch counter (`EpochRequest`, `EpochReply`), from an operation or a recovering 
 | `PreVote` | round, state version | `PreVote`: would grant, or why not; the newest epoch granted |
 | `Grant` | round, new epoch, state version | `Granted`, or `Refused` with a reason and the newest epoch |
 | `Confirm` | round, epoch, state version | `Granted`, or `Refused` |
-| `Release` | round, epoch, successor if any | `Released`, or `Refused` |
+| `Release` | round, epoch, successor if any, state version | `Released`; for a handover, `Granted` for the next epoch and the successor; or `Refused` |
 
 | Peer message | Carries | Effect |
 |---|---|---|
-| `Back` | rank, state version | the holder hands the hold over if the sender ranks earlier and is not behind |
-| `TakeOver` | the former holder's epoch | the successor asks for the hold at once |
+| `Back` | rank, state version | the holder hands the hold over if the sender ranks earlier in the holder's view and is not behind |
+| `TakeOver` | the next epoch, the certificate of its votes if a majority voted, the former holder's state version | with a valid certificate, the successor holds the next epoch at once if it is not behind and knows no newer epoch, and releases it otherwise; without one, it asks for the hold at once |
 
-A round is the candidate's incarnation and a counter that candidates of one start number on, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Recovering`, `Behind`, `Held`, `Reserved`, `Stale` and `Superseded`.
+A round is the candidate's incarnation and a counter that candidates of one start number on, so replies to an earlier process lifetime are never taken for current ones. Refusal reasons are `Recovering`, `Behind`, `Held`, `Stale` and `Superseded`.
 
 ## Building blocks
 

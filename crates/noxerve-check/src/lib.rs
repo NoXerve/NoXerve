@@ -152,6 +152,7 @@ pub fn lie(from: WorkerId, incarnation: u64, request: &HoldRequest) -> HoldReply
             round,
             token,
             successor: Some(successor),
+            ..
         } => HoldReply::Granted {
             round,
             token: next_token(token),
@@ -182,6 +183,10 @@ pub enum Mutant {
     /// takes effects of two holders of one epoch, and an epoch nobody
     /// granted.
     PlainSink,
+    /// A handover carries no state version: the voters vote it, and the
+    /// successor takes it, whatever the versions they know. A successor
+    /// behind the state is then stopped at its first confirm.
+    BlindHandover,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug
@@ -195,6 +200,23 @@ pub fn answer(
 ) -> HoldReply {
     match (mutant, request) {
         (Mutant::None, _) => voter.handle(from, request),
+        (
+            Mutant::BlindHandover,
+            &HoldRequest::Release {
+                round,
+                token,
+                successor,
+                ..
+            },
+        ) => voter.handle(
+            from,
+            &HoldRequest::Release {
+                round,
+                token,
+                successor,
+                version: u64::MAX,
+            },
+        ),
         (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => voter.vote(from, request).reply,
         (Mutant::MissedGrant, &HoldRequest::Confirm { round, token, .. }) => {
             let durable = voter.durable();

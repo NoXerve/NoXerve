@@ -594,7 +594,7 @@ They do not keep two workers from acting at the same instant: a holder that has 
 | `pre-vote` | round, version |
 | `grant` | round, token, version |
 | `confirm` | round, token, version |
-| `release` | round, token, successor (optional lifetime) |
+| `release` | round, token, successor (optional lifetime), version |
 
 From a voter to a candidate, each with the voter's signature (below):
 
@@ -612,7 +612,7 @@ Between candidates:
 | Message | Fields |
 |---|---|
 | `back` | rank, version, incarnation, token |
-| `take-over` | token, certificate (optional) |
+| `take-over` | token, certificate (optional), version |
 
 Between any workers of the group: `proof`, two votes (below).
 
@@ -642,7 +642,7 @@ A candidate MUST count a reply only if its signature verifies under the key of t
 2. `pre-vote`: reply with the result of the check and `highest`. A pre-vote MUST NOT change any state.
 3. `grant` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. Otherwise refuse if the check fails, and with `stale` if `T <= highest`. To grant, set `highest = T`, `holder = (c, i)`, `released = false`, `version = max(version, v)`, and vote for `T` and `(c, i)`.
 4. `confirm` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. If `T > highest`, the voter missed the grant of `T`, which a majority gave without it: handle it as `grant`. Otherwise refuse with `superseded`.
-5. `release` with epoch `T` and successor `s`. If `s` is given, `highest` is `T` with its epoch plus one, `holder = s` and not `released`, this is a copy of a handover the voter applied: vote again for that epoch and `s`. Otherwise the release is the candidate's if `T = highest` and `holder = (c, i)`, or if `T > highest` and the check passes, a grant of `T` that has not reached the voter; any other release is refused with `superseded`. For a release that is the candidate's: with a successor `s` whose lifetime is not over, it is a **handover**: set `highest` to the next epoch `(T.epoch + 1, 0)`, `holder = s` and `released = false`, and vote for that epoch and `s`. Without one, set `highest = T`, `holder = (c, i)` and `released = true`, and reply `released`, so that a late grant of `T` finds it used.
+5. `release` with epoch `T` and successor `s`. If `s` is given, `highest` is `T` with its epoch plus one, `holder = s` and not `released`, this is a copy of a handover the voter applied: vote again for that epoch and `s`. Otherwise the release is the candidate's if `T = highest` and `holder = (c, i)`, or if `T > highest` and the check passes, a grant of `T` that has not reached the voter; any other release is refused with `superseded`. For a release that is the candidate's: with a successor `s` and `v < version`, refuse with `behind`, and change nothing: a successor at the holder's version would be refused a grant. With a successor `s` whose lifetime is not over, it is a **handover**: set `highest` to the next epoch `(T.epoch + 1, 0)`, `holder = s` and `released = false`, and vote for that epoch and `s`. Without one, set `highest = T`, `holder = (c, i)` and `released = true`, and reply `released`, so that a late grant of `T` finds it used.
 6. The epoch of record, again: refuse with `superseded` if `released`, with `behind` if `v < version`; otherwise set `version = max(version, v)` and vote for it again.
 
 A voter that restarts with its stored state goes on at once. A voter that has no stored state it can vouch for MUST answer every request with `recovering`: it would have forgotten `highest`, and could grant an epoch granted before.
@@ -658,10 +658,12 @@ A voter that restarts with its stored state goes on at once. A voter that has no
    - it learns of an epoch newer than its own, from another holder's certified announcement or from a sink's refusal;
    - its membership tells it that its own lifetime was suspected; it then starts a new attempt at once, which can only hold a newer epoch;
    - `stop_after > 0` rounds pass without a successful confirm round. This rule is local and serves liveness: a holder cut off from the voters stops on its own.
+
+   A confirm round that has neither succeeded nor failed after `attempt` rounds is replaced by a new one, sent to every voter: a voter that refused, for example while it named a holder that has since released, may vote now.
 5. Replies to other rounds, repeated replies, replies whose signature does not verify, and replies from workers that are not voters or were proved to lie MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
 6. A holder that stops MUST release its epoch (rule 7).
-7. To release the hold, the holder MUST stop acting first, then send `release` to every voter; with `q` replies `released`, it is done. To **hand it over** to the lifetime `s`, the holder stops acting and sends `release` naming `s`. With votes from `q` voters for the next epoch and `s`, it sends `take-over` with that epoch and the certificate of those votes to `s`, which holds the hold under it at once: no epoch passes between the two holders, and the successor's epoch is larger. If too few voters vote within the round, the holder releases its epoch plainly and sends `take-over` without a certificate, and `s` starts an attempt at once.
-8. A candidate takes a `take-over` with a certificate only if the certificate is valid for its voter set, names its own lifetime, and is newer than every epoch it released. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the hold over to that candidate's lifetime. A candidate that does not have the hold and receives `back` SHOULD release the last epoch it asked for, at least the `token` of the `back`, so that no voter keeps it for a lifetime that no longer holds.
+7. To release the hold, the holder MUST stop acting first, then send `release` to every voter; with `q` replies `released`, it is done. To **hand it over** to the lifetime `s`, the holder stops acting and sends `release` naming `s`. The `release` and the `take-over` carry the holder's state version. With votes from `q` voters for the next epoch and `s`, it sends `take-over` with that epoch and the certificate of those votes to `s`, which holds the hold under it at once: no epoch passes between the two holders, and the successor's epoch is larger. If too few voters vote within the round, or one refuses with `behind` and a version above the holder's own, the holder releases its epoch plainly and sends `take-over` without a certificate, and `s` starts an attempt at once. A holder that handed over epoch `E` never releases `E` itself, nor names it as its own: `E` is the successor's.
+8. A candidate takes a `take-over` with a certificate only if the certificate is valid for its voter set, names its own lifetime, is newer than every epoch it released, is not older than an epoch it knows, and its own version is not below the `take-over`'s. A candidate that does not take a valid one MUST release that epoch (rule 7), at once if it is idle. A candidate's rank follows the view, also while it holds. A holder that receives `back` from a candidate ranked before it, both ranked in the holder's current view, whose version is not behind its own SHOULD hand the hold over to that candidate's lifetime; the `rank` of the `back` is the sender's own, and ranks from two views do not compare. A candidate that does not have the hold and receives `back` SHOULD release the last epoch it asked for, at least the `token` of the `back`, so that no voter keeps it for a lifetime that no longer holds.
 
 ```mermaid
 sequenceDiagram
@@ -1338,13 +1340,13 @@ The messages of section 7.5 are encoded as follows. An epoch, in a `token` field
 
 | Message | Encoding |
 |---|---|
-| request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"confirm": {round, token, version}}`, `{"release": {round, token, successor}}`, with `successor` absent when there is none |
+| request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"confirm": {round, token, version}}`, `{"release": {round, token, successor, version}}`, with `successor` absent when there is none |
 | reply | `{"pre-vote": {round, refusal, highest}}`, with `refusal` absent when the voter would grant; `{"granted": {round, token, holder}}`; `{"released": {round}}`; `{"refused": {round, refusal, highest}}` |
 | refusal | `"recovering"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `"stale"`, `"superseded"` |
 | seal | a map of `key` (the voter's 32-byte public key), `trust` (an unsigned integer, absent when 0) and `signature` (64 bytes): over the vote's bytes for `granted`, over the answer's bytes otherwise (section 7.5) |
 | vote | a map of `token`, `holder` and `seal` |
 | certificate | a map of `token`, `holder` and `votes`, an array of seals in ascending order of key |
-| peer message | `{"back": {rank, version, incarnation, token}}`, `{"take-over": {token, certificate}}`, with `certificate` absent for a take-over without one |
+| peer message | `{"back": {rank, version, incarnation, token}}`, `{"take-over": {token, certificate, version}}`, with `certificate` absent for a take-over without one |
 
 Answers go back over the link the request came in on. A worker ignores a `request` whose `voters` does not contain it, and a `reply` whose seal's key is not the key of the link it came on. A `holder` frame without a valid certificate for the receiver's voter set changes nothing.
 

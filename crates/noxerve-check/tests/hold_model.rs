@@ -122,6 +122,7 @@ fn the_missed_grant_bug_is_found() {
 /// Safety properties that must hold in `m`, and what is printed for each
 /// counterexample.
 const SAFETY: &[&str] = &[
+    "a successor takes no handover behind its former holder",
     "the sink never takes an older token",
     "two certificates for one epoch convict the liar alone",
     "the sink takes one holder per epoch",
@@ -227,5 +228,61 @@ fn a_sink_without_certificates_is_found() {
         &m,
         "the sink takes one holder per epoch",
         "a sink that checks no certificate",
+    );
+}
+
+/// The holder may write once, which raises its state version past the
+/// other candidate's, and hand the hold over once, at any moment and to a
+/// successor behind it or not. The hold stays safe and live: a successor
+/// behind the state never acts on a handover, and the hold moves on.
+/// One fault fewer than the other checks keeps the search short: 2 here,
+/// 3 in the nightly run (18 million states).
+#[test]
+fn handovers_are_safe_and_live() {
+    let m = HoldModel {
+        handovers: true,
+        ..HoldModel::new(CALM_BY, faults().saturating_sub(1))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model with handovers, {} faults: {} states ({} unique), {:.1?}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .copied()
+        .chain([
+            "each epoch has one holder",
+            "epochs grow from tenure to tenure",
+            "once calm, some candidate holds",
+            "once calm, no holder is superseded unless declared dead",
+        ])
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
+/// A planted bug: a handover carries no state version. A successor behind
+/// the holder's writes takes the hold, and acts on state older than its
+/// former holder's until a voter that knows the newer version stops it.
+#[test]
+fn a_blind_handover_is_found() {
+    let m = HoldModel {
+        handovers: true,
+        mutant: Mutant::BlindHandover,
+        ..HoldModel::new(CALM_BY, 0)
+    };
+    found(
+        &m,
+        "a successor takes no handover behind its former holder",
+        "a handover to a successor behind the state",
     );
 }

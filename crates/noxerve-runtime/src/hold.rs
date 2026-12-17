@@ -1717,6 +1717,33 @@ impl HoldRt {
                         self.remember(mesh, &mut st, c.clone());
                     }
                 }
+                // Ranks from two views do not compare: the holder ranks the
+                // sender of a back in its own view, beside its own rank
+                // there, and leaves a sender outside that view unanswered.
+                let message = match message {
+                    PeerMessage::Back {
+                        version,
+                        incarnation,
+                        token,
+                        ..
+                    } => {
+                        self.refresh(mesh, &mut st);
+                        let view = self.scoped(mesh);
+                        let Some(rank) = succession(mesh.salt(), &view, self.name.as_bytes())
+                            .iter()
+                            .position(|&w| w == from)
+                        else {
+                            return;
+                        };
+                        PeerMessage::Back {
+                            rank: rank as u32,
+                            version,
+                            incarnation,
+                            token,
+                        }
+                    }
+                    other => other,
+                };
                 // A lent hold stays with its lessee: the lending ends only
                 // as protocol.md section 9.5.1 says.
                 let lent_away = st.lent
@@ -2090,10 +2117,12 @@ pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
             round,
             token,
             successor,
+            version,
         } => wire::HoldRequest::Release {
             round: round_to_wire(round),
             token: token_to_wire(token),
             successor: successor.map(holder_to_wire),
+            version,
         },
     }
 }
@@ -2126,10 +2155,12 @@ pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
             round,
             token,
             successor,
+            version,
         } => HoldRequest::Release {
             round: round_from_wire(round),
             token: token_from_wire(token),
             successor: successor.map(holder_from_wire),
+            version,
         },
     }
 }
