@@ -41,6 +41,8 @@
 pub mod balance;
 pub mod draw;
 pub mod fanout;
+pub mod hierarchy;
+pub mod select;
 
 /// Identifies a worker: derived from its peer ID, unique across a deployment.
 pub type WorkerId = u64;
@@ -66,7 +68,7 @@ impl GroupSalt {
         Self(bytes)
     }
 
-    fn score(&self, domain: &[u8], key: &[u8], worker: WorkerId) -> [u8; 32] {
+    pub(crate) fn score(&self, domain: &[u8], key: &[u8], worker: WorkerId) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new_keyed(&self.0);
         hasher.update(&(domain.len() as u64).to_be_bytes());
         hasher.update(domain);
@@ -193,7 +195,7 @@ pub fn place_on<'a>(
         .filter(|(_, p)| needs.met_by(p))
         .map(|(w, p)| {
             let score = salt.score(domain, key, w);
-            (weighted_score(&score, p.weight), score, w)
+            (weighted_score(&score, u64::from(p.weight)), score, w)
         })
         .collect();
     scored.sort_unstable_by(|a, b| b.cmp(a));
@@ -223,15 +225,19 @@ pub fn prefer_cluster(
 
 /// Weighted rendezvous score: `weight / -log2(h)`, where `h` in (0, 1) is the
 /// first 64 bits of the hash. Larger wins. `-log2(h)` is computed in 32.32
-/// fixed point, so the result is exact and portable.
-fn weighted_score(hash: &[u8; 32], weight: u32) -> u128 {
-    let h = u64::from_be_bytes(hash[..8].try_into().expect("8 bytes")) | 1;
-    let neg_log2 = neg_log2_fixed(h);
-    ((weight as u128) << 64) / neg_log2 as u128
+/// fixed point, so the result is exact and portable. A node's weight is 32
+/// bits; a cluster's, the sum of its members', may need 64.
+pub(crate) fn weighted_score(hash: &[u8; 32], weight: u64) -> u128 {
+    (u128::from(weight) << 64) / u128::from(neg_log2_fixed(score_h(hash)))
+}
+
+/// `h`: the first 64 bits of a score, with the lowest bit set.
+pub(crate) fn score_h(hash: &[u8; 32]) -> u64 {
+    u64::from_be_bytes(hash[..8].try_into().expect("8 bytes")) | 1
 }
 
 /// `-log2(h / 2^64)` for `h` in `1..2^64`, in 32.32 fixed point. Always > 0.
-fn neg_log2_fixed(h: u64) -> u64 {
+pub(crate) fn neg_log2_fixed(h: u64) -> u64 {
     const FRAC_BITS: u32 = 32;
     let int_part = 63 - h.leading_zeros(); // floor(log2 h), 0..=63
     // Mantissa h / 2^int_part in [1, 2), as Q2.62.

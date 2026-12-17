@@ -47,7 +47,9 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Scopes
 
-**Scope.** The cluster around a caller that an operation is limited to, chosen by how far it may reach; every caller inside the same scope sees the same one (planned; today every operation acts on the whole group) ([definition](foundations.md#3-scopes)).
+**Scope.** The cluster around a caller that an operation is limited to, chosen by how far it may reach; every caller inside the same scope sees the same one (computed by select in the placement crate; today every operation of the runtime library acts on the whole group) ([definition](foundations.md#3-scopes)).
+
+**Home.** The cluster of a given radius that a key ranks first, the same for every caller, where state or a hold anchored to the key gathers its replicas or voters ([definition](foundations.md#3-scopes)).
 
 ## Groups, workers and clients
 
@@ -122,6 +124,8 @@ The README names four properties. Each is a precise guarantee with conditions, n
 **Ranking.** The order of a set of workers for a key, computed by every worker alike, such that leaving workers out never changes the order of the others ([definition](foundations.md#7-keys-and-rankings)).
 
 **Placement.** The first workers of a key's ranking, which every worker computes without a message ([R5](foundations.md#r5-placement)).
+
+**Select.** A cut of a key's ranking at a scope by a count: the first n workers, an **exact share** (a fixed fraction of the workers in scope), or a **sampled share** (each worker in by its own score, with a chance set by the share and its weight, and no view needed) ([R5](foundations.md#r5-placement)).
 
 **Seed, salt and domain.** The group's random seed, the salt derived from it, and the domain that keeps unrelated uses of keys apart, which together make a ranking ([definition](foundations.md#7-keys-and-rankings)).
 
