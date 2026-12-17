@@ -626,7 +626,9 @@ impl Hold {
     /// however long that takes: the release is asked again of the voters
     /// that have not taken it. Fails with [`HoldError::NotHeld`] if this
     /// worker did not hold it, [`HoldError::NoMajority`] if it was handed
-    /// the hold again before the release completed, and
+    /// the hold again before the release completed, or if membership
+    /// declared so many voters dead or departed that no majority can take
+    /// it, and
     /// [`HoldError::Assigned`] for an assigned hold.
     pub async fn release(&self) -> Result<(), HoldError> {
         self.give_up(None).await
@@ -1196,6 +1198,7 @@ impl HoldRt {
         if !st.stopped {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
+            self.gone(mesh, &mut st);
             let active = st.contend || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
             match st.candidate.as_mut() {
                 Some(c) if active => {
@@ -1232,6 +1235,36 @@ impl HoldRt {
             self.run(mesh, &mut st, out);
         }
         self.after(&mut st);
+    }
+
+    /// Tells a release under way which voters membership declared dead or
+    /// departed: one that those left can no longer finish ends.
+    fn gone(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        let releasing = st
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.is_releasing() && !c.is_handing_over());
+        let Some(voters) = st.voters.as_ref().filter(|_| releasing) else {
+            return;
+        };
+        let gone: BTreeSet<WorkerId> = voters
+            .iter()
+            .copied()
+            .filter(|&w| {
+                w != self.me
+                    && matches!(
+                        mesh.with_membership(|ms| ms.status(w)).flatten(),
+                        Some(Status::Dead | Status::Left)
+                    )
+            })
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        if let Some(c) = st.candidate.as_mut() {
+            let out = c.voters_gone(&gone);
+            self.run(mesh, st, out);
+        }
     }
 
     /// Starts the attempt a `try_acquire` waits for, once there is a

@@ -440,7 +440,8 @@ pub enum PeerMessage {
         version: u64,
         /// The sender's incarnation.
         incarnation: Incarnation,
-        /// The newest token the sender knows of.
+        /// The newest epoch that a voter which named the receiver as holder
+        /// keeps for it.
         token: Stamp,
     },
     /// To a successor, from the former holder: with a certificate, "you
@@ -939,7 +940,9 @@ struct Round {
     yes: BTreeSet<WorkerId>,
     no: BTreeSet<WorkerId>,
     /// Members that voters named as holders in refusals.
-    held_by: BTreeSet<WorkerId>,
+    /// Members that voters named as holders in refusals, each with the
+    /// newest epoch a voter that named it keeps for it.
+    held_by: BTreeMap<WorkerId, Stamp>,
     /// The votes among the yes answers, for a certificate.
     votes: Vec<SignedVote>,
 }
@@ -952,7 +955,7 @@ impl Round {
             quiet: 0,
             yes: BTreeSet::new(),
             no: BTreeSet::new(),
-            held_by: BTreeSet::new(),
+            held_by: BTreeMap::new(),
             votes: Vec::new(),
         }
     }
@@ -1007,6 +1010,10 @@ pub struct HoldCandidate {
     /// The member wants the hold: a voter that names it asks it to
     /// claim the hold, not to release it.
     contends: bool,
+    /// A handover that reached it while its pre-vote was reading the
+    /// voters: it is taken once enough of them answered to show no newer
+    /// epoch.
+    pending: Option<(Stamp, Certificate)>,
     /// The newest token it released or gave up: a handover of this token
     /// or an older one, arriving late, is not taken.
     let_go: Option<Stamp>,
@@ -1038,6 +1045,7 @@ impl HoldCandidate {
             last: None,
             stray: None,
             contends: true,
+            pending: None,
             let_go: None,
             handed: None,
             keys: BTreeMap::new(),
@@ -1332,10 +1340,34 @@ impl HoldCandidate {
         }
     }
 
+    /// Decides a handover held back while the pre-vote reads the voters,
+    /// once more voters answered than may refuse a grant: those answers
+    /// meet every quorum that granted an epoch, so they show the newest.
+    /// The handover is taken if none is newer, and is the hold's outputs;
+    /// otherwise it is kept to be released, and the attempt goes on.
+    fn settle_pending(&mut self) -> Option<Vec<Output>> {
+        let State::PreVote { round } = &self.state else {
+            return None;
+        };
+        let most_no = self.config.voters.len() - self.config.quorum();
+        if round.yes.len() + round.no.len() <= most_no {
+            return None;
+        }
+        let (t, c) = self.pending.take()?;
+        if self.highest <= t {
+            return Some(self.hold(t, c));
+        }
+        self.stray = self.stray.max(Some(t));
+        None
+    }
+
     /// A failed attempt: tells the holders that blocked it that this
     /// candidate is back, and releases what a grant round may have left at
     /// voters.
     fn fail_attempt(&mut self) -> Vec<Output> {
+        if let Some((t, _)) = self.pending.take() {
+            self.stray = self.stray.max(Some(t));
+        }
         let then = self.after_failure();
         let state = std::mem::replace(&mut self.state, State::Idle { wait: then });
         let (round, token) = match state {
@@ -1347,15 +1379,19 @@ impl HoldCandidate {
             }
         };
         let mut out = Vec::new();
-        let back = PeerMessage::Back {
-            rank: self.rank,
-            version: self.version,
-            incarnation: self.incarnation,
-            token: self.last_token(self.highest),
-        };
+        // Each holder named is told the epoch that the voters naming it
+        // keep for it: if it does not hold, it releases that epoch, and
+        // never a newer one that a voter which missed a handover would
+        // take from it in the successor's way.
         let mut backed = false;
-        for &h in round.held_by.iter().filter(|&&h| h != self.id) {
-            out.push(Output::Peer(h, back.clone()));
+        for (&h, &kept) in round.held_by.iter().filter(|&(&h, _)| h != self.id) {
+            let back = PeerMessage::Back {
+                rank: self.rank,
+                version: self.version,
+                incarnation: self.incarnation,
+                token: kept,
+            };
+            out.push(Output::Peer(h, back));
             backed = true;
         }
         match (token, self.stray) {
@@ -1659,14 +1695,17 @@ impl HoldCandidate {
         }
         if let HoldReply::PreVote {
             refusal: Some(Refusal::Held { holder }),
+            highest,
             ..
         }
         | HoldReply::Refused {
             refusal: Refusal::Held { holder },
+            highest,
             ..
         } = reply
         {
-            round.held_by.insert(holder);
+            let kept = round.held_by.entry(holder).or_default();
+            *kept = (*kept).max(highest);
         }
         if ok {
             round.yes.insert(from);
@@ -1690,6 +1729,9 @@ impl HoldCandidate {
                 successor: Some(_), ..
             } if behind => self.release_failed(),
             State::PreVote { .. } => {
+                if let Some(out) = self.settle_pending() {
+                    return out;
+                }
                 if yes >= quorum {
                     let floor = self.last_token(self.highest).max(self.highest);
                     let token = next_token(floor);
@@ -1882,6 +1924,7 @@ impl HoldCandidate {
                 // voter would grant it the hold.
                 let superseded = self.highest > token;
                 let behind = self.version < version;
+                let reading = matches!(self.state, State::PreVote { .. });
                 self.highest = self.highest.max(token);
                 if let Some(c) = certificate
                     && c.token == token
@@ -1889,10 +1932,19 @@ impl HoldCandidate {
                     && self.let_go.is_none_or(|g| token > g)
                     && self.certified(&c)
                 {
+                    // An attempt that is reading the voters may have begun
+                    // after a newer epoch was granted, which the handover
+                    // does not show: it is taken once the read shows none.
+                    if reading && !superseded && !behind {
+                        if self.pending.as_ref().is_none_or(|(p, _)| *p < token) {
+                            self.pending = Some((token, c));
+                        }
+                        return self.settle_pending().unwrap_or_default();
+                    }
                     let takes = !superseded
                         && !behind
                         && match &self.state {
-                            State::Idle { .. } | State::PreVote { .. } => true,
+                            State::Idle { .. } => true,
                             State::Grant { token: t, .. } => *t == token,
                             // It releases an older epoch of its own: the
                             // voters that took that release keep only the
@@ -2005,6 +2057,33 @@ impl HoldCandidate {
         self.give_up(Some(successor))
     }
 
+    /// Takes in the voters whose lifetimes have ended, as membership
+    /// declared. A release that the voters left can no longer bring to a
+    /// quorum, counting those that took it, ends unfinished: the member is
+    /// idle, and a voter that comes back with a grant of the token for it
+    /// is cleared as for any member that holds nothing.
+    pub fn voters_gone(&mut self, gone: &BTreeSet<WorkerId>) -> Vec<Output> {
+        let quorum = self.config.quorum();
+        let State::Releasing {
+            round,
+            successor: None,
+            ..
+        } = &self.state
+        else {
+            return Vec::new();
+        };
+        let able = self
+            .config
+            .voters
+            .iter()
+            .filter(|v| round.yes.contains(v) || !gone.contains(v))
+            .count();
+        if able >= quorum {
+            return Vec::new();
+        }
+        self.release_failed()
+    }
+
     /// Releases the token an idle member kept after an attempt that ended
     /// in a `back`, for a member that knows the holder will not hand it
     /// the hold: one that ranks before it. Does nothing unless idle with
@@ -2019,11 +2098,15 @@ impl HoldCandidate {
     /// Gives up an attempt under way, for a member that no longer wants
     /// the hold: after a grant was asked for, it releases the token, so
     /// that no voter keeps a grant of it and a late grant finds it used.
-    /// An idle member releases the token it kept after a failed attempt.
+    /// The token it kept after a failed attempt, and a handover held back
+    /// while it read the voters, are released too.
     /// Does nothing while holding or releasing.
     pub fn abandon(&mut self) -> Vec<Output> {
         if self.is_idle() {
             return self.release_kept();
+        }
+        if let Some((t, _)) = self.pending.take() {
+            self.stray = self.stray.max(Some(t));
         }
         let then = self.after_failure();
         let token = match std::mem::replace(&mut self.state, State::Idle { wait: then }) {
@@ -2039,7 +2122,7 @@ impl HoldCandidate {
                 let last = self.release_token(token);
                 self.start_release(last, None, then)
             }
-            None => Vec::new(),
+            None => self.release_kept(),
         }
     }
 }

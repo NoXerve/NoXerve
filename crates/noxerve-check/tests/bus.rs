@@ -11,6 +11,22 @@ use noxerve_check::bus::{self, Bus, Params};
 /// every change.
 const REGRESSIONS: &[(u64, &str)] = &[
     (
+        20804071531,
+        "an attempt took a late handover of an epoch older than one granted before it began",
+    ),
+    (
+        20804118198,
+        "an attempt took a late handover of an epoch older than one granted before it began",
+    ),
+    (
+        20804168415,
+        "a contender released an epoch handed to another at a voter that missed the handover",
+    ),
+    (
+        20804081919,
+        "a contender released an epoch handed to another at a voter that missed the handover",
+    ),
+    (
         20803111432,
         "a holder handed the hold to a successor behind the state version",
     ),
@@ -99,7 +115,7 @@ const REGRESSIONS: &[(u64, &str)] = &[
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
 /// protocol as it is passes. About one seed in twenty finds it.
-const MISSED_GRANT: &[u64] = &[17, 27, 88];
+const MISSED_GRANT: &[u64] = &[27, 88, 92];
 
 #[test]
 fn seeds_pass() {

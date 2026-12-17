@@ -608,6 +608,33 @@ fn release_lets_the_next_candidate_in_at_once() {
 }
 
 #[test]
+fn a_release_runs_until_a_quorum_took_it_or_cannot() {
+    let mut w = World::new(&[(10, 0)]);
+    w.rounds(3);
+    assert_eq!(w.holders()[0].0, 10);
+    // Voters 2 and 3 are cut off: only voter 1 takes the release.
+    w.down.extend([2, 3]);
+    let out = w.cands.get_mut(&10).unwrap().release();
+    w.run(10, out);
+    w.rounds(50);
+    assert!(w.cands[&10].is_releasing(), "a release has no deadline");
+    // One voter gone: the release can still finish once voter 2 is back.
+    let c = w.cands.get_mut(&10).unwrap();
+    assert!(c.voters_gone(&BTreeSet::from([3])).is_empty());
+    assert!(c.is_releasing());
+    // Two gone, voter 1 having taken it: no quorum can.
+    let out = c.voters_gone(&BTreeSet::from([2, 3]));
+    w.run(10, out);
+    assert!(w.cands[&10].is_idle(), "it ends unfinished");
+    assert!(
+        !w.take_events()
+            .iter()
+            .any(|(_, e)| matches!(e, HoldEvent::Released { .. })),
+        "and does not report a release"
+    );
+}
+
+#[test]
 fn a_planned_handover_has_no_gap() {
     let mut w = World::new(&[(10, 0), (20, 1), (30, 2)]);
     w.rounds(3);
@@ -872,7 +899,7 @@ fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
     // A contender refused for 30 tells it so first. 30 wants the hold: it
     // asks for it, rather than releasing what the voters keep for it.
     let mut c = HoldCandidate::new(30, 1, config(), 0);
-    let out = c.handle_peer(
+    let asked = c.handle_peer(
         20,
         PeerMessage::Back {
             rank: 2,
@@ -883,11 +910,13 @@ fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
     );
     assert!(c.is_attempting());
     assert!(
-        !out.iter()
+        !asked
+            .iter()
             .any(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. })))
     );
-    // The take-over then arrives, and 30 holds the handed epoch.
-    c.handle_peer(
+    // The take-over then arrives while 30 reads the voters: it holds the
+    // handed epoch once their answers show no newer one.
+    let out = c.handle_peer(
         10,
         PeerMessage::TakeOver {
             token: next,
@@ -895,7 +924,101 @@ fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
             version: 0,
         },
     );
-    assert_eq!(c.holding(), Some(next));
+    assert_eq!(c.holding(), None);
+    w.cands.insert(30, c);
+    w.run(30, out);
+    w.run(30, asked);
+    assert_eq!(w.cands[&30].holding(), Some(next));
+}
+
+#[test]
+fn a_late_handover_is_taken_once_enough_voters_answered() {
+    let mut w = World::new(&[(10, 1)]);
+    w.rounds(5);
+    let (_, old) = w.holders()[0];
+    // 10 hands the hold to 30 through voters 1 and 3, while voter 2 is
+    // cut off; the take-over is late.
+    w.down.insert(2);
+    w.take_events();
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    let certificate = w
+        .take_events()
+        .into_iter()
+        .find_map(|(_, e)| match e {
+            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
+            _ => None,
+        })
+        .expect("handed over");
+    let next = next_token(old);
+    // Then voter 3 is cut off instead. 30 asks: voter 1 says yes, voter 2
+    // names 10, and the attempt waits for voter 3.
+    w.down = BTreeSet::from([3]);
+    let mut c = HoldCandidate::new(30, 1, config(), 0);
+    let asked = c.tick();
+    w.cands.insert(30, c);
+    w.run(30, asked);
+    assert!(w.cands[&30].is_attempting());
+    // The take-over arrives: the two answers show no newer epoch, and 30
+    // holds at once.
+    let out = w.cands.get_mut(&30).unwrap().handle_peer(
+        10,
+        PeerMessage::TakeOver {
+            token: next,
+            certificate: Some(certificate),
+            version: 0,
+        },
+    );
+    w.run(30, out);
+    assert_eq!(w.cands[&30].holding(), Some(next));
+}
+
+#[test]
+fn an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists() {
+    let mut w = World::new(&[(10, 1)]);
+    w.rounds(5);
+    let (_, old) = w.holders()[0];
+    // 10 hands the hold to 30, whose take-over is late.
+    w.take_events();
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    let certificate = w
+        .take_events()
+        .into_iter()
+        .find_map(|(_, e)| match e {
+            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
+            _ => None,
+        })
+        .expect("handed over");
+    let next = next_token(old);
+    // Membership declares 30 dead meanwhile, and 20 is granted a newer
+    // epoch.
+    w.verdict(30, Verdict::Dead);
+    w.cands.insert(20, HoldCandidate::new(20, 1, config(), 0));
+    w.rounds(10);
+    assert!(w.holders().iter().any(|&(_, t)| t > next));
+    // 30 starts an attempt after that, and the take-over reaches it while
+    // it reads the voters: their answers show the newer epoch, and 30
+    // never holds the one handed to it.
+    let mut c = HoldCandidate::new(30, 1, config(), 0);
+    let asked = c.tick();
+    assert!(c.is_attempting());
+    let out = c.handle_peer(
+        10,
+        PeerMessage::TakeOver {
+            token: next,
+            certificate: Some(certificate),
+            version: 0,
+        },
+    );
+    w.cands.insert(30, c);
+    w.run(30, out);
+    w.run(30, asked);
+    assert!(!w.take_events().iter().any(
+        |(id, e)| *id == 30 && matches!(e, HoldEvent::Acquired { token, .. } if *token == next)
+    ));
+    w.rounds(20);
+    assert!(w.holders().iter().all(|&(_, t)| t != next));
 }
 
 #[test]

@@ -1047,8 +1047,8 @@ pub enum HoldRefusal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum HoldPeer {
-    /// "I am back, at this rank and state version, in this lifetime; the
-    /// newest epoch I know is `token`."
+    /// "I am back, at this rank and state version, in this lifetime; a
+    /// voter named you as holder of `token`."
     Back {
         /// The sender's rank.
         rank: u32,
@@ -1056,7 +1056,8 @@ pub enum HoldPeer {
         version: u64,
         /// The sender's incarnation.
         incarnation: u64,
-        /// The newest epoch the sender knows.
+        /// The newest epoch that a voter which named the receiver as
+        /// holder keeps for it.
         token: HoldToken,
     },
     /// "The hold is yours under `token`, by this certificate"; without one,
