@@ -77,3 +77,27 @@ async fn every_worker_applies_the_newest_configuration() {
         assert!(versions.windows(2).all(|w| w[0] < w[1]), "{versions:?}");
     }
 }
+
+/// A worker that missed the news of the last changes changes the
+/// configuration: it read the newest version from the register, and every
+/// worker applies the version it wrote, though its news was written
+/// without knowing the news before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_by_a_worker_that_missed_the_news_is_news() {
+    let c = Cluster::start(SERVICE, 4, true, |b, _| config::declare(b)).await;
+    let applied: Vec<Applied> = (0..4).map(|i| follow(&c, i)).collect();
+    let bump = |old: Option<&Config>| format!("limit = {}", old.map_or(1, |c| c.version + 1));
+    config::change(c.worker(1), bump).await.unwrap();
+    c.net.partition(&[&[0, 2, 3], &[1]]);
+    for _ in 0..5 {
+        config::change(c.worker(0), bump).await.unwrap();
+    }
+    c.net.heal();
+    let last = config::change(c.worker(1), bump).await.unwrap().version;
+    for a in &applied {
+        eventually("every worker applies the newest version", || {
+            newest(a) == last
+        })
+        .await;
+    }
+}
