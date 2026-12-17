@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 95b420d2bf0412e89b79fc64d1ab1ff37d41f1a5f970bd19cf76e04862568474 # shrinks to actions = [Attempt { k: 1, s: 2, n: 0 }, Attempt { k: 1, s: 0, n: 0 }, Attempt { k: 0, s: 0, n: 0 }, Read(31923), Write { a: 31173, lost: true }, Read(36055), Attempt { k: 0, s: 0, n: 0 }, Write { a: 49857, lost: false }, Attempt { k: 0, s: 0, n: 0 }, Attempt { k: 0, s: 0, n: 0 }, Attempt { k: 0, s: 0, n: 0 }, Read(63035), Write { a: 4683, lost: false }]
+cc a2d81555330f95165f6fc6d95e2bfd87f6b9941ebe9e02026444b046638fd3aa # shrinks to actions = [Attempt { k: 2, s: 0, n: 0 }, Attempt { k: 2, s: 1, n: 0 }], marks = [(0, 1)]
+cc 74974d4ce96cf67b4671f05188abac06b61fa00ce3f45817674c74bd265382cd # shrinks to actions = [Attempt { k: 1, s: 2, n: 0 }, Read(0), Write { a: 0, lost: false }, Over(2), Attempt { k: 1, s: 0, n: 0 }, Read(9381), Write { a: 21121, lost: false }, Collect, Read(48639), Write { a: 899, lost: false }]
+cc ba72abef3deaa21e1196870af32d7ec26c27fd389e774459afad040edb396c10 # shrinks to actions = [Over(2), Attempt { k: 0, s: 0, n: 0 }, Attempt { k: 0, s: 0, n: 0 }, Attempt { k: 0, s: 2, n: 0 }, Attempt { k: 0, s: 0, n: 0 }, Attempt { k: 0, s: 0, n: 0 }, Read(12137), Write { a: 38567, lost: false }]
