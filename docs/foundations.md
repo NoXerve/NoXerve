@@ -369,10 +369,10 @@ Let p be a service's program, L the laws declared for its operations, and I its 
 
 Principle 2 has four clauses:
 
-1. **Confluence.** If every declared law holds, any two completed executions in Exec_L(p) give the same observable result, except for calls that fail by their deadline.
-2. **Freedom.** The runtime library may choose any execution in Exec_L(p).
-3. **Restraint.** The runtime library never chooses an execution outside Exec_L(p). This is guarantee G11 in [contract.md](contract.md); G3 is its case of repetition.
-4. **Minimal coordination.** An operation coordinates only if the operations that may run concurrently with it are not invariant-confluent for I, and then at the lowest rung of the coordination ladder that keeps I.
+1. **Confluence.** If every declared law holds, any two completed executions in Exec_L(p) give the same observable result, except for calls that fail by their deadline. **Enforced by:** the law tests of each runtime primitive, below, and the law tests that `#[noxerve::laws]` generates for a service's combiners.
+2. **Freedom.** The runtime library may choose any execution in Exec_L(p). **Enforced by:** the simulation buses of `noxerve-check` and the runtime library, which run its state machines under every order, loss, duplication and crash their seeds draw.
+3. **Restraint.** The runtime library never chooses an execution outside Exec_L(p). This is guarantee G11 in [contract.md](contract.md); G3 is its case of repetition. **Enforced by:** `balancing_chooses_the_worker_never_the_number_of_runs`, the laws of effect keys ([R8](#r8-effect-keys)) and the SDK's compile-fail tests, for repetition; not yet enforced for every reordering and regrouping ([hardening list](security.md#hardening-list)).
+4. **Minimal coordination.** An operation coordinates only if the operations that may run concurrently with it are not invariant-confluent for I, and then at the lowest rung of the coordination ladder that keeps I. **Enforced by:** the label laws of [R13](#r13-query) for queries; elsewhere not yet enforced: review, against question 2 of the [decision checklist](decisions.md#the-decision-checklist).
 
 Principle 1 says a service's results do not depend on its placement: who runs its work, where, how many and when. Principle 2 says they do not depend on its schedule: the order, grouping, repetition and degree of concurrency that its laws allow. Together, a service's results depend only on what it declares. Principle 1 also relies on principle 2: moving a worker, retrying a call on another worker and replicating state are each licensed by idempotence or by a merge law.
 
