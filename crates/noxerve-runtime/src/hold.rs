@@ -1228,6 +1228,7 @@ impl HoldRt {
                 PeerMessage::TakeOver {
                     token: Token::default(),
                     certificate: None,
+                    version: 0,
                 },
             ),
             _ => return,
@@ -1283,6 +1284,8 @@ impl HoldRt {
             }
             st.cand_voters = voters;
             st.candidate = Some(candidate);
+        } else if let Some(c) = st.candidate.as_mut() {
+            c.set_rank(rank);
         }
     }
 
@@ -2214,9 +2217,14 @@ fn peer_to_wire(m: PeerMessage) -> HoldPeer {
             incarnation,
             token: token_to_wire(token),
         },
-        PeerMessage::TakeOver { token, certificate } => HoldPeer::TakeOver {
+        PeerMessage::TakeOver {
+            token,
+            certificate,
+            version,
+        } => HoldPeer::TakeOver {
             token: token_to_wire(token),
             certificate: certificate.as_ref().map(certificate_to_wire),
+            version,
         },
     }
 }
@@ -2236,12 +2244,17 @@ fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
             incarnation,
             token: token_from_wire(token),
         },
-        HoldPeer::TakeOver { token, certificate } => PeerMessage::TakeOver {
+        HoldPeer::TakeOver {
+            token,
+            certificate,
+            version,
+        } => PeerMessage::TakeOver {
             token: token_from_wire(token),
             certificate: match certificate {
                 Some(c) => Some(certificate_from_wire(c)?),
                 None => None,
             },
+            version,
         },
     })
 }

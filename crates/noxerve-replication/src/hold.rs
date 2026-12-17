@@ -448,6 +448,9 @@ pub enum PeerMessage {
         token: Stamp,
         /// The certificate of the successor's epoch.
         certificate: Option<Certificate>,
+        /// The sender's state version: the successor holds only at this
+        /// version or a newer one.
+        version: u64,
     },
 }
 
@@ -986,6 +989,9 @@ pub struct HoldCandidate {
     /// The newest token it released or gave up: a handover of this token
     /// or an older one, arriving late, is not taken.
     let_go: Option<Stamp>,
+    /// The newest epoch it handed to a successor: the successor's, never
+    /// this member's to release.
+    handed: Option<Stamp>,
     /// The voters' keys, as their signed answers showed them.
     keys: BTreeMap<WorkerId, VoterKey>,
     /// Keys whose owners a proof shows to have lied: their answers count
@@ -1011,6 +1017,7 @@ impl HoldCandidate {
             last: None,
             stray: None,
             let_go: None,
+            handed: None,
             keys: BTreeMap::new(),
             evicted: BTreeSet::new(),
             next_round: 0,
@@ -1034,6 +1041,13 @@ impl HoldCandidate {
     /// The candidate's succession rank.
     pub fn rank(&self) -> u32 {
         self.rank
+    }
+
+    /// Takes a new succession rank, when the view changed: a holder that
+    /// took the hold while it ranked first in a smaller view hands it to a
+    /// better-ranked candidate's `back` once it ranks below it.
+    pub fn set_rank(&mut self, rank: u32) {
+        self.rank = rank;
     }
 
     /// The candidate's hold configuration.
@@ -1072,6 +1086,7 @@ impl HoldCandidate {
         self.last = self.last.max(earlier.last);
         self.stray = self.stray.max(earlier.stray);
         self.let_go = self.let_go.max(earlier.let_go);
+        self.handed = self.handed.max(earlier.handed);
         self.version = self.version.max(earlier.version);
         for (&w, &k) in &earlier.keys {
             self.keys.entry(w).or_insert(k);
@@ -1254,8 +1269,17 @@ impl HoldCandidate {
     /// some voter: the newest it asked for or was handed. A voter that
     /// keeps an older one of this lifetime takes the newer release over
     /// it.
+    ///
+    /// The epoch it last handed over is the successor's: released here, it
+    /// would make a voter that missed the handover take that epoch as this
+    /// member's, and refuse the successor's confirms. It releases its own
+    /// epoch instead.
     fn last_token(&self, token: Stamp) -> Stamp {
-        self.last.map_or(token, |t| t.max(token))
+        let t = self.last.map_or(token, |t| t.max(token));
+        match (self.handed, self.last) {
+            (Some(h), Some(last)) if t == h && last < h => last,
+            _ => t,
+        }
     }
 
     /// A failed attempt: tells the holders that blocked it that this
@@ -1357,9 +1381,13 @@ impl HoldCandidate {
                     return self.stop(token, StopReason::Unconfirmed, then);
                 }
                 let every = self.config.confirm_every;
-                if confirm.is_some() {
-                    if let Some(round) = confirm {
-                        round.age += 1;
+                if let Some(round) = confirm {
+                    // A voter that refused may answer otherwise now, such
+                    // as one that named a holder which has since released:
+                    // after an attempt's rounds, every voter is asked again.
+                    round.age += 1;
+                    if round.age >= attempt {
+                        return self.start_confirm();
                     }
                     self.resend_due(resend)
                 } else if every > 0 && *unconfirmed >= every {
@@ -1398,6 +1426,7 @@ impl HoldCandidate {
                         PeerMessage::TakeOver {
                             token: self.highest.max(next_token(token)),
                             certificate: None,
+                            version: self.version,
                         },
                     ),
                 ];
@@ -1625,6 +1654,7 @@ impl HoldCandidate {
                                     PeerMessage::TakeOver {
                                         token: next,
                                         certificate: Some(certificate.clone()),
+                                        version: self.version,
                                     },
                                 ),
                                 Output::Event(HoldEvent::HandedOver {
@@ -1732,7 +1762,18 @@ impl HoldCandidate {
                     }
                 }
             }
-            PeerMessage::TakeOver { token, certificate } => {
+            PeerMessage::TakeOver {
+                token,
+                certificate,
+                version,
+            } => {
+                // An epoch newer than the one handed over supersedes it: the
+                // votes for it were gathered while another holder was
+                // granted the newer one. A successor behind the former
+                // holder's state version must not act on it either, as no
+                // voter would grant it the hold.
+                let superseded = self.highest > token;
+                let behind = self.version < version;
                 self.highest = self.highest.max(token);
                 if let Some(c) = certificate
                     && c.token == token
@@ -1740,18 +1781,23 @@ impl HoldCandidate {
                     && self.let_go.is_none_or(|g| token > g)
                     && self.certified(&c)
                 {
-                    let takes = match &self.state {
-                        State::Idle { .. } | State::PreVote { .. } => true,
-                        State::Grant { token: t, .. } => *t == token,
-                        _ => false,
-                    };
+                    let takes = !superseded
+                        && !behind
+                        && match &self.state {
+                            State::Idle { .. } | State::PreVote { .. } => true,
+                            State::Grant { token: t, .. } => *t == token,
+                            _ => false,
+                        };
                     if takes {
                         return self.hold(token, c);
                     }
                     // Voters keep the epoch for this member, which cannot
-                    // take it now: it releases it once idle.
+                    // take it: it releases it, now if idle, else once idle.
                     self.stray = self.stray.max(Some(token));
-                    return Vec::new();
+                    return match self.state {
+                        State::Idle { wait } => self.start_release(token, None, wait),
+                        _ => Vec::new(),
+                    };
                 }
                 if self.is_idle() {
                     self.start_attempt()
@@ -1820,6 +1866,9 @@ impl HoldCandidate {
             None => StopReason::Released,
         };
         let mut out = vec![Output::Event(HoldEvent::Stopped { token, reason })];
+        if successor.is_some() {
+            self.handed = self.handed.max(Some(next_token(token)));
+        }
         let then = self.after_failure();
         out.extend(self.start_release(token, successor, then));
         out

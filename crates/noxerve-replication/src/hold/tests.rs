@@ -800,6 +800,7 @@ fn a_successor_away_from_its_handover_clears_it_on_back() {
         PeerMessage::TakeOver {
             token: next_token(old),
             certificate: Some(late),
+            version: 0,
         },
     );
     assert_eq!(c30.holding(), None);
@@ -822,6 +823,7 @@ fn a_take_over_needs_a_valid_certificate_for_this_lifetime() {
             PeerMessage::TakeOver {
                 token: certificate.token,
                 certificate: Some(certificate),
+                version: 0,
             },
         )
     };
@@ -1191,6 +1193,7 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
         PeerMessage::TakeOver {
             token: token(0),
             certificate: None,
+            version: 0,
         },
     );
     for o in out {

@@ -984,6 +984,9 @@ pub enum HoldPeer {
         /// The certificate of the epoch's grant to the receiver.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         certificate: Option<HoldCertificate>,
+        /// The sender's state version; the receiver holds only at this
+        /// version or a newer one.
+        version: u64,
     },
 }
 
@@ -1852,6 +1855,7 @@ mod tests {
                         sequence: 0,
                     },
                     certificate: Some(certificate()),
+                    version: 6,
                 },
             },
         }));

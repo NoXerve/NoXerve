@@ -424,6 +424,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 message: HoldPeer::TakeOver {
                     token: grant(5),
                     certificate: Some(certificate()),
+                    version: 6,
                 },
             }),
         ),
