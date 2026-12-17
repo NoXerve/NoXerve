@@ -462,8 +462,8 @@ impl<C: Carrier> Query<(C, C)> for Union {
 /// - On a [`ZSet`] it keeps the rows that satisfy it, with their weights:
 ///   linear.
 /// - On a [`Map`], whose rows are its present `(key, value)` pairs, an
-///   entry whose row fails becomes a tombstone with the same tag:
-///   monotone, because the tag still orders it against every other write
+///   entry whose row fails becomes a tombstone with the same premise and
+///   tag: monotone, because they still order it against every other write
 ///   of its key. Its rows are the rows of the map that satisfy the
 ///   predicate.
 #[derive(Clone, Copy, Debug)]
@@ -515,7 +515,7 @@ impl<F: Fn(&(Vec<u8>, Vec<u8>)) -> bool> Query<Map> for Filter<F> {
 
     fn eval(&self, input: &Map) -> Map {
         let mut d = Delta::default();
-        for (k, e) in input.entries() {
+        for (k, c, e) in input.with_premises() {
             let keep = e
                 .value
                 .as_ref()
@@ -528,7 +528,7 @@ impl<F: Fn(&(Vec<u8>, Vec<u8>)) -> bool> Query<Map> for Filter<F> {
                     value: None,
                 }
             };
-            d.insert(k.to_vec(), entry);
+            d.insert_with(k.to_vec(), c, entry);
         }
         Map::from(d)
     }
@@ -763,14 +763,14 @@ impl<T: Ord + Clone + Debug, F: Fn(&T) -> i64> Query<ZSet<T>> for Weigh<F> {
 // Operators on the state kind `map`
 // ---------------------------------------------------------------------------
 //
-// A map's parts are entries {key ↦ (tag, value or tombstone)}, ordered per
-// key by tag. A function of its entries is join-preserving exactly when it
-// keeps each entry's tag: then the newer write of a key still wins in the
-// result. These operators keep tags. They assume one write per tag, which
-// the tag order guarantees (R3).
+// A map's parts are entries {key ↦ (premise, tag, value or tombstone)},
+// ordered per key by premise, then tag. A function of its entries is
+// join-preserving exactly when it keeps each entry's premise and tag: then
+// the newer write of a key still wins in the result. These operators keep
+// both. They assume one write per tag, which the tag order guarantees (R3).
 
-/// Moves each entry to a new key, h(key), keeping its tag and value:
-/// keys that meet keep the entry with the largest tag. Monotone.
+/// Moves each entry to a new key, h(key), keeping its premise, tag and
+/// value: keys that meet keep the largest entry. Monotone.
 #[derive(Clone, Copy, Debug)]
 pub struct Rekey<H>(pub H);
 
@@ -787,8 +787,8 @@ impl<H: Fn(&[u8]) -> Vec<u8>> Query<Map> for Rekey<H> {
 
     fn eval(&self, input: &Map) -> Map {
         let mut d = Delta::default();
-        for (k, e) in input.entries() {
-            d.insert((self.0)(k), e.clone());
+        for (k, c, e) in input.with_premises() {
+            d.insert_with((self.0)(k), c, e.clone());
         }
         Map::from(d)
     }
@@ -798,8 +798,8 @@ impl<H: Fn(&[u8]) -> Vec<u8>> Query<Map> for Rekey<H> {
     }
 }
 
-/// Replaces each present value by g(key, value), keeping tags and
-/// tombstones. Monotone.
+/// Replaces each present value by g(key, value), keeping premises, tags
+/// and tombstones. Monotone.
 #[derive(Clone, Copy, Debug)]
 pub struct Revalue<G>(pub G);
 
@@ -817,12 +817,12 @@ impl<G: Fn(&[u8], &[u8]) -> Vec<u8>> Query<Map> for Revalue<G> {
 
     fn eval(&self, input: &Map) -> Map {
         let mut d = Delta::default();
-        for (k, e) in input.entries() {
+        for (k, c, e) in input.with_premises() {
             let entry = Entry {
                 tag: e.tag,
                 value: e.value.as_ref().map(|v| (self.0)(k, v)),
             };
-            d.insert(k.to_vec(), entry);
+            d.insert_with(k.to_vec(), c, entry);
         }
         Map::from(d)
     }
@@ -833,7 +833,7 @@ impl<G: Fn(&[u8], &[u8]) -> Vec<u8>> Query<Map> for Revalue<G> {
 }
 
 /// Groups a map's entries by a function of their keys, h(key): a map per
-/// group, the entries keeping their keys and tags. Monotone. A group that
+/// group, the entries keeping their keys, premises and tags. Monotone. A group that
 /// depends on the value is not monotone on a map, since an overwrite can
 /// move a key out of its group; it is computed on rows, after the
 /// [`edge`], with [`image`].
@@ -854,11 +854,11 @@ impl<G: Ord + Clone + Debug, H: Fn(&[u8]) -> G> Query<Map> for Nest<H> {
 
     fn eval(&self, input: &Map) -> Pointwise<G, Map> {
         let mut groups: BTreeMap<G, Delta> = BTreeMap::new();
-        for (k, e) in input.entries() {
+        for (k, c, e) in input.with_premises() {
             groups
                 .entry((self.0)(k))
                 .or_default()
-                .insert(k.to_vec(), e.clone());
+                .insert_with(k.to_vec(), c, e.clone());
         }
         let mut out = Pointwise::new();
         for (g, d) in groups {

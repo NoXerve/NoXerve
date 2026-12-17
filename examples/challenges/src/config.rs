@@ -22,7 +22,10 @@
 //! register: a writer that read the newest version from the register, but
 //! had not yet merged the news of the versions before it, writes news that
 //! the map takes for older, and drops. A key that no one wrote before is
-//! always news. The map grows by one small entry per version.
+//! always news. The map grows by one small entry per version. A map write
+//! that names the register value's tag as its premise is ordered by the
+//! register instead (docs/replication.md, `map`), and would keep one key;
+//! the runtime library does not name premises yet.
 
 use std::sync::{Arc, Mutex};
 

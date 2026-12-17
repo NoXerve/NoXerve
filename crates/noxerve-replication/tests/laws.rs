@@ -7,8 +7,8 @@
 //!   that inflated the state.
 //! - R2 reduction: no monoid or homomorphism helpers exist yet; the map's
 //!   digest fold (XOR of entry hashes per bucket) is tested as one.
-//! - R3 stamp order: stamps, tags and Lamport clocks, map tags, and
-//!   [`freshest`].
+//! - R3 stamp order: stamps, tags and Lamport clocks, map tags and the
+//!   register tags map writes name as premises, and [`freshest`].
 //! - R4 quorum system: [`Quorum`].
 //! - R7 scoped composition: no scope object exists yet; a pure model of
 //!   the deadline meet pins the law the scope must keep.
@@ -53,17 +53,36 @@ fn any_stamp() -> impl Strategy<Value = Stamp> {
     (any::<u64>(), any::<u64>()).prop_map(|(epoch, sequence)| Stamp { epoch, sequence })
 }
 
-fn map_entry() -> impl Strategy<Value = (Vec<u8>, map::Entry)> {
+/// A register tag from a short chain, to name as a map write's premise:
+/// the zero tag for `0`, larger tags for larger `i`.
+fn premise(i: u8) -> map::Premise {
+    if i == 0 {
+        return map::Premise::default();
+    }
+    register::Tag {
+        stamp: Stamp {
+            epoch: 1,
+            sequence: u64::from(i / 2),
+        },
+        writer: u64::from(i % 2) + 1,
+        incarnation: 1,
+        op: u64::from(i),
+    }
+}
+
+fn map_entry() -> impl Strategy<Value = (Vec<u8>, map::Premise, map::Entry)> {
     (
         prop::collection::vec(0u8..4, 1..3),
+        0u8..4,
         0u64..6,
         1u64..4,
         0u64..2,
         prop::option::of(prop::collection::vec(any::<u8>(), 0..3)),
     )
-        .prop_map(|(key, counter, writer, incarnation, value)| {
+        .prop_map(|(key, ctx, counter, writer, incarnation, value)| {
             (
                 key,
+                premise(ctx),
                 map::Entry {
                     tag: map::Tag {
                         counter,
@@ -76,10 +95,10 @@ fn map_entry() -> impl Strategy<Value = (Vec<u8>, map::Entry)> {
         })
 }
 
-fn map_from(entries: Vec<(Vec<u8>, map::Entry)>) -> Map {
+fn map_from(entries: Vec<(Vec<u8>, map::Premise, map::Entry)>) -> Map {
     let mut delta = Delta::default();
-    for (k, e) in entries {
-        delta.insert(k, e);
+    for (k, c, e) in entries {
+        delta.insert_with(k, c, e);
     }
     let mut m = Map::new();
     m.merge(&delta);
@@ -270,25 +289,38 @@ proptest! {
     }
 
     /// R1 (map): updates are inflationary: s ≤ s • u, for a local put or
-    /// remove and for the merge of any delta.
+    /// remove, with or without a premise, and for the merge of any delta.
+    /// A superseded write leaves s as it was.
     #[test]
     fn map_updates_are_inflationary(
         a in a_map(),
         d in a_map(),
         key in prop::collection::vec(0u8..4, 1..3),
         value in prop::option::of(any::<u8>()),
+        after in prop::option::of(0u8..4),
     ) {
         let mut r = MapReplica::new(2, 1);
         r.handle(map::MapMessage::Delta(a.to_delta()));
         let before = r.map().clone();
-        let sent = match value {
-            Some(v) => r.put(key, vec![v]),
-            None => r.remove(key),
+        let sent = match (value, after.map(premise)) {
+            (Some(v), None) => Some(r.put(key, vec![v])),
+            (None, None) => Some(r.remove(key)),
+            (Some(v), Some(c)) => match r.put_after(key, vec![v], c) {
+                map::Outcome::Written(m) => Some(m),
+                map::Outcome::Superseded { .. } => None,
+            },
+            (None, Some(c)) => match r.remove_after(key, c) {
+                map::Outcome::Written(m) => Some(m),
+                map::Outcome::Superseded { .. } => None,
+            },
         };
         prop_assert!(map_le(&before, r.map()));
-        // The delta a write sends is part of the new state.
-        let map::MapMessage::Delta(sent) = sent else { panic!("a write sends a delta") };
-        prop_assert!(map_le(&map_of_delta(&sent), r.map()));
+        match sent {
+            // The delta a write sends is part of the new state.
+            Some(map::MapMessage::Delta(sent)) => prop_assert!(map_le(&map_of_delta(&sent), r.map())),
+            Some(_) => panic!("a write sends a delta"),
+            None => prop_assert_eq!(r.map(), &before),
+        }
 
         let mut merged = a.clone();
         merged.merge(&d.to_delta());
@@ -412,12 +444,11 @@ proptest! {
 
 /// The entries of `m` whose index is set in `mask`, as a map.
 fn map_subset(m: &Map, mask: &[bool]) -> Map {
-    let entries: Vec<(Vec<u8>, map::Entry)> = m
-        .to_delta()
-        .entries()
+    let entries: Vec<(Vec<u8>, map::Premise, map::Entry)> = m
+        .with_premises()
         .zip(mask.iter().chain(std::iter::repeat(&false)))
         .filter(|(_, keep)| **keep)
-        .map(|((k, e), _)| (k.to_vec(), e.clone()))
+        .map(|((k, c, e), _)| (k.to_vec(), c, e.clone()))
         .collect();
     map_from(entries)
 }
@@ -682,8 +713,8 @@ proptest! {
     #[test]
     fn map_digest_is_a_homomorphism(a in prop::collection::vec(map_entry(), 0..10), b in prop::collection::vec(map_entry(), 0..10)) {
         // Disjoint keys: a's keys start with 0, b's with 1.
-        let tag = |first: u8, v: Vec<(Vec<u8>, map::Entry)>| {
-            v.into_iter().map(|(mut k, e)| { k.insert(0, first); (k, e) }).collect::<Vec<_>>()
+        let tag = |first: u8, v: Vec<(Vec<u8>, map::Premise, map::Entry)>| {
+            v.into_iter().map(|(mut k, c, e)| { k.insert(0, first); (k, c, e) }).collect::<Vec<_>>()
         };
         let (a, b) = (map_from(tag(0, a)), map_from(tag(1, b)));
         let joined = map_join(&a, &b).digest();
@@ -711,14 +742,16 @@ enum ClockOp {
     Observe(u64),
 }
 
-/// One step of a run of map replicas: replica `at` writes `key`, or the
-/// delta of an earlier write is delivered to replica `to`, or replica `at`
-/// restarts with nothing, at a new incarnation.
+/// One step of a run of map replicas: replica `at` writes `key`, naming
+/// the premise `after` or none, or the delta of an earlier write is
+/// delivered to replica `to`, or replica `at` restarts with nothing, at a
+/// new incarnation.
 #[derive(Clone, Debug)]
 enum MapStep {
     Write {
         at: usize,
         key: u8,
+        after: Option<u8>,
     },
     Deliver {
         write: prop::sample::Index,
@@ -732,7 +765,8 @@ enum MapStep {
 fn map_steps() -> impl Strategy<Value = Vec<MapStep>> {
     prop::collection::vec(
         prop_oneof![
-            3 => (0usize..3, 0u8..2).prop_map(|(at, key)| MapStep::Write { at, key }),
+            3 => (0usize..3, 0u8..2, prop::option::of(0u8..6))
+                .prop_map(|(at, key, after)| MapStep::Write { at, key, after }),
             3 => (any::<prop::sample::Index>(), 0usize..3)
                 .prop_map(|(write, to)| MapStep::Deliver { write, to }),
             1 => (0usize..3).prop_map(|at| MapStep::Restart { at }),
@@ -741,45 +775,94 @@ fn map_steps() -> impl Strategy<Value = Vec<MapStep>> {
     )
 }
 
-/// One write of a map run: its key and tag, and the writes its replica had
-/// merged (or made) before it: its causal past.
+/// One write of a map run that took effect: its key, the premise it named
+/// (if any), the one its replica held for the key and the one it took, its
+/// tag, the writes its replica had merged (or made) before it, and those
+/// writes with the writes before each of them: its causal past.
 struct Write {
     key: u8,
+    named: Option<map::Premise>,
+    held: Option<map::Premise>,
+    premise: map::Premise,
     tag: map::Tag,
     delta: map::MapMessage,
+    merged: BTreeSet<usize>,
     past: BTreeSet<usize>,
 }
 
-/// Runs `steps` over three map replicas of workers 1, 2 and 3. Returns the
-/// writes in the order they were made.
-fn run_map(steps: &[MapStep]) -> Vec<Write> {
+/// One write of a map run that was superseded: the premise it named, the
+/// one its replica held for the key, the one the outcome named, and
+/// whether the replica's map changed.
+struct Superseded {
+    named: map::Premise,
+    held: Option<map::Premise>,
+    by: map::Premise,
+    changed: bool,
+}
+
+/// What a map run did: the writes that took effect, in the order they were
+/// made, those that were superseded, and the replicas at the end.
+struct MapRun {
+    writes: Vec<Write>,
+    superseded: Vec<Superseded>,
+    replicas: Vec<MapReplica>,
+}
+
+/// Runs `steps` over three map replicas of workers 1, 2 and 3.
+fn run_map(steps: &[MapStep]) -> MapRun {
     let mut incarnations = [1u64; 3];
     let mut rs: Vec<MapReplica> = (0..3)
         .map(|i| MapReplica::new(i as WorkerId + 1, 1))
         .collect();
-    // The writes each replica has made or merged.
+    // The writes each replica has made or merged, and those with their
+    // causal pasts.
+    let mut merged: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); 3];
     let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); 3];
     let mut writes: Vec<Write> = Vec::new();
+    let mut superseded = Vec::new();
     for step in steps {
         match step {
-            MapStep::Write { at, key } => {
-                let delta = rs[*at].put(vec![*key], vec![writes.len() as u8]);
+            MapStep::Write { at, key, after } => {
+                let r = &mut rs[*at];
+                let before = r.map().clone();
+                let value = vec![writes.len() as u8];
+                let named = after.map(premise);
+                let delta = match named {
+                    None => r.put(vec![*key], value),
+                    Some(c) => match r.put_after(vec![*key], value, c) {
+                        map::Outcome::Written(d) => d,
+                        map::Outcome::Superseded { premise: by } => {
+                            superseded.push(Superseded {
+                                named: c,
+                                held: before.premise(&[*key]),
+                                by,
+                                changed: r.map() != &before,
+                            });
+                            continue;
+                        }
+                    },
+                };
                 let map::MapMessage::Delta(d) = &delta else {
                     unreachable!()
                 };
-                let tag = d.get(&[*key]).unwrap().tag;
                 writes.push(Write {
                     key: *key,
-                    tag,
+                    named,
+                    held: before.premise(&[*key]),
+                    premise: d.premise(&[*key]).unwrap(),
+                    tag: d.get(&[*key]).unwrap().tag,
                     delta: delta.clone(),
+                    merged: merged[*at].clone(),
                     past: seen[*at].clone(),
                 });
+                merged[*at].insert(writes.len() - 1);
                 seen[*at].insert(writes.len() - 1);
             }
             MapStep::Deliver { write, to } if !writes.is_empty() => {
                 let i = write.index(writes.len());
                 rs[*to].handle(writes[i].delta.clone());
                 let past = writes[i].past.clone();
+                merged[*to].insert(i);
                 seen[*to].insert(i);
                 seen[*to].extend(past);
             }
@@ -787,11 +870,16 @@ fn run_map(steps: &[MapStep]) -> Vec<Write> {
             MapStep::Restart { at } => {
                 incarnations[*at] += 1;
                 rs[*at] = MapReplica::new(*at as WorkerId + 1, incarnations[*at]);
+                merged[*at].clear();
                 seen[*at].clear();
             }
         }
     }
-    writes
+    MapRun {
+        writes,
+        superseded,
+        replicas: rs,
+    }
 }
 
 proptest! {
@@ -883,7 +971,7 @@ proptest! {
     /// writes share a tag, and a writer's tags grow within an incarnation.
     #[test]
     fn map_tags_are_unique_per_writer_and_incarnation(steps in map_steps()) {
-        let writes = run_map(&steps);
+        let writes = run_map(&steps).writes;
         let tags: BTreeSet<map::Tag> = writes.iter().map(|w| w.tag).collect();
         prop_assert_eq!(tags.len(), writes.len());
         for (i, a) in writes.iter().enumerate() {
@@ -895,17 +983,24 @@ proptest! {
         }
     }
 
-    /// R3: causally later map writes win: a write made after its replica
-    /// merged (or made) another write to the same key has a larger tag,
-    /// so every replica that merges both keeps the later one, whatever the
-    /// order of delivery.
+    /// R3: causally later map writes win, after the register order: a
+    /// write made after another has a larger tag, so every replica that
+    /// merges both keeps the later one, whatever the order of delivery,
+    /// unless the earlier one names a larger premise. A write made after
+    /// its replica merged (or made) another write of the same key has a
+    /// premise at least as large, so it always wins over it.
     #[test]
     fn map_causally_later_writes_win(steps in map_steps()) {
-        let writes = run_map(&steps);
+        let writes = run_map(&steps).writes;
         for w in &writes {
+            for &p in &w.merged {
+                if writes[p].key == w.key {
+                    prop_assert!(writes[p].premise <= w.premise);
+                }
+            }
             for &p in &w.past {
                 prop_assert!(writes[p].tag < w.tag, "{:?} after {:?}", w.tag, writes[p].tag);
-                if writes[p].key == w.key {
+                if writes[p].key == w.key && writes[p].premise <= w.premise {
                     let mut r = MapReplica::new(9, 1);
                     r.handle(w.delta.clone());
                     r.handle(writes[p].delta.clone());
@@ -913,6 +1008,71 @@ proptest! {
                     prop_assert_eq!(r.get(&[w.key]), d.get(&[w.key]).unwrap().value.as_deref());
                 }
             }
+        }
+    }
+
+    /// R3: a map write made from a newer register value wins: of two
+    /// writes of one key that name premises, every replica that merges both
+    /// keeps the one that names the larger premise, whatever each writer
+    /// had merged of the map and whatever the order of delivery.
+    #[test]
+    fn map_writes_from_newer_register_reads_win(steps in map_steps()) {
+        let writes = run_map(&steps).writes;
+        let value = |w: &Write| {
+            let map::MapMessage::Delta(d) = &w.delta else { unreachable!() };
+            d.get(&[w.key]).unwrap().value.clone()
+        };
+        for older in &writes {
+            for newer in &writes {
+                let (Some(a), Some(b)) = (older.named, newer.named) else { continue };
+                if older.key != newer.key || a >= b {
+                    continue;
+                }
+                for order in [[older, newer], [newer, older]] {
+                    let mut r = MapReplica::new(9, 1);
+                    for w in order {
+                        r.handle(w.delta.clone());
+                    }
+                    prop_assert_eq!(r.get(&[newer.key]).map(<[u8]>::to_vec), value(newer));
+                }
+            }
+        }
+    }
+
+    /// R3: a map write is written in order or superseded, never lost in
+    /// silence. A write that names a premise is superseded exactly when its
+    /// replica holds a larger premise for the key: it changes nothing, and
+    /// its outcome names the premise held. Otherwise it takes the premise
+    /// it names; a write that names none takes the premise held, or the
+    /// zero premise. Once one replica has merged every write, each key holds
+    /// the largest premise any of its writes took.
+    #[test]
+    fn map_writes_are_written_in_order_or_superseded(steps in map_steps()) {
+        let run = run_map(&steps);
+        for s in &run.superseded {
+            prop_assert_eq!(Some(s.by), s.held);
+            prop_assert!(s.by > s.named);
+            prop_assert!(!s.changed);
+        }
+        for w in &run.writes {
+            match w.named {
+                Some(c) => {
+                    prop_assert!(w.held.is_none_or(|h| h <= c));
+                    prop_assert_eq!(w.premise, c);
+                }
+                None => prop_assert_eq!(w.premise, w.held.unwrap_or_default()),
+            }
+        }
+        let mut all = MapReplica::new(9, 1);
+        for r in &run.replicas {
+            all.handle(map::MapMessage::Delta(r.map().to_delta()));
+        }
+        for w in &run.writes {
+            all.handle(w.delta.clone());
+        }
+        for key in 0..2u8 {
+            let largest = run.writes.iter().filter(|w| w.key == key).map(|w| w.premise).max();
+            prop_assert_eq!(all.map().premise(&[key]), largest);
         }
     }
 

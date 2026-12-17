@@ -189,7 +189,7 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
   | Kind | Rung | Accepts | Status |
   |---|---|---|---|
-  | keyed state, `merge` | 2: coordination-free | `put` of a whole value, `remove`; the write with the larger tag wins per key | run by the runtime library as the kind `map` |
+  | keyed state, `merge` | 2: coordination-free | `put` of a whole value, `remove`; per key, the write made from the newer register value wins, then the write with the larger tag | run by the runtime library as the kind `map`; writes that name the register value they were made from built in the replication crate |
   | `log` | 2: coordination-free | `append` to the writer's own log; compaction below a cut chosen by a hold's holder | built as a state machine |
   | `blob` | 2: coordination-free | `put` of an immutable object addressed by its hash, streamed in chunks; pins | run by the runtime library (not yet in the WIT) |
   | `counter`, `set` | 2: coordination-free | increments; additions and removals | planned |
