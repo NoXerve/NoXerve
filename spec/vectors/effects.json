@@ -1,5 +1,5 @@
 {
-  "about": "Effect records (docs/protocol.md, section 9.10). keys: the effect key's hash for a function and the encoded value of its key parameter, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
+  "about": "Effect records (docs/protocol.md, section 9.11). keys: the effect key's hash for a function and the encoded value of its key parameter, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
   "args": {
     "encoded": "61726773",
     "hash": "a3eedcb13a0e6e6596afe3dc9270fcb7d2dc461f75b49f1bb01f66ca8254c29b"

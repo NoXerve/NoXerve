@@ -1,5 +1,5 @@
 //! Checks effect records against `spec/vectors/effects.json` (see
-//! `docs/protocol.md`, section 9.10).
+//! `docs/protocol.md`, section 9.11).
 //!
 //! The vectors come from a second implementation of the section, written
 //! from the specification (`reference`); the crate must give the same
@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use noxerve_replication::effect::{self, Claim, Record, Root, Slot, State};
+use noxerve_replication::effect::{self, Claim, Floor, Record, Root, Slot, State};
 use serde_json::{Value as Json, json};
 
 /// The specification's functions, written from `docs/protocol.md`.
@@ -180,7 +180,22 @@ fn slots() -> Vec<(String, Slot, Vec<u8>)> {
                 },
             ),
         ]),
-        floors: BTreeMap::from([((7, 2), 39), ((8, 1), 2)]),
+        floors: BTreeMap::from([
+            (
+                7,
+                Floor {
+                    incarnation: 2,
+                    number: 39,
+                },
+            ),
+            (
+                8,
+                Floor {
+                    incarnation: 1,
+                    number: 2,
+                },
+            ),
+        ]),
     };
     let bytes = reference::encode(
         &[
@@ -235,7 +250,7 @@ fn generate() -> Json {
         .map(|(name, _, bytes)| json!({ "name": name, "bytes": hex(&bytes) }))
         .collect();
     json!({
-        "about": "Effect records (docs/protocol.md, section 9.10). keys: the effect key's hash for a function and the encoded value of its key parameter, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
+        "about": "Effect records (docs/protocol.md, section 9.11). keys: the effect key's hash for a function and the encoded value of its key parameter, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
         "keys": keys,
         "args": args,
         "requests": {
