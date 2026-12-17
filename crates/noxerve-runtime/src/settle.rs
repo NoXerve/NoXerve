@@ -17,6 +17,8 @@
 //! through [`crate::Worker::view_complete`]. Later changes of the view are
 //! ordinary [`crate::Event::ViewChanged`] events.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 

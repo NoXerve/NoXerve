@@ -58,7 +58,7 @@ impl Pedigree {
 
 tokio::task_local! {
     /// The pedigree of the call that the current task runs, for the calls
-    /// a native function makes.
+    /// a function of the program makes.
     pub(crate) static CURRENT: Pedigree;
 }
 

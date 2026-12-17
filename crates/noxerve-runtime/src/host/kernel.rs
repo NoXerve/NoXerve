@@ -133,7 +133,8 @@ fn denied() -> WitError {
 /// Sends `function` to one of the workers at `addrs` and waits for the
 /// answer, by `deadline`. A worker whose link does not open is skipped,
 /// since nothing was sent to it; a call that was sent is sent again, to
-/// the next worker, only if `law` allows it and it failed with
+/// the next worker, only if the callee's function may repeat (its law
+/// allows it, or it names an effect key) and it failed with
 /// `unavailable` or `timeout`. Returns the answer, the link that gave it,
 /// and how many times the call was sent. The callables in `handles` go
 /// with the call; they stay there if it was never sent.
@@ -145,7 +146,7 @@ async fn send(
     args: Vec<Value>,
     handles: &mut Option<Vec<Handle>>,
     presenting: Option<&Presenting>,
-    law: Law,
+    may_repeat: bool,
     deadline: Instant,
     pedigree: &Pedigree,
 ) -> (Answer, Option<Arc<Link>>, usize) {
@@ -177,7 +178,7 @@ async fn send(
                 continue;
             }
         };
-        let more = law.may_repeat() && sent + 1 < SENDS && i + 1 < order.len();
+        let more = may_repeat && sent + 1 < SENDS && i + 1 < order.len();
         // Callables go with the last attempt; the others pass copies.
         let these = if more {
             handles
@@ -428,7 +429,7 @@ impl WorkerState {
                     Vec::new(),
                     &mut None,
                     None,
-                    Law::ReadOnly,
+                    true,
                     deadline,
                     &pedigree,
                 )
@@ -475,7 +476,9 @@ impl WorkerState {
                 "{service} exports no function {function}"
             )));
         };
-        let law = info.law.unwrap_or(Law::Once);
+        // A `once` function that names an effect key may repeat: its
+        // callee takes each key once.
+        let may_repeat = info.law.unwrap_or(Law::Once).may_repeat() || info.effect_key.is_some();
         let result = info.result.clone();
         let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
         let mesh = self.mesh.clone();
@@ -489,7 +492,7 @@ impl WorkerState {
             args.clone(),
             &mut handles,
             presenting.as_ref(),
-            law,
+            may_repeat,
             deadline,
             &pedigree,
         )
@@ -506,7 +509,7 @@ impl WorkerState {
                 args,
                 &mut handles,
                 presenting.as_ref(),
-                law,
+                may_repeat,
                 deadline,
                 &pedigree,
             )
@@ -623,7 +626,7 @@ impl WorkerState {
             args,
             &mut None,
             presenting.as_ref(),
-            law,
+            law.may_repeat(),
             deadline,
             &pedigree,
         )
