@@ -230,6 +230,7 @@ The user world plus:
 | `shm` | mapping zero-copy memory regions with other worker processes on its node | file and data services | planned |
 | `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
 | `exec` | starting an executable in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that runs executables | planned |
+| `sync` | binding a directory of the operating system to a replicated file space, as a synced copy or a mount | a service manager that applies the deployment's directories; a service that runs executables | planned |
 | `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
 
 #### How the boundary is enforced
