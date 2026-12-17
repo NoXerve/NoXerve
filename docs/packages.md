@@ -96,7 +96,7 @@ A manifest never names a node. `[needs]` is matched against each node's profile 
 
 ### Storage: fixed places, not arbitrary paths
 
-A service never names a path on the node. Its host mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the node's filesystem does not exist for the service.
+A service never names a path on the node. Its host mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size (planned: today the size is read but not enforced); the rest of the node's filesystem does not exist for the service.
 
 | Path | Declared by | Lifetime | Use |
 |---|---|---|---|
@@ -106,7 +106,7 @@ A service never names a path on the node. Its host mounts each declared space at
 
 On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with the runtime library's `worker_home`), never where a service asks.
 
-Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]` or in a storage service (NoxFile). Uninstalling a service deletes its spaces.
+Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`, or in a replicated file space (planned): a declared space whose files every worker of the service shares, kept as a tree in a `log` with contents as `blob`s. Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 
