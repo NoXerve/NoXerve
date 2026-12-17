@@ -2,6 +2,8 @@
 //! health, the `members` request that lists both, and the count of calls
 //! a worker is running, which draining waits on.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -225,9 +227,13 @@ impl InFlight {
 
     /// Waits until no call runs, and returns 0; or, at `deadline`,
     /// returns how many still run.
-    pub(crate) async fn idle(&self, deadline: tokio::time::Instant) -> usize {
+    pub(crate) async fn idle(
+        &self,
+        driver: &std::sync::Arc<crate::driver::Driver>,
+        deadline: crate::driver::Deadline,
+    ) -> usize {
         let mut rx = self.0.subscribe();
-        match tokio::time::timeout_at(deadline, rx.wait_for(|&n| n == 0)).await {
+        match driver.within(deadline, rx.wait_for(|&n| n == 0)).await {
             Ok(_) => 0,
             Err(_) => *self.0.borrow(),
         }

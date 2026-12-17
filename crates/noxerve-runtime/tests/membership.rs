@@ -2,6 +2,9 @@
 //! signal that the view is complete, rejoining with the same key after a
 //! restart, and draining.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use noxerve_runtime::{Event, Worker, WorkerError};

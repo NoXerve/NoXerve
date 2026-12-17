@@ -16,17 +16,19 @@
 //! attempt's start ending, or with the caller's deadline: no record expires
 //! with time.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use noxerve_datatype::Value;
 use noxerve_replication::effect::{self, Claim, KeyHash, Slot, Step};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::driver::Deadline;
 use crate::mesh::{Answer, Mesh};
 use crate::pedigree::Pedigree;
 use crate::wire::{self, Failure, FailureKind, Stored};
@@ -175,7 +177,7 @@ pub(crate) async fn run(
     key: &Value,
     args: &[Value],
     pedigree: Pedigree,
-    deadline: Instant,
+    deadline: Deadline,
     body: impl Future<Output = Answer>,
 ) -> Answer {
     let hash = effect::key_hash(function, &wire::to_cbor(key));
@@ -187,7 +189,7 @@ pub(crate) async fn run(
         claim,
     });
     let mut last = Failure::new(FailureKind::Timeout, "the deadline passed");
-    while Instant::now() < deadline {
+    while !mesh.driver.passed(deadline) {
         let (found, slot) = match read(mesh, &slot_key).await {
             Ok(r) => r,
             Err(f) if f.is_retryable() => {
@@ -267,7 +269,7 @@ async fn finish(
     slot_key: Vec<u8>,
     hash: KeyHash,
     running: Running,
-    deadline: Instant,
+    deadline: Deadline,
     body: impl Future<Output = Answer>,
 ) -> Answer {
     let answer = settled(body.await);
@@ -293,9 +295,9 @@ async fn record(
     hash: &KeyHash,
     claim: Claim,
     outcome: &[u8],
-    until: Option<Instant>,
+    until: Option<Deadline>,
 ) -> bool {
-    while until.is_none_or(|d| Instant::now() < d) {
+    while until.is_none_or(|d| !mesh.driver.passed(d)) {
         let Ok((found, slot)) = read(mesh, slot_key).await else {
             if !mesh.ticks(WAIT_TICKS).await {
                 break;

@@ -67,7 +67,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use noxerve_credential::{Allowed, Refusal};
 use noxerve_datatype::{CallableIndex, Value};
@@ -610,7 +610,7 @@ impl Wasm {
         let description = noxerve_pkg::Description::of_component(wasm, &manifest, &digest)
             .map_err(|e| WorkerError::Invalid(format!("the component: {e}")))?;
         Ok(Wasm {
-            component: host.compile(wasm)?,
+            component: crate::driver::Engine::compile(&*host, wasm)?,
             host,
             manifest,
             digest,
@@ -1071,6 +1071,7 @@ impl WorkerBuilder {
             (None, None) => PeerKey::generate()?,
         };
         let key = Arc::new(key);
+        let driver = crate::driver::Driver::os(key.clone());
         let incarnation = crate::incarnation::take(self.data_dir.as_deref())?;
 
         if self.listen.is_empty() {
@@ -1112,7 +1113,7 @@ impl WorkerBuilder {
                 noxerve_placement::draw::Purpose::JoinOrder,
                 0,
             );
-            let (addr, answer) = handshake(&key, &self.join, hello, order).await?;
+            let (addr, answer) = handshake(&driver, &self.join, hello, order).await?;
             seeds.push(addr);
             admitted = Some(answer);
         }
@@ -1182,6 +1183,7 @@ impl WorkerBuilder {
             relay_limits: self.relay_limits,
             events: events.clone(),
             incarnation,
+            driver,
         });
         // A member before this start whose register state is gone (no data
         // directory, or one that holds none) has lost its state.
@@ -1339,7 +1341,7 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// in time (one that is joining itself answers once it is in the group). When none admits it,
 /// the last refusal, or else every address's failure, is the error.
 async fn handshake(
-    key: &Arc<PeerKey>,
+    driver: &Arc<crate::driver::Driver>,
     addrs: &[String],
     hello: wire::Hello,
     draw: u64,
@@ -1353,7 +1355,8 @@ async fn handshake(
     let mut tried = Vec::new();
     let mut refused = None;
     for addr in order {
-        match tokio::time::timeout(JOIN_TIMEOUT, ask(key, addr, &hello)).await {
+        let deadline = driver.deadline(JOIN_TIMEOUT);
+        match driver.within(deadline, ask(driver, addr, &hello)).await {
             Ok(Ok(Ok(admitted))) => return Ok((addr.clone(), admitted)),
             Ok(Ok(Err((reason, message)))) => {
                 let refusal = JoinError::Refused {
@@ -1376,11 +1379,17 @@ async fn handshake(
 type JoinAnswer = Result<Admitted, (RefusedReason, String)>;
 
 /// Asks one member. The outer error means it did not answer.
-async fn ask(key: &Arc<PeerKey>, addr: &str, hello: &wire::Hello) -> Result<JoinAnswer, String> {
+async fn ask(
+    driver: &Arc<crate::driver::Driver>,
+    addr: &str,
+    hello: &wire::Hello,
+) -> Result<JoinAnswer, String> {
     let parsed: LinkAddr = addr.parse().map_err(|e| format!("{e}"))?;
-    let conn = serve::connect(key.clone(), &parsed, None)
-        .await
-        .map_err(|e| e.to_string())?;
+    let conn = match driver.dial(&parsed).await {
+        Ok(conn) => conn,
+        Err(crate::driver::DialError::Link(e)) => return Err(e.to_string()),
+        Err(crate::driver::DialError::Timeout) => return Err("no answer in time".into()),
+    };
     let send = |frame: &Frame| wire::encode(frame).map_err(|f| f.message);
     let result = async {
         conn.send(send(&Frame::Hello(hello.clone()))?)
@@ -1584,12 +1593,13 @@ impl Worker {
     /// leaves. It waits `grace` at most, and returns how many calls were
     /// still running when it left (0 when all finished).
     pub async fn drain(self, grace: Duration) -> usize {
-        let deadline = tokio::time::Instant::now() + grace;
+        let driver = self.mesh().driver.clone();
+        let deadline = driver.deadline(grace);
         self.set_health(Health::Draining);
         // Gossip reaches every member within a few membership rounds.
         let spread = crate::mesh::ROUND * 3;
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + spread)).await;
-        let left = self.mesh().in_flight.idle(deadline).await;
+        driver.until(deadline.min(driver.deadline(spread))).await;
+        let left = self.mesh().in_flight.idle(&driver, deadline).await;
         self.shutdown().await;
         left
     }
@@ -1619,7 +1629,7 @@ impl Worker {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
         let answer = if worker == self.id() {
-            let deadline = Instant::now() + CALL_DEADLINE;
+            let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
             self.mesh()
                 .call_local(
                     function.to_string(),
@@ -1654,7 +1664,7 @@ impl Worker {
         callables: Vec<Callable>,
     ) -> Result<Reply, Failure> {
         let handles = callables.into_iter().map(|c| c.0).collect();
-        let deadline = Instant::now() + CALL_DEADLINE;
+        let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
         self.mesh()
             .route(
@@ -1683,7 +1693,7 @@ impl Worker {
         callables: Vec<Callable>,
     ) -> Result<Reply, Failure> {
         let handles = callables.into_iter().map(|c| c.0).collect();
-        let deadline = Instant::now() + CALL_DEADLINE;
+        let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
         self.mesh()
             .route_any(
@@ -1758,7 +1768,7 @@ impl Worker {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let answer = match callable.0.route {
             Route::Own(_) => {
-                let deadline = Instant::now() + CALL_DEADLINE;
+                let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
                 self.mesh()
                     .invoke_local(callable.name().local_id, arg, handles, deadline)
                     .await
@@ -2228,14 +2238,19 @@ mod tests {
         // The order is random: whichever comes first, the founder admits.
         for _ in 0..8 {
             let addrs = [busy.clone(), at.clone()];
-            let (admitted_by, _) = handshake(&key, &addrs, hello("unix:///nowhere"), 0)
-                .await
-                .unwrap();
+            let (admitted_by, _) = handshake(
+                &crate::driver::Driver::os(key.clone()),
+                &addrs,
+                hello("unix:///nowhere"),
+                0,
+            )
+            .await
+            .unwrap();
             assert_eq!(admitted_by, at);
         }
         // Alone, the refusal is the answer.
         let refused = handshake(
-            &key,
+            &crate::driver::Driver::os(key.clone()),
             std::slice::from_ref(&busy),
             hello("unix:///nowhere"),
             0,
@@ -2256,7 +2271,7 @@ mod tests {
         let denying = tempfile::tempdir().unwrap();
         let denied = refusing(denying.path(), RefusedReason::Denied).await;
         let refused = handshake(
-            &key,
+            &crate::driver::Driver::os(key.clone()),
             std::slice::from_ref(&denied),
             hello("unix:///nowhere"),
             0,

@@ -23,7 +23,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use noxerve_credential::{Action, Credential, Restrictions, Target};
 use noxerve_datatype::Value;
@@ -35,6 +34,7 @@ use super::bindings::noxerve::platform::{dynamic, manage};
 use super::{SESSION, WitError, WitPayload, WorkerState, arguments};
 use crate::callables::Handle;
 use crate::credentials::Presenting;
+use crate::driver::Deadline;
 use crate::kernel::{Kernel, ServiceEntry, Source};
 use crate::manage as contract;
 use crate::mesh::{Answer, Link, Mesh};
@@ -113,7 +113,7 @@ impl Drop for SessionRef {
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
+                let deadline = link.driver.deadline(crate::mesh::CALL_DEADLINE);
                 let _ = link
                     .call_any(DROP_SESSION, args, Vec::new(), None, deadline, None)
                     .await;
@@ -147,7 +147,7 @@ async fn send(
     handles: &mut Option<Vec<Handle>>,
     presenting: Option<&Presenting>,
     may_repeat: bool,
-    deadline: Instant,
+    deadline: Deadline,
     pedigree: &Pedigree,
 ) -> (Answer, Option<Arc<Link>>, usize) {
     let mut order: Vec<&String> = addrs.iter().collect();
@@ -164,7 +164,7 @@ async fn send(
         "no worker of the service is listed",
     ));
     for (i, addr) in order.iter().enumerate() {
-        if Instant::now() >= deadline {
+        if mesh.driver.passed(deadline) {
             return (
                 Err(failure(FailureKind::Timeout, "the deadline passed")),
                 None,
@@ -419,7 +419,7 @@ impl WorkerState {
                     .map_err(|e| WitError::Invalid(format!("the package of {}: {e}", entry.id)))?
             }
             None => {
-                let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
+                let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
                 let mesh = self.mesh.clone();
                 let (pedigree, _root, _) = self.begin(DESCRIBE, &[]);
                 let (answer, _, _) = send(
@@ -480,7 +480,7 @@ impl WorkerState {
         // callee takes each key once.
         let may_repeat = info.law.unwrap_or(Law::Once).may_repeat() || info.effect_key.is_some();
         let result = info.result.clone();
-        let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
+        let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
         let mesh = self.mesh.clone();
         let mut handles = Some(handles);
         let presenting = self.on_behalf(Some(service));
@@ -615,7 +615,7 @@ impl WorkerState {
                 contract::INTERFACE
             )));
         }
-        let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
+        let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
         let mesh = self.mesh.clone();
         let presenting = self.on_behalf(None);
         let (pedigree, _root, _) = self.begin(function, &args);
@@ -798,7 +798,7 @@ impl dynamic::HostSession for WorkerState {
         let mut all = vec![Value::Text(format!("{SESSION}{number}"))];
         all.extend(args);
         // The session lives on that worker only: one send, whatever the law.
-        let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
+        let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
         let presenting = self.on_behalf(Some(&service));
         let (pedigree, _root, _) = self.begin(&function, &all);
         let answer = link
@@ -1202,7 +1202,7 @@ mod tests {
         // Dropping the handle closes the session on its worker.
         let count = "greet.[method]session.count";
         let at = || vec![Value::Text(format!("{SESSION}{number}"))];
-        let deadline = || Instant::now() + crate::mesh::CALL_DEADLINE;
+        let deadline = || link.driver.deadline(crate::mesh::CALL_DEADLINE);
         assert!(
             link.call_any(count, at(), vec![], None, deadline(), None)
                 .await

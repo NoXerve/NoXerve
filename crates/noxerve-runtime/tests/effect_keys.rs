@@ -5,6 +5,9 @@
 //! stops in the middle of a run and starts again; the function runs once
 //! per key all the same, and every copy answers with that run's outcome.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

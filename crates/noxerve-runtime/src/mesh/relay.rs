@@ -330,7 +330,7 @@ pub(crate) struct Relays {
     gates: Mutex<HashMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
     /// When a direct link to a member last failed.
     /// The `via` list last announced, and when.
-    via: Mutex<(String, Option<Instant>)>,
+    via: Mutex<(String, Option<u64>)>,
     session: OnceLock<Arc<RelaySession>>,
     hop_limit: AtomicU8,
     /// Whether this worker changes the bytes it passes on, to test that
@@ -479,16 +479,14 @@ impl Mesh {
         args: Vec<Value>,
         handles: Vec<Handle>,
         presenting: Option<&crate::credentials::Presenting>,
-        deadline: Instant,
+        deadline: Deadline,
         repeat: bool,
         pedigree: Option<&crate::pedigree::Pedigree>,
     ) -> Answer {
         let mut handles = Some(handles);
         let mut tries = 0;
         loop {
-            let link = match tokio::time::timeout_at(deadline.into(), self.member_link(target))
-                .await
-            {
+            let link = match self.driver.within(deadline, self.member_link(target)).await {
                 Ok(link) => link?,
                 Err(_) => return Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
             };
@@ -521,7 +519,7 @@ impl Mesh {
                     if again
                         && f.kind == FailureKind::Unavailable
                         && link.is_closed()
-                        && Instant::now() < deadline => {}
+                        && !self.driver.passed(deadline) => {}
                 other => return other,
             }
         }
@@ -646,21 +644,20 @@ impl Mesh {
         }
         let session = self.relay_session()?;
         let hops = self.relays.hop_limit.load(Ordering::Relaxed);
-        let deadline = Instant::now() + OPEN_TIMEOUT;
+        let deadline = self.driver.deadline(OPEN_TIMEOUT);
         let me = self.key.peer_id();
         // A relay's answer tells more than a relay that cannot be reached.
         let mut last = direct;
         let mut answered = None;
         for relay in self.relay_candidates(to, &[]).into_iter().take(RELAY_TRIES) {
-            let first =
-                match tokio::time::timeout_at(deadline.into(), self.direct_link(relay)).await {
-                    Ok(Ok(link)) => link,
-                    Ok(Err(f)) => {
-                        last = f;
-                        continue;
-                    }
-                    Err(_) => break,
-                };
+            let first = match self.driver.within(deadline, self.direct_link(relay)).await {
+                Ok(Ok(link)) => link,
+                Ok(Err(f)) => {
+                    last = f;
+                    continue;
+                }
+                Err(_) => break,
+            };
             let (key, credit) = match self.open_stream(&first, &peer, &me, hops, deadline).await {
                 Ok(opened) => opened,
                 Err(refusal) => {
@@ -773,7 +770,7 @@ impl Mesh {
         to: &PeerId,
         from: &PeerId,
         hops: u8,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<(Key, usize), Refusal> {
         let stream = self.relays.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         let key = (link.id, stream, true);
@@ -789,11 +786,11 @@ impl Mesh {
             to: to.as_bytes().to_vec(),
             from: from.as_bytes().to_vec(),
             hops,
-            deadline_ms: remaining_ms(deadline),
+            deadline_ms: remaining_ms(&self.driver, deadline),
         });
         let answer = match link.post(&open) {
             Err(f) => Err((RelayRefusal::Unreachable, f.message)),
-            Ok(()) => match tokio::time::timeout_at(deadline.into(), rx).await {
+            Ok(()) => match self.driver.within(deadline, rx).await {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(_)) => Err((RelayRefusal::Unreachable, "the link closed".into())),
                 Err(_) => {
@@ -1134,7 +1131,7 @@ impl Mesh {
             return refuse(RelayRefusal::Busy, why);
         }
         let wait = Duration::from_millis(open.deadline_ms).min(OPEN_TIMEOUT);
-        let deadline = Instant::now() + wait;
+        let deadline = self.driver.deadline(wait);
         let hops = open.hops - 1;
         let mut last = (
             RelayRefusal::Unreachable,
@@ -1143,7 +1140,11 @@ impl Mesh {
         let mut opened = None;
         // A direct link to the end first; then, while the hop limit
         // allows, another relay.
-        match tokio::time::timeout_at(deadline.into(), self.direct_link(to_worker)).await {
+        match self
+            .driver
+            .within(deadline, self.direct_link(to_worker))
+            .await
+        {
             Ok(Ok(next)) if next.peer == to => {
                 match self.open_stream(&next, &to, &from, hops, deadline).await {
                     Ok((next_key, credit)) => opened = Some((next, next_key, credit)),
@@ -1161,8 +1162,7 @@ impl Mesh {
                 .into_iter()
                 .take(RELAY_TRIES)
             {
-                let Ok(Ok(next)) =
-                    tokio::time::timeout_at(deadline.into(), self.direct_link(relay)).await
+                let Ok(Ok(next)) = self.driver.within(deadline, self.direct_link(relay)).await
                 else {
                     continue;
                 };
@@ -1255,10 +1255,12 @@ impl Mesh {
             .join(" ");
         {
             let mut via = self.relays.via.lock().expect("via lock");
-            if via.0 == text || via.1.is_some_and(|t| t.elapsed() < VIA_EVERY) {
+            let now = self.driver.now();
+            let every = crate::machines::pacer::ticks(VIA_EVERY);
+            if via.0 == text || via.1.is_some_and(|t| now - t < every) {
                 return;
             }
-            *via = (text, Some(Instant::now()));
+            *via = (text, Some(now));
         }
         self.publish_meta();
     }
@@ -1716,7 +1718,7 @@ mod tests {
             mesh.balance.lock().unwrap().loads.begin(b.worker.id());
         }
         for _ in 0..3 {
-            let deadline = Instant::now() + CALL_DEADLINE;
+            let deadline = mesh.driver.deadline(CALL_DEADLINE);
             let got = mesh
                 .route_any(
                     "t.whoami".into(),
