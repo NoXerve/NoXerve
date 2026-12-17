@@ -1261,13 +1261,7 @@ impl WorkerBuilder {
             }
         };
         *worker.inner.task.lock().expect("task lock") = Some(task);
-        mesh.start(listeners, member_addr, seeds);
-        tokio::spawn(crate::settle::watch(
-            Arc::downgrade(&mesh),
-            listed,
-            worker.inner.events.clone(),
-            complete,
-        ));
+        mesh.start(listeners, member_addr, seeds, listed, complete);
         Ok(worker)
     }
 }

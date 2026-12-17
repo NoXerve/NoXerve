@@ -1979,10 +1979,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-machine"
+version = "0.1.0-dev"
+
+[[package]]
 name = "noxerve-membership"
 version = "0.1.0-dev"
 dependencies = [
  "ciborium",
+ "noxerve-machine",
  "noxerve-placement",
  "proptest",
  "serde",
@@ -2050,6 +2055,7 @@ version = "0.1.0-dev"
 dependencies = [
  "blake3",
  "ed25519-dalek",
+ "noxerve-machine",
  "noxerve-placement",
  "proptest",
  "serde_json",
@@ -2069,6 +2075,7 @@ dependencies = [
  "fs-set-times",
  "noxerve-credential",
  "noxerve-datatype",
+ "noxerve-machine",
  "noxerve-membership",
  "noxerve-net",
  "noxerve-pkg",

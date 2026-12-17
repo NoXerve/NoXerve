@@ -547,19 +547,18 @@ impl Mesh {
 
     /// The peer ID that membership gives for worker `id`.
     fn member_peer(&self, id: WorkerId) -> Option<PeerId> {
-        let guard = self.membership.lock().expect("membership lock");
-        let member = guard.as_ref()?.member(id)?;
-        let peer: PeerId = member.meta.get(META_PEER)?.parse().ok()?;
+        let peer: PeerId = self
+            .with_membership(|m| m.member(id)?.meta.get(META_PEER).cloned())
+            .flatten()?
+            .parse()
+            .ok()?;
         (worker_id(&peer) == id).then_some(peer)
     }
 
     /// The members that worker `id` lists as holding a direct link to it.
     fn member_via(&self, id: WorkerId) -> Vec<WorkerId> {
-        let guard = self.membership.lock().expect("membership lock");
-        guard
-            .as_ref()
-            .and_then(|m| m.member(id))
-            .and_then(|m| m.meta.get(META_VIA).cloned())
+        self.with_membership(|m| m.member(id)?.meta.get(META_VIA).cloned())
+            .flatten()
             .map(|via| via.split(' ').filter_map(|w| w.parse().ok()).collect())
             .unwrap_or_default()
     }
@@ -606,14 +605,13 @@ impl Mesh {
         if let Some(link) = found {
             return Ok(link);
         }
-        let addr = {
-            let guard = self.membership.lock().expect("membership lock");
-            guard
-                .as_ref()
-                .and_then(|m| m.member(id))
-                .filter(|m| m.status.in_view())
-                .map(|m| m.addr.to_string())
-        };
+        let addr = self
+            .with_membership(|m| {
+                m.member(id)
+                    .filter(|m| m.status.in_view())
+                    .map(|m| m.addr.to_string())
+            })
+            .flatten();
         let addr = addr.ok_or_else(|| {
             Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
         })?;
@@ -1091,10 +1089,7 @@ impl Mesh {
                 "a worker relays only for admitted members of its group".into(),
             );
         }
-        let leaving = {
-            let guard = self.membership.lock().expect("membership lock");
-            guard.as_ref().is_none_or(|m| m.has_left())
-        };
+        let leaving = self.with_membership(|m| m.has_left()).unwrap_or(true);
         if leaving {
             return refuse(
                 RelayRefusal::Unreachable,
