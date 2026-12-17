@@ -241,6 +241,9 @@ fn short_name(interface: &str) -> &str {
 /// The laws.
 const LAWS: [&str; 3] = ["read-only", "idempotent", "once"];
 
+/// How [`check_laws`] marks a `once` function that names an effect key.
+const KEYED: &str = "once, with an effect key";
+
 /// Checks `[laws]` against the exported functions: each has exactly one
 /// known law, every law names an exported function, and an effect key
 /// names a parameter of a `once` function. Returns each function's law by
@@ -283,6 +286,7 @@ fn check_laws(
         };
         match law {
             Some(law) if LAWS.contains(&law) => {
+                let mut keyed = false;
                 if let Some(param) = effect_key {
                     if law != "once" {
                         problems.push(format!(
@@ -292,9 +296,14 @@ fn check_laws(
                         problems.push(format!(
                             "`{key}`: effect-key `{param}` is not one of its parameters"
                         ));
+                    } else {
+                        keyed = true;
                     }
                 }
-                found.insert(key, law.to_string());
+                found.insert(
+                    key,
+                    if keyed { KEYED.to_string() } else { law.to_string() },
+                );
             }
             Some(law) => problems.push(format!(
                 "`{key}`: unknown law `{law}`; expected \"read-only\", \"idempotent\" or \"once\""
@@ -342,6 +351,7 @@ fn functions_module(exported: &[Exported], laws: &BTreeMap<String, String>) -> S
         let law = match laws.get(&f.key()).map(String::as_str) {
             Some("read-only") => "ReadOnly",
             Some("idempotent") => "Idempotent",
+            Some(KEYED) => "Keyed",
             _ => "Once",
         };
         let call_name = format!("{short}.{}", f.name);
@@ -710,8 +720,14 @@ world = "nope"
             echo,
             "\"example:hello/greet@0.1.0#echo\" = { law = \"once\", effect-key = \"text\" }\n",
         );
-        let (_, problems) = check_laws(&exported, Some(&laws(&format!("[laws]\n{keyed}"))));
+        let (found, problems) = check_laws(&exported, Some(&laws(&format!("[laws]\n{keyed}"))));
         assert!(problems.is_empty(), "{problems:?}");
+        // A keyed `once` function's handle may be retried.
+        let module = functions_module(&exported, &found);
+        assert!(
+            module.contains("pub const ECHO: ::noxerve::Function<::noxerve::law::Keyed>"),
+            "{module}"
+        );
     }
 
     #[test]

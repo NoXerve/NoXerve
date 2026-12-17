@@ -1,14 +1,16 @@
 // The allowed forms: deadlines on every call, retries and hedges on
-// repeatable functions, reductions with declared combiners.
+// repeatable functions and on `once` functions with an effect key,
+// reductions with declared combiners.
 use std::time::Duration;
 
 use noxerve::algebra::{Combine, Max, SetUnion, Sum};
-use noxerve::law::{Idempotent, Once, ReadOnly};
+use noxerve::law::{Idempotent, Keyed, Once, ReadOnly};
 use noxerve::{Deadline, Error, Function, Gather, Payload, Value};
 
 const GET: Function<ReadOnly> = noxerve::__private::function("notes.get");
 const PUT: Function<Idempotent> = noxerve::__private::function("notes.put");
 const CHARGE: Function<Once> = noxerve::__private::function("billing.charge");
+const PAY: Function<Keyed> = noxerve::__private::function("billing.pay");
 
 #[derive(Clone, Debug, Default, PartialEq)]
 #[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = means)]
@@ -45,6 +47,11 @@ fn calls(args: fn() -> Payload) -> Result<(), Error> {
         .retry(3)
         .send()?;
     CHARGE.call(1, args()).within(Duration::from_secs(2)).send()?;
+    PAY.call_any(args())
+        .within(Duration::from_secs(2))
+        .retry(3)
+        .hedge_after(Duration::from_millis(200))
+        .send()?;
     let total: Sum<u64> = PUT
         .broadcast(args())
         .within(Duration::from_millis(300))
