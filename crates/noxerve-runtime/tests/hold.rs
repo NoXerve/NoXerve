@@ -601,8 +601,21 @@ async fn a_hold_used_alone_moves_to_three_voters_with_its_holder() {
         let certificate = hold.certificate().unwrap();
         sink.accept(token, &certificate, "after").unwrap();
         // The next epoch is the new voters' to grant, and newer.
+        // A voter that the release has not reached yet keeps the epoch for
+        // the former holder, and may refuse an attempt: the next one goes.
         hold.release().await.unwrap();
-        let later = try_once(&holds[1]).await.unwrap();
+        let mut later = None;
+        for _ in 0..20 {
+            match try_once(&holds[1]).await {
+                Ok(t) => {
+                    later = Some(t);
+                    break;
+                }
+                Err(HoldError::Refused(_)) => {}
+                Err(e) => panic!("the next attempt failed: {e:?}"),
+            }
+        }
+        let later = later.expect("the next epoch is granted");
         assert!(later > token, "{later:?} after {token:?}");
         sink.accept(later, &holds[1].certificate().unwrap(), "next")
             .unwrap();
