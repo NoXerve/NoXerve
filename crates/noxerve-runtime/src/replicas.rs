@@ -187,15 +187,34 @@ pub(crate) struct Replicas {
     /// The keys whose register replica is recovering.
     restoring: Mutex<HashSet<(String, Vec<u8>)>>,
     /// A catch-up in flight: where answers to its listings go, by id.
-    catch_ups: Mutex<HashMap<u64, mpsc::UnboundedSender<KeysAnswer>>>,
+    catch_ups: Mutex<HashMap<u64, mpsc::UnboundedSender<Listing>>>,
+    /// Per hold, the voter sets the workers named as this worker caught
+    /// up, by worker.
+    hold_pins: Mutex<BTreeMap<String, Vec<NamedSet>>>,
     /// The watches this worker serves and runs.
     pub(crate) watches: Watches,
 }
 
-/// An answer to a catch-up's listing: who answered, for which object, the
-/// keys it holds a pin for with their sets, and whether the list is
-/// complete.
-type KeysAnswer = (WorkerId, String, Vec<(Vec<u8>, Vec<WorkerId>)>, bool);
+/// A set of workers, and the worker that named it.
+type NamedSet = (WorkerId, Vec<WorkerId>);
+
+/// An answer to a catch-up's listing.
+enum Listing {
+    /// For the register object named: who answered, the keys it holds a
+    /// pin for with their sets, and whether the list is complete.
+    Register(WorkerId, String, Vec<(Vec<u8>, Vec<WorkerId>)>, bool),
+    /// For the hold named: who answered, and the voter set it uses, empty
+    /// if none.
+    Hold(WorkerId, String, Vec<WorkerId>),
+}
+
+/// An object whose pins a catch-up lists: a register object or a hold, by
+/// name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pinned {
+    Register(String),
+    Hold(String),
+}
 
 /// A register operation, as the runtime library runs it.
 #[derive(Clone)]
@@ -308,6 +327,7 @@ impl Replicas {
             turns: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
             catch_ups: Mutex::new(HashMap::new()),
+            hold_pins: Mutex::new(BTreeMap::new()),
             watches: Watches::default(),
         }
     }
@@ -446,6 +466,25 @@ impl Replicas {
         Ok(())
     }
 
+    /// Takes worker `from`'s answer to the catch-up `id`'s question about
+    /// the hold `name`: the voter set it uses, empty if none.
+    pub(crate) fn hold_listed(&self, id: u64, from: WorkerId, name: &str, voters: Vec<WorkerId>) {
+        if let Some(tx) = self.catch_ups.lock().expect("catch-ups lock").get(&id) {
+            let _ = tx.send(Listing::Hold(from, name.to_string(), voters));
+        }
+    }
+
+    /// The voter sets of the hold `name` that workers named as this worker
+    /// caught up, with the worker that named each.
+    pub(crate) fn hold_pins(&self, name: &str) -> Vec<NamedSet> {
+        self.hold_pins
+            .lock()
+            .expect("hold pins lock")
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Whether this worker lost its state and has not caught up yet.
     pub(crate) fn is_amnesic(&self) -> bool {
         self.amnesia.load(Ordering::Relaxed)
@@ -459,7 +498,10 @@ impl Replicas {
 
     /// Catches up after a start without state: asks every other worker of
     /// the universe, for each register object, which keys it holds a pin
-    /// for and to which set, until each has answered with a complete list.
+    /// for and to which set, until each has answered with a complete list,
+    /// and for each hold, which voter set it uses, until each has answered.
+    /// The holds take the sets named ([`Replicas::hold_pins`]) and choose
+    /// none of their own before the catch-up ends.
     /// For each key listed, the widest set named is the key's newest:
     ///
     /// * if it holds this worker, and this worker lost its state, the
@@ -484,11 +526,12 @@ impl Replicas {
         let mesh = mesh.clone();
         tokio::spawn(async move {
             let this = &mesh.state;
-            let names: Vec<String> = this
+            let objects: Vec<Pinned> = this
                 .kinds
                 .iter()
                 .filter(|(_, k)| **k == StateKind::Register)
-                .map(|(n, _)| n.clone())
+                .map(|(n, _)| Pinned::Register(n.clone()))
+                .chain(mesh.holds.keys().map(|n| Pinned::Hold(n.clone())))
                 .collect();
             let others: Vec<WorkerId> = this
                 .universe
@@ -498,9 +541,9 @@ impl Replicas {
                 .copied()
                 .filter(|&w| w != this.me)
                 .collect();
-            let mut pending: BTreeSet<(String, WorkerId)> = names
+            let mut pending: BTreeSet<(Pinned, WorkerId)> = objects
                 .iter()
-                .flat_map(|n| others.iter().map(move |&w| (n.clone(), w)))
+                .flat_map(|o| others.iter().map(move |&w| (o.clone(), w)))
                 .collect();
             let mut listed: BTreeMap<RegisterKey, Vec<WorkerId>> = BTreeMap::new();
             let id = this.next.fetch_add(1, Ordering::Relaxed);
@@ -510,31 +553,57 @@ impl Replicas {
                 .expect("catch-ups lock")
                 .insert(id, tx);
             while !pending.is_empty() {
-                for (name, to) in &pending {
-                    mesh.send_state(
-                        *to,
-                        StateFrame {
-                            name: name.clone(),
-                            message: StateMessage::RegisterKeys { id },
-                        },
-                    );
+                for (object, to) in &pending {
+                    match object {
+                        Pinned::Register(name) => mesh.send_state(
+                            *to,
+                            StateFrame {
+                                name: name.clone(),
+                                message: StateMessage::RegisterKeys { id },
+                            },
+                        ),
+                        Pinned::Hold(name) => mesh.send_hold(
+                            *to,
+                            wire::HoldFrame {
+                                name: name.clone(),
+                                key: None,
+                                message: wire::HoldMessage::PinQuery { id },
+                            },
+                        ),
+                    }
                 }
                 let tick = tokio::time::sleep(RESEND);
                 tokio::pin!(tick);
                 loop {
                     tokio::select! {
                         _ = &mut tick => break,
-                        answer = rx.recv() => {
-                            let Some((from, name, pins, complete)) = answer else { return };
-                            if complete && pending.remove(&(name.clone(), from)) {
-                                for (key, set) in pins {
-                                    let widest = listed.entry((name.clone(), key)).or_default();
-                                    if set.len() > widest.len() {
-                                        *widest = set;
+                        answer = rx.recv() => match answer {
+                            None => return,
+                            Some(Listing::Register(from, name, pins, complete)) => {
+                                let object = (Pinned::Register(name.clone()), from);
+                                if complete && pending.remove(&object) {
+                                    for (key, set) in pins {
+                                        let widest =
+                                            listed.entry((name.clone(), key)).or_default();
+                                        if set.len() > widest.len() {
+                                            *widest = set;
+                                        }
                                     }
                                 }
                             }
-                        }
+                            Some(Listing::Hold(from, name, voters)) => {
+                                if pending.remove(&(Pinned::Hold(name.clone()), from))
+                                    && !voters.is_empty()
+                                {
+                                    this.hold_pins
+                                        .lock()
+                                        .expect("hold pins lock")
+                                        .entry(name)
+                                        .or_default()
+                                        .push((from, voters));
+                                }
+                            }
+                        },
                     }
                 }
             }
@@ -620,6 +689,14 @@ impl Replicas {
                     return;
                 }
             }
+            // Each hold's voter takes the set the workers named before it
+            // answers.
+            for (name, hold) in &mesh.holds {
+                if !hold.learned(&mesh).await {
+                    mesh.fault(format!("hold {name}: cannot store the voter set"));
+                    return;
+                }
+            }
             if let Some(root) = this.dir.get() {
                 let _ = std::fs::remove_file(root.join(LOST));
                 let _ = std::fs::remove_file(root.join(CATCHING_UP));
@@ -677,7 +754,7 @@ impl Replicas {
     }
 
     /// Adds `workers` to the universe, and stores it if it grew.
-    fn learn(&self, mesh: &Mesh, workers: &[WorkerId]) {
+    pub(crate) fn learn(&self, mesh: &Mesh, workers: &[WorkerId]) {
         let known = {
             let mut universe = self.universe.lock().expect("universe lock");
             let before = universe.len();
@@ -692,6 +769,27 @@ impl Replicas {
         {
             mesh.fault(format!("cannot store the workers seen: {e}"));
         }
+    }
+
+    /// The workers a first pin is placed among: the universe, with the
+    /// view's members and `with`, the members of a set a request names.
+    ///
+    /// One rule pins every replicated object's set, a register key's
+    /// replicas as a hold's voters, and this is its one place:
+    ///
+    /// 1. A first set is placed over this base, which only grows, so a
+    ///    set chosen later over a larger base adds only workers that came
+    ///    since, and those learned the pin as they caught up.
+    /// 2. A member with no pin accepts only the set that placement over its
+    ///    own base gives.
+    /// 3. A worker that starts without state learns every pin from every
+    ///    worker of its universe before it answers or chooses
+    ///    ([`Replicas::catch_up`]), and a worker that answers that listing
+    ///    adds the asker to its universe first.
+    pub(crate) fn pin_base(&self, mesh: &Mesh, with: &[WorkerId]) -> BTreeSet<WorkerId> {
+        self.learn(mesh, mesh.view().members());
+        let universe = self.universe.lock().expect("universe lock");
+        universe.iter().chain(with).copied().collect()
     }
 
     /// The replica set of register `key` of `name` for this worker's
@@ -715,10 +813,7 @@ impl Replicas {
     /// among the universe and `with`, sorted, with
     /// `k = min([workers] replicas, those workers)`.
     fn agreed_set(&self, mesh: &Mesh, name: &str, key: &[u8], with: &[WorkerId]) -> Vec<WorkerId> {
-        let members: BTreeSet<WorkerId> = {
-            let universe = self.universe.lock().expect("universe lock");
-            universe.iter().chain(with).copied().collect()
-        };
+        let members = self.pin_base(mesh, with);
         let k = mesh.declared_replicas().min(members.len()).max(1);
         let domain = format!("{}/state/{name}", mesh.service());
         let mut set = mesh.place_among(members, domain.as_bytes(), key, k);
@@ -1808,7 +1903,7 @@ impl Replicas {
             StateMessage::RegisterKeysAnswer { id, pins, complete } => {
                 if let Some(tx) = self.catch_ups.lock().expect("catch-ups lock").get(&id) {
                     let pins = pins.into_iter().map(|p| (p.key, p.set)).collect();
-                    let _ = tx.send((link.worker, name, pins, complete));
+                    let _ = tx.send(Listing::Register(link.worker, name, pins, complete));
                 }
             }
             StateMessage::RegisterReply { reply, .. } => {

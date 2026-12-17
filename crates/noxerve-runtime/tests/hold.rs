@@ -481,6 +481,45 @@ async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
     }
 }
 
+/// A worker that starts alone with an assigned hold holds it with a voter
+/// set of itself. Workers that join it afterwards, two at once, with rounds
+/// so fast that a count of rounds would long have run out before their view
+/// settled, learn that set as they catch up and never choose one of their
+/// own: every worker uses the first worker's set.
+#[tokio::test(flavor = "multi_thread")]
+async fn joiners_use_the_voter_set_pinned_before_they_joined() {
+    let opts = options()
+        .assign(Assign::Runtime)
+        .pace(Duration::from_millis(1));
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let first = worker(dir.path(), 0, None, &opts, true).await;
+        let hold = first.hold(HOLD).unwrap();
+        // Holding it, its voter has pinned the set of itself alone.
+        until("the first worker holds the hold", || hold.held().is_some()).await;
+        assert_eq!(hold.voters(), Some(vec![first.id()]));
+        let at = first.addrs()[0].clone();
+        let (b, c) = tokio::join!(
+            worker(dir.path(), 1, Some(&at), &opts, true),
+            worker(dir.path(), 2, Some(&at), &opts, true),
+        );
+        let joined = [b, c];
+        for w in &joined {
+            let h = w.hold(HOLD).unwrap();
+            until("a joiner knows the voters", || h.voters().is_some()).await;
+            assert_eq!(
+                h.voters(),
+                Some(vec![first.id()]),
+                "a joiner chose its own voters"
+            );
+        }
+        for w in joined {
+            w.shutdown().await;
+        }
+        first.shutdown().await;
+    }
+}
+
 /// A machine hold has one instance per node: workers on two nodes hold
 /// their node's hold at once, each voted on by the workers of its node
 /// alone, and each certificate names its node's instance.

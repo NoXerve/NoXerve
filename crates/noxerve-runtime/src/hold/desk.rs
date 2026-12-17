@@ -93,6 +93,9 @@ pub(crate) enum Decision {
     },
     /// The request named a voter set other than the pinned one.
     Voters(Vec<WorkerId>),
+    /// The voter is not pinned, and the request named a set other than the
+    /// one placement over its base gives: no answer.
+    Disagree,
     /// The state could not be stored: nothing changed, nothing is sent.
     Failed(std::io::Error),
 }
@@ -157,15 +160,45 @@ impl Desk {
         self.lock().voter.lifetime(member, incarnation);
     }
 
+    /// Pins the voter, if it is not pinned yet, to `set`, which other
+    /// workers named as this one caught up: a voter set chosen before this
+    /// worker joined, or that it lost. Returns whether the pin is stored.
+    pub(crate) async fn pin(&self, set: Vec<WorkerId>) -> bool {
+        let Some(store) = &self.store else {
+            return true;
+        };
+        let _turn = self.turn.lock().await;
+        let durable = {
+            let st = self.lock();
+            if st.pinned.is_some() {
+                return true;
+            }
+            st.voter.durable()
+        };
+        let bytes = wire::to_cbor(&Stored::new(self.me, durable, Some(set.clone())));
+        let store = store.clone();
+        match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
+            Ok(Ok(())) => {
+                self.lock().pinned = Some(set);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Decides on `request` from `from`, which names `voters`; stores the
-    /// change, if any, before it returns the answer.
+    /// change, if any, before it returns the answer. `agreed` is the set
+    /// placement over this worker's base gives, which a voter not pinned
+    /// yet requires; `None` while this worker catches up, when the voter
+    /// answers `recovering`.
     pub(crate) async fn vote(
         &self,
         from: WorkerId,
         voters: &[WorkerId],
         request: &HoldRequest,
+        agreed: Option<&[WorkerId]>,
     ) -> Decision {
-        let Some(store) = &self.store else {
+        let (Some(store), Some(agreed)) = (&self.store, agreed) else {
             return Decision::Reply {
                 reply: recovering(request),
                 pinned: None,
@@ -174,10 +207,13 @@ impl Desk {
         let _turn = self.turn.lock().await;
         let (vote, pin, pinned) = {
             let st = self.lock();
-            if let Some(p) = &st.pinned
-                && p.as_slice() != voters
-            {
-                return Decision::Voters(p.clone());
+            match &st.pinned {
+                Some(p) if p.as_slice() != voters => return Decision::Voters(p.clone()),
+                // A set placement does not give: the voter votes for none
+                // but the one it gives, and names none, since a set it
+                // computes is no pin.
+                None if agreed != voters => return Decision::Disagree,
+                _ => {}
             }
             let vote = st.voter.vote(from, request);
             let pin = (vote.store.is_some() && st.pinned.is_none()).then(|| voters.to_vec());
@@ -264,14 +300,14 @@ mod tests {
         let (store, _entered, _go) = hook(true);
         let desk = Desk::new(7, Some(store.clone()), None);
         for _ in 0..2 {
-            let d = desk.vote(10, &[7], &grant(1, 1)).await;
+            let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
             assert!(matches!(d, Decision::Failed(_)), "{d:?}");
             assert_eq!(desk.durable(), VoterDurable::default());
             assert_eq!(desk.pinned(), None);
         }
         // Another candidate is not refused for a grant that was never
         // stored.
-        let d = desk.vote(20, &[7], &grant(1, 1)).await;
+        let d = desk.vote(20, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(matches!(d, Decision::Failed(_)));
     }
 
@@ -281,7 +317,7 @@ mod tests {
         let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
         let first = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(10, &[7], &grant(1, 1)).await }
+            async move { desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await }
         });
         // The write is under way, on another thread.
         while entered.try_recv().is_err() {
@@ -294,7 +330,7 @@ mod tests {
         // A rival's request waits for its turn.
         let second = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(20, &[7], &grant(1, 1)).await }
+            async move { desk.vote(20, &[7], &grant(1, 1), Some(&[7])).await }
         });
         for _ in 0..100 {
             tokio::task::yield_now().await;
@@ -327,7 +363,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_voter_without_storage_answers_recovering() {
         let desk = Desk::new(7, None, None);
-        let Decision::Reply { reply, pinned } = desk.vote(10, &[7], &grant(1, 1)).await else {
+        let Decision::Reply { reply, pinned } = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await
+        else {
             panic!()
         };
         assert_eq!(pinned, None);
@@ -347,8 +384,70 @@ mod tests {
             Some(hook(false).0),
             Some((VoterDurable::default(), Some(vec![5, 7, 9]))),
         );
-        let d = desk.vote(10, &[7], &grant(1, 1)).await;
+        let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
+    }
+
+    /// A store that writes at once.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<Vec<u8>>>);
+
+    impl VoterStore for Kept {
+        fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_voter_answers_recovering_while_its_worker_catches_up() {
+        let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
+        let Decision::Reply { reply, pinned } = desk.vote(10, &[7], &grant(1, 1), None).await
+        else {
+            panic!()
+        };
+        assert_eq!(pinned, None);
+        assert!(matches!(
+            reply,
+            HoldReply::Refused {
+                refusal: Refusal::Recovering,
+                ..
+            }
+        ));
+        assert_eq!(desk.durable(), VoterDurable::default());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unpinned_voter_votes_only_for_the_set_placement_gives() {
+        let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
+        let agreed = [5, 7, 9];
+        let d = desk.vote(10, &[7], &grant(1, 1), Some(&agreed)).await;
+        assert!(matches!(d, Decision::Disagree), "{d:?}");
+        assert_eq!(desk.pinned(), None);
+        let d = desk.vote(10, &agreed, &grant(1, 1), Some(&agreed)).await;
+        assert!(
+            matches!(&d, Decision::Reply { pinned: Some(p), .. } if *p == agreed),
+            "{d:?}"
+        );
+        assert_eq!(desk.pinned(), Some(agreed.to_vec()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_voter_pinned_as_its_worker_caught_up_names_that_set() {
+        let store = Arc::new(Kept::default());
+        let desk = Desk::new(7, Some(store.clone()), None);
+        assert!(desk.pin(vec![1]).await);
+        let stored: Stored = wire::from_cbor(&store.0.lock().unwrap()[0]).unwrap();
+        assert_eq!(stored.voters, Some(vec![1]));
+        // A voter set the worker learned is a pin: placement no longer
+        // counts, and a later pin changes nothing.
+        let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
+        assert!(
+            matches!(&d, Decision::Voters(set) if *set == vec![1]),
+            "{d:?}"
+        );
+        assert!(desk.pin(vec![7]).await);
+        assert_eq!(desk.pinned(), Some(vec![1]));
     }
 
     /// A record that keeps only the newest token, the holder and the

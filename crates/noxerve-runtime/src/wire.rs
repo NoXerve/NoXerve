@@ -944,6 +944,20 @@ pub enum HoldMessage {
     /// To every member: two votes by one voter for one epoch and two
     /// holders, which prove that the voter lied.
     Proof(HoldProof),
+    /// From a worker that starts without state and catches up: "which
+    /// voter set do you use?"
+    PinQuery {
+        /// Matches the answer.
+        id: u64,
+    },
+    /// The answer to [`HoldMessage::PinQuery`].
+    PinAnswer {
+        /// The query's id.
+        id: u64,
+        /// The voter set the sender's voter is pinned to, or else the one
+        /// its candidate uses, sorted; empty if it knows none.
+        voters: Vec<WorkerId>,
+    },
 }
 
 /// A holder's lifetime: its worker and incarnation.
