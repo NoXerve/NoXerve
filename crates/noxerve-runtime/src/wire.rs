@@ -195,13 +195,11 @@ pub enum RefusedReason {
     /// The receiver's admission decision refused the credential or detail,
     /// or the sender runs another service or package.
     Denied,
-    /// A change for the same worker is already in progress: another live
-    /// process holds the same worker id.
-    Collision,
     /// The receiver cannot tell the group: it is not in a group yet, or it
     /// has left.
     NotAnnounced,
-    /// Any other reason.
+    /// Any other reason, and any reason this version does not know.
+    #[serde(other)]
     Unknown,
 }
 
@@ -209,7 +207,6 @@ impl std::fmt::Display for RefusedReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             RefusedReason::Denied => "denied",
-            RefusedReason::Collision => "collision",
             RefusedReason::NotAnnounced => "not announced",
             RefusedReason::Unknown => "unknown",
         })
@@ -1463,6 +1460,29 @@ mod tests {
 
     fn round_trip(frame: Frame) {
         assert_eq!(decode(&encode(&frame).unwrap()).unwrap(), frame);
+    }
+
+    /// A refusal reason this version does not know reads as `unknown`.
+    #[test]
+    fn unknown_refusal_reasons_read_as_unknown() {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(
+            &BTreeMap::from([(
+                "refused",
+                BTreeMap::from([
+                    ("id", ciborium::Value::Integer(4.into())),
+                    ("reason", ciborium::Value::Text("collision".into())),
+                    ("message", ciborium::Value::Text("old".into())),
+                ]),
+            )]),
+            &mut bytes,
+        )
+        .unwrap();
+        let Frame::Refused(refused) = decode(&bytes).unwrap() else {
+            panic!("not a refusal");
+        };
+        assert_eq!(refused.reason, RefusedReason::Unknown);
+        assert_eq!(refused.id, 4);
     }
 
     #[test]

@@ -73,6 +73,7 @@ async fn a_split_by_view_admits_too_much_in_a_partition() {
     // ways; worker 3, cut off, declares nobody dead and keeps its quarter.
     c.net.partition(&[&[0, 1, 2], &[3]]);
     c.until_views(&[0, 1, 2]).await;
+    c.until_degraded(3).await;
     let mut total = 0;
     for i in 0..4 {
         let split = SplitLimiter::new(c.worker(i), LIMIT);

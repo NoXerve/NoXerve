@@ -124,6 +124,7 @@ Every worker runs one state machine. Workers are identified by their `WorkerId` 
 - **Join and leave.** A newcomer joins through any worker it can reach, trying the addresses it was given in turn: the next one after a round without an answer, or at once when the link to one fails. That worker adds it, starts the rumor and sends back its full list. A worker that leaves tells three workers directly and the news spreads as a rumor; it is recorded as **left**, not dead.
 - **Tombstones.** Records of dead and left workers are kept until the worker has observed 240 fresh heartbeats since, so that stale gossip cannot bring them back.
 - **Degraded.** A worker that has heard no fresh heartbeat for 5 rounds, while others are in its view, is **degraded**: it is the one cut off, and says so (`is_degraded()`). It accuses nobody meanwhile, since its probes end inconclusive.
+- **Merge after a partition.** A worker keeps each worker that was in its view and was declared dead as **lost**, for 3,600 of its own rounds. About five workers of each view, chosen per lost worker by a fixed hash, try it again every 10 rounds, at most one attempt per round: a ping that carries the dead verdict and the sender's own record. A lost worker that is alive refutes the verdict in its ack and is back; a ping from a worker held dead is answered with that verdict, so the sender refutes it too; and an ack that brings a worker back starts a full-list exchange. In a full list, a dead record about a worker held alive counts as a suspicion by the list's sender, so that the live workers of the other side refute it, while a worker that is truly gone is declared dead by the usual verdict. Every step counts the worker's own rounds; when the partition heals, the next attempts get through, and the views merge.
 - **Small groups.** With nobody but the target to compare with (a group of two), a worker falls back to its own rounds: a target that missed three direct probes in a row is suspected, and the suspicion counts the worker's own rounds as progress.
 - **Unreachable pairs.** Indirect probes already let a worker that cannot reach another directly keep it alive: helpers ping it and forward the ack. The runtime library goes one step further for everything else: messages, calls and state for a worker it cannot link to travel over a relayed link, through workers that the unreachable memberships in its metadata as holding a direct link to it (section 2, relays). The list only orders candidate relays; it grants nothing.
 - **Views.** `view()` returns a `View` of every worker that is alive or suspected (a suspicion is not a verdict, and dropping suspects would move placement on every lost packet). Its epoch is local: it increases by one whenever this worker's set of workers changes. `digest()` compares views across workers.
@@ -147,6 +148,25 @@ sequenceDiagram
     O->>B: pings out of turn, carrying the suspicion
     B->>O: ack, carrying: B alive (incarnation 5)
     Note over O: the higher incarnation ends the suspicion
+```
+
+Two sides merge after a partition heals:
+
+```mermaid
+sequenceDiagram
+    participant A as Worker A (side 1)
+    participant B as Worker B (side 2)
+    participant O as Other workers of side 2
+    Note over A,B: apart long enough: each side declared the other dead
+    Note over A: B is lost; A is one of the workers that try it
+    A->>B: ping, carrying: B dead (incarnation 3), A alive
+    B-->>A: ack, carrying: B alive (incarnation 4), A dead
+    Note over A: B is back in A's view; A refutes with a higher incarnation
+    A->>B: full list, asking for B's
+    B-->>A: full list
+    Note over A,B: dead records about workers held alive count as suspicions, and are refuted
+    B->>O: gossip: A and side 1 alive at higher incarnations
+    Note over A,O: one view again; every worker recomputes placement locally
 ```
 
 A newcomer joins through any worker:
@@ -241,6 +261,10 @@ sequenceDiagram
 | a worker leaves | every worker records it as left within 2.9 to 3.3 rounds; no death verdict |
 | a worker is paused for 20 rounds | it accuses nobody; the others suspect it, and it refutes |
 | a worker is cut off for 40 rounds | it declares nobody dead and marks itself degraded; back in every view within 13 to 20 rounds of reconnecting |
+| two halves of 50 workers are kept apart until each has declared the other dead, then the partition heals | each side drops the other after 26.5 to 33.5 rounds; one view again 7.3 to 9.5 rounds after the heal (bound: 10 + 20 × max(1, log10 n) = 44) |
+| one worker is cut off until the others declare it dead, then reconnected | dropped after 11 to 12 rounds; back in one view 3.6 to 9.7 rounds after |
+| 20 workers in two halves stay apart for 400 rounds, longer than records of dead workers are kept | one view again 4.3 to 5.2 rounds after the heal |
+| three sides, one of them a single worker, kept apart until each drops the others | one view again 6.1 to 9.8 rounds after the heal |
 | 30 workers, one in ten running its rounds 2, 4 or 8 times slower than the others and taking 25 ms per message, at 5% loss, for 300 rounds | none of the slow workers declared dead; 0 to 2 wrong suspicions of them |
 | message load with 10, 50 and 150 workers | 2.0 to 2.1 messages sent per worker per round at every size |
 
@@ -252,9 +276,20 @@ sequenceDiagram
 | a crash: dropped by every worker after | 17.7 rounds | 22.2 rounds | the stated bound: 28 and 35 |
 | a worker leaves: dropped by every worker after | 5.5 rounds | 6.4 rounds | `2 + 4 × ceil(log10 n)`: 14 and 18 |
 | workers wrongly declared dead at 10% loss, 60 rounds | 0 | 0 | 0 |
-| wrong suspicions at 10% loss, all refuted, per worker per round | 0.0052 | 0.0056 | – |
-| messages per worker per round, steady / at 10% loss | 2.05 / 3.91 | 2.01 / 3.94 | 3 / 5 |
+| wrong suspicions at 10% loss, all refuted, per worker per round | 0.0057 | 0.0056 | – |
+| messages per worker per round, steady / at 10% loss | 2.05 / 3.93 | 2.01 / 3.94 | 3 / 5 |
 | bytes per worker per round, right after the joins | 4,724 | 4,788 | – |
+
+The `partition` scenario of `noxerve-sim` splits the workers into halves by worker id, keeps them apart until each half has dropped the other and 30 rounds more, and heals; then it cuts off one worker alone the same way. With seed 1:
+
+| Metric | 50 workers | 1,000 workers | Limit |
+|---|---|---|---|
+| halves drop each other after | 24.0 rounds | 86.5 rounds | – |
+| messages per worker per round while apart | 2.38 | 2.46 | 3 |
+| workers declared dead by their own half | 0 | 0 | 0 |
+| one view again after the heal | 10.4 rounds | 26.2 rounds | `10 + 20 × max(1, log10 n)`: 44 and 70 |
+| one worker alone: dropped by the others after | 12.0 rounds | 20.5 rounds | – |
+| one worker alone: back in one view after the heal | 6.0 rounds | 26.0 rounds | 44 and 70 |
 
 **Results on heterogeneous nodes and networks.** These tests run each scenario over four seeds, for 300 rounds, once with the defaults ("on") and once with `Config::uniform()` ("off"). A slow worker takes 5 to 10 times as long as the others to handle each message, and stalls for 0.5 to 2.5 s about every 10 s. Half of its stalls pause the whole process; the others stop only its message handling, so its rounds keep coming while answers wait. The three clusters have 1 ms of latency inside a cluster and 80 to 150 ms between clusters. Counts are for the whole run, over all workers.
 
@@ -291,8 +326,8 @@ Slow workers are still suspected while they stall, and refute afterwards. That i
 | messages per worker per round | 3.13 | 3.13 | 3.10 | 3.12 | 4 |
 | messages between clusters | 21% | 67% | 21% | 67% | 30%: the share of probes sent to other clusters, 25%, + 5% |
 | a crash: dropped inside its cluster, and in the other clusters, after | 18.9, 18.6 | 18.2, 19.2 | 22.0, 22.7 | 21.1, 20.5 | the stated bounds: 28 and 32 at 1,000; 34 and 38 at 2,000 |
-| a whole cluster fails: each of its workers declared dead after | 46.0 | 24.1 | 57.7 | 31.5 | 71 at 1,000; 80 at 2,000 |
-| a whole cluster fails: all of it dropped by everyone after | 52.5 | 45.5 | 76 | 62 | 83 at 1,000; 96 at 2,000 |
+| a whole cluster fails: each of its workers declared dead after | 42.1 | 26.3 | 51.9 | 29.4 | 71 at 1,000; 80 at 2,000 |
+| a whole cluster fails: all of it dropped by everyone after | 55 | 49.5 | 73.5 | 57 | 83 at 1,000; 96 at 2,000 |
 
 When hundreds of workers fail at once, spreading their verdicts to everyone takes longer than detecting them. It is limited by the gossip budget of 16 updates per message and by the full-list repairs, with or without cluster awareness. `noxerve-sim` therefore holds the last row to the bound for one cluster plus the spread of a verdict, `4 × ceil(log10 n)` rounds. The heterogeneous scenario simulates the cluster twice; `--skip-heterogeneous` leaves it out.
 
@@ -308,9 +343,9 @@ Each scenario starts from a converged cluster (1 to 10 ms one way, 0.2 ms to han
 
 | Scenario | Workers | Wrong suspicions of healthy workers, per worker per round | Healthy workers declared dead | Impaired workers declared dead | Messages per worker per round | Crash: first suspected | Crash: first declared dead | Crash: dropped by every healthy worker | Dissemination: first verdict to every healthy worker |
 |---|---|---|---|---|---|---|---|---|---|
-| starved observers | 1,000 | 0 | 0 | 11 of 93 | 2.57 | 2.5 | 13.9 | 28.7 | 14.8 |
+| starved observers | 1,000 | 0 | 0 | 11 of 93 | 2.57 | 2.5 | 13.9 | 28.8 | 14.9 |
 | | 5,000 | 0 | 0 | 151 of 510 | 2.51 | 5.1 | 19.9 | 74.2 | 54.3 |
-| lossy and flapping links | 1,000 | 0 | 0 | 1 of 20 | 2.23 | 3.3 | 14.9 | 19.2 | 4.3 |
+| lossy and flapping links | 1,000 | 0 | 0 | 1 of 20 | 2.23 | 3.3 | 14.9 | 20.0 | 5.1 |
 | | 5,000 | 0 | 0 | 56 of 100 | 2.31 | 2.4 | 16.8 | 44.6 | 27.8 |
 | slowed ×10 | 1,000 | 0 | 0 | – | 2.02 | 3.3 | 14.6 | 18.9 | 4.3 |
 | | 5,000 | 0 | 0 | – | 2.00 | 2.9 | 17.0 | 23.1 | 6.1 |
