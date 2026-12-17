@@ -12,6 +12,7 @@
 
 use noxerve_membership::{Config, Membership, Message, Meta, Status, Update};
 use noxerve_placement::WorkerId;
+use noxerve_placement::draw::{DrawKey, NodeDraws};
 use proptest::prelude::*;
 
 const ME: WorkerId = 1;
@@ -38,7 +39,7 @@ fn member() -> Membership {
         "quic://10.0.0.1:43100",
         Meta::new(),
         Config::default(),
-        7,
+        NodeDraws::new(DrawKey::derive(b"laws"), ME, 1),
     )
 }
 

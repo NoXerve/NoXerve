@@ -14,6 +14,7 @@
 
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
+use noxerve_placement::draw::{DrawKey, NodeDraws};
 use noxerve_placement::fanout::relay::{Message, Output, Payload, Relay, RelayConfig};
 use noxerve_placement::fanout::{FanoutPlan, FanoutTree};
 use noxerve_placement::{View, WorkerId};
@@ -344,7 +345,10 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
         queue: BinaryHeap::new(),
         relays: members
             .iter()
-            .map(|&w| Relay::new(w, plan.clone(), config.clone(), seed ^ w.wrapping_mul(31)))
+            .map(|&w| {
+                let key = DrawKey::derive(&seed.to_be_bytes());
+                Relay::new(w, plan.clone(), config.clone(), NodeDraws::new(key, w, 1))
+            })
             .collect(),
         alive: vec![true; n],
         uplink_free: vec![0; n],

@@ -107,6 +107,10 @@ pub struct Options {
     pub any: bool,
     /// How long to wait for the result.
     pub deadline: Duration,
+    /// The call's request id: give the same one when sending the same
+    /// call again, so that the worker's routing repeats its choices for
+    /// it. Without one, the worker gives the call an id of its own.
+    pub request: Option<[u8; 16]>,
 }
 
 impl Default for Options {
@@ -116,6 +120,7 @@ impl Default for Options {
             idempotent: false,
             any: false,
             deadline: crate::mesh::CALL_DEADLINE,
+            request: None,
         }
     }
 }
@@ -275,6 +280,9 @@ impl Client {
             credential: self.credential.clone().filter(|_| !self.credential_sent),
             credential_ref: self.credential.as_ref().map(|_| CREDENTIAL_NUMBER),
             caller_peer: None,
+            request: options.request.map(|r| r.to_vec()),
+            root: None,
+            mark: None,
         });
         self.credential_sent = self.credential.is_some();
         self.request(id, &frame, options.deadline).await

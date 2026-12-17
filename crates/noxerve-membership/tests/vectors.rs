@@ -8,6 +8,7 @@
 //! cargo test -p noxerve-membership --test vectors -- --ignored generate_vectors
 //! ```
 
+use noxerve_placement::draw::{DrawKey, NodeDraws};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -198,7 +199,13 @@ struct Outcome {
 }
 
 fn run(case: &Case) -> Outcome {
-    let mut m = Membership::new(ME, addr(ME), Meta::new(), Config::default(), 1);
+    let mut m = Membership::new(
+        ME,
+        addr(ME),
+        Meta::new(),
+        Config::default(),
+        NodeDraws::new(DrawKey::derive(b"vectors"), ME, 1),
+    );
     m.join([]);
     let all = case
         .members

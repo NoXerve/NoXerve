@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use noxerve_datatype::Value;
-use noxerve_net::{Connection, Link, LinkAddr, LinkError, Listener, PeerId, PeerKey, QuicLink};
+use noxerve_net::{
+    Connection, Link, LinkAddr, LinkError, Listener, PeerId, PeerKey, QuicLink, create_private_dir,
+};
 use noxerve_placement::WorkerId;
 use tokio::sync::oneshot;
 
@@ -117,6 +119,9 @@ pub fn worker_home(
             let key = PeerKey::generate()?;
             let id = worker_id(&key.peer_id());
             let dir = service_dir.join(id.to_string());
+            // Private to this account before the key is written into it: on
+            // Unix mode 0700, on Windows an access list for this account
+            // alone, which the key and the worker's spaces inherit.
             create_private_dir(&dir)?;
             key.save(dir.join(PEER_KEY))?;
             Ok(WorkerHome { id, dir, key })
@@ -198,6 +203,9 @@ pub(crate) enum Job {
         local: Option<noxerve_net::LocalPeer>,
         /// Who made the call, as its credential says.
         caller: Option<std::sync::Arc<crate::credentials::Caller>>,
+        /// Its request id, root and mark: the calls it makes are its
+        /// children.
+        pedigree: Option<crate::pedigree::Pedigree>,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },
@@ -219,16 +227,11 @@ pub(crate) enum Job {
     Closed(u64),
 }
 
-/// Creates `dir` and its parents; on Unix, `dir` itself is readable by
-/// this account only.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+/// A number no earlier call in this process gave: with the process id,
+/// it names a temporary file apart from every other.
+pub(crate) fn next_temp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

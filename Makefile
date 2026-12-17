@@ -6,8 +6,11 @@ DIST        := dist
 # Where cargo puts the example's build: its own target directory, unless
 # CARGO_TARGET_DIR points elsewhere.
 HELLO_WASM  := $(or $(CARGO_TARGET_DIR),$(HELLO)/target)/$(WASM_TARGET)/release/noxerve_example_hello.wasm
+# A service that uses its storage spaces, for the runtime's tests.
+FILES       := examples/files
+FILES_WASM  := $(or $(CARGO_TARGET_DIR),$(FILES)/target)/$(WASM_TARGET)/release/noxerve_example_files.wasm
 
-.PHONY: quick test check example testdata clean-dist ci ci-watch
+.PHONY: quick test check example files testdata clean-dist ci ci-watch
 
 # Heavy checks (clippy, tests, the wasm example) run on GitHub Actions; see
 # .github/workflows/ci.yml. Locally, `make quick` is usually enough.
@@ -44,11 +47,19 @@ example:
 	cargo run -q -p cargo-noxerve -- noxerve pack $(HELLO) -o $(DIST)
 	cargo run -q -p cargo-noxerve -- noxerve inspect $(DIST)/org.noxerve.example.hello-0.1.0.nox
 
-# Refresh the component the runtime's tests run (checked in, so tests need
+# Build examples/files and pack it, which checks it against its manifest.
+files:
+	cargo build --release --target $(WASM_TARGET) --manifest-path $(FILES)/Cargo.toml
+	cp $(FILES_WASM) $(FILES)/service.wasm
+	cargo run -q -p cargo-noxerve -- noxerve pack $(FILES) -o $(DIST)
+
+# Refresh the components the runtime's tests run (checked in, so tests need
 # no WebAssembly toolchain).
-testdata: example
+testdata: example files
 	cp $(HELLO)/service.wasm crates/noxerve-runtime/testdata/hello.wasm
 	cp $(HELLO)/manifest.toml crates/noxerve-runtime/testdata/hello.toml
+	cp $(FILES)/service.wasm crates/noxerve-runtime/testdata/files.wasm
+	cp $(FILES)/manifest.toml crates/noxerve-runtime/testdata/files.toml
 
 clean-dist:
-	rm -rf $(DIST) $(HELLO)/service.wasm
+	rm -rf $(DIST) $(HELLO)/service.wasm $(FILES)/service.wasm

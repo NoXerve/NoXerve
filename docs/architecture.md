@@ -315,7 +315,28 @@ The runtime library:
 - keeps the NoxDataType import and export tables, so a callable created by one worker can be invoked from any other worker;
 - computes placement and takes part in gossip membership with the other workers;
 - replicates the declared state its worker holds;
-- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, calls to other workers of its group, replicated state, logging, and in kernel mode calls to any service by name and the service management contract).
+- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, calls to other workers of its group, replicated state, logging, and in kernel mode calls to any service by name and the service management contract);
+- for a hosted component, implements `wasi:filesystem` over the service's storage spaces (below).
+
+### Storage spaces
+
+A hosted component reaches files only through `wasi:filesystem`, and the runtime library implements that interface itself; the rest of WASI comes from wasmtime. One owner, `Spaces`, decides every file operation of a worker: it resolves the descriptor, checks that the space may change, counts what the change costs against the space's size, and only then asks a backend to do it. Nothing else touches the files, so the count cannot drift from what the files hold.
+
+```mermaid
+flowchart LR
+    guest["hosted component<br/>std::fs, wasi:filesystem"]
+    wasi["wasi:filesystem<br/>descriptors, streams, errors"]
+    spaces["Spaces<br/>sizes, read-only, hard links,<br/>open handles"]
+    local["Local backend<br/>cap-std, one directory per space"]
+    memory["Memory backend<br/>for tests and the fuzzer"]
+    guest --> wasi --> spaces
+    spaces -- "Backend trait" --> local
+    spaces -- "Backend trait" --> memory
+```
+
+The `Backend` trait is the file system's operations on handles and paths relative to a directory handle: open, stat, read, write, set the size, sync, set times, read a directory, create a directory, remove, rename, and symbolic links. Every node has an id, so `Spaces` knows which space each open file is in and when a removed file's last handle closes. The local backend resolves paths with cap-std, beneath each space's directory; the memory backend keeps a tree in memory, with the same answers, and both pass one shared suite of tests. A replicated file space (planned) is a third backend over the same trait, keeping its tree in a `log` and its contents as `blob`s, with `Spaces` counting it as it counts the others.
+
+Wrapping wasmtime's own `wasi:filesystem` would leave two owners of the same files. Its file descriptors are operating system files, so it could serve neither the memory backend nor a replicated one, and its output streams write in the background and report a failure on a later call, after the bytes are counted or not. Implementing the interface over `Spaces` keeps the trusted part to one module that checks every operation synchronously, before it happens, with no timers and no clock reads.
 
 ## The WIT boundary
 
@@ -377,7 +398,7 @@ Every call between processes is a frame on a link: a client's call to a worker, 
 - **A call with a key** goes to the first worker of placement's ranking for that key, over the receiving worker's view, with the service id as the domain, unless that worker is overloaded: rendezvous hashing with bounded loads. A worker is skipped when its calls in flight from this worker, with the new call counted, would exceed ⌈c × mean⌉ over the view, and the call goes to the next in rank (c = 1.25 by default, set with `WorkerBuilder::loads`). With equal load, and so with no overload, the choice is the first in rank, which keeps a key's calls on one worker and its caches warm. Key affinity is a matter of speed, never of correctness: a function that must run on one worker at a time has a hold.
 - **A call without a key** runs where it arrives, unless its sender lets the worker choose (the call frame's `any` flag, `Options::any` in the client library, `Worker::call_any`, and the SDK's `call_any`). Then the worker draws two workers of its view at random and takes the one with the lower cost, (calls in flight + 1) × latency: the power of two choices. The worker itself is a third candidate when the call may run there, so an idle worker keeps its own calls and saves the hop, and a busy or slow one passes them on. A call that takes or returns a session, and a call from a local client, always runs where it arrives.
 
-If the chosen worker is another one, the receiving worker forwards the call once, over a pooled link to that worker, and passes its reply back; a forwarded call runs where it arrives. A client does not pick a worker per call: its connection, which holds its sessions and callables, goes to one worker, and that worker chooses for it. Every call has a deadline, and the time left travels with each hop. Only a call to a function whose declared law is `read-only` or `idempotent` is tried again, on another worker (the next in rank for a key, a new choice among the workers not tried yet otherwise), when its worker cannot be reached or does not answer in time; the callee's law decides, not the caller. Balancing chooses which worker runs a call, never how many: a `once` function goes to exactly one.
+If the chosen worker is another one, the receiving worker forwards the call once, over a pooled link to that worker, and passes its reply back; a forwarded call runs where it arrives. A client does not pick a worker per call: its connection, which holds its sessions and callables, goes to one worker, and that worker chooses for it. Every call has a deadline, and the time left travels with each hop. Only a call to a function that may repeat is tried again, on another worker (the next in rank for a key, a new choice among the workers not tried yet otherwise), when its worker cannot be reached or does not answer in time: one whose declared law is `read-only` or `idempotent`, or a `once` function that names an effect key, whose records on the callee's side let the first copy run and answer every other with its outcome ([foundations.md, R8](foundations.md#r8-effect-keys)). The callee's law decides, not the caller. Balancing chooses which worker runs a call, never how many: any other `once` function goes to exactly one. Every attempt and copy of a call carries one request id, and the choices that route it are drawn at that id, so a retry draws for each attempt what its first try drew ([foundations.md, R5](foundations.md#r5-placement)).
 
 ```mermaid
 sequenceDiagram
@@ -408,7 +429,7 @@ sequenceDiagram
 
 **Calls within the group.** A worker calls another worker of its group with `call` (`peer.call` for a component), which sends the same call frame to that worker without a key, and `broadcast` (`peer.broadcast`), which sends it to every other worker in the view at once. A component that needs no particular worker calls `peer.call-any`, and one that needs the worker responsible for a key calls `peer.call-key`; the runtime library chooses by load as above, among the other workers.
 
-**Relayed links.** When a worker cannot open a link to another worker of its group, because that worker is behind a NAT, on a link only its hub has, or across a partial partition, the runtime library reaches it through one or two workers that link to both. It picks the relay by a rendezvous score keyed by the destination, trying first the workers the destination lists in its metadata as holding a direct link to it. The two ends run TLS 1.3 inside the relayed stream and then exchange hellos, so admission and every frame are end to end; the relays pass on ciphertext. The relayed link is pooled like a direct one and carries calls, callables, sessions, state and membership. If a relay fails during a call, the call is sent again through the next relay only when its function's law is `read-only` or `idempotent`. None of this reaches service code: a service never names a path or a relay.
+**Relayed links.** When a worker cannot open a link to another worker of its group, because that worker is behind a NAT, on a link only its hub has, or across a partial partition, the runtime library reaches it through one or two workers that link to both. It picks the relay by a rendezvous score keyed by the destination, trying first the workers the destination lists in its metadata as holding a direct link to it. The two ends run TLS 1.3 inside the relayed stream and then exchange hellos, so admission and every frame are end to end; the relays pass on ciphertext. The relayed link is pooled like a direct one and carries calls, callables, sessions, state and membership. If a relay fails during a call, the call is sent again through the next relay only when its function may repeat. None of this reaches service code: a service never names a path or a relay.
 
 ```mermaid
 sequenceDiagram

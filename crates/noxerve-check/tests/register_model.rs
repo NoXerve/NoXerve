@@ -306,6 +306,29 @@ fn a_write_must_not_be_copied() {
     });
 }
 
+/// The corrected path of the bug above: a copy of a keyed write, after its
+/// first run took effect and another write completed, goes through the
+/// write's effect record and answers with the first run's outcome, so the
+/// history stays linearizable, with a fault anywhere in the run.
+#[test]
+fn a_keyed_write_is_copied_safely() {
+    check(
+        "a copied keyed write, one fault",
+        RegisterModel {
+            copies: true,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Write],
+                    vec![Script::Read, Script::Write, Script::Read],
+                ],
+                1,
+                0,
+            )
+        },
+        &["every operation completes"],
+    );
+}
+
 /// A replica that starts over from an empty state when a store fails,
 /// without a new incarnation, loses what it held.
 #[test]

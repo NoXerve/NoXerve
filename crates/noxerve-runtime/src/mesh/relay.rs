@@ -499,6 +499,7 @@ impl Mesh {
         presenting: Option<&crate::credentials::Presenting>,
         deadline: Instant,
         repeat: bool,
+        pedigree: Option<&crate::pedigree::Pedigree>,
     ) -> Answer {
         let mut handles = Some(handles);
         let mut tries = 0;
@@ -530,6 +531,7 @@ impl Mesh {
                     presenting,
                     deadline,
                     repeat,
+                    pedigree,
                 )
                 .await;
             match answer {

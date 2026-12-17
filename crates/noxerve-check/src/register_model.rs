@@ -42,6 +42,16 @@
 //!   replica holds or promises a tag whose sequence number passes
 //!   [`RegisterModel::max_number`].
 //!
+//! - **Copies.** With [`RegisterModel::copies`], the first client's write
+//!   is a call with an effect key, and the call layer sends it again once
+//!   its first run ended, as a retry after a lost reply does: the copy
+//!   takes the step that the real [`effect`] records give, on one slot
+//!   held as a linearizable cell. A cell is enough: the slot lives in a
+//!   register, which is linearizable, and linearizability is local, so a
+//!   history of the slot alone stands for the slot in the register. The
+//!   copy replays the first run's outcome; the
+//!   [`RegisterMutant::CopiedWrite`] copy skips the record and runs again.
+//!
 //! There is no time: nothing in the register reads a clock. Real-time order
 //! between operations is the order of their calls and returns in the run.
 //!
@@ -68,6 +78,8 @@ use noxerve_replication::register::{
 };
 use stateright::{Model, Property};
 
+use noxerve_replication::effect::{self, Claim, Known, Root, Slot, Step};
+
 use crate::linearizable::{self, CasResult, Op, RegisterOp};
 
 /// The register's values in the model.
@@ -91,8 +103,9 @@ pub enum RegisterMutant {
     /// A write of the first client, once its first run ends, is run a
     /// second time, later, by a new operation with a new tag, as when a call
     /// layer takes a write for idempotent and repeats it after its reply was
-    /// lost. The history holds one write, called when the first run starts
-    /// and returned when the copy ends.
+    /// lost, or as when a copy of a keyed write skips its effect record.
+    /// The history holds one write, called when the first run starts and
+    /// returned when the copy ends.
     CopiedWrite,
 }
 
@@ -238,6 +251,9 @@ pub struct World {
     /// duplicates.
     net: Vec<(u64, Envelope)>,
     history: Vec<Call>,
+    /// The effect records' slot of the first client's keyed write
+    /// ([`RegisterModel::copies`]), encoded: one linearizable cell.
+    effects: Vec<u8>,
     completions: u64,
     faults: u8,
     amnesia: u8,
@@ -288,7 +304,8 @@ pub enum Action {
     FailStore(Envelope),
     /// A client or a recovering replica takes one round of its loop.
     Tick(WorkerId),
-    /// A client runs its last write a second time
+    /// A copy of a client's last write arrives: it runs through the
+    /// write's effect record ([`RegisterModel::copies`]), or runs again
     /// ([`RegisterMutant::CopiedWrite`]).
     Copy(WorkerId),
     /// A replica restarts with its stored state.
@@ -314,6 +331,10 @@ pub struct RegisterModel {
     pub max_number: u64,
     /// The planted bug.
     pub mutant: RegisterMutant,
+    /// The first client's writes are calls with an effect key, each sent
+    /// again after its first run ends; the copy goes through the effect
+    /// records.
+    pub copies: bool,
 }
 
 const REPLICAS: [WorkerId; 3] = [1, 2, 3];
@@ -331,7 +352,34 @@ impl RegisterModel {
             shrunk: None,
             max_number: 3,
             mutant: RegisterMutant::None,
+            copies: false,
         }
+    }
+
+    /// The effect key, arguments, root and claims of client `c`'s write
+    /// `v`, its step `step`: run 0 is the first run, run 1 the copy's.
+    fn keyed(c: usize, step: usize, v: Value) -> (effect::KeyHash, effect::ArgsHash, Root) {
+        let id = CLIENTS[c];
+        let key = effect::key_hash("kv.put", &[c as u8, step as u8]);
+        let args = effect::args_hash(&[v]);
+        let root = Root {
+            worker: id,
+            incarnation: 1,
+            number: step as u64,
+        };
+        (key, args, root)
+    }
+
+    fn claim(c: usize, run: u64) -> Claim {
+        Claim {
+            worker: CLIENTS[c],
+            incarnation: 1,
+            run,
+        }
+    }
+
+    fn slot(w: &World) -> Slot {
+        Slot::decode(&w.effects).expect("the model's slot decodes")
     }
 
     fn config() -> Config {
@@ -427,8 +475,9 @@ impl RegisterModel {
                 }
                 Some(Outcome::Pinned { set }) => Self::repin(w, c, set),
                 Some(outcome) => {
-                    let copies = self.mutant == RegisterMutant::CopiedWrite && c == 0;
-                    Self::complete(w, c, outcome, copies);
+                    let copies =
+                        (self.mutant == RegisterMutant::CopiedWrite || self.copies) && c == 0;
+                    self.complete(w, c, outcome, copies);
                 }
             }
             Self::prune(w, c);
@@ -461,17 +510,36 @@ impl RegisterModel {
 
     /// Client `c`'s operation ended in `outcome`. With `copies`, the first
     /// run of a write does not return: the client runs it again later.
-    fn complete(w: &mut World, c: usize, outcome: Outcome<Value>, copies: bool) {
+    fn complete(&self, w: &mut World, c: usize, outcome: Outcome<Value>, copies: bool) {
         let node = &mut w.clients[c];
         let Some(run) = node.running.take() else {
             return;
         };
         if let (true, false, Kind::Write(v)) = (copies, run.copy, run.kind) {
             node.copy = Some((run.call, v));
+            if self.copies && self.mutant != RegisterMutant::CopiedWrite {
+                // The run records its outcome under its claim.
+                let (key, _, _) = Self::keyed(c, node.next - 1, v);
+                let recorded = match outcome {
+                    Outcome::Written { .. } => b"written".to_vec(),
+                    _ => b"conflict".to_vec(),
+                };
+                let slot = Self::slot(w);
+                if let Some(next) = effect::finish(&slot, &key, Self::claim(c, 0), recorded) {
+                    w.effects = next.encode();
+                }
+            }
             return;
         }
+        Self::returned(w, c, run.call, run.kind, outcome);
+    }
+
+    /// Client `c`'s operation `kind`, at `call` in the history, returned
+    /// `outcome`.
+    fn returned(w: &mut World, c: usize, call: usize, kind: Kind, outcome: Outcome<Value>) {
+        let node = &mut w.clients[c];
         let wide = |v: Option<Value>| v.map(u64::from);
-        let (op, seen) = match (run.kind, outcome) {
+        let (op, seen) = match (kind, outcome) {
             // May or may not have taken effect: it never returns.
             (_, Outcome::Conflict) => return,
             (Kind::Read, Outcome::Read { value, .. }) => (RegisterOp::Read(wide(value)), value),
@@ -496,7 +564,7 @@ impl RegisterModel {
         };
         node.seen = seen;
         w.completions += 1;
-        let call = &mut w.history[run.call].op;
+        let call = &mut w.history[call].op;
         call.op = op;
         call.ret = Some(2 * w.completions);
         if !linearizable::check(&w.history()) {
@@ -544,6 +612,7 @@ impl Model for RegisterModel {
                 .collect(),
             net: Vec::new(),
             history: Vec::new(),
+            effects: Slot::default().encode(),
             completions: 0,
             faults: self.faults,
             amnesia: self.amnesia,
@@ -605,6 +674,25 @@ impl Model for RegisterModel {
                     Script::Write => Kind::Write(value),
                     Script::Cas => Kind::Cas(node.seen, value),
                 };
+                if let (true, 0, Kind::Write(v)) = (self.copies, c, kind)
+                    && self.mutant != RegisterMutant::CopiedWrite
+                {
+                    // The first run claims the write's key.
+                    let (key, args, root) = Self::keyed(c, step, v);
+                    let slot = Self::slot(&w);
+                    match effect::step(
+                        &slot,
+                        &key,
+                        &args,
+                        root,
+                        Self::claim(c, 0),
+                        &Known::default(),
+                    ) {
+                        Step::Claim(next) => w.effects = next.encode(),
+                        other => unreachable!("a fresh key took {other:?}"),
+                    }
+                }
+                let node = &mut w.clients[c];
                 let (op, out) = kind.start(&mut node.client);
                 let set = op.config().replicas().to_vec();
                 // What it returned is filled in when it returns.
@@ -632,6 +720,30 @@ impl Model for RegisterModel {
                     copy: false,
                 });
                 Self::send(&mut w, id, &set, out);
+            }
+            Action::Copy(id) if self.copies && self.mutant != RegisterMutant::CopiedWrite => {
+                // The copy takes the step its effect record gives.
+                let c = Self::client(id)?;
+                let (call, v) = w.clients[c].copy.take()?;
+                let step = w.clients[c].next - 1;
+                let (key, args, root) = Self::keyed(c, step, v);
+                let slot = Self::slot(&w);
+                match effect::step(
+                    &slot,
+                    &key,
+                    &args,
+                    root,
+                    Self::claim(c, 1),
+                    &Known::default(),
+                ) {
+                    Step::Replay(o) if o == b"written" => {
+                        let tag = Default::default();
+                        Self::returned(&mut w, c, call, Kind::Write(v), Outcome::Written { tag });
+                    }
+                    // May or may not have taken effect: never returns.
+                    Step::Replay(_) => {}
+                    other => panic!("a copy of a finished write took {other:?}"),
+                }
             }
             Action::Copy(id) => {
                 let c = Self::client(id)?;

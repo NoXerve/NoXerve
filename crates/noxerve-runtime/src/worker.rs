@@ -82,6 +82,7 @@ use wasmtime::component::Component;
 use crate::blob::{Blob, BlobOptions, BlobRt};
 use crate::callables::{CallableRef, Handle, Route};
 use crate::credentials::{Access, Caller, Credentials};
+use crate::effects::EffectKey;
 use crate::hold::{Hold, HoldOptions, HoldRt};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::lend::Lending;
@@ -472,7 +473,7 @@ where
 /// ```
 #[derive(Clone, Default)]
 pub struct Functions {
-    map: BTreeMap<String, (Law, Function)>,
+    map: BTreeMap<String, (Law, Option<usize>, Function)>,
     access: BTreeMap<String, Vec<Who>>,
 }
 
@@ -499,13 +500,47 @@ impl Functions {
         F: Fn(Request) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Reply, Failure>> + Send + 'static,
     {
-        self.map.insert(name.into(), (law, function(f)));
+        self.map.insert(name.into(), (law, None, function(f)));
+        self
+    }
+
+    /// Adds `name`, answered by `f`, with the law `once` and its
+    /// parameter `param` as its **effect key**: the value that names the
+    /// call's effect, such as an order id. The runtime library takes each
+    /// key once across the service's workers: the first attempt that
+    /// claims it runs `f`, and every other copy of a call with that key
+    /// (a retry, a second copy, a call repeated by its caller) answers
+    /// with that attempt's outcome. So a call to it may be retried. A call
+    /// with the same key and other arguments fails with `invalid`.
+    ///
+    /// ```
+    /// use noxerve_runtime::{Functions, Reply, Value};
+    ///
+    /// // `pay.charge(order, amount)`: each order is charged once.
+    /// let functions = Functions::new().add_keyed("pay.charge", 0, |req| async move {
+    ///     let amount = req.int(1)?;
+    ///     Ok(Reply::new(Value::Int(amount)))
+    /// });
+    /// ```
+    pub fn add_keyed<F, Fut>(mut self, name: impl Into<String>, param: usize, f: F) -> Self
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Reply, Failure>> + Send + 'static,
+    {
+        self.map
+            .insert(name.into(), (Law::Once, Some(param), function(f)));
         self
     }
 
     /// The law of `name`, if it was added.
     pub fn law(&self, name: &str) -> Option<Law> {
-        self.map.get(name).map(|(law, _)| *law)
+        self.map.get(name).map(|(law, _, _)| *law)
+    }
+
+    /// The position of `name`'s effect key among its parameters, if it was
+    /// added with one.
+    pub fn effect_key(&self, name: &str) -> Option<usize> {
+        self.map.get(name).and_then(|(_, key, _)| *key)
     }
 
     /// Who may call `name`, as a manifest's `[access]` says it: `name` is
@@ -1063,7 +1098,21 @@ impl WorkerBuilder {
                 &self.credential,
                 &self.detail,
             );
-            let (addr, answer) = handshake(&key, &self.join, hello).await?;
+            // Newcomers spread over the members: each starts from the
+            // members in an order drawn at its own worker id and start.
+            let join_key = noxerve_placement::draw::DrawKey::derive(
+                self.seed.as_deref().unwrap_or(self.service.as_bytes()),
+            );
+            let order = noxerve_placement::draw::draw(
+                &join_key,
+                &noxerve_placement::draw::node_pedigree(
+                    serve::worker_id(&key.peer_id()),
+                    incarnation,
+                ),
+                noxerve_placement::draw::Purpose::JoinOrder,
+                0,
+            );
+            let (addr, answer) = handshake(&key, &self.join, hello, order).await?;
             seeds.push(addr);
             admitted = Some(answer);
         }
@@ -1166,13 +1215,24 @@ impl WorkerBuilder {
                 let laws: Vec<(String, Law)> = functions
                     .map
                     .iter()
-                    .map(|(name, (law, _))| (name.clone(), *law))
+                    .map(|(name, (law, _, _))| (name.clone(), *law))
                     .collect();
                 mesh.set_description(
                     noxerve_pkg::Description::of_functions(&self.service, &self.digest, &laws)
                         .to_value(),
                 );
-                mesh.set_functions(functions.map.keys().cloned().collect(), laws, Vec::new());
+                let keyed = functions
+                    .map
+                    .iter()
+                    .map(|(name, (law, key, _))| {
+                        let key = key.map(|param| EffectKey {
+                            param,
+                            function: name.clone(),
+                        });
+                        (name.clone(), *law, key)
+                    })
+                    .collect();
+                mesh.set_functions(functions.map.keys().cloned().collect(), keyed, Vec::new());
                 mesh.set_access(functions.access_lists());
                 tokio::spawn(run_native(worker.clone(), functions, inbox, stopped))
             }
@@ -1190,7 +1250,7 @@ impl WorkerBuilder {
                 hosted.start().await?.map_err(|e| {
                     WorkerError::Invalid(format!("the component did not start: {e:?}"))
                 })?;
-                mesh.set_functions(hosted.functions(), hosted.laws(), hosted.pinned());
+                mesh.set_functions(hosted.functions(), hosted.keyed_laws(), hosted.pinned());
                 mesh.set_access(hosted.access());
                 let events = worker.inner.events.clone();
                 let host = w.host;
@@ -1288,12 +1348,13 @@ async fn handshake(
     key: &Arc<PeerKey>,
     addrs: &[String],
     hello: wire::Hello,
+    draw: u64,
 ) -> Result<(String, Admitted), JoinError> {
     let mut order: Vec<&String> = addrs.iter().collect();
-    // Spread newcomers over the members.
-    let r = crate::mesh::random_u64();
+    // Spread newcomers over the members, in the order `draw` gives.
+    let mut rng = noxerve_placement::balance::Rng::new(draw);
     for i in (1..order.len()).rev() {
-        order.swap(i, (r.rotate_left(i as u32 * 7) % (i as u64 + 1)) as usize);
+        order.swap(i, rng.index(i + 1));
     }
     let mut tried = Vec::new();
     let mut refused = None;
@@ -1562,6 +1623,7 @@ impl Worker {
         callables: Vec<Callable>,
     ) -> Result<Reply, Failure> {
         let handles = callables.into_iter().map(|c| c.0).collect();
+        let (pedigree, _root) = self.mesh().begin(None, function, &args);
         let answer = if worker == self.id() {
             let deadline = Instant::now() + CALL_DEADLINE;
             self.mesh()
@@ -1569,13 +1631,16 @@ impl Worker {
                     function.to_string(),
                     args,
                     handles,
-                    Origin::default(),
+                    Origin {
+                        pedigree: Some(pedigree),
+                        ..Origin::default()
+                    },
                     deadline,
                 )
                 .await
         } else {
             self.mesh()
-                .peer_call(worker, function, args, handles, None)
+                .peer_call(worker, function, args, handles, None, pedigree)
                 .await
         };
         answer.map(Reply::from_answer)
@@ -1596,6 +1661,7 @@ impl Worker {
     ) -> Result<Reply, Failure> {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let deadline = Instant::now() + CALL_DEADLINE;
+        let (pedigree, _root) = self.mesh().begin(None, function, &args);
         self.mesh()
             .route(
                 function.to_string(),
@@ -1603,7 +1669,10 @@ impl Worker {
                 handles,
                 key.to_vec(),
                 deadline,
-                Origin::default(),
+                Origin {
+                    pedigree: Some(pedigree),
+                    ..Origin::default()
+                },
             )
             .await
             .map(Reply::from_answer)
@@ -1621,13 +1690,17 @@ impl Worker {
     ) -> Result<Reply, Failure> {
         let handles = callables.into_iter().map(|c| c.0).collect();
         let deadline = Instant::now() + CALL_DEADLINE;
+        let (pedigree, _root) = self.mesh().begin(None, function, &args);
         self.mesh()
             .route_any(
                 function.to_string(),
                 args,
                 handles,
                 deadline,
-                Origin::default(),
+                Origin {
+                    pedigree: Some(pedigree),
+                    ..Origin::default()
+                },
                 true,
             )
             .await
@@ -1642,8 +1715,9 @@ impl Worker {
         callables: Vec<Callable>,
     ) -> Vec<(WorkerId, Result<Reply, Failure>)> {
         let handles = callables.into_iter().map(|c| c.0).collect();
+        let (pedigree, _root) = self.mesh().begin(None, function, &args);
         self.mesh()
-            .broadcast(function, args, handles, None)
+            .broadcast(function, args, handles, None, pedigree)
             .await
             .into_iter()
             .map(|(w, a)| (w, a.map(Reply::from_answer)))
@@ -1733,7 +1807,11 @@ impl Worker {
     }
 
     fn open(&self, name: &str, kind: StateKind) -> Result<Store, Failure> {
-        match self.mesh().state.kind(name) {
+        // The effect records are the runtime library's own.
+        let kind_of = (name != crate::effects::EFFECTS)
+            .then(|| self.mesh().state.kind(name))
+            .flatten();
+        match kind_of {
             Some(k) if k == kind => Ok(Store {
                 worker: self.clone(),
                 name: name.to_string(),
@@ -1996,17 +2074,18 @@ async fn run_native(
                 None => break,
             },
         };
-        let (f, args, handles, local, caller, reply) = match job {
+        let (f, args, handles, local, caller, pedigree, reply) = match job {
             Job::Call {
                 function,
                 args,
                 handles,
                 local,
                 caller,
+                pedigree,
                 reply,
                 ..
             } => match functions.map.get(&function) {
-                Some((_, f)) => (f.clone(), args, handles, local, caller, reply),
+                Some((_, _, f)) => (f.clone(), args, handles, local, caller, pedigree, reply),
                 None => {
                     let _ = reply.send(Err(Failure::new(
                         FailureKind::NotFound,
@@ -2029,7 +2108,7 @@ async fn run_native(
                     .get(&local_id)
                     .cloned();
                 match f {
-                    Some(f) => (f, vec![args], handles, None, None, reply),
+                    Some(f) => (f, vec![args], handles, None, None, None, reply),
                     None => {
                         let _ = reply.send(Err(Failure::new(
                             FailureKind::NotFound,
@@ -2063,7 +2142,12 @@ async fn run_native(
             caller,
         };
         tokio::spawn(async move {
-            let answer: Answer = f(request).await.map(Reply::into_answer);
+            // The calls the function makes are children of this one.
+            let answer: Answer = match pedigree {
+                Some(p) => crate::pedigree::CURRENT.scope(p, f(request)).await,
+                None => f(request).await,
+            }
+            .map(Reply::into_answer);
             let _ = reply.send(answer);
         });
     }
@@ -2150,15 +2234,20 @@ mod tests {
         // The order is random: whichever comes first, the founder admits.
         for _ in 0..8 {
             let addrs = [busy.clone(), at.clone()];
-            let (admitted_by, _) = handshake(&key, &addrs, hello("unix:///nowhere"))
+            let (admitted_by, _) = handshake(&key, &addrs, hello("unix:///nowhere"), 0)
                 .await
                 .unwrap();
             assert_eq!(admitted_by, at);
         }
         // Alone, the refusal is the answer.
-        let refused = handshake(&key, std::slice::from_ref(&busy), hello("unix:///nowhere"))
-            .await
-            .unwrap_err();
+        let refused = handshake(
+            &key,
+            std::slice::from_ref(&busy),
+            hello("unix:///nowhere"),
+            0,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(
                 refused,
@@ -2176,6 +2265,7 @@ mod tests {
             &key,
             std::slice::from_ref(&denied),
             hello("unix:///nowhere"),
+            0,
         )
         .await
         .unwrap_err();

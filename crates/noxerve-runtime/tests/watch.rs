@@ -2,6 +2,8 @@
 //! made on other workers arrive, a watch moves to another replica when the
 //! one serving it stops, and a cursor resumes a watch without loss.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 

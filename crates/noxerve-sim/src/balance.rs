@@ -12,7 +12,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::time::Duration;
 
-use noxerve_placement::balance::{LoadConfig, Loads, Rng};
+use noxerve_placement::balance::{LoadConfig, Loads, Rng, call_pair};
+use noxerve_placement::draw::DrawKey;
 use noxerve_placement::{GroupSalt, View, WorkerId, place};
 
 /// One way across a link.
@@ -98,7 +99,7 @@ pub fn run(work: &Workload, routing: Routing) -> Outcome {
     let salt = GroupSalt::derive(b"noxerve-sim balance");
     let view = View::new(1, 0..n as WorkerId);
     let mut arrivals = Rng::new(work.seed);
-    let mut choices = Rng::new(work.seed ^ 0x5eed);
+    let draws = DrawKey::derive(&(work.seed ^ 0x5eed).to_be_bytes());
     let mut loads: Vec<Loads> = (0..n).map(|_| Loads::new(LoadConfig::default())).collect();
 
     // Arrivals, keys, entry workers and service times are drawn up front,
@@ -166,7 +167,12 @@ pub fn run(work: &Workload, routing: Routing) -> Outcome {
                     None => match routing {
                         Routing::WithoutLoad => me,
                         Routing::WithLoad => loads[entry]
-                            .choose(view.members(), Some(me), clock, &mut choices)
+                            .choose(
+                                view.members(),
+                                Some(me),
+                                clock,
+                                call_pair(&draws, &(i as u64).to_be_bytes(), 0),
+                            )
                             .unwrap_or(me),
                     },
                 } as usize;

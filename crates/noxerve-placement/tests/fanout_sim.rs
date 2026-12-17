@@ -19,6 +19,7 @@
 //! from the sender (a fan-out of 999, so the sender's children are all the
 //! other members), with the same repair in both cases.
 
+use noxerve_placement::draw::{DrawKey, NodeDraws};
 use noxerve_placement::fanout::FanoutPlan;
 use noxerve_placement::fanout::relay::{Message, Output, Payload, Relay, RelayConfig};
 use noxerve_placement::{GroupSalt, View, WorkerId};
@@ -203,7 +204,10 @@ fn run(seed: u64, fanout: usize, loss: f64, crash_fraction: f64) -> Report {
         queue: BinaryHeap::new(),
         relays: members
             .iter()
-            .map(|&w| Relay::new(w, plan.clone(), config.clone(), seed ^ w.wrapping_mul(31)))
+            .map(|&w| {
+                let key = DrawKey::derive(&seed.to_be_bytes());
+                Relay::new(w, plan.clone(), config.clone(), NodeDraws::new(key, w, 1))
+            })
             .collect(),
         alive: vec![true; MEMBERS],
         uplink_free: vec![0; MEMBERS],

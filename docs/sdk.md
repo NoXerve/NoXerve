@@ -133,6 +133,7 @@ Every function a service exports states what running it twice does. That is its 
 | `read-only` | the function changes nothing; it implies `idempotent` | retry it, send a second copy to another worker (hedge), run copies concurrently |
 | `idempotent` | copies of one call have the effect of one, whether they overlap or other calls run between them | retry it and hedge it |
 | `once` | it must not run twice for one call | nothing: it is sent to one worker, once, and its failure goes back to the caller |
+| `once`, with an effect key | it must not run twice for one value of the key | retry it and hedge it: the callee's runtime library runs it at most once per key, on whichever worker claims the key first, and answers every other copy with that run's outcome |
 
 A `put` of a whole value to a `merge` map is `idempotent` where its writers accept any order of their puts: a copy may land after another worker's put, as a concurrent put may. A write to keyed state with `linearizable` consistency is `once`: a copy that runs after another call's write brings the old value back, which no order of the calls explains. Adding to a balance or charging a card is `once`. A delete from a `merge` map is `idempotent`: deleting twice leaves the same state as deleting once.
 
@@ -147,11 +148,11 @@ The laws live in the `[laws]` table of `manifest.toml`, keyed by `interface#func
 "example:hello/greet@0.1.0#[method]session.greet" = "once"
 ```
 
-`#` separates the interface from the function, as in the Component Model's own export names; resource functions use their Component Model names (`[constructor]session`, `[method]session.greet`, `[static]session.find`). A function the world exports directly is keyed by its name alone. An entry is a law, or a table with `law` and, for a `once` function, `effect-key`: the parameter whose value names the effect, such as an order id (see [planned](#planned)).
+`#` separates the interface from the function, as in the Component Model's own export names; resource functions use their Component Model names (`[constructor]session`, `[method]session.greet`, `[static]session.find`). A function the world exports directly is keyed by its name alone. An entry is a law, or a table with `law` and, for a `once` function, `effect-key`: the parameter whose value names the effect, such as an order id. Calls with the same key and the same arguments are one effect: the callee's runtime library claims the key in its effect records before the function runs, and every later copy of the call, on any worker, answers with the recorded outcome, while the record is kept (until every call tree that used it is 1,024 calls behind on the worker where it began; [foundations.md, R8](foundations.md#r8-effect-keys)). A call with the same key and other arguments is refused with `invalid`. A run cut short by a crash is recorded as one that may or may not have taken effect, and is never run again for that key.
 
 There is no default law. A function without one is refused three times over: `service!` does not compile, naming each function without a law; `cargo noxerve pack` refuses the component; and a host refuses to install the package. Unknown laws, laws for functions the component does not export, and an `effect-key` that is not a parameter of its function are refused the same way.
 
-**The callee's law is authoritative.** The runtime library that hosts the service reads the laws from its package and attaches each function's law to its routing. It retries or hedges a call only if the function's law is `read-only` or `idempotent`. A caller cannot make a `once` function repeatable: the `idempotent` flag of the call frame is only a hint (see [protocol.md](protocol.md#93-calls-and-their-routing)). A program worker states the laws in code, when it registers its functions (`Functions::add_with(name, Law::Idempotent, f)`); a function registered without a law is `once`.
+**The callee's law is authoritative.** The runtime library that hosts the service reads the laws from its package and attaches each function's law to its routing. It retries or hedges a call only if the function's law is `read-only` or `idempotent`, or `once` with an effect key. A caller cannot make a `once` function repeatable: the `idempotent` flag of the call frame is only a hint (see [protocol.md](protocol.md#93-calls-and-their-routing)). A program worker states the laws in code, when it registers its functions (`Functions::add_with(name, Law::Idempotent, f)`, or `Functions::add_keyed(name, param, f)` for a `once` function whose parameter `param` is its effect key); a function registered without a law is `once`.
 
 **Why `[laws]` in the manifest, and not a laws file beside the WIT.** The package is what a host installs and what the runtime library reads, and a package holds the manifest, the component and assets, not the WIT sources. Laws in the manifest therefore travel with the code they describe, and are read and checked in one place: next to `[interfaces].exports`, whose names they use, with the same refusal of unknown keys. The WIT stays standard, so any language binds it. `service!` already reads the manifest for the service's world, so the SDK checks the laws from the same file. A caller does not need the callee's laws to be safe, because the callee decides.
 
@@ -224,9 +225,19 @@ let text = functions::notes::GET
     .retry(2)
     .send()?;
 
-// once: sent once. `.retry(..)` or `.hedge_after(..)` here does not compile.
+// once, with the order id as its effect key: its handle is
+// `Function<Keyed>`, so it may be retried; the callee charges each order
+// once, and a retry answers with the first charge's receipt.
 let order = Payload::encode(&Value::List(vec![Value::Text(order_id)]))?;
 let receipt = functions::billing::CHARGE
+    .call_any(order.clone())
+    .within(Duration::from_secs(2))
+    .retry(2)
+    .send()?;
+
+// once, without an effect key: sent once. `.retry(..)` or
+// `.hedge_after(..)` here does not compile.
+let refund = functions::billing::REFUND
     .call(worker, order)
     .within(Duration::from_secs(2))
     .send()?;
@@ -236,11 +247,11 @@ let receipt = functions::billing::CHARGE
 |---|---|
 | `F.call(worker, args)` | a call of `F` on one worker; a retry goes to the same worker |
 | `F.call_key(key, args)` | a call on the other worker responsible for `key`: the first placement ranks, unless the runtime library sees it overloaded (bounded loads), then the next in rank; each retry or hedge goes to the next of that order, and this worker is left out |
-| `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn at random, by calls in flight and latency; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
+| `F.call_any(args)` | a call on any other worker, which the runtime library chooses by load for each attempt: the cheaper of two drawn for the call and the attempt, by calls in flight and latency; a worker that just failed costs more, so a retry or hedge usually goes elsewhere |
 | `F.broadcast(args)` | a call on every other worker of the view, all at once, whose `send` returns a [`Gather`](#task-groups-and-gathers) |
 | `.within(duration)`, `.by(deadline)` | the deadline; `send` exists only after one of them |
-| `.retry(n)` | after an `unavailable` or `timeout` failure, up to `n` more attempts while the deadline allows; only for `read-only` and `idempotent` functions |
-| `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for `read-only` and `idempotent` functions |
+| `.retry(n)` | after an `unavailable` or `timeout` failure, up to `n` more attempts while the deadline allows; only for `read-only` and `idempotent` functions, and `once` functions with an effect key |
+| `.hedge_after(d)` | a second copy to another worker (the next, for a key) if the first has not answered after `d`; only for the same functions |
 | `.send()` | sends the call and waits for the result, until the deadline at most |
 
 The deadline is required because rule S3 asks for a deadline on every call, including the calls a service makes, and gives no default. A reply that comes back after the deadline is dropped, and the call fails with `timeout`; a call that fails may or may not have run. A call whose arguments carry callables is sent once, because a handle cannot be copied.
@@ -444,7 +455,7 @@ Each case below is a test (`crates/noxerve-sdk/tests/ui`, run with `trybuild`) t
 | Code | Error |
 |---|---|
 | a call or a broadcast sent without a deadline | `this call has no deadline` (rule S3) |
-| `.retry(..)` or `.hedge_after(..)` on a `once` function | ``a `once` function is never sent twice`` (rule S2) |
+| `.retry(..)` or `.hedge_after(..)` on a `once` function without an effect key | ``a `once` function is never sent twice`` (rule S2) |
 | `reduce` on unordered parts whose type is a monoid but not commutative | ``... cannot reduce parts in order `Unordered` `` and ``the trait `Commutative` is not implemented`` |
 | `reduce` with a closure | `this method takes 0 arguments` |
 | `update(key, \|v\| ..)` on declared state | ``declared state has no read-modify-write `update` `` (rule S2) |
@@ -459,7 +470,6 @@ Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are n
 
 ## Planned
 
-- **Effect keys.** A `once` function that names an `effect-key` will have each key taken once by the callee's runtime library, which makes caller retries of it safe. Today the key is checked against the function's parameters, and the function is treated as `once`.
 - **Deadlines in the platform interface.** `peer.call`, `peer.broadcast`, callable invocations and `dynamic` calls will carry the caller's deadline to the host, which ends the call by it; today the host gives each its own deadline of 10 seconds.
 - **Concurrent calls.** An asynchronous platform interface, so that the calls of a task group run at once, a hedge's second copy goes out while the first is running, and an error in one call of a task group cancels the others.
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.

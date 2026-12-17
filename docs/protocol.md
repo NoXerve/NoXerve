@@ -523,7 +523,48 @@ cap = ceil(c × (L + 1) / len(ranked))
 
 and the choice is the first `m` of `ranked` with `f(m) < cap`, where `c ≥ 1` is the load bound (the reference implementation uses 1.25, as an integer number of thousandths). Some worker always qualifies, because the loads cannot all reach `cap`. When every `f(m)` is equal, `ranked[0]` qualifies, so a caller that sees no overload MUST choose `ranked[0]`: the key keeps its worker. The order for retries is the choice first, then the rest of `ranked` in rank order.
 
-**Without a key: two choices.** The caller draws two distinct workers of the view at random (both, if there are only two) and, when the call may run on the caller's own worker, adds that worker; it chooses the candidate with the lowest cost `(f(m) + 1) × latency(m)`. `latency(m)` is a peak EWMA of the time its calls to `m` took, from sending to the reply, which is pure service time for the caller's own worker. In the reference implementation, with time constant τ = 10 s: a sample above the estimate replaces it; a sample of duration `d` below it moves the estimate toward it by the share `1 − e^(−d/τ)`; with no sample the estimate decays toward zero by `e^(−t/τ)`, so a worker not heard from is tried again; a call that fails with `unavailable` or `timeout` counts as a sample of at least 1 s; and a worker never measured costs 0 while idle and 1 s per call in flight. Ties go to the caller's own worker, then to the first worker drawn.
+**Without a key: two choices.** For attempt `a` of a call, the caller takes the workers of the view other than its own, sorted by worker id; with `n` of them, it picks the one at `index(x₀, n)` and the one at `(first + 1 + index(x₁, n − 1)) mod n`, where `x₀` and `x₁` are the draws at the call's request id with the label `two-choices` and the counters `2a` and `2a + 1` (section 6.10); both, if `n` is 2, and the only one if `n` is 1. When the call may run on the caller's own worker, it adds that worker. It chooses the candidate with the lowest cost `(f(m) + 1) × latency(m)`. `latency(m)` is a peak EWMA of the time its calls to `m` took, from sending to the reply, which is pure service time for the caller's own worker. In the reference implementation, with time constant τ = 10 s: a sample above the estimate replaces it; a sample of duration `d` below it moves the estimate toward it by the share `1 − e^(−d/τ)`; with no sample the estimate decays toward zero by `e^(−t/τ)`, so a worker not heard from is tried again; a call that fails with `unavailable` or `timeout` counts as a sample of at least 1 s; and a worker never measured costs 0 while idle and 1 s per call in flight. Ties go to the caller's own worker, then to the first worker drawn. So every attempt and every copy of a call draws the same pair for the same attempt index, on any worker; only the costs, which each caller observes for itself, may choose differently.
+
+### 6.10 Draws
+
+Every random choice a worker makes is a **draw**: a function of the group's seed and of the position of the computation that makes it, never of a shared stream of numbers, so that a choice does not depend on how many other choices were made before it, or in what order.
+
+```text
+draw-key = BLAKE3-derive-key("noxerve 2026 draw key", seed)
+draw(pedigree, label, counter) =
+    u64le(BLAKE3-keyed(draw-key, u64be(len(pedigree)) || pedigree
+                                 || u64be(len(label)) || label
+                                 || u64be(counter))[0..8])
+index(x, n) = (x × n) >> 64                     128-bit; in 0..n
+```
+
+`seed` is the group's placement seed (section 6.2), which only the members of the group hold, so a peer outside the group can neither predict nor steer a draw. The **pedigree** names the computation that draws:
+
+| Pedigree | Bytes | For |
+|---|---|---|
+| a call | its 16-byte request id (section 9.3) | choices made on the call's behalf: the same for every attempt and copy of the call |
+| a worker's loop | `u64be(worker id) \|\| u64be(incarnation)` | choices of the worker's own rounds; the counter is `round × 65536 + n`, where `n` counts the draws of one label in that round |
+| a message | `u64be(sender) \|\| u64be(sequence number)` | choices about one broadcast message |
+
+The **label** names the kind of choice, so that two kinds at one position never share a number:
+
+| Label | Pedigree | Counter | Chooses |
+|---|---|---|---|
+| `two-choices` | call | `2a`, `2a + 1` for attempt `a` | the two workers a call without a key compares by load (section 6.9) |
+| `retry-order` | call | 0 | where in another service's list of workers a call starts, so that every attempt of the call keeps one order (section 9.9) |
+| `join-order` | the newcomer's own worker id and incarnation | 0 | the order in which a newcomer tries the addresses it may join through (section 9.7), a shuffle seeded by the draw; the newcomer has no group seed yet, so its draw key comes from the seed its program gives, or its service id |
+| `anti-entropy` | worker's loop | round | the member a worker's replicas exchange digests with (section 9.5) |
+| `sync-phase` | worker's loop | round | the phase of a member's full-list exchanges (section 9.2) |
+| `probe-ring` | worker's loop | round | the shuffled order of a member's probe ring (section 9.2) |
+| `probe-insert` | worker's loop | round | where a member that entered the view goes in the probe ring |
+| `probe-helpers` | worker's loop | round | the members a probe asks to check a target indirectly |
+| `peers` | worker's loop | round | the alive members that membership sends repairs and indirect checks to |
+| `fanout-digest` | worker's loop | round | the member a fan-out relay sends a digest of what it holds |
+| `fanout-pull` | message | `8 × ask + i` | the member a fan-out relay asks for a missing message |
+
+A choice that needs more numbers than one draw seeds a generator of its own from one draw; the reference implementation uses SplitMix64. Choices of a worker's loop are local (section 10, rule 7): nothing depends on two workers making them alike, and a worker may make them otherwise. The draws of a call are not: every attempt and copy of a call must draw the same pair for the same attempt, so that a retry repeats its first try's candidates.
+
+A worker never chooses from the operating system's randomness; that is kept for secrets, such as keys. [`spec/vectors/draw.json`](../spec/vectors/draw.json) lists draw keys from seeds, draws at the three kinds of pedigree with their indices for `n` from 2 to 16, and two-choices candidates for several attempts.
 
 ## 7. Fencing: stamps and quorums
 
@@ -884,7 +925,7 @@ The digest names a package's contents, not its compression. The tar stream is fi
 | `workers.replicas` | unsigned 32-bit integer | 3 | at least 1 |
 | `workers.placement` | string | `"distributed"` | `distributed` or `per-node` |
 | `limits.memory-mb` | unsigned 32-bit integer | 64 | |
-| `laws.<function>` | string, or table of `law` (string) and `effect-key` (string) | none | the law: `read-only`, `idempotent` or `once`; `effect-key` only with `once`, a parameter name; `<function>` as below |
+| `laws.<function>` | string, or table of `law` (string) and `effect-key` (string) | none | the law: `read-only`, `idempotent` or `once`; `effect-key` only with `once`, a parameter name, whose value the callee takes once (section 9.11); `<function>` as below |
 | `access.<function>` | array of strings | `access."*"`, else `["anyone"]` | who may call the function: `anyone`, `authenticated`, `group:<name>` or `subject:<name>`; `<function>` as below, or `*` for every function without an entry |
 
 An **interface name** is `namespace:package/interface`, optionally followed by `@` and a version. `namespace`, `package` and `interface` are not empty and use `a`-`z`, `0`-`9` and `-`.
@@ -1040,7 +1081,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `admitted` | `id`, `worker`, `epoch`, `members`, `seed` (section 9.7) | the worker, admitting the newcomer |
 | `refused` | `id`, `reason`, `message` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
 | `membership` | one membership message (section 9.2) | workers of the same group |
-| `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent`, `any`, `credential`, `credential-ref`, `caller-peer` (section 9.3) | clients and workers |
+| `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent`, `any`, `credential`, `credential-ref`, `caller-peer`, `request`, `root`, `mark` (section 9.3) | clients and workers |
 | `invoke` | `id`, `target`, `args`, `callables`, `deadline-ms` (section 9.4) | clients and workers |
 | `reply` | `id`, `result` (section 9.3) | the side that received a `call` or `invoke` |
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
@@ -1129,10 +1170,29 @@ A `call` asks the receiving worker to run its function `function`:
 | `credential` | byte string, optional | the caller's credential (section 14), presented with this call |
 | `credential-ref` | unsigned integer, optional | the credential's number on this connection, from 1 to 64: with `credential`, the number it is kept under; alone, a credential presented earlier under that number |
 | `caller-peer` | byte string, optional | the 32-byte peer ID of the caller that presented the credential to the group, for a call that a worker passes on; ignored from a peer that is not a worker |
+| `request` | byte string, optional | the call's 16-byte request id, the same for every attempt and copy of the call (below) |
+| `root` | map of `worker`, `incarnation` and `number` (unsigned integers), optional | where the call's tree began: the worker, its incarnation, and the root's number among that start's roots (below); between workers of one group only, ignored from any other peer |
+| `mark` | unsigned integer, optional | with `root`: the mark of the root's start as the sender knows it; every root of that start with a smaller number is closed |
 
 A host converts each argument to the parameter's WIT type of its component and the result back to a NoxDataType value: records are maps by field name, variants and enums are `"case"` or `{"case": payload}`, `result` is `{"ok": ..}` or `{"err": ..}`, `option` is null or the value, `list<u8>` is bytes, and a `callable` is a callable. An application error is a successful call whose value is `{"err": ..}`; a failure means the call did not run to completion. `functions` is answered by the runtime library itself, with the list of the worker's functions as text values. So is `members`, with a list of the view's workers, the receiver included, in the view's order: each a map of `worker` (int), `addrs` (list of text, the worker address first), `node` (text, or null when its host did not name it), `health` (`serving`, `degraded` or `draining`) and `detail` (map of text). A client of a per-node service picks the worker on its own node from it. `describe` is answered with the service's description (section 9.9), and `drop-session`, whose one argument is a session's text `session:<n>`, closes that session of the caller's connection (below); it fails with `not-found` when the connection holds no such session. Neither is ever forwarded. The reserved names need no credential.
 
 **Caller credentials.** A call presents its caller's credential, if the caller has one, so that the worker knows who calls (section 14.9). Its bytes cross each connection once: the sender gives the credential a number between 1 and 64 on that connection and sends `credential` with `credential-ref` the first time, then `credential-ref` alone. A new credential under a number in use replaces the old one; a sender that presents more than 64 credentials on one connection reuses its numbers, the least recently assigned first. The receiver keeps the credentials of a connection by number, reads them in the order the calls arrive, and answers a call that names a number it does not hold, or a number outside 1 to 64, with `invalid`. A call with `credential` and no `credential-ref` presents a credential for that call only, and a call with neither presents none. When a worker forwards a call, it presents the same credential on its own link, under its own number there, and sets `caller-peer` to the peer ID of the link the call came in on; so does a worker for a call to another worker of its group that it makes while it runs a call for a caller. Invocations of callables carry no credential: a callable is its own permission (section 9.4).
+
+**Requests, roots and marks.** Every call has a **request id**, which its attempts and copies share and at which the draws that route it are taken (section 6.10). A worker that receives a call from a peer that is not a worker of its group, or makes a call on nobody's behalf, opens a **root**: the next number of its start, the numbers counting from 0 in each incarnation. The root's request id is the client's `request` when it sent one, and otherwise
+
+```text
+root-request = BLAKE3-derive-key("noxerve 2026 root request",
+                   u64be(worker) || u64be(incarnation) || u64be(number))[0..16]
+```
+
+A call that a worker makes while it runs another, for that call, belongs to the other's tree: it carries the other's `root` and
+
+```text
+child-request = BLAKE3-derive-key("noxerve 2026 child request",
+                    parent-request || u64be(len(function)) || function || args)[0..16]
+```
+
+where `args` is the CBOR array of the call's arguments (section 5) and `function` the name the call uses. So a call that runs again, as a retry or a second copy on another worker, makes the same calls under the same ids. A root **closes** when its call ends; a root a client opened stays open while the client's connection is open, until 256 later roots of the client on that connection have ended, since the client may send the call again on it. A start's **mark** is the number of its oldest open root, or of its next root when none is; it only grows. A worker sends `request`, `root` and `mark` on every call to another worker of its group, `request` alone on a call to any other peer, and keeps, for each start, the largest mark it has received. A call from a worker of the group that lacks any of the three is a root of the receiver's own start. A worker knows a start is **over** when a later hello of the same worker names another incarnation (section 2.5).
 
 **Routing.** A call with `key` runs on the worker responsible for the key:
 
@@ -1142,9 +1202,9 @@ ranked = place(salt, view, service_id, key, number of workers in the view)
 
 with the group's salt (section 6.2), the receiver's current view, and the service id's UTF-8 bytes as the domain: the same ranking that `group.place` gives the service. The receiver chooses by bounded loads over `ranked` (section 6.9), which is `ranked[0]` unless that worker is overloaded as the receiver sees it. Health comes before load: the receiver then moves the workers whose `health` (section 9.2) is `degraded` behind the others, and those that are `draining` behind all, keeping the bounded-loads order within each part; it reads its own health from what it announces. A call without `key` runs on the receiving worker, unless it has `any` set and comes from a peer that is not a worker of the group; the receiver then chooses among the workers of its view and itself by two choices (section 6.9), over the healthiest of them only: the serving ones if any, else the degraded ones, else the draining ones. It still runs a call with `any` itself when the function takes or returns a session (below), or when the caller is a local client (section 9.7), whose process only the receiver knows. If the chosen worker is the receiver, it runs the call. Otherwise it **forwards** the call once: it sends a `call` without `key` and without `any`, with the remaining time as `deadline-ms`, to that worker over the pooled link, and answers with that worker's reply. The worker that receives the forwarded call runs it, whatever its own view says.
 
-**Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. If the forwarded call fails with `unavailable` or `timeout`, and the function's law is `read-only` or `idempotent`, the receiver tries another worker, up to three workers in all, while the deadline allows: for a call with `key`, the next in the order of section 6.9; for a call with `any`, a new choice by two choices among the workers not tried yet. A `once` function is never repeated: it goes to exactly one worker, whichever load chose, and its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function's law allows a repeat. A worker with functions of its own program states their laws when it registers them, and a function registered without one is `once`.
+**Retries.** The receiver retries by the law of `function` as its own package declares it (section 8.4), never by the call's `idempotent` flag. A function **may repeat** when its law is `read-only` or `idempotent`, or when it is `once` and names an effect key, whose records take each key once (section 9.11). If the forwarded call fails with `unavailable` or `timeout`, and the function may repeat, the receiver tries another worker, up to three workers in all, while the deadline allows: for a call with `key`, the next in the order of section 6.9; for a call with `any`, a new choice by two choices among the workers not tried yet, with the draws of the next attempt. Any other `once` function is never repeated: it goes to exactly one worker, whichever load chose, and its failure goes back to the caller, whatever the flag says. A function the receiver has no law for is `once`. When it forwards a call, a worker sets `idempotent` to whether the function may repeat. A worker with functions of its own program states their laws when it registers them, and a function registered without one is `once`.
 
-**Relays.** A call to another worker goes over a relayed link (section 9.8) when the caller has no direct one. If that link ends while the call waits for its reply, because a relay failed, the call is sent again to the same worker through the next relay when the function's law is `read-only` or `idempotent`, up to three attempts in all, while the deadline allows; a `once` call fails with `unavailable` and is not sent again. This holds for calls with `key`, calls with `any` and calls to a named worker alike, before any retry on another worker. The callee's law decides, as for every retry: a call goes over one path at a time, and only a call that may repeat is ever sent over a second one.
+**Relays.** A call to another worker goes over a relayed link (section 9.8) when the caller has no direct one. If that link ends while the call waits for its reply, because a relay failed, the call is sent again to the same worker through the next relay when the function may repeat, up to three attempts in all, while the deadline allows; a `once` call fails with `unavailable` and is not sent again. This holds for calls with `key`, calls with `any` and calls to a named worker alike, before any retry on another worker. The callee's law decides, as for every retry: a call goes over one path at a time, and only a call that may repeat is ever sent over a second one.
 
 **Draining.** A worker about to leave announces `health = draining`, waits for the group to hear it (the reference runtime waits three rounds of its membership loop), keeps answering the calls it gets until those it runs have finished or its grace time ends, and then leaves (section 9.2). Keyed calls and calls with `any` go elsewhere meanwhile, as do `peer.call-any` and `peer.call-key`; calls sent to it directly still run.
 
@@ -1601,8 +1661,8 @@ A **type** is text for a primitive type (`bool`, `s8` to `s64`, `u8` to `u64`, `
 
 1. refuses a call to the component's own service with `invalid`: those are calls within the group (section 9.3);
 2. finds the service (above) and its description, and refuses a function the description does not have with `not-found`;
-3. sends a `call` with `any` set (section 9.3) to one of the service's listed workers, chosen at random, over a link that its own worker opens to that worker. The receiving worker runs it or forwards it once, by load, within its group. Callables in the arguments are lent on that link, and those in the result are borrowed from it (section 9.4), so they work across services as within one;
-4. moves on to the next listed worker when a link does not open, since nothing was sent; and sends the call again, to the next worker, only when it failed with `unavailable` or `timeout` and the callee's law for the function, from the description, is `read-only` or `idempotent`. A function without a law is `once`. A call is sent at most three times in all, and every attempt shares one deadline, 10 seconds in the reference implementation;
+3. sends a `call` with `any` set (section 9.3) to one of the service's listed workers, in an order drawn for the call (step 4), over a link that its own worker opens to that worker. The receiving worker runs it or forwards it once, by load, within its group. Callables in the arguments are lent on that link, and those in the result are borrowed from it (section 9.4), so they work across services as within one;
+4. moves on to the next listed worker when a link does not open, since nothing was sent; and sends the call again, to the next worker, only when it failed with `unavailable` or `timeout` and the function may repeat by the description: its law is `read-only` or `idempotent`, or it is `once` and names an effect key (section 9.11). Every send of the call carries one request id, and the listed worker it starts from is drawn at that id (label `retry-order`, section 6.10), so that every send keeps one order. A function without a law is `once`. A call is sent at most three times in all, and every attempt shares one deadline, 10 seconds in the reference implementation;
 5. returns the result's value, its callables as handles, and its sessions as `dynamic.session` handles (below).
 
 **On whose behalf.** A component in kernel mode acts as its caller, never as itself. While it runs a call that presented a credential (section 14.9), each call its host sends for it, through `dynamic`, a session or `manage`, presents that caller's credential, attenuated by one block (section 14.4) to the action `call`, to the service called (for `manage`, to no target), and to the peer ID of the component's own worker. The callee checks it as any caller's, and the copy is good for nothing else. A call the component makes while it runs no call for a caller, or for a caller without a credential, presents no credential. A credential that cannot take one more block (section 14.1) is presented as it is.
@@ -1635,6 +1695,60 @@ The service management interface, `noxerve:platform/manage`, is a contract betwe
 The laws are part of the contract: a manager registers each function with the law above, and a caller's host repeats a call by that law (section 9.9). `start`, `stop` and `apply` are idempotent because a change that leaves the deployment as it is makes no new epoch: the manager answers it with the current one. The deployment's **epoch** numbers its successive sets of services (the WIT field `generation`, planned to be named `epoch`); `rollback` applies the set of the previous epoch under a new epoch. A **cursor** is opaque to the caller: `logs` returns the output written since it, and the cursor to pass next; the empty text starts with the latest output.
 
 A host finds the manager as the host program says when it grants kernel mode (section 9.9): at the addresses it names, or as the service its list shows exporting `noxerve:platform/manage`. With no manager, every `manage` function fails with `unavailable`.
+
+### 9.11 Effect records
+
+A `once` function whose law names an `effect-key` (section 8.4) runs at most once for each value of that parameter, across all the workers of its service, their crashes, and every retry and copy of its calls: the callee's runtime library keeps an **effect record** for each key it has taken, in the service's register named `noxerve:effects` (keyed state with `linearizable` consistency, section 9.5; a name that no service can declare, since a declared name has no `:`). This makes such a function one that may repeat (section 9.3).
+
+**Hashes and slots.** For a call of `function`, by its full name `interface.function` with the interface's full name, whose key parameter holds the value `v` and whose arguments are `args`:
+
+```text
+key   = BLAKE3-derive-key("noxerve 2026 effect key",
+            u64be(len(function)) || function || cbor(v))
+args  = BLAKE3-derive-key("noxerve 2026 effect arguments", cbor(args))
+slot  = (u64be-decode(key[0..8]) × 1024) >> 64       128-bit; 0 to 1023
+register key = u64be(len(function)) || function || u64be(slot)
+```
+
+where `cbor` is the encoding of section 5 (of `args`, the array of the arguments). A slot holds the records of every key that falls in it, and one **floor** per worker whose roots used it.
+
+**Slot value.** The register holds the slot as a NoxDataType byte string whose bytes are:
+
+```text
+slot   = u8(1) || u32be(n) || record × n || u32be(m) || floor × m
+record = key[32] || args[32] || u32be(u) || root × u || state
+root   = u64be(worker) || u64be(incarnation) || u64be(number)
+state  = u8(0) || u64be(worker) || u64be(incarnation) || u64be(run)    running, under this claim
+       | u8(1) || u32be(len) || outcome                                done
+floor  = u64be(worker) || u64be(incarnation) || u64be(number)
+```
+
+Records are in ascending order of key, roots in ascending order of (worker, incarnation, number), floors in ascending order of worker, with no repeats; every record has at least one root, and nothing follows the last floor. A reader refuses any other bytes. A slot with no records and no floors is written as no value. The **outcome** is the CBOR of a map with one entry: `{"value": v}` for the function's result, or `{"failure": f}` with the failure map of section 9.1. A result that holds callables is recorded as a `failed` failure, since a replay cannot give them again; a failure of the run with `unavailable` or `timeout` is recorded as `failed`, since the function ran.
+
+A **claim** names the worker that runs an attempt, its incarnation and a run number unique within that start. A floor `(w, i, n)` closes every root of worker `w` with an incarnation below `i`, and every root of incarnation `i` with a number below `n`.
+
+**Collection.** Before it decides, a worker **collects** the slot it read, by what it knows of marks and starts (section 9.3), with `RETAIN = 1024`:
+
+1. For each root of each record whose incarnation is above its worker's floor's (or whose worker has none), the floor becomes `(worker, incarnation, 0)`.
+2. For each floor `(w, i, n)`: if the start `(w, i)` is over, `n` becomes 2⁶⁴ − 1; otherwise, if the worker knows a mark `μ` for `(w, i)`, `n` becomes `max(n, μ − RETAIN)` (0 if `μ < RETAIN`).
+3. A record goes if its floors close every one of its roots, and it is done or its claim has stopped. A claim has stopped when its start is over, or, on its own worker, when no attempt of it still runs there.
+
+Floors only rise, so a root closed once stays closed. A record outlives its roots by `RETAIN` roots of their caller's start: a call that repeats one of the caller's last 1024 calls still finds it. Nothing in collection reads a clock.
+
+**An attempt.** A worker runs an attempt of a call of such a function, whose root is `r`, under a claim `c` of its own, by reading the slot, collecting it, and taking the first step that applies:
+
+1. The record of `key` is running under `c`: **run** the function (an earlier compare-and-set of the attempt took effect after all, perhaps after `r` closed).
+2. `r` is closed, by a floor of the collected slot, by a mark the worker knows, or because its start is over: refuse with `failed`.
+3. No record of `key`: **claim**. Write the collected slot with a record of `key`, `args`, the root `r` and the state running under `c`, by compare-and-set from the value read; if it took effect, run the function, and otherwise read again.
+4. The record's `args` differ: refuse with `invalid`.
+5. `r` is not among the record's roots: **adopt**. Write the collected slot with `r` added, by compare-and-set, and read again.
+6. The record is done: answer with its outcome.
+7. The record runs under a claim that has stopped: write the record done, with the outcome `{"failure": {"kind": "failed", ...}}` saying that its effect may or may not have taken place, by compare-and-set, and read again.
+8. Otherwise another attempt runs: read again at the worker's own pace, until the call's deadline.
+
+After the function runs, the attempt reads, collects and writes the record done with its outcome by compare-and-set, as long as the record runs under `c`; then it answers with the outcome. If the call's deadline passes first, it answers and goes on recording in the background, its claim still running, until the outcome is written or the record no longer runs under `c`. Every few of its membership rounds (10 in the reference implementation), a worker also collects each slot it has written, and writes any record that runs under a claim of its own start that stopped done as above.
+
+Each of these writes is one compare-and-set on one register key (section 7.4): no lock, no leader, and no order among keys. A run takes effect only after its claim did, so a crash leaves a claim without an effect, never an effect without a claim, and a claim is never run twice. [`spec/vectors/effects.json`](../spec/vectors/effects.json) lists key hashes with their slots and register keys, argument hashes, root and child request ids, and slot values with their bytes.
 
 ## 10. Versioning and extension
 
@@ -1691,7 +1805,9 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `net.json` | peer IDs from fixed public keys, peer ID text forms, frame encodings and limits, QUIC parameters, the parameters of the relayed link's session, the Unix handshake byte by byte, link addresses (sections 2 to 4) |
 | `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_cluster` results, the last under the key `prefer_site` (section 6) |
+| `draw.json` | draw keys, draws at every kind of pedigree and label with their indices, two-choices candidates by attempt (sections 6.9 and 6.10) |
 | `fencing.json` | tag order, stamped writes, freshest reads, quorum validity (section 7) |
+| `effects.json` | effect key and argument hashes, slots and their register keys, root and child request ids, slot values byte for byte (sections 9.3 and 9.11) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
 | `epoch.json` | epoch order, an epoch counter replica's answers, recoveries recorded and answers while recovering (section 7.8) |
 | `state.json` | `hello` frames with an incarnation, `map` entries with their digests, and `register` and `epoch` frames byte for byte (sections 2.5, 9.1 and 9.5) |
@@ -1699,7 +1815,7 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
-The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, written from this text.
+The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-placement/tests/draw_vectors.rs`, `crates/noxerve-replication/tests/effect_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, and the draw and effect vector tests one of sections 6.10 and 9.11, each written from this text.
 
 ## 13. Open questions
 
@@ -1715,7 +1831,7 @@ The points below describe what the code does today where its behaviour looks acc
 8. **Score ties.** Equal scores are broken by the larger identifier first (sections 6.4, 6.7). Ties are practically impossible, but the direction is arbitrary.
 9. **`L(h)` at the top.** `h` drops the lowest bit of the score, and `L` truncates; `L(h) = 1` for the largest `h`, where the exact value is near 0. This only affects the ordering among the very highest scores and is exact as specified.
 10. **Placement seed.** The seed is any byte string; there is no text form that is decoded as hex, so two programs that mean the same seed must give the same bytes.
-11. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id.
+11. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id. A function that writes through a `once` law with an effect key does not meet this: every copy of its call after the first answers from the record (section 9.11).
 12. **Unlimited publishers.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
 13. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts folder entries within the destination, and refuses link, device and every other kind of entry.
 14. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
@@ -1737,8 +1853,11 @@ The points below describe what the code does today where its behaviour looks acc
 30. **The peer ID a relayed link expects.** The opening end takes the accepting end's peer ID from membership metadata, and checks only that it hashes to that worker id (section 2.4): 63 bits. A worker that gossiped another worker's record with a peer ID of its own would need a key whose peer ID agrees with the target's in those 63 bits.
 31. **Late refusals.** A stream that its opener gave up on before the answer came is closed by the opener; a relay that opens the next hop afterwards keeps that half until its link ends.
 32. **Back to direct.** A relayed link stays in use until it ends, even when a direct link has become possible.
-33. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results.
+33. **Descriptions of a program's own functions.** A worker that runs a program's own functions describes their names and laws, not their types (section 9.9), so `dynamic` cannot check arguments against them before it sends a call, and cannot find sessions in their results. Nor do they name effect keys, so `dynamic` sends a keyed `once` function of a program only once.
 34. **Which description.** A service whose workers run two packages during an update has two descriptions; the host keeps descriptions by digest, but a call goes to any listed worker, whichever package it runs.
+35. **Retention is fixed.** `RETAIN` (1024 roots) and the 256 roots a client's connection keeps open are constants of the reference implementation, not negotiated (section 9.11): a worker with a smaller `RETAIN` collects records that another would keep.
+36. **Floors of workers that never return.** A slot keeps one floor for every worker whose roots used it, also after that worker's id has left the group for good (section 9.11).
+37. **Who may name a request id.** A client's `request` only decides its call's draws (section 6.10), which the client cannot predict, and is not checked; two clients that send the same id draw the same workers.
 
 ## 14. Caller credentials (version 0, provisional)
 

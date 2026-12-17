@@ -28,6 +28,7 @@ noxerve-datatype = { path = "../crates/noxerve-datatype" }
 noxerve-membership = { path = "../crates/noxerve-membership" }
 noxerve-net = { path = "../crates/noxerve-net", features = ["fuzzing"] }
 noxerve-pkg = { path = "../crates/noxerve-pkg" }
+noxerve-placement = { path = "../crates/noxerve-placement" }
 noxerve-runtime = { path = "../crates/noxerve-runtime" }
 tokio = { version = "1", features = ["rt", "io-util", "macros"] }
 
@@ -93,6 +94,13 @@ bench = false
 [[bin]]
 name = "hold"
 path = "fuzz_targets/hold.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spaces"
+path = "fuzz_targets/spaces.rs"
 test = false
 doc = false
 bench = false

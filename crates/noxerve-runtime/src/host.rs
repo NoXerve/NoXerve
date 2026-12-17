@@ -32,12 +32,19 @@ use wasmtime::component::{
     Type, Val,
 };
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
-use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+use crate::spaces::wasi::{SpacesCtx, SpacesView};
+use crate::spaces::{Mode, Spaces, local::Local};
 
 use crate::callables::{Handle, Route};
+use crate::effects::EffectKey;
 use crate::mesh::{Answer, Mesh};
+use crate::pedigree::Pedigree;
 use crate::serve::Job;
 use crate::wire::{DROP_SESSION, Failure, FailureKind, Stored};
+use noxerve_replication::effect::RequestId;
+use std::collections::HashMap;
 
 pub use crate::callables::CallableRef;
 
@@ -104,6 +111,9 @@ pub enum HostError {
     /// A file or directory could not be prepared.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// The worker's storage spaces could not be opened.
+    #[error("storage spaces: {0}")]
+    Spaces(#[from] crate::spaces::Error),
     /// The function name does not match any export.
     #[error("no exported function `{0}`")]
     NoSuchFunction(String),
@@ -197,7 +207,7 @@ impl Host {
         let engine = Engine::new(&config)?;
 
         let mut user = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut user)?;
+        crate::spaces::wasi::add_to_linker(&mut user, WorkerState::spaces)?;
         types::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         group::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         peer::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
@@ -205,7 +215,7 @@ impl Host {
         hold::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         log::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         let mut kernel = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut kernel)?;
+        crate::spaces::wasi::add_to_linker(&mut kernel, WorkerState::spaces)?;
         bindings::KernelWorker::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
 
         // Advance the epoch so running guests yield regularly.
@@ -258,6 +268,8 @@ pub(crate) struct HostedConfig {
 /// The per-worker data the platform imports work on.
 pub(crate) struct WorkerState {
     wasi: WasiCtx,
+    /// The worker's storage spaces, its `wasi:filesystem`.
+    spaces: SpacesCtx,
     table: ResourceTable,
     limits: StoreLimits,
     me: WorkerId,
@@ -268,6 +280,12 @@ pub(crate) struct WorkerState {
     kernel: Option<kernel::KernelState>,
     /// Who made the call the worker is running, as its credential says.
     caller: Option<Arc<crate::credentials::Caller>>,
+    /// The request id, root and mark of the call the worker is running:
+    /// the calls the component makes are its children.
+    pedigree: Option<Pedigree>,
+    /// How many times the component sent each of its calls while running
+    /// this one: a call sent again is its next attempt.
+    attempts: HashMap<RequestId, u32>,
 }
 
 impl WasiView for WorkerState {
@@ -280,6 +298,14 @@ impl WasiView for WorkerState {
 }
 
 impl WorkerState {
+    /// The worker's `wasi:filesystem`.
+    fn spaces(&mut self) -> SpacesView<'_> {
+        SpacesView {
+            ctx: &self.spaces,
+            table: &mut self.table,
+        }
+    }
+
     /// Takes the callables a guest passed in. Each own callable that leaves
     /// the worker is counted from now on.
     fn take_callables(&mut self, handles: Vec<Resource<Handle>>) -> wasmtime::Result<Vec<Handle>> {
@@ -399,11 +425,27 @@ fn arguments(value: Value) -> Result<Vec<Value>, WitError> {
 }
 
 impl WorkerState {
-    /// Sends a peer call once to `target`, a worker the runtime library
-    /// chose, with the deadline of every peer call.
+    /// The pedigree of a call of `function` with `args` that the component
+    /// makes: a child of the call it runs, or a new root; and the attempt
+    /// it is, counting the times the component sent the same call while
+    /// running this one.
+    pub(super) fn begin(
+        &mut self,
+        function: &str,
+        args: &[Value],
+    ) -> (Pedigree, Option<crate::pedigree::RootGuard>, u32) {
+        let (pedigree, root) = self.mesh.begin(self.pedigree, function, args);
+        let n = self.attempts.entry(pedigree.request).or_insert(0);
+        let attempt = *n;
+        *n += 1;
+        (pedigree, root, attempt)
+    }
+
+    /// Sends a peer call once to the worker `choose` picks for its
+    /// pedigree and attempt, with the deadline of every peer call.
     async fn call_chosen(
         &mut self,
-        target: Option<WorkerId>,
+        choose: impl FnOnce(&Mesh, &Pedigree, u32) -> Option<WorkerId>,
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
@@ -411,14 +453,15 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
-        let Some(target) = target else {
-            return Ok(Err(WitError::Invalid(format!(
-                "`{function}` has no other worker to run on; this worker calls its own functions directly"
-            ))));
-        };
         let args = match arguments(value) {
             Ok(args) => args,
             Err(e) => return Ok(Err(e)),
+        };
+        let (pedigree, _root, attempt) = self.begin(&function, &args);
+        let Some(target) = choose(&self.mesh, &pedigree, attempt) else {
+            return Ok(Err(WitError::Invalid(format!(
+                "`{function}` has no other worker to run on; this worker calls its own functions directly"
+            ))));
         };
         let deadline = std::time::Instant::now() + crate::mesh::CALL_DEADLINE;
         let answer = self
@@ -430,6 +473,7 @@ impl WorkerState {
                 handles,
                 crate::mesh::Origin {
                     caller: self.caller.clone(),
+                    pedigree: Some(pedigree),
                     ..Default::default()
                 },
                 deadline,
@@ -460,9 +504,17 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(Err(e)),
         };
+        let (pedigree, _root, _) = self.begin(&function, &args);
         let answer = self
             .mesh
-            .peer_call(target, &function, args, handles, self.caller.as_deref())
+            .peer_call(
+                target,
+                &function,
+                args,
+                handles,
+                self.caller.as_deref(),
+                pedigree,
+            )
             .await;
         self.answer(answer)
     }
@@ -472,8 +524,9 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let target = self.mesh.choose_any(false, &[]);
-        self.call_chosen(target, function, args).await
+        // Attempt n draws its two choices at the call's request id and n.
+        let choose = |mesh: &Mesh, p: &Pedigree, n: u32| mesh.choose_any(false, &[], &p.request, n);
+        self.call_chosen(choose, function, args).await
     }
 
     async fn call_key(
@@ -483,9 +536,11 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let order = self.mesh.key_order(&key, false);
-        let target = (!order.is_empty()).then(|| order[attempt as usize % order.len()]);
-        self.call_chosen(target, function, args).await
+        let choose = |mesh: &Mesh, _: &Pedigree, _: u32| {
+            let order = mesh.key_order(&key, false);
+            (!order.is_empty()).then(|| order[attempt as usize % order.len()])
+        };
+        self.call_chosen(choose, function, args).await
     }
 
     async fn broadcast(
@@ -509,9 +564,10 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
+        let (pedigree, _root, _) = self.begin(&function, &args);
         let answers = self
             .mesh
-            .broadcast(&function, args, handles, self.caller.clone())
+            .broadcast(&function, args, handles, self.caller.clone(), pedigree)
             .await;
         let mut out = Vec::with_capacity(answers.len());
         for (w, answer) in answers {
@@ -685,12 +741,13 @@ impl Hosted {
         } else {
             &host.user
         };
-        let wasi = sandbox(&manifest.storage, &config.root, config.assets.as_deref())?;
+        let (wasi, spaces) = sandbox(&manifest.storage, &config.root, config.assets.as_deref())?;
         let limits = StoreLimitsBuilder::new()
             .memory_size(manifest.limits.memory_mb as usize * 1024 * 1024)
             .build();
         let state = WorkerState {
             wasi,
+            spaces,
             table: ResourceTable::new(),
             limits,
             me: config.mesh.me(),
@@ -703,6 +760,8 @@ impl Hosted {
                 .collect(),
             kernel: config.kernel.map(kernel::KernelState::new),
             caller: None,
+            pedigree: None,
+            attempts: HashMap::new(),
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -821,15 +880,21 @@ impl Hosted {
                 handles,
                 sessions,
                 caller,
+                pedigree,
                 reply,
                 ..
             } => {
-                self.store.data_mut().caller = caller;
+                let state = self.store.data_mut();
+                state.caller = caller;
+                state.pedigree = pedigree;
                 let answer = match self.call_with(&function, args, handles, sessions).await {
                     Ok(r) => Ok((r.value, r.callables)),
                     Err(e) => Err(e.failure()),
                 };
-                self.store.data_mut().caller = None;
+                let state = self.store.data_mut();
+                state.caller = None;
+                state.pedigree = None;
+                state.attempts.clear();
                 let _ = reply.send(answer);
             }
             Job::Invoke {
@@ -969,8 +1034,10 @@ impl Hosted {
     /// manifest's `[laws]`, under both names a call may use: with the
     /// interface's short name (`greet.echo`) and with its full name
     /// (`example:hello/greet@0.1.0.echo`). A function without a law, which
-    /// a checked package cannot have, is `once`.
-    pub fn laws(&self) -> Vec<(String, Law)> {
+    /// a checked package cannot have, is `once`. With each, its effect key
+    /// if it names one: the position of the parameter, and the function's
+    /// full name.
+    pub(crate) fn keyed_laws(&self) -> Vec<(String, Law, Option<EffectKey>)> {
         let engine = self.store.engine();
         let mut out = Vec::new();
         for (name, export) in self.component.component_type().exports(engine) {
@@ -980,13 +1047,18 @@ impl Hosted {
             if let ComponentItem::ComponentInstance(instance) = export.ty {
                 let short = short_name(name);
                 for (function, item) in instance.exports(engine) {
-                    if matches!(item.ty, ComponentItem::ComponentFunc(_)) {
-                        let law = self
-                            .manifest
-                            .law_of(Some(name), function)
-                            .map_or(Law::Once, |l| l.law);
-                        out.push((format!("{short}.{function}"), law));
-                        out.push((format!("{name}.{function}"), law));
+                    if let ComponentItem::ComponentFunc(f) = item.ty {
+                        let declared = self.manifest.law_of(Some(name), function);
+                        let law = declared.map_or(Law::Once, |l| l.law);
+                        let key = declared
+                            .and_then(|l| l.effect_key.as_deref())
+                            .and_then(|param| f.params().position(|(p, _)| p == param))
+                            .map(|param| EffectKey {
+                                param,
+                                function: format!("{name}.{function}"),
+                            });
+                        out.push((format!("{short}.{function}"), law, key.clone()));
+                        out.push((format!("{name}.{function}"), law, key));
                     }
                 }
             }
@@ -1384,28 +1456,44 @@ fn short_name(interface: &str) -> &str {
     tail.split_once('@').map_or(tail, |(n, _)| n)
 }
 
-/// The worker's WASI context: no environment, no arguments, no network
-/// sockets, and no files except the spaces its manifest declares.
-fn sandbox(storage: &Storage, root: &Path, assets: Option<&Path>) -> Result<WasiCtx, HostError> {
+/// The worker's WASI context and its storage spaces: no environment, no
+/// arguments, no network sockets, and no files except the spaces its
+/// manifest declares, each held to its size, and the package's assets,
+/// read-only. The host serves `wasi:filesystem` itself (see
+/// [`crate::spaces`]); wasmtime-wasi's has no preopens and is not linked.
+fn sandbox(
+    storage: &Storage,
+    root: &Path,
+    assets: Option<&Path>,
+) -> Result<(WasiCtx, SpacesCtx), HostError> {
     let mut b = WasiCtxBuilder::new();
     b.inherit_stderr();
     b.allow_tcp(false)
         .allow_udp(false)
         .allow_ip_name_lookup(false);
-    if storage.data.is_some() {
-        let dir = root.join("data");
-        std::fs::create_dir_all(&dir)?;
-        b.preopened_dir(&dir, Storage::DATA, FsPerms::ReadWrite)?;
-    }
-    if storage.cache.is_some() {
-        let dir = root.join("cache");
-        std::fs::create_dir_all(&dir)?;
-        b.preopened_dir(&dir, Storage::CACHE, FsPerms::ReadWrite)?;
+    let mut dirs = Vec::new();
+    let mut modes = Vec::new();
+    let mut paths = Vec::new();
+    for (space, name, path) in [
+        (storage.data, "data", Storage::DATA),
+        (storage.cache, "cache", Storage::CACHE),
+    ] {
+        if let Some(space) = space {
+            // Private to the host's account, whoever made `root`.
+            let dir = root.join(name);
+            noxerve_net::create_private_dir(&dir)?;
+            dirs.push(dir);
+            modes.push(Mode::Sized(space.size_bytes()));
+            paths.push(path);
+        }
     }
     if let Some(dir) = assets.filter(|d| d.is_dir()) {
-        b.preopened_dir(dir, Storage::ASSETS, FsPerms::ReadOnly)?;
+        dirs.push(dir.to_owned());
+        modes.push(Mode::ReadOnly);
+        paths.push(Storage::ASSETS);
     }
-    Ok(b.build())
+    let spaces = Spaces::new(Box::new(Local::new(&dirs)?), &modes)?;
+    Ok((b.build(), SpacesCtx::new(Arc::new(spaces), &paths)))
 }
 
 #[cfg(test)]
@@ -1416,6 +1504,10 @@ mod tests {
 
     pub(super) const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     pub(super) const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
+    /// A service that writes to its storage spaces (examples/files), with
+    /// a `/data` of 1 MiB.
+    const FILES_WASM: &[u8] = include_bytes!("../testdata/files.wasm");
+    const FILES_MANIFEST: &str = include_str!("../testdata/files.toml");
 
     /// Hosts the hello component as the service `manifest` describes,
     /// with the grant `kernel`.
@@ -1424,8 +1516,20 @@ mod tests {
         manifest: Manifest,
         kernel: Option<crate::kernel::Kernel>,
     ) -> Result<Hosted, HostError> {
+        spawn_component(root, HELLO_WASM, manifest, kernel, None).await
+    }
+
+    /// Hosts `wasm` as the service `manifest` describes, with the grant
+    /// `kernel` and the package assets `assets`.
+    async fn spawn_component(
+        root: &Path,
+        wasm: &[u8],
+        manifest: Manifest,
+        kernel: Option<crate::kernel::Kernel>,
+        assets: Option<PathBuf>,
+    ) -> Result<Hosted, HostError> {
         let host = Host::new(None).unwrap();
-        let component = host.compile(HELLO_WASM).unwrap();
+        let component = host.compile(wasm).unwrap();
         let (mesh, inbox) = Mesh::new(MeshConfig {
             key: Arc::new(PeerKey::generate().unwrap()),
             service: manifest.service.id.clone(),
@@ -1457,7 +1561,7 @@ mod tests {
             mesh,
             inbox,
             root: root.into(),
-            assets: None,
+            assets,
             kernel,
         };
         Hosted::spawn(&host, &component, manifest, config).await
@@ -1560,7 +1664,14 @@ mod tests {
         }
 
         // The laws come from the manifest, under both names of a function.
-        let laws: std::collections::HashMap<String, Law> = w.laws().into_iter().collect();
+        let laws: std::collections::HashMap<String, Law> = w
+            .keyed_laws()
+            .into_iter()
+            .map(|(name, law, key)| {
+                assert_eq!(key, None, "{name} names no effect key");
+                (name, law)
+            })
+            .collect();
         assert_eq!(laws["greet.echo"], Law::ReadOnly);
         assert_eq!(laws["example:hello/greet@0.1.0.echo"], Law::ReadOnly);
         assert_eq!(laws["greet.greeter"], Law::Idempotent);
@@ -1810,5 +1921,171 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(answer, Err(WitError::Unavailable(_))));
+    }
+
+    /// The files service, as a worker whose directory is `root`.
+    async fn files(root: &Path, assets: &Path) -> Hosted {
+        let manifest = Manifest::parse(FILES_MANIFEST).unwrap();
+        let mut w = spawn_component(root, FILES_WASM, manifest, None, Some(assets.into()))
+            .await
+            .unwrap();
+        w.start().await.unwrap().unwrap();
+        w
+    }
+
+    /// `files.fill`: appends `len` bytes to `path` through `std::fs`.
+    async fn fill(w: &mut Hosted, path: &str, len: u64) -> Result<u64, (String, u64)> {
+        let args = [Val::String(path.into()), Val::U64(len)];
+        let out = w.call("files.fill", &args).await.unwrap();
+        match &out[..] {
+            [Val::Result(Ok(Some(n)))] => match **n {
+                Val::U64(n) => Ok(n),
+                ref other => panic!("{other:?}"),
+            },
+            [Val::Result(Err(Some(e)))] => match &**e {
+                Val::Tuple(t) => match &t[..] {
+                    [Val::String(kind), Val::U64(n)] => Err((kind.clone(), *n)),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `files.size` or `files.remove` on `path`: the length, or the kind
+    /// of the error.
+    async fn on(w: &mut Hosted, function: &str, path: &str) -> Result<u64, String> {
+        let out = w.call(function, &[Val::String(path.into())]).await.unwrap();
+        match &out[..] {
+            [Val::Result(Ok(None))] => Ok(0),
+            [Val::Result(Ok(Some(n)))] => match **n {
+                Val::U64(n) => Ok(n),
+                ref other => panic!("{other:?}"),
+            },
+            [Val::Result(Err(Some(e)))] => match &**e {
+                Val::String(kind) => Err(kind.clone()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `files.write-raw`: writes through `wasi:filesystem` itself.
+    async fn write_raw(
+        w: &mut Hosted,
+        name: &str,
+        offset: u64,
+        len: u64,
+        stream: bool,
+    ) -> Result<u64, String> {
+        let args = [
+            Val::String("/data".into()),
+            Val::String(name.into()),
+            Val::U64(offset),
+            Val::U64(len),
+            Val::Bool(stream),
+        ];
+        let out = w.call("files.write-raw", &args).await.unwrap();
+        match &out[..] {
+            [Val::Result(Ok(Some(n)))] => match **n {
+                Val::U64(n) => Ok(n),
+                ref other => panic!("{other:?}"),
+            },
+            [Val::Result(Err(Some(e)))] => match &**e {
+                Val::String(code) => Err(code.clone()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_component_cannot_pass_the_size_of_its_space() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * KIB;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worker");
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("hello.txt"), b"hello").unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("outside/secret"), b"secret").unwrap();
+        let data = root.join("data");
+        let size = |name: &str| std::fs::metadata(data.join(name)).unwrap().len();
+
+        let mut w = files(&root, &assets).await;
+        assert_eq!(fill(&mut w, "/data/a", 512 * KIB).await, Ok(512 * KIB));
+        // A hole counts as written: one byte at 1 MiB does not fit.
+        assert_eq!(
+            write_raw(&mut w, "sparse", MIB, 1, false).await,
+            Err("insufficient-space".into())
+        );
+        assert_eq!(size("sparse"), 0);
+        // `/data` holds 1 MiB: 4 KiB for each name, 512 KiB written. A
+        // write past the rest fails with insufficient-space, through a
+        // descriptor and through a stream, and writes nothing.
+        let room = MIB - 2 * crate::spaces::ENTRY - 512 * KIB;
+        assert_eq!(
+            write_raw(&mut w, "a", 512 * KIB, room + 1, false).await,
+            Err("insufficient-space".into())
+        );
+        assert_eq!(
+            write_raw(&mut w, "a", 0, room + 1, true).await,
+            Err("insufficient-space".into())
+        );
+        // The stream took the pieces of 4096 bytes that fitted, which
+        // fill the space exactly.
+        assert_eq!(size("a"), 512 * KIB + room / 4096 * 4096);
+        assert_eq!(2 * crate::spaces::ENTRY + size("a"), MIB);
+        assert_eq!(
+            write_raw(&mut w, "a", 0, 1, true).await,
+            Err("insufficient-space".into())
+        );
+        // The standard library's own writes stop there too. It writes
+        // through the preview 1 adapter that Rust's wasm32-wasip2 target
+        // embeds, which reports a failed stream write as an I/O error
+        // without asking for its code.
+        let Err((kind, written)) = fill(&mut w, "/data/a", MIB).await else {
+            panic!("more than 1 MiB went into a space of 1 MiB");
+        };
+        assert!(
+            matches!(kind.as_str(), "StorageFull" | "Uncategorized"),
+            "{kind}"
+        );
+        assert_eq!(written, 0, "{written}");
+        assert!(crate::spaces::ENTRY + size("a") <= MIB);
+
+        // A new worker process on the same directory counts the same.
+        drop(w);
+        let mut w = files(&root, &assets).await;
+        assert_eq!(
+            write_raw(&mut w, "a", size("a"), MIB, false).await,
+            Err("insufficient-space".into())
+        );
+        assert_eq!(on(&mut w, "files.remove", "/data/a").await, Ok(0));
+        assert_eq!(fill(&mut w, "/data/b", 512 * KIB).await, Ok(512 * KIB));
+
+        // Nothing outside the space is reachable, and assets are read-only.
+        assert_eq!(
+            on(&mut w, "files.size", "/data/../outside/secret").await,
+            Err("PermissionDenied".into())
+        );
+        assert_eq!(on(&mut w, "files.size", "/assets/hello.txt").await, Ok(5));
+        assert_eq!(
+            fill(&mut w, "/assets/new", 1).await,
+            Err(("ReadOnlyFilesystem".into(), 0))
+        );
+        assert_eq!(
+            on(&mut w, "files.remove", "/assets/hello.txt").await,
+            Err("ReadOnlyFilesystem".into())
+        );
+        assert!(assets.join("hello.txt").is_file());
+        assert!(!assets.join("new").exists());
+        // The worker has no /cache: its manifest declares none.
+        assert_eq!(
+            fill(&mut w, "/cache/x", 1).await.map_err(|(kind, _)| kind),
+            Err("NotFound".into())
+        );
     }
 }
