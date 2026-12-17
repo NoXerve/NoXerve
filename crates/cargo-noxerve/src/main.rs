@@ -14,13 +14,21 @@
 //! * `cargo noxerve verify <package> --publisher <key>`: checks the
 //!   signature against trusted publisher keys, and optionally against a
 //!   revocation list;
-//! * `cargo noxerve revoke`: writes a signed revocation list;
+//! * `cargo noxerve revoke`: writes a signed revocation list, or one for a
+//!   threshold key to sign;
+//! * `cargo noxerve threshold`: makes threshold keys, which `k` of `n` key
+//!   holders sign with, and runs their signing rounds, one step per
+//!   command (see the `threshold` module);
+//! * `cargo noxerve credential prepare`: a credential for a threshold
+//!   issuer key to sign;
 //! * `cargo noxerve place <key>`: shows which workers placement picks for a
 //!   key, as every worker computes it.
 //!
 //! Installed with `cargo install --path crates/cargo-noxerve`, cargo runs it as
 //! `cargo noxerve`. Running and calling services is the work of programs that
 //! embed the runtime library, such as a service manager and a shell.
+
+mod threshold;
 
 use clap::{Parser, Subcommand};
 use noxerve_pkg::signing::{
@@ -86,22 +94,30 @@ enum Command {
     Verify {
         /// The .nox file. Its signature is <package>.sig.
         package: PathBuf,
-        /// A trusted publisher's public key (64 hex digits). Repeat it for
-        /// more.
-        #[arg(long, value_name = "PUBLIC_KEY", required = true)]
+        /// A trusted publisher: its public key (64 hex digits), or the key
+        /// record of a threshold key. Repeat it for more.
+        #[arg(long, value_name = "KEY", required = true)]
         publisher: Vec<String>,
         /// A revocation list to check against.
         #[arg(long, value_name = "LIST_FILE", requires = "revoker")]
         revocations: Option<PathBuf>,
-        /// A trusted revocation key's public key, for the list.
-        #[arg(long, value_name = "PUBLIC_KEY")]
+        /// A trusted revocation key, for the list: its public key, or the
+        /// key record of a threshold key.
+        #[arg(long, value_name = "KEY")]
         revoker: Vec<String>,
     },
-    /// Write a revocation list, signed with a revocation key.
+    /// Write a revocation list, signed with a revocation key, or unsigned
+    /// for a threshold key to sign (`threshold request --revocations`).
+    #[command(group(clap::ArgGroup::new("by").required(true).args(["key", "signer"])))]
     Revoke {
         /// The revocation key's file.
         #[arg(short, long, value_name = "KEY_FILE")]
-        key: PathBuf,
+        key: Option<PathBuf>,
+        /// The key that will sign the list elsewhere, as for a threshold
+        /// key: its public key or its key record. The list is written
+        /// without its signature.
+        #[arg(long, value_name = "KEY")]
+        signer: Option<String>,
         /// The list's epoch: larger than every list signed before.
         #[arg(long)]
         epoch: u64,
@@ -114,6 +130,17 @@ enum Command {
         /// Where to write the list.
         #[arg(short, long)]
         out: PathBuf,
+    },
+    /// Make threshold keys and sign with them: k of n key holders sign,
+    /// in rounds, with files passed between them.
+    Threshold {
+        #[command(subcommand)]
+        command: threshold::ThresholdCommand,
+    },
+    /// Credentials for an issuer key that signs elsewhere.
+    Credential {
+        #[command(subcommand)]
+        command: CredentialCommand,
     },
     /// Show which workers placement picks for a key.
     Place {
@@ -132,6 +159,29 @@ enum Command {
         /// node that starts a group without a seed uses.
         #[arg(long)]
         seed: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CredentialCommand {
+    /// Write a credential without its signature, for a threshold issuer
+    /// key to sign (`threshold request --credential`).
+    Prepare {
+        /// The issuer key: its public key, or its key record.
+        #[arg(long, value_name = "KEY")]
+        issuer: String,
+        /// The subject the credential names.
+        #[arg(long)]
+        subject: String,
+        /// A group of the subject. Repeat it for more.
+        #[arg(long)]
+        group: Vec<String>,
+        /// The trust set's revocation epoch the credential belongs to.
+        #[arg(long)]
+        epoch: u64,
+        /// Where to write it. It is as secret as the credential.
+        #[arg(short, long)]
+        out: PathBuf,
     },
 }
 
@@ -178,16 +228,28 @@ fn run(command: Command) -> Result<(), Error> {
         } => verify(&package, &publisher, revocations.as_deref(), &revoker)?,
         Command::Revoke {
             key,
+            signer,
             epoch,
             package,
             revoke_key,
             out,
         } => {
-            let key = read_key(&key)?;
             let list = Revocations::new(epoch)
                 .digests(parse_all(&package, "package digest")?)
-                .keys(parse_all(&revoke_key, "public key")?)
-                .sign(&key);
+                .keys(parse_all(&revoke_key, "public key")?);
+            let Some(key) = key else {
+                let signer = threshold::read_root(signer.as_deref().expect("clap requires one"))?;
+                std::fs::write(&out, list.unsigned(&signer.key))?;
+                println!("{}", out.display());
+                println!(
+                    "epoch {epoch}: {} package(s), {} key(s), to be signed by {}",
+                    list.digests.len(),
+                    list.keys.len(),
+                    threshold::describe_key(&signer.key, signer.threshold)
+                );
+                return Ok(());
+            };
+            let list = list.sign(&read_key(&key)?);
             std::fs::write(&out, list.to_bytes())?;
             println!("{}", out.display());
             println!(
@@ -197,6 +259,17 @@ fn run(command: Command) -> Result<(), Error> {
                 hex(&list.signer)
             );
         }
+        Command::Threshold { command } => threshold::run(command)?,
+        Command::Credential {
+            command:
+                CredentialCommand::Prepare {
+                    issuer,
+                    subject,
+                    group,
+                    epoch,
+                    out,
+                },
+        } => threshold::prepare_credential(&issuer, &subject, &group, epoch, &out)?,
         Command::Place {
             key,
             service,
@@ -284,10 +357,10 @@ fn verify(
     revocations: Option<&Path>,
     revokers: &[String],
 ) -> Result<(), Error> {
-    let trust = PackageTrust::new(
-        parse_all(publishers, "public key")?,
-        parse_all(revokers, "public key")?,
-    );
+    let roots = |texts: &[String]| -> Result<Vec<_>, Error> {
+        texts.iter().map(|t| threshold::read_root(t)).collect()
+    };
+    let trust = PackageTrust::from_roots(roots(publishers)?, roots(revokers)?);
     let info = noxerve_pkg::inspect(package)?;
     let digest = from_hex(&info.digest).expect("a hex digest");
     let list = match revocations {
@@ -307,7 +380,10 @@ fn verify(
         )
         .map_err(|refusal| format!("refused ({}): {refusal}", refusal.name()))?;
     println!("blake3:{}", info.digest);
-    println!("signed by {}", hex(&publisher));
+    println!(
+        "signed by {}",
+        threshold::describe_key(&publisher, trust.threshold_of(&publisher))
+    );
     if let Some(list) = list {
         println!("not revoked at epoch {}", list.list.epoch);
     }

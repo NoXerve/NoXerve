@@ -71,15 +71,19 @@
 
 mod check;
 mod credential;
+mod issuance;
 mod policy;
 mod target;
+pub mod threshold;
 
 pub use check::{Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet, Verified};
 pub use credential::{
     Claims, Credential, CredentialId, IssuerKey, Restrictions, SigningKey, key_id, verify_signature,
 };
+pub use issuance::{UNSIGNED_MAGIC, UnsignedCredential};
 pub use policy::{Action, CallHint, Policy, Principal, Request, Rule};
 pub use target::Target;
+pub use threshold::{KeyRecord, Threshold, TrustRoot};
 
 /// Errors from building, issuing or parsing credentials. Checking reports a
 /// [`Refusal`] instead.
