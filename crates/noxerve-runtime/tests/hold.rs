@@ -684,6 +684,20 @@ impl Drop for Journal {
     }
 }
 
+/// Hands `hold` over to `to`, once a link has told this worker `to`'s
+/// lifetime: until then the handover is refused, and nothing changes.
+async fn hand_over(hold: &Hold, to: WorkerId) -> Result<(), HoldError> {
+    for _ in 0..1_000 {
+        match hold.handover(to).await {
+            Err(HoldError::UnknownSuccessor) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            done => return done,
+        }
+    }
+    panic!("never: a link tells the holder its successor's lifetime");
+}
+
 /// Every worker contends, as a service with one holder process per node
 /// does. The first-ranked worker hands the hold to the second, which hands
 /// it back, again and again: each successor holds the epoch it is handed,
@@ -717,7 +731,7 @@ async fn a_successor_keeps_the_hold_it_was_handed() {
     for round in 0..8 {
         let (from, to) = if round % 2 == 0 { (a, b) } else { (b, a) };
         let mut news = holds[to].watch();
-        let handed = holds[from].handover(ids[to]).await;
+        let handed = hand_over(&holds[from], ids[to]).await;
         assert!(
             matches!(handed, Ok(()) | Err(HoldError::NoMajority)),
             "handover {round}: {handed:?}\n{}",
@@ -786,7 +800,7 @@ async fn a_handed_hold_returns_to_the_first_ranked_contender() {
     let mut held = holds[a].held().unwrap();
     for round in 0..6 {
         let to = index(order[1 + round % 2]);
-        let handed = holds[a].handover(ids[to]).await;
+        let handed = hand_over(&holds[a], ids[to]).await;
         assert!(
             matches!(handed, Ok(()) | Err(HoldError::NoMajority)),
             "handover {round}: {handed:?}\n{}",
