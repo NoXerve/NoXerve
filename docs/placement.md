@@ -1,8 +1,8 @@
 # Placement and membership
 
-NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key, and which worker runs a call given load), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
+NoXerve answers "who does this?" by computation, not by asking a scheduler. This document covers four pieces: the **view** (who exists), **placement** (who is responsible for a key, which workers a count or a share selects at a scope, and which worker runs a call given load), **agreement without a coordinator** (how views spread and what needs more than computation), and **profiles** (which nodes can do the work, and which are preferred).
 
-Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views, placement, choosing by load and broadcast trees) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
+Code: [`crates/noxerve-placement`](../crates/noxerve-placement/src/lib.rs) (views, placement, the hierarchy, select, choosing by load and broadcast trees) and [`crates/noxerve-membership`](../crates/noxerve-membership/src/lib.rs) (membership).
 
 ## 1. Views: who exists
 
@@ -101,6 +101,105 @@ The same scores also lay out broadcasts. For a message from a sender, every work
 Rendezvous scores also choose relays. When a worker cannot open a link to a worker `d` of its group, it reaches `d` through another worker that links to both ([protocol.md, section 9.8](protocol.md#98-relayed-streams)). The candidates are the workers of its view; those that `d` lists in its metadata as holding a direct link to it come first, and each part is ranked by the score of `d`'s worker id under the domain `service_id || "/relay"`. Every worker ranks the candidates for `d` alike, without messages, so the relayed traffic for `d` gathers on the same few workers, and when one fails, every worker moves to the same next one. Each memberships at most three such workers, chosen from its direct links by a score keyed by its own id, so the state that travels is a few worker ids per worker, never a routing table.
 
 **Measured.** `noxerve-sim` applies this rule to 1,000 workers on every change, and 5,000 nightly, of which a tenth accept no links and hold direct links only to the eight workers each dialled. Every worker that needs a relay to such a worker ranks the same first relay, and that relay holds a direct link to it, so every relayed pair is one hop apart. No worker relays for more than 2 of them (3 at 5,000 workers), against a mean of 1.06. When the busiest relay fails, every worker moves its targets to the same next relay. A target that listed the failed worker without relaying through it lists another in its place, and that one can outrank its first relay: at 5,000 workers, one target of 502 changed relays this way.
+
+### Select: counts, shares and scopes
+
+Placement ranks every candidate for a key; **select** cuts that ranking. One mechanism serves every scope, a node, a cluster or the root cluster: the same weighted rendezvous ranking, restricted to the candidates inside the scope's ball, `G ∩ B(p, r)`, and cut by a count ([`select.rs`](../crates/noxerve-placement/src/select.rs), specified in [protocol.md, section 6.12](protocol.md#612-select)).
+
+| Count | Takes | When one candidate joins or leaves |
+|---|---|---|
+| `N(n)` | the first `n` | only the newcomer can enter; a leave of a candidate outside the first `n` changes nothing |
+| exact share `p` | the first `ceil(p · n)` of the `n` in scope, raised to a minimum and lowered to a maximum | at most two candidates change, one in and one out |
+| sampled share `p` | every candidate whose own score clears the threshold of `p` | only the newcomer's own membership |
+
+A sampled share needs no view at all. Whether a candidate is in depends only on the salt, the key, the candidate's id and weight, and `p`, so each node decides alone whether it is in, and every other process agrees with it about that node. A candidate of weight `w` is in with chance `1 − (1 − p)^w`, independently of every other candidate, so a node of weight 2 counts as two of weight 1. Only the count is not fixed: it varies around `p · n`. An exact share fixes the count, at the price of a view that every process must hold alike.
+
+**Scopes are balls of the hierarchy.** The cost of communicating between nodes, declared as a location path per node or measured, gives a cost table. Its subdominant ultrametric, the minimax path cost, is the **hierarchy** ([`hierarchy.rs`](../crates/noxerve-placement/src/hierarchy.rs), [protocol.md, section 6.11](protocol.md#611-hierarchy)), and its balls `B(p, r)` are the clusters: two are nested or disjoint, and every node of one sees the same cluster at the same radius. A scope is a radius around the caller, never a place name. For the six nodes of the example below, whose longest path has three places, two nodes cost 4 minus the number of places their paths share:
+
+```mermaid
+flowchart TD
+    root["every node: height 4"]
+    asia["asia: height 3"]
+    taipei["asia/taipei: height 2"]
+    r3["asia/taipei/rack-3: height 1"]
+    paris["europe/paris: height 2"]
+    n1["node 1"]
+    n2["node 2"]
+    n3["node 3"]
+    n4["node 4"]
+    n5["node 5"]
+    n6["node 6"]
+    root --> asia
+    root --> paris
+    asia --> taipei
+    asia --> n4
+    taipei --> r3
+    taipei --> n3
+    r3 --> n1
+    r3 --> n2
+    paris --> n5
+    paris --> n6
+```
+
+For a caller on node 1, radius 0 is node 1, radius 1 adds node 2, radius 2 is the Taipei cluster, radius 3 the Asian one, and radius 4 every node; radius `∞` also holds nodes the table does not list. Europe and Paris are one cluster, since nothing in Europe lies outside Paris. `cover(k)` is the smallest of these balls that holds `k` candidates, so a declaration can ask for "the nearest cluster with five workers" without knowing any radius. With the key anchor, the scope is the key's **home** at a radius: the cluster of that radius that the key ranks first, by the same weighted rendezvous over the clusters, each weighted by its candidates, so every caller finds the same home wherever it stands. The local order puts nearer candidates first and ranks by the key among candidates at the same distance.
+
+```rust
+use noxerve_placement::GroupSalt;
+use noxerve_placement::hierarchy::{Cost, Hierarchy};
+use noxerve_placement::select::{Candidate, Candidates, Count, Order, Radius, Ranking, Scope};
+
+let hierarchy = Hierarchy::from_paths(1, [
+    (1, vec!["asia", "taipei", "rack-3"]),
+    (2, vec!["asia", "taipei", "rack-3"]),
+    (3, vec!["asia", "taipei", "rack-4"]),
+    (4, vec!["asia", "tokyo", "rack-1"]),
+    (5, vec!["europe", "paris", "rack-1"]),
+    (6, vec!["europe", "paris", "rack-2"]),
+]);
+// One worker per node, at view epoch 7; node 4 has twice the capacity.
+let workers = Candidates::new(7, (1..=6).map(|n| Candidate {
+    id: 100 + n,
+    node: n,
+    weight: if n == 4 { 2 } else { 1 },
+}));
+let salt = GroupSalt::derive(b"lab");
+let ranking = Ranking::new(&salt, b"replicas", b"user:42");
+
+// Three replicas in the smallest cluster around node 1 that holds three.
+let cover = Scope::Around { node: 1, radius: Radius::Cover(3) };
+let near = ranking.select(&workers, &hierarchy, cover, Order::Global, Count::N(3));
+assert_eq!(near.chosen.len(), 3);
+assert_eq!(near.radius, Cost::Finite(2)); // Taipei: nodes 1, 2 and 3
+assert_eq!((near.at.view, near.at.hierarchy), (7, 1));
+
+// A tenth of the whole group, each worker deciding alone.
+let tenth = Count::Sampled { per_million: 100_000 };
+let sampled = ranking.select(&workers, &hierarchy, Scope::Root, Order::Global, tenth);
+for id in &sampled.chosen {
+    let me = workers.members().iter().find(|c| c.id == *id).unwrap();
+    assert!(ranking.sampled(me, 100_000));
+}
+
+// Exactly a third, at least one, of the workers in Asia.
+let asia = Scope::Around { node: 1, radius: Radius::Cost(Cost::Finite(3)) };
+let third = Count::Exact { per_million: 333_334, min: 1, max: u32::MAX };
+let chosen = ranking.select(&workers, &hierarchy, asia, Order::Global, third).chosen;
+assert_eq!(chosen.len(), 2); // ceil(4 / 3) of the four in Asia
+```
+
+**Agreed where it matters.** A selection is a pure function, so it is as agreed as its inputs. A selection that only steers performance may use the gossip view and the local cost table. One on which correctness depends, such as the voters of a hold, the replicas of a linearizable key, or an exact share, will use an agreed view and an agreed hierarchy, and carries both epochs so that a receiver that knows newer ones refuses it (planned, with the agreed view; select is a runtime primitive of the placement crate today, not yet used by the runtime library or the SDK).
+
+**Tested.** Every law is a property test in [`tests/select_laws.rs`](../crates/noxerve-placement/tests/select_laws.rs) and [`tests/hierarchy_laws.rs`](../crates/noxerve-placement/tests/hierarchy_laws.rs), listed in [foundations.md](foundations.md#r5-placement) under R5 and R11. Over many keys with a fixed salt:
+
+| Law | Measured | Expected |
+|---|---|---|
+| first places of candidates of weights 1, 2, 3, 4, 0 and 6, of 40,000 keys | 2,543; 4,982; 7,546; 10,071; 0; 14,858 | 2,500; 5,000; 7,500; 10,000; 0; 15,000 |
+| a candidate of weight 3 joins 20 of total weight 50: keys whose `N(1)` changed, of 20,000 | 1,136, every one to the newcomer | 1,132 |
+| one joins 30 of equal weight: keys whose `N(3)` changed, of 20,000 | 1,889, every one by the newcomer entering | 1,935 |
+| sampled share 10%, weights 1, 2 and 3: share of candidates in | 9.9%, 19.0%, 26.8% | 10%, 19%, 27.1% |
+| sampled share 50%, weights 1, 2 and 3 | 50.0%, 75.2%, 87.4% | 50%, 75%, 87.5% |
+
+Each count stays within five standard deviations of its binomial expectation, and two candidates are in a sampled share together as often as the product of their chances says. The vectors in [`spec/vectors/select.json`](../spec/vectors/select.json) come from a second implementation written from the protocol.
 
 ## 3. Agreement without a coordinator
 

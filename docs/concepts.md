@@ -47,7 +47,9 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Scopes
 
-**Scope.** The cluster around a caller that an operation is limited to, chosen by how far it may reach; every caller inside the same scope sees the same one (planned; today every operation acts on the whole group) ([definition](foundations.md#3-scopes)).
+**Scope.** The cluster around a caller that an operation is limited to, chosen by how far it may reach; every caller inside the same scope sees the same one (computed by select in the placement crate; today every operation of the runtime library acts on the whole group) ([definition](foundations.md#3-scopes)).
+
+**Home.** The cluster of a given radius that a key ranks first, the same for every caller, where state or a hold anchored to the key gathers its replicas or voters ([definition](foundations.md#3-scopes)).
 
 ## Groups, workers and clients
 
@@ -123,6 +125,8 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Placement.** The first workers of a key's ranking, which every worker computes without a message ([R5](foundations.md#r5-placement)).
 
+**Select.** A cut of a key's ranking at a scope by a count: the first n workers, an **exact share** (a fixed fraction of the workers in scope), or a **sampled share** (each worker in by its own score, with a chance set by the share and its weight, and no view needed) ([R5](foundations.md#r5-placement)).
+
 **Seed, salt and domain.** The group's random seed, the salt derived from it, and the domain that keeps unrelated uses of keys apart, which together make a ranking ([definition](foundations.md#7-keys-and-rankings)).
 
 **Shard.** The keys that one worker ranks first for ([definition](foundations.md#7-keys-and-rankings)).
@@ -161,17 +165,17 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Rows.** What a state holds, one by one: the present keys of a `map` with their values, the entries of a `log` ([definition](foundations.md#9-state)).
 
-**Z-set.** A change of rows: each row with an integer weight, +1 for an insert and −1 for a removal, so an overwrite is the old value out and the new one in ([R11](foundations.md#r11-change-group)).
+**Z-set.** A change of rows: each row with an integer weight, +1 for an insert and −1 for a removal, so an overwrite is the old value out and the new one in ([R12](foundations.md#r12-change-group)).
 
-**Edge.** Where a delta of state becomes the change it makes to the rows, computed against the state it is joined into, so a delta that arrives twice changes nothing the second time ([R11](foundations.md#r11-change-group)).
+**Edge.** Where a delta of state becomes the change it makes to the rows, computed against the state it is joined into, so a delta that arrives twice changes nothing the second time ([R12](foundations.md#r12-change-group)).
 
-**Query.** A computation over state whose result is kept up to date from changes. It is labelled **monotone** when its result only grows and is kept by joining changes, which may arrive any number of times and need no coordination, or **linear** when its result is a sum of signed changes, such as a count, each taken once ([R12](foundations.md#r12-query)).
+**Query.** A computation over state whose result is kept up to date from changes. It is labelled **monotone** when its result only grows and is kept by joining changes, which may arrive any number of times and need no coordination, or **linear** when its result is a sum of signed changes, such as a count, each taken once ([R13](foundations.md#r13-query)).
 
-**Operator.** A query whose result for two inputs together is the combination of its results for each: a monotone operator commutes with joins, a linear one distributes over sums. Filters, images, folds and groups are operators; a join and the edge are not ([R12](foundations.md#r12-query)).
+**Operator.** A query whose result for two inputs together is the combination of its results for each: a monotone operator commutes with joins, a linear one distributes over sums. Filters, images, folds and groups are operators; a join and the edge are not ([R13](foundations.md#r13-query)).
 
-**Derived state.** The result of a query, kept up to date from the changes of its input. **Partitioned derived state** keeps it per **block** of the input's keys and combines the blocks ([R12](foundations.md#r12-query)).
+**Derived state.** The result of a query, kept up to date from the changes of its input. **Partitioned derived state** keeps it per **block** of the input's keys and combines the blocks ([R13](foundations.md#r13-query)).
 
-**Contribution.** A block's partial linear result, stamped by the epoch of the hold under which a worker keeps the block and the number of changes that worker took, so that the newest partial of each block wins whatever order they arrive in ([R12](foundations.md#r12-query)).
+**Contribution.** A block's partial linear result, stamped by the epoch of the hold under which a worker keeps the block and the number of changes that worker took, so that the newest partial of each block wins whatever order they arrive in ([R13](foundations.md#r13-query)).
 
 ## Holds and fences
 

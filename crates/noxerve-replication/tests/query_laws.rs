@@ -1,7 +1,7 @@
 //! Law tests for the data algebra: the lattice carriers of results, the
-//! change group of Z-sets and its edge (R11), and queries labelled
+//! change group of Z-sets and its edge (R12), and queries labelled
 //! monotone or linear, their composition, derived state and partitioned
-//! derived state (R12). One property test per law, named after the law,
+//! derived state (R13). One property test per law, named after the law,
 //! with the law stated in its doc comment.
 //!
 //! Maps are generated with one write per tag, as the tag order guarantees
@@ -351,7 +351,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// R11: the change group and the edge
+// R12: the change group and the edge
 // ---------------------------------------------------------------------------
 
 fn edge_laws<L: Rows>(x: &L, deltas: &[L]) -> Result<(), TestCaseError> {
@@ -372,7 +372,7 @@ fn edge_laws<L: Rows>(x: &L, deltas: &[L]) -> Result<(), TestCaseError> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(CASES))]
 
-    /// R11: Z-sets under addition are an abelian group: addition is
+    /// R12: Z-sets under addition are an abelian group: addition is
     /// associative and commutative, 0 is its identity, and z + (−z) = 0.
     #[test]
     fn zset_addition_is_an_abelian_group(a in a_zset(), b in a_zset(), c in a_zset()) {
@@ -384,7 +384,7 @@ proptest! {
         prop_assert!(a.iter().all(|(_, w)| w != 0));
     }
 
-    /// R11: weights are integers modulo 2⁶⁴, so the group laws hold on
+    /// R12: weights are integers modulo 2⁶⁴, so the group laws hold on
     /// overflow too.
     #[test]
     fn zset_weights_wrap_and_stay_a_group(w in any::<i64>(), v in any::<i64>()) {
@@ -395,7 +395,7 @@ proptest! {
         prop_assert_eq!(a.plus(&b).weight(&0), w.wrapping_add(v));
     }
 
-    /// R11: the edge is the change of the rows: edge(x, δ) = rows(x ⊔ δ) −
+    /// R12: the edge is the change of the rows: edge(x, δ) = rows(x ⊔ δ) −
     /// rows(x), and it moves x to x ⊔ δ; edge(x ⊔ δ, δ) = 0, so a
     /// duplicate delivery yields nothing; and the changes add up to the
     /// rows of the state reached: rows(x₀) + Σ edge = rows(xₙ). For maps,
@@ -418,13 +418,13 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// R12: operators, composition and derived state
+// R13: operators, composition and derived state
 // ---------------------------------------------------------------------------
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(CASES))]
 
-    /// R12: monotone operators commute with joins: Q(a ⊔ b) = Q(a) ⊔ Q(b)
+    /// R13: monotone operators commute with joins: Q(a ⊔ b) = Q(a) ⊔ Q(b)
     /// and Q(⊥) = ⊥. For filter, image, flat image, fold and group on
     /// sets; filter, rekey, revalue and nest on maps; union; pairing; and
     /// their composites.
@@ -449,7 +449,7 @@ proptest! {
         prop_assert_eq!(label_of(&map_pipeline()), Label::Monotone);
     }
 
-    /// R12: linear operators distribute over sums: Q(a + b) = Q(a) + Q(b)
+    /// R13: linear operators distribute over sums: Q(a + b) = Q(a) + Q(b)
     /// and Q(0) = 0, hence Q(−a) = −Q(a). For filter, image, flat image
     /// and weigh on Z-sets; union; pairing; and their composites.
     #[test]
@@ -468,7 +468,7 @@ proptest! {
         prop_assert_eq!(label_of(&zset_pipeline()), Label::Linear);
     }
 
-    /// R12: the join of two sets is a bimorphism: it commutes with joins
+    /// R13: the join of two sets is a bimorphism: it commutes with joins
     /// in each argument, (a ⊔ a′) ⋈ b = (a ⋈ b) ⊔ (a′ ⋈ b) and a ⋈ (b ⊔ b′)
     /// = (a ⋈ b) ⊔ (a ⋈ b′), and ⊥ ⋈ b = a ⋈ ⊥ = ⊥.
     #[test]
@@ -479,7 +479,7 @@ proptest! {
         prop_assert!(j(&Set::new(), &b).is_empty() && j(&a, &Set::new()).is_empty());
     }
 
-    /// R12: the join of two Z-sets is bilinear: it distributes over sums
+    /// R13: the join of two Z-sets is bilinear: it distributes over sums
     /// in each argument, (a + a′) ⋈ b = a ⋈ b + a′ ⋈ b and a ⋈ (b + b′) =
     /// a ⋈ b + a ⋈ b′, and 0 ⋈ b = a ⋈ 0 = 0.
     #[test]
@@ -495,7 +495,7 @@ proptest! {
         prop_assert!(j(&ZSet::new(), &b).is_zero() && j(&a, &ZSet::new()).is_zero());
     }
 
-    /// R12: a filter on a map keeps exactly the rows that satisfy it, and
+    /// R13: a filter on a map keeps exactly the rows that satisfy it, and
     /// a revalue maps them: rows ∘ filter = filter ∘ rows, and rows ∘
     /// revalue = image ∘ rows.
     #[test]
@@ -509,7 +509,7 @@ proptest! {
         );
     }
 
-    /// R12: incremental equals recomputed, for monotone queries: the
+    /// R13: incremental equals recomputed, for monotone queries: the
     /// result kept from lattice changes, each delivered any number of
     /// times, equals the query on the join of every change, after each
     /// change. On maps, sets, a log's entries and pairs of relations.
@@ -526,7 +526,7 @@ proptest! {
         prop_assert_eq!(laws::incremental(set_join(), &rs), Ok(()));
     }
 
-    /// R12: incremental equals recomputed, for linear queries: the result
+    /// R13: incremental equals recomputed, for linear queries: the result
     /// kept from signed changes, each taken once, equals the query on the
     /// sum of every change, after each change. On Z-sets and pairs of
     /// weighted relations.
@@ -541,7 +541,7 @@ proptest! {
         prop_assert_eq!(laws::incremental(zset_join(), &rs), Ok(()));
     }
 
-    /// R12: incremental equals recomputed, for linear queries after the
+    /// R13: incremental equals recomputed, for linear queries after the
     /// edge: from lattice changes delivered any number of times, the
     /// signed result equals the query on the join of every change. A
     /// duplicate yields the zero change.
@@ -565,7 +565,7 @@ proptest! {
         }
     }
 
-    /// R12: a log's entries, merged as they arrive at a replica, keep a
+    /// R13: a log's entries, merged as they arrive at a replica, keep a
     /// monotone result and a linear one equal to the query over every
     /// entry the replica holds.
     #[test]
@@ -592,7 +592,7 @@ proptest! {
     }
 }
 
-/// R12: composition follows the label table: monotone after monotone is
+/// R13: composition follows the label table: monotone after monotone is
 /// monotone, linear after linear or after monotone (through the edge) is
 /// linear, and monotone after linear does not exist.
 #[test]
@@ -612,7 +612,7 @@ fn composition_follows_the_label_table() {
     assert_eq!(label_of(&both(map_count(), map_sum())), Linear);
 }
 
-/// R12: operators state that they are homomorphisms, and composition
+/// R13: operators state that they are homomorphisms, and composition
 /// carries the properties: a composite of operators is an operator; the
 /// edge is not one, but splits and keeps splits, so a filter before it
 /// and operators after it still split; an image that can make rows of
@@ -637,7 +637,7 @@ fn composition_carries_the_properties() {
     assert_eq!(props(&both(map_count(), map_sum())), (false, true, false));
 }
 
-/// R12: an image that makes rows of different blocks meet, followed by
+/// R13: an image that makes rows of different blocks meet, followed by
 /// the edge, does not split: the classes of the whole are fewer than the
 /// sum of the blocks' classes. This is why it states that it does not.
 #[test]
@@ -648,7 +648,7 @@ fn a_query_that_does_not_split_says_so() {
     assert!(!laws::splits(&set_distinct(), &x, 2, split));
 }
 
-/// R12: the law checkers find a planted fault: a set's size as a maximum
+/// R13: the law checkers find a planted fault: a set's size as a maximum
 /// is monotone in the order but does not commute with joins, and squaring
 /// weights does not distribute over sums.
 #[test]
@@ -662,7 +662,7 @@ fn a_planted_false_operator_is_found() {
 }
 
 // ---------------------------------------------------------------------------
-// R12: partitioned derived state
+// R13: partitioned derived state
 // ---------------------------------------------------------------------------
 
 fn n_blocks(n: usize) -> NonZeroUsize {
@@ -672,7 +672,7 @@ fn n_blocks(n: usize) -> NonZeroUsize {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(CASES))]
 
-    /// R12: partitioned equals whole: for a query that splits, the blocks'
+    /// R13: partitioned equals whole: for a query that splits, the blocks'
     /// results, each kept from its restriction of every change, combine
     /// to the query's result over the whole input, after each change; a
     /// split's blocks combine to the whole. Monotone queries on sets and
@@ -732,7 +732,7 @@ proptest! {
         check(zset_join(), n, by_zjoin_key, &ws)?;
     }
 
-    /// R12: placed by output group, each block's rows hold only its own
+    /// R13: placed by output group, each block's rows hold only its own
     /// groups: a key whose value moves to another group leaves its old
     /// block, because the tombstone the block's filter leaves outranks
     /// the old value.
@@ -749,7 +749,7 @@ proptest! {
         }
     }
 
-    /// R12: linear partials cross as contributions: blocks publish their
+    /// R13: linear partials cross as contributions: blocks publish their
     /// partials stamped (epoch, changes taken), delivered in any order and
     /// any number of times, while a block moves to a new worker that
     /// recomputes from the block's input and the old one, which takes no
