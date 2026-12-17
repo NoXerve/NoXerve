@@ -426,7 +426,7 @@ let deployment = manage::status()?;
 
 These calls are not typed by the callee's laws in the SDK, unlike [function handles](#calls): the host reads the callee's law from its description and sends a call again only when the law allows it, and it ends every call by its own deadline. A session the callee returns comes back as a `dynamic::Session`; dropping it closes the session.
 
-A call made while the service runs a call for a caller presents that caller's credential, narrowed by the host to calls of the service called and to this worker's peer ID; a call made for no caller presents none. A shell in kernel mode therefore acts as its user, and the callee checks the user's credential as its own (see [protocol.md](protocol.md#99-service-descriptions-and-calls-between-services)).
+A call made while the service runs a call for a caller presents that caller's credential, narrowed by the host to calls of the service called (for the service manager, to calls and to managing services) and to this worker's peer ID; a call made for no caller presents none. A shell in kernel mode therefore acts as its user, and the callee checks the user's credential as its own (see [protocol.md](protocol.md#99-service-descriptions-and-calls-between-services)).
 
 ## What you decide, and what you don't
 
