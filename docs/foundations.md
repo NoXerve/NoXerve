@@ -432,7 +432,7 @@ M3 and M8 are duals: each carries the order of the read across the mix, M3 from 
 - a write that names p ≥ q writes (p, t′, v′), with t′ above every tag the replica issued or merged;
 - a write that names no premise writes (q, t′, v′).
 
-Every write is therefore an inflation that ranks above the entry its replica held, or the identity with a report. None is a decrease, and none is dropped without its caller learning of it because its writer had merged less of the map.
+Every write is therefore an inflation that ranks above the entry its replica held, or the identity with a report. None lowers the state, and none is lost in silence for its writer having merged less of the map.
 
 **M3, the laws.**
 
@@ -442,7 +442,7 @@ Every write is therefore an inflation that ranks above the entry its replica hel
 - **Causally later writes win, after the register order.** A write made after its replica merged a write of the same key has at least its premise and a larger tag.
 - **One register per key.** The premises named for one key are tags of one register. Tags of two registers are each ordered, but not against each other, so ranking a key's writes by premises from two registers orders nothing that the service meant.
 
-**M3, the licenses.** A service that reads a register and writes news of the value under one `map` key keeps one key: the news of the newest value wins on every replica, and every replica it changes passes it on to watches, so a watcher of the key learns of every newest value. No coordination is added on the map side, and no clock decides anything.
+**M3, the licenses.** A service that reads a register and writes news of the value under one `map` key keeps one key: the news of the newest value wins on every replica, and every replica it changes passes it on to watches, so every watcher of the key ends with it. No coordination is added on the map side, and no clock decides anything.
 
 **M3, not licensed.** A write made from a register value that names no premise: it is ordered by what its writer merged of the map, and loses to news of an older value that its writer had not merged, with no error and no watch event. Two writes that name the same premise and different values are concurrent, and one of them is kept, as of any two concurrent `map` writes.
 
