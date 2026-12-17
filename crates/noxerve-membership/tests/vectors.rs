@@ -97,6 +97,13 @@ enum Step {
     BeatRounds { from: Vec<WorkerId>, count: u64 },
     /// `n` rounds of the member's own loop, nobody answering.
     Rounds(u64),
+    /// A full list from `from` with `heartbeat` and `members`, which
+    /// asks for no list back.
+    List {
+        from: WorkerId,
+        heartbeat: u64,
+        members: Vec<Update>,
+    },
 }
 
 fn step_json(s: &Step) -> Json {
@@ -115,6 +122,15 @@ fn step_json(s: &Step) -> Json {
             json!({ "beat_rounds": { "from": from, "count": count } })
         }
         Step::Rounds(n) => json!({ "rounds": n }),
+        Step::List {
+            from,
+            heartbeat,
+            members,
+        } => json!({ "list": {
+            "from": from,
+            "heartbeat": heartbeat,
+            "members": members.iter().map(update_json).collect::<Vec<_>>(),
+        } }),
     }
 }
 
@@ -139,6 +155,17 @@ fn step_of(j: &Json) -> Step {
         Step::BeatRounds {
             from: ids_of(&b["from"]),
             count: b["count"].as_u64().unwrap(),
+        }
+    } else if let Some(l) = j.get("list") {
+        Step::List {
+            from: l["from"].as_u64().unwrap(),
+            heartbeat: l["heartbeat"].as_u64().unwrap(),
+            members: l["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(update_of)
+                .collect(),
         }
     } else {
         Step::Rounds(j["rounds"].as_u64().unwrap())
@@ -250,6 +277,23 @@ fn run(case: &Case) -> Outcome {
                 for _ in 0..*n {
                     out.extend(m.tick().events);
                 }
+            }
+            Step::List {
+                from,
+                heartbeat,
+                members,
+            } => {
+                let top = sent.entry(*from).or_default();
+                *top = (*top).max(*heartbeat);
+                let o = m.receive(
+                    *from,
+                    Message::Sync {
+                        heartbeat: *heartbeat,
+                        members: members.clone(),
+                        reply: false,
+                    },
+                );
+                out.extend(o.events);
             }
         }
         steps.push(json!({
@@ -442,6 +486,24 @@ fn cases() -> Vec<Case> {
             steps: vec![Step::Rounds(4), Step::Rounds(1), Step::Rounds(40)],
         },
         Case {
+            name: "a full list's dead record about a member held alive is a suspicion by its sender; gossip's verdicts are final",
+            members: vec![2, 3, 4, 5],
+            steps: vec![
+                Step::List {
+                    from: 3,
+                    heartbeat: 1,
+                    members: vec![u(2, 0, Status::Dead), u(3, 0, Status::Alive)],
+                },
+                msg(2, 1, vec![u(2, 1, Status::Alive)]),
+                Step::List {
+                    from: 3,
+                    heartbeat: 2,
+                    members: vec![u(2, 0, Status::Dead)],
+                },
+                msg(4, 1, vec![u(5, 0, Status::Dead)]),
+            ],
+        },
+        Case {
             name: "a dead member's record is kept until the others made enough progress",
             members: vec![2, 3, 4],
             steps: vec![
@@ -491,7 +553,10 @@ fn generated() -> Json {
             "with a fresh heartbeat (one above the largest that member sent before in the case). `beat_rounds`: ",
             "`count` rounds of member 1's own loop, each after one such message from each member of `from`; at ",
             "most one fresh heartbeat per round counts toward a verdict. `rounds`: ",
-            "that many rounds of member 1's own loop; nobody answers its probes or requests. Each step's ",
+            "that many rounds of member 1's own loop; nobody answers its probes or requests. `list`: a full ",
+            "list from `from` carrying `heartbeat` and `members`, updates as in `message`, that asks for no ",
+            "list back; a dead record in it about a member held alive at the same or a lower incarnation ",
+            "counts as a suspicion by `from`. Each step's ",
             "`then` gives the events member 1 reported during the step, in order, its count of fresh ",
             "heartbeats observed so far (`progress`) and whether it is degraded. `after` gives member 1's belief about each ",
             "member (null: forgotten), its count of fresh heartbeats (`progress`), whether it is degraded ",

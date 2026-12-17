@@ -364,7 +364,11 @@ impl Presented {
 }
 
 /// Who may call each function of a worker, and the names the deployment's
-/// policy knows it by. By default, every function is open to anyone.
+/// policy knows it by. There is no default: a worker builds it from its
+/// manifest's `[access]` or its program's [`Functions::access`] lists, and
+/// takes no call from outside its group until it has one.
+///
+/// [`Functions::access`]: crate::Functions::access
 #[derive(Clone, Debug)]
 pub(crate) struct Access {
     /// By every name a call may use: the function's name with its
@@ -372,15 +376,6 @@ pub(crate) struct Access {
     functions: HashMap<String, (String, Vec<Who>)>,
     /// For a function without an entry.
     default: Vec<Who>,
-}
-
-impl Default for Access {
-    fn default() -> Self {
-        Access {
-            functions: HashMap::new(),
-            default: vec![Who::Anyone],
-        }
-    }
 }
 
 impl Access {
@@ -504,7 +499,7 @@ pub(crate) fn checked(
 ) -> Arc<Caller> {
     admit_call(
         Some(credentials),
-        &Access::default(),
+        &Access::new([], vec![Who::Anyone]),
         Asked {
             service,
             function,

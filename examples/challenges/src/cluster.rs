@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use noxerve_runtime::{Worker, WorkerBuilder, WorkerId};
 
@@ -70,26 +70,10 @@ impl Cluster {
     }
 
     async fn boot(&mut self, i: usize) {
-        let started = Instant::now();
-        let w = loop {
-            match (self.build)(self.builder(i), i).start().await {
-                Ok(w) => break w,
-                // A worker restarted under its key is refused while a link
-                // to its previous process still answers; that link closes
-                // once the group finds the previous process gone. A member
-                // that has itself just started refuses joins until it is
-                // in the group, and the start does not try the next one.
-                Err(e)
-                    if ["Collision", "NotAnnounced"]
-                        .iter()
-                        .any(|r| format!("{e:?}").contains(r))
-                        && started.elapsed() < PATIENCE =>
-                {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Err(e) => panic!("worker {i} does not start: {e}"),
-            }
-        };
+        let w = (self.build)(self.builder(i), i)
+            .start()
+            .await
+            .unwrap_or_else(|e| panic!("worker {i} does not start: {e}"));
         self.workers[i] = Some(w);
     }
 
@@ -197,6 +181,16 @@ impl Cluster {
             members
                 .iter()
                 .all(|&i| self.up(i).is_some_and(|w| w.peers() == ids))
+        })
+        .await;
+    }
+
+    /// Waits until worker `i` knows it is cut off: it hears none of the
+    /// others in its view, so it is degraded and accuses nobody, while the
+    /// others may declare it failed.
+    pub async fn until_degraded(&self, i: usize) {
+        eventually(&format!("worker {i} degraded"), || {
+            self.up(i).is_some_and(|w| w.is_degraded())
         })
         .await;
     }

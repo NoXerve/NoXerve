@@ -1404,7 +1404,6 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "futures-util",
- "noxerve-placement",
  "pem",
  "quinn",
  "rcgen",

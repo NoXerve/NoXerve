@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use noxerve_replication::Stamp;
-use noxerve_replication::register::{RegisterReplica, Reply, Request, RequestId, Tag};
+use noxerve_replication::register::{Answer, RegisterReplica, Reply, Request, RequestId, Tag};
 use serde_json::{Value as Json, json};
 
 fn vectors_path() -> PathBuf {
@@ -66,13 +66,19 @@ fn value_json(v: Option<&Vec<u8>>) -> Json {
 fn request_json(r: &Request<Vec<u8>>) -> Json {
     match r {
         Request::Query { epoch, .. } => json!({ "query": { "epoch": epoch } }),
+        Request::Recover { id } => json!({ "recover": { "incarnation": id.incarnation } }),
         Request::Prepare { epoch, ballot, .. } => {
             json!({ "prepare": { "epoch": epoch, "ballot": tag_json(*ballot) } })
         }
         Request::Store {
-            epoch, tag, value, ..
+            epoch,
+            tag,
+            value,
+            lineage,
+            ..
         } => json!({ "store": {
-            "epoch": epoch, "tag": tag_json(*tag), "value": value_json(value.as_ref())
+            "epoch": epoch, "tag": tag_json(*tag), "value": value_json(value.as_ref()),
+            "lineage": lineage_json(lineage)
         } }),
     }
 }
@@ -84,6 +90,13 @@ fn request_of(j: &Json) -> Request<Vec<u8>> {
         Request::Query {
             id,
             epoch: epoch(b),
+        }
+    } else if let Some(b) = j.get("recover") {
+        Request::Recover {
+            id: RequestId {
+                incarnation: b["incarnation"].as_u64().unwrap(),
+                ..id
+            },
         }
     } else if let Some(b) = j.get("prepare") {
         Request::Prepare {
@@ -98,47 +111,100 @@ fn request_of(j: &Json) -> Request<Vec<u8>> {
             epoch: epoch(b),
             tag: tag_of(&b["tag"]),
             value: b["value"].as_str().map(unhex),
+            lineage: b["lineage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(tag_of)
+                .collect(),
         }
     }
 }
 
-fn reply_json(r: &Reply<Vec<u8>>) -> Json {
-    match r {
-        Reply::Query {
+fn lineage_json(lineage: &[Tag]) -> Json {
+    lineage.iter().map(|t| tag_json(*t)).collect()
+}
+
+fn answer_json(a: &Answer<Vec<u8>>) -> Json {
+    match a {
+        Answer::Query {
             tag,
             value,
+            lineage,
+            adopted,
             promised,
-            ..
         } => json!({ "query": {
-            "tag": tag_json(*tag), "value": value_json(value.as_ref()), "promised": tag_json(*promised)
+            "tag": tag_json(*tag), "value": value_json(value.as_ref()), "lineage": lineage_json(lineage),
+            "adopted": adopted, "promised": tag_json(*promised)
         } }),
-        Reply::Promise { tag, value, .. } => json!({ "promise": {
-            "tag": tag_json(*tag), "value": value_json(value.as_ref())
+        Answer::Promise {
+            tag,
+            value,
+            lineage,
+            adopted,
+        } => json!({ "promise": {
+            "tag": tag_json(*tag), "value": value_json(value.as_ref()), "lineage": lineage_json(lineage),
+            "adopted": adopted
         } }),
-        Reply::Rejected { above, .. } => json!({ "rejected": { "above": tag_json(*above) } }),
-        Reply::Stored { .. } => json!("stored"),
-        Reply::Fenced { epoch, .. } => json!({ "fenced": { "epoch": epoch } }),
+        Answer::Rejected { above } => json!({ "rejected": { "above": tag_json(*above) } }),
+        Answer::Stored => json!("stored"),
+        Answer::Fenced { epoch } => json!({ "fenced": { "epoch": epoch } }),
+        Answer::Pinned { set } => json!({ "pinned": { "set": set } }),
+        Answer::Recovering => json!("recovering"),
     }
 }
 
-/// Each case: requests to one fresh replica, in order.
-fn cases() -> Vec<(&'static str, Vec<Request<Vec<u8>>>)> {
+fn reply_json(r: &Reply<Vec<u8>>) -> Json {
+    json!({
+        "incarnation": r.incarnation,
+        "recovered": r.recovered,
+        "answer": answer_json(&r.answer),
+    })
+}
+
+/// One request of a case: the sender, the replica set it names (empty:
+/// none) and the request.
+type Step = (u64, Vec<u64>, Request<Vec<u8>>);
+
+/// Each case: whether the replica starts without its state, and requests to
+/// it, in order.
+fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
     let id = RequestId::default();
-    let q = |epoch| Request::Query { id, epoch };
-    let p = |epoch, ballot| Request::Prepare { id, epoch, ballot };
-    let s = |epoch, tag, value: Option<&[u8]>| Request::Store {
-        id,
-        epoch,
-        tag,
-        value: value.map(<[u8]>::to_vec),
+    let set = || vec![1, 2, 3];
+    let q = |epoch| (10, set(), Request::Query { id, epoch });
+    let p = |epoch, ballot| (10, set(), Request::Prepare { id, epoch, ballot });
+    let sp = |epoch, tag, value: Option<&[u8]>, lineage: &[Tag]| {
+        (
+            10,
+            set(),
+            Request::Store {
+                id,
+                epoch,
+                tag,
+                value: value.map(<[u8]>::to_vec),
+                lineage: lineage.to_vec(),
+            },
+        )
+    };
+    let s = |epoch, tag, value| sp(epoch, tag, value, &[tag]);
+    let recover = |from, incarnation| {
+        (
+            from,
+            set(),
+            Request::Recover {
+                id: RequestId { incarnation, ..id },
+            },
+        )
     };
     vec![
         (
             "a store, then a query",
+            false,
             vec![q(1), s(1, tag(1, 1, 10), Some(b"a")), q(1)],
         ),
         (
             "an older store changes nothing and is acknowledged",
+            false,
             vec![
                 s(1, tag(1, 2, 10), Some(b"b")),
                 s(1, tag(1, 1, 20), Some(b"a")),
@@ -146,7 +212,8 @@ fn cases() -> Vec<(&'static str, Vec<Request<Vec<u8>>>)> {
             ],
         ),
         (
-            "a promise refuses older stores and older ballots",
+            "a promise refuses older stores and older ballots, and promises its own ballot again",
+            false,
             vec![
                 s(1, tag(1, 1, 10), Some(b"a")),
                 p(1, tag(1, 5, 20)),
@@ -158,6 +225,7 @@ fn cases() -> Vec<(&'static str, Vec<Request<Vec<u8>>>)> {
         ),
         (
             "the tag held is acknowledged again under a promise",
+            false,
             vec![
                 s(1, tag(1, 1, 10), Some(b"a")),
                 p(1, tag(1, 5, 20)),
@@ -165,17 +233,25 @@ fn cases() -> Vec<(&'static str, Vec<Request<Vec<u8>>>)> {
             ],
         ),
         (
-            "a store under the ballot is the accept of a compare-and-set",
+            "a store under the ballot is the accept of a compare-and-set, with its lineage",
+            false,
             vec![
                 s(1, tag(1, 1, 10), Some(b"a")),
                 p(1, tag(1, 2, 20)),
-                s(1, tag(1, 2, 20), Some(b"b")),
+                sp(
+                    1,
+                    tag(1, 2, 20),
+                    Some(b"b"),
+                    &[tag(1, 2, 20), tag(1, 1, 10)],
+                ),
                 p(1, tag(1, 2, 30)),
+                p(1, tag(1, 2, 20)),
                 q(1),
             ],
         ),
         (
             "equal stamps of one writer are ordered by incarnation, then by operation",
+            false,
             vec![
                 s(1, full_tag(1, 1, 10, 7, 1), Some(b"a")),
                 s(1, full_tag(1, 1, 10, 3, 9), Some(b"b")),
@@ -186,6 +262,7 @@ fn cases() -> Vec<(&'static str, Vec<Request<Vec<u8>>>)> {
         ),
         (
             "an older epoch is fenced, whatever the request",
+            false,
             vec![
                 q(3),
                 q(2),
@@ -193,15 +270,54 @@ fn cases() -> Vec<(&'static str, Vec<Request<Vec<u8>>>)> {
                 s(2, tag(9, 9, 9), Some(b"z")),
             ],
         ),
+        (
+            "the first replica set is pinned, and another is refused",
+            false,
+            vec![
+                s(1, tag(1, 1, 10), Some(b"a")),
+                (10, vec![1], Request::Query { id, epoch: 1 }),
+                (
+                    10,
+                    vec![1, 2],
+                    Request::Prepare {
+                        id,
+                        epoch: 1,
+                        ballot: tag(1, 9, 10),
+                    },
+                ),
+                q(1),
+            ],
+        ),
+        (
+            "a recovery is recorded and named in every reply",
+            false,
+            vec![
+                s(1, tag(1, 1, 10), Some(b"a")),
+                recover(2, 5),
+                recover(3, 4),
+                recover(2, 3),
+                q(1),
+            ],
+        ),
+        (
+            "a replica without its state answers nothing until it recovers",
+            true,
+            vec![q(1), recover(2, 5), s(1, tag(1, 1, 10), Some(b"a"))],
+        ),
     ]
 }
 
-fn run(requests: &[Request<Vec<u8>>]) -> Vec<Json> {
-    let mut r = RegisterReplica::new();
-    requests
+fn run(recovering: bool, steps: &[Step]) -> Vec<Json> {
+    let mut r = if recovering {
+        RegisterReplica::recovering(7)
+    } else {
+        RegisterReplica::new(7)
+    };
+    steps
         .iter()
-        .map(|req| {
-            json!({ "request": request_json(req), "reply": reply_json(&r.handle(req.clone())) })
+        .map(|(from, set, req)| {
+            let reply = r.handle(*from, set, req.clone());
+            json!({ "from": from, "set": set, "request": request_json(req), "reply": reply_json(&reply) })
         })
         .collect()
 }
@@ -214,8 +330,16 @@ fn replicas_answer_as_the_vectors_say() {
     assert!(!cases.is_empty());
     for case in cases {
         let steps = case["steps"].as_array().unwrap();
-        let requests: Vec<_> = steps.iter().map(|s| request_of(&s["request"])).collect();
-        assert_eq!(&run(&requests), steps, "{}", case["name"]);
+        let requests: Vec<Step> = steps
+            .iter()
+            .map(|s| {
+                let set = s["set"].as_array().unwrap();
+                let set = set.iter().map(|w| w.as_u64().unwrap()).collect();
+                (s["from"].as_u64().unwrap(), set, request_of(&s["request"]))
+            })
+            .collect();
+        let recovering = case["recovering"].as_bool().unwrap();
+        assert_eq!(&run(recovering, &requests), steps, "{}", case["name"]);
     }
 }
 
@@ -224,10 +348,12 @@ fn replicas_answer_as_the_vectors_say() {
 fn generate_vectors() {
     let replica: Vec<Json> = cases()
         .into_iter()
-        .map(|(name, requests)| json!({ "name": name, "steps": run(&requests) }))
+        .map(|(name, recovering, steps)| {
+            json!({ "name": name, "recovering": recovering, "steps": run(recovering, &steps) })
+        })
         .collect();
     let vectors = json!({
-        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica, and lists the reply to each. A tag or ballot is [epoch, sequence, writer, incarnation, op]; a value is hex bytes, or null for a register never written. Request ids are left out: a reply carries its request's.",
+        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica at incarnation 7, which starts without its state when `recovering` is true, and lists the reply to each: the replica's incarnation, the recoveries it recorded as [worker, incarnation] pairs, and its answer. `from` is the sender and `set` the replica set the request names. A tag or ballot is [epoch, sequence, writer, incarnation, op], and a lineage a list of tags, newest first; a value is hex bytes, or null for a register never written. Request ids are left out, except the incarnation of a recover request: a reply carries its request's.",
         "replica": replica,
     });
     let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";

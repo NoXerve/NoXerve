@@ -37,6 +37,7 @@ async fn never_more_than_the_limit() {
         total += t.await.unwrap();
     }
     assert!(total <= LIMIT, "admitted {total}");
+    eprintln!("period 1, four workers at once: admitted {total} of {LIMIT}");
     // Chunks lost to contention are never handed out again, so fewer may
     // pass; but one worker alone then takes what is left, to the limit.
     assert!(total > 0);
@@ -73,6 +74,7 @@ async fn a_split_by_view_admits_too_much_in_a_partition() {
     // ways; worker 3, cut off, declares nobody dead and keeps its quarter.
     c.net.partition(&[&[0, 1, 2], &[3]]);
     c.until_views(&[0, 1, 2]).await;
+    c.until_degraded(3).await;
     let mut total = 0;
     for i in 0..4 {
         let split = SplitLimiter::new(c.worker(i), LIMIT);

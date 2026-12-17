@@ -2,7 +2,8 @@
 //! with Lowe's memoization (the algorithm Porcupine uses): it searches for
 //! an order of the operations that respects real time and the register's
 //! sequential behaviour, and never visits the same set of linearized
-//! operations with the same register value twice.
+//! operations with the same register value twice. Its operations are reads,
+//! writes and compare-and-sets.
 //!
 //! [`check_epochs`] checks epoch counter histories against the counter's
 //! laws, pair by pair: its values are totally ordered, so no search is
@@ -20,13 +21,35 @@ pub enum RegisterOp {
     Write(u64),
     /// Read this value; `None` if the register was never written.
     Read(Option<u64>),
+    /// Compared the value with `expected` (`None`: never written) and, if
+    /// equal, stored `new`.
+    Cas {
+        /// The value it expected.
+        expected: Option<u64>,
+        /// The value it stores if the register holds `expected`.
+        new: u64,
+        /// What it returned.
+        result: CasResult,
+    },
+}
+
+/// What a compare-and-set returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CasResult {
+    /// It found the expected value and stored the new one.
+    Swapped,
+    /// It found this value, not the expected one, and changed nothing.
+    Found(Option<u64>),
 }
 
 /// One operation of a history. Times are any totally ordered readings of
 /// real time, unique per event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Op {
-    /// What it did. A read that never returned reads nothing that matters.
+    /// What it did. What a read or a compare-and-set that never returned
+    /// returned does not matter: it may or may not have taken effect, and a
+    /// compare-and-set that took effect compared as the register's value
+    /// then said.
     pub op: RegisterOp,
     /// When it was invoked.
     pub call: u64,
@@ -86,6 +109,19 @@ pub fn check(history: &[Op]) -> bool {
                 RegisterOp::Write(v) => Some(Some(v)),
                 RegisterOp::Read(_) if op.ret.is_none() => Some(value),
                 RegisterOp::Read(r) => (r == value).then_some(value),
+                RegisterOp::Cas { expected, new, .. } if op.ret.is_none() => {
+                    Some(if value == expected { Some(new) } else { value })
+                }
+                RegisterOp::Cas {
+                    expected,
+                    new,
+                    result: CasResult::Swapped,
+                } => (value == expected).then_some(Some(new)),
+                RegisterOp::Cas {
+                    expected,
+                    result: CasResult::Found(found),
+                    ..
+                } => (value == found && value != expected).then_some(value),
             };
             if let Some(after) = after {
                 linearized[i / 64] |= 1 << (i % 64);
@@ -261,6 +297,74 @@ mod tests {
         ]));
     }
 
+    fn cas(expected: Option<u64>, new: u64, result: CasResult) -> RegisterOp {
+        RegisterOp::Cas {
+            expected,
+            new,
+            result,
+        }
+    }
+
+    #[test]
+    fn compare_and_set_histories() {
+        use CasResult::*;
+        use RegisterOp::*;
+        // From the unwritten register, then from the value it stored.
+        assert!(check(&[
+            op(cas(None, 1, Swapped), 1, Some(2)),
+            op(cas(Some(1), 2, Swapped), 3, Some(4)),
+            op(Read(Some(2)), 5, Some(6)),
+        ]));
+        // Two compare-and-sets from the same value, at the same time: one
+        // swaps, the other finds its value.
+        assert!(check(&[
+            op(Write(1), 1, Some(2)),
+            op(cas(Some(1), 2, Swapped), 3, Some(6)),
+            op(cas(Some(1), 3, Found(Some(2))), 4, Some(5)),
+        ]));
+        // Both cannot swap.
+        assert!(!check(&[
+            op(Write(1), 1, Some(2)),
+            op(cas(Some(1), 2, Swapped), 3, Some(6)),
+            op(cas(Some(1), 3, Swapped), 4, Some(5)),
+        ]));
+        // A mismatch never finds the value it expected, and changes
+        // nothing.
+        assert!(!check(&[
+            op(Write(1), 1, Some(2)),
+            op(cas(Some(1), 2, Found(Some(1))), 3, Some(4)),
+        ]));
+        assert!(!check(&[
+            op(cas(Some(5), 2, Found(None)), 1, Some(2)),
+            op(Read(Some(2)), 3, Some(4)),
+        ]));
+        // A swap after a completed write must find it.
+        assert!(!check(&[
+            op(Write(1), 1, Some(2)),
+            op(cas(None, 2, Swapped), 3, Some(4)),
+        ]));
+        // A compare-and-set that never returned may or may not have taken
+        // effect, but once seen, it stays.
+        assert!(check(&[
+            op(Write(1), 1, Some(2)),
+            op(cas(Some(1), 2, Found(None)), 3, None),
+            op(Read(Some(1)), 4, Some(5)),
+            op(Read(Some(2)), 6, Some(7)),
+        ]));
+        assert!(!check(&[
+            op(Write(1), 1, Some(2)),
+            op(cas(Some(1), 2, Found(None)), 3, None),
+            op(Read(Some(2)), 4, Some(5)),
+            op(Read(Some(1)), 6, Some(7)),
+        ]));
+        // It compares: from another value, it stores nothing.
+        assert!(!check(&[
+            op(Write(1), 1, Some(2)),
+            op(cas(Some(7), 2, Swapped), 3, None),
+            op(Read(Some(2)), 4, Some(5)),
+        ]));
+    }
+
     /// SplitMix64.
     fn rand(s: &mut u64) -> u64 {
         *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -296,6 +400,7 @@ mod tests {
                         let ret = match o.op {
                             RegisterOp::Write(_) => RegisterRet::WriteOk,
                             RegisterOp::Read(v) => RegisterRet::ReadOk(v),
+                            RegisterOp::Cas { .. } => unreachable!("no compare-and-sets here"),
                         };
                         tester.on_return(c, ret).unwrap();
                     }
@@ -311,6 +416,7 @@ mod tests {
                         let sop = match o {
                             RegisterOp::Write(v) => SOp::Write(Some(v)),
                             RegisterOp::Read(_) => SOp::Read,
+                            RegisterOp::Cas { .. } => unreachable!("no compare-and-sets here"),
                         };
                         tester.on_invoke(c, sop).unwrap();
                         open[c] = Some((ops.len(), time));

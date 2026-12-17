@@ -555,6 +555,8 @@ A replica set of `n` replicas with write quorum `w` and read quorum `r` is valid
 
 An implementation MUST refuse an invalid configuration. The reference implementation checks rule 1 first and reports `no-majority`, then rule 2 and reports `no-overlap`, then rule 3 and reports `unattainable`. Together the rules imply `n >= 1`, `w >= 1` and `r >= 1`. The usual configuration is the majority, `w = r = floor(n / 2) + 1`; an empty replica set has none, and asking for its majority MUST be refused (`no-replicas`).
 
+Quorums intersect only within one replica set. An object whose replicas must agree (a register key, a hold) therefore **pins** its replica set: its replicas keep the first set they accept and refuse requests for any other, so that all quorums of the object are drawn from one set, whatever views its clients compute from. Section 9.5 gives the rules for registers and holds.
+
 Section 9.5 defines the messages that read and write replicas.
 
 ### 7.5 Holds (version 0, provisional)
@@ -887,7 +889,7 @@ An **interface name** is `namespace:package/interface`, optionally followed by `
 
 The **mode** says which world of `noxerve:platform` the component may import from. In `user` mode it imports from the user world, `service-worker`: `types`, `group`, `peer`, `state` and `log`. In `kernel` mode it may also import the **kernel interfaces** of the kernel world, `kernel-worker`: `dynamic` (describe and call any service of the root cluster, section 9.9) and `manage` (the service management contract, section 9.10). A manifest only asks for kernel mode; the host program that runs the service grants it, or the service does not start (section 8.5).
 
-A **function key** of `laws` and `access` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (twice has the effect of once) or `once` (it must not run twice for one call).
+A **function key** of `laws` and `access` is `interface#function`, where `interface` is listed in `interfaces.exports` and `function` is the function's name in that interface as the Component Model names it (`echo`, `[constructor]session`, `[method]session.greet`); or, for a function the world exports directly, the function's name alone. A **law** states what running the function twice does: `read-only` (it changes nothing; implies `idempotent`), `idempotent` (copies of one call have the effect of one, whether they overlap or other calls run between them; a write to keyed state with `linearizable` consistency is not, since a copy that runs after another write brings its value back) or `once` (it must not run twice for one call).
 
 The **access list** of a function says which callers may call it, by the caller credential the call presents (section 14.9): `anyone`, with or without a credential; `authenticated`, any caller with a valid credential; `group:<name>`, a caller in that user group; `subject:<name>`, that subject. A caller may call the function if any entry admits it, or else if the root cluster's policy allows the call (section 14.5); an empty list leaves the decision to the policy alone. A function without an entry takes the entry `*`, and without that it is open to anyone. A name after `group:` or `subject:` is not empty and has no whitespace or control character. Every key other than `*` MUST name a function the component exports (section 8.5).
 
@@ -1089,14 +1091,22 @@ The value of a `membership` frame is the membership message in the serde form of
 
 Sending:
 
-- A message addressed to a worker goes over the pooled link to that worker, opened to the worker's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both. The newest link a worker worker opens replaces the pooled one: after a restart with the same peer key, the older link leads to a process that is gone. The worker then calls `functions` (section 9.3) on the replaced link, and closes it if no reply comes within 1 second. Two relayed links between the same pair are the exception: both ends keep the one opened by the smaller peer ID (section 9.8).
+- A message addressed to a worker goes over the pooled link to that worker, opened to the worker's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both. The newest link a worker of the group opens replaces the pooled one. If the two links' hellos name different incarnations (section 2.5), the older link leads to an earlier start of that worker, which is gone: the worker closes it at once. If they name the same incarnation, both lead to the same process, and the replaced link stays open until either side closes it. Two relayed links between the same pair are the exception: both ends keep the one opened by the smaller peer ID (section 9.8).
 - A membership join request, which names an address but no worker, goes over a new link to that address: the address of the worker that admitted the newcomer (section 9.7).
 - A message that answers a worker not yet in the membership (the `Sync` that answers a `Join`) goes back over the link the request came in on.
 - If a link cannot be opened within 3 seconds, the message is dropped, and the worker does not dial that address again for 500 ms. Membership tolerates lost messages. A join request that cannot be sent makes the newcomer try its next address at once.
 
 The worker runs membership in **rounds**: it calls the state machine's `tick`, which carries no value, once per round of its own loop, by default every second. Before each tick it hands the state machine every membership message that has arrived. The pace decides no outcome: every wait in membership counts the worker's own rounds or fresh heartbeats of other workers, so a worker that runs slower or stalls delays its own verdicts and never hastens one. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every worker that is alive or suspected. Its epoch is local to each worker (section 6.1). When a worker is declared dead or leaves, the worker closes its pooled link to it.
 
-**Restarting with the same key.** A worker that starts again with the same peer key has the same worker id and starts at incarnation 0, while the others may remember its earlier life at a higher incarnation, alive, suspected, dead or left. The membership it receives when it joins names that earlier life; the worker takes the next incarnation above it, as for a refutation, and its alive update at that incarnation brings it back into every view, with its new address and metadata. Records of dead and left workers are kept until the worker has observed 240 fresh heartbeats of other workers since, so that older gossip cannot revive them; a restarted worker is admitted again within that time as after it.
+**Restarting with the same key.** A worker that starts again with the same peer key has the same worker id and starts at incarnation 0, while the others may remember its earlier life at a higher incarnation, alive, suspected, dead or left. The membership it receives when it joins names that earlier life; the worker takes the next incarnation above it, as for a refutation, and its alive update at that incarnation brings it back into every view, with its new address and metadata. Records of dead and left workers are kept until the worker has observed 240 fresh heartbeats of other workers since, so that older gossip cannot revive them; a restarted worker is admitted again within that time as after it. When it joins, the worker that admits it closes at once every other link it has from the same worker id with another incarnation in its hello: those lead to the earlier start, which is gone (section 9.7).
+
+**Merging after a partition.** A worker that declared another worker dead, or heard it declared dead, while that worker was in its view, keeps it as **lost** for 3,600 of its own rounds. About five workers of each view (the membership's `observers`), chosen for each lost worker by a fixed hash of both worker ids, try it again every 10 rounds, starting at a round also given by the hash; a worker makes at most one such attempt per round. The attempt is a `Ping` to the lost worker's last address whose `gossip` carries the dead record and the sender's own alive record. A lost worker that is alive refutes the dead record with a higher incarnation, and its `Ack` brings it back into the sender's view. In the other direction, a `Ping` from a sender that the receiver holds dead or left is answered with an `Ack` that carries that record first, so the sender refutes it as well. When an `Ack` brings its sender back into the receiver's view, the receiver sends it its full list (`Sync` with `reply` set), and the two lists merge, as below. A lost worker that comes back, or whose record is forgotten, is no longer lost; one that does not answer is tried until its 3,600 rounds have passed, and is then forgotten as lost.
+
+An update in a `Sync` list applies as an update in `gossip` does, with one exception: a dead record about a worker the receiver holds alive at the same or a lower incarnation is applied as a suspicion of that worker by the list's sender. After a partition, each side's list declares the other side dead; taken as suspicions, those records are refuted by the workers that are alive, while a worker that is truly gone is declared dead by the usual verdict. Dead records in `gossip` apply as they are. No timer decides any of this: lost workers are tried in the worker's own rounds, and a merge completes as soon as the links carry messages again. In `noxerve-sim`, two halves of 1,000 workers kept apart until each declared the other dead hold one view again 26 rounds after the partition heals, and a single worker cut off alone, 26 rounds after (10 and 6 rounds at 50 workers).
+
+A worker cut off from all the others hears no fresh heartbeat; after 5 of its rounds it is **degraded** (`Worker::is_degraded` in the reference implementation): it accuses nobody and keeps its view, while the others may declare it dead. It still computes placement over that view, so work that must not run on both sides of a partition checks it, or uses state that needs a majority.
+
+**Replicated state across a merge.** Membership only decides who is in each view; replicated state does not take its replica sets from a view that has just merged. `map` and the other merge types (section 9.6) resume anti-entropy between the replicas each view places, and their join makes both sides' writes one state. Registers, epoch counters and holds keep their own agreed replica sets and quorums: a worker that comes back into the view after a partition, or after a restart without its data, counts as a replica of those only after it recovered its state from a quorum of the agreed set. What membership offers them is the event that a worker is back (`joined` again), its incarnation, and the list of lost workers.
 
 A crashed worker leaves every other worker's view within `4 + 4 × max(1, log10 n) + 4 × ceil(log10 n)` rounds of `n` workers: 12 rounds, 12 seconds at the default pace, for three workers. A worker that stops normally announces that it leaves, and the others record it as left at once.
 
@@ -1199,7 +1209,7 @@ A callable always belongs to the worker that created it, and is named by that wo
 
 ### 9.5 Replicated state
 
-A `state` frame carries one message of the declared state object `name` (`[state.<name>]`, section 8.4) between workers of the group. Each key of an object has a **replica set**:
+A `state` frame carries one message of the declared state object `name` (`[state.<name>]`, section 8.4) between workers of the group. Each key of a map has a **replica set** (a register key's set is pinned instead, below):
 
 ```text
 replicas = place(salt, view, service_id || "/state/" || name, key, k)
@@ -1216,7 +1226,9 @@ k = min([workers] replicas, number of workers in the view)
 | `{"watch-open": {...}}` | `id`: the watch, among the sender's; `prefix` (bytes); `digest`: the digest of the watcher's copy of the keys under `prefix` | `watch-batch` with `synced` true |
 | `{"watch-batch": {...}}` | `id`; `entries`; `synced`: a boolean | none |
 | `{"watch-close": {...}}` | `id` | none |
-| `{"register-request": {...}}` | `key`, `request` | `register-reply`, or nothing (below) |
+| `{"register-request": {...}}` | `key`; `set`: the key's replica set as the sender knows it, an array of worker ids in ascending order; `request` | `register-reply`, or nothing (below) |
+| `{"register-keys": {...}}` | `id` | `register-keys-answer`, from a worker of the group |
+| `{"register-keys-answer": {...}}` | `id`; `keys`: an array of byte strings; `complete`: a bool | nothing |
 | `{"register-reply": {...}}` | `key`, `reply` | none |
 | `{"epoch-request": {...}}` | `key`, `request` | `epoch-reply`, or nothing (below) |
 | `{"epoch-reply": {...}}` | `key`, `reply` | none |
@@ -1242,37 +1254,60 @@ The watcher's worker chooses the serving worker by placing `prefix` as a key of 
 | Message | Fields |
 |---|---|
 | request `{"query": {...}}` | `id` (`incarnation`, `op`, `attempt`), `epoch` |
+| request `{"recover": {...}}` | `id`, whose incarnation is the recovering replica's |
 | request `{"prepare": {...}}` | `id`, `epoch`, `ballot`: a tag |
-| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `incarnation`, `op`), `value` (bytes or null) |
-| reply `{"query": {...}}` | `id`, `tag`, `value`, `promised`: a tag, absent when it is all zeros |
-| reply `{"promise": {...}}` | `id`, `tag`, `value` |
-| reply `{"rejected": {...}}` | `id`, `above`: a tag |
-| reply `{"stored": {...}}` | `id` |
-| reply `{"fenced": {...}}` | `id`, `epoch` |
+| request `{"store": {...}}` | `id`, `epoch`, `tag` (`epoch`, `sequence`, `writer`, `incarnation`, `op`), `value` (bytes or null), `lineage`: an array of tags, absent when empty |
+| reply | a map of `id`; `incarnation`: the replica's; `recovered`: an array of maps of `worker` and `incarnation`, absent when empty; `answer` |
+| answer `{"query": {...}}` | `tag`, `value`, `lineage`; `adopted`: a bool, absent when false; `promised`: a tag, absent when it is all zeros |
+| answer `{"promise": {...}}` | `tag`, `value`, `lineage`, `adopted` |
+| answer `{"rejected": {...}}` | `above`: a tag |
+| answer `{"fenced": {...}}` | `epoch` |
+| answer `{"pinned": {...}}` | `set`: an array of worker ids in ascending order |
+| answer `{"stored": {}}`, `{"recovering": {}}` | |
 
-A client numbers its operations within its incarnation (section 2.5) (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts over after being fenced; so a reply to a request of a client's earlier start never matches one of its present operations.
+A client numbers its operations within its incarnation (section 2.5) (`op`), never repeating a number. A request id carries both, and `attempt`, which an operation raises each time it starts a new phase over; so a reply to a request of a client's earlier start, or of an earlier attempt, never matches one of its present operations.
 
 A tag is a map of five unsigned integers. `epoch` and `sequence` form its stamp (section 7.1); `writer` is the worker id of the client that made it; `incarnation` and `op` are those of the operation that made it. A tag therefore names one write: a client MUST make every tag with its current `incarnation` and the operation's `op`, so that two writes never share a tag, also when a client restarts with no memory of the tags it used, or runs operations at the same time. Tags are ordered by `epoch`, then `sequence`, `writer`, `incarnation` and `op`.
 
-A replica keeps its `epoch`, the largest ballot it **promised**, and the `tag` and `value` it holds; all start at zero, and the value at null. A replica answers a request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+A value's **lineage** is the tag under which the value was first stored (its **origin**), then, for a value a round of Paxos made (below), the lineage of the value that round found, newest first, at most 8 tags. A write's lineage is its own tag; a register never written has an empty lineage and the zero tag as its origin; a value stored again keeps its lineage.
 
-1. `query`: answers with its tag, value and promise.
-2. `prepare`: if `ballot` is above both its promise and its tag, promises it and answers `promise` with its tag and value; otherwise answers `rejected` with the larger of its promise and its tag.
-3. `store`: if `tag` is below its promise and is not the tag it holds, answers `rejected` with its promise. Otherwise it takes the tag and value if the tag is above its own, and answers `stored`. A store of the tag it holds changes nothing: that tag names the write it holds, so the value is the same.
+**Register replica set.** Each worker keeps its **universe**: the set of every worker it has seen in a view or in a `set`, which only grows. A worker with a data directory MUST store its universe whenever it grows, before it uses it. A register key's replica set is
 
-A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store` of the new value, or of the value found if it differs from the expected one, under the ballot. An operation whose phase gets `rejected` goes on as such a round, with a ballot above every tag and promise seen, unless that would store its own value a second time after another value came (then it fails with `failed`: it may or may not have taken effect). The vectors in `spec/vectors/register.json` give a replica's answers.
+```text
+replicas = sort(place(salt, universe, service_id || "/state/" || name, key, k))
+k = min([workers] replicas, number of workers in the universe)
+```
 
-A worker with a data directory MUST store a replica's epoch, promise, tag and value, and the state of the key's epoch counter replica (below), on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts; a replica that cannot store a change sends no reply. A worker without one keeps its replicas in memory.
+1. A replica keeps a **pin**, empty at first, with its state. Every `register-request` names a `set`.
+2. A replica pinned to a set answers a request that names another set with `pinned` and its pin, and changes nothing.
+3. A replica not pinned yet adds the request's `set` to its universe and computes the key's replica set. If it differs from `set`, the replica answers `pinned` with the set it computed and changes nothing; otherwise it pins `set`, with the change the request makes.
+4. A client sends an operation to, in this order: the set a replica last named for the key in `pinned`; the set its own replica of the key is pinned to; the key's replica set over its universe. On `pinned` it adds the set to its universe and runs the operation again on that set, at most three times.
+
+So every quorum of a key is a majority of one set, and a worker whose view shrank, or a side of a partition, completes an operation only if it reaches a majority of that set. A key's set does not change once pinned. Two sets can be pinned for one key only if the key is first used on both sides of a partition while a worker that joined during it is in the universe of one side alone.
+
+**Replica rules.** A replica keeps its `epoch`, the largest ballot it **promised**, the `tag`, `value` and `lineage` it holds, `adopted` (below), its pin and `recovered`, for each replica that recovered from it, the latest incarnation it recovered in; all start at zero, empty or false, and the value at null. Every reply carries the request's `id`, the replica's incarnation and its `recovered` list. After the pin check, a replica answers `recover` by first setting `recovered[sender]` to at least the request's incarnation, then as `query`. It answers any other request whose `epoch` is below its own with `fenced` and its epoch, and otherwise takes the request's epoch, then:
+
+1. `query`: answers with its tag, value, lineage, `adopted` and promise.
+2. `prepare`: if `ballot` is above its tag and not below its promise, promises it and answers `promise` with its tag, value, lineage and `adopted`; otherwise answers `rejected` with the larger of its promise and its tag. An equal ballot is the same operation's (a tag names one operation): a resent prepare is promised again.
+3. `store`: if `tag` is below its promise, and is not the tag it holds or is that tag held `adopted`, answers `rejected` with its promise: a copy adopted in a recovery was not stored here before the promise, whose round may not have seen it. Otherwise it takes the tag, value and lineage if the tag is above its own, sets `adopted` to false if the tag is now its own, and answers `stored`. A store of the tag it holds changes nothing else: that tag names the write it holds, so the value is the same.
+
+**Operations.** A read or a write runs as ABD ([replication.md](replication.md#register-leaderless-quorum)): a write picks a tag above every tag and promise its query quorum reported. A compare-and-set runs as a round of single-value Paxos with the tag as ballot: `prepare` to a read quorum, then `store`, under the ballot, of the new value with the ballot and the found lineage as its lineage, or of the value found, with its lineage, if it differs from the expected one. A write quorum **reported** a tag when a write quorum of answers carry it with `adopted` false; a write-back is skipped when a write quorum reported the tag found and the operation stored nothing before. A client counts at most one answer per replica in each phase, drops an answer from a replica whose incarnation is below one that a reply of the same operation names for that replica in `recovered`, and counts `recovering` as no answer.
+
+An operation whose phase gets `rejected` goes on as a round with a ballot above every tag and promise seen, unless the ballot that refused it belongs to a proposer ranked above it: then it waits for that round. Proposers are ranked by the order placement gives the key's replica set, then by `writer`, `incarnation` and `op`. A waiting operation sends `query` to the set once per tick of its client's loop, and prepares when a read quorum shows a tag at or above the ballot it waits for, or a promise above it of a proposer not ranked above it, or after 3 ticks that showed the round unresolved. When a round of an operation that stored its own value before is promised, the operation decides from the value found, `f`, and its lineage: if `f` is older than every value it stored, or the lineage reaches a tag older than all of them before meeting one, none took effect, and it decides afresh; if the lineage starts with one of its values, it stores that value again; if the lineage meets one further on, it took effect: it stores `f` again under its ballot and returns that it took effect; otherwise it fails with `failed`: it may or may not have taken effect. The vectors in `spec/vectors/register.json` give a replica's answers.
+
+**Storage.** A worker with a data directory MUST store a replica's state above, and the state of the key's epoch counter replica (below), on stable storage before it sends a reply that follows from a change to them, and reads them back when it starts. One decision at a time per key: the replica decides on a copy of its state, stores the copy, and only then puts it in place and sends the reply. A replica that cannot store a change keeps its state as it was and sends no reply. A worker without one keeps its replicas in memory.
+
+**Lost state.** A worker whose worker id the `admitted` answer it joined with lists as a worker, and that has no data directory or one that holds no state of an earlier start, has lost its state. Each of its register and epoch counter replicas starts out recovering: it answers every request with `recovering` until it has sent `recover` to the other replicas of the key's set and received `query` answers from `n + 1 - min(r, w)` of them, other than replicas that answered `recovering` (with majorities, a majority of the whole set). A register replica then takes the tag, value and lineage of the answer with the largest tag, sets `adopted` to true unless that tag is zero, takes the largest promise and epoch, per replica the largest `recovered` incarnation, and the pin of an answer if it has none, stores them, and answers again; a counter replica recovers as section 7.8 says. Until it has **caught up**, every replica it makes for a key it first sees starts out recovering too, and a worker with a data directory records there that it has not caught up. To catch up, it sends `register-keys` for each register object to every other worker of its universe, until each has answered `register-keys-answer` with `complete` true; a worker answers with the keys of the object whose pinned set holds the sender, and `complete` false while it has not caught up itself. It then stores a recovering replica for each key listed that it has none for, and has caught up: a replica it made recovering since for a key no answer listed has answered only `recovering`, and starts at zero instead, as does every replica it makes from then on. A key it kept before it lost its state is listed, since another replica of each quorum that counted it keeps the key. Any other worker starts its replicas at zero.
 
 **Register epochs.** Each key also has an epoch counter (section 7.8), kept by the key's replica set with majority quorums and carried by `epoch-request` and `epoch-reply` frames. The epoch a register operation carries is an epoch **number** of that counter:
 
 1. A client keeps, per key, the replica set of its last operation on the key and the largest epoch number it knows for the key, which starts at 0 and takes in every epoch it is fenced with.
-2. When the replica set it computes for a key differs from the one of its last operation on it, the client first increments the key's counter on the new set, and takes the number of the epoch it made.
+2. When the replica set it sends an operation to differs from the one of its last operation on the key, the client first increments the key's counter on that set, and takes the number of the epoch it made.
 3. A replica raises its register's epoch to the number of its counter's `accepted` whenever that changes. So once an increment completes, a write quorum of the new set fences every operation that carries an older number.
 
-A worker without a data directory whose worker id the `admitted` answer it joined with lists as a worker may have answered for counters in an earlier start: its counter replicas start out without their state, and each recovers (section 7.8) before it answers. Any other worker without a data directory starts its counter replicas at zero.
+A worker that lost its state (above) recovers its counter replicas before they answer, as section 7.8 says.
 
-An operation sends its current phase again to the replicas that have not answered every 300 ms, and fails with `timeout` after 5 seconds, increment included.
+A client's loop ticks every 300 ms in the reference implementation: an operation sends its current phase again to the replicas that have not answered, and a waiting operation polls. An operation fails with `timeout` after 5 seconds, increment included.
 
 `request` and `reply` of the epoch frames carry the messages of section 7.8. An epoch is a map of `number`, `maker` and `incarnation`; `id` is as above.
 
@@ -1455,21 +1490,24 @@ and the receiver closes the link after it; a peer that receives `refused` closes
 {"join": {"id": <id>}}
 ```
 
-and waits for the answer, 5 seconds at most in the reference implementation. An address that cannot be reached or does not answer in time is skipped; when none answers, joining fails. The worker answers with one of:
+and waits for the answer, 5 seconds at most in the reference implementation. An address that cannot be reached or does not answer in time is skipped. The worker answers with one of:
 
 | Answer | Fields | Meaning |
 |---|---|---|
 | `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the worker's view; `seed`: the group's placement seed, a byte string (section 6.2) | the newcomer may join |
-| `refused` | `id`; `reason`; `message`: text for people | the newcomer may not join; it does not try other addresses |
+| `refused` | `id`; `reason`; `message`: text for people | the newcomer may not join through this worker; on `denied` it does not try other addresses, on any other reason it tries the next one |
 
 The reasons:
 
 | `reason` | When |
 |---|---|
 | `denied` | the worker's admission decision refused the newcomer, or the newcomer runs another service or package |
-| `collision` | another link from a worker with the same worker id is open and answers a `functions` call within 1 second: two live processes hold the same peer key. A link that does not answer leads to an earlier process of the same worker that is gone: the worker closes it and goes on with the join |
-| `not-announced` | the worker cannot tell the group: it has not joined a group yet, or it has left |
+| `not-announced` | the worker cannot tell the group: it has left its group. A worker that is still joining a group itself holds the `join` and answers once its own join has completed (its list of workers arrived), so that workers started together find each other in any order |
 | `unknown` | any other reason |
+
+A reader MUST treat a reason it does not know as `unknown`. A refusal other than `denied` is about that worker, not about the newcomer, and so is a worker that holds the `join` longer than the newcomer waits. So the newcomer goes on to its next address, and joining fails only when no address admits it, with the last refusal, or, if none refused, with every address's failure. A `denied` refusal ends the join, since every worker of the group runs the same service and package and the same decision applies.
+
+**A new start replaces the earlier one.** A worker joins once, when it starts, so a `join` comes from a start that is starting now. Before it admits the newcomer, the worker that answers closes every other link it holds from a worker of its group with the same worker id whose hello names another incarnation (section 2.5): those lead to an earlier start of the same worker, which is gone. Links whose hello names the same incarnation lead to the newcomer itself and stay open. No answer is waited for, and nothing is refused: two live processes that hold the same peer key are outside the fault model (a peer key identifies one process), and of two such processes, the one that joins last takes the other's place.
 
 An admitted newcomer derives the salt from `seed`, closes the link, and joins the group's gossip membership (section 9.2) through the worker that admitted it. The other workers learn about it from gossip, and each runs its own admission when the newcomer first opens a link to it. The newcomer's view fills in from membership; the `members` of the answer are informational.
 
@@ -1884,6 +1922,8 @@ sequenceDiagram
 2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the root cluster's policy allows the request for the credential's subject and user groups (step 9), it may. Otherwise the call fails with `denied`.
 
 **Within the group.** A call from a worker, forwarded or made within the group, is authenticated only: the worker that took the call from outside decided who may call. The request names the peer ID in `caller-peer`, or without it the worker's own.
+
+**No access list, no call.** A worker takes its access lists from its manifest's `[access]` (section 8.4; a function without an entry and without `*` is open to anyone, as that section says), or, for a program's own functions, from what the program declares. It sets them before it takes calls. Access fails closed: a worker that has no access lists refuses every call, from outside its group or within it, with `unavailable`, and runs none; there is no setting in which a missing list means that anyone may call.
 
 **What the function sees.** The subject, the groups, the credential's id and the issuer's key reach the function: in the reference implementation as `Request::caller` for a program's own functions, and through `peer.caller` of the platform interface for a hosted component. A function called without a credential sees none. Callables, `lifecycle` and the reserved names of section 9.3 see none either.
 

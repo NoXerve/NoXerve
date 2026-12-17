@@ -183,6 +183,9 @@ pub(crate) struct Mesh {
     listen: OnceLock<String>,
     view: RwLock<View>,
     membership: Mutex<Option<Membership>>,
+    /// Woken when this worker's own join completes or it leaves: joins it
+    /// was asked to answer meanwhile wait for it.
+    in_group: Notify,
     pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
     links: Mutex<HashMap<u64, Arc<Link>>>,
     dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -249,6 +252,7 @@ impl Mesh {
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
             membership: Mutex::new(None),
+            in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             dials: Mutex::new(HashMap::new()),
@@ -299,6 +303,19 @@ impl Mesh {
         noxerve_placement::place(&self.salt, &self.view(), domain, key, k)
     }
 
+    /// The `k` of `members` that placement ranks first for `key` in
+    /// `domain`, in rank order.
+    pub(crate) fn place_among(
+        &self,
+        members: impl IntoIterator<Item = WorkerId>,
+        domain: &[u8],
+        key: &[u8],
+        k: usize,
+    ) -> Vec<WorkerId> {
+        let view = noxerve_placement::View::new(0, members);
+        noxerve_placement::place(&self.salt, &view, domain, key, k)
+    }
+
     /// The `k` workers responsible for `key`, as `group.place` answers.
     pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
         self.place_in(self.service.as_bytes(), key, k)
@@ -310,6 +327,11 @@ impl Mesh {
     }
 
     /// How many replicas a piece of state has in the current view.
+    /// The number of replicas the service declares for each key.
+    pub(crate) fn declared_replicas(&self) -> usize {
+        self.replicas.max(1)
+    }
+
     pub(crate) fn replica_count(&self) -> usize {
         self.replicas.min(self.view().members().len()).max(1)
     }
@@ -540,6 +562,7 @@ impl Mesh {
         let out = membership.join(join);
         *self.view.write().expect("view lock") = membership.view();
         *self.membership.lock().expect("membership lock") = Some(membership);
+        self.in_group.notify_waiters();
         self.handle_output(out, None);
 
         for listener in listeners {
@@ -645,6 +668,7 @@ impl Mesh {
             let mut guard = self.membership.lock().expect("membership lock");
             guard.as_mut().map(|m| m.leave())
         };
+        self.in_group.notify_waiters();
         if let Some(out) = out {
             self.handle_output(out, None);
             // Let the announcements go out.
@@ -1091,13 +1115,20 @@ impl Mesh {
                 if !link.is_member() {
                     return;
                 }
-                let out = {
+                let (out, joined) = {
                     let mut guard = self.membership.lock().expect("membership lock");
                     match guard.as_mut() {
-                        Some(m) => m.receive(link.worker, message),
+                        Some(m) => {
+                            let joining = !m.is_joined();
+                            let out = m.receive(link.worker, message);
+                            (out, joining && m.is_joined())
+                        }
                         None => return,
                     }
                 };
+                if joined {
+                    self.in_group.notify_waiters();
+                }
                 self.handle_output(out, Some(link));
             }
             Frame::Call(mut call) => {
@@ -1298,40 +1329,58 @@ impl Mesh {
                 ),
             ));
         }
-        {
-            let guard = self.membership.lock().expect("membership lock");
-            match guard.as_ref() {
-                Some(m) if m.is_joined() && !m.has_left() => {}
-                _ => {
+        // A worker that is joining itself answers once its own join
+        // completes, so that workers started together find each other
+        // whatever the order; the newcomer gives up on it, and tries its
+        // next address, if that takes too long.
+        loop {
+            let woken = self.in_group.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            let joined = {
+                let guard = self.membership.lock().expect("membership lock");
+                guard.as_ref().map(|m| (m.is_joined(), m.has_left()))
+            };
+            match joined {
+                Some((true, false)) => break,
+                Some((_, true)) => {
                     return Err((
                         RefusedReason::NotAnnounced,
-                        "this worker is not in a group now".into(),
+                        "this worker has left its group".into(),
+                    ));
+                }
+                _ => {}
+            }
+            tokio::select! {
+                () = woken => {}
+                () = link.gone() => {
+                    return Err((
+                        RefusedReason::NotAnnounced,
+                        "this worker is not in a group yet".into(),
                     ));
                 }
             }
         }
-        // Another link from the same worker id: a process that held the
-        // key before and restarted, or a second live process with the same
-        // key. Only a link that still answers is a collision; the others
-        // lead to a process that is gone, and close.
-        let others: Vec<Arc<Link>> = self
+        // A start of a worker joins once, when it starts: links from the
+        // same worker id with another incarnation lead to an earlier start,
+        // which is gone. They close at once; links of this start stay.
+        let start = link.incarnation();
+        let earlier: Vec<Arc<Link>> = self
             .links
             .lock()
             .expect("links lock")
             .values()
             .filter(|l| {
-                l.id != link.id && l.worker == link.worker && l.is_member() && !l.is_closed()
+                l.id != link.id
+                    && l.worker == link.worker
+                    && l.is_member()
+                    && !l.is_closed()
+                    && l.incarnation() != start
             })
             .cloned()
             .collect();
-        for other in others {
-            if answers(&other).await {
-                return Err((
-                    RefusedReason::Collision,
-                    format!("worker {} is already connected", link.worker),
-                ));
-            }
-            other.conn.close().await;
+        for other in earlier {
+            tokio::spawn(async move { other.conn.close().await });
         }
         let view = self.view();
         Ok(Admitted {
@@ -1395,9 +1444,17 @@ impl Mesh {
                 Some(p) if from_group => p,
                 _ => link.peer,
             };
+            // Until the worker knows who may call its functions, nobody
+            // may: access fails closed.
+            let Some(access) = self.access.get() else {
+                return Err(Failure::new(
+                    FailureKind::Unavailable,
+                    "this worker has not started yet: who may call its functions is not set",
+                ));
+            };
             from.caller = credentials::admit_call(
                 self.credentials.as_ref(),
-                self.access.get().unwrap_or(&Access::default()),
+                access,
                 Asked {
                     service: &self.service,
                     function: &function,
@@ -2038,6 +2095,12 @@ impl Link {
         self.admitted.load(Ordering::Relaxed)
     }
 
+    /// The incarnation the peer's hello named: which start of its worker
+    /// the link leads to. `None` before the hello, and for a client.
+    pub(crate) fn incarnation(&self) -> Option<Incarnation> {
+        self.hello.get().and_then(|h| h.incarnation)
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
@@ -2459,33 +2522,6 @@ fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> P
     PeerInfo::from_meta(worker, addr, meta)
 }
 
-/// How long a link that may lead to a process that is gone has to answer.
-const ALIVE_CHECK: Duration = Duration::from_secs(1);
-
-/// Whether the peer on `link` still answers: a `functions` call, which its
-/// runtime library answers itself.
-async fn answers(link: &Arc<Link>) -> bool {
-    if link.is_closed() {
-        return false;
-    }
-    let deadline = Instant::now() + ALIVE_CHECK;
-    match link
-        .call(
-            FUNCTIONS,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            deadline,
-            true,
-        )
-        .await
-    {
-        Ok(_) => true,
-        Err(f) => !matches!(f.kind, FailureKind::Timeout | FailureKind::Unavailable),
-    }
-}
-
 fn remaining_ms(deadline: Instant) -> u64 {
     deadline
         .saturating_duration_since(Instant::now())
@@ -2612,6 +2648,216 @@ mod tests {
             .await
             .unwrap();
         Client::new(conn).await.unwrap()
+    }
+
+    /// A connection fed by the test, which records what the mesh sends
+    /// and whether it closed.
+    struct Fed {
+        peer: PeerId,
+        incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
+        sent: Mutex<Vec<Frame>>,
+        closed: AtomicBool,
+        closing: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Connection for Fed {
+        fn peer_id(&self) -> PeerId {
+            self.peer
+        }
+        async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push(wire::decode(&frame).unwrap());
+            Ok(())
+        }
+        async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
+            let mut incoming = self.incoming.lock().await;
+            tokio::select! {
+                frame = incoming.recv() => Ok(frame),
+                () = self.closing.notified() => Ok(None),
+            }
+        }
+        async fn close(&self) {
+            self.closed.store(true, Ordering::Relaxed);
+            self.closing.notify_one();
+        }
+    }
+
+    /// A mesh of the service `org.example.starts` that runs alone.
+    fn alone(key: Arc<PeerKey>) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+        Mesh::new(MeshConfig {
+            key,
+            service: "org.example.starts".into(),
+            digest: String::new(),
+            seed: b"test".to_vec(),
+            replicas: 1,
+            loads: Default::default(),
+            state: Default::default(),
+            holds: Default::default(),
+            blobs: Default::default(),
+            lending: Default::default(),
+            credential: Vec::new(),
+            detail: Default::default(),
+            announced: Default::default(),
+            admit: Arc::new(|_| crate::Decision::Allow),
+            credentials: None,
+            relay_limits: Default::default(),
+            events: Events {
+                channel: tokio::sync::broadcast::channel(16).0,
+                callback: None,
+            },
+            incarnation: 1,
+        })
+    }
+
+    /// Opens a link to `mesh` from the worker with peer ID `peer`, at
+    /// `incarnation`, and sends its hello.
+    fn link_from(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        incarnation: u64,
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let fed = Arc::new(Fed {
+            peer,
+            incoming: tokio::sync::Mutex::new(rx),
+            sent: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            closing: Notify::new(),
+        });
+        struct Shared(Arc<Fed>);
+        #[async_trait::async_trait]
+        impl Connection for Shared {
+            fn peer_id(&self) -> PeerId {
+                self.0.peer
+            }
+            async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
+                self.0.send(frame).await
+            }
+            async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
+                self.0.recv().await
+            }
+            async fn close(&self) {
+                self.0.close().await
+            }
+        }
+        mesh.adopt(Box::new(Shared(fed.clone())));
+        let hello = Mesh::hello_from(
+            "org.example.starts",
+            "",
+            "quic://127.0.0.1:9",
+            incarnation,
+            &[],
+            &Detail::default(),
+        );
+        tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
+            .unwrap();
+        (fed, tx)
+    }
+
+    /// A worker that restarts under its key is admitted at once, and the
+    /// links of its earlier start close, whether or not they still seem to
+    /// answer: a start joins once, when it starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_start_of_a_worker_replaces_the_earlier_one_at_once() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        let listener = crate::serve::listen(
+            Arc::new(PeerKey::generate().unwrap()),
+            &"quic://127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let at = listener.local_addr().to_string();
+        mesh.start(vec![listener], at, vec![]);
+        let peer = PeerKey::generate().unwrap().peer_id();
+        let (first, _a) = link_from(&mesh, peer, 7);
+        // A second link of the same start does not replace the first.
+        let (second, _b) = link_from(&mesh, peer, 7);
+        until("both links are pooled in turn", || {
+            mesh.pool
+                .lock()
+                .unwrap()
+                .get(&worker_id(&peer))
+                .is_some_and(|l| l.incarnation() == Some(7))
+                && mesh.links.lock().unwrap().len() == 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!first.closed.load(Ordering::Relaxed));
+        assert!(!second.closed.load(Ordering::Relaxed));
+        // A new start joins: admitted, and both links of the old one close.
+        let (third, c) = link_from(&mesh, peer, 3);
+        c.send(wire::encode(&Frame::Join(wire::Join { id: 5 })).unwrap())
+            .unwrap();
+        until("the join is answered", || {
+            third
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| matches!(f, Frame::Admitted(a) if a.id == 5))
+        })
+        .await;
+        until("the earlier start's links close", || {
+            first.closed.load(Ordering::Relaxed) && second.closed.load(Ordering::Relaxed)
+        })
+        .await;
+        assert!(!third.closed.load(Ordering::Relaxed));
+        mesh.leave().await;
+    }
+
+    /// A mesh that runs, but was never told who may call its functions,
+    /// takes no call from outside its group: access fails closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_are_refused_until_access_is_set() {
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let (mesh, mut jobs) = Mesh::new(MeshConfig {
+            key: key.clone(),
+            service: "org.example.closed".into(),
+            digest: String::new(),
+            seed: b"test".to_vec(),
+            replicas: 1,
+            loads: Default::default(),
+            state: Default::default(),
+            holds: Default::default(),
+            blobs: Default::default(),
+            lending: Default::default(),
+            credential: Vec::new(),
+            detail: Default::default(),
+            announced: Default::default(),
+            admit: Arc::new(|_| crate::Decision::Allow),
+            credentials: None,
+            relay_limits: Default::default(),
+            events: Events {
+                channel: tokio::sync::broadcast::channel(16).0,
+                callback: None,
+            },
+            incarnation: 1,
+        });
+        mesh.set_functions(vec!["notes.get".into()], vec![], vec![]);
+        let listener = crate::serve::listen(key, &"quic://127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let at = listener.local_addr().to_string();
+        mesh.start(vec![listener], at.clone(), vec![]);
+        let mut c = client(&at).await;
+        let refused = c.call("notes.get", vec![]).await.unwrap_err();
+        assert!(
+            matches!(&refused, crate::client::ClientError::Failed(f) if f.kind == FailureKind::Unavailable),
+            "{refused}"
+        );
+        assert!(jobs.try_recv().is_err(), "the function ran");
+        // Once set, the access lists decide.
+        mesh.set_access(Access::new([], vec![noxerve_pkg::Who::Authenticated]));
+        let denied = c.call("notes.get", vec![]).await.unwrap_err();
+        assert!(
+            matches!(&denied, crate::client::ClientError::Failed(f) if f.kind == FailureKind::Denied),
+            "{denied}"
+        );
+        assert!(jobs.try_recv().is_err(), "the function ran");
+        mesh.leave().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -256,3 +256,19 @@ fn a_sink_without_certificates_is_found() {
     let e = found.expect("the planted bug is found");
     assert!(e.contains("the sink took effects of"), "{e}");
 }
+
+#[test]
+fn a_majority_keeps_working_while_a_server_is_cut_off() {
+    let (mut ops, mut all) = (0, 0);
+    for seed in 0..16 {
+        let p = Params {
+            servers: if seed % 2 == 0 { 3 } else { 5 },
+            ..Params::ISOLATED
+        };
+        let r = bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        ops += r.ops.0;
+        all += r.ops.1;
+    }
+    eprintln!("{ops} of {all} register operations completed with a server cut off");
+    assert!(ops * 10 >= all * 9, "{ops} of {all}");
+}
