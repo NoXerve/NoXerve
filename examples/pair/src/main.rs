@@ -31,6 +31,16 @@ use noxerve_runtime::{
 };
 use tokio::io::AsyncBufReadExt;
 
+/// Prints a line on standard output, like `println!`, but drops it when
+/// the output is closed (its reader went away, as when a pipe's reader
+/// exits first) rather than panic.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 /// The service this example's workers run.
 const SERVICE: &str = "org.noxerve.example.pair";
 
@@ -78,10 +88,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 Role::Worker { .. } => "worker",
             };
             if p.credential == expected {
-                println!("admit {who} {}", p.worker);
+                say!("admit {who} {}", p.worker);
                 Decision::Allow
             } else {
-                println!("refuse {who} {}: wrong secret", p.worker);
+                say!("refuse {who} {}: wrong secret", p.worker);
                 Decision::Deny("wrong secret".into())
             }
         })
@@ -90,10 +100,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.join(addr);
     }
     let worker = builder.start().await?;
-    println!("worker: {}", worker.id());
-    println!("listen: {}", worker.addrs()[0]);
+    say!("worker: {}", worker.id());
+    say!("listen: {}", worker.addrs()[0]);
     if let Some(admitted) = worker.admitted() {
-        println!(
+        say!(
             "joined through {}: {} worker(s) there",
             args.join.as_deref().unwrap_or_default(),
             admitted.members.len()
@@ -108,39 +118,39 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         while let Ok(event) = events.recv().await {
             match event {
                 Event::Joined(peer) => {
-                    println!("event: joined {} {}", peer.worker, detail(&peer.detail));
+                    say!("event: joined {} {}", peer.worker, detail(&peer.detail));
                     let worker = watcher.clone();
                     let name = name.clone();
                     tokio::spawn(async move {
                         if let Err(e) = exchange(&worker, &name, peer.worker).await {
-                            println!("exchange with {} failed: {e}", peer.worker);
+                            say!("exchange with {} failed: {e}", peer.worker);
                         }
                     });
                 }
                 Event::Updated(peer) => {
-                    println!("event: updated {} {}", peer.worker, detail(&peer.detail));
+                    say!("event: updated {} {}", peer.worker, detail(&peer.detail));
                 }
                 Event::Left { worker, how } => {
                     let how = match how {
                         Gone::Left => "left",
                         Gone::Failed => "failed",
                     };
-                    println!("event: {how} {worker}");
+                    say!("event: {how} {worker}");
                 }
                 Event::ViewChanged(view) => {
-                    println!("event: view {:?}", view.members());
+                    say!("event: view {:?}", view.members());
                 }
                 Event::ViewComplete(view) => {
-                    println!("event: view complete {:?}", view.members());
+                    say!("event: view complete {:?}", view.members());
                 }
-                Event::Fault(e) => println!("event: fault {e}"),
+                Event::Fault(e) => say!("event: fault {e}"),
             }
         }
     });
 
     wait_for_quit().await;
     worker.shutdown().await;
-    println!("left the group");
+    say!("left the group");
     Ok(())
 }
 
@@ -182,7 +192,7 @@ async fn exchange(worker: &Worker, name: &str, peer: WorkerId) -> Result<(), Fai
     let hello = worker
         .call(peer, "pair.hello", vec![Value::Text(name.into())], vec![])
         .await?;
-    println!("call {peer} pair.hello: {}", text(&hello.value));
+    say!("call {peer} pair.hello: {}", text(&hello.value));
 
     let counter = worker
         .call(peer, "pair.counter", vec![], vec![])
@@ -194,14 +204,14 @@ async fn exchange(worker: &Worker, name: &str, peer: WorkerId) -> Result<(), Fai
             &worker.invoke(&counter, Value::Null, vec![]).await?.value,
         ));
     }
-    println!("invoke {}: {}", counter.name(), counts.join(", "));
+    say!("invoke {}: {}", counter.name(), counts.join(", "));
 
     let note = format!("{name} was here");
     worker
         .map("notes")?
         .put(name.as_bytes(), &Value::Text(note.clone()), vec![])
         .await?;
-    println!("map notes[{name}] = {note:?}");
+    say!("map notes[{name}] = {note:?}");
     worker
         .register("topic")?
         .put(b"topic", &Value::Text(format!("set by {name}")), vec![])
@@ -215,13 +225,13 @@ async fn exchange(worker: &Worker, name: &str, peer: WorkerId) -> Result<(), Fai
     let notes = worker.map("notes")?;
     for _ in 0..50 {
         if let Some(r) = notes.get(peer_name.as_bytes()).await? {
-            println!("map notes[{peer_name}] = {:?}", text(&r.value));
+            say!("map notes[{peer_name}] = {:?}", text(&r.value));
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     if let Some(r) = worker.register("topic")?.get(b"topic").await? {
-        println!("register topic = {:?}", text(&r.value));
+        say!("register topic = {:?}", text(&r.value));
     }
 
     let mut ready = Detail::new();

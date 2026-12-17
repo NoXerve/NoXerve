@@ -51,6 +51,17 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Prints a line on standard output, like `println!`, but drops it when
+/// the output is closed (its reader went away, as when a pipe's reader
+/// exits first) rather than panic.
+#[cfg_attr(not(unix), allow(unused_macros))]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 /// The service this example's workers run.
 #[cfg_attr(not(unix), allow(dead_code))]
 const SERVICE: &str = "org.noxerve.example.local";
@@ -196,10 +207,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             (Role::Client, Some(local)) => {
                 let pid = local.pid.map_or("?".into(), |p| p.to_string());
                 if local.uid == uid {
-                    println!("admit uid {} pid {pid}", local.uid);
+                    say!("admit uid {} pid {pid}", local.uid);
                     Decision::Allow
                 } else {
-                    println!("refuse uid {} pid {pid}", local.uid);
+                    say!("refuse uid {} pid {pid}", local.uid);
                     Decision::Deny(format!("uid {} may not call this worker", local.uid))
                 }
             }
@@ -207,7 +218,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         })
         .on_event(|e| {
             if let Event::ViewChanged(view) = e {
-                println!("view {}", view.members().len());
+                say!("view {}", view.members().len());
             }
         })
         .functions(functions);
@@ -218,20 +229,20 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.join(addr);
     }
     let worker = builder.start().await?;
-    println!("worker: {}", worker.id());
-    println!("listen: {}", worker.addrs()[0]);
-    println!("socket: {}", args.socket.display());
+    say!("worker: {}", worker.id());
+    say!("listen: {}", worker.addrs()[0]);
+    say!("socket: {}", args.socket.display());
 
     let hold = worker.hold(HOLD)?;
     let mut news = hold.watch();
     tokio::spawn(async move {
         while let Ok(event) = news.recv().await {
             match event {
-                HoldEvent::Held(t) => println!("held {}.{}", t.epoch, t.sequence),
-                HoldEvent::Lost(t, why) => println!("lost {}.{} {why:?}", t.epoch, t.sequence),
+                HoldEvent::Held(t) => say!("held {}.{}", t.epoch, t.sequence),
+                HoldEvent::Lost(t, why) => say!("lost {}.{} {why:?}", t.epoch, t.sequence),
                 HoldEvent::Confirmed(_) => {}
-                HoldEvent::Holder(w, t) => println!("holder {w} {}.{}", t.epoch, t.sequence),
-                HoldEvent::Evicted(w) => println!("evicted {w}"),
+                HoldEvent::Holder(w, t) => say!("holder {w} {}.{}", t.epoch, t.sequence),
+                HoldEvent::Evicted(w) => say!("evicted {w}"),
             }
         }
     });
@@ -241,18 +252,18 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             return;
         };
         let (Some(credentials), Ok(epoch)) = (&credentials, epoch.trim().parse()) else {
-            println!("refused: no trust set, or not an epoch");
+            say!("refused: no trust set, or not an epoch");
             return;
         };
         let trust = credentials.trust().at_epoch(epoch);
         match credentials.set_trust(trust) {
-            Ok(()) => println!("epoch {epoch}"),
-            Err(e) => println!("refused: {e}"),
+            Ok(()) => say!("epoch {epoch}"),
+            Err(e) => say!("refused: {e}"),
         }
     })
     .await;
     worker.shutdown().await;
-    println!("left the group");
+    say!("left the group");
     Ok(())
 }
 

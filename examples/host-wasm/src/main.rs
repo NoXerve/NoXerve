@@ -30,6 +30,16 @@ use noxerve_runtime::packages::{InstallPolicy, PackageStore};
 use noxerve_runtime::{Event, Gone, Wasm, Worker, WorkerChoice, worker_home};
 use tokio::io::AsyncBufReadExt;
 
+/// Prints a line on standard output, like `println!`, but drops it when
+/// the output is closed (its reader went away, as when a pipe's reader
+/// exits first) rather than panic.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 #[derive(Parser)]
 #[command(about = "Example: host one WebAssembly worker of a package")]
 struct Args {
@@ -89,19 +99,19 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .data_dir(home.dir.join("runtime"))
         .listen(&args.listen)
         .on_event(|event| match event {
-            Event::Joined(peer) => println!("event: joined {}", peer.worker),
-            Event::Updated(peer) => println!("event: updated {}", peer.worker),
+            Event::Joined(peer) => say!("event: joined {}", peer.worker),
+            Event::Updated(peer) => say!("event: updated {}", peer.worker),
             Event::Left { worker, how } => match how {
-                Gone::Left => println!("event: left {worker}"),
-                Gone::Failed => println!("event: failed {worker}"),
+                Gone::Left => say!("event: left {worker}"),
+                Gone::Failed => say!("event: failed {worker}"),
             },
             Event::ViewChanged(view) => {
-                println!("event: {} worker(s) in view", view.members().len());
+                say!("event: {} worker(s) in view", view.members().len());
             }
             Event::ViewComplete(view) => {
-                println!("event: view complete, {} worker(s)", view.members().len());
+                say!("event: view complete, {} worker(s)", view.members().len());
             }
-            Event::Fault(e) => println!("event: fault {e}"),
+            Event::Fault(e) => say!("event: fault {e}"),
         })
         .wasm(wasm);
     if let Some(addr) = &args.join {
@@ -109,16 +119,18 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let worker = builder.start().await?;
     let m = &installed.manifest.service;
-    println!(
+    say!(
         "service: {} {} (blake3:{})",
-        m.id, m.version, installed.digest
+        m.id,
+        m.version,
+        installed.digest
     );
-    println!("worker: {}", worker.id());
-    println!("listen: {}", worker.addrs()[0]);
+    say!("worker: {}", worker.id());
+    say!("listen: {}", worker.addrs()[0]);
 
     wait_for_quit().await;
     worker.shutdown().await;
-    println!("left the group");
+    say!("left the group");
     Ok(())
 }
 
