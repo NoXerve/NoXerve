@@ -163,6 +163,15 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 | Rules S4 (no singletons) and S6 (any worker may vanish) are checked by review | A service that assumes it is alone, or that a worker survives, passes every check | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): chaos tests for services |
 | A function's declared law is trusted | A function declared `idempotent` that is not is retried as if it were (rule S8) | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): service primitives that ask for laws; Hardening: the checks checked |
 
+### Mixing rungs
+
+| Gap | What can go wrong today | Task |
+|---|---|---|
+| The runtime library names no premise on a `map` write (M3) | A worker that read the newest value of a register, but merged less of a map than the writers before it, writes news of that value under one key that every other replica drops, with no error and no watch event; services write the news of each value under a key of its own | Hardening: premises in the runtime library |
+| Nothing checks that the premises named for one key come from one register (M3) | Premises from two registers rank a key's writes in an order the service did not mean | Hardening: premises in the runtime library |
+| Reads are not labelled with their rung (M1, M2, M4 to M7) | A value read at a weaker rung can reach a sink that needs a stronger one, and an act-once on a weak trigger can fire on a predicate that does not stay true under merge | Hardening: labels in the SDK |
+| A quorum write fed by merge reads does not carry what those reads saw (M8) | Its value can become visible at replicas that have not merged the writes it was made from | Hardening: merge reads carried into quorum writes |
+
 ### Principles not yet enforced
 
 The [design principles](README.md#design-principles) each name their enforcer. The parts below have none yet.

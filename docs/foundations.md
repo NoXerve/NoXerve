@@ -422,6 +422,8 @@ Linearizable keyed state sits on rung 3, not rung 2, because confluence says not
 | M8 | A quorum or consensus write whose inputs include merge reads carries the writes those reads saw, and is not exposed before they are merged | the runtime protocol | runtime | planned |
 | M9 | A replicated name has one kind, so one rung, and opening it as another kind is an error | the runtime library's check on open | runtime | built |
 
+**Enforced by:** the column of that name. The rules marked planned are not yet enforced, and are listed in the [hardening list](security.md#hardening-list).
+
 M3 and M8 are duals: each carries the order of the read across the mix, M3 from a register into a map, M8 from a map into a quorum write.
 
 **M3, the object.** For one key of a `map`, an entry is a triple (p, t, v) of a premise p, a register tag or the zero tag ⊥; a `map` tag t ([R3](#r3-tag-order)); and a value or tombstone v. Entries are ordered lexicographically, so each key's entries form a chain, and the map, the product of these chains over its keys, is a join-semilattice: [R1](#r1-merge) holds as it did. A register's tags follow its linearization ([R4](#r4-quorum-system)), so premises order a key's writes as the register ordered the values they were made from.
