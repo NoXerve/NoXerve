@@ -1538,11 +1538,19 @@ impl Mesh {
             tokio::spawn(async move { other.conn.close().await });
         }
         let view = self.view();
+        // A newcomer this worker saw before this start is named too, also
+        // once membership declared its earlier life dead: if it comes
+        // without state, it lost the state it had.
+        let mut members = view.members().to_vec();
+        if !members.contains(&link.worker) && self.pins(|p| p.universe().contains(&link.worker)) {
+            members.push(link.worker);
+            members.sort_unstable();
+        }
         Ok(Admitted {
             id: 0,
             worker: link.worker,
             epoch: view.epoch(),
-            members: view.members().to_vec(),
+            members,
             seed: self.seed.clone(),
         })
     }

@@ -170,7 +170,8 @@ pub struct Admitted {
     pub worker: WorkerId,
     /// The epoch of the member's view.
     pub epoch: u64,
-    /// The workers in the member's view.
+    /// The workers in the member's view, and the newcomer if the member
+    /// saw it before this start of it.
     pub members: Vec<WorkerId>,
     /// The group's placement seed, from which every member derives the
     /// same placement salt.

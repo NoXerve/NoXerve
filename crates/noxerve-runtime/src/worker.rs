@@ -1194,11 +1194,16 @@ impl WorkerBuilder {
             }
             mesh.state.started_empty()?;
         }
-        // A voter of a worker that lost its state does not vote again.
+        // The voters of a worker that lost its state recover before they
+        // vote. A voter that lost its own state alone lost the set it is
+        // pinned to as well: it learns it as a worker without state does.
         if mesh.state.is_amnesic() {
             for hold in mesh.holds.values() {
                 hold.lost_state();
             }
+        }
+        if !fresh && mesh.holds.values().any(|h| h.lost_pin()) {
+            mesh.state.started_empty()?;
         }
         let (universe, catching_up) = mesh.state.take_restored();
         mesh.restore_pins(universe, catching_up);

@@ -361,7 +361,10 @@ impl Machine for Pins {
                             self.named
                                 .entry(name.clone())
                                 .or_default()
-                                .push((from, set));
+                                .push((from, set.clone()));
+                            // Its voters are seen: one that comes back
+                            // without state is known by them.
+                            self.step(Input::Seen(set), out);
                         }
                     }
                 }

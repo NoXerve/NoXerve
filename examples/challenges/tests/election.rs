@@ -152,9 +152,12 @@ async fn lose_a_voter(c: &mut Cluster, whole: bool) -> noxerve_runtime::Token {
         (0..3).all(|i| hold(c, i).holder().is_some_and(|(_, t)| t == first))
     })
     .await;
+    // Worker 1 is declared dead before it comes back: the others know it
+    // all the same. A worker left alone accuses nobody, so worker 0's death
+    // is declared once worker 1 is back.
     c.crash(1).await;
+    c.until_views(&[0, 2]).await;
     c.crash(0).await;
-    c.until_views(&[2]).await;
     if whole {
         c.restart(1, false).await;
     } else {

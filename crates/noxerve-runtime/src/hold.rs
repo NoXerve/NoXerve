@@ -1468,24 +1468,23 @@ impl HoldRt {
         self.desk.lose();
     }
 
+    /// Whether the voter lost its state, and with it the set it is pinned
+    /// to: the worker catches up, to learn that set from the others.
+    pub(crate) fn lost_pin(&self) -> bool {
+        self.desk.is_lost() && self.desk.pinned().is_none()
+    }
+
     /// Pins the voter to the voter set the workers in scope named as this
     /// worker caught up, if they named one; returns whether that is
     /// stored. Run by [`crate::replicas::Replicas::catch_up`] before it
     /// ends.
     pub(crate) async fn learned(&self, mesh: &Mesh) -> bool {
-        let named = self.listed(mesh);
-        // A voter without its state that the set named holds was a voter
-        // before this start, whatever its data directory says: a set holds
-        // only workers that ran when it was placed or moved to. It lost its
-        // state, and recovers before it votes.
-        if named.first().is_some_and(|set| set.contains(&self.me)) {
-            self.desk.lose();
-        }
         // A voter that lost its state keeps knowing it once the worker's
         // data directory no longer says so, which is after this.
         if !self.desk.keep_lost().await {
             return false;
         }
+        let named = self.listed(mesh);
         let Some(set) = named.into_iter().next() else {
             return true;
         };
