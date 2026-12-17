@@ -2,7 +2,7 @@
 
 A Python program on the same node as a worker of a NoXerve service connects to the worker's Unix socket, calls its functions, and has a hold through it. The worker learns who the program is from the kernel: its user, group and process id. The program is a **local client** ([concepts](../../docs/concepts.md)); it is not a worker and joins no group.
 
-Pure Python 3.10 or later. Dependencies: `cryptography` (Ed25519) and `cbor2` (CBOR). Linux and macOS; Windows has no Unix sockets for the runtime library.
+Pure Python 3.10 or later. Dependencies: `cryptography` (Ed25519) and `cbor2` 5.8 or later (CBOR). Linux and macOS; Windows has no Unix sockets for the runtime library.
 
 ```sh
 pip install ./clients/python
@@ -80,6 +80,8 @@ async with await c.hold("scheduler") as hold:
 
 ## Tests
 
+The tests of `test_local.py` start workers of the Rust workspace, which needs Rust 1.97 or later.
+
 ```sh
 python -m venv .venv && .venv/bin/pip install -e './clients/python[test]'
 cargo build -p noxerve-example-local
@@ -87,5 +89,7 @@ cargo build -p noxerve-example-local
 ```
 
 `tests/test_vectors.py` checks the library against the protocol's test vectors: peer IDs, frames and the Unix handshake byte for byte (`spec/vectors/net.json`), and NoxDataType payloads (`spec/vectors/datatype.json`). The one difference from the reference decoder's leniency (section 5.4): a map with a duplicate key is refused.
+
+`tests/test_cbor.py` checks the library's CBOR. The library writes frames with cbor2 and reads CBOR with a decoder of its own, so that it reads the same under every cbor2 release it supports; the tests pin the bytes of frames, and how items and floats are read, NaNs bit for bit. CI runs the tests with cbor2 5.8 and with the newest release.
 
 `tests/test_local.py` runs three workers of [`examples/local`](../../examples/local) in one group, each with its own socket: a call that sees this process from the kernel, a worker that admits another user and refuses this one, two Python processes that contend for the hold through two workers and through one, with the holder killed by `SIGKILL`, a client that stops asking and loses the hold, and a client that gives up waiting. It finds the worker in `$NOXERVE_LOCAL_BIN` or in the Cargo target directory.

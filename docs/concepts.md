@@ -97,6 +97,8 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Tag.** The ordered name of one write, unique to it, by which replicas pick the winner without asking each other ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 
+**Premise.** The tag of the register value a `map` write was made from; a key's writes are ordered by premise before their tags, so the map keeps the register's order ([definition](foundations.md#mixing-rungs)).
+
 **Stamp.** The part of a tag made of an epoch and a sequence number (`Stamp` in code) ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 
 **Version vector.** One counter per writer, compared and merged writer by writer ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
