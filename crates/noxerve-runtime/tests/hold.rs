@@ -474,49 +474,32 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
     let dir = tempfile::tempdir().unwrap();
-    eprintln!("DBG step 1");
     let opts = options().assign(Assign::Runtime);
-    eprintln!("DBG step 2");
     let mut workers = group(dir.path(), 3, &opts, true).await;
-    eprintln!("DBG step 3");
     let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
-    eprintln!("DBG step 4");
     let ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
-    eprintln!("DBG step 5");
     let order = succession(
         &GroupSalt::derive(SERVICE.as_bytes()),
         &workers[0].view(),
         HOLD.as_bytes(),
     );
-    eprintln!("DBG step 10");
     let index = |w: WorkerId| ids.iter().position(|&i| i == w).unwrap();
-    eprintln!("DBG step 11");
     let (a, b) = (index(order[0]), index(order[1]));
-    eprintln!("DBG step 12");
     until("the first candidate holds", || holds[a].held().is_some()).await;
-    eprintln!("DBG step 13");
     let first = holds[a].held().unwrap();
-    eprintln!("DBG step 14");
     assert_eq!(holds[a].release().await, Err(HoldError::Assigned));
-    eprintln!("DBG step 15");
     assert_eq!(holds[a].held(), Some(first));
-    eprintln!("DBG step 16");
     let mut news = holds[b].watch();
-    eprintln!("DBG step 17");
     let holder = workers.remove(a);
-    eprintln!("DBG step 18");
     holder.shutdown().await;
-    eprintln!("DBG step 19");
     let next_token = next(&mut news, |e| match e {
         HoldEvent::Held(t) => Some(t),
         _ => None,
     })
     .await;
-    eprintln!("DBG step 24");
     // Handed over under the next epoch, or, when the next candidate's own
     // attempt was under way, under the epoch it asked for.
     assert!(next_token > first, "{next_token:?} after {first:?}");
-    eprintln!("DBG step 27");
     for w in workers {
         w.shutdown().await;
     }

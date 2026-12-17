@@ -8,6 +8,7 @@
 
 pub(crate) mod calls;
 pub(crate) mod effects;
+pub(crate) mod join;
 pub(crate) mod links;
 pub(crate) mod pacer;
 pub(crate) mod view;
