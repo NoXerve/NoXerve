@@ -2176,3 +2176,167 @@ fn a_release_majority_may_count_a_voter_that_keeps_another_stray_grant() {
         ));
     }
 }
+
+/// The hold's voters and candidates as one composite state machine: every
+/// message waits in a queue until a step delivers it, or loses it, so a
+/// list of steps is a schedule of the whole network.
+mod composite {
+    use noxerve_machine::{Machine, law};
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::machine::{CandidateInput, VoterInput, VoterOutput};
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Tick(usize),
+        Release(usize),
+        Contend(usize, bool),
+        Deliver(usize),
+        Lose(usize),
+    }
+
+    /// A message on its way.
+    #[derive(Clone, Debug)]
+    enum Wire {
+        Request(WorkerId, WorkerId, HoldRequest),
+        Reply(WorkerId, WorkerId, HoldReply),
+        Peer(WorkerId, WorkerId, PeerMessage),
+    }
+
+    #[derive(Clone)]
+    struct Net {
+        voters: BTreeMap<WorkerId, HoldVoter>,
+        cands: BTreeMap<WorkerId, HoldCandidate>,
+        wire: Vec<Wire>,
+    }
+
+    const CANDIDATES: [WorkerId; 3] = [10, 20, 30];
+
+    impl Net {
+        fn new() -> Self {
+            Net {
+                voters: [1, 2, 3]
+                    .into_iter()
+                    .map(|v| (v, HoldVoter::new()))
+                    .collect(),
+                cands: CANDIDATES
+                    .iter()
+                    .zip(0..)
+                    .map(|(&id, rank)| (id, HoldCandidate::new(id, 1, config(), rank)))
+                    .collect(),
+                wire: Vec::new(),
+            }
+        }
+
+        fn candidate(&mut self, id: WorkerId, input: CandidateInput, out: &mut Vec<HoldEvent>) {
+            let mut o = Vec::new();
+            self.cands.get_mut(&id).unwrap().step(input, &mut o);
+            for o in o {
+                match o {
+                    Output::Request(v, req) => self.wire.push(Wire::Request(id, v, req)),
+                    Output::Peer(to, msg) => self.wire.push(Wire::Peer(id, to, msg)),
+                    Output::Event(e) => out.push(e),
+                }
+            }
+        }
+    }
+
+    impl Machine for Net {
+        type Input = Step;
+        type Output = HoldEvent;
+
+        fn step(&mut self, step: Step, out: &mut Vec<HoldEvent>) {
+            let pick = |i: usize| CANDIDATES[i % CANDIDATES.len()];
+            match step {
+                Step::Tick(i) => self.candidate(pick(i), CandidateInput::Tick, out),
+                Step::Release(i) => self.candidate(pick(i), CandidateInput::Release, out),
+                Step::Contend(i, on) => {
+                    self.candidate(pick(i), CandidateInput::SetContending(on), out)
+                }
+                Step::Lose(i) if !self.wire.is_empty() => {
+                    let n = self.wire.len();
+                    self.wire.remove(i % n);
+                }
+                Step::Deliver(i) if !self.wire.is_empty() => {
+                    let n = self.wire.len();
+                    match self.wire.remove(i % n) {
+                        Wire::Request(from, v, request) => {
+                            let mut o = Vec::new();
+                            let voter = self.voters.get_mut(&v).unwrap();
+                            voter.step(VoterInput::Request { from, request }, &mut o);
+                            for VoterOutput { to, reply, store } in o {
+                                // The state is stored before the reply leaves.
+                                if let Some(d) = store {
+                                    voter.step(VoterInput::Stored(d), &mut Vec::new());
+                                }
+                                self.wire.push(Wire::Reply(v, to, reply));
+                            }
+                        }
+                        Wire::Reply(v, to, reply) => {
+                            let signed = sign(v, to, reply);
+                            self.candidate(to, CandidateInput::Reply(v, signed), out);
+                        }
+                        Wire::Peer(from, to, msg) => {
+                            self.candidate(to, CandidateInput::Peer(from, msg), out)
+                        }
+                    }
+                }
+                Step::Lose(_) | Step::Deliver(_) => {}
+            }
+        }
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            3 => (0usize..3).prop_map(Step::Tick),
+            1 => (0usize..3).prop_map(Step::Release),
+            1 => (0usize..3, any::<bool>()).prop_map(|(i, on)| Step::Contend(i, on)),
+            12 => (0usize..64).prop_map(Step::Deliver),
+            1 => (0usize..64).prop_map(Step::Lose),
+        ]
+    }
+
+    /// The schedules reach a holder: with every message delivered, one
+    /// candidate is granted the hold.
+    #[test]
+    fn a_schedule_that_delivers_everything_grants_the_hold() {
+        let mut net = Net::new();
+        for _ in 0..30 {
+            for i in 0..3 {
+                net.step(Step::Tick(i), &mut Vec::new());
+            }
+            while !net.wire.is_empty() {
+                net.step(Step::Deliver(0), &mut Vec::new());
+            }
+        }
+        let holders: Vec<_> = net.cands.values().filter_map(|c| c.holding()).collect();
+        assert_eq!(holders.len(), 1, "{holders:?}");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Whatever the schedule, the network of voters and candidates
+        /// is deterministic, a copy of it at any point behaves as it does,
+        /// and no two candidates ever hold one epoch.
+        #[test]
+        fn the_hold_network_obeys_the_laws_and_grants_each_epoch_once(
+            steps in prop::collection::vec(step(), 1..400)
+        ) {
+            prop_assert!(law::determinism(Net::new, &steps).is_ok());
+            prop_assert!(law::whole_state(Net::new(), &steps).is_ok());
+            let mut net = Net::new();
+            let mut held: BTreeMap<Stamp, WorkerId> = BTreeMap::new();
+            for s in steps {
+                net.step(s, &mut Vec::new());
+                for (&id, c) in &net.cands {
+                    if let Some(t) = c.holding() {
+                        let first = *held.entry(t).or_insert(id);
+                        prop_assert_eq!(first, id, "epoch {:?} held twice", t);
+                    }
+                }
+            }
+        }
+    }
+}
