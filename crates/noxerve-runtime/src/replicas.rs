@@ -14,7 +14,8 @@
 //!   copy converges, also after lost deltas or a new worker.
 //! * `register`: each key is an ABD register held by its replica set. Reads,
 //!   writes and compare-and-sets are operations of the quorum client, sent
-//!   to the replicas, ticked every [`RESEND`], and failed with `timeout` at
+//!   to the replicas, ticked every [`RESEND_TICKS`] ticks of the worker's
+//!   pacer, and failed with `timeout` at
 //!   [`STATE_DEADLINE`].
 //! * A register key's replica set is **pinned**: each worker keeps the
 //!   **universe**, every worker it has seen in a view or in a replica set,
@@ -76,9 +77,10 @@ use crate::wire::{
 /// How often each worker starts anti-entropy for its maps.
 pub const ANTI_ENTROPY: Duration = Duration::from_secs(2);
 
-/// How long a register operation waits for replies before it sends its
-/// current phase again.
-pub const RESEND: Duration = Duration::from_millis(300);
+/// The ticks of the pacer a quorum operation (of a register or an epoch
+/// counter) waits for replies before it sends its current phase again
+/// (300 ms at the pace).
+pub const RESEND_TICKS: u64 = 30;
 
 /// The file, among the registers' state, that keeps the universe.
 const UNIVERSE: &str = "universe";
@@ -425,11 +427,11 @@ impl Replicas {
                         },
                     );
                 }
-                let tick = tokio::time::sleep(RESEND);
+                let tick = mesh.ticks(RESEND_TICKS);
                 tokio::pin!(tick);
                 loop {
                     tokio::select! {
-                        _ = &mut tick => break,
+                        on = &mut tick => if on { break } else { return },
                         answer = rx.recv() => {
                             let Some((from, name, keys, complete)) = answer else { return };
                             if complete && pending.remove(&(name.clone(), from)) {
@@ -928,7 +930,11 @@ impl Replicas {
                     Some((from, reply)) => send(op.handle(from, reply)),
                     None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
                 },
-                () = tokio::time::sleep(RESEND) => send(op.tick()),
+                on = mesh.ticks(RESEND_TICKS) => if on {
+                    send(op.tick());
+                } else {
+                    break Err(Failure::new(FailureKind::Unavailable, "stopped"));
+                },
                 () = tokio::time::sleep_until(deadline.into()) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
@@ -1160,7 +1166,7 @@ impl Replicas {
                         Some((from, reply)) => recovery.handle(from, reply),
                         None => return,
                     },
-                    () = tokio::time::sleep(RESEND) => send(recovery.resend()),
+                    on = mesh.ticks(RESEND_TICKS) => if on { send(recovery.resend()) } else { return },
                 }
             };
             this.epoch_ops
@@ -1246,7 +1252,11 @@ impl Replicas {
                             Some((from, reply)) => recovery.handle(from, reply),
                             None => return,
                         },
-                        () = tokio::time::sleep(RESEND) => send(recovery.resend()),
+                        on = mesh.ticks(RESEND_TICKS) => if on {
+                            send(recovery.resend());
+                        } else {
+                            return;
+                        },
                     }
                 };
                 this.operations
@@ -1390,7 +1400,11 @@ impl Replicas {
                     Some((from, reply)) => send(op.handle(from, reply)),
                     None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
                 },
-                () = tokio::time::sleep(RESEND) => send(op.tick()),
+                on = mesh.ticks(RESEND_TICKS) => if on {
+                    send(op.tick());
+                } else {
+                    break Err(Failure::new(FailureKind::Unavailable, "stopped"));
+                },
                 () = tokio::time::sleep_until(deadline.into()) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
