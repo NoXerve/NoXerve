@@ -365,6 +365,8 @@ pub(crate) enum EffectsInput {
     Begin(Attempt, u64),
     /// An input for attempt `id`.
     To(u64, Input),
+    /// Forget attempt `id`: its driver is gone.
+    Forget(u64),
 }
 
 impl Machine for Effects {
@@ -385,6 +387,10 @@ impl Machine for Effects {
                 )
             }
             EffectsInput::To(id, input) => (id, input),
+            EffectsInput::Forget(id) => {
+                self.attempts.remove(&id);
+                return;
+            }
         };
         let Some(attempt) = self.attempts.get_mut(&id) else {
             return;
@@ -560,6 +566,10 @@ mod tests {
                 3 => Event::Wrote(Ok((x >> 30).is_multiple_of(2))),
                 4 => Event::Ran(b"ok".to_vec()),
                 5 => Event::Woken,
+                _ if (x >> 20).is_multiple_of(4) => {
+                    inputs.push(EffectsInput::Forget(id));
+                    continue;
+                }
                 _ => Event::Stopped,
             };
             inputs.push(EffectsInput::To(id, Input { now, event }));

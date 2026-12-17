@@ -300,7 +300,8 @@ pub(crate) async fn run(
             // What is left writes the outcome: it needs no more of the
             // call, and goes on in the background.
             if action.is_some() {
-                tokio::spawn(attempt.drive(action));
+                let mesh = mesh.clone();
+                mesh.driver.spawn(attempt.drive(action));
             }
             return answer;
         }
@@ -335,6 +336,14 @@ struct Driving {
     hash: KeyHash,
     deadline: Deadline,
     _running: Running,
+}
+
+impl Drop for Driving {
+    /// An attempt whose driving ends, as when its call is dropped, is
+    /// forgotten: nothing gives it inputs any more.
+    fn drop(&mut self) {
+        self.mesh.step_effects(EffectsInput::Forget(self.id));
+    }
 }
 
 impl Driving {
