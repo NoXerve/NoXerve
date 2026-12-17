@@ -11,7 +11,7 @@ This document specifies the bytes that NoXerve workers and clients exchange and 
 - values: the NoxDataType payload (section 5);
 - placement: salts, scores and rankings (section 6);
 - fencing: stamps and quorums, and provisionally the hold and log messages (section 7);
-- packages: the `.nox` file, its manifest, signatures, the package trust set and revocation lists (section 8);
+- packages: the `.nox` file, its manifest, signatures, the package trust set, revocation lists, threshold keys and the evolution from one version to the next (section 8);
 - frames between workers and clients: the envelope, membership, calls and their routing, callables across workers, replicated state, admission and joining, and relayed streams (section 9, version 0, provisional).
 - caller credentials: their format, attenuation and the offline check (section 14, version 0, provisional).
 
@@ -957,6 +957,8 @@ The **package trust set** is the package part of the root cluster's trust set, n
 - `publishers`: publisher public keys. A package that one of them signed is trusted.
 - `revokers`: the public keys of **revocation keys**, which sign revocation lists (section 8.9).
 
+A key in either list MAY be a threshold key (section 8.10), listed with its declared `k` and `n`; its signatures are checked as any key's are.
+
 Each role is a separate list, and a key is trusted only in the roles it is listed in: an issuer key signs no package, a publisher key signs no revocation list, and a revocation key signs no package, unless the trust set lists the key in that role too. A trust set MAY list one key in several roles. The lists are separate from the issuer keys because the two checks share nothing but the kind of key: a key that leaks from one role can then be used in no other, and checking a package needs no credential library. Like the issuer keys, the package trust set is part of the host's configuration, given by the program that runs it; it never comes from a package. How it reaches each host is outside this section.
 
 A host that installs packages runs with one of two **install policies**:
@@ -1018,6 +1020,127 @@ A host MUST store a list it accepted durably before it uses it or reports it acc
 **Changing the trust set.** When the root cluster's operator removes a key from `revokers`, the lists it signed no longer count, and a host's newest list is again the one with the largest epoch among those signed by keys still in `revokers`. An operator whose revocation key leaked removes it this way, which also undoes a list it signed with an epoch too large for the root cluster's other lists to pass. A publisher whose key leaked has it revoked, signs its packages again with a new key, and has the new key added to `publishers`.
 
 Example (vector `signing.json`): the RFC 8032 test 2 key, `3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c`, is the revocation key. Its list at epoch 2 revokes the tiny package, and its list at epoch 3 revokes the publisher's key; the file gives each list byte for byte, the checks of section 8.8 with and without them, and the lists a host refuses with each reason.
+
+### 8.10 Threshold keys
+
+A publisher key, a revocation key (sections 8.7 to 8.9) or an issuer key (section 14) MAY be a **threshold key**: its secret exists only as `n` **shares**, one for each of `n` **key holders**, and any `k` of them together make a signature, while fewer than `k` learn nothing about the secret and cannot sign. The scheme is FROST(Ed25519, SHA-512) of RFC 9591. Its signatures are ordinary Ed25519 signatures by the key's public key, the **key**, so every check of this document verifies them as it verifies a signature by a single key, by the strict rules of section 2.1, and cannot tell the two apart. A threshold key has `2 <= k <= n <= 255`. Holders are numbered 1 to `n`; holder `i` has the FROST identifier `i`, the scalar of that value.
+
+`k` and `n` are the key's declared fault bounds: up to `k - 1` holders may leak their shares, or sign whatever they are asked, without the key signing anything that `k` holders did not agree to; and up to `n - k` holders may be lost or refuse without the key being lost. A trust root that is a single key is the case `k = n = 1`, which tolerates neither. No bound is global: each threshold key declares its own.
+
+**Key record.** What a verifier learns about a threshold key is its **key record**:
+
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 4 | magic | `"NXK1"` |
+| 4 | 2 | k | `u16be` |
+| 6 | 2 | n | `u16be` |
+| 8 | 32 | key | the public key |
+| 40 | `32 * n` | verifying shares | holder `i`'s at `40 + 32 * (i - 1)`: the public key of its share |
+
+A reader MUST refuse a record, as `malformed`, that is shorter than 40 bytes, has another magic or does not have `40 + 32 * n` bytes; as `bad-threshold`, one whose `k` and `n` break `2 <= k <= n <= 255`; and as `inconsistent`, one where:
+
+1. the key or a verifying share is not the canonical encoding of a point of prime order other than the identity (it is of small order or has a torsion component);
+2. two holders have the same verifying share;
+3. the first `k` verifying shares, `Y_1` to `Y_k`, do not interpolate to the key at 0: `sum_{i=1..k} lambda_i(0) * Y_i != key`, with the Lagrange coefficients `lambda_i(x) = prod_{j != i} (x - j) / (i - j)` over `{1, ..., k}`;
+4. a further share `Y_m`, `m > k`, is not the value at `m` of the same polynomial. A reader checks them all at once: with `w_m = SHA-512("noxerve key record check" || record || u16be(m))` read as a little-endian integer modulo the group order, it refuses unless `sum_{m>k} w_m * (Y_m - sum_{i=1..k} lambda_i(m) * Y_i)` is the identity. The weights come from the record, so no record can choose its shares to cancel each other;
+5. the first `k - 1` verifying shares interpolate to the key at 0 over `{1, ..., k - 1}`: the polynomial would have a degree below `k - 1`, and fewer than `k` holders could sign.
+
+A record that passes is a key whose shares lie on one polynomial of degree exactly `k - 1`, so its declared `k` is the true number of holders that sign. The **fingerprint** of a record is `BLAKE3(record)`; holders compare fingerprints to agree that they hold shares of the same key.
+
+**Trust roots.** A trust set lists a threshold key by its key, in the role it is trusted in (sections 8.8 and 14.5), as it lists any key, and with its declared `k` and `n`, taken from its record. A verifier needs only the key. The record lets anyone check what the trust set declares.
+
+**Shares.** A holder keeps its share in a **share file**, which is secret: whoever has `k` of them can sign. Every value below is in the reference implementation's files; the share file, the nonces and the key generation packages of round 2 are secret, and the reference tools write them with file permissions `0600`.
+
+| Value | Bytes |
+|---|---|
+| share file | `"NXH1"`, holder `u16be`, k `u16be`, n `u16be`, key (32), share (32): a canonical scalar other than 0. 74 bytes. |
+| nonces | `"NXN1"`, holder `u16be`, key (32), hiding nonce (32), binding nonce (32), canonical scalars. 102 bytes. Secret, and used once. |
+| commitment | `"NXC1"`, holder `u16be`, key (32), hiding commitment (32), binding commitment (32), points of prime order. 102 bytes. |
+| signing request | `"NXQ1"`, key (32), count `u16be`, then for each signing holder in strictly ascending order its holder `u16be`, hiding and binding commitments (32 each), then `u32be(len(message))` and the message, at most 4194368 bytes (4 MiB and 64 bytes) |
+| signature share | `"NXZ1"`, holder `u16be`, key (32), share (32): a canonical scalar. 70 bytes. |
+
+**Making a key.** A key comes from a **trusted dealer**, which draws the polynomial, gives each holder its share and forgets it; or from an existing Ed25519 key that a dealer **splits**, which keeps the key's public key, so that trust sets and signatures that name it stay valid; or from **distributed key generation**, in which no one ever holds the whole secret. A dealer holds the secret until it erases it, so the bound of `k - 1` holds from then; with distributed key generation, it holds from the start.
+
+Splitting expands the key's 32-byte seed with SHA-512 and clamps the first half as RFC 8032, section 5.1.5, does, and shares the scalar it gives.
+
+A dealer shares as RFC 9591, appendix C, does. Distributed key generation is the one of the FROST paper (Komlo and Goldberg, figure 1): Pedersen's, with a proof of knowledge of each holder's constant term. It takes three steps that every holder runs:
+
+1. The holder draws a polynomial of degree `k - 1`, keeps it, and sends every other holder its **round 1 package**: `"NXD1"`, holder `u16be`, k `u16be`, n `u16be`, `k` commitments to the polynomial's coefficients (32 bytes each, points of prime order), and the 64-byte proof of knowledge of the first.
+2. Having every holder's round 1 package, it checks each proof and sends each other holder `j` a **round 2 package**: `"NXE1"`, from `u16be`, to `u16be`, and its polynomial's value at `j` (32). 40 bytes, secret, for `j` alone.
+3. Having a round 2 package from every other holder, it checks each against the sender's commitments, adds them to its own value into its share, and computes the key record. A step that fails names the holders whose packages failed.
+
+Every holder computes the same record, and the holders compare its fingerprint before the key is used.
+
+**Signing.** A signature takes two rounds, with a **coordinator** that gathers and passes on what the holders send; the coordinator learns nothing secret and can be anyone, a holder too.
+
+1. Each signing holder draws fresh nonces, keeps them, and sends their commitment.
+2. The coordinator puts at least `k` commitments, from distinct holders of the key, with the message into a signing request, and sends it to those holders.
+3. Each of them checks that the request is for its key, that it has at least `k` commitments, from holders of the key, among them its own, which must be the commitment of the nonces it holds; it shows its holder the message (below), computes its signature share as RFC 9591, section 5.2, does, sends it, and erases its nonces.
+4. The coordinator takes a share from every holder of the request, none from outside it, and none twice, and aggregates them as RFC 9591, section 5.3, does. It checks each share against the holder's verifying share, as section 5.4 does, and names every holder whose share fails; it then checks the signature by the strict rules of section 2.1.
+
+A holder MUST NOT sign two requests with the same nonces: two shares from one set of nonces give its share away. The reference tool removes the nonces file before it signs.
+
+**What is signed.** A threshold key signs the same message a single key does:
+
+- a package signature (section 8.7): `L_S || digest`, and the coordinator writes the signature file;
+- a revocation list (section 8.9): `L_V || body`. An **unsigned revocation list** is the list without its last 64 bytes, its body, which is what a coordinator puts in its request;
+- a credential (section 14.1): the signature payload of its authority block, as Biscuit defines it. An **unsigned credential** is `"NXI1"`, the issuer key (32), and the credential's bytes with 64 zero bytes in place of the authority block's signature. It holds the credential's next secret key, so it is as secret as the credential, but the message it gives the holders is not. Putting the signature in gives the credential, byte for byte the one the issuer key would have signed directly.
+
+A holder's tool shows what it signs before signing: the package digest, the list's epoch, packages and keys, or the credential's Datalog.
+
+Example (vector `threshold.json`): the RFC 8032 test 1 key, split 2 of 3, keeps its public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`; holders 2 and 3 sign a revocation list with it. A 2-of-3 key from a dealer signs the tiny package of `pkg.json`, and one from distributed key generation issues a credential. The file gives every value of each step, and the records and steps that must be refused, each with its reason.
+
+### 8.11 Evolution
+
+During an update, two versions of a service run side by side (rule S7 of [contract.md](contract.md)): the later version accepts every call the earlier one accepted, gives only results the earlier one's callers can read, keeps the promises of its laws, and reads the earlier one's state. A package **may follow** another, its previous version, when the relation below holds and the versions it declares are high enough for what changed. `cargo noxerve pack --previous` refuses to pack a package that may not follow its previous version, and `cargo noxerve inspect --previous` shows what changed.
+
+**Types.** A type `a` **fits** a type `b`, `a ≤ b`, when the runtime library's decoder for `b` accepts every value of `a`, as a NoxDataType value, and reads it as `a` does:
+
+| `a` | fits `b` when `b` is |
+|---|---|
+| a primitive: `bool`, an integer, a float, `char`, `string`, `callable`, `error-context` | the same primitive |
+| `list<t>`, `option<t>`, `list<t, n>` | the same with `t ≤ u` (and the same `n`) |
+| `map<k, v>` | `map<l, w>` with `k ≤ l`, `v ≤ w` |
+| `tuple<t_1, ..., t_m>` | `tuple<u_1, ..., u_m>` with each `t_i ≤ u_i` |
+| `result<t, e>` | `result<u, f>` with `t ≤ u` and `e ≤ f`; a side without a payload fits only a side without one |
+| a record | a record that has each field of `a`, with a type `a`'s field fits; each field of `b` that `a` lacks is an `option` |
+| a variant | a variant that has each case of `a`, with a payload `a`'s fits, or no payload on both sides |
+| an enum, flags | an enum, flags, whose names include `a`'s |
+| `own<r>`, `borrow<r>` | the same kind of handle to the resource of the same name, its interface's version left out |
+| `future<t>`, `stream<t>` | the same with `t ≤ u` and `u ≤ t` |
+
+A name stands for the type it names; the name itself does not count, since a value does not carry it. A missing `option` field is read as `none`, which is why a record may gain one. Integers do not widen: a type change is a change to every caller's bindings.
+
+`≤` is a preorder: reflexive, and transitive. Types that fit each other are the same to callers.
+
+**Laws.** A law **promises at least** what another does when it licenses no more: `read-only` promises more than `idempotent`, which promises more than `once`; and a `once` function that names an effect key promises more than one that does not. A `once` function with an effect key promises at least what another `once` function with an effect key does only if the key is the same parameter.
+
+**Functions.** A function `f` **evolves to** `g`, `f ⊑ g`, when:
+
+- they have the same parameters, by name, in the same order;
+- each parameter of `f` fits the one of `g`: calls flow from the earlier callers to the later function;
+- both have a result and the result of `g` fits the one of `f`, or neither has one: results flow back;
+- the law of `g` promises at least what the law of `f` does.
+
+**Interfaces and packages.** An interface evolves to another when each of its functions evolves to the function of the same name; the later interface may add functions. A package evolves to another when they have the same service id, each interface the earlier exports evolves to the interface of the same name that the later exports, its version left out, and each state the earlier declares, the later declares with the same kind and key. Each is a preorder, since `≤` and the order of laws are.
+
+**Change.** From an earlier version to a later one, a type, function, interface or package is:
+
+- **same**, when each evolves to the other;
+- **compatible**, when the earlier evolves to the later but not back: the later adds;
+- **breaking**, when the earlier does not evolve to the later.
+
+A package's change is the greatest of its parts'.
+
+**Versions.** `service.version`, and the version of each interface that has one, are semantic versions (SemVer 2.0.0) when a package is checked against its previous version. Their **classes** are Cargo's: the major version from 1.0.0 on, `0.y` for `y > 0`, and each `0.0.z` alone. Their **feature version** within a class is the minor version from 1.0.0 on and the patch version in `0.y`. From a version `v` to a later version `v'`:
+
+1. `v'` is not lower than `v`;
+2. a compatible change needs a greater feature version, or another class;
+3. a breaking change needs another class.
+
+The rules hold for the service's version, against the change of the whole package, and for each exported interface that has a version, against the change of that interface. An interface without a version takes the service's. So a caller that binds to an interface by its class keeps working within it, and an interface that breaks gets a new class, as the service that exports it does.
+
+Example: a service at 1.2.0 adds a function and an `option` field to a parameter's record: a compatible change, which needs 1.3.0 and refuses 1.2.1. It then removes a case from a parameter's variant: breaking, which needs 2.0.0, and for the interface `example:x/api@1.3.0` a version of class 2.
 
 ## 9. Frames between workers and clients (version 0, provisional)
 
@@ -1712,6 +1835,8 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Platform WIT | `noxerve:platform@0.1.0` | the contract between a hosted service and its host (sections 8.4, 8.5) |
 | Signature file | `"NXS1"` and the label `"noxerve package v1: signature"` | package signatures (section 8.7) |
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
+| Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
+| Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
 | Envelope | `version` 0 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
@@ -1739,6 +1864,8 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 - The frame limit of section 3.2 bounds what a peer can make a receiver buffer. The decoder of section 5.4 bounds nesting.
 - Kernel mode (section 8.5) lets a component describe and call every service of its root cluster and manage its services. The package only asks for it; the host program grants it, and a host links the kernel interfaces into no other component. A component in kernel mode calls other services as a peer that is not a worker of their group, so their admission and their own checks still apply to it.
 - A package's signature (section 8.7) says which publisher vouched for its contents. It does not make the package safe to run; the sandbox and the manifest's declarations limit what it can do. A host with a package trust set refuses unsigned packages and packages of publishers it does not trust (section 8.8). Revocation (section 8.9) takes effect at a host when the host receives the list; a host that receives no newer list keeps the protection of the newest list it has, and never less. A publisher in the trust set can sign a package with any service id (section 13).
+- A threshold key (section 8.10) signs only what `k` of its `n` holders agree to: up to `k - 1` holders that leak their shares or sign anything cannot sign alone, and up to `n - k` lost holders do not lose the key. A key made by a dealer depends on the dealer until it has erased the secret; distributed key generation has no such moment. A holder that signs two requests with the same nonces gives its share away, so nonces are used once. A coordinator can withhold a signature but cannot forge one, and aggregation names each holder whose share is wrong. A holder signs what its tool shows it, so the tool shows the message before it signs.
+- Evolution (section 8.11) is checked by the tools that pack a service, against the previous package its author gives them; a host does not check it. It protects callers from accidents, not from a publisher that means to break them.
 - A credential (section 14) is a bearer credential: whoever holds it can present it. Credentials travel only over authenticated and, between nodes, encrypted links, and can be bound to a peer ID. Revocation, of one credential or of every credential below an epoch, takes effect at a runtime when its copy of the trust set changes; no clock is involved, so a stolen credential stays valid until its owner's issuer revokes it.
 - A worker checks a call's credential where the call enters the group (section 14.9). Workers trust each other for who may call a function, and check only that a forwarded credential is valid; a worker of the group could pass a credential on for a call its caller never made, as it can run any function itself.
 
@@ -1759,9 +1886,10 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `state.json` | `hello` frames with an incarnation, `map` entries with their digests, and `register` and `epoch` frames byte for byte (sections 2.5, 9.1 and 9.5) |
 | `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
 | `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |
+| `threshold.json` | a dealt key, a split key and a key from distributed key generation with every package of both rounds; key records with the reason each refused one is refused; signings of a package, a revocation list and a credential with each holder's nonces, the commitments, the request, the signature shares and the signature; the refusals of the signing steps; and the trust checks of a host that trusts the three keys (section 8.10) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
-The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-placement/tests/draw_vectors.rs`, `crates/noxerve-replication/tests/effect_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, and the draw and effect vector tests one of sections 6.10 and 9.11, each written from this text.
+The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-pkg/tests/threshold_vectors.rs`, `crates/noxerve-placement/tests/draw_vectors.rs`, `crates/noxerve-replication/tests/effect_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, and the draw and effect vector tests one of sections 6.10 and 9.11, each written from this text.
 
 ## 13. Open questions
 
@@ -1780,7 +1908,7 @@ The points below describe what the code does today where its behaviour looks acc
 11. **Retries after a newer write.** A replica keeps only the write it holds, not the answers it gave (section 7.2). A retried write is accepted again while the replica still holds it, but once a newer write has replaced it, the retry is refused as stale although its first attempt took effect. Answering every retry as its first attempt was answered needs the replica to remember answers by request id. A function that writes through a `once` law with an effect key does not meet this: every copy of its call after the first answers from the record (section 9.11).
 12. **Unlimited publishers.** A publisher in the package trust set is trusted for every package (section 8.8): nothing limits the service ids it signs, so a trusted publisher can sign a package that claims another publisher's service id.
 13. **Tar details.** Entries use the GNU magic and the type flag `0x00` rather than POSIX ustar with `'0'`. Packing follows symbolic links (a linked folder that loops would not end), converts non-UTF-8 file names lossily and drops empty folders. Unpacking accepts folder entries within the destination, and refuses link, device and every other kind of entry.
-14. **Manifest versions.** The manifest has no format version. `service.version` is not checked as a semantic version, and the version after `@` in an interface name is not checked (it may be empty).
+14. **Manifest versions.** The manifest has no format version. `service.version` is checked as a semantic version only when a package is checked against its previous version (section 8.11), and an interface's version only by the WIT reader.
 15. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
 16. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
 17. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
@@ -1817,7 +1945,7 @@ A **credential** says who a caller is and limits what it may do. A service issue
 
 A credential is a Biscuit token, specification version 3 (section 15), in its binary form. NoXerve adds the following rules.
 
-- The authority block (block 0) MUST be signed by an **issuer key**: an Ed25519 key whose 32-byte public key is in the trust set (section 14.5).
+- The authority block (block 0) MUST be signed by an **issuer key**: an Ed25519 key whose 32-byte public key is in the trust set (section 14.5). An issuer key MAY be a threshold key (section 8.10), whose holders sign the authority block in rounds; the credential is the same as one a single key signs.
 - The token MUST carry a root key id: `key_id = u32be-decode(public_key[0..4])`, the first four bytes of the issuer's public key read as a big-endian integer.
 - Next keys, the keys that sign the following block, SHOULD be Ed25519 and MUST be fresh for every token and every block.
 - A checker refuses a credential longer than 8192 bytes or with more than 16 blocks.
@@ -1890,7 +2018,7 @@ check if action("read");
 The **trust set** holds:
 
 - `epoch`: the revocation epoch, an unsigned 64-bit integer. A runtime MUST NOT replace its trust set with one of a lower epoch;
-- `issuers`: the trusted issuer public keys;
+- `issuers`: the trusted issuer public keys, each a threshold key (section 8.10) with its declared `k` and `n`, or a single key;
 - `revoked_issuers`: revoked issuer public keys. A credential signed by one is refused, also when the key is still among `issuers`;
 - `revoked`: revoked credential ids. A credential is refused if any id of its chain is revoked, so revoking a credential also revokes every credential derived from it, but not the credential it was derived from.
 
@@ -2013,6 +2141,9 @@ sequenceDiagram
 - RFC 8878: Zstandard compression.
 - The BLAKE3 specification: J. O'Connor, J.-P. Aumasson, S. Neves, Z. Wilcox-O'Hearn, "BLAKE3: one function, fast everywhere", 2020.
 - TOML v1.0.0.
+- RFC 9591: The Flexible Round-Optimized Schnorr Threshold (FROST) protocol for two-round Schnorr signatures.
+- C. Komlo, I. Goldberg, "FROST: Flexible Round-Optimized Schnorr Threshold Signatures", SAC 2020 (distributed key generation, figure 1).
+- Semantic Versioning 2.0.0 (semver.org), and Cargo's caret requirements for its compatibility classes.
 - Eclipse Biscuit, "Biscuit, a bearer token with offline attenuation and decentralized verification", specification version 3 (`SPECIFICATIONS.md` in the `eclipse-biscuit/biscuit` repository).
 - D. Thaler, C. Ravishankar, "Using name-based mappings to increase hit rates", IEEE/ACM Transactions on Networking, 1998 (rendezvous hashing).
 - H. Attiya, A. Bar-Noy, D. Dolev, "Sharing memory robustly in message-passing systems", JACM, 1995 (ABD).

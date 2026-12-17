@@ -439,7 +439,7 @@ The [contract](contract.md#the-contract) lists the rules a service follows so th
 | Rule | How the SDK helps |
 |---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | `State` and `storage::data()` are the two places to keep data, and both refuse what the manifest does not declare. Memory, sessions and callables last only as long as the worker. |
-| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo noxerve pack` compares versions (planned). |
+| **Compatible with the previous version.** | `State` stores self-describing `Value`s, so version N+1 can read what N wrote and match on its shape. Add fields and functions; change them in two steps. `cargo noxerve pack --previous` refuses a version that breaks the previous one's callers or state without a new major version ([packages.md](packages.md#evolution)). |
 | **Idempotent by default.** | Every exported function declares its law in `[laws]`; a service with a function that has none does not compile, and does not pack. `retry` and `hedge_after` exist only on handles to `read-only` and `idempotent` functions, and the runtime library repeats a call only when the callee's law allows it. State takes whole values: `put`, and no read-modify-write. |
 | **Export `health` and `drain`.** | Planned: once the platform WIT has them, they become two more `Service` hooks with defaults, which `service!` exports like `start` and `stop`. |
 | **Deadlines on every call.** | A call is sent only once it has a deadline (`within` or `by`); there is no default. A task group ends its calls by its own deadline. |
@@ -475,7 +475,6 @@ Exclusive effects need a hold's epoch, which a fenced sink asks for; holds are n
 - **Streams**, with at-least-once delivery typed: `fold` over such a stream will need a `Lattice` or keyed items.
 - **State by kind.** Typed handles for each declared kind, generated from `[state]`: custom kinds as `Lattice` types that merge; compare-and-set on a `register`; counters and sets.
 - **Holds and fenced effects.** A hold handle whose epoch is the only way to write to a fenced sink.
-- **Version checks.** `cargo noxerve pack` comparing a version's laws with its predecessor's: weakening a law (`idempotent` to `once`) is an incompatible change (rule S7).
 - **Generated law tests by property.** `tested_by` naming a generator of random values, besides a list of samples, and `#[derive(Lattice)]` for structs of lattices.
 
 ## How the SDK is built

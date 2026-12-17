@@ -247,7 +247,11 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Fault model.** The pair of an object's quorum system and how many of its replicas may lie: none by default, where liars are detected afterwards, and up to f under `byzantine` ([definition](foundations.md#15-faults)).
 
-**Trust root.** An issuer or publisher key, the only thing every process of a root cluster trusts, planned as a key that k of its n key holders must sign with ([definition](foundations.md#15-faults)).
+**Trust root.** An issuer, publisher or revocation key, the only thing every process of a root cluster trusts: a threshold key that any k of its n key holders sign with, or a single key ([definition](foundations.md#15-faults)).
+
+**Threshold key.** A key whose secret exists only as n shares, one for each key holder, of which any k sign together and fewer than k cannot; its signatures are ordinary Ed25519 signatures, and its key record states k and n ([definition](protocol.md#810-threshold-keys)).
+
+**Evolution.** The preorder on versions of a service in which a later version accepts every call of an earlier one, gives only results its callers read, keeps its laws and reads its state; a change is same, compatible or breaking, and needs a version step to match ([definition](foundations.md#14-packages-interfaces-and-values)).
 
 ## Building blocks
 
