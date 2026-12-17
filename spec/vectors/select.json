@@ -1,0 +1,5560 @@
+{
+  "about": "The hierarchy and select (docs/protocol.md, sections 6.11 and 6.12). Costs are integers, or the text \"infinite\". hierarchies: each input is declared location paths [node, [places]] or a node list with cost entries [a, b, cost]; distances lists u(a, b) for every two nodes, node 99 being listed nowhere; balls lists B(centre, radius) with its nodes among the listed ones and node 99, and its height; covers lists cover(k) around a centre over the nodes cover-nodes, one entry per candidate. selections: seed \"lab\" and domain \"task\" (hex below), the candidates [id, node, weight] of candidates at the view epoch view-epoch (id 101 is listed twice, and the entry of larger weight counts), the hierarchy by name, the key in hex, the scope (root; around a node with a radius or cover k; or the key's home at a radius), the order (global, or local from a node), the count (n, an exact share with per-million, min and max, or a sampled share), the chosen ids in ranking order and the radius the scope came to. sampled: candidates of the key \"alpha\" with their weight, the share, h, h_p and L(h_p) where defined, and whether each is selected. exact-sizes: the size of an exact share of n.",
+  "candidates": [
+    [
+      101,
+      1,
+      1
+    ],
+    [
+      102,
+      1,
+      2
+    ],
+    [
+      103,
+      2,
+      3
+    ],
+    [
+      104,
+      2,
+      1
+    ],
+    [
+      105,
+      3,
+      2
+    ],
+    [
+      106,
+      3,
+      0
+    ],
+    [
+      107,
+      4,
+      1
+    ],
+    [
+      108,
+      4,
+      2
+    ],
+    [
+      109,
+      5,
+      3
+    ],
+    [
+      110,
+      5,
+      1
+    ],
+    [
+      111,
+      6,
+      2
+    ],
+    [
+      112,
+      6,
+      3
+    ],
+    [
+      113,
+      7,
+      1
+    ],
+    [
+      114,
+      7,
+      2
+    ],
+    [
+      115,
+      8,
+      3
+    ],
+    [
+      116,
+      8,
+      1
+    ],
+    [
+      120,
+      99,
+      2
+    ],
+    [
+      101,
+      3,
+      1
+    ]
+  ],
+  "domain": "7461736b",
+  "exact-sizes": [
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 0,
+      "per-million": 0,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 1,
+      "per-million": 0,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 3,
+      "per-million": 0,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 7,
+      "per-million": 0,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 10,
+      "per-million": 0,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 0,
+      "per-million": 1,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 1,
+      "per-million": 1,
+      "size": 1
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 3,
+      "per-million": 1,
+      "size": 1
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 7,
+      "per-million": 1,
+      "size": 1
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 10,
+      "per-million": 1,
+      "size": 1
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 0,
+      "per-million": 333333,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 1,
+      "per-million": 333333,
+      "size": 1
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 3,
+      "per-million": 333333,
+      "size": 1
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 7,
+      "per-million": 333333,
+      "size": 3
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 10,
+      "per-million": 333333,
+      "size": 4
+    },
+    {
+      "max": 4,
+      "min": 2,
+      "n": 0,
+      "per-million": 500000,
+      "size": 0
+    },
+    {
+      "max": 4,
+      "min": 2,
+      "n": 1,
+      "per-million": 500000,
+      "size": 1
+    },
+    {
+      "max": 4,
+      "min": 2,
+      "n": 3,
+      "per-million": 500000,
+      "size": 2
+    },
+    {
+      "max": 4,
+      "min": 2,
+      "n": 7,
+      "per-million": 500000,
+      "size": 4
+    },
+    {
+      "max": 4,
+      "min": 2,
+      "n": 10,
+      "per-million": 500000,
+      "size": 4
+    },
+    {
+      "max": 3,
+      "min": 0,
+      "n": 0,
+      "per-million": 1000000,
+      "size": 0
+    },
+    {
+      "max": 3,
+      "min": 0,
+      "n": 1,
+      "per-million": 1000000,
+      "size": 1
+    },
+    {
+      "max": 3,
+      "min": 0,
+      "n": 3,
+      "per-million": 1000000,
+      "size": 3
+    },
+    {
+      "max": 3,
+      "min": 0,
+      "n": 7,
+      "per-million": 1000000,
+      "size": 3
+    },
+    {
+      "max": 3,
+      "min": 0,
+      "n": 10,
+      "per-million": 1000000,
+      "size": 3
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 0,
+      "per-million": 2000000,
+      "size": 0
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 1,
+      "per-million": 2000000,
+      "size": 1
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 3,
+      "per-million": 2000000,
+      "size": 3
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 7,
+      "per-million": 2000000,
+      "size": 7
+    },
+    {
+      "max": 4294967295,
+      "min": 0,
+      "n": 10,
+      "per-million": 2000000,
+      "size": 10
+    },
+    {
+      "max": 2,
+      "min": 4,
+      "n": 0,
+      "per-million": 500000,
+      "size": 0
+    },
+    {
+      "max": 2,
+      "min": 4,
+      "n": 1,
+      "per-million": 500000,
+      "size": 1
+    },
+    {
+      "max": 2,
+      "min": 4,
+      "n": 3,
+      "per-million": 500000,
+      "size": 2
+    },
+    {
+      "max": 2,
+      "min": 4,
+      "n": 7,
+      "per-million": 500000,
+      "size": 2
+    },
+    {
+      "max": 2,
+      "min": 4,
+      "n": 10,
+      "per-million": 500000,
+      "size": 2
+    }
+  ],
+  "hierarchies": [
+    {
+      "balls": [
+        {
+          "centre": 1,
+          "height": 0,
+          "nodes": [
+            1
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 1,
+          "height": 1,
+          "nodes": [
+            1,
+            2
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 1,
+          "height": 2,
+          "nodes": [
+            1,
+            2,
+            3
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 1,
+          "height": 3,
+          "nodes": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 1,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 1,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 1,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 1,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 1,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 2,
+          "height": 0,
+          "nodes": [
+            2
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 2,
+          "height": 1,
+          "nodes": [
+            1,
+            2
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 2,
+          "height": 2,
+          "nodes": [
+            1,
+            2,
+            3
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 2,
+          "height": 3,
+          "nodes": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 2,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 2,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 2,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 2,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 2,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 3,
+          "height": 0,
+          "nodes": [
+            3
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 3,
+          "height": 0,
+          "nodes": [
+            3
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 3,
+          "height": 2,
+          "nodes": [
+            1,
+            2,
+            3
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 3,
+          "height": 3,
+          "nodes": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 3,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 3,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 3,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 3,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 3,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 4,
+          "height": 0,
+          "nodes": [
+            4
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 4,
+          "height": 0,
+          "nodes": [
+            4
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 4,
+          "height": 0,
+          "nodes": [
+            4
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 4,
+          "height": 3,
+          "nodes": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 4,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 4,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 4,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 4,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 4,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 5,
+          "height": 0,
+          "nodes": [
+            5
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 5,
+          "height": 0,
+          "nodes": [
+            5
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 5,
+          "height": 2,
+          "nodes": [
+            5,
+            6
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 5,
+          "height": 3,
+          "nodes": [
+            5,
+            6,
+            7
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 5,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 5,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 5,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 5,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 5,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 6,
+          "height": 2,
+          "nodes": [
+            5,
+            6
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 6,
+          "height": 3,
+          "nodes": [
+            5,
+            6,
+            7
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 6,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 6,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 6,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 6,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 6,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 7,
+          "height": 3,
+          "nodes": [
+            5,
+            6,
+            7
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 7,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 7,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 7,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 7,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 7,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 8,
+          "height": 0,
+          "nodes": [
+            8
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 8,
+          "height": 0,
+          "nodes": [
+            8
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 8,
+          "height": 0,
+          "nodes": [
+            8
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 8,
+          "height": 0,
+          "nodes": [
+            8
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 8,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 8,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 8,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 8,
+          "height": 4,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 8,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 99,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            99
+          ],
+          "radius": "infinite"
+        }
+      ],
+      "cover-nodes": [
+        1,
+        2,
+        2,
+        4,
+        6,
+        99
+      ],
+      "covers": [
+        {
+          "centre": 1,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 1,
+          "k": 1,
+          "radius": 0
+        },
+        {
+          "centre": 1,
+          "k": 2,
+          "radius": 1
+        },
+        {
+          "centre": 1,
+          "k": 3,
+          "radius": 1
+        },
+        {
+          "centre": 1,
+          "k": 4,
+          "radius": 3
+        },
+        {
+          "centre": 1,
+          "k": 5,
+          "radius": 4
+        },
+        {
+          "centre": 1,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 1,
+          "k": 7,
+          "radius": "infinite"
+        },
+        {
+          "centre": 4,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 4,
+          "k": 1,
+          "radius": 0
+        },
+        {
+          "centre": 4,
+          "k": 2,
+          "radius": 3
+        },
+        {
+          "centre": 4,
+          "k": 3,
+          "radius": 3
+        },
+        {
+          "centre": 4,
+          "k": 4,
+          "radius": 3
+        },
+        {
+          "centre": 4,
+          "k": 5,
+          "radius": 4
+        },
+        {
+          "centre": 4,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 4,
+          "k": 7,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 7,
+          "k": 1,
+          "radius": 3
+        },
+        {
+          "centre": 7,
+          "k": 2,
+          "radius": 4
+        },
+        {
+          "centre": 7,
+          "k": 3,
+          "radius": 4
+        },
+        {
+          "centre": 7,
+          "k": 4,
+          "radius": 4
+        },
+        {
+          "centre": 7,
+          "k": 5,
+          "radius": 4
+        },
+        {
+          "centre": 7,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 7,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 99,
+          "k": 1,
+          "radius": 0
+        },
+        {
+          "centre": 99,
+          "k": 2,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 3,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 4,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 5,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 7,
+          "radius": "infinite"
+        }
+      ],
+      "distances": [
+        [
+          1,
+          2,
+          1
+        ],
+        [
+          1,
+          3,
+          2
+        ],
+        [
+          1,
+          4,
+          3
+        ],
+        [
+          1,
+          5,
+          4
+        ],
+        [
+          1,
+          6,
+          4
+        ],
+        [
+          1,
+          7,
+          4
+        ],
+        [
+          1,
+          8,
+          4
+        ],
+        [
+          1,
+          99,
+          "infinite"
+        ],
+        [
+          2,
+          3,
+          2
+        ],
+        [
+          2,
+          4,
+          3
+        ],
+        [
+          2,
+          5,
+          4
+        ],
+        [
+          2,
+          6,
+          4
+        ],
+        [
+          2,
+          7,
+          4
+        ],
+        [
+          2,
+          8,
+          4
+        ],
+        [
+          2,
+          99,
+          "infinite"
+        ],
+        [
+          3,
+          4,
+          3
+        ],
+        [
+          3,
+          5,
+          4
+        ],
+        [
+          3,
+          6,
+          4
+        ],
+        [
+          3,
+          7,
+          4
+        ],
+        [
+          3,
+          8,
+          4
+        ],
+        [
+          3,
+          99,
+          "infinite"
+        ],
+        [
+          4,
+          5,
+          4
+        ],
+        [
+          4,
+          6,
+          4
+        ],
+        [
+          4,
+          7,
+          4
+        ],
+        [
+          4,
+          8,
+          4
+        ],
+        [
+          4,
+          99,
+          "infinite"
+        ],
+        [
+          5,
+          6,
+          2
+        ],
+        [
+          5,
+          7,
+          3
+        ],
+        [
+          5,
+          8,
+          4
+        ],
+        [
+          5,
+          99,
+          "infinite"
+        ],
+        [
+          6,
+          7,
+          3
+        ],
+        [
+          6,
+          8,
+          4
+        ],
+        [
+          6,
+          99,
+          "infinite"
+        ],
+        [
+          7,
+          8,
+          4
+        ],
+        [
+          7,
+          99,
+          "infinite"
+        ],
+        [
+          8,
+          99,
+          "infinite"
+        ]
+      ],
+      "input": {
+        "epoch": 5,
+        "name": "declared",
+        "paths": [
+          [
+            1,
+            [
+              "asia",
+              "taipei",
+              "rack-3"
+            ]
+          ],
+          [
+            2,
+            [
+              "asia",
+              "taipei",
+              "rack-3"
+            ]
+          ],
+          [
+            3,
+            [
+              "asia",
+              "taipei",
+              "rack-4"
+            ]
+          ],
+          [
+            4,
+            [
+              "asia",
+              "tokyo",
+              "rack-1"
+            ]
+          ],
+          [
+            5,
+            [
+              "europe",
+              "paris",
+              "rack-1"
+            ]
+          ],
+          [
+            6,
+            [
+              "europe",
+              "paris",
+              "rack-2"
+            ]
+          ],
+          [
+            7,
+            [
+              "europe"
+            ]
+          ],
+          [
+            8,
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "balls": [
+        {
+          "centre": 1,
+          "height": 0,
+          "nodes": [
+            1
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 1,
+          "height": 0,
+          "nodes": [
+            1
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 1,
+          "height": 0,
+          "nodes": [
+            1
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 1,
+          "height": 3,
+          "nodes": [
+            1,
+            2
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 1,
+          "height": 3,
+          "nodes": [
+            1,
+            2
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 1,
+          "height": 5,
+          "nodes": [
+            1,
+            2,
+            3
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 1,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 1,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 1,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 2,
+          "height": 0,
+          "nodes": [
+            2
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 2,
+          "height": 0,
+          "nodes": [
+            2
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 2,
+          "height": 0,
+          "nodes": [
+            2
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 2,
+          "height": 3,
+          "nodes": [
+            1,
+            2
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 2,
+          "height": 3,
+          "nodes": [
+            1,
+            2
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 2,
+          "height": 5,
+          "nodes": [
+            1,
+            2,
+            3
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 2,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 2,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 2,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 3,
+          "height": 0,
+          "nodes": [
+            3
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 3,
+          "height": 0,
+          "nodes": [
+            3
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 3,
+          "height": 0,
+          "nodes": [
+            3
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 3,
+          "height": 0,
+          "nodes": [
+            3
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 3,
+          "height": 0,
+          "nodes": [
+            3
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 3,
+          "height": 5,
+          "nodes": [
+            1,
+            2,
+            3
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 3,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 3,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 3,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 4,
+          "height": 0,
+          "nodes": [
+            4
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 4,
+          "height": 0,
+          "nodes": [
+            4
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 4,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 4,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 4,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 4,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 4,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 4,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 4,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 5,
+          "height": 0,
+          "nodes": [
+            5
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 5,
+          "height": 0,
+          "nodes": [
+            5
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 5,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 5,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 5,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 5,
+          "height": 2,
+          "nodes": [
+            4,
+            5
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 5,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 5,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 5,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 6,
+          "height": 0,
+          "nodes": [
+            6
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 6,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 6,
+          "height": 9,
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 6,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 7,
+          "height": 0,
+          "nodes": [
+            7
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 7,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 0
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 1
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 2
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 3
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 4
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 5
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 9
+        },
+        {
+          "centre": 99,
+          "height": 0,
+          "nodes": [
+            99
+          ],
+          "radius": 12
+        },
+        {
+          "centre": 99,
+          "height": "infinite",
+          "nodes": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            99
+          ],
+          "radius": "infinite"
+        }
+      ],
+      "cover-nodes": [
+        1,
+        2,
+        2,
+        4,
+        6,
+        99
+      ],
+      "covers": [
+        {
+          "centre": 1,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 1,
+          "k": 1,
+          "radius": 0
+        },
+        {
+          "centre": 1,
+          "k": 2,
+          "radius": 3
+        },
+        {
+          "centre": 1,
+          "k": 3,
+          "radius": 3
+        },
+        {
+          "centre": 1,
+          "k": 4,
+          "radius": 9
+        },
+        {
+          "centre": 1,
+          "k": 5,
+          "radius": 9
+        },
+        {
+          "centre": 1,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 1,
+          "k": 7,
+          "radius": "infinite"
+        },
+        {
+          "centre": 4,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 4,
+          "k": 1,
+          "radius": 0
+        },
+        {
+          "centre": 4,
+          "k": 2,
+          "radius": 9
+        },
+        {
+          "centre": 4,
+          "k": 3,
+          "radius": 9
+        },
+        {
+          "centre": 4,
+          "k": 4,
+          "radius": 9
+        },
+        {
+          "centre": 4,
+          "k": 5,
+          "radius": 9
+        },
+        {
+          "centre": 4,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 4,
+          "k": 7,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 7,
+          "k": 1,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 2,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 3,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 4,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 5,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 7,
+          "k": 7,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 0,
+          "radius": 0
+        },
+        {
+          "centre": 99,
+          "k": 1,
+          "radius": 0
+        },
+        {
+          "centre": 99,
+          "k": 2,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 3,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 4,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 5,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 6,
+          "radius": "infinite"
+        },
+        {
+          "centre": 99,
+          "k": 7,
+          "radius": "infinite"
+        }
+      ],
+      "distances": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          3,
+          5
+        ],
+        [
+          1,
+          4,
+          9
+        ],
+        [
+          1,
+          5,
+          9
+        ],
+        [
+          1,
+          6,
+          9
+        ],
+        [
+          1,
+          7,
+          "infinite"
+        ],
+        [
+          1,
+          99,
+          "infinite"
+        ],
+        [
+          2,
+          3,
+          5
+        ],
+        [
+          2,
+          4,
+          9
+        ],
+        [
+          2,
+          5,
+          9
+        ],
+        [
+          2,
+          6,
+          9
+        ],
+        [
+          2,
+          7,
+          "infinite"
+        ],
+        [
+          2,
+          99,
+          "infinite"
+        ],
+        [
+          3,
+          4,
+          9
+        ],
+        [
+          3,
+          5,
+          9
+        ],
+        [
+          3,
+          6,
+          9
+        ],
+        [
+          3,
+          7,
+          "infinite"
+        ],
+        [
+          3,
+          99,
+          "infinite"
+        ],
+        [
+          4,
+          5,
+          2
+        ],
+        [
+          4,
+          6,
+          9
+        ],
+        [
+          4,
+          7,
+          "infinite"
+        ],
+        [
+          4,
+          99,
+          "infinite"
+        ],
+        [
+          5,
+          6,
+          9
+        ],
+        [
+          5,
+          7,
+          "infinite"
+        ],
+        [
+          5,
+          99,
+          "infinite"
+        ],
+        [
+          6,
+          7,
+          "infinite"
+        ],
+        [
+          6,
+          99,
+          "infinite"
+        ],
+        [
+          7,
+          99,
+          "infinite"
+        ]
+      ],
+      "input": {
+        "costs": [
+          [
+            1,
+            2,
+            3
+          ],
+          [
+            2,
+            1,
+            7
+          ],
+          [
+            2,
+            3,
+            5
+          ],
+          [
+            1,
+            3,
+            12
+          ],
+          [
+            3,
+            4,
+            9
+          ],
+          [
+            4,
+            5,
+            2
+          ],
+          [
+            5,
+            6,
+            9
+          ],
+          [
+            1,
+            6,
+            20
+          ],
+          [
+            1,
+            1,
+            4
+          ],
+          [
+            3,
+            99,
+            1
+          ],
+          [
+            6,
+            7,
+            "infinite"
+          ]
+        ],
+        "epoch": 9,
+        "name": "measured",
+        "nodes": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      }
+    }
+  ],
+  "sampled": [
+    {
+      "h": "bef949b22ce6a8b5",
+      "id": 101,
+      "per-million": 0,
+      "selected": false,
+      "weight": 1
+    },
+    {
+      "h": "6b46530e641bea3d",
+      "id": 102,
+      "per-million": 0,
+      "selected": false,
+      "weight": 2
+    },
+    {
+      "h": "72cba5bf7121c47f",
+      "id": 103,
+      "per-million": 0,
+      "selected": false,
+      "weight": 3
+    },
+    {
+      "h": "b34b83e31b9467d1",
+      "id": 104,
+      "per-million": 0,
+      "selected": false,
+      "weight": 0
+    },
+    {
+      "h": "bef949b22ce6a8b5",
+      "h-p": "ffffef39085f4a12",
+      "id": 101,
+      "neg-log2-h-p": 6197,
+      "per-million": 1,
+      "selected": false,
+      "weight": 1
+    },
+    {
+      "h": "6b46530e641bea3d",
+      "h-p": "ffffef39085f4a12",
+      "id": 102,
+      "neg-log2-h-p": 6197,
+      "per-million": 1,
+      "selected": false,
+      "weight": 2
+    },
+    {
+      "h": "72cba5bf7121c47f",
+      "h-p": "ffffef39085f4a12",
+      "id": 103,
+      "neg-log2-h-p": 6197,
+      "per-million": 1,
+      "selected": false,
+      "weight": 3
+    },
+    {
+      "h": "b34b83e31b9467d1",
+      "h-p": "ffffef39085f4a12",
+      "id": 104,
+      "neg-log2-h-p": 6197,
+      "per-million": 1,
+      "selected": false,
+      "weight": 0
+    },
+    {
+      "h": "bef949b22ce6a8b5",
+      "h-p": "fd70a3d70a3d70a3",
+      "id": 101,
+      "neg-log2-h-p": 62275178,
+      "per-million": 10000,
+      "selected": false,
+      "weight": 1
+    },
+    {
+      "h": "6b46530e641bea3d",
+      "h-p": "fd70a3d70a3d70a3",
+      "id": 102,
+      "neg-log2-h-p": 62275178,
+      "per-million": 10000,
+      "selected": false,
+      "weight": 2
+    },
+    {
+      "h": "72cba5bf7121c47f",
+      "h-p": "fd70a3d70a3d70a3",
+      "id": 103,
+      "neg-log2-h-p": 62275178,
+      "per-million": 10000,
+      "selected": false,
+      "weight": 3
+    },
+    {
+      "h": "b34b83e31b9467d1",
+      "h-p": "fd70a3d70a3d70a3",
+      "id": 104,
+      "neg-log2-h-p": 62275178,
+      "per-million": 10000,
+      "selected": false,
+      "weight": 0
+    },
+    {
+      "h": "bef949b22ce6a8b5",
+      "h-p": "c000000000000000",
+      "id": 101,
+      "neg-log2-h-p": 1782572487,
+      "per-million": 250000,
+      "selected": false,
+      "weight": 1
+    },
+    {
+      "h": "6b46530e641bea3d",
+      "h-p": "c000000000000000",
+      "id": 102,
+      "neg-log2-h-p": 1782572487,
+      "per-million": 250000,
+      "selected": false,
+      "weight": 2
+    },
+    {
+      "h": "72cba5bf7121c47f",
+      "h-p": "c000000000000000",
+      "id": 103,
+      "neg-log2-h-p": 1782572487,
+      "per-million": 250000,
+      "selected": true,
+      "weight": 3
+    },
+    {
+      "h": "b34b83e31b9467d1",
+      "h-p": "c000000000000000",
+      "id": 104,
+      "neg-log2-h-p": 1782572487,
+      "per-million": 250000,
+      "selected": false,
+      "weight": 0
+    },
+    {
+      "h": "bef949b22ce6a8b5",
+      "h-p": "8000000000000000",
+      "id": 101,
+      "neg-log2-h-p": 4294967296,
+      "per-million": 500000,
+      "selected": true,
+      "weight": 1
+    },
+    {
+      "h": "6b46530e641bea3d",
+      "h-p": "8000000000000000",
+      "id": 102,
+      "neg-log2-h-p": 4294967296,
+      "per-million": 500000,
+      "selected": true,
+      "weight": 2
+    },
+    {
+      "h": "72cba5bf7121c47f",
+      "h-p": "8000000000000000",
+      "id": 103,
+      "neg-log2-h-p": 4294967296,
+      "per-million": 500000,
+      "selected": true,
+      "weight": 3
+    },
+    {
+      "h": "b34b83e31b9467d1",
+      "h-p": "8000000000000000",
+      "id": 104,
+      "neg-log2-h-p": 4294967296,
+      "per-million": 500000,
+      "selected": false,
+      "weight": 0
+    },
+    {
+      "h": "bef949b22ce6a8b5",
+      "h-p": "000010c6f7a0b5ed",
+      "id": 101,
+      "neg-log2-h-p": 85605435164,
+      "per-million": 999999,
+      "selected": true,
+      "weight": 1
+    },
+    {
+      "h": "6b46530e641bea3d",
+      "h-p": "000010c6f7a0b5ed",
+      "id": 102,
+      "neg-log2-h-p": 85605435164,
+      "per-million": 999999,
+      "selected": true,
+      "weight": 2
+    },
+    {
+      "h": "72cba5bf7121c47f",
+      "h-p": "000010c6f7a0b5ed",
+      "id": 103,
+      "neg-log2-h-p": 85605435164,
+      "per-million": 999999,
+      "selected": true,
+      "weight": 3
+    },
+    {
+      "h": "b34b83e31b9467d1",
+      "h-p": "000010c6f7a0b5ed",
+      "id": 104,
+      "neg-log2-h-p": 85605435164,
+      "per-million": 999999,
+      "selected": false,
+      "weight": 0
+    },
+    {
+      "h": "bef949b22ce6a8b5",
+      "id": 101,
+      "per-million": 1000000,
+      "selected": true,
+      "weight": 1
+    },
+    {
+      "h": "6b46530e641bea3d",
+      "id": 102,
+      "per-million": 1000000,
+      "selected": true,
+      "weight": 2
+    },
+    {
+      "h": "72cba5bf7121c47f",
+      "id": 103,
+      "per-million": 1000000,
+      "selected": true,
+      "weight": 3
+    },
+    {
+      "h": "b34b83e31b9467d1",
+      "id": 104,
+      "per-million": 1000000,
+      "selected": false,
+      "weight": 0
+    }
+  ],
+  "seed": "6c6162",
+  "selections": [
+    {
+      "chosen": [
+        111
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        110,
+        109,
+        111,
+        112
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": {
+        "local": 5
+      },
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 333333
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112
+      ],
+      "count": {
+        "exact": {
+          "max": 4,
+          "min": 2,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 2,
+          "per-million": 0
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 250000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103,
+        101,
+        120,
+        104,
+        116,
+        102,
+        107,
+        109,
+        114,
+        113,
+        115
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 750000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 0,
+      "scope": {
+        "around": 1,
+        "radius": 0
+      }
+    },
+    {
+      "chosen": [
+        105,
+        103,
+        101
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 1,
+        "radius": 2
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102,
+        103,
+        104,
+        105
+      ],
+      "count": {
+        "n": 5
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": {
+        "local": 1
+      },
+      "radius": 3,
+      "scope": {
+        "around": 1,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103,
+        101,
+        104
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103,
+        101,
+        104,
+        116,
+        102,
+        107,
+        109,
+        114
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        120
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "around": 99,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "radius": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        112
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 5,
+        "cover": 3
+      }
+    },
+    {
+      "chosen": [
+        116,
+        115,
+        111,
+        110
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": {
+        "local": 8
+      },
+      "radius": 4,
+      "scope": {
+        "around": 8,
+        "cover": 4
+      }
+    },
+    {
+      "chosen": [
+        111
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "cover": 40
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "home": 2
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        112,
+        109,
+        114
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "home": 3
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "home": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        105
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110,
+        111,
+        112
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": {
+        "local": 5
+      },
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 333333
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108
+      ],
+      "count": {
+        "exact": {
+          "max": 4,
+          "min": 2,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 2,
+          "per-million": 0
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115,
+        103,
+        112
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 250000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115,
+        103,
+        112,
+        116,
+        107,
+        113,
+        101,
+        110,
+        102
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 750000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 0,
+      "scope": {
+        "around": 1,
+        "radius": 0
+      }
+    },
+    {
+      "chosen": [
+        105,
+        103,
+        101
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 1,
+        "radius": 2
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102,
+        103,
+        104,
+        105
+      ],
+      "count": {
+        "n": 5
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": {
+        "local": 1
+      },
+      "radius": 3,
+      "scope": {
+        "around": 1,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115,
+        103,
+        112
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115,
+        103,
+        112,
+        116,
+        107,
+        113
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        120
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "around": 99,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "radius": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        111,
+        109,
+        112
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 5,
+        "cover": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        116,
+        105,
+        111
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": {
+        "local": 8
+      },
+      "radius": 4,
+      "scope": {
+        "around": 8,
+        "cover": 4
+      }
+    },
+    {
+      "chosen": [
+        105
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "cover": 40
+      }
+    },
+    {
+      "chosen": [
+        105,
+        103
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "home": 2
+      }
+    },
+    {
+      "chosen": [
+        105,
+        108,
+        103,
+        107
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "home": 3
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "home": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        115
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110,
+        112,
+        111
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": {
+        "local": 5
+      },
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111,
+        120
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 333333
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110
+      ],
+      "count": {
+        "exact": {
+          "max": 4,
+          "min": 2,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 2,
+          "per-million": 0
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 250000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111,
+        120,
+        108,
+        103,
+        113,
+        105,
+        104,
+        114,
+        116,
+        102
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 750000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        102,
+        101
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 0,
+      "scope": {
+        "around": 1,
+        "radius": 0
+      }
+    },
+    {
+      "chosen": [
+        103,
+        105,
+        104
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 1,
+        "radius": 2
+      }
+    },
+    {
+      "chosen": [
+        102,
+        101,
+        103,
+        104,
+        105
+      ],
+      "count": {
+        "n": 5
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": {
+        "local": 1
+      },
+      "radius": 3,
+      "scope": {
+        "around": 1,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111,
+        108,
+        103,
+        113
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111,
+        108,
+        103,
+        113,
+        105
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        120
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "around": 99,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "radius": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        112,
+        109,
+        110
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 5,
+        "cover": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        116,
+        112,
+        109
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": {
+        "local": 8
+      },
+      "radius": 4,
+      "scope": {
+        "around": 8,
+        "cover": 4
+      }
+    },
+    {
+      "chosen": [
+        115
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "cover": 40
+      }
+    },
+    {
+      "chosen": [
+        112,
+        109
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "home": 2
+      }
+    },
+    {
+      "chosen": [
+        112,
+        109,
+        110,
+        111,
+        113
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "home": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "declared",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "home": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        111
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        110,
+        109,
+        108,
+        107
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": {
+        "local": 5
+      },
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 333333
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112
+      ],
+      "count": {
+        "exact": {
+          "max": 4,
+          "min": 2,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 2,
+          "per-million": 0
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 250000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110,
+        108,
+        112,
+        105,
+        103,
+        101,
+        120,
+        104,
+        116,
+        102,
+        107,
+        109,
+        114,
+        113,
+        115
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 750000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 0,
+      "scope": {
+        "around": 1,
+        "radius": 0
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 1,
+        "radius": 2
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102,
+        103,
+        104
+      ],
+      "count": {
+        "n": 5
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": {
+        "local": 1
+      },
+      "radius": 3,
+      "scope": {
+        "around": 1,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        110,
+        108
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        110,
+        108,
+        107,
+        109
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        120
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "around": 99,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "radius": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        110,
+        108,
+        107
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 5,
+        "cover": 3
+      }
+    },
+    {
+      "chosen": [
+        116,
+        115,
+        111,
+        110
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": {
+        "local": 8
+      },
+      "radius": "infinite",
+      "scope": {
+        "around": 8,
+        "cover": 4
+      }
+    },
+    {
+      "chosen": [
+        111
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "cover": 40
+      }
+    },
+    {
+      "chosen": [
+        105
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "home": 2
+      }
+    },
+    {
+      "chosen": [
+        105
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "home": 3
+      }
+    },
+    {
+      "chosen": [
+        111,
+        110
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "616c706861",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "home": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        105
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110,
+        108,
+        107
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": {
+        "local": 5
+      },
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 333333
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108
+      ],
+      "count": {
+        "exact": {
+          "max": 4,
+          "min": 2,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 2,
+          "per-million": 0
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115,
+        103,
+        112
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 250000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111,
+        109,
+        108,
+        114,
+        115,
+        103,
+        112,
+        116,
+        107,
+        113,
+        101,
+        110,
+        102
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 750000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 0,
+      "scope": {
+        "around": 1,
+        "radius": 0
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 1,
+        "radius": 2
+      }
+    },
+    {
+      "chosen": [
+        101,
+        102,
+        103,
+        104
+      ],
+      "count": {
+        "n": 5
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": {
+        "local": 1
+      },
+      "radius": 3,
+      "scope": {
+        "around": 1,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        109,
+        108
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        109,
+        108,
+        107
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        120
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "around": 99,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "radius": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        109,
+        108,
+        107
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 5,
+        "cover": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        116,
+        105,
+        111
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": {
+        "local": 8
+      },
+      "radius": "infinite",
+      "scope": {
+        "around": 8,
+        "cover": 4
+      }
+    },
+    {
+      "chosen": [
+        105
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "cover": 40
+      }
+    },
+    {
+      "chosen": [
+        109,
+        108
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "home": 2
+      }
+    },
+    {
+      "chosen": [
+        103
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "home": 3
+      }
+    },
+    {
+      "chosen": [
+        105,
+        111
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "62657461",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "home": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        115
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110,
+        108,
+        107
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": {
+        "local": 5
+      },
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111,
+        120
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 333333
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110
+      ],
+      "count": {
+        "exact": {
+          "max": 4,
+          "min": 2,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 2,
+          "per-million": 0
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 250000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112,
+        109,
+        110,
+        111,
+        120,
+        108,
+        103,
+        113,
+        105,
+        104,
+        114,
+        116,
+        102
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 750000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "root": null
+      }
+    },
+    {
+      "chosen": [
+        102,
+        101
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 0,
+      "scope": {
+        "around": 1,
+        "radius": 0
+      }
+    },
+    {
+      "chosen": [
+        102,
+        101
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 1,
+        "radius": 2
+      }
+    },
+    {
+      "chosen": [
+        102,
+        101,
+        103,
+        104
+      ],
+      "count": {
+        "n": 5
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": {
+        "local": 1
+      },
+      "radius": 3,
+      "scope": {
+        "around": 1,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110
+      ],
+      "count": {
+        "exact": {
+          "max": 4294967295,
+          "min": 0,
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110,
+        108
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 4,
+      "scope": {
+        "around": 5,
+        "radius": 4
+      }
+    },
+    {
+      "chosen": [
+        120
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "around": 99,
+        "radius": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "radius": "infinite"
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110,
+        108
+      ],
+      "count": {
+        "n": 3
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "around": 5,
+        "cover": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        116,
+        112,
+        109
+      ],
+      "count": {
+        "n": 4
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": {
+        "local": 8
+      },
+      "radius": "infinite",
+      "scope": {
+        "around": 8,
+        "cover": 4
+      }
+    },
+    {
+      "chosen": [
+        115
+      ],
+      "count": {
+        "n": 1
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "around": 1,
+        "cover": 40
+      }
+    },
+    {
+      "chosen": [
+        103,
+        104
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 2,
+      "scope": {
+        "home": 2
+      }
+    },
+    {
+      "chosen": [
+        109,
+        110,
+        108
+      ],
+      "count": {
+        "sampled": {
+          "per-million": 500000
+        }
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": 3,
+      "scope": {
+        "home": 3
+      }
+    },
+    {
+      "chosen": [
+        115,
+        112
+      ],
+      "count": {
+        "n": 2
+      },
+      "hierarchy": "measured",
+      "key": "3133313030",
+      "order": "global",
+      "radius": "infinite",
+      "scope": {
+        "home": "infinite"
+      }
+    }
+  ],
+  "view-epoch": 17
+}

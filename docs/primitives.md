@@ -25,7 +25,7 @@ Every service primitive and pattern is described the same way:
 | [Talking](#talking) | [call](#call), [stream](#stream), [event](#event) | calls to a named worker, by key, by load and to all built between processes, as four operations; one call with a target, streams and service events planned |
 | [Doing several things at once](#doing-several-things-at-once) | [task group](#task-group-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other worker built; task groups, gather and reduce planned |
 | [Keeping state](#keeping-state) | [state](#state) | keyed state as the kinds `map` (`merge`) and `register` (`linearizable`), and `blob`, run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
-| [Choosing and acting alone](#choosing-and-acting-alone) | [select](#select), [hold](#hold), [queue](#queue-planned), [fenced effects](#fenced-effects) | select built; holds built, with certificates, for program workers and hosted components; the certified and the plain sink fence built; queue planned |
+| [Choosing and acting alone](#choosing-and-acting-alone) | [select](#select), [hold](#hold), [queue](#queue-planned), [fenced effects](#fenced-effects) | select built: placement by key in the runtime library, and counts, shares and scopes as a runtime primitive; holds built, with certificates, for program workers and hosted components; the certified and the plain sink fence built; queue planned |
 | [Growing](#growing) | [workers](#workers-planned) | planned |
 | [Patterns](#patterns) | [pool](#pool), [room](#room), [scatter-gather](#scatter-gather), [pipeline](#pipeline) | planned |
 
@@ -205,14 +205,15 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 
 ### Select
 
-- **Use it when:** workers must agree on a choice (who owns a key, who runs a job, which replicas hold a value) and the inputs are already shared; or a caller must pick the worker for one call, where load matters and agreement does not.
-- **Limits:** workers agree only while they share the same view; during a view change, two workers may briefly choose differently, so the result is fenced by an epoch. A choice by load is each caller's own and may differ between callers: it serves speed, never correctness.
+- **Use it when:** workers must agree on a choice (who owns a key, who runs a job, which replicas hold a value, which share of the workers takes part) and the inputs are already shared; or a caller must pick the worker for one call, where load matters and agreement does not.
+- **What it chooses:** for a key, at a scope, a count of the ranked workers: `N(n)`, the first `n`; an **exact share**, the first `ceil(p · n)` of the `n` workers in scope, within a minimum and a maximum; or a **sampled share**, in which each worker decides alone, with no view, whether it is in, with chance `p` per unit of weight. The scope is a radius around the caller (its node, the smallest cluster that holds `k` workers, a cluster of a declared radius, or the whole group), or a key's home cluster at a radius; the same ranking serves every scope.
+- **Limits:** workers agree only while they share the same view and the same hierarchy; during a change, two workers may briefly choose differently, so the result names both epochs and is fenced by them. An exact share needs that agreement; a sampled share does not, but its size varies around `p · n`. A choice by load is each caller's own and may differ between callers: it serves speed, never correctness.
 - **Laws it asks of you:** none.
 - **What the runtime library may do:** compute it locally, with no message.
 - **Rules it enforces:** S4: `place(key, k)` returns workers, together with the view epoch (planned), and there is no "am I the leader?" query. Acting alone needs a [hold](#hold).
-- **Built from:** [placement](foundations.md#r5-placement), [tag order](foundations.md#r3-tag-order).
-- **Today:** rendezvous hashing over the view: `place(key, k)` in the runtime library and the SDK, `group.place(key, k)` for a hosted component. Deterministic; stable, because when one worker joins or leaves only the keys it wins or loses move; respects node weights, needs and clusters. For one call, the runtime library adds load, from what the caller observes: bounded loads for a key, which keeps the first in rank unless it is overloaded, and two choices without one. See [placement.md](placement.md#choosing-by-load).
-- **Terms:** *key*, *salt* (derived from the group's seed, so groups with different seeds choose differently), *domain* (the service, so different services choose independently).
+- **Built from:** [placement](foundations.md#r5-placement) (the ranking and its cuts), [hierarchy](foundations.md#r11-hierarchy) (scopes and homes), [tag order](foundations.md#r3-tag-order).
+- **Today:** select with every count, scope and order is built and law-tested as a runtime primitive in the placement crate (`Ranking::select`), and specified in [protocol.md, section 6.12](protocol.md#612-select) (see [placement.md](placement.md#select-counts-shares-and-scopes)); the runtime library and the SDK do not use it yet (planned), and choose by rendezvous hashing over the view: `place(key, k)` in the runtime library and the SDK, `group.place(key, k)` for a hosted component. Deterministic; stable, because when one worker joins or leaves only the keys it wins or loses move; respects node weights, needs and clusters. For one call, the runtime library adds load, from what the caller observes: bounded loads for a key, which keeps the first in rank unless it is overloaded, and two choices without one. See [placement.md](placement.md#choosing-by-load).
+- **Terms:** *key*, *salt* (derived from the group's seed, so groups with different seeds choose differently), *domain* (the service, so different services choose independently), *count*, *exact share*, *sampled share*, *scope*, *home*.
 
 ### Hold
 
