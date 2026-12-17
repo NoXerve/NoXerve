@@ -40,6 +40,9 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Examples that pair: `examples/pair` (program workers, two processes) and `examples/host-wasm` (three processes hosting the hello component), tested end to end as separate processes on Linux, macOS and Windows
 - [ ] Grant declared `[capabilities]` (today no hosted component gets sockets, even with `network` declared)
 - [ ] Sessions passed on to other workers (today a session is returned only to the peer whose connection opened it, a client or a kernel-mode service), and sessions for program workers
+- [ ] Callables that outlive the worker that received them, and a second handle made from a held callable
+- [ ] Membership for clients: joins, deaths and departures pushed to a client, also while a call is pending, so that a program learns at once that no member can answer it
+- [ ] The management contract follows a service's logs, and its `status` lists the directories the deployment binds to replicated file spaces
 - [x] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus the kernel interfaces `dynamic` and `manage`); `[service] mode = "kernel"` in the manifest asks for kernel mode; `cargo noxerve pack` and `PackageStore::install` refuse a kernel import without it; the host program grants kernel mode (`Wasm::kernel`), and the runtime library links the kernel world only into granted components that declare it
 - [x] The `dynamic` interface: list the root cluster's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
 - [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which the root cluster's service manager implements and kernel-mode services call; tested against a test double
@@ -116,7 +119,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Zero time, holds: a hold fenced by epoch, with no deadline and no clock drift bound: voters grant the next epoch only once the holder released or membership declared its lifetime over; the holder confirms in rounds of its own and stops when it learns of a newer epoch; voters store before they answer, off the async threads; a Stateright model of the three epoch properties and two calm-time liveness properties, the simulation bus with adversarial pacing and real-time overlap as a metric, `spec/vectors/state.json`
 - [ ] Zero time, fences everywhere: registers and `log` compaction refuse older hold epochs
 - [ ] Zero time, replica sets: moving a register or a hold to a new set by compare-and-set on the old set's epoch counter
-- [ ] Zero time, calls: a `cancel` frame instead of a deadline on the wire
+- [ ] Zero time, calls: a `cancel` frame instead of a deadline on the wire; a call ends with its answer, with the closing of its link or with membership's verdict on the callee, and a link closes after a count of missed answers
 - [ ] Zero time, blob collection by pin version, not by a grace period
 - [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, task groups, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
@@ -131,6 +134,10 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] State kind `blob`: large immutable objects addressed by hash, pulled in checked 1 MiB chunks from several sources, kept while pinned (sans-IO)
 - [x] Blobs run by the runtime library: `[state.<name>] kind = "blob"` with `replicas`, `Worker::builder(..).blob(name)` and `worker.blob(name)` (`put`, `put_reader`, `get` as a streaming reader, `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`), `blob` frames with deadlines, items sent in 64 KiB pieces on a bulk queue that gives way to every other frame, also over relayed links; writes stored on the writer and pinned on the replica set of the blob's id, pinners that pin newcomers to the set, reads that cache for the grace period, chunks checked on arrival and on every read, garbage collection, and chunks and pins kept in the data directory; tested in one process with three workers, a writer that stops, a late replica, a damaged chunk, pins and collection, a restart and a relay; `spec/vectors/blob.json`
 - [ ] Blobs in the WIT, with streams, for hosted components
+- [ ] `map` replicas kept in the worker's data directory, so that a map survives a restart of every worker that holds it
+- [ ] Replicated file spaces, a service primitive: a `[storage]` space whose files every worker of the service shares, a tree folded from a `log` with contents as `blob`s, both versions kept on a conflict, history and restore by revision
+- [ ] The kernel `sync` interface: a directory of the operating system bound to a replicated file space, as a synced copy or a mount, driven by file events and counted rescans
+- [ ] Serving HTTP from a hosted component
 - [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
 - [ ] Access labels on records, checked against the caller's credential on every read
 - [x] Optimal deltas for `map` and `log`: merge returns exactly the entries that changed the state, with law tests for Δ(a, b) ⊔ b = a ⊔ b, minimality, duplicate delivery and the delta's base
@@ -153,11 +160,11 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by the runtime library where needed
 - [ ] UI services
 - [ ] SDK helpers in more languages: Rust first, then Go, Python and JavaScript
-- [ ] Base services: distributed files, logging, a database (each in its own repository)
+- [ ] Base services: logging, a database (each in its own repository)
 - [ ] Home lab: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
 - [ ] Moving a relayed link back to a direct one once a direct link opens again
-- [ ] Store and forward for workers that are offline: a per-recipient `log` with a time to live, placed by rendezvous
+- [ ] Store and forward for workers that are offline: a per-recipient `log` placed by rendezvous, kept until the recipient has taken it, within a declared size
 - [ ] WASI 0.3 streams for yielding data
 - [ ] Recursive groups, following Astrolabe's zones
 - [ ] Optional OCI publishing of packages
