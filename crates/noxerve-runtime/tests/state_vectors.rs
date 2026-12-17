@@ -39,6 +39,17 @@ fn state(name: &str, message: StateMessage) -> Frame {
     })
 }
 
+/// A tag of writer `writer` (incarnation 7, op 3).
+fn tag(epoch: u64, sequence: u64, writer: u64) -> RegisterTag {
+    RegisterTag {
+        epoch,
+        sequence,
+        writer,
+        incarnation: 7,
+        op: 3,
+    }
+}
+
 const ID: RegisterId = RegisterId {
     incarnation: 7,
     op: 3,
@@ -183,6 +194,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
+                        sealed_from: Vec::new(),
                         answer: RegisterAnswer::Fenced { epoch: 5 },
                     },
                 },
@@ -201,9 +213,143 @@ fn frames() -> Vec<(&'static str, Frame)> {
                             worker: 30,
                             incarnation: 9,
                         }],
+                        sealed_from: Vec::new(),
                         answer: RegisterAnswer::Pinned {
                             set: vec![10, 20, 30],
                         },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-request freeze of a growth from one replica to three",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10],
+                    request: RegisterRequest::Freeze {
+                        id: ID,
+                        epoch: 4,
+                        ballot: tag(4, 3, 20),
+                        to: vec![10, 20, 30],
+                    },
+                },
+            ),
+        ),
+        (
+            "register-request seal of a growth, under the value's own tag",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10],
+                    request: RegisterRequest::Seal {
+                        id: ID,
+                        epoch: 4,
+                        ballot: tag(4, 3, 20),
+                        to: vec![10, 20, 30],
+                        tag: tag(4, 2, 10),
+                        value: Some(vec![1, 2]),
+                        lineage: vec![tag(4, 2, 10)],
+                    },
+                },
+            ),
+        ),
+        (
+            "register-request install on the grown set",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10, 20, 30],
+                    request: RegisterRequest::Install {
+                        id: ID,
+                        epoch: 4,
+                        from: vec![10],
+                        tag: tag(4, 2, 10),
+                        value: Some(vec![1, 2]),
+                        lineage: vec![tag(4, 2, 10)],
+                        adopted: false,
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply query of a replica frozen for a growth",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        sealed_from: Vec::new(),
+                        answer: RegisterAnswer::Query {
+                            tag: tag(4, 2, 10),
+                            value: Some(vec![1, 2]),
+                            lineage: vec![tag(4, 2, 10)],
+                            adopted: false,
+                            promised: tag(4, 3, 20),
+                            moving: vec![10, 20, 30],
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply moving",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        sealed_from: Vec::new(),
+                        answer: RegisterAnswer::Moving {
+                            to: vec![10, 20, 30],
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply sealed, from a replica of the grown set",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        sealed_from: vec![10],
+                        answer: RegisterAnswer::Sealed {
+                            ballot: tag(4, 3, 20),
+                            to: vec![10, 20, 30],
+                            tag: tag(4, 2, 10),
+                            value: Some(vec![1, 2]),
+                            lineage: vec![tag(4, 2, 10)],
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply awaiting",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        sealed_from: Vec::new(),
+                        answer: RegisterAnswer::Awaiting {},
                     },
                 },
             ),
@@ -218,6 +364,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 3,
                         recovered: Vec::new(),
+                        sealed_from: Vec::new(),
                         answer: RegisterAnswer::Recovering {},
                     },
                 },
@@ -295,7 +442,16 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 "counter",
                 StateMessage::RegisterKeysAnswer {
                     id: 7,
-                    keys: vec![wire::ByteKey(b"k".to_vec()), wire::ByteKey(b"n".to_vec())],
+                    pins: vec![
+                        wire::KeyPin {
+                            key: b"k".to_vec(),
+                            set: vec![10],
+                        },
+                        wire::KeyPin {
+                            key: b"n".to_vec(),
+                            set: vec![10, 20, 30],
+                        },
+                    ],
                     complete: true,
                 },
             ),

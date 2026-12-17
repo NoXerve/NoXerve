@@ -19,6 +19,13 @@
 //!   first set it is asked for; that the set is the key's, placed over the
 //!   universe, is checked by the runtime library before it hands a request
 //!   to the replica, so the model starts where that check has passed.
+//! - **Joins.** With [`RegisterModel::joined`], replica 1 used the key
+//!   alone, and replicas 2 and 3 joined since: 1 is pinned to the set of
+//!   one, and 2 and 3, which caught up, hold that pin and nothing else.
+//!   The first client still runs on the set of one; the others place the
+//!   key over all three. A client told of a set smaller than three grows
+//!   it ([`Operation::grow`]) to all three first, and then runs its
+//!   operation on, as the same operation ([`Operation::retarget`]).
 //! - **Network.** The requests in flight are a set: any of them can be
 //!   handled next, so every order is explored. A replica's reply reaches
 //!   its sender in the same step, which keeps the state space small: a
@@ -100,6 +107,10 @@ pub enum RegisterMutant {
     /// A replica whose store fails starts over from an empty state, in the
     /// same incarnation: it forgets its promise and its value.
     ForgottenPromise,
+    /// Replicas that joined answer at once, without learning the key's pin
+    /// first: they take the first set they are asked for
+    /// ([`RegisterModel::joined`]).
+    UnlearnedPin,
     /// A write of the first client, once its first run ends, is run a
     /// second time, later, by a new operation with a new tag, as when a call
     /// layer takes a write for idempotent and repeats it after its reply was
@@ -203,6 +214,8 @@ struct Running {
     call: usize,
     kind: Kind,
     op: Operation<Value>,
+    /// A growth the operation waits for.
+    grow: Option<Operation<Value>>,
     /// Whether it runs a write a second time ([`RegisterMutant::CopiedWrite`]).
     copy: bool,
 }
@@ -335,6 +348,9 @@ pub struct RegisterModel {
     /// again after its first run ends; the copy goes through the effect
     /// records.
     pub copies: bool,
+    /// Replica 1 used the key alone and replicas 2 and 3 joined since; the
+    /// first client runs on replica 1 alone.
+    pub joined: bool,
 }
 
 const REPLICAS: [WorkerId; 3] = [1, 2, 3];
@@ -353,6 +369,7 @@ impl RegisterModel {
             max_number: 3,
             mutant: RegisterMutant::None,
             copies: false,
+            joined: false,
         }
     }
 
@@ -415,7 +432,10 @@ impl RegisterModel {
     /// that is pinned (all run at one epoch).
     fn prune(w: &mut World, c: usize) {
         let id = CLIENTS[c];
-        let current = w.clients[c].running.as_ref().map(|r| r.op.id());
+        let current = w.clients[c]
+            .running
+            .as_ref()
+            .map(|r| r.grow.as_ref().unwrap_or(&r.op).id());
         w.net.retain(|(_, e)| match e.request {
             Request::Query { id: q, .. } if e.from == id => Some(q) == current,
             _ => true,
@@ -467,13 +487,19 @@ impl RegisterModel {
             let Some(run) = &mut w.clients[c].running else {
                 return;
             };
-            let out = run.op.handle(e.to, reply);
-            match run.op.outcome().cloned() {
+            let active = run.grow.as_mut().unwrap_or(&mut run.op);
+            let out = active.handle(e.to, reply);
+            match active.outcome().cloned() {
                 None => {
-                    let set = run.op.config().replicas().to_vec();
+                    let set = active.config().replicas().to_vec();
                     Self::send(w, e.from, &set, out);
                 }
-                Some(Outcome::Pinned { set }) => Self::repin(w, c, set),
+                Some(Outcome::Pinned { set }) if !self.joined => Self::repin(w, c, set),
+                Some(
+                    moved @ (Outcome::Pinned { .. }
+                    | Outcome::Moving { .. }
+                    | Outcome::Grown { .. }),
+                ) => Self::moved(w, c, moved),
                 Some(outcome) => {
                     let copies =
                         (self.mutant == RegisterMutant::CopiedWrite || self.copies) && c == 0;
@@ -505,6 +531,38 @@ impl RegisterModel {
         let Some(run) = &mut node.running else { return };
         let (op, out) = run.kind.start(&mut node.client);
         run.op = op;
+        Self::send(w, id, &set, out);
+    }
+
+    /// Client `c`'s operation or growth ended in a move: it goes on on the
+    /// set named, or, for a growth under way, on the same set; a set
+    /// smaller than three grows first.
+    fn moved(w: &mut World, c: usize, outcome: Outcome<Value>) {
+        let id = CLIENTS[c];
+        let node = &mut w.clients[c];
+        let Some(run) = &mut node.running else { return };
+        let current = run
+            .grow
+            .as_ref()
+            .unwrap_or(&run.op)
+            .config()
+            .replicas()
+            .to_vec();
+        let set = match outcome {
+            Outcome::Pinned { set } | Outcome::Grown { set } => set,
+            _ => current,
+        };
+        let config = Config::majority(set.iter().copied()).expect("a set is not empty");
+        node.client.repin(config.clone());
+        let (set, out) = if set.len() < REPLICAS.len() {
+            let (grow, out) = node.client.grow(REPLICAS.to_vec());
+            run.grow = Some(grow);
+            (set, out)
+        } else {
+            run.grow = None;
+            let out = run.op.retarget(config, run.op.epoch());
+            (set, out)
+        };
         Self::send(w, id, &set, out);
     }
 
@@ -578,16 +636,21 @@ impl Model for RegisterModel {
     type Action = Action;
 
     fn init_states(&self) -> Vec<World> {
-        let pinned = RegisterDurable {
-            set: REPLICAS.to_vec(),
+        let pinned = |set: &[WorkerId]| RegisterDurable {
+            set: set.to_vec(),
             ..RegisterDurable::default()
         };
         vec![World {
             replicas: REPLICAS
                 .iter()
-                .map(|_| ReplicaNode {
+                .map(|&r| ReplicaNode {
                     incarnation: 1,
-                    replica: RegisterReplica::from_durable(pinned.clone(), 1),
+                    replica: match (self.joined, r, self.mutant) {
+                        (false, _, _) => RegisterReplica::from_durable(pinned(&REPLICAS), 1),
+                        (true, 1, _) => RegisterReplica::from_durable(pinned(&[1]), 1),
+                        (true, _, RegisterMutant::UnlearnedPin) => RegisterReplica::new(1),
+                        (true, _, _) => RegisterReplica::from_durable(pinned(&[1]), 1),
+                    },
                     recovery: None,
                 })
                 .collect(),
@@ -595,7 +658,7 @@ impl Model for RegisterModel {
                 .iter()
                 .enumerate()
                 .map(|(c, &id)| {
-                    let config = if self.shrunk == Some(c) {
+                    let config = if self.shrunk == Some(c) || (self.joined && c == 0) {
                         Config::majority([REPLICAS[0]]).expect("one replica")
                     } else {
                         Self::config()
@@ -717,6 +780,7 @@ impl Model for RegisterModel {
                     call: w.history.len() - 1,
                     kind,
                     op,
+                    grow: None,
                     copy: false,
                 });
                 Self::send(&mut w, id, &set, out);
@@ -756,6 +820,7 @@ impl Model for RegisterModel {
                     call,
                     kind,
                     op,
+                    grow: None,
                     copy: true,
                 });
                 Self::send(&mut w, id, &set, out);
@@ -799,8 +864,9 @@ impl Model for RegisterModel {
             Action::Tick(id) => {
                 if let Some(c) = Self::client(id) {
                     let run = w.clients[c].running.as_mut()?;
-                    let out = run.op.tick();
-                    let set = run.op.config().replicas().to_vec();
+                    let active = run.grow.as_mut().unwrap_or(&mut run.op);
+                    let out = active.tick();
+                    let set = active.config().replicas().to_vec();
                     Self::send(&mut w, id, &set, out);
                     Self::prune(&mut w, c);
                 } else {

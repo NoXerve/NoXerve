@@ -1156,10 +1156,16 @@ impl WorkerBuilder {
             Some(dir) => mesh.state.open_dir(dir)?,
             None => true,
         };
-        if fresh && listed.contains(&me) {
-            mesh.state.lost_state()?;
+        // Every start without state learns the keys' pins before its
+        // register replicas answer: a key used before it joined is pinned
+        // to a set that a placement with it in view may not give.
+        if fresh {
+            if listed.contains(&me) {
+                mesh.state.lost_state()?;
+            }
+            mesh.state.started_empty()?;
         }
-        if mesh.state.is_amnesic() {
+        if mesh.state.is_catching_up() {
             crate::replicas::Replicas::catch_up(&mesh, &listed);
         }
         let (stop, stopped) = oneshot::channel();
@@ -1449,14 +1455,15 @@ impl Worker {
         self.mesh().me()
     }
 
-    /// Whether this worker lost its state (it was a member before this
-    /// start, and has no data directory, or one without its state) and has
-    /// not caught up yet: until then its replicas of keyed state with
-    /// `linearizable` consistency recover before they answer, and a second
-    /// worker of a replica set that loses its state meanwhile exceeds the
-    /// fault bound.
+    /// Whether this worker started without state (it joined the group, or
+    /// it was a member before this start and has no data directory, or one
+    /// without its state) and has not caught up yet: until then its
+    /// replicas of keyed state with `linearizable` consistency answer
+    /// nothing. One that lost its state then recovers the replicas it held
+    /// before they answer, and a second worker of a replica set that loses
+    /// its state meanwhile exceeds the fault bound.
     pub fn is_catching_up(&self) -> bool {
-        self.mesh().state.is_amnesic()
+        self.mesh().state.is_catching_up()
     }
 
     /// The service it runs.

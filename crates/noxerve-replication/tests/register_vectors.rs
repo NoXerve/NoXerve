@@ -80,7 +80,43 @@ fn request_json(r: &Request<Vec<u8>>) -> Json {
             "epoch": epoch, "tag": tag_json(*tag), "value": value_json(value.as_ref()),
             "lineage": lineage_json(lineage)
         } }),
+        Request::Freeze {
+            epoch, ballot, to, ..
+        } => json!({ "freeze": { "epoch": epoch, "ballot": tag_json(*ballot), "to": to } }),
+        Request::Seal {
+            epoch,
+            ballot,
+            to,
+            tag,
+            value,
+            lineage,
+            ..
+        } => json!({ "seal": {
+            "epoch": epoch, "ballot": tag_json(*ballot), "to": to, "tag": tag_json(*tag),
+            "value": value_json(value.as_ref()), "lineage": lineage_json(lineage)
+        } }),
+        Request::Install {
+            epoch,
+            from,
+            tag,
+            value,
+            lineage,
+            adopted,
+            ..
+        } => json!({ "install": {
+            "epoch": epoch, "from": from, "tag": tag_json(*tag),
+            "value": value_json(value.as_ref()), "lineage": lineage_json(lineage),
+            "adopted": adopted
+        } }),
     }
+}
+
+fn set_of(j: &Json) -> Vec<u64> {
+    j.as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_u64().unwrap())
+        .collect()
 }
 
 fn request_of(j: &Json) -> Request<Vec<u8>> {
@@ -103,6 +139,43 @@ fn request_of(j: &Json) -> Request<Vec<u8>> {
             id,
             epoch: epoch(b),
             ballot: tag_of(&b["ballot"]),
+        }
+    } else if let Some(b) = j.get("freeze") {
+        Request::Freeze {
+            id,
+            epoch: epoch(b),
+            ballot: tag_of(&b["ballot"]),
+            to: set_of(&b["to"]),
+        }
+    } else if let Some(b) = j.get("seal") {
+        Request::Seal {
+            id,
+            epoch: epoch(b),
+            ballot: tag_of(&b["ballot"]),
+            to: set_of(&b["to"]),
+            tag: tag_of(&b["tag"]),
+            value: b["value"].as_str().map(unhex),
+            lineage: b["lineage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(tag_of)
+                .collect(),
+        }
+    } else if let Some(b) = j.get("install") {
+        Request::Install {
+            id,
+            epoch: epoch(b),
+            from: set_of(&b["from"]),
+            tag: tag_of(&b["tag"]),
+            value: b["value"].as_str().map(unhex),
+            lineage: b["lineage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(tag_of)
+                .collect(),
+            adopted: b["adopted"].as_bool().unwrap(),
         }
     } else {
         let b = &j["store"];
@@ -133,10 +206,17 @@ fn answer_json(a: &Answer<Vec<u8>>) -> Json {
             lineage,
             adopted,
             promised,
-        } => json!({ "query": {
-            "tag": tag_json(*tag), "value": value_json(value.as_ref()), "lineage": lineage_json(lineage),
-            "adopted": adopted, "promised": tag_json(*promised)
-        } }),
+            moving,
+        } => {
+            let mut q = json!({
+                "tag": tag_json(*tag), "value": value_json(value.as_ref()), "lineage": lineage_json(lineage),
+                "adopted": adopted, "promised": tag_json(*promised)
+            });
+            if !moving.is_empty() {
+                q["moving"] = json!(moving);
+            }
+            json!({ "query": q })
+        }
         Answer::Promise {
             tag,
             value,
@@ -151,15 +231,31 @@ fn answer_json(a: &Answer<Vec<u8>>) -> Json {
         Answer::Fenced { epoch } => json!({ "fenced": { "epoch": epoch } }),
         Answer::Pinned { set } => json!({ "pinned": { "set": set } }),
         Answer::Recovering => json!("recovering"),
+        Answer::Awaiting => json!("awaiting"),
+        Answer::Moving { to } => json!({ "moving": { "to": to } }),
+        Answer::Sealed {
+            ballot,
+            to,
+            tag,
+            value,
+            lineage,
+        } => json!({ "sealed": {
+            "ballot": tag_json(*ballot), "to": to, "tag": tag_json(*tag),
+            "value": value_json(value.as_ref()), "lineage": lineage_json(lineage)
+        } }),
     }
 }
 
 fn reply_json(r: &Reply<Vec<u8>>) -> Json {
-    json!({
+    let mut j = json!({
         "incarnation": r.incarnation,
         "recovered": r.recovered,
         "answer": answer_json(&r.answer),
-    })
+    });
+    if !r.sealed_from.is_empty() {
+        j["sealed-from"] = json!(r.sealed_from);
+    }
+    j
 }
 
 /// One request of a case: the sender, the replica set it names (empty:
@@ -187,6 +283,37 @@ fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
         )
     };
     let s = |epoch, tag, value| sp(epoch, tag, value, &[tag]);
+    let store = |tag, value: &[u8]| Request::Store {
+        id,
+        epoch: 1,
+        tag,
+        value: Some(value.to_vec()),
+        lineage: vec![tag],
+    };
+    let freeze = |ballot, to: &[u64]| Request::Freeze {
+        id,
+        epoch: 1,
+        ballot,
+        to: to.to_vec(),
+    };
+    let seal = |ballot, to: &[u64], tag, value: &[u8]| Request::Seal {
+        id,
+        epoch: 1,
+        ballot,
+        to: to.to_vec(),
+        tag,
+        value: Some(value.to_vec()),
+        lineage: vec![tag],
+    };
+    let install = |from: &[u64], tag, value: &[u8], adopted| Request::Install {
+        id,
+        epoch: 1,
+        from: from.to_vec(),
+        tag,
+        value: Some(value.to_vec()),
+        lineage: vec![tag],
+        adopted,
+    };
     let recover = |from, incarnation| {
         (
             from,
@@ -304,15 +431,155 @@ fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
             true,
             vec![q(1), recover(2, 5), s(1, tag(1, 1, 10), Some(b"a"))],
         ),
+        (
+            "a growth freezes the old set, seals it and leaves a record",
+            false,
+            vec![
+                (10, vec![1], Request::Query { id, epoch: 1 }),
+                (10, vec![1], store(tag(1, 1, 10), b"a")),
+                (10, vec![1], freeze(tag(1, 4, 20), &[1, 2, 3])),
+                (10, vec![1], store(tag(1, 5, 10), b"b")),
+                (
+                    10,
+                    vec![1],
+                    Request::Prepare {
+                        id,
+                        epoch: 1,
+                        ballot: tag(1, 6, 10),
+                    },
+                ),
+                (10, vec![1], Request::Query { id, epoch: 1 }),
+                (
+                    10,
+                    vec![1],
+                    seal(tag(1, 4, 20), &[1, 2, 3], tag(1, 1, 10), b"a"),
+                ),
+                (10, vec![1], Request::Query { id, epoch: 1 }),
+                (10, vec![1], freeze(tag(1, 7, 30), &[1, 2, 3])),
+                (10, vec![1, 2, 3], Request::Query { id, epoch: 1 }),
+            ],
+        ),
+        (
+            "a sealed record is completed as it is, or replaced by a later ballot",
+            false,
+            vec![
+                (
+                    10,
+                    vec![1],
+                    seal(tag(1, 4, 20), &[1, 2], tag(1, 1, 10), b"a"),
+                ),
+                (10, vec![1], freeze(tag(1, 3, 30), &[1, 2, 3])),
+                (
+                    10,
+                    vec![1],
+                    seal(tag(1, 6, 30), &[1, 2], tag(1, 1, 10), b"a"),
+                ),
+                (10, vec![1], freeze(tag(1, 7, 40), &[1, 3])),
+                (
+                    10,
+                    vec![1],
+                    seal(tag(1, 7, 40), &[1, 3], tag(1, 2, 10), b"c"),
+                ),
+                (10, vec![1, 3], Request::Query { id, epoch: 1 }),
+            ],
+        ),
+        (
+            "an install pins a replica of a smaller set or of none, and no other",
+            false,
+            vec![
+                (10, vec![1], Request::Query { id, epoch: 1 }),
+                (10, vec![1, 2, 3], install(&[1], tag(1, 1, 10), b"a", false)),
+                (10, vec![1, 2, 3], Request::Query { id, epoch: 1 }),
+                (10, vec![1, 2], install(&[1], tag(1, 2, 10), b"z", false)),
+                (10, vec![1, 2, 3], install(&[1], tag(1, 3, 10), b"y", true)),
+                (10, vec![4, 5], install(&[4], tag(1, 4, 10), b"x", false)),
+            ],
+        ),
     ]
 }
 
-fn run(recovering: bool, steps: &[Step]) -> Vec<Json> {
-    let mut r = if recovering {
+/// Cases whose replica starts awaiting an install: a growth added it to
+/// the key's set while it caught up.
+fn awaiting_cases() -> Vec<(&'static str, Vec<Step>)> {
+    let id = RequestId::default();
+    let set = || vec![1, 2, 3];
+    let a = tag(1, 1, 10);
+    let value = || Some(b"a".to_vec());
+    vec![(
+        "a replica that awaits an install answers nothing else but a recovery",
+        vec![
+            (10, set(), Request::Query { id, epoch: 1 }),
+            (
+                10,
+                set(),
+                Request::Prepare {
+                    id,
+                    epoch: 1,
+                    ballot: a,
+                },
+            ),
+            (
+                10,
+                set(),
+                Request::Store {
+                    id,
+                    epoch: 1,
+                    tag: a,
+                    value: value(),
+                    lineage: vec![a],
+                },
+            ),
+            (
+                10,
+                set(),
+                Request::Freeze {
+                    id,
+                    epoch: 1,
+                    ballot: tag(1, 2, 10),
+                    to: vec![1, 2, 3, 4],
+                },
+            ),
+            (
+                2,
+                set(),
+                Request::Recover {
+                    id: RequestId {
+                        incarnation: 5,
+                        ..id
+                    },
+                },
+            ),
+            (
+                10,
+                set(),
+                Request::Install {
+                    id,
+                    epoch: 1,
+                    from: vec![1],
+                    tag: a,
+                    value: value(),
+                    lineage: vec![a],
+                    adopted: false,
+                },
+            ),
+            (10, set(), Request::Query { id, epoch: 1 }),
+        ],
+    )]
+}
+
+/// Starts a replica at incarnation 7: fresh, without its state, or
+/// awaiting an install.
+fn start(recovering: bool, awaiting: bool) -> RegisterReplica<Vec<u8>> {
+    if recovering {
         RegisterReplica::recovering(7)
+    } else if awaiting {
+        RegisterReplica::awaiting(7)
     } else {
         RegisterReplica::new(7)
-    };
+    }
+}
+
+fn run(mut r: RegisterReplica<Vec<u8>>, steps: &[Step]) -> Vec<Json> {
     steps
         .iter()
         .map(|(from, set, req)| {
@@ -339,21 +606,28 @@ fn replicas_answer_as_the_vectors_say() {
             })
             .collect();
         let recovering = case["recovering"].as_bool().unwrap();
-        assert_eq!(&run(recovering, &requests), steps, "{}", case["name"]);
+        let awaiting = case["awaiting"].as_bool().unwrap_or(false);
+        let replica = start(recovering, awaiting);
+        assert_eq!(&run(replica, &requests), steps, "{}", case["name"]);
     }
 }
 
 #[test]
 #[ignore = "writes spec/vectors/register.json"]
 fn generate_vectors() {
-    let replica: Vec<Json> = cases()
+    let mut replica: Vec<Json> = cases()
         .into_iter()
         .map(|(name, recovering, steps)| {
-            json!({ "name": name, "recovering": recovering, "steps": run(recovering, &steps) })
+            let steps = run(start(recovering, false), &steps);
+            json!({ "name": name, "recovering": recovering, "steps": steps })
         })
         .collect();
+    replica.extend(awaiting_cases().into_iter().map(|(name, steps)| {
+        let steps = run(start(false, true), &steps);
+        json!({ "name": name, "recovering": false, "awaiting": true, "steps": steps })
+    }));
     let vectors = json!({
-        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica at incarnation 7, which starts without its state when `recovering` is true, and lists the reply to each: the replica's incarnation, the recoveries it recorded as [worker, incarnation] pairs, and its answer. `from` is the sender and `set` the replica set the request names. A tag or ballot is [epoch, sequence, writer, incarnation, op], and a lineage a list of tags, newest first; a value is hex bytes, or null for a register never written. Request ids are left out, except the incarnation of a recover request: a reply carries its request's.",
+        "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica at incarnation 7, which starts without its state when `recovering` is true, or awaiting an install, holding nothing, when `awaiting` is true, and lists the reply to each: the replica's incarnation, the recoveries it recorded as [worker, incarnation] pairs, and its answer. `from` is the sender and `set` the replica set the request names. A tag or ballot is [epoch, sequence, writer, incarnation, op], and a lineage a list of tags, newest first; a value is hex bytes, or null for a register never written. Request ids are left out, except the incarnation of a recover request: a reply carries its request's.",
         "replica": replica,
     });
     let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";

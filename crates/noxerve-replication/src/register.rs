@@ -34,12 +34,57 @@
 //! (the caller passes it to [`RegisterReplica::handle`]). A replica takes
 //! the set of the first request it answers as its **pin**, keeps it with its
 //! state, and answers a request that names another set with
-//! [`Answer::Pinned`] and its pin, changing nothing. A client told so ends
-//! its operation with [`Outcome::Pinned`] and runs it again on the pinned
-//! set. So once a key's replicas have answered, quorums are majorities of
-//! that one set, whatever view a client computes from: a client whose view
-//! has shrunk to a minority cannot form a quorum of a smaller set of its
-//! own.
+//! [`Answer::Pinned`] and its pin, changing nothing. A client counts such an
+//! answer as a refusal; once so many replicas refused that the rest cannot
+//! form a quorum, it ends its operation with [`Outcome::Pinned`], and the
+//! caller runs it again on the pinned set ([`Operation::retarget`]). So
+//! quorums are majorities of the one set the key's replicas are pinned to,
+//! whatever view a client computes from: a client whose view has shrunk to a
+//! minority cannot form a quorum of a smaller set of its own.
+//!
+//! # Growth
+//!
+//! A key first used while the group had fewer workers than its replica
+//! count is pinned to a set smaller than that count. Its set grows by an
+//! agreed step that its own replicas decide, a round of Paxos on the old set
+//! `S` whose value is the move itself ([`Operation::grow`]):
+//!
+//! - **freeze**: a read quorum of `S` promises the step's ballot. A replica
+//!   that promised a growth refuses every prepare and store of an ordinary
+//!   operation ([`Answer::Moving`]), so nothing completes on `S` after a
+//!   quorum froze;
+//! - **seal**: the step stores the value with the largest tag among the
+//!   promises, under its own tag, on a write quorum of `S`, with the new set
+//!   `T ⊇ S`. A sealed replica is pinned to `T` and keeps a record of the
+//!   seal; it answers a request for `S` with `Pinned` and `T`;
+//! - **install**: the step then stores the same value, pinned to `T`, on a
+//!   write quorum of `T` ([`Request::Install`]). Only then can a quorum of
+//!   `T` answer, since a replica of `T` that was not sealed or installed
+//!   still names the set it is pinned to, or is not pinned yet.
+//!
+//! If a promise in the freeze quorum reports a seal record, the step adopts
+//! the record with the largest ballot and completes it, as Paxos adopts the
+//! value accepted under the largest ballot: once a write quorum of `S` is
+//! sealed, every later step finds the record, so the value and the new set
+//! are never chosen twice. A seal record overrides a tag above its own on a
+//! replica that was not frozen: no operation of `S` can have completed with
+//! such a tag, because its write quorum and the freeze quorum share a
+//! replica, which either refused the store or could not promise. A replica
+//! of `T` that missed the install is installed later by any operation that
+//! hears a read quorum of `T` ([`Request::Install`] with `adopted`). An
+//! operation that cannot form a quorum of `T` because replicas missed the
+//! install goes back to `S`, which a sealed replica names in its replies
+//! ([`Reply::sealed_from`]), and a growth there completes the install from
+//! the records.
+//!
+//! A replica of a worker that was catching up when a growth added it holds
+//! nothing and learns of the growth only from the pins it caught up on:
+//! it **awaits** the install ([`RegisterReplica::awaiting`]). It answers
+//! [`Answer::Awaiting`] to all but an install and a recovery, and an
+//! operation counts that as a replica that missed the install. It must not
+//! answer as a replica pinned to `T` that holds nothing: a read quorum of
+//! such replicas, before the install reached a write quorum, would miss the
+//! sealed value.
 //!
 //! # Epochs and fencing
 //!
@@ -150,6 +195,11 @@ use crate::{Error, Incarnation, Quorum, Stamp};
 /// round makes before it goes on regardless.
 pub const PATIENCE: u32 = 3;
 
+/// The attempt number of an install that an operation sends to a replica
+/// that missed a growth: no phase of an operation reaches it, so the reply
+/// is never taken for an answer to a phase.
+pub const REPAIR: u32 = u32::MAX;
+
 /// The most tags a value's lineage keeps: an operation can tell whether it
 /// took effect as long as fewer rounds than this made new values after its
 /// first store.
@@ -228,6 +278,59 @@ pub enum Request<V> {
         /// values it descends from, newest first.
         lineage: Vec<Tag>,
     },
+    /// "Promise `ballot` for moving the key to the set `to`, and tell me
+    /// what you hold": the first phase of a growth, sent for the old set.
+    /// A replica that promised it refuses ordinary prepares and stores.
+    Freeze {
+        /// Matches the reply.
+        id: RequestId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The growth's ballot.
+        ballot: Tag,
+        /// The set the growth moves the key to, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// "Hold this value and move to `to`": the second phase of a growth,
+    /// sent for the old set.
+    Seal {
+        /// Matches the reply.
+        id: RequestId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The growth's ballot.
+        ballot: Tag,
+        /// The new set, sorted.
+        to: Vec<WorkerId>,
+        /// The value's tag: the tag it was stored with, not the ballot.
+        tag: Tag,
+        /// The value; `None` for a register never written.
+        value: Option<V>,
+        /// The value's lineage.
+        lineage: Vec<Tag>,
+    },
+    /// "The key's set is the one this request is sent for: hold this value
+    /// in it." Sent by a growth once a write quorum of the old set `from`
+    /// is sealed, and by an operation that heard a read quorum of the set,
+    /// to a replica of it that still names an older set.
+    Install {
+        /// Matches the reply.
+        id: RequestId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The set the key moved from, sorted; the set itself when an
+        /// operation installs a replica that missed it.
+        from: Vec<WorkerId>,
+        /// The value's tag.
+        tag: Tag,
+        /// The value; `None` for a register never written.
+        value: Option<V>,
+        /// The value's lineage.
+        lineage: Vec<Tag>,
+        /// The value was read from a quorum rather than sealed: the replica
+        /// holds it as adopted, as after a recovery.
+        adopted: bool,
+    },
 }
 
 impl<V> Request<V> {
@@ -237,7 +340,10 @@ impl<V> Request<V> {
             Request::Query { id, .. }
             | Request::Recover { id }
             | Request::Prepare { id, .. }
-            | Request::Store { id, .. } => *id,
+            | Request::Store { id, .. }
+            | Request::Freeze { id, .. }
+            | Request::Seal { id, .. }
+            | Request::Install { id, .. } => *id,
         }
     }
 }
@@ -257,6 +363,10 @@ pub enum Answer<V> {
         adopted: bool,
         /// The largest ballot the replica promised.
         promised: Tag,
+        /// The set a growth whose ballot is `promised` moves the key to, if
+        /// the promise is a growth's; empty otherwise. A replica that
+        /// recovers takes it with the promise.
+        moving: Vec<WorkerId>,
     },
     /// The answer to [`Request::Prepare`]: the replica promised the ballot.
     Promise {
@@ -293,6 +403,30 @@ pub enum Answer<V> {
     /// The replica lost its state and has not recovered yet: it counts as
     /// not having answered.
     Recovering,
+    /// The replica promised a growth of the key to the set `to`, and refuses
+    /// ordinary prepares and stores until the growth completes.
+    Moving {
+        /// The set the key moves to, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// The answer to [`Request::Freeze`] from a replica that sealed a growth
+    /// of the request's set: its record of the seal.
+    Sealed {
+        /// The ballot the seal was stored under.
+        ballot: Tag,
+        /// The set the key moved to, sorted.
+        to: Vec<WorkerId>,
+        /// The value sealed, its tag and lineage.
+        tag: Tag,
+        /// The value sealed.
+        value: Option<V>,
+        /// The value's lineage.
+        lineage: Vec<Tag>,
+    },
+    /// The replica was added to the key's set by a growth whose install it
+    /// has not received: it holds nothing yet. An operation installs on it
+    /// once it heard a read quorum.
+    Awaiting,
 }
 
 /// A replica's reply. Provisional: the wire format is defined by the
@@ -306,6 +440,11 @@ pub struct Reply<V> {
     /// The recoveries the replica recorded: for each replica that recovered
     /// from it, the latest incarnation it recovered in.
     pub recovered: Vec<(WorkerId, Incarnation)>,
+    /// The set the replica's set grew from, if the replica sealed that
+    /// growth; empty otherwise. An operation that cannot reach a quorum of
+    /// a set because replicas missed its install goes there to complete the
+    /// growth.
+    pub sealed_from: Vec<WorkerId>,
     /// The answer.
     pub answer: Answer<V>,
 }
@@ -334,6 +473,37 @@ pub struct RegisterDurable<V> {
     /// The recoveries recorded, sorted by worker: the latest incarnation
     /// each replica recovered in.
     pub recovered: Vec<(WorkerId, Incarnation)>,
+    /// The set a growth whose ballot is `promised` moves the key to, if the
+    /// promise is a growth's: the replica refuses ordinary prepares and
+    /// stores meanwhile. Empty otherwise.
+    pub moving: Vec<WorkerId>,
+    /// The record of the last growth this replica sealed, if any.
+    pub sealed: Option<Seal<V>>,
+    /// The replica holds nothing yet, though a growth added it to the key's
+    /// set: it was catching up when the install came. It answers only an
+    /// install, which ends this, and a recovery; every other request gets
+    /// [`Answer::Awaiting`].
+    pub awaiting: bool,
+}
+
+/// A replica's record of a growth it sealed: what a later growth of the old
+/// set adopts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Seal<V> {
+    /// The set the key moved from, sorted.
+    pub from: Vec<WorkerId>,
+    /// The ballot the seal was stored under.
+    pub ballot: Tag,
+    /// The largest ballot of a growth of `from` promised since.
+    pub promised: Tag,
+    /// The set the key moved to, sorted.
+    pub to: Vec<WorkerId>,
+    /// The tag of the value sealed.
+    pub tag: Tag,
+    /// The value sealed.
+    pub value: Option<V>,
+    /// The value's lineage.
+    pub lineage: Vec<Tag>,
 }
 
 impl<V> Default for RegisterDurable<V> {
@@ -347,8 +517,16 @@ impl<V> Default for RegisterDurable<V> {
             adopted: false,
             set: Vec::new(),
             recovered: Vec::new(),
+            moving: Vec::new(),
+            sealed: None,
+            awaiting: false,
         }
     }
+}
+
+/// Whether sorted `a` is a strict subset of sorted `b`.
+pub fn is_strict_subset(a: &[WorkerId], b: &[WorkerId]) -> bool {
+    a.len() < b.len() && a.iter().all(|w| b.binary_search(w).is_ok())
 }
 
 impl<V: Clone> RegisterDurable<V> {
@@ -360,8 +538,9 @@ impl<V: Clone> RegisterDurable<V> {
         }
     }
 
-    /// Takes the value with the larger tag, the larger promise and epoch,
-    /// every recovery recorded, and `other`'s pin if this one has none.
+    /// Takes the value with the larger tag, the larger promise (with the
+    /// growth it belongs to) and epoch, every recovery recorded, and
+    /// `other`'s pin if this one has none.
     pub fn join(&mut self, other: &RegisterDurable<V>) {
         if other.tag > self.tag {
             self.tag = other.tag;
@@ -369,7 +548,10 @@ impl<V: Clone> RegisterDurable<V> {
             self.lineage = other.lineage.clone();
             self.adopted = other.adopted;
         }
-        self.promised = self.promised.max(other.promised);
+        if other.promised > self.promised {
+            self.promised = other.promised;
+            self.moving = other.moving.clone();
+        }
         self.epoch = self.epoch.max(other.epoch);
         for &(w, i) in &other.recovered {
             self.record(w, i);
@@ -421,6 +603,20 @@ impl<V: Clone> RegisterReplica<V> {
             incarnation,
             durable: RegisterDurable::default(),
             recovering: true,
+        }
+    }
+
+    /// A replica of a worker that learned, as it caught up, that a growth
+    /// added it to the key's set, and that holds nothing: it awaits an
+    /// install.
+    pub fn awaiting(incarnation: Incarnation) -> Self {
+        Self {
+            incarnation,
+            durable: RegisterDurable {
+                awaiting: true,
+                ..RegisterDurable::default()
+            },
+            recovering: false,
         }
     }
 
@@ -481,10 +677,15 @@ impl<V: Clone> RegisterReplica<V> {
     pub fn handle(&mut self, from: WorkerId, set: &[WorkerId], request: Request<V>) -> Reply<V> {
         let id = request.id();
         let answer = self.answer(from, set, request);
+        let sealed_from = match &self.durable.sealed {
+            Some(seal) if seal.to == self.durable.set => seal.from.clone(),
+            _ => Vec::new(),
+        };
         Reply {
             id,
             incarnation: self.incarnation,
             recovered: self.durable.recovered.clone(),
+            sealed_from,
             answer,
         }
     }
@@ -494,12 +695,16 @@ impl<V: Clone> RegisterReplica<V> {
             return Answer::Recovering;
         }
         let d = &mut self.durable;
-        if !set.is_empty() {
-            if d.set.is_empty() {
-                d.set = set.to_vec();
-            } else if d.set != set {
-                return Answer::Pinned { set: d.set.clone() };
-            }
+        if let Request::Install {
+            epoch,
+            tag,
+            value,
+            lineage,
+            adopted,
+            ..
+        } = request
+        {
+            return install(d, set, epoch, tag, value, lineage, adopted);
         }
         let query = |d: &RegisterDurable<V>| Answer::Query {
             tag: d.tag,
@@ -507,7 +712,74 @@ impl<V: Clone> RegisterReplica<V> {
             lineage: d.lineage.clone(),
             adopted: d.adopted,
             promised: d.promised,
+            moving: d.moving.clone(),
         };
+        // A replica that awaits an install, or that is pinned to a set the
+        // request's grew from and missed the install, holds no state of
+        // the request's set but its own: a recovery reads that.
+        if let Request::Recover { id } = &request
+            && (d.awaiting || is_strict_subset(&d.set, set))
+        {
+            d.record(from, id.incarnation);
+            return query(d);
+        }
+        if d.awaiting {
+            return Answer::Awaiting;
+        }
+        if !set.is_empty() && !d.set.is_empty() && d.set != set {
+            // A replica that sealed a growth of the request's set answers a
+            // growth of it from its record.
+            if let Some(seal) = d.sealed.as_mut().filter(|s| s.from == set) {
+                match request {
+                    Request::Freeze { ballot, .. } => {
+                        if ballot > seal.ballot && ballot >= seal.promised {
+                            seal.promised = ballot;
+                            return Answer::Sealed {
+                                ballot: seal.ballot,
+                                to: seal.to.clone(),
+                                tag: seal.tag,
+                                value: seal.value.clone(),
+                                lineage: seal.lineage.clone(),
+                            };
+                        }
+                        return Answer::Rejected {
+                            above: seal.promised.max(seal.ballot),
+                        };
+                    }
+                    Request::Seal {
+                        ballot,
+                        to,
+                        tag,
+                        value,
+                        lineage,
+                        ..
+                    } => {
+                        if ballot < seal.promised || ballot < seal.ballot {
+                            return Answer::Rejected {
+                                above: seal.promised.max(seal.ballot),
+                            };
+                        }
+                        if seal.to == to && seal.tag == tag {
+                            // The same move, completed by a later growth:
+                            // the state that the new set made since stays.
+                            seal.ballot = ballot;
+                            seal.promised = seal.promised.max(ballot);
+                            return Answer::Stored;
+                        }
+                        // Another move, chosen because this one reached no
+                        // write quorum: its new set never answered a quorum.
+                        let from = seal.from.clone();
+                        seal_into(d, from, ballot, to, tag, value, lineage);
+                        return Answer::Stored;
+                    }
+                    _ => {}
+                }
+            }
+            return Answer::Pinned { set: d.set.clone() };
+        }
+        if !set.is_empty() && d.set.is_empty() {
+            d.set = set.to_vec();
+        }
         let epoch = match &request {
             Request::Recover { id } => {
                 d.record(from, id.incarnation);
@@ -515,14 +787,24 @@ impl<V: Clone> RegisterReplica<V> {
             }
             Request::Query { epoch, .. }
             | Request::Prepare { epoch, .. }
-            | Request::Store { epoch, .. } => *epoch,
+            | Request::Store { epoch, .. }
+            | Request::Freeze { epoch, .. }
+            | Request::Seal { epoch, .. }
+            | Request::Install { epoch, .. } => *epoch,
         };
         if epoch < d.epoch {
             return Answer::Fenced { epoch: d.epoch };
         }
         d.epoch = epoch;
         match request {
-            Request::Recover { .. } | Request::Query { .. } => query(d),
+            Request::Recover { .. } | Request::Query { .. } | Request::Install { .. } => query(d),
+            // A replica frozen for a growth lets no ordinary operation
+            // change anything: none can complete on the old set.
+            Request::Prepare { .. } | Request::Store { .. } if !d.moving.is_empty() => {
+                Answer::Moving {
+                    to: d.moving.clone(),
+                }
+            }
             // An equal ballot is the same operation's (a tag names one
             // operation): a resent or duplicated prepare is promised again.
             Request::Prepare { ballot, .. } if ballot > d.tag && ballot >= d.promised => {
@@ -564,8 +846,93 @@ impl<V: Clone> RegisterReplica<V> {
                 }
                 Answer::Stored
             }
+            // A growth's promise is a prepare's, and also freezes.
+            Request::Freeze { ballot, to, .. } if ballot > d.tag && ballot >= d.promised => {
+                d.promised = ballot;
+                d.moving = to;
+                Answer::Promise {
+                    tag: d.tag,
+                    value: d.value.clone(),
+                    lineage: d.lineage.clone(),
+                    adopted: d.adopted,
+                }
+            }
+            Request::Freeze { .. } => Answer::Rejected {
+                above: d.promised.max(d.tag),
+            },
+            Request::Seal {
+                ballot,
+                to,
+                tag,
+                value,
+                lineage,
+                ..
+            } if ballot >= d.promised => {
+                let from = d.set.clone();
+                seal_into(d, from, ballot, to, tag, value, lineage);
+                Answer::Stored
+            }
+            Request::Seal { .. } => Answer::Rejected { above: d.promised },
         }
     }
+}
+
+/// Seals a growth from `from` to `to` on `d`: the replica holds the value
+/// sealed, is pinned to `to`, and keeps the record.
+fn seal_into<V: Clone>(
+    d: &mut RegisterDurable<V>,
+    from: Vec<WorkerId>,
+    ballot: Tag,
+    to: Vec<WorkerId>,
+    tag: Tag,
+    value: Option<V>,
+    lineage: Vec<Tag>,
+) {
+    d.promised = d.promised.max(ballot);
+    d.tag = tag;
+    d.value = value.clone();
+    d.lineage = lineage.clone();
+    d.adopted = false;
+    d.set = to.clone();
+    d.moving.clear();
+    d.sealed = Some(Seal {
+        from,
+        ballot,
+        promised: ballot,
+        to,
+        tag,
+        value,
+        lineage,
+    });
+}
+
+/// Handles an install for the set `set`. A replica pinned to `set`, or to
+/// a set it grew into, keeps what it holds; one pinned to a smaller set, or
+/// to none, holds the value and is pinned to `set` from now on.
+fn install<V: Clone>(
+    d: &mut RegisterDurable<V>,
+    set: &[WorkerId],
+    epoch: u64,
+    tag: Tag,
+    value: Option<V>,
+    lineage: Vec<Tag>,
+    adopted: bool,
+) -> Answer<V> {
+    d.epoch = d.epoch.max(epoch);
+    if set.is_empty() || d.set == set || is_strict_subset(set, &d.set) {
+        return Answer::Stored;
+    }
+    if !d.set.is_empty() && !is_strict_subset(&d.set, set) {
+        return Answer::Pinned { set: d.set.clone() };
+    }
+    d.set = set.to_vec();
+    d.tag = tag;
+    d.value = value;
+    d.lineage = lineage;
+    d.adopted = adopted;
+    d.moving.clear();
+    d.awaiting = false;
+    Answer::Stored
 }
 
 /// A register's replica set and quorum sizes.
@@ -657,10 +1024,24 @@ pub enum Outcome<V> {
     /// since; it cannot tell whether one of them built on its value. It may
     /// or may not have taken effect.
     Conflict,
-    /// The key's replicas are pinned to another set: run the operation
-    /// again on it. Nothing was stored.
+    /// So many replicas named another set for the key that the rest cannot
+    /// form a quorum: run the operation again on that set
+    /// ([`Operation::retarget`]). A set larger than the operation's, that a
+    /// sealed replica named, is preferred.
     Pinned {
         /// The pinned replica set, sorted.
+        set: Vec<WorkerId>,
+    },
+    /// So many replicas are frozen for a growth of the key to `to` that the
+    /// rest cannot form a quorum: complete the growth ([`Operation::grow`])
+    /// and run the operation again on the set it ends with.
+    Moving {
+        /// The set the growth moves the key to, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// A growth completed: the key's set is now `set`.
+    Grown {
+        /// The key's new set, sorted.
         set: Vec<WorkerId>,
     },
 }
@@ -670,7 +1051,14 @@ pub enum Outcome<V> {
 enum Kind<V> {
     Read,
     Write(V),
-    Cas { expected: Option<V>, new: V },
+    Cas {
+        expected: Option<V>,
+        new: V,
+    },
+    /// Moves the key to the set `to`, a superset of the operation's.
+    Grow {
+        to: Vec<WorkerId>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -680,6 +1068,8 @@ enum Phase {
     Store,
     /// Waits for a higher-ranked proposer's round, querying.
     Wait,
+    /// A growth installs the sealed value on the new set.
+    Install,
     Done,
 }
 
@@ -692,6 +1082,8 @@ struct Seen<V> {
     lineage: Vec<Tag>,
     adopted: bool,
     promised: Tag,
+    /// A seal record: its ballot and new set.
+    sealed: Option<(Tag, Vec<WorkerId>)>,
 }
 
 impl<V> Seen<V> {
@@ -703,8 +1095,20 @@ impl<V> Seen<V> {
             lineage: Vec::new(),
             adopted: false,
             promised: Tag::default(),
+            sealed: None,
         }
     }
+}
+
+/// Why a replica did not take part in the current phase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// It is pinned to this set.
+    Pinned(Vec<WorkerId>),
+    /// It is frozen for a growth to this set.
+    Moving(Vec<WorkerId>),
+    /// It awaits the install of the set.
+    Awaiting,
 }
 
 /// The recoveries an operation has learned of, and the answers of the
@@ -813,6 +1217,20 @@ pub struct Operation<V> {
     ranking: Vec<WorkerId>,
     waiting: Option<Waiting>,
     outcome: Option<Outcome<V>>,
+    /// The replicas that refused the current phase, and why.
+    refused: BTreeMap<WorkerId, Refusal>,
+    /// Replicas of the operation's set that are pinned to a smaller set:
+    /// they missed a growth's install, and get one once a read quorum
+    /// answered.
+    lagging: BTreeSet<WorkerId>,
+    /// A growth's old set, once it installs on the new one.
+    from: Vec<WorkerId>,
+    /// The set the operation's set grew from, as a replica that sealed
+    /// that growth reported.
+    grown_from: Vec<WorkerId>,
+    /// The set a growth seals: its own target, or the one of a record it
+    /// adopted.
+    seal_to: Vec<WorkerId>,
 }
 
 impl<V: Clone + PartialEq> Operation<V> {
@@ -823,7 +1241,7 @@ impl<V: Clone + PartialEq> Operation<V> {
         op: u64,
         kind: Kind<V>,
     ) -> (Self, Outgoing<V>) {
-        let cas = matches!(kind, Kind::Cas { .. });
+        let cas = matches!(kind, Kind::Cas { .. } | Kind::Grow { .. });
         let (client, incarnation) = client;
         let mut this = Self {
             client,
@@ -850,6 +1268,11 @@ impl<V: Clone + PartialEq> Operation<V> {
             ranking: Vec::new(),
             waiting: None,
             outcome: None,
+            refused: BTreeMap::new(),
+            lagging: BTreeSet::new(),
+            from: Vec::new(),
+            grown_from: Vec::new(),
+            seal_to: Vec::new(),
         };
         let out = if cas { this.prepare() } else { this.resend() };
         (this, out)
@@ -902,6 +1325,54 @@ impl<V: Clone + PartialEq> Operation<V> {
         Self::start(client, config, epoch, op, Kind::Write(value))
     }
 
+    /// Starts a growth by `client` (its worker id and incarnation), as its
+    /// operation number `op`, at `epoch`: moves the key from the set of
+    /// `config`, which its replicas are pinned to, to `to`, a superset of
+    /// it. Returns the operation and the requests to send; it ends in
+    /// [`Outcome::Grown`] with the new set, which is `to` unless it adopted
+    /// a growth already sealed. See [`read`](Self::read) for the
+    /// incarnation and `op`.
+    pub fn grow(
+        client: (WorkerId, u64),
+        config: Config,
+        epoch: u64,
+        op: u64,
+        to: Vec<WorkerId>,
+    ) -> (Self, Outgoing<V>) {
+        let mut to = to;
+        to.sort_unstable();
+        to.dedup();
+        Self::start(client, config, epoch, op, Kind::Grow { to })
+    }
+
+    /// Runs an operation that ended in [`Outcome::Pinned`] or
+    /// [`Outcome::Moving`] again, on `config`, at `epoch` or the
+    /// operation's own if larger. What it stored before is kept in mind: if
+    /// it stored anything, or is a compare-and-set, it goes on as a round of
+    /// Paxos that tells from the value found whether its stores took
+    /// effect. Does nothing to an operation that ended otherwise.
+    pub fn retarget(&mut self, config: Config, epoch: u64) -> Outgoing<V> {
+        if !matches!(
+            self.outcome,
+            Some(Outcome::Pinned { .. } | Outcome::Moving { .. })
+        ) {
+            return Vec::new();
+        }
+        self.config = config;
+        self.epoch = self.epoch.max(epoch);
+        self.outcome = None;
+        self.lagging.clear();
+        self.grown_from.clear();
+        self.answers.current.clear();
+        if self.mine.is_empty() && matches!(self.kind, Kind::Read | Kind::Write(_)) {
+            self.waiting = None;
+            self.id.attempt += 1;
+            self.enter(Phase::Query)
+        } else {
+            self.prepare()
+        }
+    }
+
     /// Ranks proposers for this key, highest first: an operation rejected
     /// for the ballot of a proposer ranked above it waits for that round
     /// rather than bidding again. Proposers left out rank below every one
@@ -944,23 +1415,51 @@ impl<V: Clone + PartialEq> Operation<V> {
                 id: self.id,
                 epoch: self.epoch,
             },
-            Phase::Prepare => Request::Prepare {
-                id: self.id,
-                epoch: self.epoch,
-                ballot: self.ballot,
+            Phase::Prepare => match &self.kind {
+                Kind::Grow { to } => Request::Freeze {
+                    id: self.id,
+                    epoch: self.epoch,
+                    ballot: self.ballot,
+                    to: to.clone(),
+                },
+                _ => Request::Prepare {
+                    id: self.id,
+                    epoch: self.epoch,
+                    ballot: self.ballot,
+                },
             },
-            Phase::Store => Request::Store {
+            Phase::Store => match &self.kind {
+                Kind::Grow { .. } => Request::Seal {
+                    id: self.id,
+                    epoch: self.epoch,
+                    ballot: self.ballot,
+                    to: self.seal_to.clone(),
+                    tag: self.store.0,
+                    value: self.store.1.clone(),
+                    lineage: self.store.2.clone(),
+                },
+                _ => Request::Store {
+                    id: self.id,
+                    epoch: self.epoch,
+                    tag: self.store.0,
+                    value: self.store.1.clone(),
+                    lineage: self.store.2.clone(),
+                },
+            },
+            Phase::Install => Request::Install {
                 id: self.id,
                 epoch: self.epoch,
+                from: self.from.clone(),
                 tag: self.store.0,
                 value: self.store.1.clone(),
                 lineage: self.store.2.clone(),
+                adopted: false,
             },
         };
         self.config
             .replicas
             .iter()
-            .filter(|r| !self.answers.current.contains_key(r))
+            .filter(|r| !self.answers.current.contains_key(r) && !self.refused.contains_key(r))
             .map(|&r| (r, request.clone()))
             .collect()
     }
@@ -987,7 +1486,137 @@ impl<V: Clone + PartialEq> Operation<V> {
     fn enter(&mut self, phase: Phase) -> Outgoing<V> {
         self.phase = phase;
         self.answers.current.clear();
+        self.refused.clear();
         self.resend()
+    }
+
+    /// Replica `from` refused the current phase. Ends the operation once the
+    /// replicas that have not refused cannot form the phase's quorum.
+    fn refuse(&mut self, from: WorkerId, refusal: Refusal) -> Outgoing<V> {
+        if matches!(refusal, Refusal::Awaiting) {
+            self.lagging.insert(from);
+        }
+        if let Refusal::Pinned(set) = &refusal {
+            if set.is_empty() || *set == self.config.replicas {
+                return Vec::new();
+            }
+            if is_strict_subset(set, &self.config.replicas) {
+                self.lagging.insert(from);
+            }
+            // A growth that waits for another one's round learns that a
+            // replica sealed: it goes on, and its freeze finds the record.
+            if self.phase == Phase::Wait
+                && matches!(self.kind, Kind::Grow { .. })
+                && is_strict_subset(&self.config.replicas, set)
+            {
+                return self.prepare();
+            }
+        }
+        self.refused.insert(from, refusal);
+        self.blocked()
+    }
+
+    /// Ends the operation once the replicas that have not refused cannot
+    /// form the current phase's quorum, and names the set to go to: a set
+    /// that a sealed replica moved to; else the set of a growth under way;
+    /// else, if only replicas that missed an install refused, the set this
+    /// one grew from, where a growth completes the install (as soon as a
+    /// replica that sealed reported it, or else once every replica
+    /// answered, the largest set they named); else any set named.
+    fn blocked(&mut self) -> Outgoing<V> {
+        let quorum = match self.phase {
+            Phase::Store | Phase::Install => self.config.quorum.write(),
+            Phase::Done => return Vec::new(),
+            _ => self.config.quorum.read(),
+        };
+        let n = self.config.replicas.len();
+        if n - self.refused.len() >= quorum {
+            return Vec::new();
+        }
+        let mine = &self.config.replicas;
+        let forward = self.refused.values().find_map(|r| match r {
+            Refusal::Pinned(set) if is_strict_subset(mine, set) => Some(set.clone()),
+            _ => None,
+        });
+        let moving = self.refused.values().find_map(|r| match r {
+            Refusal::Moving(to) => Some(to.clone()),
+            _ => None,
+        });
+        let lagging = self.refused.values().all(|r| match r {
+            Refusal::Pinned(set) => is_strict_subset(set, mine),
+            Refusal::Awaiting => true,
+            Refusal::Moving(_) => false,
+        });
+        let outcome = if let Some(set) = forward {
+            Outcome::Pinned { set }
+        } else if let Some(to) = moving {
+            Outcome::Moving { to }
+        } else if lagging {
+            if !self.grown_from.is_empty() {
+                Outcome::Pinned {
+                    set: self.grown_from.clone(),
+                }
+            } else if self.refused.len() + self.answers.current.len() < n {
+                return Vec::new();
+            } else {
+                let largest = self.refused.values().filter_map(|r| match r {
+                    Refusal::Pinned(set) => Some(set.clone()),
+                    _ => None,
+                });
+                // Replicas that await an install name no set: the operation
+                // waits for one that names where the growth came from.
+                match largest.max_by_key(Vec::len) {
+                    Some(set) => Outcome::Pinned { set },
+                    None => return Vec::new(),
+                }
+            }
+        } else {
+            let any = self.refused.values().find_map(|r| match r {
+                Refusal::Pinned(set) => Some(set.clone()),
+                _ => None,
+            });
+            match any {
+                Some(set) => Outcome::Pinned { set },
+                None => return Vec::new(),
+            }
+        };
+        self.outcome = Some(outcome);
+        self.phase = Phase::Done;
+        Vec::new()
+    }
+
+    /// Installs, on the replicas of the set that still name a smaller one,
+    /// the value with the largest tag that a read quorum reported. Only an
+    /// operation that heard a read quorum of its set sends these: the set
+    /// is then the key's, and its replicas hold that value or a newer one.
+    fn repairs(&mut self) -> Outgoing<V> {
+        if matches!(self.kind, Kind::Grow { .. }) {
+            return Vec::new();
+        }
+        let (tag, value, lineage) = self.answers.found();
+        // An attempt no phase reaches: a reply to the install never counts
+        // as an answer to a phase.
+        let id = RequestId {
+            attempt: REPAIR,
+            ..self.id
+        };
+        std::mem::take(&mut self.lagging)
+            .into_iter()
+            .map(|r| {
+                (
+                    r,
+                    Request::Install {
+                        id,
+                        epoch: self.epoch,
+                        from: self.config.replicas.clone(),
+                        tag,
+                        value: value.clone(),
+                        lineage: lineage.clone(),
+                        adopted: true,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// A tag larger than every tag and promise seen, at the current epoch
@@ -1071,15 +1700,30 @@ impl<V: Clone + PartialEq> Operation<V> {
         }
         let quorum = self.config.quorum;
         let incarnation = reply.incarnation;
-        match (self.phase, reply.answer) {
+        if !reply.sealed_from.is_empty()
+            && is_strict_subset(&reply.sealed_from, &self.config.replicas)
+        {
+            self.grown_from = reply.sealed_from.clone();
+        }
+        let mut out = self.answer_reply(from, incarnation, reply.answer, quorum);
+        if out.is_empty() && self.outcome.is_none() {
+            out = self.blocked();
+        }
+        out
+    }
+
+    fn answer_reply(
+        &mut self,
+        from: WorkerId,
+        incarnation: Incarnation,
+        answer: Answer<V>,
+        quorum: Quorum,
+    ) -> Outgoing<V> {
+        match (self.phase, answer) {
             (_, Answer::Recovering) => Vec::new(),
-            (_, Answer::Pinned { set }) => {
-                if set != self.config.replicas && !set.is_empty() {
-                    self.phase = Phase::Done;
-                    self.outcome = Some(Outcome::Pinned { set });
-                }
-                Vec::new()
-            }
+            (_, Answer::Pinned { set }) => self.refuse(from, Refusal::Pinned(set)),
+            (_, Answer::Moving { to }) => self.refuse(from, Refusal::Moving(to)),
+            (_, Answer::Awaiting) => self.refuse(from, Refusal::Awaiting),
             (_, Answer::Fenced { epoch }) => {
                 if epoch <= self.epoch {
                     return Vec::new();
@@ -1087,7 +1731,8 @@ impl<V: Clone + PartialEq> Operation<V> {
                 // Repeat the current phase in the newer epoch. A query or a
                 // prepare starts over. A store keeps its tag: some replicas
                 // may already hold the value, and storing it again under a
-                // new tag could make it reappear after a newer write.
+                // new tag could make it reappear after a newer write. An
+                // install is never fenced.
                 self.epoch = epoch;
                 match self.phase {
                     Phase::Prepare => self.prepare(),
@@ -1106,6 +1751,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised,
+                    ..
                 },
             ) => {
                 self.above = self.above.max(tag).max(promised);
@@ -1116,6 +1762,7 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised,
+                    sealed: None,
                 };
                 self.answers.current.insert(from, seen);
                 if self.answers.current.len() < quorum.read() {
@@ -1144,6 +1791,33 @@ impl<V: Clone + PartialEq> Operation<V> {
                     lineage,
                     adopted,
                     promised: Tag::default(),
+                    sealed: None,
+                };
+                self.answers.current.insert(from, seen);
+                if self.answers.current.len() < quorum.read() {
+                    return Vec::new();
+                }
+                self.decide()
+            }
+            (
+                Phase::Prepare,
+                Answer::Sealed {
+                    ballot,
+                    to,
+                    tag,
+                    value,
+                    lineage,
+                },
+            ) if matches!(self.kind, Kind::Grow { .. }) => {
+                self.above = self.above.max(tag).max(ballot);
+                let seen = Seen {
+                    incarnation,
+                    tag,
+                    value,
+                    lineage,
+                    adopted: false,
+                    promised: Tag::default(),
+                    sealed: Some((ballot, to)),
                 };
                 self.answers.current.insert(from, seen);
                 if self.answers.current.len() < quorum.read() {
@@ -1153,7 +1827,25 @@ impl<V: Clone + PartialEq> Operation<V> {
             }
             (Phase::Store, Answer::Stored) => {
                 self.answers.current.insert(from, Seen::stored(incarnation));
-                if self.answers.current.len() >= quorum.write() {
+                if self.answers.current.len() < quorum.write() {
+                    return Vec::new();
+                }
+                if matches!(self.kind, Kind::Grow { .. }) {
+                    // A write quorum of the old set is sealed: nothing
+                    // completes on it any more. Install on the new set.
+                    let Ok(to) = Config::majority(self.seal_to.iter().copied()) else {
+                        return Vec::new();
+                    };
+                    self.from = std::mem::replace(&mut self.config, to).replicas;
+                    self.id.attempt += 1;
+                    return self.enter(Phase::Install);
+                }
+                self.finish();
+                Vec::new()
+            }
+            (Phase::Install, Answer::Stored) => {
+                self.answers.current.insert(from, Seen::stored(incarnation));
+                if self.answers.current.len() >= self.config.quorum.write() {
                     self.finish();
                 }
                 Vec::new()
@@ -1164,6 +1856,12 @@ impl<V: Clone + PartialEq> Operation<V> {
 
     /// A read quorum answered the query phase.
     fn queried(&mut self) -> Outgoing<V> {
+        let mut out = self.repairs();
+        out.extend(self.queried_quorum());
+        out
+    }
+
+    fn queried_quorum(&mut self) -> Outgoing<V> {
         self.found = self.answers.found();
         let (tag, value, lineage) = self.found.clone();
         match self.kind.clone() {
@@ -1220,7 +1918,31 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// Decides what to store under the ballot, once a read quorum promised
     /// it, from the value with the largest tag among the promises.
     fn decide(&mut self) -> Outgoing<V> {
+        let mut out = self.repairs();
+        out.extend(self.decide_quorum());
+        out
+    }
+
+    fn decide_quorum(&mut self) -> Outgoing<V> {
         self.found = self.answers.found();
+        if let Kind::Grow { to } = &self.kind {
+            // A seal record in the quorum is completed as it is: the one
+            // with the largest ballot, as Paxos adopts a value accepted.
+            let record = self
+                .answers
+                .current
+                .values()
+                .filter_map(|s| s.sealed.as_ref().map(|(b, to)| (*b, to, s)))
+                .max_by_key(|(b, _, _)| *b);
+            if let Some((_, to, s)) = record {
+                self.seal_to = to.clone();
+                self.store = (s.tag, s.value.clone(), s.lineage.clone());
+            } else {
+                self.seal_to = to.clone();
+                self.store = self.found.clone();
+            }
+            return self.enter(Phase::Store);
+        }
         let (found, value, lineage) = self.found.clone();
         let chosen = self.answers.held(found) >= self.config.quorum.write();
         // Each round decides afresh: a round that stored only on a minority
@@ -1344,6 +2066,9 @@ impl<V: Clone + PartialEq> Operation<V> {
             (Kind::Read, _) => Outcome::Read { tag, value },
             (Kind::Cas { .. }, None) if self.swaps => Outcome::Swapped { tag: self.store.0 },
             (Kind::Cas { .. }, None) => Outcome::Mismatch { tag, value },
+            (Kind::Grow { .. }, _) => Outcome::Grown {
+                set: self.config.replicas.clone(),
+            },
         });
     }
 }
@@ -1444,6 +2169,15 @@ impl RegisterClient {
         self.ranked(Operation::write(client, config, self.epoch, op, value))
     }
 
+    /// Starts a growth of the key's set, this client's, to `to`
+    /// ([`Operation::grow`]).
+    pub fn grow<V: Clone + PartialEq>(&mut self, to: Vec<WorkerId>) -> (Operation<V>, Outgoing<V>) {
+        let op = self.op();
+        let client = (self.id, self.incarnation);
+        let config = self.config.clone();
+        self.ranked(Operation::grow(client, config, self.epoch, op, to))
+    }
+
     /// Starts the recovery of this worker's replica, which lost its state.
     pub fn recover<V: Clone>(&mut self) -> (Recovery<V>, Outgoing<V>) {
         let op = self.op();
@@ -1540,6 +2274,7 @@ impl<V: Clone> Recovery<V> {
                 lineage,
                 adopted,
                 promised,
+                moving,
             } => {
                 self.answered.insert(from, reply.incarnation);
                 self.found.join(&RegisterDurable {
@@ -1551,6 +2286,9 @@ impl<V: Clone> Recovery<V> {
                     adopted,
                     set: Vec::new(),
                     recovered: reply.recovered,
+                    moving,
+                    sealed: None,
+                    awaiting: false,
                 });
             }
             Answer::Pinned { set } => self.pinned = Some(set),

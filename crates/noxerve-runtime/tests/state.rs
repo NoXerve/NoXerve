@@ -206,3 +206,50 @@ async fn until_three(w: &Worker) {
     }
     panic!("the group did not form");
 }
+
+/// A key that one worker used alone is pinned to that worker. Two workers
+/// that join afterwards learn the pin before they answer, so an operation
+/// that places the key over all three grows the set from the one worker
+/// first, and never completes on the two joiners alone: every read sees
+/// the write that completed before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_used_alone_stays_linearizable_as_workers_join() {
+    let start = |join: Option<String>| {
+        let mut b = Worker::builder("org.example.pin").admit_any().register("r");
+        if let Some(j) = join {
+            b = b.join(j);
+        }
+        b.start()
+    };
+    for round in 0..5 {
+        let a = start(None).await.unwrap();
+        a.view_complete().await;
+        let ra = a.register("r").unwrap();
+        assert!(ra.get(b"k").await.unwrap().is_none());
+        let at = a.addrs()[0].clone();
+        let b = start(Some(at.clone())).await.unwrap();
+        let c = start(Some(at)).await.unwrap();
+        for w in [&a, &b, &c] {
+            w.view_complete().await;
+            until_three(w).await;
+        }
+        let rb = b.register("r").unwrap();
+        assert!(matches!(
+            rb.compare_and_set(b"k", None, Some(&Value::Int(round)), vec![])
+                .await
+                .unwrap(),
+            Swap::Done
+        ));
+        for (w, r) in [("a", &ra), ("c", &c.register("r").unwrap())] {
+            let got = r.get(b"k").await.unwrap().map(|r| r.value);
+            assert_eq!(
+                got,
+                Some(Value::Int(round)),
+                "round {round}: {w} missed the write"
+            );
+        }
+        c.shutdown().await;
+        b.shutdown().await;
+        a.shutdown().await;
+    }
+}

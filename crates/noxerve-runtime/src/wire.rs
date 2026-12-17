@@ -488,8 +488,8 @@ pub enum StateMessage {
         /// The reply.
         reply: EpochReply,
     },
-    /// `register`: from a worker that lost its state, "which keys of this
-    /// object do you keep with me in their replica set?"
+    /// `register`: from a worker that joins without state, or lost it,
+    /// "which keys of this object are pinned, and to which sets?"
     RegisterKeys {
         /// Matches the answer.
         id: u64,
@@ -498,18 +498,25 @@ pub enum StateMessage {
     RegisterKeysAnswer {
         /// The request's id.
         id: u64,
-        /// The keys whose pinned replica set holds the asker.
-        keys: Vec<ByteKey>,
-        /// Whether the answerer knows every such key: false while it lost
-        /// its state itself and has not caught up.
+        /// Every key of the object the answerer holds a pin for, with the
+        /// set.
+        pins: Vec<KeyPin>,
+        /// Whether the answerer knows every pin: false while it has not
+        /// caught up itself.
         complete: bool,
     },
 }
 
-/// A key, as a CBOR byte string.
+/// A register key and the replica set it is pinned to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ByteKey(#[serde(with = "plain_bytes")] pub Vec<u8>);
+#[serde(rename_all = "kebab-case")]
+pub struct KeyPin {
+    /// The key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The set, sorted.
+    pub set: Vec<WorkerId>,
+}
 
 /// An epoch: its number, the worker that made it and that worker's
 /// incarnation (protocol.md, section 7.8).
@@ -715,6 +722,59 @@ pub enum RegisterRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lineage: Vec<RegisterTag>,
     },
+    /// "Promise `ballot` for moving the key to `to`, and tell me what you
+    /// hold": the first phase of a growth, sent for the old set.
+    Freeze {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The growth's ballot.
+        ballot: RegisterTag,
+        /// The set the key moves to, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// "Hold this value and move to `to`": the second phase of a growth,
+    /// sent for the old set.
+    Seal {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The growth's ballot.
+        ballot: RegisterTag,
+        /// The new set, sorted.
+        to: Vec<WorkerId>,
+        /// The value's tag, as it was stored.
+        tag: RegisterTag,
+        /// The value; `None` for a register never written.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+    },
+    /// "The key's set is the one this request is sent for: hold this value
+    /// in it."
+    Install {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The set the key moved from, sorted.
+        from: Vec<WorkerId>,
+        /// The value's tag.
+        tag: RegisterTag,
+        /// The value; `None` for a register never written.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+        /// The value was read from a quorum rather than sealed.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
+    },
 }
 
 /// What a register replica answers.
@@ -737,6 +797,10 @@ pub enum RegisterAnswer {
         /// The largest ballot it promised; absent means none.
         #[serde(default, skip_serializing_if = "is_zero_tag")]
         promised: RegisterTag,
+        /// The set a growth it promised moves the key to; absent if the
+        /// promise is not a growth's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        moving: Vec<WorkerId>,
     },
     /// The replica promised the ballot; the tag and value it holds.
     Promise {
@@ -773,6 +837,30 @@ pub enum RegisterAnswer {
     },
     /// It lost its state and has not recovered yet.
     Recovering {},
+    /// It promised a growth of the key to `to`, and refuses prepares and
+    /// stores until the growth completes.
+    Moving {
+        /// The set, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// It sealed a growth of the set the freeze names: its record.
+    Sealed {
+        /// The ballot the seal was stored under.
+        ballot: RegisterTag,
+        /// The set the key moved to, sorted.
+        to: Vec<WorkerId>,
+        /// The value's tag.
+        tag: RegisterTag,
+        /// The value sealed.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+    },
+    /// A growth added it to the key's set while it caught up, and it has
+    /// not had the install: it holds nothing yet.
+    Awaiting {},
 }
 
 /// A register replica's reply to a [`RegisterRequest`].
@@ -786,6 +874,9 @@ pub struct RegisterReply {
     /// The recoveries it recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered: Vec<Recovered>,
+    /// The set the replica's set grew from, if it sealed that growth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed_from: Vec<WorkerId>,
     /// The answer.
     pub answer: RegisterAnswer,
 }
@@ -1754,6 +1845,7 @@ mod tests {
                         worker: 2,
                         incarnation: 9,
                     }],
+                    sealed_from: vec![1],
                     answer: RegisterAnswer::Pinned { set: vec![1, 2, 3] },
                 },
             },

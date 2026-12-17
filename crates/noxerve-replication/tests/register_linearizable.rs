@@ -600,3 +600,799 @@ fn no_progress_without_a_majority() {
     // Safety holds all the same.
     assert!(linearizable(&sim.history));
 }
+
+// ---------------------------------------------------------------------------
+// A group that grows: workers join one by one after the key was first used
+// on fewer workers than its replica count.
+// ---------------------------------------------------------------------------
+
+/// What a growing group's members exchange.
+#[derive(Clone)]
+enum GrowEvent {
+    /// A register request, for the set `set`.
+    ToServer {
+        to: u64,
+        from: u64,
+        set: Vec<u64>,
+        request: Request<u64>,
+    },
+    ToClient {
+        to: usize,
+        from: u64,
+        reply: Reply<u64>,
+    },
+    /// A joiner asks a member for the sets its keys are pinned to.
+    Keys {
+        to: u64,
+        from: u64,
+    },
+    /// The member's answer: its key's pin, if any, and whether it has caught
+    /// up itself.
+    KeysAnswer {
+        to: u64,
+        from: u64,
+        pin: Vec<u64>,
+        complete: bool,
+    },
+    /// Server `id` joins the group.
+    Join(u64),
+    /// A client learns that a server joined.
+    Learn {
+        client: usize,
+        server: u64,
+    },
+    /// A joiner that has not caught up asks again.
+    CatchUpTimer(u64),
+    ClientTimer {
+        client: usize,
+        run: u64,
+    },
+    Start(usize),
+    Crash(u64),
+}
+
+struct Server {
+    up: bool,
+    replica: RegisterReplica<u64>,
+    /// The workers it knows: register sets are placed among them.
+    universe: BTreeSet<u64>,
+    /// While catching up: the members still to answer, and the largest pin
+    /// they listed.
+    catching_up: Option<(BTreeSet<u64>, Vec<u64>)>,
+}
+
+/// An operation of the history, before it starts.
+#[derive(Clone, Copy)]
+enum Plan {
+    Read,
+    Write(u64),
+    Cas(Option<u64>, u64),
+}
+
+/// What a client runs: an operation of the history, which starts once the
+/// key's set settled, and a growth it runs first if the key's set is
+/// smaller than its universe allows.
+struct Driver {
+    plan: Plan,
+    op: Option<Operation<u64>>,
+    idx: usize,
+    grow: Option<Operation<u64>>,
+    /// Counts the runs, so a timer of an earlier one is ignored.
+    run: u64,
+    /// Moves between sets so far.
+    hops: usize,
+}
+
+struct GrowClient {
+    id: u64,
+    universe: BTreeSet<u64>,
+    /// The set a replica last named for the key, or a growth ended with.
+    pin: Option<Vec<u64>>,
+    next_op: u64,
+    running: Option<Driver>,
+    left: usize,
+    last: Option<u64>,
+}
+
+struct GrowSim {
+    rng: Rng,
+    replicas: usize,
+    now: u64,
+    seq: u64,
+    queue: BTreeMap<(u64, u64), GrowEvent>,
+    /// Server `id` at index `id - 1`.
+    servers: Vec<Server>,
+    /// Placement: servers in rank order for the key.
+    rank: Vec<u64>,
+    joined: Vec<u64>,
+    clients: Vec<GrowClient>,
+    history: Vec<HistOp>,
+    order: u64,
+    next_value: u64,
+    ended: usize,
+    grown: usize,
+    loss: u64,
+    max_delay: u64,
+    resend_after: u64,
+    /// The largest set any replica was pinned to.
+    widest: usize,
+    /// The bug this guards against: a joiner answers at once, without
+    /// learning the key's pin first.
+    skip_catch_up: bool,
+    /// Joiners that a growth added before they caught up.
+    awaited: usize,
+}
+
+/// A request, shown short in a log.
+fn short(text: &str) -> String {
+    text.split(" {").next().unwrap_or(text).to_string()
+}
+
+/// The first `k` workers of `rank` among `members`, sorted.
+fn placed(rank: &[u64], members: &BTreeSet<u64>, k: usize) -> Vec<u64> {
+    let mut set: Vec<u64> = rank
+        .iter()
+        .copied()
+        .filter(|w| members.contains(w))
+        .take(k)
+        .collect();
+    set.sort_unstable();
+    set
+}
+
+impl GrowSim {
+    /// `first` servers start together; `total − first` join later, one
+    /// after another, once the first operation completed. Clients learn of
+    /// each join after their own delay.
+    fn new(seed: u64, first: usize, total: usize, replicas: usize, clients: usize) -> Self {
+        let mut rng = Rng(seed);
+        let mut rank: Vec<u64> = (1..=total as u64).collect();
+        for i in (1..rank.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            rank.swap(i, j);
+        }
+        let initial: BTreeSet<u64> = (1..=first as u64).collect();
+        let mut sim = Self {
+            rng,
+            replicas,
+            now: 0,
+            seq: 0,
+            queue: BTreeMap::new(),
+            servers: (1..=total as u64)
+                .map(|id| Server {
+                    up: id <= first as u64,
+                    replica: RegisterReplica::new(1),
+                    universe: if id <= first as u64 {
+                        initial.clone()
+                    } else {
+                        BTreeSet::new()
+                    },
+                    catching_up: None,
+                })
+                .collect(),
+            rank,
+            joined: (1..=first as u64).collect(),
+            clients: (0..clients)
+                .map(|i| GrowClient {
+                    id: CLIENT_BASE + i as u64,
+                    universe: initial.clone(),
+                    pin: None,
+                    next_op: 0,
+                    running: None,
+                    left: 8,
+                    last: None,
+                })
+                .collect(),
+            history: Vec::new(),
+            order: 0,
+            next_value: 1,
+            ended: 0,
+            grown: 0,
+            loss: 10,
+            max_delay: 40,
+            resend_after: 80,
+            widest: 0,
+            skip_catch_up: false,
+            awaited: 0,
+        };
+        // One client uses the key first, alone; the others start after it.
+        sim.at(0, GrowEvent::Start(0));
+        sim
+    }
+
+    fn at(&mut self, delay: u64, event: GrowEvent) {
+        self.seq += 1;
+        self.queue.insert((self.now + delay, self.seq), event);
+    }
+
+    fn send(&mut self, event: GrowEvent) {
+        if self.rng.percent(self.loss) {
+            return;
+        }
+        let copies = if self.rng.percent(5) { 2 } else { 1 };
+        for _ in 0..copies {
+            let delay = 1 + self.rng.below(self.max_delay);
+            self.at(delay, event.clone());
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.order += 1;
+        self.order
+    }
+
+    /// The set client `c` runs on: its pin, or placement over its universe.
+    fn set_of(&self, c: usize) -> Vec<u64> {
+        let client = &self.clients[c];
+        client.pin.clone().unwrap_or_else(|| {
+            placed(
+                &self.rank,
+                &client.universe,
+                self.replicas.min(client.universe.len()),
+            )
+        })
+    }
+
+    /// The set a growth of `set` moves to: `set`, filled up to the replica
+    /// count with the workers of the client's universe that rank first.
+    fn grown(&self, c: usize, set: &[u64]) -> Option<Vec<u64>> {
+        let universe = &self.clients[c].universe;
+        let k = self.replicas.min(universe.len());
+        if set.len() >= k {
+            return None;
+        }
+        let mut to: Vec<u64> = set.to_vec();
+        to.extend(
+            self.rank
+                .iter()
+                .copied()
+                .filter(|w| universe.contains(w) && !set.contains(w))
+                .take(k - set.len()),
+        );
+        to.sort_unstable();
+        Some(to)
+    }
+
+    fn config(set: &[u64]) -> Config {
+        Config::majority(set.iter().copied()).expect("a set")
+    }
+
+    fn send_out(&mut self, c: usize, set: &[u64], out: Vec<(u64, Request<u64>)>) {
+        let from = self.clients[c].id;
+        for (to, request) in out {
+            self.send(GrowEvent::ToServer {
+                to,
+                from,
+                set: set.to_vec(),
+                request,
+            });
+        }
+    }
+
+    fn arm(&mut self, c: usize) {
+        if let Some(d) = &mut self.clients[c].running {
+            d.run += 1;
+            let run = d.run;
+            self.at(self.resend_after, GrowEvent::ClientTimer { client: c, run });
+        }
+    }
+
+    fn start(&mut self, c: usize) {
+        let invoke = self.tick();
+        let pick = self.rng.below(100);
+        let (plan, action) = if pick < 30 {
+            let v = self.next_value;
+            self.next_value += 1;
+            (Plan::Write(v), Action::Write(v))
+        } else if pick < 65 {
+            let v = self.next_value;
+            self.next_value += 1;
+            let expected = self.clients[c].last;
+            (
+                Plan::Cas(expected, v),
+                Action::Cas {
+                    expected,
+                    new: v,
+                    found: None,
+                },
+            )
+        } else {
+            (Plan::Read, Action::Read(None))
+        };
+        let client = &mut self.clients[c];
+        client.left -= 1;
+        client.running = Some(Driver {
+            plan,
+            op: None,
+            idx: self.history.len(),
+            grow: None,
+            run: 0,
+            hops: 0,
+        });
+        self.history.push(HistOp {
+            invoke,
+            response: None,
+            action,
+        });
+        let set = self.set_of(c);
+        self.proceed(c, set);
+        self.arm(c);
+    }
+
+    /// Goes on on `set`: grows it if it is smaller than the client's
+    /// universe allows, else runs the operation there, again if it ended in
+    /// a move.
+    fn proceed(&mut self, c: usize, set: Vec<u64>) {
+        let to = self.grown(c, &set);
+        let config = Self::config(&set);
+        let client = &mut self.clients[c];
+        client.next_op += 1;
+        let me = (client.id, 1);
+        let n = client.next_op;
+        let d = client.running.as_mut().expect("running");
+        d.hops += 1;
+        if std::env::var("NOXERVE_SIM_LOG").is_ok() {
+            eprintln!(
+                "{} client {} hop {} on {set:?}, grow to {to:?}, op {:?}",
+                self.now,
+                client.id,
+                d.hops,
+                d.op.as_ref().and_then(|o| o.outcome().cloned())
+            );
+        }
+        if d.hops > 40 {
+            // Gives up: the operation stays open, and the run fails its
+            // completion check.
+            client.running = None;
+            return;
+        }
+        let out = if let Some(to) = to {
+            let (g, out) = Operation::grow(me, config, 1, n, to);
+            d.grow = Some(g);
+            out
+        } else if let Some(op) = &mut d.op {
+            op.retarget(config, 1)
+        } else {
+            let (op, out) = match d.plan {
+                Plan::Read => Operation::read(me, config, 1, n),
+                Plan::Write(v) => Operation::write(me, config, 1, n, v),
+                Plan::Cas(expected, v) => Operation::compare_and_set(me, config, 1, n, expected, v),
+            };
+            d.op = Some(op);
+            out
+        };
+        self.send_out(c, &set, out);
+    }
+
+    /// The growth or operation of client `c` ended in a move.
+    fn moved(&mut self, c: usize, outcome: Outcome<u64>, current: Vec<u64>) {
+        let client = &mut self.clients[c];
+        let set = match outcome {
+            Outcome::Pinned { set } => {
+                client.universe.extend(set.iter().copied());
+                set
+            }
+            Outcome::Moving { to } => {
+                client.universe.extend(to.iter().copied());
+                current
+            }
+            Outcome::Grown { set } => {
+                self.grown += 1;
+                set
+            }
+            o => panic!("not a move: {o:?}"),
+        };
+        let client = &mut self.clients[c];
+        client.pin = Some(set.clone());
+        self.proceed(c, set);
+    }
+
+    fn client_reply(&mut self, c: usize, from: u64, reply: Reply<u64>) {
+        let Some(d) = &mut self.clients[c].running else {
+            return;
+        };
+        let running = match &mut d.grow {
+            Some(g) => g,
+            None => match &mut d.op {
+                Some(op) => op,
+                None => return,
+            },
+        };
+        let set = running.config().replicas().to_vec();
+        let out = running.handle(from, reply);
+        let outcome = running.outcome().cloned();
+        self.send_out(c, &set, out);
+        match outcome {
+            None => {}
+            Some(o @ (Outcome::Pinned { .. } | Outcome::Moving { .. } | Outcome::Grown { .. })) => {
+                self.clients[c].running.as_mut().expect("running").grow = None;
+                self.moved(c, o, set);
+            }
+            Some(outcome) => self.ended(c, outcome),
+        }
+    }
+
+    fn ended(&mut self, c: usize, outcome: Outcome<u64>) {
+        let response = self.tick();
+        if std::env::var("NOXERVE_SIM_LOG").is_ok() {
+            let d = self.clients[c].running.as_ref().expect("running");
+            eprintln!(
+                "{} client {} op #{} [{}..{response}] ends {outcome:?}",
+                self.now, self.clients[c].id, d.idx, self.history[d.idx].invoke
+            );
+        }
+        self.ended += 1;
+        let d = self.clients[c].running.take().expect("running");
+        let h = &mut self.history[d.idx];
+        if outcome != Outcome::Conflict {
+            h.response = Some(response);
+        }
+        let last = &mut self.clients[c].last;
+        match (outcome, &mut h.action) {
+            (Outcome::Read { value, .. }, a) => {
+                *a = Action::Read(value);
+                *last = value;
+            }
+            (Outcome::Mismatch { value, .. }, Action::Cas { found, .. }) => {
+                *found = Some(value);
+                *last = value;
+            }
+            (Outcome::Swapped { .. }, Action::Cas { new, .. }) => *last = Some(*new),
+            (Outcome::Written { .. }, Action::Write(v)) => *last = Some(*v),
+            (Outcome::Conflict, _) => {}
+            (o, a) => panic!("{o:?} ends {a:?}"),
+        }
+        if c == 0 && self.ended == 1 {
+            // The key exists: the group grows, and the other clients start.
+            let mut t = 50;
+            for id in self.joined.len() as u64 + 1..=self.servers.len() as u64 {
+                self.at(t, GrowEvent::Join(id));
+                t += 100 + self.rng.below(400);
+            }
+            for other in 1..self.clients.len() {
+                let at = self.rng.below(200);
+                self.at(at, GrowEvent::Start(other));
+            }
+        }
+        if self.clients[c].left > 0 {
+            let think = self.rng.below(60);
+            self.at(think, GrowEvent::Start(c));
+        }
+    }
+
+    fn server_request(&mut self, to: u64, from: u64, set: Vec<u64>, request: Request<u64>) {
+        let s = &mut self.servers[to as usize - 1];
+        if !s.up {
+            return;
+        }
+        s.universe.extend(set.iter().copied());
+        let reply = if s.catching_up.is_some() {
+            RegisterReplica::<u64>::recovering(1).handle(from, &set, request)
+        } else {
+            // A replica not pinned yet accepts only the set placement gives
+            // over its own universe; the runtime library checks this before
+            // it hands the request over. Growth's requests are exempt.
+            let genesis = matches!(
+                request,
+                Request::Query { .. }
+                    | Request::Prepare { .. }
+                    | Request::Store { .. }
+                    | Request::Recover { .. }
+            );
+            if genesis && s.replica.set().is_empty() {
+                let agreed = placed(&self.rank, &s.universe, self.replicas.min(s.universe.len()));
+                if agreed != set {
+                    let id = request.id();
+                    let reply = Reply {
+                        id,
+                        incarnation: 1,
+                        recovered: Vec::new(),
+                        sealed_from: Vec::new(),
+                        answer: noxerve_replication::register::Answer::Pinned { set: agreed },
+                    };
+                    self.reply(to, from, reply);
+                    return;
+                }
+            }
+            let s = &mut self.servers[to as usize - 1];
+            let before = s.replica.durable().clone();
+            let shown = format!("{request:?}");
+            let reply = s.replica.handle(from, &set, request);
+            if std::env::var("NOXERVE_SIM_LOG").is_ok() && s.replica.durable() != &before {
+                let d = s.replica.durable();
+                eprintln!(
+                    "{} server {to} from {from} for {set:?}: {} -> {:?}; now set {:?} tag {:?} value {:?} moving {:?} sealed {:?}",
+                    self.now,
+                    short(&shown),
+                    reply.answer,
+                    d.set,
+                    (d.tag.stamp.sequence, d.tag.writer, d.tag.op),
+                    d.value,
+                    d.moving,
+                    d.sealed
+                        .as_ref()
+                        .map(|x| (x.from.clone(), x.to.clone(), x.value))
+                );
+            }
+            self.widest = self.widest.max(s.replica.set().len());
+            reply
+        };
+        self.reply(to, from, reply);
+    }
+
+    fn reply(&mut self, from: u64, to: u64, reply: Reply<u64>) {
+        let c = (to - CLIENT_BASE) as usize;
+        self.send(GrowEvent::ToClient { to: c, from, reply });
+    }
+
+    fn step(&mut self) -> bool {
+        let Some(((time, _), event)) = self.queue.pop_first() else {
+            return false;
+        };
+        self.now = time;
+        match event {
+            GrowEvent::Start(c) => self.start(c),
+            GrowEvent::Crash(id) => self.servers[id as usize - 1].up = false,
+            GrowEvent::ToServer {
+                to,
+                from,
+                set,
+                request,
+            } => self.server_request(to, from, set, request),
+            GrowEvent::ToClient { to, from, reply } => self.client_reply(to, from, reply),
+            GrowEvent::Join(id) => {
+                let members: BTreeSet<u64> = self.joined.iter().copied().collect();
+                self.joined.push(id);
+                let s = &mut self.servers[id as usize - 1];
+                s.up = true;
+                s.universe = members.clone();
+                s.universe.insert(id);
+                if !self.skip_catch_up {
+                    s.catching_up = Some((members, Vec::new()));
+                    // The listings may come late: clients may learn of the
+                    // joiner first, and grow the key's set to it.
+                    let after = self.rng.below(400);
+                    self.at(after, GrowEvent::CatchUpTimer(id));
+                }
+                for c in 0..self.clients.len() {
+                    let at = 1 + self.rng.below(300);
+                    self.at(
+                        at,
+                        GrowEvent::Learn {
+                            client: c,
+                            server: id,
+                        },
+                    );
+                }
+            }
+            GrowEvent::Learn { client, server } => {
+                self.clients[client].universe.insert(server);
+            }
+            GrowEvent::CatchUpTimer(id) => {
+                let s = &self.servers[id as usize - 1];
+                if let Some((pending, _)) = &s.catching_up {
+                    for &to in pending.clone().iter() {
+                        self.send(GrowEvent::Keys { to, from: id });
+                    }
+                    self.at(self.resend_after, GrowEvent::CatchUpTimer(id));
+                }
+            }
+            GrowEvent::Keys { to, from } => {
+                let s = &mut self.servers[to as usize - 1];
+                if s.up {
+                    // Answering a joiner, the member learns it.
+                    s.universe.insert(from);
+                    let pin = s.replica.set().to_vec();
+                    // A joiner that catches up holds no pin yet, and has
+                    // answered nothing: its empty list is complete.
+                    let complete = true;
+                    self.send(GrowEvent::KeysAnswer {
+                        to: from,
+                        from: to,
+                        pin,
+                        complete,
+                    });
+                }
+            }
+            GrowEvent::KeysAnswer {
+                to,
+                from,
+                pin,
+                complete,
+            } => {
+                let s = &mut self.servers[to as usize - 1];
+                if let Some((pending, widest)) = &mut s.catching_up
+                    && complete
+                    && pending.remove(&from)
+                {
+                    if pin.len() > widest.len() {
+                        *widest = pin;
+                    }
+                    if pending.is_empty() {
+                        let (_, widest) = s.catching_up.take().expect("catching up");
+                        // The key's pin, learned before the joiner answers
+                        // anything. A growth that added the joiner meanwhile
+                        // owes it an install; another set it only names.
+                        s.replica = if widest.contains(&to) {
+                            self.awaited += 1;
+                            RegisterReplica::awaiting(1)
+                        } else {
+                            RegisterReplica::from_durable(
+                                noxerve_replication::register::RegisterDurable {
+                                    set: widest,
+                                    ..Default::default()
+                                },
+                                1,
+                            )
+                        };
+                    }
+                }
+            }
+            GrowEvent::ClientTimer { client, run } => {
+                let Some(d) = &mut self.clients[client].running else {
+                    return true;
+                };
+                if d.run != run {
+                    return true;
+                }
+                let running = match &mut d.grow {
+                    Some(g) => g,
+                    None => match &mut d.op {
+                        Some(op) => op,
+                        None => return true,
+                    },
+                };
+                let (set, out) = (running.config().replicas().to_vec(), running.tick());
+                self.send_out(client, &set, out);
+                self.arm(client);
+            }
+        }
+        true
+    }
+
+    fn run(&mut self, until: u64) {
+        while self.now < until && self.step() {}
+    }
+
+    fn all_done(&self) -> bool {
+        self.history.len() == self.clients.len() * 8 && self.ended == self.history.len()
+    }
+
+    /// Where every member stands, for a failure's message.
+    fn dump(&self) -> String {
+        let mut text = format!("rank {:?}, joined {:?}\n", self.rank, self.joined);
+        for (i, s) in self.servers.iter().enumerate() {
+            text += &format!(
+                "server {}: up {}, catching up {:?}, universe {:?}, {:?}\n",
+                i + 1,
+                s.up,
+                s.catching_up,
+                s.universe,
+                s.replica.durable()
+            );
+        }
+        for c in &self.clients {
+            text += &format!(
+                "client {}: left {}, universe {:?}, pin {:?}, ",
+                c.id, c.left, c.universe, c.pin
+            );
+            match &c.running {
+                None => text += "idle\n",
+                Some(d) => {
+                    text += &format!(
+                        "hops {}, grow {:?}, op {:?}\n",
+                        d.hops,
+                        d.grow
+                            .as_ref()
+                            .map(|g| (g.config().replicas().to_vec(), g.outcome().cloned())),
+                        d.op.as_ref()
+                            .map(|o| (o.config().replicas().to_vec(), o.outcome().cloned()))
+                    )
+                }
+            }
+        }
+        text
+    }
+}
+
+/// Runs a growing group for each seed of `NOXERVE_SIM_SEEDS` (default 300):
+/// `first` workers use the key, then workers join up to `total`; every
+/// history must be linearizable and every operation complete.
+/// What a sweep of growth runs saw.
+struct Swept {
+    runs: usize,
+    /// Growths completed.
+    grown: usize,
+    /// Runs in which a replica reached the declared replica count.
+    full: usize,
+    /// Joiners that a growth added before they caught up.
+    awaited: usize,
+}
+
+fn grow_sweep(first: usize, total: usize, replicas: usize, crash_one: bool) -> Swept {
+    let seeds = std::env::var("NOXERVE_SIM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let start: u64 = std::env::var("NOXERVE_SIM_FIRST")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut swept = Swept {
+        runs: usize::try_from(seeds).expect("seeds"),
+        grown: 0,
+        full: 0,
+        awaited: 0,
+    };
+    for seed in start..start + seeds {
+        let mut sim = GrowSim::new(seed, first, total, replicas, 3);
+        if crash_one {
+            // One worker that joined crashes, once every worker joined: the
+            // grown set keeps a majority.
+            let id = (first + 1 + sim.rng.below((total - first) as u64) as usize) as u64;
+            let at = 2_000 + 500 * total as u64 + sim.rng.below(2_000);
+            sim.at(at, GrowEvent::Crash(id));
+        }
+        sim.run(2_000_000);
+        assert!(
+            sim.all_done(),
+            "seed {seed}: an operation did not complete\n{}",
+            sim.dump()
+        );
+        assert!(
+            linearizable(&sim.history),
+            "seed {seed}: not linearizable:\n{}",
+            sim.history
+                .iter()
+                .map(|h| format!("{:?}..{:?} {:?}", h.invoke, h.response, h.action))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        swept.grown += sim.grown;
+        swept.full += usize::from(sim.widest == replicas.min(total));
+        swept.awaited += sim.awaited;
+    }
+    eprintln!(
+        "{first} to {total}: {} growths, {} of {} runs reached the replica count, \
+         {} joiners awaited an install",
+        swept.grown, swept.full, swept.runs, swept.awaited
+    );
+    swept
+}
+
+#[test]
+fn a_key_used_alone_grows_to_three_and_stays_linearizable() {
+    let swept = grow_sweep(1, 3, 3, false);
+    assert_eq!(swept.full, swept.runs);
+    assert!(swept.awaited > 0);
+}
+
+#[test]
+fn a_key_used_by_two_grows_to_five_and_stays_linearizable() {
+    let swept = grow_sweep(2, 5, 5, false);
+    assert_eq!(swept.full, swept.runs);
+    assert!(swept.awaited > 0);
+}
+
+#[test]
+fn a_grown_set_survives_a_crashed_joiner() {
+    grow_sweep(1, 3, 3, true);
+    grow_sweep(2, 5, 5, true);
+}
+
+/// Without the catch-up, a joiner accepts the set placement gives over the
+/// grown group, and a quorum of joiners answers without the replica that
+/// holds the key: the checker must find reads that miss completed writes.
+#[test]
+fn joiners_that_skip_the_catch_up_break_linearizability() {
+    let broken = (0..200).any(|seed| {
+        let mut sim = GrowSim::new(seed, 1, 3, 3, 3);
+        sim.skip_catch_up = true;
+        sim.run(2_000_000);
+        !linearizable(&sim.history)
+    });
+    assert!(
+        broken,
+        "the simulation does not find the bug it guards against"
+    );
+}

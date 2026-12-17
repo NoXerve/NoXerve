@@ -933,3 +933,189 @@ fn an_answer_lost_in_a_recovery_does_not_count() {
         Some(Outcome::Read { value: Some(5), .. })
     ));
 }
+
+/// Replicas by worker, each served with the replica set its request names.
+type Workers = BTreeMap<WorkerId, RegisterReplica<u32>>;
+
+/// Delivers `out`, for `op`'s set, to the workers in `to` and every reply
+/// back, until the operation sends nothing more.
+fn deliver(op: &mut Operation<u32>, ws: &mut Workers, mut out: Outgoing<u32>, to: &[WorkerId]) {
+    while !out.is_empty() {
+        let set = op.config().replicas().to_vec();
+        let mut next = Vec::new();
+        for (r, req) in out {
+            if !to.contains(&r) {
+                continue;
+            }
+            if let Some(replica) = ws.get_mut(&r) {
+                let reply = replica.handle(99, &set, req);
+                next.extend(op.handle(r, reply));
+            }
+        }
+        out = next;
+    }
+}
+
+/// Runs `op` on its set, and while it ends naming another set: grows that
+/// set to every worker if it is smaller, as placement would with that many
+/// replicas declared, then runs the operation on the set reached.
+fn settle(op: &mut Operation<u32>, out: Outgoing<u32>, ws: &mut Workers, to: &[WorkerId]) {
+    deliver(op, ws, out, to);
+    for hop in 0..8 {
+        let set = match op.outcome() {
+            Some(Outcome::Pinned { set } | Outcome::Moving { to: set }) => set.clone(),
+            _ => return,
+        };
+        let config = Config::majority(set.iter().copied()).unwrap();
+        let goal: Vec<WorkerId> = ws.keys().copied().collect();
+        if set.len() < goal.len() {
+            let (mut grow, out) = Operation::grow((99, 1), config, 1, 100 + hop, goal);
+            deliver(&mut grow, ws, out, to);
+            match grow.outcome() {
+                Some(Outcome::Grown { set }) => {
+                    let config = Config::majority(set.iter().copied()).unwrap();
+                    let out = op.retarget(config, 1);
+                    deliver(op, ws, out, to);
+                }
+                other => panic!("the growth ended {other:?}"),
+            }
+        } else {
+            let out = op.retarget(config, 1);
+            deliver(op, ws, out, to);
+        }
+    }
+}
+
+fn pinned(set: &[WorkerId]) -> RegisterReplica<u32> {
+    RegisterReplica::from_durable(
+        RegisterDurable {
+            set: set.to_vec(),
+            ..RegisterDurable::default()
+        },
+        1,
+    )
+}
+
+/// The bug this design removes: worker 1 alone used the key, workers 2 and
+/// 3 joined. A client that places the key over all three must not complete
+/// on 2 and 3 alone. The joiners learned the pin as they caught up, so
+/// they name it; the client grows the set from 1 and then reads the value.
+#[test]
+fn a_key_used_alone_grows_before_joiners_answer() {
+    let mut ws = Workers::new();
+    ws.insert(1, RegisterReplica::new(1));
+    let (mut w, out) = Operation::write((10, 1), Config::majority([1]).unwrap(), 1, 1, 7);
+    deliver(&mut w, &mut ws, out, &[1]);
+    assert!(matches!(w.outcome(), Some(Outcome::Written { .. })));
+    ws.insert(2, pinned(&[1]));
+    ws.insert(3, pinned(&[1]));
+
+    let all = Config::majority([1, 2, 3]).unwrap();
+    let (mut r, out) = Operation::read((11, 1), all, 1, 1);
+    settle(&mut r, out, &mut ws, &[1, 2, 3]);
+    assert!(matches!(
+        r.outcome(),
+        Some(Outcome::Read { value: Some(7), .. })
+    ));
+    for w in [1, 2, 3] {
+        assert_eq!(ws[&w].set(), [1, 2, 3]);
+    }
+    // Now 2 and 3 alone are a quorum of the key's set, and hold the value.
+    let (mut r, out) = Operation::read((12, 1), Config::majority([1, 2, 3]).unwrap(), 1, 1);
+    deliver(&mut r, &mut ws, out, &[2, 3]);
+    assert!(matches!(
+        r.outcome(),
+        Some(Outcome::Read { value: Some(7), .. })
+    ));
+}
+
+/// A growth sealed on 1 to five workers; three joiners were catching up
+/// and missed the install, and await it. A read on the five must not take
+/// their empty answers for a quorum: it goes back to the old set, where the
+/// growth completes, and then reads the value.
+#[test]
+fn joiners_that_await_an_install_answer_no_read() {
+    let five = [1, 2, 3, 4, 5];
+    let mut ws = Workers::new();
+    ws.insert(1, RegisterReplica::new(1));
+    let (mut w, out) = Operation::write((10, 1), Config::majority([1]).unwrap(), 1, 1, 7);
+    deliver(&mut w, &mut ws, out, &[1]);
+    for j in 2..=5 {
+        ws.insert(j, RegisterReplica::new(1));
+    }
+    // The growth seals on 1 and its installs are lost.
+    let (mut g, out) =
+        Operation::grow((10, 1), Config::majority([1]).unwrap(), 1, 2, five.to_vec());
+    deliver(&mut g, &mut ws, out, &[1]);
+    assert_eq!(ws[&1].set(), five);
+    for j in 2..=4 {
+        ws.insert(j, RegisterReplica::awaiting(1));
+    }
+
+    let (mut r, out) = Operation::read((11, 1), Config::majority(five).unwrap(), 1, 1);
+    deliver(&mut r, &mut ws, out, &[1, 2, 3, 4]);
+    match r.outcome() {
+        Some(Outcome::Pinned { set }) => assert_eq!(set, &[1]),
+        other => panic!("the read ended {other:?}"),
+    }
+    settle(&mut r, Vec::new(), &mut ws, &[1, 2, 3, 4]);
+    assert!(matches!(
+        r.outcome(),
+        Some(Outcome::Read { value: Some(7), .. })
+    ));
+    for j in 2..=4 {
+        assert_eq!(ws[&j].set(), five);
+        assert_eq!(ws[&j].durable().value, Some(7));
+    }
+}
+
+/// A growth that reached a write quorum of the old set with its seal but
+/// stopped there is completed by the next one, with the value it sealed,
+/// even if the old set's replicas that missed the seal hold a newer tag
+/// that no quorum stored.
+#[test]
+fn a_growth_completes_a_seal_left_halfway() {
+    let three = [1, 2, 3];
+    let mut ws = Workers::new();
+    for w in three {
+        ws.insert(w, RegisterReplica::new(1));
+    }
+    let (mut w, out) = Operation::write((10, 1), Config::majority(three).unwrap(), 1, 1, 7);
+    deliver(&mut w, &mut ws, out, &[1, 2, 3]);
+    // A write that reached only 3.
+    store(ws.get_mut(&3).unwrap(), tag(9, 30), 9);
+    for j in [4, 5] {
+        ws.insert(j, pinned(&three));
+    }
+    let five = vec![1, 2, 3, 4, 5];
+    let (mut g, out) = Operation::grow(
+        (10, 1),
+        Config::majority(three).unwrap(),
+        1,
+        2,
+        five.clone(),
+    );
+    deliver(&mut g, &mut ws, out, &[1, 2]);
+    assert_eq!(ws[&1].set(), five);
+    assert_eq!(ws[&2].set(), five);
+    assert_eq!(ws[&3].set(), three);
+
+    let (mut g, out) = Operation::grow(
+        (20, 1),
+        Config::majority(three).unwrap(),
+        1,
+        1,
+        five.clone(),
+    );
+    deliver(&mut g, &mut ws, out, &[1, 2, 3, 4, 5]);
+    match g.outcome() {
+        Some(Outcome::Grown { set }) => assert_eq!(set, &five),
+        other => panic!("the growth ended {other:?}"),
+    }
+    let (mut r, out) = Operation::read((11, 1), Config::majority(five.clone()).unwrap(), 1, 1);
+    deliver(&mut r, &mut ws, out, &[3, 4, 5]);
+    assert!(matches!(
+        r.outcome(),
+        Some(Outcome::Read { value: Some(7), .. })
+    ));
+}

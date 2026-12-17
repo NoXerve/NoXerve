@@ -15,6 +15,11 @@
 //! for each of three (2 million by default; the nightly run takes 60
 //! million).
 //!
+//! A key that one replica used alone grows to all three as the other two
+//! join: every order of a write on the one replica against a read or a
+//! compare-and-set over three, with one fault, and longer runs by random
+//! walks.
+//!
 //! Each planted bug ([`RegisterMutant`]) is found in a small run.
 
 use std::sync::Mutex;
@@ -243,6 +248,62 @@ fn random_runs_are_linearizable() {
         },
         3,
     );
+}
+
+/// A key that replica 1 used alone, with replicas 2 and 3 joined since
+/// and caught up: a client still on replica 1 alone races one that places
+/// the key over all three, which grows the set first. Every order, with
+/// one fault (with `NOXERVE_MODEL_FAULTS`, that budget).
+#[test]
+fn a_key_used_alone_grows_linearizably() {
+    let faults = nightly().unwrap_or(1);
+    let joined = |scripts| RegisterModel {
+        joined: true,
+        ..RegisterModel::new(scripts, faults, 0)
+    };
+    check(
+        "a key used alone, a write on it and a read over three",
+        joined([vec![Script::Write], vec![Script::Read]]),
+        &["every operation completes"],
+    );
+    check(
+        "a key used alone, a write on it and a compare-and-set over three",
+        joined([vec![Script::Write], vec![Script::Cas]]),
+        &["every operation completes"],
+    );
+}
+
+#[test]
+fn random_runs_of_growth_are_linearizable() {
+    walk(
+        "a key used alone, three clients, writes, compare-and-sets and reads, 3 faults",
+        RegisterModel {
+            joined: true,
+            max_number: 5,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Write, Script::Read],
+                    vec![Script::Cas, Script::Read],
+                    vec![Script::Read, Script::Write],
+                ],
+                3,
+                0,
+            )
+        },
+        4,
+    );
+}
+
+/// Replicas that join and answer before they learn the key's pin take the
+/// set of all three, and a read completes on the two of them without
+/// replica 1, which holds the write.
+#[test]
+fn a_joiner_must_learn_the_pin_first() {
+    finds_a_bug(RegisterModel {
+        joined: true,
+        mutant: RegisterMutant::UnlearnedPin,
+        ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], 0, 0)
+    });
 }
 
 /// Finds a counterexample to linearizability in `m`.

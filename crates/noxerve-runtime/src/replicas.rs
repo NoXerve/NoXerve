@@ -18,14 +18,25 @@
 //!   [`STATE_DEADLINE`].
 //! * A register key's replica set is **pinned**: each worker keeps the
 //!   **universe**, every worker it has seen in a view or in a replica set,
-//!   which only grows; a key's set is the `k` workers placement ranks first
-//!   for it among the universe, `k = min([workers] replicas, universe)`.
-//!   Every request names the set, and a replica keeps the first set it
-//!   accepts. It accepts only a set that placement over its own universe
-//!   and the set's members gives too, and answers any other with the set it
-//!   holds or computes; the client learns it and runs its operation again
-//!   there. So a worker whose view shrank, or that is cut off with a
+//!   which only grows; a key first used is placed on the `k` workers
+//!   placement ranks first for it among the universe,
+//!   `k = min([workers] replicas, universe)`. Every request names the set,
+//!   and a replica keeps the set it is pinned to. A replica with no pin
+//!   accepts only a set that placement over its own universe and the set's
+//!   members gives too, and answers any other with the set it holds or
+//!   computes; the client learns it and goes on there with the same
+//!   operation. So a worker whose view shrank, or that is cut off with a
 //!   minority, never forms a quorum of a smaller set of its own.
+//! * A set smaller than `min([workers] replicas, workers in view)` grows
+//!   before an operation runs on it: an agreed step on the old set
+//!   (freeze, seal, install; see `noxerve_replication::register`) moves the
+//!   key and its value to the old set and the workers in view placement
+//!   ranks first.
+//! * A worker that starts without state, joining or after losing it,
+//!   learns every key's pin from every worker of its universe before its
+//!   register replicas answer ([`Replicas::catch_up`]): a key used before
+//!   it joined is pinned to a set that placement with it in view may not
+//!   give, and its replica names that set.
 //! * One decision at a time per register key: a replica decides on a copy
 //!   of its state, the copy is stored (with a data directory, on a blocking
 //!   thread, holding no lock that other keys need), and only then does it
@@ -33,13 +44,14 @@
 //!   replica keeps its old state and does not reply.
 //! * Each register key also has an epoch counter on the same replica set,
 //!   which fences the key's operations: an operation carries the largest
-//!   epoch number its worker knows for the key. A worker that finds the
-//!   key's replica set changed since its last operation on it increments
-//!   the counter on the new set first, and every replica raises its
-//!   register's epoch to its counter's. A worker that lost its state (no
-//!   data directory, and the join answer lists it as a member already)
-//!   recovers each register and counter replica from the others before it
-//!   answers for it.
+//!   epoch number its worker knows for the key. A worker whose last
+//!   completed operation on the key ran on a set that neither holds the
+//!   new set nor lies in it increments the counter on the new set first,
+//!   and every replica raises its register's epoch to its counter's. A
+//!   worker that lost its state (no data directory, and the join answer
+//!   lists it as a member already) recovers each register and counter
+//!   replica of a set that holds it from the others before it answers for
+//!   it.
 //!
 //! A worker also serves watches of its maps ([`crate::watch`]): after every
 //! change to its copy, it passes the entries that strictly changed it on
@@ -58,7 +70,8 @@ use noxerve_replication::epoch::{
 };
 use noxerve_replication::map::{BUCKETS, Delta, Digest, Entry, MapMessage, MapReplica, Tag};
 use noxerve_replication::register::{
-    self, Answer, Operation, Outcome, RegisterDurable, RegisterReplica, Reply, Request, RequestId,
+    self, Answer, Operation, Outcome, Outgoing, RegisterDurable, RegisterReplica, Reply, Request,
+    RequestId,
 };
 use noxerve_replication::watch::MapBatch;
 use noxerve_replication::{Incarnation, Stamp};
@@ -87,6 +100,10 @@ const UNIVERSE: &str = "universe";
 /// lost its state once: replicas it makes recover first.
 const LOST: &str = "lost";
 
+/// The file, among the registers' state, that records that this worker
+/// started without state and has not caught up yet.
+const CATCHING_UP: &str = "catching-up";
+
 /// How long a state operation may take.
 pub const STATE_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -98,9 +115,10 @@ type RegisterReplies = mpsc::UnboundedSender<(WorkerId, Reply<Vec<u8>>)>;
 
 type EpochReplies = mpsc::UnboundedSender<(WorkerId, epoch::EpochReply)>;
 
-/// How many times an operation runs again on the set a replica names
-/// before it fails.
-const PINNED_RUNS: usize = 3;
+/// How many times an operation moves to another set, or grows the key's
+/// set, before it fails: each move goes to a larger set, or to a set a
+/// growth came from to complete it.
+const MOVES: usize = 8;
 
 /// Writes a file whole, durably: [`crate::hold::write_atomic`], or a
 /// test's stand-in.
@@ -114,8 +132,9 @@ struct KeyReplicas {
     counter: EpochReplica,
 }
 
-/// A register key's replica set at this worker's last operation on it, and
-/// the largest epoch number it knows for the key.
+/// The replica set a register key's last operation from this worker
+/// completed on (empty before one did), and the largest epoch number it
+/// knows for the key.
 type Fence = (Vec<WorkerId>, u64);
 
 /// A register key: the object's name and the key.
@@ -139,14 +158,18 @@ pub(crate) struct Replicas {
     epoch_ops: Mutex<HashMap<u64, EpochReplies>>,
     reads: Mutex<HashMap<u64, oneshot::Sender<Option<MapEntry>>>>,
     next: AtomicU64,
-    /// Per register key: the replica set of this worker's last operation on
-    /// it, and the largest epoch number it knows.
+    /// Per register key: the replica set this worker's last operation on it
+    /// completed on, and the largest epoch number it knows.
     fences: Mutex<HashMap<(String, Vec<u8>), Fence>>,
     /// One increment at a time: an epoch's maker must not run two.
     increments: tokio::sync::Mutex<()>,
     /// This worker lost the state of its counter replicas: each one
     /// recovers before it answers.
     amnesia: AtomicBool,
+    /// This worker started without state (it joined, or lost its state)
+    /// and has not learned every key's pin yet: its register replicas
+    /// answer nothing meanwhile.
+    catching_up: AtomicBool,
     /// The keys whose counter replica is recovering.
     recovering: Mutex<HashSet<(String, Vec<u8>)>>,
     /// Where register replicas keep their state, if anywhere.
@@ -170,8 +193,9 @@ pub(crate) struct Replicas {
 }
 
 /// An answer to a catch-up's listing: who answered, for which object, the
-/// keys, and whether the list is complete.
-type KeysAnswer = (WorkerId, String, Vec<Vec<u8>>, bool);
+/// keys it holds a pin for with their sets, and whether the list is
+/// complete.
+type KeysAnswer = (WorkerId, String, Vec<(Vec<u8>, Vec<WorkerId>)>, bool);
 
 /// A register operation, as the runtime library runs it.
 #[derive(Clone)]
@@ -208,6 +232,31 @@ struct DurableRegister {
     /// The key's epoch counter replica.
     #[serde(default)]
     counter: DurableCounter,
+    /// The set a growth the replica promised moves the key to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moving: Vec<WorkerId>,
+    /// The record of the last growth the replica sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed: Option<DurableSeal>,
+    /// A growth added the replica to the key's set and it awaits the
+    /// install.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting: bool,
+}
+
+/// A register replica's record of a growth it sealed, on disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct DurableSeal {
+    from: Vec<WorkerId>,
+    ballot: RegisterTag,
+    promised: RegisterTag,
+    to: Vec<WorkerId>,
+    tag: RegisterTag,
+    #[serde(default, with = "crate::wire::opt_bytes")]
+    value: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lineage: Vec<RegisterTag>,
 }
 
 /// An epoch counter replica's state on disk.
@@ -250,6 +299,7 @@ impl Replicas {
             fences: Mutex::new(HashMap::new()),
             increments: tokio::sync::Mutex::new(()),
             amnesia: AtomicBool::new(false),
+            catching_up: AtomicBool::new(false),
             recovering: Mutex::new(HashSet::new()),
             dir: OnceLock::new(),
             writer: Arc::new(|path: &Path, bytes: &[u8]| crate::hold::write_atomic(path, bytes)),
@@ -271,6 +321,10 @@ impl Replicas {
         let mut fresh = true;
         if root.join(LOST).exists() {
             self.amnesia.store(true, Ordering::Relaxed);
+            self.catching_up.store(true, Ordering::Relaxed);
+        }
+        if root.join(CATCHING_UP).exists() {
+            self.catching_up.store(true, Ordering::Relaxed);
         }
         if let Ok(bytes) = std::fs::read(root.join(UNIVERSE)) {
             let known: Vec<WorkerId> = wire::from_cbor(&bytes)
@@ -320,6 +374,17 @@ impl Replicas {
                         .iter()
                         .map(|r| (r.worker, r.incarnation))
                         .collect(),
+                    moving: d.moving,
+                    sealed: d.sealed.map(|s| register::Seal {
+                        from: s.from,
+                        ballot: tag_from_wire(s.ballot),
+                        promised: tag_from_wire(s.promised),
+                        to: s.to,
+                        tag: tag_from_wire(s.tag),
+                        value: s.value,
+                        lineage: s.lineage.into_iter().map(tag_from_wire).collect(),
+                    }),
+                    awaiting: d.awaiting,
                 };
                 registers.insert(
                     (name.clone(), key),
@@ -338,6 +403,12 @@ impl Replicas {
                 );
                 fresh = false;
             }
+        }
+        // A start that finds no state catches up first, even if it stops
+        // before it has and starts again.
+        if fresh {
+            std::fs::create_dir_all(&root)?;
+            (self.writer)(&root.join(CATCHING_UP), &[])?;
         }
         // The universe file marks the directory as used from now on, so a
         // later start tells a directory that lost its state from this one.
@@ -365,22 +436,45 @@ impl Replicas {
         Ok(())
     }
 
-    /// The kind of the object declared as `name`.
+    /// Marks this worker as one that started without state: it learns
+    /// every key's pin before its register replicas answer.
+    pub(crate) fn started_empty(&self) -> std::io::Result<()> {
+        self.catching_up.store(true, Ordering::Relaxed);
+        if let Some(root) = self.dir.get() {
+            (self.writer)(&root.join(CATCHING_UP), &[])?;
+        }
+        Ok(())
+    }
+
     /// Whether this worker lost its state and has not caught up yet.
     pub(crate) fn is_amnesic(&self) -> bool {
         self.amnesia.load(Ordering::Relaxed)
     }
 
-    /// Catches up after a loss of state: asks every other worker of the
-    /// universe, for each register object, which keys it keeps with this
-    /// worker in their replica set, until each has answered with a complete
-    /// list. Each key listed gets a recovering replica, stored; then the
-    /// worker no longer counts as one that lost its state, and keys it
-    /// first sees from then on start empty. A key it answered for before
-    /// its loss is held by another replica of a quorum that counted it, so
-    /// it is listed.
-    /// `members` are the workers the join answer listed: the universe
-    /// takes them in first.
+    /// Whether this worker started without state and has not caught up
+    /// yet.
+    pub(crate) fn is_catching_up(&self) -> bool {
+        self.catching_up.load(Ordering::Relaxed)
+    }
+
+    /// Catches up after a start without state: asks every other worker of
+    /// the universe, for each register object, which keys it holds a pin
+    /// for and to which set, until each has answered with a complete list.
+    /// For each key listed, the widest set named is the key's newest:
+    ///
+    /// * if it holds this worker, and this worker lost its state, the
+    ///   replica recovers, as before the loss it may have counted in a
+    ///   quorum;
+    /// * if it holds this worker otherwise, a growth added this worker
+    ///   while it caught up, and its install did not arrive: the replica
+    ///   awaits it;
+    /// * if not, the replica is pinned to that set and holds nothing: it
+    ///   names the set to an operation that places the key elsewhere.
+    ///
+    /// Each replica is stored; then the worker answers. A key no complete
+    /// list holds had no pin on any worker that answered: its first set is
+    /// chosen with this worker in view. `members` are the workers the join
+    /// answer listed: the universe takes them in first.
     pub(crate) fn catch_up(mesh: &Arc<Mesh>, members: &[WorkerId]) {
         mesh.state
             .universe
@@ -408,7 +502,7 @@ impl Replicas {
                 .iter()
                 .flat_map(|n| others.iter().map(move |&w| (n.clone(), w)))
                 .collect();
-            let mut listed: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
+            let mut listed: BTreeMap<RegisterKey, Vec<WorkerId>> = BTreeMap::new();
             let id = this.next.fetch_add(1, Ordering::Relaxed);
             let (tx, mut rx) = mpsc::unbounded_channel();
             this.catch_ups
@@ -431,32 +525,59 @@ impl Replicas {
                     tokio::select! {
                         _ = &mut tick => break,
                         answer = rx.recv() => {
-                            let Some((from, name, keys, complete)) = answer else { return };
+                            let Some((from, name, pins, complete)) = answer else { return };
                             if complete && pending.remove(&(name.clone(), from)) {
-                                listed.extend(keys.into_iter().map(|k| (name.clone(), k)));
+                                for (key, set) in pins {
+                                    let widest = listed.entry((name.clone(), key)).or_default();
+                                    if set.len() > widest.len() {
+                                        *widest = set;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
             this.catch_ups.lock().expect("catch-ups lock").remove(&id);
-            for k in &listed {
+            let amnesic = this.is_amnesic();
+            for (k, widest) in &listed {
+                this.learn(&mesh, widest);
                 let turn = this.turn(k);
                 let _turn = turn.lock().await;
-                if this
+                let held = this
                     .registers
                     .lock()
                     .expect("registers lock")
-                    .contains_key(k)
-                {
+                    .get(k)
+                    .cloned();
+                if held.as_ref().is_some_and(|r| !r.register.set().is_empty()) {
                     continue;
                 }
-                let next = KeyReplicas {
-                    register: RegisterReplica::recovering(this.incarnation),
-                    counter: EpochReplica::recovering(this.incarnation),
+                // The key's epoch counter replica may have answered while
+                // this worker caught up: it keeps what it holds.
+                let counter = held.map(|r| r.counter).unwrap_or_else(|| {
+                    if amnesic {
+                        EpochReplica::recovering(this.incarnation)
+                    } else {
+                        EpochReplica::new(this.incarnation)
+                    }
+                });
+                let register = if !widest.contains(&this.me) {
+                    RegisterReplica::from_durable(
+                        RegisterDurable {
+                            set: widest.clone(),
+                            ..RegisterDurable::default()
+                        },
+                        this.incarnation,
+                    )
+                } else if amnesic {
+                    RegisterReplica::recovering(this.incarnation)
+                } else {
+                    RegisterReplica::awaiting(this.incarnation)
                 };
+                let next = KeyReplicas { register, counter };
                 if !this.commit(&mesh, k, next).await {
-                    // Stays a worker that lost its state; a later start
+                    // Stays a worker that has not caught up; a later start
                     // catches up again.
                     return;
                 }
@@ -471,7 +592,7 @@ impl Replicas {
                 .expect("registers lock")
                 .iter()
                 .filter(|(k, r)| {
-                    !listed.contains(*k)
+                    !listed.contains_key(*k)
                         && (r.register.is_recovering() || r.counter.is_recovering())
                 })
                 .map(|(k, _)| k.clone())
@@ -501,7 +622,9 @@ impl Replicas {
             }
             if let Some(root) = this.dir.get() {
                 let _ = std::fs::remove_file(root.join(LOST));
+                let _ = std::fs::remove_file(root.join(CATCHING_UP));
             }
+            this.catching_up.store(false, Ordering::Relaxed);
         });
     }
 
@@ -807,8 +930,10 @@ impl Replicas {
         self.notify(mesh, name, &changed);
     }
 
-    /// Runs one register operation on the key's replica set. A replica that
-    /// names another set for the key sends it there.
+    /// Runs one register operation on the key's replica set. A set smaller
+    /// than the declared replica count, among the workers in view, first
+    /// grows. An operation that replicas send to another set goes on there,
+    /// as the same operation: what it stored stays its own.
     async fn run(
         &self,
         mesh: &Arc<Mesh>,
@@ -817,20 +942,65 @@ impl Replicas {
         operation: RegisterOp,
     ) -> Result<Outcome<Vec<u8>>, Failure> {
         let deadline = Instant::now() + STATE_DEADLINE;
-        for _ in 0..=PINNED_RUNS {
-            let set = self.register_set(mesh, name, key);
-            match self
-                .run_on(mesh, name, key, operation.clone(), set, deadline)
-                .await?
-            {
-                Outcome::Pinned { set } => {
-                    self.learn(mesh, &set);
-                    self.pins
-                        .lock()
-                        .expect("pins lock")
-                        .insert((name.to_string(), key.to_vec()), set);
+        let k = (name.to_string(), key.to_vec());
+        let client = (self.me, self.incarnation);
+        let mut set = self.register_set(mesh, name, key);
+        let mut op: Option<Operation<Vec<u8>>> = None;
+        for _ in 0..=MOVES {
+            let config = Self::config_of(name, &set)?;
+            let epoch = self.fence(mesh, name, key, &config, deadline).await?;
+            let ranking = self.ranking(mesh, name, key, &set);
+            let (running, out) = if let Some(to) = self.growth(mesh, name, key, &set) {
+                let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+                let (mut grow, out) = Operation::grow(client, config, epoch, op_no, to);
+                grow.set_ranking(ranking);
+                let outcome = self
+                    .drive(mesh, name, key, &mut grow, out, deadline)
+                    .await?;
+                set = self.moved(mesh, &k, outcome, &set);
+                continue;
+            } else if let Some(op) = op.as_mut() {
+                let out = op.retarget(config, epoch);
+                (op, out)
+            } else {
+                let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+                let (mut started, out) = match &operation {
+                    RegisterOp::Write(v) => {
+                        Operation::write(client, config, epoch, op_no, v.clone())
+                    }
+                    RegisterOp::Read => Operation::read(client, config, epoch, op_no),
+                    RegisterOp::Cas { expected, new } => Operation::compare_and_set(
+                        client,
+                        config,
+                        epoch,
+                        op_no,
+                        expected.clone(),
+                        new.clone(),
+                    ),
+                };
+                started.set_ranking(ranking);
+                (op.insert(started), out)
+            };
+            running.set_ranking(self.ranking(mesh, name, key, &set));
+            match self.drive(mesh, name, key, running, out, deadline).await? {
+                outcome @ (Outcome::Pinned { .. } | Outcome::Moving { .. }) => {
+                    set = self.moved(mesh, &k, outcome, &set);
                 }
-                outcome => return Ok(outcome),
+                Outcome::Conflict => {
+                    return Err(Failure::new(
+                        FailureKind::Failed,
+                        format!(
+                            "[state.{name}]: a write, or more than {} compare-and-sets, replaced \
+                             the value after this operation first stored its own; it may or may \
+                             not have taken effect",
+                            register::LINEAGE - 1
+                        ),
+                    ));
+                }
+                outcome => {
+                    self.completed(&k, &set, running.epoch());
+                    return Ok(outcome);
+                }
             }
         }
         Err(Failure::new(
@@ -839,41 +1009,92 @@ impl Replicas {
         ))
     }
 
-    /// Runs one register operation on the replica set `set`.
-    async fn run_on(
-        &self,
-        mesh: &Arc<Mesh>,
-        name: &str,
-        key: &[u8],
-        operation: RegisterOp,
-        set: Vec<WorkerId>,
-        deadline: Instant,
-    ) -> Result<Outcome<Vec<u8>>, Failure> {
-        let config = register::Config::majority(set.iter().copied()).map_err(|e| {
+    /// The quorum configuration of `set`.
+    fn config_of(name: &str, set: &[WorkerId]) -> Result<register::Config, Failure> {
+        register::Config::majority(set.iter().copied()).map_err(|e| {
             Failure::new(
                 FailureKind::Unavailable,
                 format!("no replicas of [state.{name}]: {e}"),
             )
-        })?;
-        let set = config.replicas().to_vec();
-        let epoch = self.fence(mesh, name, key, &config, deadline).await?;
-        let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let client = (self.me, self.incarnation);
-        let ranking = self.ranking(mesh, name, key, &set);
-        let (mut op, out) = match operation {
-            RegisterOp::Write(v) => Operation::write(client, config, epoch, op_no, v),
-            RegisterOp::Read => Operation::read(client, config, epoch, op_no),
-            RegisterOp::Cas { expected, new } => {
-                Operation::compare_and_set(client, config, epoch, op_no, expected, new)
+        })
+    }
+
+    /// The set a growth of `set`, the key's set, moves to: `set` and, up to
+    /// `min([workers] replicas, workers in view and in set)` workers, those
+    /// in view that placement ranks first for the key. `None` if `set` is
+    /// that large already.
+    fn growth(
+        &self,
+        mesh: &Mesh,
+        name: &str,
+        key: &[u8],
+        set: &[WorkerId],
+    ) -> Option<Vec<WorkerId>> {
+        let view = mesh.view();
+        let outside: Vec<WorkerId> = view
+            .members()
+            .iter()
+            .copied()
+            .filter(|w| !set.contains(w))
+            .collect();
+        let k = mesh.declared_replicas().min(set.len() + outside.len());
+        if set.len() >= k {
+            return None;
+        }
+        let domain = format!("{}/state/{name}", mesh.service());
+        let mut to = set.to_vec();
+        to.extend(mesh.place_among(outside, domain.as_bytes(), key, k - set.len()));
+        to.sort_unstable();
+        Some(to)
+    }
+
+    /// Where an operation or growth that ended in a move goes on: the set
+    /// replicas named, or the set grown to, which this worker uses for the
+    /// key's operations from now on; or, for a growth under way, the same
+    /// set again, where the growth's freeze finds it.
+    fn moved(
+        &self,
+        mesh: &Mesh,
+        k: &RegisterKey,
+        outcome: Outcome<Vec<u8>>,
+        current: &[WorkerId],
+    ) -> Vec<WorkerId> {
+        let set = match outcome {
+            Outcome::Pinned { set } | Outcome::Grown { set } => set,
+            Outcome::Moving { to } => {
+                self.learn(mesh, &to);
+                current.to_vec()
             }
+            _ => current.to_vec(),
         };
-        op.set_ranking(ranking);
+        self.learn(mesh, &set);
+        self.pins
+            .lock()
+            .expect("pins lock")
+            .insert(k.clone(), set.clone());
+        set
+    }
+
+    /// Drives `op`, which sent `out`, on its set until it ends, and
+    /// raises the largest epoch known for the key to the operation's.
+    async fn drive(
+        &self,
+        mesh: &Arc<Mesh>,
+        name: &str,
+        key: &[u8],
+        op: &mut Operation<Vec<u8>>,
+        out: Outgoing<Vec<u8>>,
+        deadline: Instant,
+    ) -> Result<Outcome<Vec<u8>>, Failure> {
+        let op_no = op.id().op;
         let (tx, mut replies) = mpsc::unbounded_channel();
         self.operations
             .lock()
             .expect("operations lock")
             .insert(op_no, tx.clone());
-        let send = |out: Vec<(WorkerId, Request<Vec<u8>>)>| {
+        // Each request names the operation's set as it is when it leaves: a
+        // growth installs on the new set.
+        let send = |set: &[WorkerId], out: Outgoing<Vec<u8>>| {
             for (to, request) in out {
                 if to == self.me {
                     let (mesh, tx, name, key, set) = (
@@ -881,7 +1102,7 @@ impl Replicas {
                         tx.clone(),
                         name.to_string(),
                         key.to_vec(),
-                        set.clone(),
+                        set.to_vec(),
                     );
                     tokio::spawn(async move {
                         let this = &mesh.state;
@@ -898,7 +1119,7 @@ impl Replicas {
                             name: name.to_string(),
                             message: StateMessage::RegisterRequest {
                                 key: key.to_vec(),
-                                set: set.clone(),
+                                set: set.to_vec(),
                                 request: request_to_wire(request),
                             },
                         },
@@ -906,29 +1127,23 @@ impl Replicas {
                 }
             }
         };
-        send(out);
+        send(op.config().replicas(), out);
         let result = loop {
-            match op.outcome() {
-                Some(Outcome::Conflict) => {
-                    break Err(Failure::new(
-                        FailureKind::Failed,
-                        format!(
-                            "[state.{name}]: a write, or more than {} compare-and-sets, replaced \
-                             the value after this operation first stored its own; it may or may \
-                             not have taken effect",
-                            register::LINEAGE - 1
-                        ),
-                    ));
-                }
-                Some(outcome) => break Ok(outcome.clone()),
-                None => {}
+            if let Some(outcome) = op.outcome() {
+                break Ok(outcome.clone());
             }
             tokio::select! {
                 reply = replies.recv() => match reply {
-                    Some((from, reply)) => send(op.handle(from, reply)),
+                    Some((from, reply)) => {
+                        let out = op.handle(from, reply);
+                        send(op.config().replicas(), out);
+                    }
                     None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
                 },
-                () = tokio::time::sleep(RESEND) => send(op.tick()),
+                () = tokio::time::sleep(RESEND) => {
+                    let out = op.tick();
+                    send(op.config().replicas(), out);
+                }
                 () = tokio::time::sleep_until(deadline.into()) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
@@ -937,12 +1152,9 @@ impl Replicas {
                 }
             }
         };
-        if let Some(known) = self
-            .fences
-            .lock()
-            .expect("fences lock")
-            .get_mut(&(name.to_string(), key.to_vec()))
         {
+            let mut fences = self.fences.lock().expect("fences lock");
+            let known = fences.entry((name.to_string(), key.to_vec())).or_default();
             known.1 = known.1.max(op.epoch());
         }
         self.operations
@@ -969,6 +1181,17 @@ impl Replicas {
         request: Request<Vec<u8>>,
     ) -> Option<Reply<Vec<u8>>> {
         self.learn(mesh, set);
+        // A worker that joined without state answers nothing until it has
+        // learned every key's pin.
+        if self.is_catching_up() {
+            return Some(Reply {
+                id: request.id(),
+                incarnation: self.incarnation,
+                recovered: Vec::new(),
+                sealed_from: Vec::new(),
+                answer: Answer::Recovering,
+            });
+        }
         let k = (name.to_string(), key.to_vec());
         let turn = self.turn(&k);
         let _turn = turn.lock().await;
@@ -981,13 +1204,27 @@ impl Replicas {
                 self.recover_register(mesh, name, key, set);
                 return Some(reply);
             }
-            if !set.is_empty() && replicas.register.set().is_empty() {
+            // A growth's requests name sets that the old set chose; only a
+            // key's first set must be the one placement gives.
+            let first_use = matches!(
+                request,
+                Request::Query { .. }
+                    | Request::Prepare { .. }
+                    | Request::Store { .. }
+                    | Request::Recover { .. }
+            );
+            if first_use
+                && !set.is_empty()
+                && replicas.register.set().is_empty()
+                && !replicas.register.durable().awaiting
+            {
                 let agreed = self.agreed_set(mesh, name, key, set);
                 if agreed != set {
                     return Some(Reply {
                         id: request.id(),
                         incarnation: self.incarnation,
                         recovered: replicas.register.durable().recovered.clone(),
+                        sealed_from: Vec::new(),
                         answer: Answer::Pinned { set: agreed },
                     });
                 }
@@ -1324,8 +1561,10 @@ impl Replicas {
 
     /// The epoch number an operation on `key` of `name` carries: the
     /// largest this worker knows for the key, after an increment of the
-    /// key's counter if its replica set changed since this worker's last
-    /// operation on it.
+    /// key's counter on `config`'s set if this worker's last operation on
+    /// the key completed on a set that neither holds that set nor lies in
+    /// it. A growth makes no such change: the grown set holds the old one,
+    /// and the value with it.
     async fn fence(
         &self,
         mesh: &Arc<Mesh>,
@@ -1335,21 +1574,32 @@ impl Replicas {
         deadline: Instant,
     ) -> Result<u64, Failure> {
         let k = (name.to_string(), key.to_vec());
-        let set = config.replicas().to_vec();
-        let known = self.fences.lock().expect("fences lock").get(&k).cloned();
-        let epoch = match known {
-            Some((last, epoch)) if last == set => return Ok(epoch),
-            None => 0,
-            Some((_, epoch)) => {
-                let made = self.increment(mesh, name, key, config, deadline).await?;
-                epoch.max(made.number)
-            }
-        };
+        let set = config.replicas();
+        let (last, epoch) = self
+            .fences
+            .lock()
+            .expect("fences lock")
+            .get(&k)
+            .cloned()
+            .unwrap_or_default();
+        let nested = last.iter().all(|w| set.contains(w)) || set.iter().all(|w| last.contains(w));
+        if nested {
+            return Ok(epoch);
+        }
+        let made = self.increment(mesh, name, key, config, deadline).await?;
         let mut fences = self.fences.lock().expect("fences lock");
-        let entry = fences.entry(k).or_insert((set.clone(), 0));
-        entry.0 = set;
-        entry.1 = entry.1.max(epoch);
+        let entry = fences.entry(k).or_default();
+        entry.1 = entry.1.max(epoch).max(made.number);
         Ok(entry.1)
+    }
+
+    /// Records that an operation on `key` of `name` completed on `set` in
+    /// `epoch`.
+    fn completed(&self, k: &RegisterKey, set: &[WorkerId], epoch: u64) {
+        let mut fences = self.fences.lock().expect("fences lock");
+        let entry = fences.entry(k.clone()).or_default();
+        entry.0 = set.to_vec();
+        entry.1 = entry.1.max(epoch);
     }
 
     /// Increments the epoch counter of `key` of `name` on `config`'s
@@ -1532,25 +1782,33 @@ impl Replicas {
                 self.route_epoch_reply(link.worker, epoch_reply_from_wire(reply));
             }
             StateMessage::RegisterKeys { id } => {
-                let from = link.worker;
-                let keys = self
+                // From now on, the first set this worker accepts for a key
+                // is placed with the asker in view: a key first used later
+                // is one the asker learns of as any other worker does.
+                self.learn(mesh, &[link.worker]);
+                let pins = self
                     .registers
                     .lock()
                     .expect("registers lock")
                     .iter()
-                    .filter(|((n, _), r)| *n == name && r.register.set().contains(&from))
-                    .map(|((_, key), _)| wire::ByteKey(key.clone()))
+                    .filter(|((n, _), r)| *n == name && !r.register.set().is_empty())
+                    .map(|((_, key), r)| wire::KeyPin {
+                        key: key.clone(),
+                        set: r.register.set().to_vec(),
+                    })
                     .collect();
+                // A worker that lost its state may have held pins it cannot
+                // list. One that joined without state held none.
                 answer(StateMessage::RegisterKeysAnswer {
                     id,
-                    keys,
+                    pins,
                     complete: !self.is_amnesic(),
                 });
             }
-            StateMessage::RegisterKeysAnswer { id, keys, complete } => {
+            StateMessage::RegisterKeysAnswer { id, pins, complete } => {
                 if let Some(tx) = self.catch_ups.lock().expect("catch-ups lock").get(&id) {
-                    let keys = keys.into_iter().map(|k| k.0).collect();
-                    let _ = tx.send((link.worker, name, keys, complete));
+                    let pins = pins.into_iter().map(|p| (p.key, p.set)).collect();
+                    let _ = tx.send((link.worker, name, pins, complete));
                 }
             }
             StateMessage::RegisterReply { reply, .. } => {
@@ -1696,6 +1954,7 @@ fn tag_from_wire(t: RegisterTag) -> register::Tag {
 }
 
 fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
+    let lineage = |l: Vec<register::Tag>| l.into_iter().map(tag_to_wire).collect();
     match r {
         Request::Query { id, epoch } => RegisterRequest::Query {
             id: id_to_wire(id),
@@ -1712,18 +1971,64 @@ fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
             epoch,
             tag,
             value,
-            lineage,
+            lineage: l,
         } => RegisterRequest::Store {
             id: id_to_wire(id),
             epoch,
             tag: tag_to_wire(tag),
             value,
-            lineage: lineage.into_iter().map(tag_to_wire).collect(),
+            lineage: lineage(l),
+        },
+        Request::Freeze {
+            id,
+            epoch,
+            ballot,
+            to,
+        } => RegisterRequest::Freeze {
+            id: id_to_wire(id),
+            epoch,
+            ballot: tag_to_wire(ballot),
+            to,
+        },
+        Request::Seal {
+            id,
+            epoch,
+            ballot,
+            to,
+            tag,
+            value,
+            lineage: l,
+        } => RegisterRequest::Seal {
+            id: id_to_wire(id),
+            epoch,
+            ballot: tag_to_wire(ballot),
+            to,
+            tag: tag_to_wire(tag),
+            value,
+            lineage: lineage(l),
+        },
+        Request::Install {
+            id,
+            epoch,
+            from,
+            tag,
+            value,
+            lineage: l,
+            adopted,
+        } => RegisterRequest::Install {
+            id: id_to_wire(id),
+            epoch,
+            from,
+            tag: tag_to_wire(tag),
+            value,
+            lineage: lineage(l),
+            adopted,
         },
     }
 }
 
 fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
+    let lineage = |l: Vec<RegisterTag>| l.into_iter().map(tag_from_wire).collect();
     match r {
         RegisterRequest::Query { id, epoch } => Request::Query {
             id: id_from_wire(id),
@@ -1742,13 +2047,58 @@ fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
             epoch,
             tag,
             value,
-            lineage,
+            lineage: l,
         } => Request::Store {
             id: id_from_wire(id),
             epoch,
             tag: tag_from_wire(tag),
             value,
-            lineage: lineage.into_iter().map(tag_from_wire).collect(),
+            lineage: lineage(l),
+        },
+        RegisterRequest::Freeze {
+            id,
+            epoch,
+            ballot,
+            to,
+        } => Request::Freeze {
+            id: id_from_wire(id),
+            epoch,
+            ballot: tag_from_wire(ballot),
+            to,
+        },
+        RegisterRequest::Seal {
+            id,
+            epoch,
+            ballot,
+            to,
+            tag,
+            value,
+            lineage: l,
+        } => Request::Seal {
+            id: id_from_wire(id),
+            epoch,
+            ballot: tag_from_wire(ballot),
+            to,
+            tag: tag_from_wire(tag),
+            value,
+            lineage: lineage(l),
+        },
+        RegisterRequest::Install {
+            id,
+            epoch,
+            from,
+            tag,
+            value,
+            lineage: l,
+            adopted,
+        } => Request::Install {
+            id: id_from_wire(id),
+            epoch,
+            from,
+            tag: tag_from_wire(tag),
+            value,
+            lineage: lineage(l),
+            adopted,
         },
     }
 }
@@ -1769,6 +2119,7 @@ fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
         id: id_to_wire(r.id),
         incarnation: r.incarnation,
         recovered: recovered_to_wire(&r.recovered),
+        sealed_from: r.sealed_from,
         answer: match r.answer {
             Answer::Query {
                 tag,
@@ -1776,12 +2127,14 @@ fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
                 lineage: l,
                 adopted,
                 promised,
+                moving,
             } => RegisterAnswer::Query {
                 tag: tag_to_wire(tag),
                 value,
                 lineage: lineage(l),
                 adopted,
                 promised: tag_to_wire(promised),
+                moving,
             },
             Answer::Promise {
                 tag,
@@ -1801,6 +2154,21 @@ fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
             Answer::Fenced { epoch } => RegisterAnswer::Fenced { epoch },
             Answer::Pinned { set } => RegisterAnswer::Pinned { set },
             Answer::Recovering => RegisterAnswer::Recovering {},
+            Answer::Moving { to } => RegisterAnswer::Moving { to },
+            Answer::Sealed {
+                ballot,
+                to,
+                tag,
+                value,
+                lineage: l,
+            } => RegisterAnswer::Sealed {
+                ballot: tag_to_wire(ballot),
+                to,
+                tag: tag_to_wire(tag),
+                value,
+                lineage: lineage(l),
+            },
+            Answer::Awaiting => RegisterAnswer::Awaiting {},
         },
     }
 }
@@ -1815,6 +2183,7 @@ fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
             .iter()
             .map(|r| (r.worker, r.incarnation))
             .collect(),
+        sealed_from: r.sealed_from,
         answer: match r.answer {
             RegisterAnswer::Query {
                 tag,
@@ -1822,12 +2191,14 @@ fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
                 lineage: l,
                 adopted,
                 promised,
+                moving,
             } => Answer::Query {
                 tag: tag_from_wire(tag),
                 value,
                 lineage: lineage(l),
                 adopted,
                 promised: tag_from_wire(promised),
+                moving,
             },
             RegisterAnswer::Promise {
                 tag,
@@ -1847,6 +2218,21 @@ fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
             RegisterAnswer::Fenced { epoch } => Answer::Fenced { epoch },
             RegisterAnswer::Pinned { set } => Answer::Pinned { set },
             RegisterAnswer::Recovering {} => Answer::Recovering,
+            RegisterAnswer::Moving { to } => Answer::Moving { to },
+            RegisterAnswer::Sealed {
+                ballot,
+                to,
+                tag,
+                value,
+                lineage: l,
+            } => Answer::Sealed {
+                ballot: tag_from_wire(ballot),
+                to,
+                tag: tag_from_wire(tag),
+                value,
+                lineage: lineage(l),
+            },
+            RegisterAnswer::Awaiting {} => Answer::Awaiting,
         },
     }
 }
@@ -1864,6 +2250,17 @@ fn durable_of(r: &KeyReplicas) -> DurableRegister {
         set: d.set.clone(),
         recovered: recovered_to_wire(&d.recovered),
         recovering: r.register.is_recovering(),
+        moving: d.moving.clone(),
+        sealed: d.sealed.as_ref().map(|s| DurableSeal {
+            from: s.from.clone(),
+            ballot: tag_to_wire(s.ballot),
+            promised: tag_to_wire(s.promised),
+            to: s.to.clone(),
+            tag: tag_to_wire(s.tag),
+            value: s.value.clone(),
+            lineage: s.lineage.iter().copied().map(tag_to_wire).collect(),
+        }),
+        awaiting: d.awaiting,
         counter: DurableCounter {
             epoch: epoch_to_wire(counter.epoch),
             accepted: epoch_to_wire(counter.accepted),
