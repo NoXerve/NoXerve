@@ -21,7 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use noxerve_placement::balance::{LoadBound, Loads, Rng, bounded, bounded_order, two_choices};
+use noxerve_placement::balance::{
+    LoadBound, Loads, bounded, bounded_order, call_pair, two_choices,
+};
+use noxerve_placement::draw::{DrawKey, NodeDraws, Purpose, draw, index};
 use noxerve_placement::fanout::relay::{Message, Output, Relay, RelayConfig};
 use noxerve_placement::fanout::{FanoutPlan, FanoutTree, children};
 use noxerve_placement::{GroupSalt, Needs, Profile, View, WorkerId, place, place_on};
@@ -332,9 +335,9 @@ proptest! {
         let view = View::new(1, m);
         let load = loads_of(&view, &raw);
         let cost = |w: WorkerId| load.get(&w).copied().unwrap_or(1000) as f64;
-        let mut rng = Rng::new(seed);
-        for _ in 0..draws {
-            match two_choices(view.members(), local, cost, &mut rng) {
+        let key = DrawKey::derive(&seed.to_be_bytes());
+        for attempt in 0..draws as u32 {
+            match two_choices(view.members(), local, cost, call_pair(&key, b"call", attempt)) {
                 Some(w) => prop_assert!(view.contains(w), "{w} is not in the view"),
                 None => prop_assert!(view.members().is_empty()),
             }
@@ -342,8 +345,9 @@ proptest! {
     }
 
     /// R5 with load: the power of two choices is deterministic: the same
-    /// members, costs and seed give the same sequence of choices, with the
-    /// costs a caller's `Loads` computes from the same observations.
+    /// members, costs, seed and call give the same choice for each attempt,
+    /// with the costs a caller's `Loads` computes from the same
+    /// observations.
     #[test]
     fn two_choices_is_deterministic_for_a_seed(
         m in members(), local in prop::option::of(0u64..40), seed in any::<u64>(),
@@ -364,11 +368,110 @@ proptest! {
         };
         let run = || {
             let (loads, now) = observe();
-            let mut rng = Rng::new(seed);
-            (0..10).map(|_| loads.choose(view.members(), local, now, &mut rng)).collect::<Vec<_>>()
+            let key = DrawKey::derive(&seed.to_be_bytes());
+            (0..10)
+                .map(|a| loads.choose(view.members(), local, now, call_pair(&key, b"call", a)))
+                .collect::<Vec<_>>()
         };
         prop_assert_eq!(run(), run());
     }
+}
+
+// ---------------------------------------------------------------------------
+// R5 draws by pedigree
+// ---------------------------------------------------------------------------
+
+/// A pedigree, as a short byte string, and a purpose.
+fn position() -> impl Strategy<Value = (Vec<u8>, usize, u64)> {
+    (
+        prop::collection::vec(any::<u8>(), 0..24),
+        0..Purpose::ALL.len(),
+        any::<u64>(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(CASES))]
+
+    /// R5, draws: a call's draws do not change when other calls are drawn
+    /// first. A draw is a function of the seed and its position (pedigree,
+    /// purpose, counter) only, so drawing any other positions before it, in
+    /// any order, leaves it as it was; so does a choice made from it.
+    #[test]
+    fn draws_do_not_depend_on_other_draws(
+        seed in any::<u64>(), mine in position(), others in prop::collection::vec(position(), 0..20),
+        m in members(), attempts in 1u32..4,
+    ) {
+        let key = DrawKey::derive(&seed.to_be_bytes());
+        let (pedigree, purpose, counter) = &mine;
+        let alone = draw(&key, pedigree, Purpose::ALL[*purpose], *counter);
+        let view = View::new(1, m);
+        let cost = |w: WorkerId| (w % 7) as f64;
+        let choose = |a| two_choices(view.members(), None, cost, call_pair(&key, pedigree, a));
+        let chosen: Vec<_> = (0..attempts).map(choose).collect();
+        // Other calls draw, in the order given and then in reverse.
+        for order in [others.clone(), others.iter().rev().cloned().collect()] {
+            for (p, u, c) in &order {
+                let _ = draw(&key, p, Purpose::ALL[*u], *c);
+                let _ = two_choices(view.members(), None, cost, call_pair(&key, p, 0));
+            }
+            prop_assert_eq!(draw(&key, pedigree, Purpose::ALL[*purpose], *counter), alone);
+            prop_assert_eq!((0..attempts).map(choose).collect::<Vec<_>>(), chosen.clone());
+        }
+    }
+
+    /// R5, draws: positions that differ draw apart. Two draws that differ
+    /// in pedigree, purpose or counter are equal only by a 64-bit
+    /// collision, and the length prefixes keep a pedigree and a purpose
+    /// from running into each other.
+    #[test]
+    fn distinct_positions_draw_apart(seed in any::<u64>(), a in position(), b in position()) {
+        prop_assume!(a != b);
+        let key = DrawKey::derive(&seed.to_be_bytes());
+        prop_assert_ne!(
+            draw(&key, &a.0, Purpose::ALL[a.1], a.2),
+            draw(&key, &b.0, Purpose::ALL[b.1], b.2)
+        );
+    }
+
+    /// R5, draws: an index is in range, and the node loop's streams of one
+    /// purpose in one round do not depend on the streams of other purposes
+    /// taken before them.
+    #[test]
+    fn node_streams_are_their_own(
+        seed in any::<u64>(), node in any::<u64>(), incarnation in any::<u64>(),
+        round in 0u64..1_000_000, before in prop::collection::vec(0..Purpose::ALL.len(), 0..8),
+        n in 1usize..64,
+    ) {
+        let key = DrawKey::derive(&seed.to_be_bytes());
+        let mut plain = NodeDraws::new(key.clone(), node, incarnation);
+        plain.set_round(round);
+        let mut busy = NodeDraws::new(key, node, incarnation);
+        busy.set_round(round);
+        for &u in &before {
+            if Purpose::ALL[u] != Purpose::Peers {
+                let _ = busy.stream(Purpose::ALL[u]);
+            }
+        }
+        let x = plain.stream(Purpose::Peers).next_u64();
+        prop_assert_eq!(busy.stream(Purpose::Peers).next_u64(), x);
+        prop_assert!(index(x, n) < n);
+    }
+}
+
+#[test]
+fn draws_spread_evenly() {
+    // Over 16 buckets, 16,000 draws of consecutive counters: each bucket
+    // within 15% of its share.
+    let key = DrawKey::derive(b"spread");
+    let mut counts = [0u32; 16];
+    for c in 0..16_000 {
+        counts[index(draw(&key, b"call", Purpose::TwoChoices, c), 16)] += 1;
+    }
+    assert!(
+        counts.iter().all(|&c| (850..1150).contains(&c)),
+        "{counts:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +604,8 @@ proptest! {
     #[test]
     fn relay_delivers_each_message_at_most_once(input in deliveries(), seed in any::<u64>()) {
         let config = RelayConfig { fanout: 2, ..RelayConfig::default() };
-        let mut relay = Relay::new(1, FanoutPlan::new(&salt(), &View::new(1, 1..=6)), config, seed);
+        let draws = NodeDraws::new(DrawKey::derive(&seed.to_be_bytes()), 1, 1);
+        let mut relay = Relay::new(1, FanoutPlan::new(&salt(), &View::new(1, 1..=6)), config, draws);
         let mut delivered: BTreeMap<(WorkerId, u64), usize> = BTreeMap::new();
         let mut received = BTreeSet::new();
         let mut count = |out: Vec<Output>| {

@@ -11,7 +11,8 @@
 
 use crate::report::{Limit, Report};
 use crate::{Args, key, salt};
-use noxerve_placement::balance::{LoadBound, Rng, bounded, two_choices};
+use noxerve_placement::balance::{LoadBound, Rng, bounded, call_pair, two_choices};
+use noxerve_placement::draw::DrawKey;
 use noxerve_placement::{View, WorkerId, place};
 
 pub fn run(args: &Args, r: &mut Report) {
@@ -79,11 +80,13 @@ fn choices(args: &Args, r: &mut Report) {
     let members: Vec<WorkerId> = (0..n as WorkerId).collect();
     let calls = 8 * n;
     let mut rng = Rng::new(args.seed ^ 0x2c);
+    let key = DrawKey::derive(&args.seed.to_be_bytes());
     let (mut one, mut two) = (vec![0u64; n], vec![0u64; n]);
-    for _ in 0..calls {
+    for call in 0..calls {
         one[rng.index(n)] += 1;
-        let w =
-            two_choices(&members, None, |w| two[w as usize] as f64, &mut rng).expect("a worker");
+        // Each call draws at its own pedigree: its number.
+        let pair = call_pair(&key, &(call as u64).to_be_bytes(), 0);
+        let w = two_choices(&members, None, |w| two[w as usize] as f64, pair).expect("a worker");
         two[w as usize] += 1;
     }
     let mean = calls as f64 / n as f64;

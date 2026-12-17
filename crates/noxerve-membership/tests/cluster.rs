@@ -748,3 +748,35 @@ fn three_sides_merge_into_one_view() {
         );
     }
 }
+
+/// Two runs of one seed give the same event log, member by member and
+/// round by round, through joins, a crash and loss: every choice a member
+/// makes is a draw by pedigree, a function of the seed, the member, its
+/// incarnation, the purpose and its round, so nothing outside the run's
+/// inputs enters it.
+#[test]
+fn one_seed_gives_one_event_log() {
+    let run = |seed: u64| {
+        let (mut sim, _) = grow(seed, 12, 0.05);
+        sim.crash(5);
+        sim.run_for(rounds(40.0));
+        let log: Vec<String> = sim
+            .records()
+            .iter()
+            .map(|r| format!("{:?} {} {:?}", r.at, r.observer, r.event))
+            .collect();
+        let views: Vec<Vec<WorkerId>> = sim
+            .running()
+            .iter()
+            .map(|&id| sim.member(id).view().members().to_vec())
+            .collect();
+        (log, views, sim.stats().clone())
+    };
+    for seed in SEEDS {
+        let (a, b) = (run(seed), run(seed));
+        assert!(!a.0.is_empty(), "seed {seed}: nothing was recorded");
+        assert_eq!(a.0, b.0, "seed {seed}: the event logs differ");
+        assert_eq!(a.1, b.1, "seed {seed}: the views differ");
+        assert_eq!(a.2, b.2, "seed {seed}: the counters differ");
+    }
+}

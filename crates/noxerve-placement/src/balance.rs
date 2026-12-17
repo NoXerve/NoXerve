@@ -13,7 +13,7 @@
 //!   above every load, so the choice is the ranking's first member: key
 //!   affinity holds whenever no member is overloaded ([`bounded`]).
 //! - **A call without a key: power of two choices.** The caller draws two
-//!   members of the view at random and takes the one with the lower cost,
+//!   members of the view and takes the one with the lower cost,
 //!   (calls in flight + 1) × latency, where latency is a peak EWMA
 //!   ([`two_choices`], [`Loads::choose`]). When the call can also run on the
 //!   caller's own worker, that worker is a third candidate; its latency is
@@ -21,17 +21,22 @@
 //!
 //! [`Loads`] keeps what one caller knows of each worker: the calls it has
 //! in flight there, and the latency estimate. Everything here is a pure
-//! function of its inputs and of the [`Rng`]'s seed, with time passed in by
-//! the caller, so choices are reproducible.
+//! function of its inputs, with time passed in by the caller, so choices are
+//! reproducible. The two members a call compares come from two draws at the
+//! call's own pedigree ([`crate::draw`]): `draw(key, request, two-choices,
+//! 2a)` and `2a + 1` for attempt `a` ([`call_pair`]), so a call's choice
+//! does not depend on the choices of other calls.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::WorkerId;
+use crate::draw::{DrawKey, Purpose, draw, index};
 
 /// A small, seeded pseudo-random generator (SplitMix64, Steele, Lea and
-/// Flood). Choices never read the operating system's randomness, so that
-/// the same seed and inputs give the same choices.
+/// Flood), for a choice that needs many numbers at one position: seed it
+/// from one draw ([`crate::draw`]), so that the stream is that position's
+/// own. Choices never read the operating system's randomness.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
@@ -151,9 +156,26 @@ fn pick_bounded(ranked: &[WorkerId], loads: &[u64], bound: LoadBound) -> Option<
     Some(loads.iter().position(|&l| l < capacity).unwrap_or(0))
 }
 
-/// Power of two choices: two distinct members of `members` drawn at
-/// random, plus `local` when it is one of `members`, and the one with the
-/// lowest `cost` wins. Ties go to `local`, then to the member drawn first.
+/// The two draws of attempt `attempt` of the call `request` for
+/// [`two_choices`]: `draw(key, request, two-choices, 2 × attempt)` and the
+/// next counter.
+pub fn call_pair(key: &DrawKey, request: &[u8], attempt: u32) -> (u64, u64) {
+    let c = 2 * u64::from(attempt);
+    (
+        draw(key, request, Purpose::TwoChoices, c),
+        draw(key, request, Purpose::TwoChoices, c + 1),
+    )
+}
+
+/// Power of two choices: two distinct members of `members` chosen by the
+/// draws `pair`, plus `local` when it is one of `members`, and the one with
+/// the lowest `cost` wins. Ties go to `local`, then to the member drawn
+/// first.
+///
+/// The members other than `local` are taken in ascending order of worker
+/// id, whatever order `members` lists them in; with `n` of them, the first
+/// is at index `index(pair.0, n)` and the second at `(first + 1 +
+/// index(pair.1, n − 1)) mod n`. With one, it is the only one.
 ///
 /// `local` is the caller's own worker when the call may run there; it is
 /// always a candidate, because running a call where it is costs no link.
@@ -163,22 +185,24 @@ pub fn two_choices(
     members: &[WorkerId],
     local: Option<WorkerId>,
     cost: impl Fn(WorkerId) -> f64,
-    rng: &mut Rng,
+    pair: (u64, u64),
 ) -> Option<WorkerId> {
     let local = local.filter(|l| members.contains(l));
-    let others: Vec<WorkerId> = members
+    let mut others: Vec<WorkerId> = members
         .iter()
         .copied()
         .filter(|&w| Some(w) != local)
         .collect();
+    others.sort_unstable();
+    others.dedup();
     let mut candidates: Vec<WorkerId> = local.into_iter().collect();
     match others.len() {
         0 => {}
         1 => candidates.push(others[0]),
         n => {
-            let a = rng.index(n);
+            let a = index(pair.0, n);
             // A second index, distinct from the first.
-            let b = (a + 1 + rng.index(n - 1)) % n;
+            let b = (a + 1 + index(pair.1, n - 1)) % n;
             candidates.push(others[a]);
             candidates.push(others[b]);
         }
@@ -326,15 +350,16 @@ impl Loads {
 
     /// Where a call without a key goes: [`two_choices`] among `members` at
     /// `now`, by [`Loads::cost`], with `local` as the third candidate when
-    /// the call may run on the caller's own worker.
+    /// the call may run on the caller's own worker, and `pair` the call's
+    /// draws for this attempt ([`call_pair`]).
     pub fn choose(
         &self,
         members: &[WorkerId],
         local: Option<WorkerId>,
         now: Duration,
-        rng: &mut Rng,
+        pair: (u64, u64),
     ) -> Option<WorkerId> {
-        two_choices(members, local, |w| self.cost(w, now), rng)
+        two_choices(members, local, |w| self.cost(w, now), pair)
     }
 }
 
@@ -422,14 +447,26 @@ mod tests {
 
     #[test]
     fn two_choices_prefers_the_cheaper_and_the_local() {
-        let mut rng = Rng::new(1);
+        let key = DrawKey::derive(b"test");
         let members = [1, 2];
         let cost = |w| if w == 1 { 5.0 } else { 1.0 };
-        for _ in 0..20 {
-            assert_eq!(two_choices(&members, None, cost, &mut rng), Some(2));
-            assert_eq!(two_choices(&members, Some(1), |_| 1.0, &mut rng), Some(1));
+        for attempt in 0..20 {
+            let pair = call_pair(&key, b"call", attempt);
+            assert_eq!(two_choices(&members, None, cost, pair), Some(2));
+            assert_eq!(two_choices(&members, Some(1), |_| 1.0, pair), Some(1));
         }
-        assert_eq!(two_choices(&[], Some(1), cost, &mut rng), None);
-        assert_eq!(two_choices(&[4], Some(9), cost, &mut rng), Some(4));
+        let pair = call_pair(&key, b"call", 0);
+        assert_eq!(two_choices(&[], Some(1), cost, pair), None);
+        assert_eq!(two_choices(&[4], Some(9), cost, pair), Some(4));
+    }
+
+    #[test]
+    fn two_choices_ignores_the_order_of_the_members() {
+        let key = DrawKey::derive(b"test");
+        let pair = call_pair(&key, b"call", 3);
+        let cost = |w: WorkerId| w as f64;
+        let a = two_choices(&[5, 1, 9, 3], None, cost, pair);
+        let b = two_choices(&[9, 3, 5, 1], None, cost, pair);
+        assert_eq!(a, b);
     }
 }

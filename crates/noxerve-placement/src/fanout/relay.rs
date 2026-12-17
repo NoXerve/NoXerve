@@ -21,14 +21,15 @@
 //!   pulls it from the member that told it. Checks to the same member are
 //!   merged into one digest.
 //! - **Gossip.** As a safety net, for `digest_rounds` digests after it last
-//!   delivered something new, a member also sends its digest to one random
-//!   member every `digest_ticks` ticks. A member that learns of messages it
+//!   delivered something new, a member also sends its digest to one member
+//!   drawn at random every `digest_ticks` ticks. A member that learns of messages it
 //!   lacks pulls them from the digest's sender; a member that knows more
 //!   answers with its own digest, so the other side pulls. This finds what
 //!   both a parent and a grandparent failed to deliver, and the last message
 //!   of a burst, which no gap reveals.
 //! - **Pulls.** A missing message is pulled first from whoever revealed it,
-//!   or else from its parent in the tree, then from random members. A pull
+//!   or else from its parent in the tree, then from members drawn at
+//!   random. A pull
 //!   moves on to the next member when the one asked is reported
 //!   [unreachable](Relay::unreachable) or leaves the view, or after
 //!   `pull_ticks` ticks without an answer, at most `pull_attempts` times;
@@ -40,12 +41,17 @@
 //! The relay opens no sockets and reads no clock: the caller calls
 //! [`Relay::tick`] at a pace of its choosing, a tick carrying no value,
 //! and sends the messages it returns. Every wait is a count of those
-//! ticks. Randomness comes from a seed. Every message is delivered at most
-//! once per member; messages from one sender may be delivered out of
-//! order.
+//! ticks. Every random choice is a draw by pedigree ([`crate::draw`]): the
+//! digest's member at the pedigree of the member's own loop, counted by its
+//! ticks ([`Purpose::FanoutDigest`]), and the member a pull asks at the
+//! pedigree of the message, `(sender, seq)`, counted by the pull's attempts
+//! ([`Purpose::FanoutPull`]). No choice depends on the order of others.
+//! Every message is delivered at most once per member; messages from one
+//! sender may be delivered out of order.
 
 use super::{FanoutPlan, FanoutTree};
 use crate::WorkerId;
+use crate::draw::{NodeDraws, Purpose, index, message_pedigree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -205,7 +211,7 @@ pub struct Relay {
     me: WorkerId,
     config: RelayConfig,
     plan: FanoutPlan,
-    rng: u64,
+    draws: NodeDraws,
     next_seq: u64,
     logs: BTreeMap<WorkerId, SenderLog>,
     pending: BTreeMap<(WorkerId, u64), Pending>,
@@ -227,13 +233,14 @@ const TREE_CACHE: usize = 64;
 const MAX_GAP: u64 = 4096;
 
 impl Relay {
-    /// A relay for member `me`, over `plan`.
-    pub fn new(me: WorkerId, plan: FanoutPlan, config: RelayConfig, seed: u64) -> Self {
+    /// A relay for member `me`, over `plan`, drawing with `draws`: the
+    /// draws of `me`'s own loop.
+    pub fn new(me: WorkerId, plan: FanoutPlan, config: RelayConfig, draws: NodeDraws) -> Self {
         Self {
             me,
             config,
             plan,
-            rng: seed,
+            draws,
             next_seq: 1,
             logs: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -333,6 +340,7 @@ impl Relay {
     pub fn tick(&mut self) -> Vec<Output> {
         self.ticks += 1;
         let now = self.ticks;
+        self.draws.set_round(now);
         let mut out = Vec::new();
         self.pull_due(&mut out);
         let due: Vec<WorkerId> = self
@@ -357,7 +365,8 @@ impl Relay {
         if self.digests_left > 0 && now >= self.next_digest {
             self.digests_left -= 1;
             self.next_digest = now + u64::from(self.config.digest_ticks.max(1));
-            if let Some(to) = self.random_member() {
+            let draw = self.draws.stream(Purpose::FanoutDigest).next_u64();
+            if let Some(to) = self.member_at(draw) {
                 out.push(Output::Send {
                     to,
                     message: Message::Digest {
@@ -545,6 +554,7 @@ impl Relay {
             return Some(hint);
         }
         let last = p.last;
+        let attempts = p.attempts;
         if p.parent_asked != Some(epoch) {
             p.parent_asked = Some(epoch);
             let me = self.me;
@@ -556,12 +566,16 @@ impl Relay {
             }
         }
         // Another member than the one asked last, if a few draws find one.
-        let mut pick = self.random_member();
-        for _ in 0..8 {
+        // The draws are the message's own, numbered by the pull's attempt.
+        let base = u64::from(attempts) * 8;
+        let pedigree = message_pedigree(sender, seq);
+        let mut pick = None;
+        for i in 0..8 {
+            let draw = self.draws.draw_at(&pedigree, Purpose::FanoutPull, base + i);
+            pick = self.member_at(draw);
             if pick != last {
                 break;
             }
-            pick = self.random_member();
         }
         pick
     }
@@ -586,31 +600,29 @@ impl Relay {
             .collect()
     }
 
-    fn random_member(&mut self) -> Option<WorkerId> {
-        let members = self.plan.members();
-        let others = members.len() - usize::from(self.plan.contains(self.me));
-        if others == 0 {
-            return None;
-        }
-        loop {
-            // SplitMix64 (Steele, Lea and Flood, 2014).
-            self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.rng;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            let pick = members[((z as u128 * members.len() as u128) >> 64) as usize];
-            if pick != self.me {
-                return Some(pick);
-            }
-        }
+    /// The member other than this one that `draw` picks: by index among
+    /// the others, in the plan's order.
+    fn member_at(&self, draw: u64) -> Option<WorkerId> {
+        let others: Vec<WorkerId> = self
+            .plan
+            .members()
+            .iter()
+            .copied()
+            .filter(|&m| m != self.me)
+            .collect();
+        (!others.is_empty()).then(|| others[index(draw, others.len())])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::DrawKey;
     use crate::{GroupSalt, View};
+
+    fn draws(me: WorkerId, seed: u64) -> NodeDraws {
+        NodeDraws::new(DrawKey::derive(&seed.to_be_bytes()), me, 1)
+    }
 
     fn plan(epoch: u64, members: impl IntoIterator<Item = WorkerId>) -> FanoutPlan {
         FanoutPlan::new(
@@ -651,7 +663,7 @@ mod tests {
     #[test]
     fn broadcast_goes_to_the_senders_children() {
         let p = plan(1, 1..=10);
-        let mut relay = Relay::new(1, p.clone(), config(), 7);
+        let mut relay = Relay::new(1, p.clone(), config(), draws(1, 7));
         let (seq, out) = relay.broadcast(Arc::from(&b"hi"[..]));
         assert_eq!(seq, 1);
         assert!(matches!(
@@ -671,7 +683,7 @@ mod tests {
         let p = plan(1, 1..=10);
         let tree = p.tree(1, &1u64.to_be_bytes(), 2);
         let me = tree.children(1)[0];
-        let mut relay = Relay::new(me, p, config(), 7);
+        let mut relay = Relay::new(me, p, config(), draws(me, 7));
         let out = relay.receive(1, data(1, 1));
         let delivered = out
             .iter()
@@ -687,7 +699,7 @@ mod tests {
     fn a_gap_is_pulled_from_the_parent_after_a_wait() {
         let p = plan(1, 1..=10);
         let me = 4;
-        let mut relay = Relay::new(me, p.clone(), config(), 7);
+        let mut relay = Relay::new(me, p.clone(), config(), draws(me, 7));
         relay.receive(9, data(1, 3));
         assert_eq!(relay.missing(), 2);
         assert!(
@@ -715,8 +727,8 @@ mod tests {
     #[test]
     fn digests_reveal_the_last_message() {
         let p = plan(1, 1..=10);
-        let mut a = Relay::new(2, p.clone(), config(), 1);
-        let mut b = Relay::new(3, p, config(), 2);
+        let mut a = Relay::new(2, p.clone(), config(), draws(2, 1));
+        let mut b = Relay::new(3, p, config(), draws(3, 2));
         a.receive(1, data(1, 1));
         // `a` gossips to someone; hand its digest to `b` instead.
         let heads = vec![(1, 1)];
@@ -746,7 +758,7 @@ mod tests {
     #[test]
     fn a_member_that_knows_more_answers_a_digest() {
         let p = plan(1, 1..=10);
-        let mut a = Relay::new(2, p, config(), 1);
+        let mut a = Relay::new(2, p, config(), draws(2, 1));
         a.receive(1, data(1, 1));
         let out = sends(&a.receive(
             5,
@@ -779,7 +791,7 @@ mod tests {
     #[test]
     fn digests_stop_after_their_rounds() {
         let p = plan(1, 1..=10);
-        let mut a = Relay::new(2, p, config(), 1);
+        let mut a = Relay::new(2, p, config(), draws(2, 1));
         assert!(a.is_idle(), "a quiet relay may sleep");
         a.receive(1, data(1, 1));
         let mut digests = 0;
@@ -798,7 +810,7 @@ mod tests {
     fn children_and_grandchildren_are_checked() {
         let p = plan(1, 1..=20);
         let tree = p.tree(1, &1u64.to_be_bytes(), 2);
-        let mut relay = Relay::new(1, p, config(), 7);
+        let mut relay = Relay::new(1, p, config(), draws(1, 7));
         relay.broadcast(Arc::from(&b"x"[..]));
         let checked = |out: Vec<Output>| -> Vec<WorkerId> {
             let mut to: Vec<_> = sends(&out)
@@ -830,7 +842,7 @@ mod tests {
         let me = (2..=10)
             .find(|&w| tree.parent(w).is_some_and(|p| p != 1))
             .expect("a member two levels down");
-        let mut relay = Relay::new(me, p1.clone(), config(), 7);
+        let mut relay = Relay::new(me, p1.clone(), config(), draws(me, 7));
         relay.receive(9, data(1, 2));
         let pulls = sends(&ticks(&mut relay, 3));
         let (old_parent, _) = pulls[0];
@@ -854,7 +866,7 @@ mod tests {
     #[test]
     fn a_message_nobody_has_is_reported_lost() {
         let p = plan(1, 1..=10);
-        let mut relay = Relay::new(4, p, config(), 7);
+        let mut relay = Relay::new(4, p, config(), draws(4, 7));
         relay.receive(9, data(1, 2));
         let mut lost = Vec::new();
         let mut pulls = 0;
@@ -879,7 +891,7 @@ mod tests {
     fn a_pull_moves_on_at_once_when_its_member_is_unreachable() {
         let p = plan(1, 1..=10);
         let me = 4;
-        let mut relay = Relay::new(me, p, config(), 7);
+        let mut relay = Relay::new(me, p, config(), draws(me, 7));
         relay.receive(9, data(1, 2));
         let pulls = sends(&ticks(&mut relay, 3));
         let (asked, _) = pulls[0];

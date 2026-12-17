@@ -92,9 +92,11 @@
 //! [`Outgoing`] messages they return over its links. The caller should hand
 //! it every message that arrived before the next tick: a member that was
 //! paused then hears the answers that waited in its queue before it looks
-//! for missing ones. Randomness comes from a seed given at construction, so
-//! a run is fully determined by its inputs; [`sim`] uses that to test whole
-//! clusters in one thread.
+//! for missing ones. Every random choice is a draw by pedigree
+//! ([`noxerve_placement::draw`]): a stream at the pedigree of the member's
+//! worker id and incarnation, for one purpose in one round, so it never
+//! depends on the order of other choices, and a run is fully determined by
+//! its inputs; [`sim`] uses that to test whole clusters in one thread.
 //!
 //! [`Membership::view`] turns the member list into the
 //! [`noxerve_placement::View`] that placement takes as input.
@@ -109,6 +111,8 @@ pub mod sim;
 mod wire;
 
 pub use rng::Rng;
+
+use noxerve_placement::draw::{NodeDraws, Purpose};
 pub use wire::{CLUSTER_KEY, DecodeError, Message, Meta, Status, Update, decode, encode};
 
 use noxerve_placement::{Profile, View, WorkerId};
@@ -663,7 +667,7 @@ pub struct Membership {
     members: BTreeMap<WorkerId, Record>,
     in_view: usize,
     epoch: u64,
-    rng: Rng,
+    draws: NodeDraws,
     seq: u64,
     /// The rounds this member has run: its heartbeat.
     round: u64,
@@ -714,9 +718,10 @@ pub struct Membership {
 impl Membership {
     /// Creates the state machine of worker `id`, reachable at `addr`.
     ///
-    /// `seed` drives every random choice; give each worker a different one.
-    /// The member starts alone, with incarnation 0: call
-    /// [`join`](Self::join) next.
+    /// Every random choice is a draw of `draws`, the draws of this worker's
+    /// own loop ([`NodeDraws`]): a stream per purpose and round, so no
+    /// choice depends on the order of others. The member starts alone, with
+    /// incarnation 0: call [`join`](Self::join) next.
     ///
     /// # Panics
     ///
@@ -728,7 +733,7 @@ impl Membership {
         addr: impl Into<String>,
         meta: Meta,
         config: Config,
-        seed: u64,
+        draws: NodeDraws,
     ) -> Self {
         assert!(
             config.controls >= 1 && config.controls <= config.indirect_checks,
@@ -754,7 +759,7 @@ impl Membership {
             members: BTreeMap::new(),
             in_view: 0,
             epoch: 0,
-            rng: Rng::new(seed ^ id.rotate_left(17)),
+            draws,
             seq: 0,
             round: 0,
             progress: 0,
@@ -788,6 +793,12 @@ impl Membership {
     /// This member's peer ID.
     pub fn id(&self) -> WorkerId {
         self.id
+    }
+
+    /// The next stream of `purpose` in this member's current round.
+    fn stream(&mut self, purpose: Purpose) -> Rng {
+        self.draws.set_round(self.round);
+        Rng::new(self.draws.seed(purpose))
     }
 
     /// This member's link address.
@@ -984,7 +995,7 @@ impl Membership {
             self.joined = true;
             self.join = None;
         } else {
-            let next = self.rng.index(seeds.len());
+            let next = self.stream(Purpose::JoinOrder).index(seeds.len());
             self.join = Some(Joining {
                 seeds,
                 next,
@@ -1325,7 +1336,7 @@ impl Membership {
             // A random phase keeps members from exchanging lists in
             // lockstep.
             let sync = u64::from(self.config.sync_rounds.max(1));
-            self.next_sync = self.round + sync + self.rng.below(sync);
+            self.next_sync = self.round + sync + self.stream(Purpose::SyncPhase).below(sync);
         }
     }
 
@@ -1783,29 +1794,30 @@ impl Membership {
             .and_then(|r| r.meta.get(CLUSTER_KEY))
             .filter(|_| self.config.cluster_aware)
             .cloned();
+        let mut rng = self.stream(Purpose::ProbeHelpers);
         let Some(ts) = target_cluster else {
-            return sample(&self.members, &mut self.rng, count, alive);
+            return sample(&self.members, &mut rng, count, alive);
         };
         let mine = self.meta.get(CLUSTER_KEY).cloned();
         let mut picked = if let Some(mine) = mine.as_ref().filter(|m| **m != ts) {
             let near = count.saturating_sub(controls);
-            let mut picked = sample(&self.members, &mut self.rng, near, |id, r| {
+            let mut picked = sample(&self.members, &mut rng, near, |id, r| {
                 alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(&ts)
             });
             let want = count - picked.len();
-            picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
+            picked.extend(sample(&self.members, &mut rng, want, |id, r| {
                 alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(mine)
             }));
             picked
         } else {
-            sample(&self.members, &mut self.rng, count, |id, r| {
+            sample(&self.members, &mut rng, count, |id, r| {
                 alive(id, r) && r.meta.get(CLUSTER_KEY) == Some(&ts)
             })
         };
         if picked.len() < count {
             let want = count - picked.len();
             let taken = picked.clone();
-            picked.extend(sample(&self.members, &mut self.rng, want, |id, r| {
+            picked.extend(sample(&self.members, &mut rng, want, |id, r| {
                 alive(id, r) && !taken.contains(&id)
             }));
         }
@@ -1913,7 +1925,7 @@ impl Membership {
                     .filter(|(_, r)| fits(self, r))
                     .map(|(&id, _)| id)
                     .collect();
-                self.rng.shuffle(&mut order);
+                self.stream(Purpose::ProbeRing).shuffle(&mut order);
                 let empty = order.is_empty();
                 let ring = if remote {
                     &mut self.remote
@@ -1942,6 +1954,7 @@ impl Membership {
     /// the current pass of its ring.
     fn add_to_order(&mut self, id: WorkerId) {
         let remote = self.members.get(&id).is_some_and(|r| self.is_remote(r));
+        let mut rng = self.stream(Purpose::ProbeInsert);
         let ring = if remote {
             &mut self.remote
         } else {
@@ -1949,14 +1962,15 @@ impl Membership {
         };
         ring.order.push(id);
         let last = ring.order.len() - 1;
-        let j = ring.pos + self.rng.index(ring.order.len() - ring.pos);
+        let j = ring.pos + rng.index(ring.order.len() - ring.pos);
         ring.order.swap(j, last);
     }
 
     /// Up to `count` distinct random members that are alive (not suspected),
     /// never `except`.
     fn pick_alive(&mut self, count: usize, except: Option<WorkerId>) -> Vec<WorkerId> {
-        sample(&self.members, &mut self.rng, count, |id, r| {
+        let mut rng = self.stream(Purpose::Peers);
+        sample(&self.members, &mut rng, count, |id, r| {
             r.status == Status::Alive && Some(id) != except
         })
     }
@@ -2444,13 +2458,21 @@ fn member(id: WorkerId, r: &Record) -> Member<'_> {
 mod tests {
     use super::*;
 
+    fn test_draws(id: WorkerId, seed: u64) -> NodeDraws {
+        NodeDraws::new(
+            noxerve_placement::draw::DrawKey::derive(&seed.to_be_bytes()),
+            id,
+            1,
+        )
+    }
+
     fn new(id: WorkerId) -> Membership {
         Membership::new(
             id,
             format!("test://{id}"),
             Meta::new(),
             Config::default(),
-            1,
+            test_draws(id, 1),
         )
     }
 
@@ -2968,7 +2990,13 @@ mod tests {
         assert_eq!(observers.len(), m.config().observers);
         assert!(!observers.contains(&2));
         // Every member with the same view computes the same observers.
-        let mut other = Membership::new(7, "test://7", Meta::new(), Config::default(), 99);
+        let mut other = Membership::new(
+            7,
+            "test://7",
+            Meta::new(),
+            Config::default(),
+            test_draws(7, 99),
+        );
         other.join([]);
         let all: Vec<Update> = (1..=12).filter(|&i| i != 7).map(|i| alive(i, 0)).collect();
         other.receive(1, gossip(0, all));
@@ -3114,7 +3142,7 @@ mod tests {
             lost_rounds: 15,
             ..Config::default()
         };
-        let mut m = Membership::new(1, "test://1", Meta::new(), config, 1);
+        let mut m = Membership::new(1, "test://1", Meta::new(), config, test_draws(1, 1));
         m.join([]);
         m.receive(3, gossip(0, vec![alive(2, 0), alive(3, 0), alive(4, 0)]));
         m.receive(3, gossip(0, vec![with(alive(2, 0), Status::Dead)]));
@@ -3274,7 +3302,7 @@ mod tests {
             "test://1",
             [(CLUSTER_KEY.to_string(), "a".to_string())].into(),
             Config::default(),
-            7,
+            test_draws(1, 7),
         );
         m.join([]);
         let all = (2..=7)

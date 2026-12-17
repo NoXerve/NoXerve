@@ -26,6 +26,7 @@ use crate::{
     CLUSTER_KEY, Config, Event, Membership, Message, Meta, Outgoing, Rng, Status, decode, encode,
 };
 use noxerve_placement::WorkerId;
+use noxerve_placement::draw::{DrawKey, NodeDraws};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::time::Duration;
@@ -259,6 +260,8 @@ impl Ord for Scheduled {
 pub struct Sim {
     now: Duration,
     rng: Rng,
+    /// The group's draw key: every member's draws are under it.
+    key: DrawKey,
     net: NetConfig,
     nodes: BTreeMap<WorkerId, Node>,
     gone: BTreeSet<WorkerId>,
@@ -276,6 +279,7 @@ impl Sim {
         Self {
             now: Duration::ZERO,
             rng: Rng::new(seed),
+            key: DrawKey::derive(&seed.to_be_bytes()),
             net,
             nodes: BTreeMap::new(),
             gone: BTreeSet::new(),
@@ -305,9 +309,12 @@ impl Sim {
     }
 
     fn add_with(&mut self, id: WorkerId, config: Config, meta: Meta) {
-        let seed = self.rng.next_u64();
+        // Each start of a worker is a new incarnation, drawn from the run's
+        // own generator.
+        let incarnation = self.rng.next_u64();
         let cluster = meta.get(CLUSTER_KEY).cloned();
-        let m = Membership::new(id, Self::addr(id), meta, config, seed);
+        let draws = NodeDraws::new(self.key.clone(), id, incarnation);
+        let m = Membership::new(id, Self::addr(id), meta, config, draws);
         self.by_addr.insert(m.addr().to_string(), id);
         let round = self.net.round;
         self.nodes.insert(
