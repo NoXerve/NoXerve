@@ -19,6 +19,17 @@
 //! - [`watch`]: read-only replicas of a projection of `map` or `log`
 //!   state, fed by optimal deltas from any replica, with portable cursors.
 //!
+//! The data algebra over that state, pure code:
+//!
+//! - [`lattice`]: join-semilattices, the carriers of monotone results,
+//!   with optimal deltas.
+//! - [`zset`]: Z-sets, the abelian group of changes, and the edge that
+//!   derives a change of rows from a lattice delta.
+//! - [`query`]: queries labelled monotone or linear, their operators and
+//!   composition, and derived state kept up to date from changes.
+//! - [`partition`]: derived state kept per block of a split and combined,
+//!   with stamped contributions for linear blocks.
+//!
 //! Every replica is a plain state machine that takes messages and returns
 //! messages. Nothing here opens a socket, spawns a task or reads a clock;
 //! the runtime library carries the messages and owns the timers.
@@ -36,10 +47,14 @@ pub mod epoch;
 pub mod hold;
 pub mod ladder;
 pub mod lamport;
+pub mod lattice;
 pub mod log;
 pub mod map;
+pub mod partition;
+pub mod query;
 pub mod register;
 pub mod watch;
+pub mod zset;
 
 use noxerve_placement::WorkerId;
 

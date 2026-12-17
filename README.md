@@ -153,7 +153,7 @@ crates/
   noxerve-membership      leaderless gossip membership counted in rounds and heartbeats, sans-IO
   noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
   noxerve-placement       rendezvous placement, views, node profiles and needs, choosing by load
-  noxerve-replication     the coordination ladder: map (CRDT), log, blob, register (ABD), hold, stamps and quorums
+  noxerve-replication     the coordination ladder: map (CRDT), log, blob, register (ABD), hold, stamps and quorums; queries labelled monotone or linear
   noxerve-datatype        values that carry callable handles (CBOR + handle table)
   noxerve-pkg             .nox packages: manifest, pack, inspect, unpack, signatures
   noxerve-sdk             the Rust SDK hosted services use (`noxerve::service!`; see docs/sdk.md)
