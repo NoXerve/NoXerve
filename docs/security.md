@@ -12,7 +12,7 @@ The fault model is defined formally in [foundations.md, section 15](foundations.
 
 **Byzantine workers are detected and evicted, not masked** (planned). A Byzantine worker is an arbitrary process: it may send anything, but cannot sign with another process's key. Every replicated write, every quorum answer and every vote is a statement signed by the worker that makes it, so a worker can write only as itself. Two statements signed by one key that no correct worker would sign together, such as two values under one tag or two votes for different holders in one epoch, are a proof that any process can check from public keys alone. A process that holds a proof raises the root cluster's trust epoch with it: the key leaves the trust set, its credentials are revoked, and it drops out of every agreed view. Until then, a Byzantine worker can break the safety of what a quorum it belongs to decides, but only by signing the proof of it, and it can never forge another worker's writes. Masking, with quorums whose meets hold f + 1 of 3f + 1 replicas on distinct nodes, so that fewer than a third of an object's replicas may lie, applies only to state and holds for which a service declares `byzantine` (planned). State that merges needs no declaration: every entry is signed by its writer, and merge is a join. Membership is not a quorum and has no fault bound of its own; under `byzantine`, declaring a worker dead needs more than f confirmations, each signed by a different worker.
 
-**Trust roots.** Issuer keys and publisher keys are the only objects every process of a root cluster trusts. They are planned as threshold keys, of which k of n key holders must sign, so fewer than k compromised key holders cannot sign. Running mutually distrusting operators in one root cluster is out of scope.
+**Trust roots.** Issuer, publisher and revocation keys are the only objects every process of a root cluster trusts. Each may be a threshold key, which any k of its n key holders sign with (FROST, RFC 9591): up to k − 1 compromised key holders cannot sign, and up to n − k lost ones do not lose the key. Each trust root declares its own k and n in its key record; there is no global bound. Its signatures are ordinary Ed25519 signatures, so verifiers check them as they check a single key's. See [Threshold keys](#threshold-keys). Running mutually distrusting operators in one root cluster is out of scope.
 
 Inside that boundary:
 
@@ -75,9 +75,20 @@ The format and the check are specified in [protocol.md](protocol.md), section 14
 
 The formats and the checks are specified in [protocol.md](protocol.md#87-signatures), sections 8.7 to 8.9.
 
+## Threshold keys
+
+- **No single key.** An issuer, publisher or revocation key may be a threshold key: its secret exists only as `n` shares, one for each key holder, and any `k` of them sign together. Up to `k - 1` holders whose shares leak, or who sign whatever they are asked, cannot sign alone; up to `n - k` holders may be lost without losing the key. Each trust root declares its own `k` and `n`, and a single key is the case 1 of 1.
+- **Nothing changes for verifiers.** The scheme is FROST(Ed25519, SHA-512), RFC 9591, implemented by the Zcash Foundation's `frost-ed25519`, which NCC Group audited. A signature it makes is an ordinary Ed25519 signature by the key, so packages, revocation lists and credentials signed by a threshold key are checked exactly as before, by the strict rules of protocol section 2.1, and a credential stays a Biscuit token with one root signature.
+- **The declared threshold is the true one.** A key record names the key, `k`, `n` and each holder's public share, and is refused unless the shares lie on one polynomial of degree exactly `k - 1` whose value at 0 is the key. A record cannot claim more holders than it needs.
+- **Key generation.** Distributed key generation leaves the whole secret with no one, ever. A trusted dealer, or the split of an existing key (which keeps its public key, so trust sets need not change), holds the secret until it erases it; the bound holds from then on.
+- **Signing.** Each signing holder commits to fresh nonces; a coordinator, who learns nothing secret, gathers at least `k` commitments with the message into a request; each holder checks the request, sees what it signs (a package digest, a list's contents, a credential's Datalog), and signs its share. Aggregation checks every share and names each holder whose share is wrong, then checks the signature. A holder's tool removes its nonces before it signs, since nonces used twice give its share away.
+- **Secrets on disk.** Share files, nonces and the private packages of key generation are written with mode `0600`, and wiped from memory after use.
+
+The formats are specified in [protocol.md, section 8.10](protocol.md#810-threshold-keys).
+
 ## Fuzzing
 
-The code that reads bytes from peers, packages and callers is fuzzed with libFuzzer (`fuzz/`, cargo-fuzz): the frames between workers, NoxDataType payloads, membership messages between workers in memory, both sides of the Unix-link handshake, manifests, the tar stream of a package (nothing may be written or linked outside the destination), package signature files and revocation lists with their checks, and caller credentials with their check. The corpora start from the test vectors in `spec/vectors`. Every target runs each night in CI.
+The code that reads bytes from peers, packages and callers is fuzzed with libFuzzer (`fuzz/`, cargo-fuzz): the frames between workers, NoxDataType payloads, membership messages between workers in memory, both sides of the Unix-link handshake, manifests, the tar stream of a package (nothing may be written or linked outside the destination), package signature files and revocation lists with their checks, caller credentials with their check, and every value of threshold keys: key records, shares, nonces, commitments, signing requests, signature shares, the packages and states of key generation, unsigned credentials and unsigned revocation lists. The corpora start from the test vectors in `spec/vectors`. Every target runs each night in CI.
 
 ## Destructive calls (planned)
 

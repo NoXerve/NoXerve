@@ -163,6 +163,20 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Cursor.** Where a watch resumes, which names writes, never a position on one replica, and never goes back ([definition](foundations.md#9-state)).
 
+**Rows.** What a state holds, one by one: the present keys of a `map` with their values, the entries of a `log` ([definition](foundations.md#9-state)).
+
+**Z-set.** A change of rows: each row with an integer weight, +1 for an insert and −1 for a removal, so an overwrite is the old value out and the new one in ([R12](foundations.md#r12-change-group)).
+
+**Edge.** Where a delta of state becomes the change it makes to the rows, computed against the state it is joined into, so a delta that arrives twice changes nothing the second time ([R12](foundations.md#r12-change-group)).
+
+**Query.** A computation over state whose result is kept up to date from changes. It is labelled **monotone** when its result only grows and is kept by joining changes, which may arrive any number of times and need no coordination, or **linear** when its result is a sum of signed changes, such as a count, each taken once ([R13](foundations.md#r13-query)).
+
+**Operator.** A query whose result for two inputs together is the combination of its results for each: a monotone operator commutes with joins, a linear one distributes over sums. Filters, images, folds and groups are operators; a join and the edge are not ([R13](foundations.md#r13-query)).
+
+**Derived state.** The result of a query, kept up to date from the changes of its input. **Partitioned derived state** keeps it per **block** of the input's keys and combines the blocks ([R13](foundations.md#r13-query)).
+
+**Contribution.** A block's partial linear result, stamped by the epoch of the hold under which a worker keeps the block and the number of changes that worker took, so that the newest partial of each block wins whatever order they arrive in ([R13](foundations.md#r13-query)).
+
 ## Holds and fences
 
 **Hold.** The right of one worker at a time to act, named by an epoch, which lasts until a newer epoch exists; the state kind `hold` ([definition](foundations.md#10-holds-and-fences)).
@@ -255,7 +269,11 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Fault model.** The pair of an object's quorum system and how many of its replicas may lie: none by default, where liars are detected afterwards, and up to f under `byzantine` ([definition](foundations.md#15-faults)).
 
-**Trust root.** An issuer or publisher key, the only thing every process of a root cluster trusts, planned as a key that k of its n key holders must sign with ([definition](foundations.md#15-faults)).
+**Trust root.** An issuer, publisher or revocation key, the only thing every process of a root cluster trusts: a threshold key that any k of its n key holders sign with, or a single key ([definition](foundations.md#15-faults)).
+
+**Threshold key.** A key whose secret exists only as n shares, one for each key holder, of which any k sign together and fewer than k cannot; its signatures are ordinary Ed25519 signatures, and its key record states k and n ([definition](protocol.md#810-threshold-keys)).
+
+**Evolution.** The preorder on versions of a service in which a later version accepts every call of an earlier one, gives only results its callers read, keeps its laws and reads its state; a change is same, compatible or breaking, and needs a version step to match ([definition](foundations.md#14-packages-interfaces-and-values)).
 
 ## Building blocks
 

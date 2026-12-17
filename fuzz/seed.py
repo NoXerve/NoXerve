@@ -137,6 +137,29 @@ def signing():
             write("signing", bytes.fromhex(case["signature_file"]))
 
 
+def threshold():
+    vectors = load("threshold.json")
+    for key in (vectors["dealt"], vectors["split"], vectors["dkg"]["result"]):
+        write("threshold", bytes.fromhex(key["record"]))
+        for share in key["shares"]:
+            write("threshold", bytes.fromhex(share["file"]))
+    for case in vectors["records"]:
+        write("threshold", bytes.fromhex(case["bytes"]))
+    for signing in vectors["signings"].values():
+        for field in ("nonces", "commitments", "signature_shares"):
+            for value in signing[field]:
+                write("threshold", bytes.fromhex(value))
+        write("threshold", bytes.fromhex(signing["request"]))
+        write("threshold", bytes.fromhex(signing["message"]))
+    for package in vectors["dkg"]["round1"]:
+        write("threshold", bytes.fromhex(package))
+    for package in vectors["dkg"]["round2"]:
+        write("threshold", bytes.fromhex(package["bytes"]))
+    write("threshold", bytes.fromhex(vectors["credential"]["unsigned"]))
+    # The revocation list without its signature, as `revoke --signer` writes it.
+    write("threshold", bytes.fromhex(vectors["revocations"])[:-64])
+
+
 for make in (
     frame,
     datatype,
@@ -147,6 +170,7 @@ for make in (
     credential,
     signing,
     hold,
+    threshold,
 ):
     make()
 print("seeded", ", ".join(sorted(p.name for p in CORPUS.iterdir())))

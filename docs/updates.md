@@ -54,7 +54,7 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 | Rule | Why | Enforced by |
 |---|---|---|
 | **No hidden state.** Durable data lives only in declared `[state]` or `/data`. | Any worker can be replaced at any time. | The sandbox: there is nowhere else to write. |
-| **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state; change in two steps (expand, then contract). | During cutover, A and B run side by side. | `cargo noxerve pack` compares the WIT and state declarations with the previous version (planned). |
+| **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state; change in two steps (expand, then contract). | During cutover, A and B run side by side. | `cargo noxerve pack --previous` compares the WIT, the laws and the state declarations with the previous version, and refuses a breaking change without a new major version ([packages.md](packages.md#evolution)). |
 | **Idempotent by default.** Calls that are not idempotent are declared so: every exported function has a law in the manifest's `[laws]`. | Calls are retried on another worker when one dies. | The SDK retries only idempotent calls. |
 | **Export `health` and `drain`.** | Cutover needs to know when B is ready and when A is done. | Required exports, checked by `cargo noxerve pack` (planned). |
 | **Deadlines on every call.** | A stuck worker must not hold others. | SDK default. |

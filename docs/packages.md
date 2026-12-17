@@ -163,7 +163,7 @@ A host knows who published a package, not only what it contains: a publisher sig
 
 **The signature is a separate file.** `cargo noxerve sign` writes `<id>-<version>.nox.sig`, 132 bytes, next to the package; whoever copies the package copies it too. Signing changes neither the package nor its digest, so a package is pinned by digest the same way before and after it is signed, and a publisher that changes keys signs its packages again without changing any digest. The `.nox` file stays a plain tar archive.
 
-**The trust set.** The root cluster's trust set has a package part next to the credential issuers: `publishers`, the keys whose package signatures count, and `revokers`, the keys whose revocation lists count. A key is trusted only in the roles it is listed in, so an issuer key cannot sign packages and a publisher key cannot sign revocation lists, unless the trust set lists it there too. The trust set is the host's configuration; a package never brings its own.
+**The trust set.** The root cluster's trust set has a package part next to the credential issuers: `publishers`, the keys whose package signatures count, and `revokers`, the keys whose revocation lists count. Either may be a [threshold key](#threshold-keys). A key is trusted only in the roles it is listed in, so an issuer key cannot sign packages and a publisher key cannot sign revocation lists, unless the trust set lists it there too. The trust set is the host's configuration; a package never brings its own.
 
 **Install policy.** A host with a package trust set installs and starts only packages that a trusted publisher signed and that are not revoked, and refuses everything else: it fails closed. A development host chooses to allow unsigned packages explicitly; a signature that a package does carry must still be valid. The runtime library's `PackageStore` takes the policy (`InstallPolicy::Signed` with a `PackageTrust`, or `InstallPolicy::AllowUnsigned`), and checks it on `install` and again whenever it hands out an installed package (`get`, `find`, `list`), so a revocation or a change to the trust set also covers packages installed before it.
 
@@ -171,21 +171,101 @@ A host knows who published a package, not only what it contains: a publisher sig
 
 **Keys.** A key file is a PKCS#8 Ed25519 key in PEM form, as `cargo noxerve keygen` writes it; the trust set names keys by their 32-byte public keys, in hex. A leaked publisher key is revoked, and its packages signed again with a new one. A leaked revocation key is removed from the trust set, which also sets aside the lists it signed.
 
+## Threshold keys
+
+A publisher key, a revocation key or a credential issuer key need not be one key in one place. A **threshold key** is shared by `n` key holders, of whom any `k` sign together and fewer than `k` cannot: a holder whose share leaks, or who signs whatever it is asked, cannot sign alone while fewer than `k` do so, and the key survives the loss of up to `n - k` holders. The scheme is FROST (RFC 9591); its signatures are ordinary Ed25519 signatures, so a host checks a threshold-signed package, list or credential exactly as it checks one signed by a single key. Each key declares its own `k` and `n`: choose them for that key, from how many holders may leak and how many may be away, never from a global rule. The format is in [protocol.md, section 8.10](protocol.md#810-threshold-keys).
+
+**What a host learns** is the **key record**, `key.record`: the public key, `k`, `n` and each holder's public share. A record is refused unless its shares make a key with exactly the `k` it declares. The trust set lists the key in its role, with its `k` and `n`; `cargo noxerve verify` takes the record wherever it takes a public key, and shows `signed by <key> (2 of 3)`.
+
+**Making a key.** By a trusted dealer, who writes the record and one share file per holder, to be handed to each holder alone and then deleted: `threshold deal`. From an existing key file, which keeps its public key, so that a trust set and the signatures already made stay valid: `threshold split`, after which the key file is destroyed. Or, with no dealer at all, by distributed key generation, three steps that each holder runs on its own machine, passing files between them:
+
+```sh
+cargo noxerve threshold dkg-start --holder 1 -k 2 -n 3 --state h1.state -o round1-1
+# every holder sends its round1-<i> to every other holder
+cargo noxerve threshold dkg-shares --state h1.state --round1 round1-1 --round1 round1-2 --round1 round1-3 \
+    --next-state h1.state2 -o out/
+# holder 1 sends out/round2-1-to-<j> to holder j alone
+cargo noxerve threshold dkg-finish --state h1.state2 --round1 round1-1 --round1 round1-2 --round1 round1-3 \
+    --round2 round2-2-to-1 --round2 round2-3-to-1 --share holder-1.share --record key.record
+```
+
+Each holder prints the record's fingerprint, and the holders compare them: equal fingerprints mean one key.
+
+**Signing.** Two rounds, gathered by a **coordinator**, who can be anyone, since nothing it sees is secret:
+
+```sh
+# 1. each signing holder
+cargo noxerve threshold commit --share holder-1.share --nonces h1.nonces -o h1.commitment
+# 2. the coordinator, with at least k commitments
+cargo noxerve threshold request --record key.record --package hello-0.1.0.nox \
+    --commitment h1.commitment --commitment h3.commitment -o sign.request
+# 3. each holder of the request: shows what it signs, then signs
+cargo noxerve threshold sign --share holder-1.share --nonces h1.nonces --request sign.request -o h1.sigshare
+# 4. the coordinator: writes hello-0.1.0.nox.sig
+cargo noxerve threshold aggregate --record key.record --request sign.request --package hello-0.1.0.nox \
+    --signature-share h1.sigshare --signature-share h3.sigshare
+```
+
+Instead of `--package`, a request and its aggregation take `--revocations`, a list that `revoke --signer <key.record>` wrote without its signature, or `--credential`, a credential that `credential prepare --issuer <key.record>` wrote without its issuer's signature; `aggregate -o` then writes the signed list or the credential. Nonces are used once: `sign` deletes the nonces file before it signs, and a new signature starts again at `commit`. `aggregate` names each holder whose share is wrong. `threshold show` reads a key record, a share, a commitment, a request or a signature share. Share files, nonces, the states of key generation and its round 2 packages are secret, and are written readable by their owner alone.
+
+## Evolution
+
+During an update, the previous version and the new one run side by side, so the new version must accept every call the previous one accepted, give only results its callers can read, keep the promises of its laws, and read its state (rule S7 of the [contract](contract.md)). `cargo noxerve pack --previous <previous.nox>` checks this, and refuses to pack a version that breaks it without the version step the change needs; `cargo noxerve inspect <package> --previous <previous.nox>` shows the same check for two packages.
+
+**What may change.** A later version may:
+
+- add functions, and interfaces;
+- add an `option` field to a record that callers send (a field they leave out is `none`);
+- add a case to a variant, an enum or flags that callers send, or remove one from those it returns;
+- promise more in a law: `once` to `idempotent` to `read-only`, or give a `once` function an effect key;
+- declare more state.
+
+Everything else breaks some caller: removing or renaming a function, a parameter or an interface; changing a parameter's or a result's type, including widening an integer; adding a field that is not an `option`; adding a case to what callers receive; weakening a law, or changing or dropping a `once` function's effect key; removing state or changing its kind or key. A change to a type used both ways, in parameters and results, must be safe both ways.
+
+**The relation.** Formally, a type `a` fits a type `b` when the decoder of `b` accepts every value of `a` and reads it the same; a function evolves to another when its parameters fit the new ones, the new result fits its own, and the new law promises at least as much; a package evolves to another when every interface and every state does. Each relation is reflexive and transitive, so a chain of versions that each may follow the one before may also follow the first. The rules are in [protocol.md, section 8.11](protocol.md#811-evolution).
+
+**Versions.** Versions are semantic versions, grouped into compatibility classes as Cargo groups them: `1.x` is one class, `0.3.x` is one, and each `0.0.z` is its own.
+
+| Change | The version must | Example from 1.2.0 | Example from 0.3.0 |
+|---|---|---|---|
+| same: callers see no difference | not go down | 1.2.0, 1.2.1 | 0.3.0, 0.3.1 |
+| compatible: something added | gain a feature version (minor; patch below 1.0.0) | 1.3.0 | 0.3.1 |
+| breaking | change class | 2.0.0 | 0.4.0 |
+
+The rule applies to `service.version`, against every change in the package, and to the version of each exported interface, against that interface's own change. An interface without a version takes the service's. So a breaking change to `example:x/api@1.3.0` needs both a new major version of the service and a new interface version, such as `example:x/api@2.0.0`. To change something incompatibly without breaking anyone, change it in two steps: add the new form beside the old in one version, and remove the old in a later major version, once no caller uses it.
+
+```text
+$ cargo noxerve pack . -o dist --previous dist/org.example.x-1.2.0.nox
+error: the package may not follow the previous version:
+  - org.example.x: a breaking change needs a new major version, and 1.2.0 to 1.3.0 is a new feature version
+```
+
 ## Build tools
 
 `cargo noxerve` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-noxerve`). It builds and reads packages; it runs nothing:
 
 ```sh
-cargo noxerve pack <dir> [-o <out-dir>] [--sign <key-file>]
-                                       # dir contains manifest.toml + component
-cargo noxerve inspect <package>            # manifest, interfaces, laws, files, digest, signer
+cargo noxerve pack <dir> [-o <out-dir>] [--sign <key-file>] [--previous <package>]
+                                       # dir contains manifest.toml + component; --previous checks evolution
+cargo noxerve inspect <package> [--previous <package>]
+                                       # manifest, interfaces, laws, files, digest, signer; what changed
 cargo noxerve keygen <key-file>            # a new Ed25519 key; prints its public key
 cargo noxerve sign <package> --key <key-file>
                                        # writes <package>.sig
-cargo noxerve verify <package> --publisher <public-key>... [--revocations <list> --revoker <public-key>...]
-                                       # checks the signature as a host does
-cargo noxerve revoke --key <key-file> --epoch <n> [--package <digest>]... [--revoke-key <public-key>]... -o <list>
-                                       # writes a signed revocation list
+cargo noxerve verify <package> --publisher <key>... [--revocations <list> --revoker <key>...]
+                                       # checks the signature as a host does; a key is hex or a key record
+cargo noxerve revoke (--key <key-file> | --signer <key>) --epoch <n> [--package <digest>]... [--revoke-key <public-key>]... -o <list>
+                                       # writes a signed revocation list, or one for a threshold key to sign
+cargo noxerve threshold deal -k <k> -n <n> -o <dir>
+cargo noxerve threshold split <key-file> -k <k> -n <n> -o <dir>
+                                       # a threshold key by a dealer: key.record and holder-<i>.share
+cargo noxerve threshold dkg-start | dkg-shares | dkg-finish ...
+                                       # a threshold key by distributed key generation
+cargo noxerve threshold commit | request | sign | aggregate ...
+                                       # the signing rounds of a threshold key
+cargo noxerve threshold show <file>        # reads a record, share, commitment, request or signature share
+cargo noxerve credential prepare --issuer <key> --subject <s> [--group <g>]... --epoch <n> -o <file>
+                                       # a credential for a threshold issuer key to sign
 cargo noxerve place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
 ```

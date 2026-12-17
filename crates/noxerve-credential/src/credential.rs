@@ -77,6 +77,11 @@ impl SigningKey {
             .expect("an Ed25519 public key is 32 bytes")
     }
 
+    /// The 32-byte Ed25519 secret (the RFC 8032 seed).
+    pub(crate) fn seed(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        self.0.to_bytes()
+    }
+
     /// The pure Ed25519 signature (RFC 8032, section 5.1.6) of `message`.
     /// Signatures are deterministic: the same key and message give the same
     /// bytes.
@@ -406,6 +411,18 @@ impl Credential {
     }
 
     fn issue_with(issuer: &IssuerKey, claims: &Claims, next: &PrivateKey) -> Result<Self, Error> {
+        let bytes = Self::build(&issuer.0, &issuer.public_key(), claims, next)?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// The bytes of a credential for `claims`, whose authority block
+    /// `signer` signs for the issuer key `issuer`.
+    pub(crate) fn build<RK: biscuit_auth::Sign>(
+        signer: &RK,
+        issuer: &[u8; 32],
+        claims: &Claims,
+        next: &PrivateKey,
+    ) -> Result<Vec<u8>, Error> {
         if claims.subject.is_empty() || claims.groups.iter().any(String::is_empty) {
             return Err(Error::InvalidName(String::new()));
         }
@@ -424,11 +441,10 @@ impl Credential {
         code.restrictions(&claims.restrictions);
         let token = Biscuit::builder()
             .merge(code.block()?)
-            .root_key_id(key_id(&issuer.public_key()))
-            .build_with_key_pair(&issuer.0, SymbolTable::default(), next)
+            .root_key_id(key_id(issuer))
+            .build_with_key_pair(signer, SymbolTable::default(), next)
             .map_err(|e| Error::Format(e.to_string()))?;
-        let bytes = token.to_vec().map_err(|e| Error::Format(e.to_string()))?;
-        Self::from_bytes(&bytes)
+        token.to_vec().map_err(|e| Error::Format(e.to_string()))
     }
 
     /// Parses a credential without checking it, for example to attenuate it.

@@ -369,6 +369,7 @@ fn trust_from(j: &Json) -> TrustSet {
             .iter()
             .map(|h| CredentialId(unhex(h.as_str().unwrap())))
             .collect(),
+        ..TrustSet::default()
     }
 }
 

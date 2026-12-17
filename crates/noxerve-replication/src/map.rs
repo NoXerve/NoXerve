@@ -208,6 +208,12 @@ impl Map {
         self.entries.get(key)
     }
 
+    /// The entries, tombstones included, ordered by key: the map's
+    /// join-irreducible parts.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &Entry)> {
+        self.entries.iter().map(|(k, e)| (k.as_slice(), e))
+    }
+
     /// The present keys and values, ordered by key.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.entries
@@ -314,6 +320,17 @@ impl Map {
         m
     }
 
+    /// The entries whose keys satisfy `keep`, tombstones included: a
+    /// restriction by key, which preserves joins, as a projection to a
+    /// prefix does.
+    pub fn restrict(&self, keep: impl Fn(&[u8]) -> bool) -> Map {
+        let mut m = Map::new();
+        for (k, e) in self.entries.iter().filter(|(k, _)| keep(k)) {
+            m.merge_entry(k, e);
+        }
+        m
+    }
+
     /// The whole map as a delta.
     pub fn to_delta(&self) -> Delta {
         Delta {
@@ -347,6 +364,17 @@ impl Map {
     /// The largest counter of the entries, if any.
     fn max_counter(entries: &BTreeMap<Vec<u8>, Entry>) -> Option<u64> {
         entries.values().map(|e| e.tag.counter).max()
+    }
+}
+
+impl From<Delta> for Map {
+    /// The map holding exactly the delta's entries.
+    fn from(delta: Delta) -> Self {
+        let mut m = Map::new();
+        for (k, e) in &delta.entries {
+            m.merge_entry(k, e);
+        }
+        m
     }
 }
 
