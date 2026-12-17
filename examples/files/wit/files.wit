@@ -1,0 +1,32 @@
+/// A service that uses its storage spaces, through the Rust standard
+/// library's files: what any program compiled for WASI does.
+package example:files@0.1.0;
+
+interface files {
+    /// Appends `length` zero bytes to the file at `path`, creating it, in
+    /// pieces of 64 KiB, and returns its new length. Fails with the kind
+    /// of the first error, as the standard library names it
+    /// (`StorageFull`, `PermissionDenied`, ...), and the bytes written
+    /// before it.
+    fill: func(path: string, length: u64) -> result<u64, tuple<string, u64>>;
+
+    /// The length of the file at `path`, read in full.
+    size: func(path: string) -> result<u64, string>;
+
+    /// Removes the file at `path`.
+    remove: func(path: string) -> result<_, string>;
+
+    /// The same through `wasi:filesystem` itself, without the standard
+    /// library: opens `name` (creating it) in the space preopened at
+    /// `space`, and writes `length` zero bytes at `offset` with
+    /// `descriptor.write`, or, with `stream`, appends them through an
+    /// output stream, 4096 bytes at a time. Returns the bytes written, or fails with the
+    /// `error-code`'s name (`insufficient-space`, ...); a stream's error
+    /// is named by `filesystem-error-code`.
+    write-raw: func(space: string, name: string, offset: u64, length: u64, %stream: bool) -> result<u64, string>;
+}
+
+world service {
+    include noxerve:platform/service-worker@0.1.0;
+    export files;
+}

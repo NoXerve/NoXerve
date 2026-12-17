@@ -4,7 +4,7 @@ resolver = "3"
 members = ["crates/*", "examples/pair", "examples/hold", "examples/local", "examples/host-wasm", "examples/challenges"]
 # Guest-side crates build for wasm32-wasip2 only, each as its own workspace:
 # the hello service, and the SDK that services use.
-exclude = ["examples/hello", "crates/noxerve-sdk"]
+exclude = ["examples/hello", "examples/files", "crates/noxerve-sdk"]
 
 [workspace.package]
 version = "0.1.0-dev"

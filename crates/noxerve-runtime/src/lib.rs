@@ -81,6 +81,7 @@ pub mod packages;
 mod replicas;
 mod serve;
 mod settle;
+pub mod spaces;
 mod values;
 pub mod watch;
 pub mod wire;
