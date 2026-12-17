@@ -6,6 +6,104 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub(crate) mod links;
 pub(crate) mod pacer;
 pub(crate) mod pins;
 pub(crate) mod view;
+
+#[cfg(test)]
+mod sim;
+
+use noxerve_machine::Machine;
+
+/// The core so far: the composite of the state machines built, wired as
+/// the driver drives them. A tick of the pacer reaches every machine, in
+/// one order: `links`, then `view`, then `pins`. The `view` machine runs
+/// once the worker starts; an input for it before then is dropped. The
+/// view changes and the first view's completion that `view` gives reach
+/// `pins` in the same step, after `view`'s own outputs.
+#[derive(Clone, Default)]
+pub(crate) struct Core {
+    pub(crate) links: links::LinksMachine,
+    pub(crate) view: Option<view::ViewMachine>,
+    pub(crate) pins: Option<pins::Pins>,
+}
+
+/// One input to the core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Input {
+    /// A tick of the pacer, for every machine.
+    Tick,
+    /// An input for `links`.
+    Links(links::Input),
+    /// An input for `view`.
+    View(view::Input),
+    /// An input for `pins`.
+    Pins(pins::Input),
+}
+
+/// One output of the core, tagged with the machine that gave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    /// From `links`.
+    Links(links::Output),
+    /// From `view`.
+    View(view::Output),
+    /// From `pins`.
+    Pins(pins::Output),
+}
+
+impl Core {
+    fn links(&mut self, input: links::Input, out: &mut Vec<Output>) {
+        let mut o = Vec::new();
+        self.links.step(input, &mut o);
+        out.extend(o.into_iter().map(Output::Links));
+    }
+
+    fn view(&mut self, input: view::Input, out: &mut Vec<Output>) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        let mut o = Vec::new();
+        view.step(input, &mut o);
+        let fed: Vec<pins::Input> = o
+            .iter()
+            .filter_map(|o| match o {
+                view::Output::ViewChanged(v) => Some(pins::Input::View(v.members().to_vec())),
+                view::Output::Complete(_) => Some(pins::Input::Complete),
+                _ => None,
+            })
+            .collect();
+        out.extend(o.into_iter().map(Output::View));
+        for input in fed {
+            self.pins(input, out);
+        }
+    }
+
+    fn pins(&mut self, input: pins::Input, out: &mut Vec<Output>) {
+        let Some(pins) = self.pins.as_mut() else {
+            return;
+        };
+        let mut o = Vec::new();
+        pins.step(input, &mut o);
+        out.extend(o.into_iter().map(Output::Pins));
+    }
+}
+
+impl Machine for Core {
+    type Input = Input;
+    type Output = Output;
+
+    fn step(&mut self, input: Input, out: &mut Vec<Output>) {
+        match input {
+            Input::Tick => {
+                self.links(links::Input::Tick, out);
+                self.view(view::Input::Tick, out);
+                self.pins(pins::Input::Tick, out);
+            }
+            Input::Links(i) => self.links(i, out),
+            Input::View(i) => self.view(i, out),
+            Input::Pins(i) => self.pins(i, out),
+        }
+    }
+}

@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use noxerve_datatype::Value;
 use noxerve_replication::effect::{self, Claim, KeyHash, Slot, Step};
@@ -35,9 +35,9 @@ use crate::wire::{self, Failure, FailureKind, Stored};
 /// be declared: a declared state name has no `:`.
 pub(crate) const EFFECTS: &str = "noxerve:effects";
 
-/// How often an attempt that waits for another's outcome reads the slot
-/// again: the pace of this worker's own loop, which decides nothing.
-const PACE: Duration = Duration::from_millis(20);
+/// The ticks of the worker's pacer after which an attempt that waits for
+/// another's outcome reads the slot again: a pace, which decides nothing.
+const WAIT_TICKS: u64 = 2;
 
 /// An effect key of a function: which parameter it is, and the function's
 /// name as its records know it, the same under every name a call may use.
@@ -192,7 +192,7 @@ pub(crate) async fn run(
             Ok(r) => r,
             Err(f) if f.is_retryable() => {
                 last = f;
-                tokio::time::sleep(PACE).await;
+                mesh.ticks(WAIT_TICKS).await;
                 continue;
             }
             Err(f) => return Err(f),
@@ -226,7 +226,7 @@ pub(crate) async fn run(
                 Ok(false) => {}
                 Err(f) => {
                     last = f;
-                    tokio::time::sleep(PACE).await;
+                    mesh.ticks(WAIT_TICKS).await;
                 }
             },
             Step::Adopt(next) => {
@@ -245,7 +245,7 @@ pub(crate) async fn run(
                 let woken = mesh.effects.done.notified();
                 tokio::select! {
                     () = woken => {}
-                    () = tokio::time::sleep(PACE) => {}
+                    () = mesh.ticks(WAIT_TICKS) => {}
                 }
             }
         }
@@ -293,7 +293,7 @@ async fn record(
 ) -> bool {
     while until.is_none_or(|d| Instant::now() < d) {
         let Ok((found, slot)) = read(mesh, slot_key).await else {
-            tokio::time::sleep(PACE).await;
+            mesh.ticks(WAIT_TICKS).await;
             continue;
         };
         let base = effect::collect(&slot, &mesh.roots.known(), effect::RETAIN);
@@ -304,7 +304,7 @@ async fn record(
         match write(mesh, slot_key, found, &next).await {
             Ok(true) => return true,
             Ok(false) => {}
-            Err(_) => tokio::time::sleep(PACE).await,
+            Err(_) => mesh.ticks(WAIT_TICKS).await,
         }
     }
     false

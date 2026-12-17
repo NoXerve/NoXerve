@@ -1192,7 +1192,9 @@ impl WorkerBuilder {
             }
             mesh.state.started_empty()?;
         }
-        if mesh.state.is_catching_up() {
+        let (universe, catching_up) = mesh.state.take_restored();
+        mesh.restore_pins(universe, catching_up);
+        if catching_up {
             crate::replicas::Replicas::catch_up(&mesh, &listed);
         }
         let (stop, stopped) = oneshot::channel();
@@ -1484,7 +1486,8 @@ impl Worker {
     /// before they answer, and a second worker of a replica set that loses
     /// its state meanwhile exceeds the fault bound.
     pub fn is_catching_up(&self) -> bool {
-        self.mesh().state.is_catching_up()
+        self.mesh()
+            .pins(crate::machines::pins::Pins::is_catching_up)
     }
 
     /// The service it runs.

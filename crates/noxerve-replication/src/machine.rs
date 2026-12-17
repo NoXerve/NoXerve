@@ -1,5 +1,6 @@
-//! The quorum replicas and the hold as [`Machine`]s: one input per call of
-//! their methods that change them, the outputs of each in order.
+//! The quorum replicas, the hold and the blob store as [`Machine`]s: one
+//! input per call of their methods that change them, the outputs of each
+//! in order.
 //!
 //! A replica whose decision changes its durable state says so in its
 //! output: the driver stores the state first, feeds it back as
@@ -12,6 +13,7 @@ use std::collections::BTreeSet;
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 
+use crate::blob::{BlobId, BlobMessage, BlobOutput, BlobStore, Hash, Manifest, Storage};
 use crate::epoch::{EpochDurable, EpochReplica, EpochReply, EpochRequest};
 use crate::hold::{
     Certificate, HoldCandidate, HoldReply, HoldRequest, HoldVoter, Holder, Output, PeerMessage,
@@ -206,5 +208,124 @@ impl Machine for EpochReplica {
             reply,
             store,
         });
+    }
+}
+
+/// One input to a blob store: one call of a [`BlobStore`] method that
+/// changes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlobInput {
+    /// A tick of the pacer: [`BlobStore::tick`].
+    Tick,
+    /// Bring the wants up to date and ask for items: [`BlobStore::poll`].
+    Poll,
+    /// A message from peer `from`: [`BlobStore::handle`].
+    Receive(WorkerId, BlobMessage),
+    /// A source cannot be reached: [`BlobStore::unreachable`].
+    Unreachable(WorkerId),
+    /// The view changed: [`BlobStore::view_changed`].
+    ViewChanged,
+    /// Store chunks and pin them: [`BlobStore::put_chunks`].
+    Put {
+        /// The blob's manifest.
+        manifest: Manifest,
+        /// Its chunks.
+        chunks: Vec<Vec<u8>>,
+        /// The holder of the pin.
+        holder: Vec<u8>,
+        /// The blob's other replicas.
+        sources: Vec<WorkerId>,
+    },
+    /// Pin a blob: [`BlobStore::pin`].
+    Pin {
+        /// The blob.
+        blob: BlobId,
+        /// Its manifest, if known.
+        manifest: Option<Manifest>,
+        /// The holder of the pin.
+        holder: Vec<u8>,
+        /// The blob's other replicas.
+        sources: Vec<WorkerId>,
+    },
+    /// Unpin a blob: [`BlobStore::unpin`].
+    Unpin(BlobId, Vec<u8>),
+    /// More sources of a blob: [`BlobStore::add_sources`].
+    AddSources(BlobId, Vec<WorkerId>),
+    /// A peer asked for an item: [`BlobStore::touch`].
+    Touch(WorkerId, Hash),
+    /// A stored item turned out lost or corrupt: [`BlobStore::lost`].
+    Lost(Hash),
+    /// Collect what no pin keeps: [`BlobStore::collect`].
+    Collect,
+}
+
+/// What a blob store gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlobStoreOutput {
+    /// A message to send, or an event.
+    Out(BlobOutput),
+    /// A call failed, with this error, as text.
+    Refused(String),
+    /// The answer of an unpin: whether the holder had pinned it.
+    Unpinned(bool),
+    /// Blobs collected: their items are gone.
+    Collected(Vec<BlobId>),
+}
+
+impl<S: Storage> Machine for BlobStore<S> {
+    type Input = BlobInput;
+    type Output = BlobStoreOutput;
+
+    fn step(&mut self, input: BlobInput, out: &mut Vec<BlobStoreOutput>) {
+        let outs = match input {
+            BlobInput::Tick => self.tick(),
+            BlobInput::Poll => self.poll(),
+            BlobInput::Receive(from, message) => self.handle(from, message),
+            BlobInput::Unreachable(source) => self.unreachable(source),
+            BlobInput::ViewChanged => self.view_changed(),
+            BlobInput::Put {
+                manifest,
+                chunks,
+                holder,
+                sources,
+            } => {
+                if let Err(e) = self.put_chunks(&manifest, chunks, &holder, &sources) {
+                    out.push(BlobStoreOutput::Refused(e.to_string()));
+                }
+                Vec::new()
+            }
+            BlobInput::Pin {
+                blob,
+                manifest,
+                holder,
+                sources,
+            } => {
+                if let Err(e) = self.pin(blob, manifest, &holder, &sources) {
+                    out.push(BlobStoreOutput::Refused(e.to_string()));
+                }
+                Vec::new()
+            }
+            BlobInput::Unpin(blob, holder) => {
+                out.push(BlobStoreOutput::Unpinned(self.unpin(blob, &holder)));
+                Vec::new()
+            }
+            BlobInput::AddSources(blob, sources) => {
+                self.add_sources(blob, &sources);
+                Vec::new()
+            }
+            BlobInput::Touch(from, hash) => {
+                self.touch(from, &hash);
+                Vec::new()
+            }
+            BlobInput::Lost(hash) => {
+                self.lost(&hash);
+                Vec::new()
+            }
+            BlobInput::Collect => {
+                out.push(BlobStoreOutput::Collected(self.collect()));
+                Vec::new()
+            }
+        };
+        out.extend(outs.into_iter().map(BlobStoreOutput::Out));
     }
 }

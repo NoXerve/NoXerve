@@ -179,6 +179,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
+use crate::machines::pins::Pins;
 use crate::mesh::{Link, Mesh};
 use crate::wire::{
     self, HoldCertificate, HoldFrame, HoldHolder, HoldMessage, HoldPeer, HoldProof, HoldRefusal,
@@ -630,7 +631,7 @@ impl Hold {
 
     /// Stops contending, and if this worker has the hold, stops acting
     /// under it and releases it, so that another contender can be granted
-    /// it at once. Returns once a majority of the voters took the release,
+    /// it. Returns once a majority of the voters took the release,
     /// however long that takes: the release is asked again of the voters
     /// that have not taken it. Fails with [`HoldError::NotHeld`] if this
     /// worker did not hold it, [`HoldError::NoMajority`] if it was handed
@@ -638,6 +639,13 @@ impl Hold {
     /// declared so many voters dead or departed that no majority can take
     /// it, and
     /// [`HoldError::Assigned`] for an assigned hold.
+    ///
+    /// A majority that took the release frees this worker's epoch, not
+    /// every voter: a voter of it may keep another worker's stray grant
+    /// from a race this worker won, and the voters outside it may not have
+    /// taken the release yet. An attempt that those refuse tells the
+    /// workers they name, which release what they do not hold, and a later
+    /// attempt is granted.
     pub async fn release(&self) -> Result<(), HoldError> {
         self.give_up(None).await
     }
@@ -1177,28 +1185,25 @@ impl HoldRt {
             })
     }
 
-    /// Runs this worker's rounds until it stops.
+    /// Takes in what changed whenever something wakes the hold, until the
+    /// worker stops. Its rounds come from the worker's pacer, every
+    /// [`pace`](Self::pace).
     pub(crate) async fn drive(self: Arc<Self>, mesh: Weak<Mesh>) {
-        let mut every = tokio::time::interval(self.options.pace);
-        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let woken = self.wake.notified();
-            tokio::select! {
-                _ = every.tick() => {
-                    let Some(m) = mesh.upgrade() else { break };
-                    self.round(&m);
-                }
-                () = woken => {
-                    let Some(m) = mesh.upgrade() else { break };
-                    self.look(&m);
-                }
-            }
+            self.wake.notified().await;
+            let Some(m) = mesh.upgrade() else { break };
+            self.look(&m);
         }
+    }
+
+    /// The time between two of this worker's rounds of the hold.
+    pub(crate) fn pace(&self) -> Duration {
+        self.options.pace
     }
 
     /// One round: the candidate's, if it contends or has a round under
     /// way.
-    fn round(&self, mesh: &Arc<Mesh>) {
+    pub(crate) fn round(&self, mesh: &Arc<Mesh>) {
         self.rounds.fetch_add(1, Ordering::Relaxed);
         let mut st = self.lock();
         if !st.stopped {
@@ -1313,7 +1318,7 @@ impl HoldRt {
             st.voters.is_none() || (st.chosen && st.candidate.as_ref().is_none_or(|c| c.is_idle()));
         // Chosen on the `pins` state machine's events: once it settled, and
         // again as the universe grows, never on a count of rounds.
-        if open && st.rechoose && st.contend && mesh.state.is_settled() {
+        if open && st.rechoose && st.contend && mesh.pins(Pins::is_settled) {
             st.rechoose = false;
             if let Some(set) = self.placed(mesh, &[]) {
                 st.voters = Some(set);
@@ -1355,9 +1360,7 @@ impl HoldRt {
     /// them, with `k` from [`HoldOptions::voters`] or `min(5, n)` made odd;
     /// `None` with fewer than `k` workers.
     fn placed(&self, mesh: &Mesh, with: &[WorkerId]) -> Option<Vec<WorkerId>> {
-        let base: BTreeSet<WorkerId> = mesh
-            .state
-            .pin_base(with)
+        let base: BTreeSet<WorkerId> = crate::replicas::Replicas::pin_base(mesh, with)
             .into_iter()
             .filter(|&w| with.contains(&w) || self.in_scope(mesh, w))
             .collect();
@@ -1415,8 +1418,7 @@ impl HoldRt {
     /// one most of them named first.
     fn listed(&self, mesh: &Mesh) -> Vec<Vec<WorkerId>> {
         let named = mesh
-            .state
-            .hold_pins(&self.name)
+            .pins(|p| p.named(&self.name).to_vec())
             .into_iter()
             .filter(|(w, _)| self.in_scope(mesh, *w));
         most_named(named)
@@ -1445,8 +1447,7 @@ impl HoldRt {
             .filter(|(w, _)| scoped.contains(*w))
             .filter_map(|(w, text)| Some((w, parse_ids(&text)?)));
         let listed = mesh
-            .state
-            .hold_pins(&self.name)
+            .pins(|p| p.named(&self.name).to_vec())
             .into_iter()
             .filter(|(w, _)| self.in_scope(mesh, *w));
         most_named(advertised.chain(listed)).into_iter().next()
@@ -1749,7 +1750,7 @@ impl HoldRt {
             return None;
         }
         self.seed(mesh);
-        let agreed = (!mesh.state.is_catching_up()).then(|| self.placed(mesh, voters));
+        let agreed = (!mesh.pins(Pins::is_catching_up)).then(|| self.placed(mesh, voters));
         let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
         match self.desk.vote(from, voters, request, agreed).await {
             Decision::Reply { reply, pinned } => {
@@ -1795,7 +1796,7 @@ impl HoldRt {
         let status = mesh.with_membership(|ms| ms.status(w)).flatten();
         let gone = match status {
             Some(Status::Dead | Status::Left) => true,
-            None => mesh.state.is_settled(),
+            None => mesh.pins(Pins::is_settled),
             Some(Status::Alive | Status::Suspect) => false,
         };
         if gone {
@@ -1822,7 +1823,7 @@ impl HoldRt {
                 return;
             }
             HoldMessage::PinAnswer { id, voters } => {
-                mesh.state.hold_listed(mesh, id, from, &self.name, voters);
+                crate::replicas::Replicas::hold_listed(mesh, id, from, &self.name, voters);
                 return;
             }
             message => message,

@@ -64,7 +64,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use noxerve_machine::Machine;
 use noxerve_pkg::StateKind;
 use noxerve_placement::WorkerId;
 use noxerve_replication::epoch::{
@@ -80,7 +79,7 @@ use noxerve_replication::{Incarnation, Stamp};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::hold::hex;
-use crate::machines::pins::{self, NamedSet, Object, Pins};
+use crate::machines::pins::{self, Object, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::watch::Watches;
 use crate::wire::{
@@ -177,7 +176,9 @@ pub(crate) struct Replicas {
     writer: Writer,
     /// The `pins` state machine: the universe, the catch-up, and whether
     /// a first set may be chosen.
-    pinning: Mutex<Pins>,
+    restored: Mutex<Restored>,
+    /// Held while the universe is written.
+    storing: Mutex<()>,
     /// The sets replicas named for register keys, for this worker's
     /// operations.
     pins: Mutex<HashMap<RegisterKey, Vec<WorkerId>>>,
@@ -187,6 +188,14 @@ pub(crate) struct Replicas {
     restoring: Mutex<HashSet<(String, Vec<u8>)>>,
     /// The watches this worker serves and runs.
     pub(crate) watches: Watches,
+}
+
+/// What a start found for the `pins` state machine, until it is handed
+/// over ([`Replicas::take_restored`]).
+#[derive(Default)]
+struct Restored {
+    universe: Vec<WorkerId>,
+    catching_up: bool,
 }
 
 /// A register operation, as the runtime library runs it.
@@ -294,7 +303,8 @@ impl Replicas {
             recovering: Mutex::new(HashSet::new()),
             dir: OnceLock::new(),
             writer: Arc::new(|path: &Path, bytes: &[u8]| crate::hold::write_atomic(path, bytes)),
-            pinning: Mutex::new(Pins::new(me, incarnation)),
+            restored: Mutex::new(Restored::default()),
+            storing: Mutex::new(()),
             pins: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
@@ -320,10 +330,10 @@ impl Replicas {
                 .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
             fresh = false;
         }
-        self.pinning
-            .lock()
-            .expect("pinning lock")
-            .restore(known, catching_up);
+        let mut restored = self.restored.lock().expect("restored lock");
+        restored.universe.clone_from(&known);
+        restored.catching_up |= catching_up;
+        drop(restored);
         let mut registers = self.registers.lock().expect("registers lock");
         for (name, kind) in &self.kinds {
             if *kind != StateKind::Register {
@@ -404,7 +414,15 @@ impl Replicas {
         }
         // The universe file marks the directory as used from now on, so a
         // later start tells a directory that lost its state from this one.
-        let known = self.pinning.lock().expect("pinning lock").universe();
+        let mut known = self
+            .restored
+            .lock()
+            .expect("restored lock")
+            .universe
+            .clone();
+        known.push(self.me);
+        known.sort_unstable();
+        known.dedup();
         (self.writer)(&root.join(UNIVERSE), &wire::to_cbor(&known))?;
         let _ = self.dir.set(root);
         Ok(fresh)
@@ -425,100 +443,81 @@ impl Replicas {
     /// Marks this worker as one that started without state: it learns
     /// every key's pin before its register replicas answer.
     pub(crate) fn started_empty(&self) -> std::io::Result<()> {
-        self.pinning.lock().expect("pinning lock").restore([], true);
+        self.restored.lock().expect("restored lock").catching_up = true;
         if let Some(root) = self.dir.get() {
             (self.writer)(&root.join(CATCHING_UP), &[])?;
         }
         Ok(())
     }
 
+    /// What this start found in the data directory for the `pins` state
+    /// machine: the universe a run before stored, and whether this worker
+    /// catches up. Taken once, before the machine's first step.
+    pub(crate) fn take_restored(&self) -> (Vec<WorkerId>, bool) {
+        let r = std::mem::take(&mut *self.restored.lock().expect("restored lock"));
+        (r.universe, r.catching_up)
+    }
+
     /// Takes worker `from`'s answer to the listing `id` about the hold
     /// `name`: the voter set it uses, empty if none.
     pub(crate) fn hold_listed(
-        &self,
         mesh: &Arc<Mesh>,
         id: u64,
         from: WorkerId,
         name: &str,
         voters: Vec<WorkerId>,
     ) {
-        self.step_pins(
-            mesh,
-            pins::Input::Listed {
-                id,
-                from,
-                object: Object::Hold(name.to_string()),
-                pins: vec![(Vec::new(), voters)],
-                complete: true,
-            },
-        );
+        mesh.step_pins(pins::Input::Listed {
+            id,
+            from,
+            object: Object::Hold(name.to_string()),
+            pins: vec![(Vec::new(), voters)],
+            complete: true,
+        });
     }
 
-    /// The voter sets of the hold `name` that workers named as this worker
-    /// caught up, with the worker that named each.
-    pub(crate) fn hold_pins(&self, name: &str) -> Vec<NamedSet> {
-        self.pinning
-            .lock()
-            .expect("pinning lock")
-            .named(name)
-            .to_vec()
-    }
-
-    /// Whether a first set may be chosen: this worker caught up, if it had
-    /// to, and its first view is complete.
-    pub(crate) fn is_settled(&self) -> bool {
-        self.pinning.lock().expect("pinning lock").is_settled()
-    }
-
-    /// Feeds `input` to the `pins` state machine and carries out what it
-    /// gives. The universe is stored in the steps' order, under the
-    /// machine's lock; the rest after it.
-    pub(crate) fn step_pins(&self, mesh: &Arc<Mesh>, input: pins::Input) {
-        let mut out = Vec::new();
-        {
-            let mut machine = self.pinning.lock().expect("pinning lock");
-            machine.step(input, &mut out);
-            for o in &out {
-                if let pins::Output::Store(known) = o
-                    && let Some(root) = self.dir.get()
-                    && let Err(e) = (self.writer)(&root.join(UNIVERSE), &wire::to_cbor(known))
+    /// Carries out one output of the `pins` state machine.
+    pub(crate) fn pins_output(&self, mesh: &Arc<Mesh>, o: pins::Output) {
+        match o {
+            // Written under a lock of its own and read there, so that an
+            // older universe is never written over a newer one.
+            pins::Output::Store(_) => {
+                let _one = self.storing.lock().expect("storing lock");
+                let known = mesh.pins(Pins::universe);
+                if let Some(root) = self.dir.get()
+                    && let Err(e) = (self.writer)(&root.join(UNIVERSE), &wire::to_cbor(&known))
                 {
                     mesh.fault(format!("cannot store the workers seen: {e}"));
                 }
             }
-        }
-        for o in out {
-            match o {
-                pins::Output::Store(_) => {}
-                pins::Output::Ask { id, to, object } => match object {
-                    Object::Register(name) => mesh.send_state(
-                        to,
-                        StateFrame {
-                            name,
-                            message: StateMessage::RegisterKeys { id },
-                        },
-                    ),
-                    Object::Hold(name) => mesh.send_hold(
-                        to,
-                        wire::HoldFrame {
-                            name,
-                            key: None,
-                            message: wire::HoldMessage::PinQuery { id },
-                        },
-                    ),
-                },
-                pins::Output::Learned(listed) => {
-                    let mesh = mesh.clone();
-                    tokio::spawn(async move {
-                        if Replicas::take_listed(&mesh, listed).await {
-                            mesh.state.step_pins(&mesh, pins::Input::Stored);
-                        }
-                    });
-                }
-                pins::Output::Settled | pins::Output::Grown => {
-                    for hold in mesh.holds.values() {
-                        hold.pins_changed();
+            pins::Output::Ask { id, to, object } => match object {
+                Object::Register(name) => mesh.send_state(
+                    to,
+                    StateFrame {
+                        name,
+                        message: StateMessage::RegisterKeys { id },
+                    },
+                ),
+                Object::Hold(name) => mesh.send_hold(
+                    to,
+                    wire::HoldFrame {
+                        name,
+                        key: None,
+                        message: wire::HoldMessage::PinQuery { id },
+                    },
+                ),
+            },
+            pins::Output::Learned(listed) => {
+                let mesh = mesh.clone();
+                tokio::spawn(async move {
+                    if Replicas::take_listed(&mesh, listed).await {
+                        mesh.step_pins(pins::Input::Stored);
                     }
+                });
+            }
+            pins::Output::Settled | pins::Output::Grown => {
+                for hold in mesh.holds.values() {
+                    hold.pins_changed();
                 }
             }
         }
@@ -529,17 +528,11 @@ impl Replicas {
         self.amnesia.load(Ordering::Relaxed)
     }
 
-    /// Whether this worker started without state and has not caught up
-    /// yet.
-    pub(crate) fn is_catching_up(&self) -> bool {
-        self.pinning.lock().expect("pinning lock").is_catching_up()
-    }
-
     /// Catches up after a start without state: asks every other worker of
     /// the universe, for each register object, which keys it holds a pin
     /// for and to which set, until each has answered with a complete list,
     /// and for each hold, which voter set it uses, until each has answered.
-    /// The holds take the sets named ([`Replicas::hold_pins`]) and choose
+    /// The holds take the sets named ([`Pins::named`]) and choose
     /// none of their own before the catch-up ends.
     /// For each key listed, the widest set named is the key's newest:
     ///
@@ -566,7 +559,7 @@ impl Replicas {
             .map(|(n, _)| Object::Register(n.clone()))
             .chain(mesh.holds.keys().map(|n| Object::Hold(n.clone())))
             .collect();
-        state.step_pins(mesh, pins::Input::CatchUp(objects));
+        mesh.step_pins(pins::Input::CatchUp(objects));
     }
 
     /// Stores what a catch-up learned: each register key's replica, as
@@ -722,14 +715,14 @@ impl Replicas {
     /// Adds `workers`, seen in a view or in a set a request names, to the
     /// universe ([`crate::machines::pins`]).
     pub(crate) fn learn(&self, mesh: &Arc<Mesh>, workers: &[WorkerId]) {
-        self.step_pins(mesh, pins::Input::Seen(workers.to_vec()));
+        mesh.step_pins(pins::Input::Seen(workers.to_vec()));
     }
 
     /// The workers a first set is placed among: the universe and `with`,
     /// the members of a set a request names. Registers and holds both
     /// place over it, by the rule [`crate::machines::pins`] states.
-    pub(crate) fn pin_base(&self, with: &[WorkerId]) -> BTreeSet<WorkerId> {
-        self.pinning.lock().expect("pinning lock").base(with)
+    pub(crate) fn pin_base(mesh: &Mesh, with: &[WorkerId]) -> BTreeSet<WorkerId> {
+        mesh.pins(|p| p.base(with))
     }
 
     /// The replica set of register `key` of `name` for this worker's
@@ -752,7 +745,7 @@ impl Replicas {
     /// among the universe and `with`, sorted, with
     /// `k = min([workers] replicas, those workers)`.
     fn agreed_set(&self, mesh: &Mesh, name: &str, key: &[u8], with: &[WorkerId]) -> Vec<WorkerId> {
-        let members = self.pin_base(with);
+        let members = Self::pin_base(mesh, with);
         let k = mesh.declared_replicas().min(members.len()).max(1);
         let domain = format!("{}/state/{name}", mesh.service());
         let mut set = mesh.place_among(members, domain.as_bytes(), key, k);
@@ -1064,7 +1057,7 @@ impl Replicas {
         key: &[u8],
         set: &[WorkerId],
     ) -> Option<Vec<WorkerId>> {
-        let outside = self.pinning.lock().expect("pinning lock").outside(set);
+        let outside = mesh.pins(|p| p.outside(set));
         let k = mesh.declared_replicas().min(set.len() + outside.len());
         if set.len() >= k {
             return None;
@@ -1211,7 +1204,7 @@ impl Replicas {
         self.learn(mesh, set);
         // A worker that joined without state answers nothing until it has
         // learned every key's pin.
-        if self.is_catching_up() {
+        if mesh.pins(Pins::is_catching_up) {
             return Some(Reply {
                 id: request.id(),
                 incarnation: self.incarnation,
@@ -1834,16 +1827,13 @@ impl Replicas {
                 });
             }
             StateMessage::RegisterKeysAnswer { id, pins, complete } => {
-                self.step_pins(
-                    mesh,
-                    pins::Input::Listed {
-                        id,
-                        from: link.worker,
-                        object: Object::Register(name),
-                        pins: pins.into_iter().map(|p| (p.key, p.set)).collect(),
-                        complete,
-                    },
-                );
+                mesh.step_pins(pins::Input::Listed {
+                    id,
+                    from: link.worker,
+                    object: Object::Register(name),
+                    pins: pins.into_iter().map(|p| (p.key, p.set)).collect(),
+                    complete,
+                });
             }
             StateMessage::RegisterReply { reply, .. } => {
                 let reply = reply_from_wire(reply);

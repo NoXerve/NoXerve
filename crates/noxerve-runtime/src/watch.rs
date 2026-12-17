@@ -442,8 +442,13 @@ async fn run(
     mut inbox: mpsc::UnboundedReceiver<Incoming>,
     out: mpsc::UnboundedSender<Raw>,
 ) {
-    let mut every = tokio::time::interval(RESYNC);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A resync every `RESYNC`, counted in ticks of the worker's pacer;
+    // the first comes at once.
+    let period = crate::machines::pacer::ticks(RESYNC);
+    let Some(mut pacer) = mesh.upgrade().map(|m| m.pacer()) else {
+        return;
+    };
+    let mut due = *pacer.borrow_and_update();
     let mut follow = Follow::new(FollowConfig::default());
     let mut members: Vec<WorkerId> = Vec::new();
     // Replicas the digest could not be sent to, for the next resync.
@@ -455,7 +460,16 @@ async fn run(
                 Some(got) => got,
                 None => break,
             },
-            _ = every.tick() => {
+            ticked = async {
+                while *pacer.borrow_and_update() < due {
+                    pacer.changed().await?;
+                }
+                Ok::<_, tokio::sync::watch::error::RecvError>(())
+            } => {
+                if ticked.is_err() {
+                    break;
+                }
+                due = *pacer.borrow() + period;
                 let Some(m) = mesh.upgrade() else { break };
                 for w in std::mem::take(&mut *unreachable.lock().expect("unreachable lock")) {
                     follow.unreachable(w);
