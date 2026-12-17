@@ -92,8 +92,11 @@ fn ceiling(t: u64) -> Key {
     (t, WorkerId::MAX, u64::MAX)
 }
 
-/// One entry of one writer's log.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// One entry of one writer's log. Entries are ordered field by field, so
+/// that a set of entries is a value of its own (a query reads a log's
+/// entries as a [`Set`](crate::lattice::Set)); the fold orders them by
+/// [`order`](Self::order) instead.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Entry {
     /// The writer.
     pub writer: WorkerId,
