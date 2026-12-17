@@ -253,12 +253,12 @@ fn random_runs_are_linearizable() {
 /// A key that replica 1 used alone, with replicas 2 and 3 joined since
 /// and caught up: a client still on replica 1 alone races one that places
 /// the key over all three, which grows the set first. Every order, with
-/// one fault (with `NOXERVE_MODEL_FAULTS`, that budget).
+/// no fault: a growth adds a freeze, a seal and an install to every
+/// operation, and every order of them with a fault is past any run's
+/// budget. Faults in growth are the random walks' below.
 #[test]
 fn a_key_used_alone_grows_linearizably() {
-    // A growth adds a freeze, a seal and an install to every operation:
-    // with a fault, every order of them is a nightly run's.
-    let faults = u8::from(nightly().is_some());
+    let faults = 0;
     let joined = |scripts| RegisterModel {
         joined: true,
         max_number: 1,
