@@ -6,5 +6,6 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub(crate) mod links;
 pub(crate) mod pacer;
 pub(crate) mod view;

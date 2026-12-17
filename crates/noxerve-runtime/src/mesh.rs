@@ -59,6 +59,7 @@ use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Present
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::lend::Lending;
+use crate::machines::links;
 use crate::machines::pacer::{Every, PACE};
 use crate::machines::view::{self, ViewMachine};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
@@ -76,11 +77,6 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long opening a link may take before the attempt fails.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// After a failed attempt, how long the mesh waits before it dials the
-/// same address again. Messages for it are dropped meanwhile; membership
-/// tolerates lost messages.
-const DIAL_BACKOFF: Duration = Duration::from_millis(500);
 
 /// The pace of the membership loop: one round per second. It paces this
 /// worker's own loop only. Every membership rule counts rounds and other
@@ -212,7 +208,8 @@ pub(crate) struct Mesh {
     pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
     links: Mutex<HashMap<u64, Arc<Link>>>,
     dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    backoff: Mutex<HashMap<String, Instant>>,
+    /// The `links` state machine: the dial gate, for now.
+    gate: Mutex<links::LinksMachine>,
     next_link: AtomicU64,
     jobs: Counts,
     functions: OnceLock<Vec<String>>,
@@ -287,7 +284,7 @@ impl Mesh {
             pool: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             dials: Mutex::new(HashMap::new()),
-            backoff: Mutex::new(HashMap::new()),
+            gate: Mutex::new(links::LinksMachine::default()),
             next_link: AtomicU64::new(0),
             jobs,
             functions: OnceLock::new(),
@@ -684,6 +681,7 @@ impl Mesh {
                 tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
                 m.paced.send_modify(|n| *n += 1);
+                m.step_links(links::Input::Tick);
                 m.step_view(view::Input::Tick);
                 if entropy.tick() {
                     m.anti_entropy();
@@ -717,6 +715,13 @@ impl Mesh {
                 .expect("tasks lock")
                 .push(task.abort_handle());
         }
+    }
+
+    /// Feeds `input` to the `links` state machine and gives its outputs.
+    fn step_links(&self, input: links::Input) -> Vec<links::Output> {
+        let mut out = Vec::new();
+        self.gate.lock().expect("gate lock").step(input, &mut out);
+        out
     }
 
     /// The count of the pacer's ticks, to wait on.
@@ -916,8 +921,7 @@ impl Mesh {
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
-        if let Some(&failed) = self.backoff.lock().expect("backoff lock").get(addr)
-            && failed.elapsed() < DIAL_BACKOFF
+        if let [links::Output::Refuse { .. }] = self.step_links(links::Input::Dial(addr.into()))[..]
         {
             return Err(unavailable(format!("{addr} did not answer just now")));
         }
@@ -928,32 +932,23 @@ impl Mesh {
         let conn = match connected {
             Ok(Ok(conn)) if self.refuses_direct(&conn.peer_id()) => {
                 conn.close().await;
-                self.backoff
-                    .lock()
-                    .expect("backoff lock")
-                    .insert(addr.to_string(), Instant::now());
+                self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: no direct link")));
             }
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
-                self.backoff
-                    .lock()
-                    .expect("backoff lock")
-                    .insert(addr.to_string(), Instant::now());
+                self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: {e}")));
             }
             Err(_) => {
-                self.backoff
-                    .lock()
-                    .expect("backoff lock")
-                    .insert(addr.to_string(), Instant::now());
+                self.step_links(links::Input::Failed(addr.into()));
                 return Err(Failure::new(
                     FailureKind::Timeout,
                     format!("{addr} did not answer"),
                 ));
             }
         };
-        self.backoff.lock().expect("backoff lock").remove(addr);
+        self.step_links(links::Input::Opened(addr.into()));
         let link = self.adopt(conn);
         link.dialed.set(addr.to_string()).ok();
         self.pool
