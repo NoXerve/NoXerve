@@ -622,7 +622,7 @@ impl Hold {
 
     /// Stops contending, and if this worker has the hold, stops acting
     /// under it and releases it, so that another contender can be granted
-    /// it at once. Returns once a majority of the voters took the release,
+    /// it. Returns once a majority of the voters took the release,
     /// however long that takes: the release is asked again of the voters
     /// that have not taken it. Fails with [`HoldError::NotHeld`] if this
     /// worker did not hold it, [`HoldError::NoMajority`] if it was handed
@@ -630,6 +630,13 @@ impl Hold {
     /// declared so many voters dead or departed that no majority can take
     /// it, and
     /// [`HoldError::Assigned`] for an assigned hold.
+    ///
+    /// A majority that took the release frees this worker's epoch, not
+    /// every voter: a voter of it may keep another worker's stray grant
+    /// from a race this worker won, and the voters outside it may not have
+    /// taken the release yet. An attempt that those refuse tells the
+    /// workers they name, which release what they do not hold, and a later
+    /// attempt is granted.
     pub async fn release(&self) -> Result<(), HoldError> {
         self.give_up(None).await
     }

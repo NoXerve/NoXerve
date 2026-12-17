@@ -2100,3 +2100,79 @@ fn a_holder_takes_its_new_rank() {
     w.rounds(12);
     assert_eq!(w.holders()[0].0, 10);
 }
+
+/// A release that a majority took frees the releasing holder's epoch, not
+/// the voters: a voter of that majority may keep another candidate's
+/// stray grant from a race the holder won, and answer the release as
+/// superseded. Until that candidate releases its stray, it and the voters
+/// that have not taken the release yet can refuse the next attempt.
+#[test]
+fn a_release_majority_may_count_a_voter_that_keeps_another_stray_grant() {
+    let mut voters: Vec<HoldVoter> = (0..5).map(|_| HoldVoter::new()).collect();
+    let release = |seq, epoch| HoldRequest::Release {
+        round: r(seq),
+        token: token(epoch),
+        successor: None,
+        version: 0,
+    };
+    // Candidate 20's grant of epoch 1 reached voter 0 alone; candidate 10
+    // won epoch 2 at the other four.
+    assert!(matches!(
+        voters[0].handle(20, &grant(1, 1)),
+        HoldReply::Granted { .. }
+    ));
+    assert_eq!(
+        refusal(&voters[0].handle(10, &grant(1, 2))),
+        Some(Refusal::Held { holder: 20 })
+    );
+    for v in &mut voters[1..] {
+        assert!(matches!(
+            v.handle(10, &grant(1, 2)),
+            HoldReply::Granted { .. }
+        ));
+    }
+    // 10 releases; voters 0, 1 and 2 answer first, a majority: voter 0 as
+    // superseded, since it keeps no grant of 10's.
+    assert_eq!(
+        refusal(&voters[0].handle(10, &release(2, 2))),
+        Some(Refusal::Superseded)
+    );
+    for v in &mut voters[1..3] {
+        assert!(matches!(
+            v.handle(10, &release(2, 2)),
+            HoldReply::Released { .. }
+        ));
+    }
+    // The next attempt, by 30, meets voter 0 keeping 20's stray and
+    // voters 3 and 4, which have not taken the release yet: three of five
+    // refuse it.
+    let refused: Vec<Option<Refusal>> = voters
+        .iter_mut()
+        .map(|v| refusal(&v.handle(30, &grant(1, 3))))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            Some(Refusal::Held { holder: 20 }),
+            None,
+            None,
+            Some(Refusal::Held { holder: 10 }),
+            Some(Refusal::Held { holder: 10 }),
+        ]
+    );
+    // Once 20 releases its stray (told by the refused candidate) and the
+    // release reaches the last voters, 30's next attempt is granted.
+    assert!(matches!(
+        voters[0].handle(20, &release(2, 1)),
+        HoldReply::Released { .. }
+    ));
+    for v in &mut voters[3..] {
+        v.handle(10, &release(2, 2));
+    }
+    for v in &mut voters {
+        assert!(matches!(
+            v.handle(30, &grant(2, 4)),
+            HoldReply::Granted { .. }
+        ));
+    }
+}
