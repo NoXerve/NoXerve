@@ -1364,7 +1364,10 @@ impl Replicas {
     ) -> Result<Epoch, Failure> {
         let _one = self.increments.lock().await;
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        // Rounds contend as the register's do: by placement's ranking.
+        let ranking = self.ranking(mesh, name, key, config.replicas());
         let (mut op, out) = EpochClient::new(self.me, self.incarnation, config.clone())
+            .with_ranking(ranking)
             .numbered_from(op_no)
             .increment();
         let (tx, mut replies) = mpsc::unbounded_channel();
@@ -1387,7 +1390,7 @@ impl Replicas {
                     Some((from, reply)) => send(op.handle(from, reply)),
                     None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
                 },
-                () = tokio::time::sleep(RESEND) => send(op.resend()),
+                () = tokio::time::sleep(RESEND) => send(op.tick()),
                 () = tokio::time::sleep_until(deadline.into()) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
