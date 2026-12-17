@@ -84,6 +84,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // an example on loopback only; a real program decides with `admit`.
         .admit_any()
         .key(home.key)
+        // The runtime library's durable state: the votes on the service's
+        // holds, and its replicas of declared state.
+        .data_dir(home.dir.join("runtime"))
         .listen(&args.listen)
         .on_event(|event| match event {
             Event::Joined(peer) => println!("event: joined {}", peer.worker),

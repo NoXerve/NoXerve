@@ -9,10 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noxerve_runtime::client::{
-    Client, ClientError, Connect, FailureKind, HoldToken, LocalHoldAnswer, LocalHoldNews,
-    LocalHoldOp, RefusedReason,
+    Client, ClientError, Connect, FailureKind, HoldCertificate, HoldToken, LocalHoldAnswer,
+    LocalHoldNews, LocalHoldOp, RefusedReason,
 };
-use noxerve_runtime::{Decision, Functions, HoldOptions, LocalPeer, Reply, Value, Worker};
+use noxerve_runtime::replication::Stamp;
+use noxerve_runtime::replication::hold::{Holder, Instance, VoteSeal};
+use noxerve_runtime::{
+    Certificate, Decision, Fence, FenceRefusal, Functions, HoldOptions, LocalPeer, Reply, Scope,
+    Value, VoterSet, Worker,
+};
 
 const SERVICE: &str = "org.example.local";
 const HOLD: &str = "leader";
@@ -110,9 +115,58 @@ async fn a_non_matching_uid_is_refused() {
 }
 
 fn held(answer: LocalHoldAnswer) -> HoldToken {
+    certified(answer).0
+}
+
+fn certified(answer: LocalHoldAnswer) -> (HoldToken, HoldCertificate) {
     match answer {
-        LocalHoldAnswer::Held { token } => token,
+        LocalHoldAnswer::Held { token, certificate } => (token, certificate),
         other => panic!("not held: {other:?}"),
+    }
+}
+
+fn stamp(t: HoldToken) -> Stamp {
+    Stamp {
+        epoch: t.epoch,
+        sequence: t.sequence,
+    }
+}
+
+/// A certificate as a sink takes it off the wire.
+fn certificate(c: &HoldCertificate) -> Certificate {
+    Certificate {
+        token: stamp(c.token),
+        holder: Holder {
+            worker: c.holder.worker,
+            incarnation: c.holder.incarnation,
+        },
+        votes: c
+            .votes
+            .iter()
+            .map(|s| VoteSeal {
+                key: s.key.clone().try_into().unwrap(),
+                trust: s.trust,
+                signature: s.signature.clone().try_into().unwrap(),
+            })
+            .collect(),
+    }
+}
+
+/// The voters a sink pins, as the worker names them.
+async fn voter_set(client: &mut Client) -> VoterSet {
+    loop {
+        match client.hold(HOLD, LocalHoldOp::Voters).await {
+            Ok(LocalHoldAnswer::Voters { instance, keys }) => {
+                return VoterSet::new(
+                    Instance::from_bytes(instance),
+                    keys.into_iter().map(|k| k.0.try_into().unwrap()),
+                );
+            }
+            Err(ClientError::Failed(f)) if f.kind == FailureKind::Unavailable => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
 
@@ -128,9 +182,22 @@ async fn a_lent_hold_follows_its_client() {
     // A lessee that asks nothing for 10 of the worker's rounds loses the
     // hold.
     let options = HoldOptions::new()
+        .scope(Scope::Machine)
         .pace(Duration::from_millis(20))
         .confirm_every(5)
         .stop_after(10);
+    // Only a machine hold is lent.
+    let group = Worker::builder(SERVICE)
+        .admit_any()
+        .listen(socket(dir.path()))
+        .hold_with(HOLD, HoldOptions::new())
+        .lend(HOLD)
+        .start()
+        .await;
+    match group {
+        Err(e) => assert!(e.to_string().contains("not a machine hold"), "{e}"),
+        Ok(_) => panic!("a group hold was lent"),
+    }
     let worker = Worker::builder(SERVICE)
         .admit_any()
         .listen(socket(dir.path()))
@@ -158,10 +225,20 @@ async fn a_lent_hold_follows_its_client() {
         LocalHoldAnswer::Done
     );
 
-    // A holds it, and a majority of the voters confirms its token.
+    // A holds it, and a majority of the voters confirms its token. The
+    // certificate it is lent with passes a sink's fence that pinned the
+    // voters' keys.
     let mut a = connect(&addr).await;
-    let t1 = held(a.hold(HOLD, ACQUIRE).await.unwrap());
+    let (t1, c1) = certified(a.hold(HOLD, ACQUIRE).await.unwrap());
     assert_eq!(t1.sequence, 0);
+    let mut sink: Fence<&str> = Fence::new(voter_set(&mut watcher).await);
+    assert_eq!(sink.accept(stamp(t1), &certificate(&c1), "a"), Ok(()));
+    let mut invented = certificate(&c1);
+    invented.token.epoch += 1;
+    assert!(matches!(
+        sink.raise(invented.token, &invented),
+        Err(FenceRefusal::Uncertified(_))
+    ));
     assert_eq!(held(a.hold(HOLD, LocalHoldOp::Confirm).await.unwrap()), t1);
     let event = watcher.hold_event().await.unwrap();
     assert_eq!(
@@ -206,7 +283,16 @@ async fn a_lent_hold_follows_its_client() {
     let t2 = held(answer.unwrap());
     assert!(key(t2) > key(t1), "{t2:?} after {t1:?}");
     let held_event = b.hold_event().await.unwrap();
-    assert_eq!(held_event.event, LocalHoldNews::Held(t2));
+    match held_event.event {
+        LocalHoldNews::Held {
+            token,
+            certificate: c,
+        } => {
+            assert_eq!(token, t2);
+            assert_eq!(sink.raise(stamp(t2), &certificate(&c)), Ok(()));
+        }
+        other => panic!("{other:?}"),
+    }
 
     // B stops asking: once 10 of the worker's rounds pass without a
     // question from B, the worker releases the hold, and C gets it.

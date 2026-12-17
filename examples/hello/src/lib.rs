@@ -11,6 +11,9 @@
 //! * `seen` reads `visitors`, whichever worker wrote it.
 //! * `relay` gets another worker's greeter with a call to that worker, and
 //!   invokes it from this worker.
+//! * `leader` says whether this worker holds `leader`, a hold the runtime
+//!   library assigns and announces through the `holds` export; `take-turn`
+//!   and `end-turn` contend for `turn`, a hold declared in the manifest.
 //!
 //! Every function declares its law in `[laws]` of `manifest.toml`. The
 //! `service!` macro refuses to compile the service if one is missing, and
@@ -18,10 +21,11 @@
 //! law: `relay` may retry `GREETER`, which is `idempotent`, but could not
 //! retry a `once` function.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use exports::example::hello::greet::{Guest, GuestSession, WhoamiInfo};
+use exports::example::hello::greet::{Guest, GuestSession, Tenure, WhoamiInfo};
+use noxerve::hold::{Holding, Token};
 use noxerve::{Callable, Error, Payload, State, Value, WorkerId, info, my_id};
 
 noxerve::service!(Hello);
@@ -39,8 +43,61 @@ impl noxerve::Service for Hello {
     }
 }
 
+thread_local! {
+    /// The tenure of `leader` this worker holds, as the runtime library
+    /// last said.
+    static LEADER: RefCell<Option<Tenure>> = const { RefCell::new(None) };
+}
+
+fn tenure(token: &Token) -> Tenure {
+    let stamp = token.stamp();
+    Tenure {
+        epoch: stamp.epoch,
+        sequence: stamp.sequence,
+        holder: token.holder(),
+        certificate: token.certificate(),
+    }
+}
+
+impl noxerve::Holds for Hello {
+    fn held(name: String, _key: Option<Vec<u8>>, token: Token) {
+        info!("hello: holds {name} in epoch {}", token.stamp().epoch);
+        LEADER.with(|l| *l.borrow_mut() = Some(tenure(&token)));
+    }
+
+    fn lost(name: String, _key: Option<Vec<u8>>, token: Token) {
+        info!("hello: lost {name} in epoch {}", token.stamp().epoch);
+        LEADER.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.as_ref().is_some_and(|t| t.epoch == token.stamp().epoch) {
+                *l = None;
+            }
+        });
+    }
+}
+
 impl Guest for Hello {
     type Session = Session;
+
+    fn leader() -> Option<Tenure> {
+        LEADER.with(|l| l.borrow().clone())
+    }
+
+    fn take_turn() -> Result<Tenure, String> {
+        let turn = Holding::open("turn", None).map_err(|e| format!("{e:?}"))?;
+        match turn.try_acquire() {
+            Ok(token) => Ok(tenure(&token)),
+            Err(refusal) => Err(format!("refused: {refusal:?}")),
+        }
+    }
+
+    fn end_turn() -> Result<(), String> {
+        let turn = Holding::open("turn", None).map_err(|e| format!("{e:?}"))?;
+        match turn.held() {
+            Some(token) => turn.release(&token).map_err(|e| format!("{e:?}")),
+            None => Ok(()),
+        }
+    }
 
     fn echo(text: String) -> String {
         text

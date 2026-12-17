@@ -12,7 +12,8 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`fencing.json`](fencing.json) | section 7 | tag order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
 | [`register.json`](register.json) | section 9.5 | a register replica's answers to queries, prepares and stores: promises, rejections, fencing; tags carry the writer's incarnation |
 | [`epoch.json`](epoch.json) | section 7.8 | epoch order; an epoch counter replica's answers to queries, prepares and stores, the recoveries it records and names in its replies, and a replica without its state answering `recovering` |
-| [`state.json`](state.json) | sections 2.5, 7.5, 9.1, 9.5 and 9.5.1 | a `hello` with its incarnation; `map` entries with Lamport tags and the digest of a map that holds them; `register`, `epoch` and hold frames byte for byte: grant, confirm and release requests, refusals, the holder's epoch, and a local client's `confirm` and its answer |
+| [`state.json`](state.json) | sections 2.5, 7.5, 9.1, 9.5 and 9.5.1 | a `hello` with its incarnation; `map` entries with Lamport tags and the digest of a map that holds them; `register`, `epoch` and hold frames byte for byte: grant, confirm and release requests, signed replies, the holder's epoch with its certificate, `back`, `take-over` and `proof`, and a local client's `confirm`, its certified answer, and the `voters` a sink pins |
+| [`hold.json`](hold.json) | sections 2.1 and 7.5 | a hold's signed statements: voters' Ed25519 keys from fixed seeds and their worker ids, the bytes that name instances, votes and answers with the bytes signed; certificates checked against a voter set, one for every result; proofs that a voter lied; a sink's fence over raises and effects, with an equivocation it refuses |
 | [`blob.json`](blob.json) | sections 7.7 and 9.5 | chunk hashes, manifests and blob ids of fixed blobs; manifests a reader must refuse; `blob` frames byte for byte; how an item is cut into pieces |
 | [`effects.json`](effects.json) | sections 9.3 and 9.11 | effect key hashes with their slots and register keys; argument hashes; a root's request id and the request id of a call it sends; slot values and their bytes, each of which decodes to itself |
 | [`membership.json`](membership.json) | section 9.2 | sequences of membership messages and rounds, with the events, progress and statuses each one leads to: fresh and stale heartbeats, suspicions confirmed by several accusers and judged by the fresh heartbeats of other workers, a lone accuser that checks first, refutations, incarnation order, a group of two, a degraded worker, a full list whose dead record counts as a suspicion, tombstones |
@@ -37,6 +38,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `register.json` | `crates/noxerve-replication/tests/register_vectors.rs` |
 | `epoch.json` | `crates/noxerve-replication/tests/epoch_vectors.rs` |
 | `state.json` | `crates/noxerve-runtime/tests/state_vectors.rs` |
+| `hold.json` | `crates/noxerve-replication/tests/hold_vectors.rs`; also `clients/python/tests/test_hold_vectors.py` |
 | `blob.json` | `crates/noxerve-runtime/tests/blob_vectors.rs` |
 | `membership.json` | `crates/noxerve-membership/tests/vectors.rs` |
 | `pkg.json` | `crates/noxerve-pkg/tests/vectors.rs` |

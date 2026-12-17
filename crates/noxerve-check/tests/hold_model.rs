@@ -53,6 +53,9 @@ fn the_hold_is_safe_and_live() {
         "each epoch has one holder",
         "epochs grow from tenure to tenure",
         "the sink never takes an older token",
+        "two certificates for one epoch convict the liar alone",
+        "the sink takes one holder per epoch",
+        "the sink takes only certified epochs",
         "once calm, some candidate holds",
         "once calm, no holder is superseded unless declared dead",
     ]
@@ -114,4 +117,173 @@ fn the_missed_grant_bug_is_found() {
     let trace = trace(&m, path);
     eprintln!("{name}, with the missed-grant bug:\n{trace}");
     assert!(trace.contains("LOSE") && trace.contains("Confirm"));
+}
+
+/// Safety properties that must hold in `m`, and what is printed for each
+/// counterexample.
+const SAFETY: &[&str] = &[
+    "a successor takes no handover behind its former holder",
+    "the sink never takes an older token",
+    "two certificates for one epoch convict the liar alone",
+    "the sink takes one holder per epoch",
+    "the sink takes only certified epochs",
+];
+
+/// Checks `m` to the end: no safety counterexample, and `sometimes`
+/// reached.
+fn safe(m: &HoldModel, sometimes: &'static str) {
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model, liar {:?}, forger {}, {} faults: {} states ({} unique), {:.1?}",
+        m.liar,
+        m.forge,
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .filter_map(|&name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+    assert!(c.discovery(sometimes).is_some(), "never: {sometimes}");
+}
+
+/// Finds a counterexample to `name` in `m`, and prints it.
+fn found(m: &HoldModel, name: &'static str, what: &str) {
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .finish_when(HasDiscoveries::AnyOf([name].into()))
+        .spawn_bfs()
+        .join();
+    let path = c
+        .discovery(name)
+        .unwrap_or_else(|| panic!("{what}: not found"));
+    eprintln!("{name}, {what}:\n{}", trace(m, path));
+}
+
+/// Voter 3 signs a grant for whoever asks. Two candidates then hold one
+/// epoch under two valid certificates, each with an honest voter and the
+/// liar: the certificates hold a proof against the liar alone, and once
+/// both holders' effects reach the sink, the sink convicts it.
+#[test]
+fn an_equivocating_voter_is_convicted() {
+    let m = HoldModel {
+        liar: Some(3),
+        liveness: false,
+        ..HoldModel::new(CALM_BY, faults())
+    };
+    safe(&m, "the sink convicts the liar");
+}
+
+/// A process outside the hold sends the sink an effect under an epoch
+/// above every grant, with signatures it cannot make: the sink refuses it,
+/// and the holder is not fenced out.
+#[test]
+fn a_forged_certificate_is_refused() {
+    let m = HoldModel {
+        forge: true,
+        liveness: false,
+        ..HoldModel::new(CALM_BY, faults())
+    };
+    safe(&m, "a second tenure");
+}
+
+/// A planted bug: the sink's fence takes any signature. The forged
+/// certificate gets through.
+#[test]
+fn a_trusting_fence_is_found() {
+    let m = HoldModel {
+        forge: true,
+        liveness: false,
+        mutant: Mutant::TrustingFence,
+        ..HoldModel::new(CALM_BY, 0)
+    };
+    found(
+        &m,
+        "the sink takes only certified epochs",
+        "a fence that trusts every signature",
+    );
+}
+
+/// A planted bug: the sink checks tokens alone. With an equivocating
+/// voter, it takes the effects of two holders of one epoch.
+#[test]
+fn a_sink_without_certificates_is_found() {
+    let m = HoldModel {
+        liar: Some(3),
+        liveness: false,
+        mutant: Mutant::PlainSink,
+        ..HoldModel::new(CALM_BY, 2)
+    };
+    found(
+        &m,
+        "the sink takes one holder per epoch",
+        "a sink that checks no certificate",
+    );
+}
+
+/// The holder may write once, which raises its state version past the
+/// other candidate's, and hand the hold over once, at any moment and to a
+/// successor behind it or not. The hold stays safe and live: a successor
+/// behind the state never acts on a handover, and the hold moves on.
+/// Two faults, also in the nightly run: about 1.5 million states and
+/// 2.2 GB. Three faults reach 16 million states, more memory than a
+/// runner has.
+#[test]
+fn handovers_are_safe_and_live() {
+    let m = HoldModel {
+        handovers: true,
+        ..HoldModel::new(CALM_BY, faults().min(2))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    eprintln!(
+        "hold model with handovers, {} faults: {} states ({} unique), {:.1?}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+    let failed: Vec<_> = SAFETY
+        .iter()
+        .copied()
+        .chain([
+            "each epoch has one holder",
+            "epochs grow from tenure to tenure",
+            "once calm, some candidate holds",
+            "once calm, no holder is superseded unless declared dead",
+        ])
+        .filter_map(|name| Some((name, c.discovery(name)?)))
+        .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
+    assert!(names.is_empty(), "counterexamples: {names:?}");
+}
+
+/// A planted bug: a handover carries no state version. A successor behind
+/// the holder's writes takes the hold, and acts on state older than its
+/// former holder's until a voter that knows the newer version stops it.
+#[test]
+fn a_blind_handover_is_found() {
+    let m = HoldModel {
+        handovers: true,
+        mutant: Mutant::BlindHandover,
+        ..HoldModel::new(CALM_BY, 0)
+    };
+    found(
+        &m,
+        "a successor takes no handover behind its former holder",
+        "a handover to a successor behind the state",
+    );
 }

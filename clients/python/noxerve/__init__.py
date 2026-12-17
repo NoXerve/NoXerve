@@ -28,16 +28,33 @@ from .errors import (
     ProtocolError,
     Refused,
 )
-from .fence import Duplicate, SinkFence, SinkRefusal, Stale, Token
+from .fence import (
+    Certificate,
+    Duplicate,
+    Equivocation,
+    Fence,
+    Seal,
+    SinkFence,
+    SinkRefusal,
+    Stale,
+    Token,
+    Uncertified,
+    VoterSet,
+    instance_bytes,
+    vote_message,
+)
 from .keys import PeerKey, parse_peer_id, peer_id, peer_id_text, worker_id
 
 __all__ = [
     "CALL_DEADLINE",
     "CallFailed",
     "Callable",
+    "Certificate",
     "Client",
     "ConnectionClosed",
     "Duplicate",
+    "Equivocation",
+    "Fence",
     "HandshakeError",
     "Hold",
     "HoldError",
@@ -51,13 +68,18 @@ __all__ = [
     "ProtocolError",
     "Refusal",
     "Refused",
+    "Seal",
     "SinkFence",
     "SinkRefusal",
     "Stale",
     "Token",
+    "Uncertified",
+    "VoterSet",
     "Watch",
+    "instance_bytes",
     "parse_peer_id",
     "peer_id",
     "peer_id_text",
+    "vote_message",
     "worker_id",
 ]

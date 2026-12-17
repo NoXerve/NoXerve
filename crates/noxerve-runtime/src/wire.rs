@@ -794,12 +794,17 @@ fn is_zero_tag(t: &RegisterTag) -> bool {
     *t == RegisterTag::default()
 }
 
-/// A message of the declared hold `name`, between workers of one service.
+/// A message of the declared hold `name`, between workers of one service
+/// (protocol.md, section 9.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct HoldFrame {
     /// The hold's name.
     pub name: String,
+    /// The key of a per-key hold's instance; absent for a hold with one
+    /// instance per scope.
+    #[serde(default, with = "opt_bytes", skip_serializing_if = "Option::is_none")]
+    pub key: Option<Vec<u8>>,
     /// The message.
     pub message: HoldMessage,
 }
@@ -815,8 +820,13 @@ pub enum HoldMessage {
         /// The request.
         request: HoldRequest,
     },
-    /// From a voter to a candidate: the answer to a request.
-    Reply(HoldReply),
+    /// From a voter to a candidate: the answer to a request, signed.
+    Reply {
+        /// The answer.
+        reply: HoldReply,
+        /// The voter's signature of it.
+        seal: HoldSeal,
+    },
     /// From a voter to a candidate: the request named a voter set other
     /// than the one this voter is pinned to, which is this one.
     Voters(Vec<WorkerId>),
@@ -828,14 +838,81 @@ pub enum HoldMessage {
         message: HoldPeer,
     },
     /// From the holder to every other member: it has the hold under
-    /// `token`, whose epoch orders holders, or, with `holding` false, it
-    /// stopped. A receiver that holds an older epoch stops.
+    /// `token`, whose epoch orders holders, with the certificate of its
+    /// grant; or, with `holding` false, it stopped. A receiver that holds
+    /// an older epoch stops.
     Holder {
         /// The holder's token: its epoch.
         token: HoldToken,
         /// Whether it has the hold.
         holding: bool,
+        /// The certificate of the token's grant, while holding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<HoldCertificate>,
     },
+    /// To every member: two votes by one voter for one epoch and two
+    /// holders, which prove that the voter lied.
+    Proof(HoldProof),
+}
+
+/// A holder's lifetime: its worker and incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldHolder {
+    /// The worker.
+    pub worker: WorkerId,
+    /// Its incarnation (protocol.md, section 2.5).
+    pub incarnation: u64,
+}
+
+/// A voter's signature of a statement (protocol.md, section 7.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldSeal {
+    /// The voter's 32-byte Ed25519 public key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The trust epoch the statement was made under; 0 for now.
+    #[serde(default)]
+    pub trust: u64,
+    /// The 64-byte signature.
+    #[serde(with = "plain_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// The votes of a quorum of a hold's voters for one epoch and one holder:
+/// the proof that the epoch was granted, and to whom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldCertificate {
+    /// The epoch.
+    pub token: HoldToken,
+    /// The holder it was granted to.
+    pub holder: HoldHolder,
+    /// The voters' signatures of the vote.
+    pub votes: Vec<HoldSeal>,
+}
+
+/// One signed vote: a voter granted `token` to `holder`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldVote {
+    /// The epoch.
+    pub token: HoldToken,
+    /// The holder.
+    pub holder: HoldHolder,
+    /// The voter's signature.
+    pub seal: HoldSeal,
+}
+
+/// Two votes by one key for one epoch and two holders.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldProof {
+    /// One vote.
+    pub first: HoldVote,
+    /// The other.
+    pub second: HoldVote,
 }
 
 /// The epoch of a hold, as a stamp: a grant's is `(epoch, 0)`; a voter's
@@ -889,16 +966,18 @@ pub enum HoldRequest {
         /// The holder's state version.
         version: u64,
     },
-    /// "I have stopped; drop my hold", and with a successor, "reserve it
-    /// for that member".
+    /// "I have stopped; drop my hold", and with a successor, "grant the
+    /// next epoch to that lifetime".
     Release {
         /// Matches the reply.
         round: HoldRound,
         /// The holder's token.
         token: HoldToken,
-        /// The member the hold is handed to.
+        /// The lifetime the hold is handed to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        successor: Option<WorkerId>,
+        successor: Option<HoldHolder>,
+        /// The holder's state version.
+        version: u64,
     },
 }
 
@@ -916,12 +995,15 @@ pub enum HoldReply {
         /// The newest token the voter has granted.
         highest: HoldToken,
     },
-    /// The grant was given, or the confirm answered.
+    /// The grant was given, or the confirm answered, or the handover
+    /// taken: a vote for `holder` in epoch `token`.
     Granted {
         /// The request's round.
         round: HoldRound,
         /// The token accepted.
         token: HoldToken,
+        /// The lifetime it is granted to.
+        holder: HoldHolder,
     },
     /// The release was applied.
     Released {
@@ -955,11 +1037,6 @@ pub enum HoldRefusal {
         /// That holder.
         holder: WorkerId,
     },
-    /// The hold is reserved for another member.
-    Reserved {
-        /// That member.
-        successor: WorkerId,
-    },
     /// The token is not newer than the newest the voter has granted.
     Stale,
     /// The token is no longer the voter's newest, or is another member's.
@@ -967,20 +1044,33 @@ pub enum HoldRefusal {
 }
 
 /// A message between candidates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum HoldPeer {
-    /// "I am back, at this rank and state version."
+    /// "I am back, at this rank and state version, in this lifetime; a
+    /// voter named you as holder of `token`."
     Back {
         /// The sender's rank.
         rank: u32,
         /// The sender's state version.
         version: u64,
-    },
-    /// "A majority reserved the hold for you: ask now."
-    TakeOver {
-        /// The former holder's token.
+        /// The sender's incarnation.
+        incarnation: u64,
+        /// The newest epoch that a voter which named the receiver as
+        /// holder keeps for it.
         token: HoldToken,
+    },
+    /// "The hold is yours under `token`, by this certificate"; without one,
+    /// "ask now".
+    TakeOver {
+        /// The epoch handed over, or the newest the sender knows.
+        token: HoldToken,
+        /// The certificate of the epoch's grant to the receiver.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<HoldCertificate>,
+        /// The sender's state version; the receiver holds only at this
+        /// version or a newer one.
+        version: u64,
     },
 }
 
@@ -1110,6 +1200,8 @@ pub enum LocalHoldOp {
     Holder,
     /// "Send me its news on this connection."
     Watch,
+    /// "Which voters' keys does a certificate of it need?"
+    Voters,
 }
 
 /// The answer to a [`LocalHold`].
@@ -1123,13 +1215,16 @@ pub struct LocalHoldReply {
 }
 
 /// What a worker answers about a lent hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum LocalHoldAnswer {
-    /// The client has the hold under `token`.
+    /// The client has the hold under `token`, which `certificate` shows
+    /// was granted.
     Held {
         /// The epoch.
         token: HoldToken,
+        /// The certificate of the epoch's grant.
+        certificate: HoldCertificate,
     },
     /// The client does not have the hold.
     NotHeld,
@@ -1139,7 +1234,21 @@ pub enum LocalHoldAnswer {
     Done,
     /// The holder the worker knows of, if any.
     Holder(Option<LocalHolder>),
+    /// What a sink pins to check the hold's certificates.
+    Voters {
+        /// The instance's bytes, which every vote signs (protocol.md,
+        /// section 7.5).
+        #[serde(with = "plain_bytes")]
+        instance: Vec<u8>,
+        /// The voters' public keys.
+        keys: Vec<HoldKey>,
+    },
 }
+
+/// A 32-byte Ed25519 public key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HoldKey(#[serde(with = "plain_bytes")] pub Vec<u8>);
 
 /// A holder of a hold, as a worker knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1167,11 +1276,17 @@ pub struct LocalHoldEvent {
 }
 
 /// What happened to a lent hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum LocalHoldNews {
-    /// The client that watches now has the hold under the token.
-    Held(HoldToken),
+    /// The client that watches now has the hold under the token, which the
+    /// certificate shows was granted.
+    Held {
+        /// The epoch.
+        token: HoldToken,
+        /// The certificate of its grant.
+        certificate: HoldCertificate,
+    },
     /// The client that watches no longer has the hold it held under the
     /// token.
     Lost(HoldToken),
@@ -1760,6 +1875,7 @@ mod tests {
         }));
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
+            key: None,
             message: HoldMessage::Request {
                 voters: vec![1, 2, 3],
                 request: HoldRequest::Release {
@@ -1771,12 +1887,17 @@ mod tests {
                         epoch: 1,
                         sequence: 4,
                     },
-                    successor: Some(2),
+                    successor: Some(HoldHolder {
+                        worker: 2,
+                        incarnation: 9,
+                    }),
+                    version: 4,
                 },
             },
         }));
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
+            key: None,
             message: HoldMessage::Request {
                 voters: vec![1, 2, 3],
                 request: HoldRequest::Confirm {
@@ -1794,32 +1915,105 @@ mod tests {
         }));
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
+            key: None,
             message: HoldMessage::Holder {
                 token: HoldToken {
                     epoch: 5,
                     sequence: 0,
                 },
                 holding: true,
+                certificate: Some(certificate()),
             },
         }));
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
-            message: HoldMessage::Reply(HoldReply::Refused {
-                round: HoldRound {
-                    incarnation: 7,
-                    seq: 3,
+            key: None,
+            message: HoldMessage::Reply {
+                reply: HoldReply::Refused {
+                    round: HoldRound {
+                        incarnation: 7,
+                        seq: 3,
+                    },
+                    refusal: HoldRefusal::Held { holder: 3 },
+                    highest: HoldToken::default(),
                 },
-                refusal: HoldRefusal::Held { holder: 3 },
-                highest: HoldToken::default(),
+                seal: seal(1),
+            },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            key: Some(b"order-7".to_vec()),
+            message: HoldMessage::Reply {
+                reply: HoldReply::Granted {
+                    round: HoldRound {
+                        incarnation: 7,
+                        seq: 4,
+                    },
+                    token: HoldToken {
+                        epoch: 5,
+                        sequence: 0,
+                    },
+                    holder: HoldHolder {
+                        worker: 2,
+                        incarnation: 9,
+                    },
+                },
+                seal: seal(2),
+            },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            key: None,
+            message: HoldMessage::Proof(HoldProof {
+                first: HoldVote {
+                    token: HoldToken {
+                        epoch: 5,
+                        sequence: 0,
+                    },
+                    holder: HoldHolder {
+                        worker: 2,
+                        incarnation: 9,
+                    },
+                    seal: seal(3),
+                },
+                second: HoldVote {
+                    token: HoldToken {
+                        epoch: 5,
+                        sequence: 0,
+                    },
+                    holder: HoldHolder {
+                        worker: 4,
+                        incarnation: 1,
+                    },
+                    seal: seal(3),
+                },
             }),
         }));
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
+            key: None,
+            message: HoldMessage::Peer {
+                voters: vec![1, 2, 3],
+                message: HoldPeer::TakeOver {
+                    token: HoldToken {
+                        epoch: 5,
+                        sequence: 0,
+                    },
+                    certificate: Some(certificate()),
+                    version: 6,
+                },
+            },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            key: None,
             message: HoldMessage::Peer {
                 voters: vec![1, 2, 3],
                 message: HoldPeer::Back {
                     rank: 0,
                     version: 0,
+                    incarnation: 4,
+                    token: HoldToken::default(),
                 },
             },
         }));
@@ -1842,10 +2036,29 @@ mod tests {
             id: 1,
             result: Ok(LocalHoldAnswer::Held {
                 token: HoldToken {
-                    epoch: 2,
+                    epoch: 5,
                     sequence: 0,
                 },
+                certificate: certificate(),
             }),
+        }));
+        round_trip(Frame::LocalHoldReply(LocalHoldReply {
+            id: 8,
+            result: Ok(LocalHoldAnswer::Voters {
+                instance: b"leader".to_vec(),
+                keys: vec![HoldKey(vec![1; 32]), HoldKey(vec![2; 32])],
+            }),
+        }));
+        round_trip(Frame::LocalHoldEvent(LocalHoldEvent {
+            id: 5,
+            name: "leader".into(),
+            event: LocalHoldNews::Held {
+                token: HoldToken {
+                    epoch: 5,
+                    sequence: 0,
+                },
+                certificate: certificate(),
+            },
         }));
         round_trip(Frame::LocalHoldReply(LocalHoldReply {
             id: 3,
@@ -1870,8 +2083,31 @@ mod tests {
         assert!(decode(b"\xff").is_err());
     }
 
+    fn seal(i: u8) -> HoldSeal {
+        HoldSeal {
+            key: vec![i; 32],
+            trust: 0,
+            signature: vec![i; 64],
+        }
+    }
+
+    fn certificate() -> HoldCertificate {
+        HoldCertificate {
+            token: HoldToken {
+                epoch: 5,
+                sequence: 0,
+            },
+            holder: HoldHolder {
+                worker: 2,
+                incarnation: 9,
+            },
+            votes: vec![seal(1), seal(2)],
+        }
+    }
+
     #[test]
     fn local_hold_frames_have_the_documented_form() {
+        use ciborium::Value as Cbor;
         use ciborium::cbor;
         // protocol.md, section 9.5.1.
         let frame = Frame::LocalHold(LocalHold {
@@ -1890,15 +2126,26 @@ mod tests {
             id: 1,
             result: Ok(LocalHoldAnswer::Held {
                 token: HoldToken {
-                    epoch: 2,
+                    epoch: 5,
                     sequence: 0,
+                },
+                certificate: HoldCertificate {
+                    votes: vec![seal(1)],
+                    ..certificate()
                 },
             }),
         });
+        let k = Cbor::Bytes(vec![1; 32]);
+        let sig = Cbor::Bytes(vec![1; 64]);
         let mut expected = Vec::new();
         ciborium::into_writer(
             &cbor!({"local-hold-reply" => {"id" => 1, "result" => {"Ok" => {"held" => {
-                "token" => {"epoch" => 2, "sequence" => 0}}}}}})
+            "token" => {"epoch" => 5, "sequence" => 0},
+            "certificate" => {
+                "token" => {"epoch" => 5, "sequence" => 0},
+                "holder" => {"worker" => 2, "incarnation" => 9},
+                "votes" => [{"key" => k, "trust" => 0, "signature" => sig}]
+            }}}}}})
             .unwrap(),
             &mut expected,
         )

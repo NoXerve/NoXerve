@@ -4,7 +4,7 @@ client's hold, which the worker's answers decide (protocol.md, section
 
 import pytest
 
-from noxerve import Duplicate, SinkFence, Stale, Token
+from noxerve import Certificate, Duplicate, SinkFence, Stale, Token
 from noxerve._blake3 import blake3
 from noxerve.client import Hold
 
@@ -64,9 +64,13 @@ def _held(epoch: int) -> dict:
     return {"held": {"token": {"epoch": epoch, "sequence": 0}}}
 
 
+def _granted(epoch: int) -> Certificate:
+    return Certificate(Token(epoch, 0), 7, 1, ())
+
+
 def test_the_workers_answer_decides():
     client = _Answers(_held(2), _held(2), "not-held")
-    hold = Hold(client, "leader", Token(2, 0))
+    hold = Hold(client, "leader", Token(2, 0), _granted(2))
     assert hold.held()
     assert hold.confirm()
     # Without a question, the last answer.
@@ -80,7 +84,7 @@ def test_the_workers_answer_decides():
 
 
 def test_another_grant_ends_this_hold():
-    hold = Hold(_Answers(_held(3)), "leader", Token(2, 0))
+    hold = Hold(_Answers(_held(3)), "leader", Token(2, 0), _granted(2))
     assert not hold.held()
     assert not hold.held(refresh=False)
 

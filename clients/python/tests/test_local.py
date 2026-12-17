@@ -261,6 +261,39 @@ def test_a_client_that_stops_asking_loses_the_hold(group):
         assert again.release()
 
 
+def test_a_sink_checks_the_certificate(group):
+    """A hold comes with the certificate of its grant: the signed votes of a
+    majority of the voters, which a sink checks against the voters' keys.
+    `leader` is a machine hold: the workers on this node vote on it."""
+    from noxerve import CallFailed, Certificate, Fence, Token, Uncertified, instance_bytes
+
+    w0 = group["workers"]["w0"]
+    with Client.connect_unix(w0["socket"]) as c:
+        for _ in range(200):
+            try:
+                voters = c.voters(HOLD)
+                break
+            except CallFailed as e:
+                if e.kind != "unavailable":
+                    raise
+                time.sleep(0.05)
+        else:
+            raise AssertionError("the worker never knew every voter's key")
+        assert voters.instance == instance_bytes(SERVICE, HOLD, "machine/local")
+        assert len(voters.keys) == 3
+        fence = Fence(voters)
+        with c.hold(HOLD) as hold:
+            assert hold.certificate.token == hold.token
+            assert hold.certificate.worker == w0["id"]
+            fence.accept(hold.token, hold.certificate, "effect 1")
+            # An epoch nobody granted does not raise the fence.
+            invented = Token(hold.token.epoch + 1, 0)
+            forged = Certificate(invented, 1, 1, hold.certificate.votes)
+            with pytest.raises(Uncertified):
+                fence.raise_to(invented, forged)
+            assert fence.newest == hold.token
+
+
 def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
     """A client that waits no longer than it chose leaves the worker's
     queue; the holder, which keeps asking, keeps the hold."""

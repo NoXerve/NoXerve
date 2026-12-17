@@ -24,7 +24,7 @@ from .errors import (
     ProtocolError,
     Refused,
 )
-from .fence import Token
+from .fence import Certificate, Token, VoterSet
 from .keys import PeerKey, worker_id
 from .link import UnixLink
 
@@ -51,18 +51,15 @@ class Callable:
 @dataclass(frozen=True)
 class Refusal:
     """Why the voters refused to grant a hold (section 7.5): ``recovering``,
-    ``behind``, ``held``, ``reserved``, ``stale`` or ``superseded``."""
+    ``behind``, ``held``, ``stale`` or ``superseded``."""
 
     kind: str
     holder: int | None = None
-    successor: int | None = None
     version: int | None = None
 
     def __str__(self) -> str:
         if self.kind == "held":
             return f"held by worker {self.holder}"
-        if self.kind == "reserved":
-            return f"reserved for worker {self.successor}"
         if self.kind == "behind":
             return f"behind version {self.version}"
         return self.kind
@@ -80,13 +77,15 @@ class Holder:
 
 @dataclass(frozen=True)
 class HoldEvent:
-    """News of a hold: ``held`` (this client holds it under ``token``), ``lost``
-    (this client no longer has the hold it held under ``token``) or ``holder``
-    (``worker`` holds it under ``token``, for itself or for another client)."""
+    """News of a hold: ``held`` (this client holds it under ``token``, granted
+    with ``certificate``), ``lost`` (this client no longer has the hold it
+    held under ``token``) or ``holder`` (``worker`` holds it under ``token``,
+    for itself or for another client)."""
 
     kind: str
     token: Token
     worker: int | None = None
+    certificate: Certificate | None = None
 
 
 class _Waiter:
@@ -105,12 +104,7 @@ def _refusal(item) -> Refusal:
     if isinstance(item, str):
         return Refusal(item)
     ((kind, fields),) = item.items()
-    return Refusal(
-        kind,
-        holder=fields.get("holder"),
-        successor=fields.get("successor"),
-        version=fields.get("version"),
-    )
+    return Refusal(kind, holder=fields.get("holder"), version=fields.get("version"))
 
 
 def _one(frame: Any) -> tuple[str, Any]:
@@ -282,7 +276,14 @@ class Client:
                     if q is not None:
                         event = body["event"]
                         if isinstance(event, dict) and "held" in event:
-                            q.put(HoldEvent("held", _token(event["held"])))
+                            held = event["held"]
+                            q.put(
+                                HoldEvent(
+                                    "held",
+                                    _token(held["token"]),
+                                    certificate=Certificate.from_wire(held["certificate"]),
+                                )
+                            )
                         elif isinstance(event, dict) and "lost" in event:
                             q.put(HoldEvent("lost", _token(event["lost"])))
                         elif isinstance(event, dict) and "holder" in event:
@@ -507,7 +508,19 @@ class Client:
             raise HoldRefused(_refusal(answer["refused"]))
         if not (isinstance(answer, dict) and "held" in answer):
             raise NotHeld(f"the hold {name} was not granted: {answer!r}")
-        return Hold(self, name, _token(answer["held"]["token"]))
+        held = answer["held"]
+        return Hold(self, name, _token(held["token"]), Certificate.from_wire(held["certificate"]))
+
+    def voters(self, name: str) -> VoterSet:
+        """The pinned voters of the hold `name`, by key, for a sink to check
+        certificates with (:class:`~noxerve.fence.Fence`). Raises
+        :class:`~noxerve.errors.CallFailed` with kind ``unavailable`` while
+        the worker does not know every voter's key yet."""
+        _, answer = self._hold_op(name, "voters")
+        v = answer.get("voters") if isinstance(answer, dict) else None
+        if v is None:
+            raise ProtocolError(f"not a voter set: {answer!r}")
+        return VoterSet.of(v["instance"], v["keys"])
 
     def holder(self, name: str) -> Holder | None:
         """The holder of the hold `name` that the worker knows of, if any."""
@@ -575,16 +588,22 @@ class Hold:
     asking: each question (:meth:`held`, :meth:`confirm`) is a sign of
     life, and a client that asks nothing for a number of the worker's own
     rounds loses the hold. No clock decides whether the client holds it:
-    the worker's answer does. Send :attr:`token` with every action, to a
-    sink that fences by it (:class:`~noxerve.fence.SinkFence`): a newer
-    holder may exist that the worker has not heard of yet, and only the
-    sink's fence refuses the former holder's actions.
+    the worker's answer does. Send :attr:`token` and :attr:`certificate`
+    with every action, to a sink that fences by them
+    (:class:`~noxerve.fence.Fence`, which checks the certificate against
+    the voters it pinned, or :class:`~noxerve.fence.SinkFence`, which
+    trusts the token): a newer holder may exist that the worker has not
+    heard of yet, and only the sink's fence refuses the former holder's
+    actions.
     """
 
-    def __init__(self, client: Client, name: str, token: Token):
+    def __init__(self, client: Client, name: str, token: Token, certificate: Certificate):
         self._client = client
         self.name = name
         self.token: Token | None = token
+        #: The certificate of the grant: the signed votes of a majority of
+        #: the voters for :attr:`token` and the worker that holds it.
+        self.certificate = certificate
         self._ended = False
 
     def _answer(self, answer) -> bool:
