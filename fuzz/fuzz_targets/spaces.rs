@@ -42,10 +42,16 @@ fn open(u: &mut Unstructured<'_>) -> Result<Open> {
 }
 
 fn time(u: &mut Unstructured<'_>) -> Result<SetTime> {
+    let since = std::time::Duration::from_secs(u.arbitrary()?);
     Ok(match u.int_in_range(0..=2)? {
         0 => SetTime::Keep,
         1 => SetTime::Now,
-        _ => SetTime::At(std::time::UNIX_EPOCH + std::time::Duration::from_secs(u.arbitrary()?)),
+        // A time past what the system can hold is the guest's error, which
+        // the WASI layer refuses before it gets here.
+        _ => match std::time::UNIX_EPOCH.checked_add(since) {
+            Some(at) => SetTime::At(at),
+            None => SetTime::Keep,
+        },
     })
 }
 
