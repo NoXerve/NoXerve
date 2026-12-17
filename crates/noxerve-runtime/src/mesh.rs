@@ -13,13 +13,15 @@
 //! read.
 //!
 //! Membership (`noxerve-membership`) runs over these links: the mesh drives
-//! its timers from a tokio timer, sends its messages as
+//! it with the pacer's ticks, sends its messages as
 //! [`Frame::Membership`], and keeps the live [`View`]. Only admitted workers
 //! of the same service and package form a group: membership frames from any
 //! other peer are ignored. Changes reach the program as [`Event`]s.
 //!
-//! Calls are routed here, by load as this worker sees it
-//! ([`noxerve_placement::balance`]). A call with a key goes to the first
+//! Calls are routed here, by the `calls` state machine
+//! ([`machines::calls`]), by load as this worker sees it
+//! ([`noxerve_placement::balance`]): the mesh sends the attempts the
+//! machine asks for, and gives back what they answered. A call with a key goes to the first
 //! worker in placement's ranking that is not overloaded (bounded loads). A
 //! call from a client without a key goes to the cheapest of two workers
 //! drawn from the view and this one (the power of two choices). Either is
@@ -44,7 +46,7 @@ use noxerve_machine::Machine;
 use noxerve_membership::{Config as MembershipConfig, Membership};
 use noxerve_net::{Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::Law;
-use noxerve_placement::balance::{LoadConfig, Loads, call_pair};
+use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::draw::{self, DrawKey, NodeDraws, Purpose};
 use noxerve_placement::{GroupSalt, View, WorkerId};
 use noxerve_replication::Incarnation;
@@ -60,7 +62,7 @@ use crate::hold::HoldRt;
 use crate::lend::Lending;
 use crate::machines::pacer::Every;
 use crate::machines::view::{self, ViewMachine};
-use crate::machines::{self, links};
+use crate::machines::{self, calls, links};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
@@ -217,9 +219,6 @@ pub(crate) struct Mesh {
     /// Functions that take or return a session, by every name a call may
     /// use: they run on the worker the client is connected to.
     pinned: OnceLock<HashSet<String>>,
-    /// What this worker knows of the load of each worker, from the calls
-    /// it routes.
-    balance: Mutex<Balance>,
     pub(crate) state: Replicas,
     pub(crate) holds: BTreeMap<String, Arc<HoldRt>>,
     pub(crate) blobs: BTreeMap<String, Arc<BlobRt>>,
@@ -254,7 +253,7 @@ impl Mesh {
             salt: GroupSalt::derive(&config.seed),
             seed: config.seed,
             entropy: Mutex::new(NodeDraws::new(draw_key.clone(), me, config.incarnation)),
-            draw_key,
+            draw_key: draw_key.clone(),
             roots: Roots::new(me, config.incarnation),
             effects: Effects::default(),
             credential: config.credential,
@@ -272,7 +271,10 @@ impl Mesh {
             started: config.driver.platform().now(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
-            core: Mutex::new(machines::Core::default()),
+            core: Mutex::new(machines::Core::new(calls::Calls::new(
+                draw_key.clone(),
+                config.loads,
+            ))),
             complete: OnceLock::new(),
             in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
@@ -285,9 +287,6 @@ impl Mesh {
             description: OnceLock::new(),
             laws: OnceLock::new(),
             pinned: OnceLock::new(),
-            balance: Mutex::new(Balance {
-                loads: Loads::new(config.loads),
-            }),
             state: Replicas::new(me, config.incarnation, kinds),
             holds: config.holds,
             blobs: config.blobs,
@@ -1017,13 +1016,8 @@ impl Mesh {
                     via,
                     message,
                 } => self.send_membership(to, addr, via, message),
-                view::Output::ViewChanged(view) => {
-                    self.balance
-                        .lock()
-                        .expect("balance lock")
-                        .loads
-                        .retain(|w| view.contains(w));
-                }
+                // The core's wiring gives the new view to `calls`.
+                view::Output::ViewChanged(_) => {}
                 view::Output::Member(event) => {
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
@@ -1645,39 +1639,9 @@ impl Mesh {
         deadline: Deadline,
         from: Origin,
     ) -> Answer {
-        let order = self.key_order(&key, true);
-        let repeat = self.may_repeat(&function);
-        let tries = if repeat { order.len().min(3) } else { 1 };
-        let (pedigree, _root) = match from.pedigree {
-            Some(p) => (p, None),
-            None => self.begin(None, &function, &args),
-        };
-        let from = Origin {
-            pedigree: Some(pedigree),
-            ..from
-        };
-        let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
-        let mut handles = Some(handles);
-        for (i, &target) in order.iter().take(tries).enumerate() {
-            let more = i + 1 < tries;
-            let these = take_handles(&mut handles, more);
-            let answer = self
-                .attempt(
-                    target,
-                    &function,
-                    &args,
-                    these,
-                    from.clone(),
-                    deadline,
-                    repeat,
-                )
-                .await;
-            match answer {
-                Err(f) if f.is_retryable() && more && !self.driver.passed(deadline) => last = f,
-                other => return other,
-            }
-        }
-        Err(last)
+        let how = calls::How::Key(self.ranked(&key, true));
+        self.routed(how, function, args, handles, deadline, from)
+            .await
     }
 
     /// Runs a call without a key on one worker chosen by load: the
@@ -1696,11 +1660,36 @@ impl Mesh {
         from: Origin,
         here: bool,
     ) -> Answer {
+        let (pedigree, _root) = match from.pedigree {
+            Some(p) => (p, None),
+            None => self.begin(None, &function, &args),
+        };
+        let how = calls::How::Any {
+            here,
+            request: pedigree.request,
+            candidates: self.candidates(),
+        };
+        let from = Origin {
+            pedigree: Some(pedigree),
+            ..from
+        };
+        self.routed(how, function, args, handles, deadline, from)
+            .await
+    }
+
+    /// Drives a call the `calls` state machine routes: each attempt it
+    /// asks for, until it gives the answer.
+    async fn routed(
+        self: &Arc<Self>,
+        how: calls::How,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Deadline,
+        from: Origin,
+    ) -> Answer {
         let repeat = self.may_repeat(&function);
-        let tries = if repeat { 3 } else { 1 };
-        let mut tried: Vec<WorkerId> = Vec::new();
-        let mut last = Failure::new(FailureKind::Unavailable, "no other worker in the view");
-        let mut handles = Some(handles);
+        let any = matches!(how, calls::How::Any { .. });
         let (pedigree, _root) = match from.pedigree {
             Some(p) => (p, None),
             None => self.begin(None, &function, &args),
@@ -1709,30 +1698,85 @@ impl Mesh {
             pedigree: Some(pedigree),
             ..from
         };
-        for i in 0..tries {
-            let Some(target) = self.choose_any(here, &tried, &pedigree.request, i) else {
-                return Err(last);
-            };
-            tried.push(target);
-            let more = i + 1 < tries;
-            let these = take_handles(&mut handles, more);
-            let answer = self
-                .attempt(
-                    target,
-                    &function,
-                    &args,
-                    these,
-                    from.clone(),
-                    deadline,
-                    repeat,
-                )
-                .await;
-            match answer {
-                Err(f) if f.is_retryable() && more && !self.driver.passed(deadline) => last = f,
-                other => return other,
+        let mut out = self.step_calls(calls::Input::Route {
+            how,
+            repeat,
+            deadline: deadline.tick(),
+            now: self.driver.now(),
+        });
+        let mut handles = Some(handles);
+        let mut answer = None;
+        loop {
+            match out.pop() {
+                Some(calls::Output::Send { id, target, more }) => {
+                    let these = take_handles(&mut handles, more);
+                    let got = self
+                        .attempt(
+                            target,
+                            &function,
+                            &args,
+                            these,
+                            from.clone(),
+                            deadline,
+                            repeat,
+                        )
+                        .await;
+                    let failure = got.as_ref().err().cloned();
+                    answer = Some(got);
+                    out = self.step_calls(calls::Input::Attempted {
+                        id,
+                        failure,
+                        now: self.driver.now(),
+                        candidates: any.then(|| self.candidates()),
+                    });
+                }
+                Some(calls::Output::Return(_)) => {
+                    return answer.unwrap_or_else(|| {
+                        Err(Failure::new(
+                            FailureKind::Unavailable,
+                            "no attempt was sent",
+                        ))
+                    });
+                }
+                Some(calls::Output::Fail(_, f)) => return Err(f),
+                _ => {
+                    return Err(Failure::new(
+                        FailureKind::Unavailable,
+                        "the call was not routed",
+                    ));
+                }
             }
         }
-        Err(last)
+    }
+
+    /// The health a worker announces, serving if it announced none.
+    fn health_of(&self, id: WorkerId) -> crate::worker::Health {
+        crate::nodes::info(self, id).map_or(crate::worker::Health::Serving, |p| p.health)
+    }
+
+    /// Placement's full ranking for `key` over the view (without this
+    /// worker unless `here`), with each worker's health.
+    fn ranked(&self, key: &[u8], here: bool) -> Vec<(WorkerId, crate::worker::Health)> {
+        let view = self.view();
+        let mut ranked = self.place(key, view.members().len());
+        if !here {
+            ranked.retain(|&w| w != self.me);
+        }
+        ranked.into_iter().map(|w| (w, self.health_of(w))).collect()
+    }
+
+    /// The workers a call without a key may go to, as they stand now.
+    fn candidates(&self) -> calls::Candidates {
+        calls::Candidates {
+            members: self
+                .view()
+                .members()
+                .iter()
+                .map(|&w| (w, self.health_of(w)))
+                .collect(),
+            me: (self.me, self.health_of(self.me)),
+            clock: self.now(),
+        }
     }
 
     /// Where a call with `key` goes, and its retries: placement's full
@@ -1740,18 +1784,11 @@ impl Mesh {
     /// first worker within the load bound first, then the rest in rank
     /// order.
     pub(crate) fn key_order(&self, key: &[u8], here: bool) -> Vec<WorkerId> {
-        let view = self.view();
-        let mut ranked = self.place(key, view.members().len());
-        if !here {
-            ranked.retain(|&w| w != self.me);
+        let ranked = self.ranked(key, here);
+        match self.step_calls(calls::Input::Order(ranked))[..] {
+            [calls::Output::Order(ref order)] => order.clone(),
+            _ => Vec::new(),
         }
-        let order = self
-            .balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .bounded_order(&ranked);
-        crate::nodes::by_health(self, order)
     }
 
     /// Where attempt `attempt` of the call `request` goes, without a key:
@@ -1767,19 +1804,32 @@ impl Mesh {
         request: &RequestId,
         attempt: u32,
     ) -> Option<WorkerId> {
-        let members: Vec<WorkerId> = self
-            .view()
-            .members()
-            .iter()
-            .copied()
-            .filter(|w| !tried.contains(w) && (here || *w != self.me))
-            .collect();
-        let local = (here && !tried.contains(&self.me)).then_some(self.me);
-        let (members, local) = crate::nodes::healthiest(self, members, local);
-        let now = self.now();
-        let pair = call_pair(&self.draw_key, request, attempt);
-        let guard = self.balance.lock().expect("balance lock");
-        guard.loads.choose(&members, local, now, pair)
+        match self.step_calls(calls::Input::Choose {
+            here,
+            tried: tried.to_vec(),
+            request: *request,
+            attempt,
+            candidates: self.candidates(),
+        })[..]
+        {
+            [calls::Output::Chosen(chosen)] => chosen,
+            _ => None,
+        }
+    }
+
+    /// Feeds `input` to the `calls` state machine, and gives its outputs.
+    pub(crate) fn step_calls(&self, input: calls::Input) -> Vec<calls::Output> {
+        let mut out = Vec::new();
+        self.core
+            .lock()
+            .expect("core lock")
+            .step(machines::Input::Calls(input), &mut out);
+        out.into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Calls(o) => Some(o),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The key of this worker's draws.
@@ -1800,11 +1850,7 @@ impl Mesh {
         deadline: Deadline,
         repeat: bool,
     ) -> Answer {
-        self.balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .begin(target);
+        self.step_calls(calls::Input::Began(target));
         let started = self.driver.platform().now();
         let answer = if target == self.me {
             self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
@@ -1824,16 +1870,17 @@ impl Mesh {
             .await
         };
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let now = self.now();
-        self.balance.lock().expect("balance lock").loads.end(
-            target,
-            now,
-            self.driver
-                .platform()
-                .now()
-                .saturating_duration_since(started),
+        let took = self
+            .driver
+            .platform()
+            .now()
+            .saturating_duration_since(started);
+        self.step_calls(calls::Input::Ended {
+            worker: target,
+            clock: self.now(),
+            took,
             ok,
-        );
+        });
         answer
     }
 
@@ -1936,11 +1983,7 @@ impl Mesh {
             ));
         }
         let deadline = self.driver.deadline(CALL_DEADLINE);
-        self.balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .begin(target);
+        self.step_calls(calls::Input::Began(target));
         let started = self.driver.platform().now();
         let repeat = self.may_repeat(function);
         let presenting = caller.map(Caller::presenting);
@@ -1957,16 +2000,17 @@ impl Mesh {
             )
             .await;
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let now = self.now();
-        self.balance.lock().expect("balance lock").loads.end(
-            target,
-            now,
-            self.driver
-                .platform()
-                .now()
-                .saturating_duration_since(started),
+        let took = self
+            .driver
+            .platform()
+            .now()
+            .saturating_duration_since(started);
+        self.step_calls(calls::Input::Ended {
+            worker: target,
+            clock: self.now(),
+            took,
             ok,
-        );
+        });
         answer
     }
 
@@ -2202,11 +2246,6 @@ impl Mesh {
             .sum();
         (links.len(), exports, imports)
     }
-}
-
-/// What a worker knows of load.
-struct Balance {
-    loads: Loads,
 }
 
 /// The handles for one attempt of a call: copies when more attempts may

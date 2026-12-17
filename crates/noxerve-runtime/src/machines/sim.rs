@@ -70,11 +70,12 @@ fn core(id: WorkerId, incarnation: u64) -> Core {
         Config::default(),
         NodeDraws::new(DrawKey::derive(b"core bus"), id, incarnation),
     );
-    Core {
-        links: links::LinksMachine::default(),
-        view: Some(ViewMachine::new(membership, None)),
-        effects: Default::default(),
-    }
+    let mut core = Core::new(super::calls::Calls::new(
+        DrawKey::derive(b"core bus"),
+        Default::default(),
+    ));
+    core.view = Some(ViewMachine::new(membership, None));
+    core
 }
 
 /// The bus. See the module documentation.

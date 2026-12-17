@@ -1715,7 +1715,7 @@ mod tests {
         // A sees it, the choice is C, reached through B.
         let mesh = a.worker.mesh().clone();
         for _ in 0..50 {
-            mesh.balance.lock().unwrap().loads.begin(b.worker.id());
+            mesh.step_calls(calls::Input::Began(b.worker.id()));
         }
         for _ in 0..3 {
             let deadline = mesh.driver.deadline(CALL_DEADLINE);

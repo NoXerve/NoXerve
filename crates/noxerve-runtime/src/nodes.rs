@@ -163,42 +163,6 @@ pub(crate) fn members_of(value: Value) -> Result<Vec<PeerInfo>, String> {
     }
 }
 
-/// Puts serving workers first, then degraded ones, then draining ones,
-/// keeping placement's order within each: new keyed work goes to a
-/// draining worker only when no other is left.
-pub(crate) fn by_health(mesh: &Mesh, ranked: Vec<WorkerId>) -> Vec<WorkerId> {
-    let mut ranked: Vec<(Health, WorkerId)> = ranked
-        .into_iter()
-        .map(|id| (info(mesh, id).map_or(Health::Serving, |p| p.health), id))
-        .collect();
-    ranked.sort_by_key(|&(health, _)| health);
-    ranked.into_iter().map(|(_, id)| id).collect()
-}
-
-/// Keeps, among `members` and `local` (this worker, if it may run the
-/// call), only the healthiest: the serving ones if any, else the degraded
-/// ones, else the draining ones.
-pub(crate) fn healthiest(
-    mesh: &Mesh,
-    members: Vec<WorkerId>,
-    local: Option<WorkerId>,
-) -> (Vec<WorkerId>, Option<WorkerId>) {
-    let health = |id| info(mesh, id).map_or(Health::Serving, |p| p.health);
-    let members: Vec<(Health, WorkerId)> = members.into_iter().map(|w| (health(w), w)).collect();
-    let local = local.map(|w| (health(w), w));
-    let Some(best) = members.iter().chain(&local).map(|&(h, _)| h).min() else {
-        return (Vec::new(), None);
-    };
-    (
-        members
-            .into_iter()
-            .filter(|&(h, _)| h == best)
-            .map(|(_, w)| w)
-            .collect(),
-        local.filter(|&(h, _)| h == best).map(|(_, w)| w),
-    )
-}
-
 /// Counts the calls and invocations a worker is running.
 #[derive(Debug)]
 pub(crate) struct InFlight(Arc<watch::Sender<usize>>);
