@@ -67,7 +67,8 @@
 
 #![forbid(unsafe_code)]
 // The drivers own the clock and pace their loops; the decision modules
-// (`pedigree`) deny clocks and OS randomness again (clippy.toml).
+// (`pedigree`, `settle`, `hold`, `lend`) deny clocks and OS randomness
+// again (clippy.toml).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod blob;

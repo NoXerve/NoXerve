@@ -25,6 +25,8 @@
 //! Each lending is a grant of its own: a client never gets the token of the
 //! client before it. The rules and frames are in protocol.md, section 9.5.1.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 

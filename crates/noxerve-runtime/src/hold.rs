@@ -143,6 +143,8 @@
 //! [`WorkerBuilder::node`]: crate::WorkerBuilder::node
 //! [`Worker::hold`]: crate::Worker::hold
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 mod desk;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
