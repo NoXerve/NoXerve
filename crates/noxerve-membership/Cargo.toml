@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 ciborium = "0.2"
+noxerve-machine.workspace = true
 noxerve-placement.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"

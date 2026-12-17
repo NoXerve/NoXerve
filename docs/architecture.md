@@ -338,6 +338,99 @@ The `Backend` trait is the file system's operations on handles and paths relativ
 
 Wrapping wasmtime's own `wasi:filesystem` would leave two owners of the same files. Its file descriptors are operating system files, so it could serve neither the memory backend nor a replicated one, and its output streams write in the background and report a failure on a later call, after the bytes are counted or not. Implementing the interface over `Spaces` keeps the trusted part to one module that checks every operation synchronously, before it happens, with no timers and no clock reads.
 
+## The deterministic core
+
+Every part of the runtime library that decides anything is a **state machine** ([foundations.md, section 16](foundations.md#16-state-machines-and-drivers)): a state, and a step `step(state, input) → (state, outputs)` that reads nothing else. All of them implement one small trait, `Machine` in the `noxerve-machine` crate, and obey its two laws: equal sequences of inputs give equal sequences of outputs, and the state is the whole state. A worker's **core** is the composite of seven state machines, one for each object of the ontology a worker keeps state for. One **driver** per worker process is the only code that acts on the process: it alone touches tokio, the clock, links, storage and the operating system's randomness. It turns what happens to the process into inputs, and the outputs into actions.
+
+```mermaid
+flowchart LR
+    program["the program<br/>Worker API, its functions,<br/>its admission decision"]
+    subgraph driver["Driver: the only code that acts on the process"]
+        pacer["pacer<br/>one tick every PACE"]
+        platform["Platform<br/>clock, storage, randomness for keys"]
+        linkd["Link<br/>QUIC, Unix sockets,<br/>shared memory, memory"]
+        engine["Engine<br/>hosted components"]
+        executor["Executor<br/>link readers and writers,<br/>the program's functions, writes"]
+    end
+    subgraph core["Core: state machines, with no clock, task or lock"]
+        links["links"]
+        view["view"]
+        calls["calls"]
+        replicas["replicas"]
+        holds["holds"]
+        blobs["blobs"]
+        effects["effects"]
+    end
+    program <-- "requests and answers,<br/>events" --> driver
+    driver -- "inputs: frames, links opened and closed, ticks,<br/>writes done, functions returned, the program's requests" --> core
+    core -- "outputs: frames, links to open or close, writes,<br/>functions to run, answers, events" --> driver
+```
+
+Inside the core, a machine reaches another only through an output that the core's wiring carries to it as an input, in the same step and in order; no machine reads another's state, so the core has no locks:
+
+```mermaid
+flowchart LR
+    links -- "membership frames" --> view
+    links -- "call, invoke, reply and release frames" --> calls
+    links -- "state frames" --> replicas
+    links -- "hold frames, lifetimes" --> holds
+    links -- "blob frames" --> blobs
+    view -- "view changes, verdicts" --> calls
+    view -- "view changes" --> replicas
+    view -- "view changes, verdicts" --> holds
+    view -- "view changes, verdicts" --> blobs
+    calls -- "calls with an effect key" --> effects
+    effects -- "reads and compare-and-sets of noxerve:effects" --> replicas
+    view -- "frames to send" --> links
+    calls -- "frames to send" --> links
+```
+
+| State machine | Owns | Takes | Gives |
+|---|---|---|---|
+| `links` | each link's peer, hello, admission decision and role; the pool of one link per member; dial gates and the failures counted per address; relayed links: paths, streams and their credit, and the relays this worker lists | links opened and closed, every frame, the program's admission decisions, ticks | frames, links to open or close, the frames for the other machines |
+| `view` | membership, the view and its epoch, the members' metadata and what the program last heard of each, the first view's completion | membership frames, ticks, the program's updates and its leave | membership frames, events, view changes and verdicts for the other machines |
+| `calls` | the choice of a worker (key order, two choices, bounded loads, latency samples); attempts and retries by the callee's law; requests waiting for replies; the callable tables of each link; the credentials presented on each link; deadlines as counts of ticks | the program's calls and invocations, call, invoke, reply and release frames, functions returned, view changes, ticks | frames, functions to run, answers |
+| `replicas` | `map`, `register` and `log` replicas and operations, watches, the rounds of anti-entropy | state frames, writes done, view changes, the program's reads and writes, ticks | frames, the durable state to store before a reply leaves, answers |
+| `holds` | hold voters, candidates and fences, and the holds lent to local clients | hold frames, lifetimes, verdicts, writes done, the program's requests, ticks | frames, writes, events, answers |
+| `blobs` | blob replicas: the chunks wanted and served, pins, repair, collection | blob frames, chunk writes and reads done, view changes, the program's requests, ticks | bulk frames, chunk reads and writes, answers |
+| `effects` | the effect records of `once` functions that name an effect key, the roots and marks of calls, the sweeps of records | calls with an effect key, reads and compare-and-sets done, marks, ticks | reads and compare-and-sets on the reserved register, functions to run, answers |
+
+**The pacer.** The driver has one timer, the pacer, which ticks every `PACE` (10 ms); a tick is an input that carries no value. Every machine counts ticks, and none has a timer of its own: membership runs a round every 100 ticks (one second), a hold's candidate every `HoldOptions::pace` rounded up to whole ticks, blob replicas every 10 ticks, register operations send again after 30, maps compare digests every 200 and watches resync every 100. The time left that a call or an invocation carries on the wire becomes a count of ticks when its frame arrives, and that count is all the core knows of it. Ticks the process missed while it was paused are not made up: the driver gives the frames that waited first, then one tick. A wait that ends on an event takes no tick at all: a call waiting for an effect record's outcome is woken by the write of the outcome, not by reading the record again.
+
+**Randomness.** Every choice the core makes that looks random is a draw by pedigree ([foundations.md, R5](foundations.md#r5-placement)), a function of the group's draw key and the computation that chooses. The operating system's randomness is used only by the driver, before the core starts: for a peer key a worker does not have yet, and for an incarnation without a data directory.
+
+**The driver's interfaces.** The driver acts only through four interfaces, so the same core runs on an operating system and in a simulation:
+
+| Interface | Gives the driver | On an operating system | In the simulation bus |
+|---|---|---|---|
+| `Platform` | the clock the pacer reads, storage (atomic writes, reads, chunk files), randomness for keys | tokio's clock, the data directory, the operating system | the bus's clock, storage in memory that a crash may lose, the seed |
+| `Link` | dialing and listening by address, connections that carry frames | `noxerve-net`'s link drivers: QUIC, Unix sockets, shared memory | memory links that the bus delays, loses, duplicates and cuts |
+| `Engine` | runs the calls of a hosted component | wasmtime | none: the bus runs program workers |
+| `Executor` | runs tasks | tokio | the bus's queue, one task at a time, in its order |
+
+**The program's requests.** Each `Worker` method is a request with an id that the driver gives the core, and the method's future waits for the answer with that id, which the core gives as an output. The program's functions run as tasks on the executor, and what they return comes back as an input. The program's admission decision is a function of the program too: the driver asks it about each hello, and gives the core the hello with the decision.
+
+**Simulation.** The seeded simulation bus of `noxerve-check` runs the cores and drivers of many workers in one thread, with the four interfaces in memory. One seed decides every event, so a run that fails replays exactly, and two runs of one seed record the same steps of every machine, line by line.
+
+**Where each part of a worker goes.**
+
+| Part of a worker | Owner |
+|---|---|
+| peer key, incarnation, worker id, service, package digest, the group's seed | the core's fixed configuration, made by the driver before the core starts |
+| functions, their laws, the functions whose sessions stay on their worker, the service's description, who may call each function | the core's fixed configuration, for `calls`, complete before the first input |
+| listeners, accepting, dialing, the QUIC endpoint, each link's reader, writer and queues | driver: `Link` and `Executor` |
+| hellos, admission, refusals, join answers, the pool of member links, dial gates | `links` |
+| relayed links: reachability, paths, the relay hop, stream credit, the relays a worker lists | `links` |
+| membership, the view, metadata and announcements, events about members, the first view's completion, draining's wait | `view` |
+| the choice of a worker, load, retries, broadcast, requests waiting for replies, callables, caller credentials, local and forwarded calls | `calls` |
+| map and register replicas, watches, anti-entropy, durable register state | `replicas` |
+| hold voters and their desk, candidates, lending, local hold requests | `holds` |
+| blob replicas, chunk transfers on the bulk queue, pins, repair, collection | `blobs` |
+| effect records, roots and marks, sweeps | `effects` |
+| the event channel and the program's event callback | driver |
+
+**Status.** The `Machine` trait and its laws are built (`noxerve-machine`), and membership, the `register` and epoch counter replicas, and the hold voter and candidate implement it. The core's seven machines, the driver's single loop, its four interfaces and the bus over the whole runtime library are planned: today a worker's `Mesh` drives these parts under locks, from several tokio tasks.
+
 ## The WIT boundary
 
 A hosted service has two contracts, both in WIT:

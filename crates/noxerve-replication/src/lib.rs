@@ -49,6 +49,7 @@ pub mod ladder;
 pub mod lamport;
 pub mod lattice;
 pub mod log;
+pub mod machine;
 pub mod map;
 pub mod partition;
 pub mod query;

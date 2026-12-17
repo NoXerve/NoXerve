@@ -6,8 +6,8 @@ This document lists what the runtime library needs from the node and the program
 
 | Need | Why | Notes |
 |---|---|---|
-| A clock | timeouts, probe intervals | A local monotonic clock. Not a synchronized wall clock. |
-| Randomness | probe targets, retry jitter, keys | A cryptographic source. |
+| A clock | the pacer: the one source of ticks from which the runtime library counts its rounds and waits | A local monotonic clock, read only by the driver ([architecture.md](architecture.md#the-deterministic-core)). Not a synchronized wall clock. |
+| Randomness | peer keys, and an incarnation without storage | A cryptographic source, read only by the driver; every other choice is a draw by pedigree. |
 | A task executor | run many calls and timers at once | Any async executor; threads are not required. |
 | Frames to a neighbour | everything between workers | Send and receive bounded byte frames over some link. |
 | Memory | everything | Bounded; no assumption of 64-bit pointers. |
@@ -200,7 +200,7 @@ The runtime library is designed not to assume:
 - **filesystem paths.** Hosted services see fixed spaces (`/data`, `/cache`, `/assets`), and the host decides where they live, or whether they exist. See [packages.md](packages.md).
 - **threads or processes.** Inside a worker process, work is tasks on an executor. On an operating system each worker is one process, but the runtime library starts no processes itself; starting worker processes is the job of a service manager's daemon (see [architecture.md](architecture.md#starting-services-the-service-managers-job)).
 - **DNS.** Services are found by id; peers are found by link address or through gossip.
-- **a synchronized wall clock.** Ordering uses logical clocks and stamps; timeouts use a local monotonic clock.
+- **a synchronized wall clock.** Ordering uses logical clocks and stamps; the pacer reads a local monotonic clock, and every wait is a count of its ticks.
 - **64-bit pointers.**
 - **an always-on connection.** A node that is cut off keeps working on what it has (static stability, see [zero-center.md](zero-center.md)).
 
