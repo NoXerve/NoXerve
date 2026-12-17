@@ -59,10 +59,10 @@ use std::fmt;
 use noxerve_placement::WorkerId;
 
 use super::{
-    CertificateError, Faults, Holder, Instance, Scheme, Signature, Signer, VoterDurable, VoterKey,
-    lp, u64s,
+    CertificateError, Faults, Fencing, Holder, Instance, Scheme, Signature, Signer, VoterDurable,
+    VoterKey, lp, u64s,
 };
-use crate::Stamp;
+use crate::{Incarnation, Stamp};
 
 /// The context that begins every signed move seal.
 pub const MOVE_CONTEXT: &[u8] = b"noxerve hold move\0";
@@ -618,6 +618,10 @@ pub struct Mover {
     promised: BTreeMap<WorkerId, (Option<Sealed>, Vec<MoveCertificate>)>,
     seals: BTreeMap<WorkerId, MoveSeal>,
     installed: BTreeSet<WorkerId>,
+    /// The voters' lifetimes, and the recoveries that ended some.
+    fencing: Fencing,
+    /// The incarnation of each voter whose answer counts.
+    lives: BTreeMap<WorkerId, Incarnation>,
     /// The moves into `from`, then the new one once sealed.
     chain: Vec<MoveCertificate>,
     age: u64,
@@ -654,6 +658,8 @@ impl Mover {
             promised: BTreeMap::new(),
             seals: BTreeMap::new(),
             installed: BTreeSet::new(),
+            fencing: Fencing::default(),
+            lives: BTreeMap::new(),
             chain,
             age: 0,
             quiet: 0,
@@ -745,8 +751,34 @@ impl Mover {
         }
     }
 
+    /// Takes in that the next answer from voter `from` comes from its
+    /// incarnation `incarnation`, and names the recoveries `recovered`, as
+    /// [`HoldCandidate::lifetime_of`] does: a promise, seal or install of a
+    /// voter's lifetime that a recovery ended counts for nothing, and is
+    /// asked for again.
+    pub fn lifetime_of(
+        &mut self,
+        from: WorkerId,
+        incarnation: Incarnation,
+        recovered: &[(WorkerId, Incarnation)],
+    ) {
+        for (voter, inc) in self.fencing.learn(from, incarnation, recovered) {
+            if self.lives.get(&voter).is_some_and(|&l| l < inc) {
+                self.lives.remove(&voter);
+                self.promised.remove(&voter);
+                self.seals.remove(&voter);
+                self.installed.remove(&voter);
+            }
+        }
+    }
+
     /// Takes the answer of voter `from` and gives the requests that follow.
     pub fn handle(&mut self, from: WorkerId, reply: MoveReply) -> Vec<(WorkerId, MoveRequest)> {
+        let life = self.fencing.current(from);
+        if !self.fencing.counts(from, life) {
+            return Vec::new();
+        }
+        self.lives.insert(from, life);
         match (self.stage.clone(), reply) {
             (Stage::Freeze | Stage::Seal, MoveReply::Refused { promised })
                 if promised > self.ballot =>

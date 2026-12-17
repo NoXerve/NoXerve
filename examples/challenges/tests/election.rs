@@ -130,62 +130,91 @@ async fn without_data_directories_nobody_votes() {
     }
 }
 
-/// No vote of a voter whose disk is lost, nor of a later start: a voter
-/// that lost its state may have voted for an epoch that a round still
-/// counts, and remembers none of it. With the holder down too, the one
-/// voter left is no majority, and nobody is granted the hold; once the
-/// holder's worker is back with its data, a majority grants a newer epoch.
-/// A later start of the voter that lost its state, with its data
-/// directory, still votes on nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_voter_that_lost_its_disk_votes_on_nothing() {
-    let mut c = Cluster::start(SERVICE, 3, true, |b, _| election::declare(b)).await;
+/// Takes the hold on worker `i`, trying until a majority grants it.
+async fn taken(c: &Cluster, i: usize) -> noxerve_runtime::Token {
+    for _ in 0..100 {
+        if let Ok(t) = c.worker(i).hold(HOLD).unwrap().try_acquire().await {
+            return t;
+        }
+    }
+    panic!("no majority grants worker {i} the hold");
+}
+
+/// Worker 0 holds the hold, granted by every voter; then it and worker 1
+/// go down, and worker 1 comes back without its voter's state, its file
+/// gone (`whole` false) or its whole data directory (`whole` true). With
+/// the holder down, worker 1's voter is all that worker 2 needs for a
+/// majority. Returns the first epoch.
+async fn lose_a_voter(c: &mut Cluster, whole: bool) -> noxerve_runtime::Token {
     let hold = |c: &Cluster, i: usize| c.worker(i).hold(HOLD).unwrap();
-    let first = hold(&c, 0).acquire().await.unwrap();
-    // Every voter keeps the grant before the disk goes.
+    let first = hold(c, 0).acquire().await.unwrap();
     eventually("every voter keeps the grant", || {
-        (0..3).all(|i| hold(&c, i).holder().is_some_and(|(_, t)| t == first))
+        (0..3).all(|i| hold(c, i).holder().is_some_and(|(_, t)| t == first))
     })
     .await;
     c.crash(1).await;
-    c.restart(1, false).await;
-    c.until_views(&[0, 1, 2]).await;
-    // The holder lets go, and its worker goes down: worker 2's voter would
-    // grant, but is alone, whether worker 1 still catches up (it waits for
-    // worker 0's answer) or not.
-    hold(&c, 0).release().await.unwrap();
     c.crash(0).await;
+    c.until_views(&[2]).await;
+    if whole {
+        c.restart(1, false).await;
+    } else {
+        let file = c
+            .data_dir(1)
+            .join("holds")
+            .join(HOLD.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+        std::fs::remove_file(&file).unwrap();
+        c.restart(1, true).await;
+    }
     c.until_views(&[1, 2]).await;
+    // Worker 1's voter lost its state: it may have voted in a round it no
+    // longer knows of. It recovers before it votes, from the others of its
+    // set, and worker 0 is down: no majority.
     for _ in 0..ATTEMPTS {
         assert!(
-            hold(&c, 2).try_acquire().await.is_err(),
-            "a voter that lost its state voted"
+            hold(c, 2).try_acquire().await.is_err(),
+            "a voter that lost its state voted before it recovered"
         );
     }
+    first
+}
+
+/// Worker 0 comes back with its data: worker 1's voter recovers from it
+/// and worker 2, and votes again, only for newer epochs. Each grant after
+/// is newer than the last: with worker 0 down again, worker 2's grant
+/// takes worker 1's vote.
+async fn recover_the_voter(c: &mut Cluster, first: noxerve_runtime::Token) {
+    let hold = |c: &Cluster, i: usize| c.worker(i).hold(HOLD).unwrap();
     c.restart(0, true).await;
     c.until_views(&[0, 1, 2]).await;
-    let mut next = None;
-    for _ in 0..100 {
-        if let Ok(t) = hold(&c, 2).try_acquire().await {
-            next = Some(t);
-            break;
-        }
-    }
-    let next = next.expect("a majority grants the hold");
+    let next = taken(c, 2).await;
     assert!(next > first, "{next:?} after {first:?}");
-    hold(&c, 2).release().await.unwrap();
-    // Started again with its data directory, caught up by then, it still
-    // votes on nothing: the attempts below would all be granted if it
-    // did.
-    c.crash(1).await;
-    c.restart(1, true).await;
-    c.until_views(&[0, 1, 2]).await;
+    hold(c, 2).release().await.unwrap();
     c.crash(0).await;
     c.until_views(&[1, 2]).await;
-    for _ in 0..ATTEMPTS {
-        assert!(
-            hold(&c, 2).try_acquire().await.is_err(),
-            "a voter that lost its state voted after a restart"
-        );
-    }
+    let last = taken(c, 2).await;
+    assert!(last > next, "{last:?} after {next:?}");
+}
+
+/// A voter whose hold file is lost, with the rest of its data directory,
+/// comes back lost, not new: the mark it wrote before its first state says
+/// it voted. It recovers from the others of its set before it votes, the
+/// voters it read record the recovery in its new incarnation and name it
+/// in every reply, so that no vote of its lifetime before counts: no epoch
+/// is held twice, and every grant is newer than the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voter_that_lost_its_hold_file_recovers_before_it_votes() {
+    let mut c = Cluster::start(SERVICE, 3, true, |b, _| election::declare(b)).await;
+    let first = lose_a_voter(&mut c, false).await;
+    recover_the_voter(&mut c, first).await;
+}
+
+/// A worker whose whole data directory is lost comes back under its known
+/// identity: the set its voter is in, which the others name as it catches
+/// up, holds it, so it is lost, not new. It recovers before it votes, and
+/// votes again only for newer epochs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voter_that_lost_its_data_directory_recovers_before_it_votes() {
+    let mut c = Cluster::start(SERVICE, 3, true, |b, _| election::declare(b)).await;
+    let first = lose_a_voter(&mut c, true).await;
+    recover_the_voter(&mut c, first).await;
 }

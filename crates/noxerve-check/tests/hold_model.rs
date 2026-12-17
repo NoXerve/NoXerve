@@ -289,9 +289,11 @@ fn a_blind_handover_is_found() {
 }
 
 /// A voter whose disk is lost, during a grant or after it, comes back
-/// without its state and votes on nothing from then on: no epoch has two
-/// holders, the sink takes one holder per epoch, and once calm the hold is
-/// still held, by the other two voters.
+/// without its state in a new incarnation, and recovers from the other two
+/// before it votes again; they record the recovery, and candidates drop
+/// the votes of its lifetime before: no epoch has two holders, the sink
+/// takes one holder per epoch, once calm the hold is held, and the voter
+/// that recovered votes again.
 #[test]
 fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
     let m = HoldModel {
@@ -317,6 +319,29 @@ fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
         "{:?}",
         failed.iter().map(|(n, _)| n).collect::<Vec<_>>()
     );
+    assert!(
+        c.discovery("a voter that lost its state recovers and votes")
+            .is_some(),
+        "no voter recovered"
+    );
+}
+
+/// A planted bug: candidates that count the votes a voter gave before it
+/// lost its state, after it recovered. The vote of the earlier lifetime
+/// and one of the later complete two quorums for one epoch.
+#[test]
+fn candidates_that_ignore_recoveries_are_found() {
+    let m = HoldModel {
+        amnesia: true,
+        mutant: Mutant::UnfencedRecovery,
+        liveness: false,
+        ..HoldModel::new(CALM_BY, faults().clamp(2, 3))
+    };
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let path = c
+        .discovery("each epoch has one holder")
+        .expect("an epoch held twice is found");
+    eprintln!("{}", trace(&m, path));
 }
 
 /// A planted bug: a voter that lost its state votes again, from nothing.

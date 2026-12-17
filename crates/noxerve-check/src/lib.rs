@@ -204,6 +204,9 @@ pub enum Mutant {
     /// An install that leaves a new voter's epochs where they were,
     /// instead of raising them to the move's floor.
     MoveWithoutFloor,
+    /// Candidates that do not drop replies from a voter's lifetime that a
+    /// recovery ended.
+    UnfencedRecovery,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug

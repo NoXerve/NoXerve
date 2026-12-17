@@ -965,6 +965,9 @@ pub enum HoldMessage {
         reply: HoldReply,
         /// The voter's signature of it.
         seal: HoldSeal,
+        /// The recoveries of voters this voter recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recovered: Vec<HoldRecovery>,
     },
     /// From a voter to a candidate: the request named a voter set other
     /// than the one this voter is pinned to, which is this one.
@@ -1009,11 +1012,61 @@ pub enum HoldMessage {
     /// From a mover to a voter: a step of a move of the voter set.
     Move(HoldMoveRequest),
     /// From a voter to a mover: the answer to a step of a move.
-    MoveReply(HoldMoveReply),
+    MoveReply {
+        /// The answer.
+        reply: HoldMoveReply,
+        /// The recoveries of voters this voter recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recovered: Vec<HoldRecovery>,
+    },
     /// From a voter to a candidate: the request named a voter set that
     /// moved; these are the moves, oldest first, the last of which ends at
     /// the set this voter is pinned to.
     Moved(Vec<HoldMoveCertificate>),
+    /// From a voter that lost its state to another voter of its set: "give
+    /// me your state, and record that I recover in the incarnation of this
+    /// link".
+    Recover {
+        /// The voter set it recovers on, sorted.
+        voters: Vec<WorkerId>,
+    },
+    /// The answer to [`HoldMessage::Recover`], once the recovery is
+    /// recorded.
+    Recovery(HoldRecoveryAnswer),
+}
+
+/// A voter's recovery, as another voter recorded it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldRecovery {
+    /// The voter that recovered.
+    pub worker: WorkerId,
+    /// The incarnation it recovered in: answers of its earlier
+    /// incarnations count for nothing.
+    pub incarnation: u64,
+}
+
+/// A voter's state, as it answers a recovery read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldRecoveryAnswer {
+    /// The newest epoch it granted.
+    pub highest: HoldToken,
+    /// The holder it granted it to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HoldHolder>,
+    /// Whether that holder released it.
+    pub released: bool,
+    /// The newest state version it knows.
+    pub version: u64,
+    /// What it keeps of moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<HoldMoveState>,
+    /// The voter set it is pinned to, sorted; empty if none.
+    pub voters: Vec<WorkerId>,
+    /// The recoveries it recorded, this one included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered: Vec<HoldRecovery>,
 }
 
 /// The ballot of a move of a hold's voter set.
@@ -2245,6 +2298,7 @@ mod tests {
                     highest: HoldToken::default(),
                 },
                 seal: seal(1),
+                recovered: Vec::new(),
             },
         }));
         round_trip(Frame::Hold(HoldFrame {
@@ -2266,6 +2320,10 @@ mod tests {
                     },
                 },
                 seal: seal(2),
+                recovered: vec![HoldRecovery {
+                    worker: 4,
+                    incarnation: 2,
+                }],
             },
         }));
         round_trip(Frame::Hold(HoldFrame {

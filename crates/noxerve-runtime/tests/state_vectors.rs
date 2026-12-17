@@ -19,9 +19,10 @@ use noxerve_runtime::wire::{
     self, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochReply, EpochRequest, EpochValue,
     Frame, Hello, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
     HoldMoveCertificate, HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof,
-    HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal, HoldToken, HoldVote, LocalHold,
-    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId,
-    RegisterReply, RegisterRequest, RegisterTag, StateFrame, StateMessage,
+    HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
+    HoldToken, HoldVote, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
+    Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, StateFrame,
+    StateMessage,
 };
 use serde_json::{Value as Json, json};
 
@@ -624,6 +625,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     holder: HOLDER,
                 },
                 seal: vote(1, 5, holder()).seal,
+                recovered: Vec::new(),
             }),
         ),
         (
@@ -642,6 +644,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         highest: Stamp::default(),
                     },
                 ),
+                recovered: Vec::new(),
             }),
         ),
         (
@@ -663,6 +666,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         },
                     },
                 ),
+                recovered: Vec::new(),
             }),
         ),
         (
@@ -684,6 +688,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         },
                     },
                 ),
+                recovered: Vec::new(),
             }),
         ),
         (
@@ -705,6 +710,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         },
                     },
                 ),
+                recovered: Vec::new(),
             }),
         ),
         (
@@ -716,13 +722,16 @@ fn frames() -> Vec<(&'static str, Frame)> {
         ),
         (
             "hold move-reply promised",
-            hold(HoldMessage::MoveReply(HoldMoveReply::Promised {
-                ballot: BALLOT,
-                highest: grant(5),
-                holder: Some(HOLDER),
-                sealed: None,
-                moves: Vec::new(),
-            })),
+            hold(HoldMessage::MoveReply {
+                reply: HoldMoveReply::Promised {
+                    ballot: BALLOT,
+                    highest: grant(5),
+                    holder: Some(HOLDER),
+                    sealed: None,
+                    moves: Vec::new(),
+                },
+                recovered: Vec::new(),
+            }),
         ),
         (
             "hold move seal",
@@ -734,10 +743,13 @@ fn frames() -> Vec<(&'static str, Frame)> {
         ),
         (
             "hold move-reply sealed",
-            hold(HoldMessage::MoveReply(HoldMoveReply::Sealed {
-                ballot: BALLOT,
-                seal: move_seal(1),
-            })),
+            hold(HoldMessage::MoveReply {
+                reply: HoldMoveReply::Sealed {
+                    ballot: BALLOT,
+                    seal: move_seal(1),
+                },
+                recovered: Vec::new(),
+            }),
         ),
         (
             "hold move install",
@@ -747,15 +759,52 @@ fn frames() -> Vec<(&'static str, Frame)> {
         ),
         (
             "hold move-reply installed",
-            hold(HoldMessage::MoveReply(HoldMoveReply::Installed)),
+            hold(HoldMessage::MoveReply {
+                reply: HoldMoveReply::Installed,
+                recovered: Vec::new(),
+            }),
         ),
         (
             "hold move-reply refused: a larger ballot",
-            hold(HoldMessage::MoveReply(HoldMoveReply::Refused {
-                promised: HoldBallot {
-                    round: 2,
-                    mover: 20,
+            hold(HoldMessage::MoveReply {
+                reply: HoldMoveReply::Refused {
+                    promised: HoldBallot {
+                        round: 2,
+                        mover: 20,
+                    },
                 },
+                recovered: Vec::new(),
+            }),
+        ),
+        (
+            "hold move-reply installed, naming a recovery",
+            hold(HoldMessage::MoveReply {
+                reply: HoldMoveReply::Installed,
+                recovered: vec![HoldRecovery {
+                    worker: 20,
+                    incarnation: 3,
+                }],
+            }),
+        ),
+        (
+            "hold recover: a voter that lost its state reads another",
+            hold(HoldMessage::Recover {
+                voters: vec![10, 20, 30],
+            }),
+        ),
+        (
+            "hold recovery: the answer, once the recovery is recorded",
+            hold(HoldMessage::Recovery(HoldRecoveryAnswer {
+                highest: grant(5),
+                holder: Some(HOLDER),
+                released: false,
+                version: 2,
+                moving: None,
+                voters: vec![10, 20, 30],
+                recovered: vec![HoldRecovery {
+                    worker: 20,
+                    incarnation: 3,
+                }],
             })),
         ),
         (

@@ -8,12 +8,14 @@
 //! write completed. A write that fails leaves the voter as it was, and no
 //! answer leaves.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
+use noxerve_replication::Incarnation;
 use noxerve_replication::hold::{
     HoldReply, HoldRequest, HoldVoter, Holder, MoveCertificate, MoveDurable, MoveReply, MoveVote,
-    Verdict, VoterDurable, recovering,
+    Recovered, RecoveryAnswer, Verdict, VoterDurable, recovering,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,12 +29,33 @@ pub(crate) trait VoterStore: Send + Sync + 'static {
     fn write(&self, bytes: &[u8]) -> std::io::Result<()>;
 }
 
-/// A voter's state in a file of the worker's data directory.
-pub(crate) struct FileStore(pub(crate) std::path::PathBuf);
+/// A voter's state in a file of the worker's data directory. Before the
+/// first state it writes, it writes the marker that says it voted
+/// ([`crate::hold::voted_marker`]): a later start that finds the marker
+/// but not the state knows the voter lost it.
+pub(crate) struct FileStore {
+    file: std::path::PathBuf,
+    marked: std::sync::atomic::AtomicBool,
+}
+
+impl FileStore {
+    pub(crate) fn new(file: std::path::PathBuf) -> Self {
+        let marked = crate::hold::voted_marker(&file).exists();
+        Self {
+            file,
+            marked: std::sync::atomic::AtomicBool::new(marked),
+        }
+    }
+}
 
 impl VoterStore for FileStore {
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
-        crate::hold::write_atomic(&self.0, bytes)
+        use std::sync::atomic::Ordering;
+        if !self.marked.load(Ordering::Acquire) {
+            crate::hold::write_atomic(&crate::hold::voted_marker(&self.file), &[])?;
+            self.marked.store(true, Ordering::Release);
+        }
+        crate::hold::write_atomic(&self.file, bytes)
     }
 }
 
@@ -52,9 +75,14 @@ pub(crate) struct Stored {
     pub(crate) version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) moving: Option<wire::HoldMoveState>,
-    /// The voter lost its state once: it answers `recovering` from then on.
+    /// The voter lost its state and has not recovered yet: it answers
+    /// `recovering` until it has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) lost: bool,
+    /// The recoveries it recorded: each voter that recovered, with the
+    /// incarnation it recovered in. Its replies name them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recovered: Vec<(WorkerId, Incarnation)>,
 }
 
 impl Stored {
@@ -75,12 +103,29 @@ impl Stored {
             moving: (*moving != MoveDurable::default())
                 .then(|| crate::hold::move_state_to_wire(moving)),
             lost: false,
+            recovered: Vec::new(),
         }
     }
 
     fn lost(mut self, lost: bool) -> Self {
         self.lost = lost;
         self
+    }
+
+    fn recovered(mut self, recorded: &BTreeMap<WorkerId, Incarnation>) -> Self {
+        self.recovered = recorded.iter().map(|(&w, &i)| (w, i)).collect();
+        self
+    }
+
+    /// What a start reads back.
+    pub(crate) fn loaded(&self) -> Option<Loaded> {
+        Some(Loaded {
+            durable: self.durable(),
+            pinned: self.voters.clone(),
+            moving: self.moving()?,
+            lost: self.lost,
+            recorded: self.recovered.iter().copied().collect(),
+        })
     }
 
     /// What the voter keeps of moves; `None` if a stored seal is
@@ -111,9 +156,19 @@ impl Stored {
     }
 }
 
-/// A voter's state as a start reads it back: its durable state, the set it
-/// is pinned to, what it keeps of moves, and whether it lost its state.
-pub(crate) type Loaded = (VoterDurable, Option<Vec<WorkerId>>, MoveDurable, bool);
+/// A voter's state as a start reads it back.
+#[derive(Debug, Default)]
+pub(crate) struct Loaded {
+    pub(crate) durable: VoterDurable,
+    /// The set it is pinned to.
+    pub(crate) pinned: Option<Vec<WorkerId>>,
+    /// What it keeps of moves.
+    pub(crate) moving: MoveDurable,
+    /// It lost its state and has not recovered yet.
+    pub(crate) lost: bool,
+    /// The recoveries it recorded.
+    pub(crate) recorded: BTreeMap<WorkerId, Incarnation>,
+}
 
 /// What the desk decided.
 #[derive(Debug)]
@@ -144,8 +199,11 @@ struct DeskState {
     /// The voter lost its state: its worker was a member before, and the
     /// voter's state is gone. Its votes before the loss may yet count in a
     /// round that has not ended, and it remembers none of them, so it
-    /// votes on nothing.
+    /// votes on nothing until it has recovered.
     lost: bool,
+    /// The recoveries it recorded, by voter: the newest incarnation each
+    /// recovered in.
+    recorded: BTreeMap<WorkerId, Incarnation>,
 }
 
 /// One worker's voter of one hold.
@@ -168,15 +226,22 @@ impl Desk {
         stored: Option<Loaded>,
     ) -> Self {
         let loaded = stored.is_some();
-        let (durable, pinned, moving, lost) = stored.unwrap_or_default();
+        let Loaded {
+            durable,
+            pinned,
+            moving,
+            lost,
+            recorded,
+        } = stored.unwrap_or_default();
         Self {
             me,
             store,
             state: Mutex::new(DeskState {
                 voter: HoldVoter::from_durable(durable).with_moving(moving),
                 pinned,
-                loaded,
+                loaded: loaded && !lost,
                 lost,
+                recorded,
             }),
             turn: tokio::sync::Mutex::new(()),
         }
@@ -203,10 +268,135 @@ impl Desk {
         }
     }
 
-    /// Whether the voter lost its state.
-    #[cfg(test)]
+    /// Whether the voter lost its state and has not recovered yet.
     pub(crate) fn is_lost(&self) -> bool {
         self.lock().lost
+    }
+
+    /// The recoveries the voter recorded, which its replies name.
+    pub(crate) fn recorded(&self) -> Vec<(WorkerId, Incarnation)> {
+        self.lock().recorded.iter().map(|(&w, &i)| (w, i)).collect()
+    }
+
+    /// The bytes of the voter's state: `durable`, `pinned` and `moving`,
+    /// with what `st` says of its loss and the recoveries it recorded.
+    fn bytes(
+        &self,
+        st: &DeskState,
+        durable: VoterDurable,
+        pinned: Option<Vec<WorkerId>>,
+        moving: &MoveDurable,
+    ) -> Vec<u8> {
+        self.bytes_recorded(st, &st.recorded, durable, pinned, moving)
+    }
+
+    fn bytes_recorded(
+        &self,
+        st: &DeskState,
+        recorded: &BTreeMap<WorkerId, Incarnation>,
+        durable: VoterDurable,
+        pinned: Option<Vec<WorkerId>>,
+        moving: &MoveDurable,
+    ) -> Vec<u8> {
+        wire::to_cbor(
+            &Stored::new(self.me, durable, pinned, moving)
+                .lost(st.lost)
+                .recovered(recorded),
+        )
+    }
+
+    /// Answers a recovery read of voter `from`, which recovers in its
+    /// incarnation `incarnation`: records the recovery, stored, and only
+    /// then answers with its state. `None` while this voter has no state to
+    /// give: it has no storage, or recovers itself.
+    pub(crate) async fn answer_recovery(
+        &self,
+        from: WorkerId,
+        incarnation: Incarnation,
+    ) -> Result<Option<RecoveryAnswer>, std::io::Error> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let _turn = self.turn.lock().await;
+        let bytes = {
+            let st = self.lock();
+            if st.lost {
+                return Ok(None);
+            }
+            let known = st.recorded.get(&from).copied().unwrap_or_default();
+            (incarnation > known).then(|| {
+                let mut next = st.recorded.clone();
+                next.insert(from, incarnation);
+                let bytes = self.bytes_recorded(
+                    &st,
+                    &next,
+                    st.voter.durable(),
+                    st.pinned.clone(),
+                    st.voter.moving(),
+                );
+                (bytes, next)
+            })
+        };
+        if let Some((bytes, next)) = bytes {
+            let store = store.clone();
+            match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+            }
+            self.lock().recorded = next;
+        }
+        let st = self.lock();
+        Ok(Some(RecoveryAnswer {
+            durable: st.voter.durable(),
+            moving: st.voter.moving().clone(),
+            set: st.pinned.clone().unwrap_or_default(),
+            recorded: st.recorded.iter().map(|(&w, &i)| (w, i)).collect(),
+        }))
+    }
+
+    /// Takes the state the voter recovered, in this worker's incarnation
+    /// `incarnation`: stored with the recoveries the voters it read
+    /// recorded and its own, and only then does it vote again. Returns
+    /// whether that is stored.
+    pub(crate) async fn recovered(&self, recovered: Recovered, incarnation: Incarnation) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let _turn = self.turn.lock().await;
+        let mut recorded = self.lock().recorded.clone();
+        for (w, inc) in recovered
+            .recorded
+            .iter()
+            .copied()
+            .chain([(self.me, incarnation)])
+        {
+            let known = recorded.entry(w).or_default();
+            *known = (*known).max(inc);
+        }
+        let bytes = wire::to_cbor(
+            &Stored::new(
+                self.me,
+                recovered.durable,
+                Some(recovered.set.clone()),
+                &recovered.moving,
+            )
+            .recovered(&recorded),
+        );
+        let store = store.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || store.write(&bytes)).await,
+            Ok(Ok(()))
+        ) {
+            return false;
+        }
+        let mut st = self.lock();
+        st.voter.stored(recovered.durable);
+        st.voter.stored_moving(recovered.moving);
+        st.pinned = Some(recovered.set);
+        st.recorded = recorded;
+        st.lost = false;
+        true
     }
 
     /// Stores that the voter lost its state, if it did, so that a later
@@ -222,14 +412,11 @@ impl Desk {
             if !st.lost {
                 return true;
             }
-            wire::to_cbor(
-                &Stored::new(
-                    self.me,
-                    st.voter.durable(),
-                    st.pinned.clone(),
-                    st.voter.moving(),
-                )
-                .lost(true),
+            self.bytes(
+                &st,
+                st.voter.durable(),
+                st.pinned.clone(),
+                &st.voter.moving().clone(),
             )
         };
         let store = store.clone();
@@ -267,15 +454,18 @@ impl Desk {
             return true;
         };
         let _turn = self.turn.lock().await;
-        let (durable, moving, lost) = {
+        let bytes = {
             let st = self.lock();
             if st.pinned.is_some() {
                 return true;
             }
-            (st.voter.durable(), st.voter.moving().clone(), st.lost)
+            self.bytes(
+                &st,
+                st.voter.durable(),
+                Some(set.clone()),
+                &st.voter.moving().clone(),
+            )
         };
-        let bytes =
-            wire::to_cbor(&Stored::new(self.me, durable, Some(set.clone()), &moving).lost(lost));
         let store = store.clone();
         match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
             Ok(Ok(())) => {
@@ -338,8 +528,10 @@ impl Desk {
             (vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
         };
         if let Some(durable) = vote.store {
-            let moving = self.lock().voter.moving().clone();
-            let bytes = wire::to_cbor(&Stored::new(self.me, durable, pinned, &moving));
+            let bytes = {
+                let st = self.lock();
+                self.bytes(&st, durable, pinned, &st.voter.moving().clone())
+            };
             let store = store.clone();
             match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
                 Ok(Ok(())) => {}
@@ -390,7 +582,7 @@ impl Desk {
                 .clone()
                 .unwrap_or_else(|| self.lock().voter.moving().clone());
             let pinned = vote.pin.clone().or(pinned);
-            let bytes = wire::to_cbor(&Stored::new(self.me, durable, pinned, &moving));
+            let bytes = self.bytes(&self.lock(), durable, pinned, &moving);
             let store = store.clone();
             match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
                 Ok(Ok(())) => {}
@@ -552,12 +744,10 @@ mod tests {
         let desk = Desk::new(
             7,
             Some(hook(false).0),
-            Some((
-                VoterDurable::default(),
-                Some(vec![5, 7, 9]),
-                MoveDurable::default(),
-                false,
-            )),
+            Some(Loaded {
+                pinned: Some(vec![5, 7, 9]),
+                ..Loaded::default()
+            }),
         );
         let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
@@ -692,30 +882,81 @@ mod tests {
         let stored: Stored = wire::from_cbor(&bytes).unwrap();
         assert!(stored.lost);
         assert_eq!(stored.voters, Some(vec![5, 7, 9]));
-        let again = Desk::new(
-            7,
-            Some(kept.clone()),
-            Some((
-                stored.durable(),
-                stored.voters.clone(),
-                stored.moving().unwrap(),
-                stored.lost,
-            )),
-        );
+        let again = Desk::new(7, Some(kept.clone()), stored.loaded());
         assert!(again.is_lost());
         // A voter that read back a state of its own keeps it.
         let kept_state = Desk::new(
             7,
             Some(kept),
-            Some((
-                VoterDurable::default(),
-                Some(vec![7]),
-                MoveDurable::default(),
-                false,
-            )),
+            Some(Loaded {
+                pinned: Some(vec![7]),
+                ..Loaded::default()
+            }),
         );
         kept_state.lose();
         assert!(!kept_state.is_lost());
+    }
+
+    /// A voter answers a recovery read only once it stored the recovery,
+    /// and names it from then on; a voter that recovers answers none. The
+    /// voter that recovered takes the state read, released, stores it with
+    /// its own recovery and those it read, and votes again: only above the
+    /// newest epoch it read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_voter_that_lost_its_state_recovers_from_the_others() {
+        let kept = Arc::new(Kept::default());
+        let other = Desk::new(5, Some(kept.clone()), None);
+        let d = other
+            .vote(10, &[5, 7, 9], &grant(1, 4), Some(&[5, 7, 9]))
+            .await;
+        assert!(matches!(d, Decision::Reply { .. }), "{d:?}");
+        let answer = other.answer_recovery(7, 3).await.unwrap().unwrap();
+        let stored: Stored = wire::from_cbor(kept.0.lock().unwrap().last().unwrap()).unwrap();
+        assert_eq!(stored.recovered, [(7, 3)]);
+        assert_eq!(answer.recorded, [(7, 3)]);
+        assert_eq!(other.recorded(), [(7, 3)]);
+        assert_eq!(answer.set, [5, 7, 9]);
+        assert_eq!(answer.durable.highest.epoch, 4);
+
+        let lost = Desk::new(7, Some(Arc::new(Kept::default())), None);
+        lost.lose();
+        assert_eq!(lost.answer_recovery(9, 2).await.unwrap(), None);
+        let recovered = Recovered {
+            durable: VoterDurable {
+                released: true,
+                ..answer.durable
+            },
+            moving: answer.moving,
+            set: answer.set,
+            recorded: answer.recorded,
+        };
+        assert!(lost.recovered(recovered, 3).await);
+        assert!(!lost.is_lost());
+        assert_eq!(lost.pinned(), Some(vec![5, 7, 9]));
+        assert_eq!(lost.recorded(), [(7, 3)]);
+        // Epoch 4 is never granted again; epoch 5 is.
+        let d = lost.vote(11, &[5, 7, 9], &grant(1, 4), None).await;
+        assert!(
+            matches!(
+                d,
+                Decision::Reply {
+                    reply: HoldReply::Refused { .. },
+                    ..
+                }
+            ),
+            "{d:?}"
+        );
+        let d = lost.vote(11, &[5, 7, 9], &grant(1, 5), None).await;
+        assert!(
+            matches!(
+                d,
+                Decision::Reply {
+                    reply: HoldReply::Granted { .. },
+                    ..
+                }
+            ),
+            "{d:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

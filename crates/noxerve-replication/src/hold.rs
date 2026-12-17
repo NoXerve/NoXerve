@@ -94,9 +94,11 @@ use noxerve_placement::{GroupSalt, View, WorkerId, place};
 use crate::{Error, Incarnation, Stamp};
 
 mod moving;
+mod recovery;
 mod signed;
 
 pub use moving::*;
+pub use recovery::*;
 pub use signed::*;
 
 /// Names one round of a candidate's requests, so replies can be matched.
@@ -1022,6 +1024,8 @@ struct Round {
     held_by: BTreeMap<WorkerId, Stamp>,
     /// The votes among the yes answers, for a certificate.
     votes: Vec<SignedVote>,
+    /// The incarnation of each voter whose answer counts.
+    lives: BTreeMap<WorkerId, Incarnation>,
 }
 
 impl Round {
@@ -1034,11 +1038,26 @@ impl Round {
             no: BTreeSet::new(),
             held_by: BTreeMap::new(),
             votes: Vec::new(),
+            lives: BTreeMap::new(),
         }
     }
 
     fn answered(&self, voter: WorkerId) -> bool {
         self.yes.contains(&voter) || self.no.contains(&voter)
+    }
+
+    /// Drops the answer of `voter`, signed by `key`, if one from a
+    /// lifetime before `incarnation` counts: a recovery ended it.
+    fn fence(&mut self, voter: WorkerId, key: Option<VoterKey>, incarnation: Incarnation) {
+        if self.lives.get(&voter).is_none_or(|&l| l >= incarnation) {
+            return;
+        }
+        self.lives.remove(&voter);
+        self.yes.remove(&voter);
+        self.no.remove(&voter);
+        if let Some(key) = key {
+            self.votes.retain(|v| v.seal.key != key);
+        }
     }
 }
 
@@ -1105,6 +1124,8 @@ pub struct HoldCandidate {
     /// The moves that brought the hold to the voters of `config`, oldest
     /// first: a holder sends them with its certificate.
     moves: Vec<MoveCertificate>,
+    /// The voters' lifetimes, and the recoveries that ended some.
+    fencing: Fencing,
     next_round: u64,
     state: State,
 }
@@ -1131,6 +1152,7 @@ impl HoldCandidate {
             keys: BTreeMap::new(),
             evicted: BTreeSet::new(),
             moves: Vec::new(),
+            fencing: Fencing::default(),
             next_round: 0,
             state: State::Idle { wait },
         }
@@ -1206,6 +1228,28 @@ impl HoldCandidate {
         self.evicted.extend(earlier.evicted.iter().copied());
         if earlier.moves.len() > self.moves.len() {
             self.moves.clone_from(&earlier.moves);
+        }
+    }
+
+    /// Takes in that the next reply from voter `from` comes from its
+    /// incarnation `incarnation`, and names the recoveries `recovered`
+    /// that the voter recorded. A reply from a voter's lifetime that a
+    /// known recovery ended counts for nothing, and one counted in the
+    /// round under way is dropped: before it lost its state, the voter may
+    /// have answered what it no longer knows of. Callers that never pass
+    /// lifetimes count every reply.
+    pub fn lifetime_of(
+        &mut self,
+        from: WorkerId,
+        incarnation: Incarnation,
+        recovered: &[(WorkerId, Incarnation)],
+    ) {
+        let new = self.fencing.learn(from, incarnation, recovered);
+        let keys = self.keys.clone();
+        if let Some(round) = self.round_mut() {
+            for (voter, inc) in new {
+                round.fence(voter, keys.get(&voter).copied(), inc);
+            }
         }
     }
 
@@ -1749,6 +1793,10 @@ impl HoldCandidate {
         {
             return Vec::new();
         }
+        let life = self.fencing.current(from);
+        if !self.fencing.counts(from, life) {
+            return Vec::new();
+        }
         self.keys.insert(from, signed.key);
         let reply = signed.reply;
         // A frozen voter says nothing of this candidate: the round waits
@@ -1860,6 +1908,7 @@ impl HoldCandidate {
             let kept = round.held_by.entry(holder).or_default();
             *kept = (*kept).max(highest);
         }
+        round.lives.insert(from, life);
         if ok {
             round.yes.insert(from);
             if let Some(vote) = signed.vote() {

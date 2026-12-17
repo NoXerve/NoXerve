@@ -31,9 +31,12 @@
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
 //!   With [`HoldModel::amnesia`], a crashed voter may instead come back
-//!   without its state, as a worker whose disk was lost: it answers every
-//!   request with `recovering` from then on, as the runtime library's voter
-//!   of a worker that lost its state does.
+//!   without its state, as a worker whose disk was lost, in a new
+//!   incarnation: it answers every request with `recovering` while it
+//!   recovers ([`VoterRecovery`]) from the other voters, which record the
+//!   recovery and name it in every reply from then on; each candidate
+//!   takes in the voter's incarnation and those recoveries before the
+//!   reply ([`HoldCandidate::lifetime_of`]).
 //! - **Faults.** Every loss, postponement, duplicate, stall, wrong verdict
 //!   and crash counts against one budget, [`HoldModel::faults`]: the model
 //!   explores every placement of up to that many faults, of any kind, at
@@ -80,8 +83,8 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
-    Holder, Instance, Output, PeerMessage, Proof, SignedReply, SinkFence, StopReason, Verdict,
-    VoteSeal, VoterDurable, VoterSet, next_token, recovering,
+    Holder, Instance, Output, PeerMessage, Proof, RecoveryAnswer, SignedReply, SinkFence,
+    StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, next_token, recovering,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -103,8 +106,13 @@ const ACQUIRE: u64 = 10;
 pub enum Msg {
     /// From a candidate to a voter.
     Request(HoldRequest),
-    /// From a voter to a candidate, signed.
-    Reply(SignedReply),
+    /// From a voter to a candidate, signed, with the voter's incarnation
+    /// and the recoveries it recorded.
+    Reply(SignedReply, u64, Vec<(WorkerId, u64)>),
+    /// From a voter that recovers to another.
+    Recover,
+    /// The answer to it.
+    Recovery(RecoveryAnswer),
     /// Between candidates.
     Peer(PeerMessage),
     /// An effect of the holder that this certificate names, to the sink.
@@ -184,8 +192,8 @@ impl Net {
 enum Voter {
     Up(HoldVoter),
     Down(VoterDurable),
-    /// Back without its state: it votes on nothing.
-    Lost,
+    /// Back without its state: it recovers before it votes.
+    Recovering(VoterRecovery),
 }
 
 impl Voter {
@@ -193,7 +201,7 @@ impl Voter {
         match self {
             Self::Up(v) => v.durable(),
             Self::Down(d) => *d,
-            Self::Lost => VoterDurable::default(),
+            Self::Recovering(_) => VoterDurable::default(),
         }
     }
 }
@@ -243,6 +251,10 @@ pub struct World {
     /// Faults have ended.
     pub calm: bool,
     voters: Vec<Voter>,
+    /// Each voter's incarnation, and the recoveries it recorded, which
+    /// survive its crashes.
+    lives: Vec<u64>,
+    recorded: Vec<BTreeMap<WorkerId, u64>>,
     candidates: Vec<CandidateNode>,
     net: Net,
     sink: Sink,
@@ -289,6 +301,11 @@ pub struct World {
     /// A successor took a handover while behind its former holder's state
     /// version.
     pub blind: bool,
+    /// A voter that lost its state recovered, and voted for an epoch
+    /// since.
+    pub recovered_voted: bool,
+    /// The voters that recovered.
+    recovered: BTreeSet<WorkerId>,
 }
 
 /// One step of the model.
@@ -465,7 +482,7 @@ impl HoldModel {
             let up = match v {
                 Voter::Up(_) => "",
                 Voter::Down(_) => " down",
-                Voter::Lost => " lost",
+                Voter::Recovering(_) => " recovering",
             };
             let holder = d
                 .holder
@@ -599,7 +616,7 @@ impl HoldModel {
                 let incarnation = w.candidates[c].incarnation;
                 let reply = match &mut w.voters[v] {
                     Voter::Down(_) => return,
-                    Voter::Lost => recovering(&request),
+                    Voter::Recovering(_) => recovering(&request),
                     Voter::Up(voter) => {
                         // The link names the sender's lifetime.
                         voter.lifetime(from, incarnation);
@@ -610,17 +627,65 @@ impl HoldModel {
                         }
                     }
                 };
+                if w.recovered.contains(&to)
+                    && matches!(reply, noxerve_replication::hold::HoldReply::Granted { .. })
+                {
+                    w.recovered_voted = true;
+                }
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
                 w.net.insert(Envelope {
                     from: to,
                     to: from,
-                    msg: Msg::Reply(signed),
+                    msg: Msg::Reply(signed, w.lives[v], recorded),
                 });
             }
-            Msg::Reply(reply) => {
+            Msg::Recover => {
+                let (Some(v), Some(r)) = (self.voter_index(to), self.voter_index(from)) else {
+                    return;
+                };
+                let Voter::Up(voter) = &w.voters[v] else {
+                    return;
+                };
+                // Recorded, durably, before the answer leaves.
+                let answer = RecoveryAnswer {
+                    durable: voter.durable(),
+                    moving: voter.moving().clone(),
+                    set: self.voters().to_vec(),
+                    recorded: w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect(),
+                };
+                let known = w.recorded[v].entry(from).or_default();
+                *known = (*known).max(w.lives[r]);
+                w.net.insert(Envelope {
+                    from: to,
+                    to: from,
+                    msg: Msg::Recovery(answer),
+                });
+            }
+            Msg::Recovery(answer) => {
+                let Some(v) = self.voter_index(to) else {
+                    return;
+                };
+                let Voter::Recovering(recovery) = &mut w.voters[v] else {
+                    return;
+                };
+                let _ = recovery.handle(from, answer, &Instance::default(), MODEL);
+                if let Some(done) = recovery.done() {
+                    w.voters[v] =
+                        Voter::Up(HoldVoter::from_durable(done.durable).with_moving(done.moving));
+                    w.recorded[v].extend(done.recorded);
+                    w.recovered.insert(to);
+                }
+            }
+            Msg::Reply(reply, life, recovered) => {
                 let Some(c) = self.candidate_index(to) else {
                     return;
                 };
+                if self.mutant != Mutant::UnfencedRecovery {
+                    w.candidates[c]
+                        .candidate
+                        .lifetime_of(from, life, &recovered);
+                }
                 let out = w.candidates[c].candidate.handle(from, reply);
                 self.outputs(w, c, out);
             }
@@ -692,9 +757,27 @@ impl HoldModel {
         }
     }
 
+    /// Sends what voter `v`, which recovers, asks for.
+    fn ask(&self, w: &mut World, v: usize, to: Vec<WorkerId>) {
+        let from = self.voters()[v];
+        for to in to {
+            w.net.insert(Envelope {
+                from,
+                to,
+                msg: Msg::Recover,
+            });
+        }
+    }
+
     fn new_round(&self, w: &mut World) {
         w.round += 1;
         w.net.new_round();
+        for v in 0..w.voters.len() {
+            if let Voter::Recovering(r) = &mut w.voters[v] {
+                let ask = r.tick();
+                self.ask(w, v, ask);
+            }
+        }
         for c in &mut w.candidates {
             c.ticked = false;
         }
@@ -724,6 +807,8 @@ impl Model for HoldModel {
                 .iter()
                 .map(|_| Voter::Up(HoldVoter::new()))
                 .collect(),
+            lives: vec![1; self.voters().len()],
+            recorded: vec![BTreeMap::new(); self.voters().len()],
             candidates: (0..self.candidates.len())
                 .map(|i| self.new_candidate(i, 1))
                 .collect(),
@@ -749,6 +834,8 @@ impl Model for HoldModel {
             wrote: false,
             version: 0,
             blind: false,
+            recovered_voted: false,
+            recovered: BTreeSet::new(),
         }]
     }
 
@@ -826,7 +913,7 @@ impl Model for HoldModel {
         for (v, &id) in w.voters.iter().zip(self.voters()) {
             match v {
                 Voter::Up(_) if crash => actions.push(Action::Crash(id)),
-                Voter::Up(_) | Voter::Lost => {}
+                Voter::Up(_) | Voter::Recovering(_) => {}
                 Voter::Down(_) => {
                     actions.push(Action::Restart(id));
                     if self.amnesia {
@@ -850,9 +937,10 @@ impl Model for HoldModel {
                 w.calm_from = w.voters.iter().map(|v| v.durable().highest).max();
                 // Membership is right from now on: every voter is up and
                 // knows every candidate alive, in its current lifetime.
-                for voter in &mut w.voters {
+                for (voter, life) in w.voters.iter_mut().zip(&mut w.lives) {
                     if let Voter::Down(d) = voter {
                         *voter = Voter::Up(HoldVoter::from_durable(*d));
+                        *life += 1;
                     }
                     let Voter::Up(voter) = voter else {
                         continue;
@@ -969,14 +1057,20 @@ impl Model for HoldModel {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
                 w.voters[v] = Voter::Up(HoldVoter::from_durable(d));
+                w.lives[v] += 1;
             }
             Action::RestartLost(id) => {
                 let v = self.voter_index(id)?;
-                w.voters[v] = if self.mutant == Mutant::AmnesicVoter {
-                    Voter::Up(HoldVoter::new())
+                w.lives[v] += 1;
+                w.recorded[v].clear();
+                if self.mutant == Mutant::AmnesicVoter {
+                    w.voters[v] = Voter::Up(HoldVoter::new());
                 } else {
-                    Voter::Lost
-                };
+                    let (recovery, ask) =
+                        VoterRecovery::start(id, self.voters().to_vec(), self.config.faults(), 1);
+                    w.voters[v] = Voter::Recovering(recovery);
+                    self.ask(&mut w, v, ask);
+                }
             }
             Action::HandOver(id, to) => {
                 w.handed = true;
@@ -1020,6 +1114,12 @@ impl Model for HoldModel {
             ),
             Property::sometimes("a second tenure", |_, w: &World| w.epochs.len() >= 2),
         ];
+        if self.amnesia {
+            properties.push(Property::sometimes(
+                "a voter that lost its state recovers and votes",
+                |_, w: &World| w.recovered_voted,
+            ));
+        }
         if self.liar.is_none() {
             properties.extend([
                 Property::always("each epoch has one holder", |_, w: &World| !w.shared),

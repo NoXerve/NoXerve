@@ -169,8 +169,9 @@ use noxerve_replication::Incarnation;
 use noxerve_replication::hold::{
     Ballot, HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Holder,
     Instance, MoveCertificate, MoveContext, MoveDurable, MoveOutcome, MoveReply, MoveRequest,
-    MoveSeal, Mover, Output, PeerMessage, RoundId, Scheme, Sealed, Signature, SignedReply,
-    SignedVote, Signer, StopReason, Verdict, VoteSeal, VoterKey, follow, succession, worker_of_key,
+    MoveSeal, Mover, Output, PeerMessage, RecoveryAnswer, RoundId, Scheme, Sealed, Signature,
+    SignedReply, SignedVote, Signer, StopReason, Verdict, VoteSeal, VoterDurable, VoterKey,
+    VoterRecovery, follow, succession, worker_of_key,
 };
 pub use noxerve_replication::hold::{
     Certificate, CertificateError, Fence, FenceRefusal, Proof, Refusal, SinkFence, SinkRefusal,
@@ -184,8 +185,8 @@ use crate::machines::pins::Pins;
 use crate::mesh::{Link, Mesh};
 use crate::wire::{
     self, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldMessage, HoldMoveCertificate,
-    HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldMoveState, HoldPeer, HoldProof, HoldRefusal,
-    HoldRound, HoldSeal, HoldSealedMove, HoldToken, HoldVote,
+    HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldMoveState, HoldPeer, HoldProof, HoldRecovery,
+    HoldRecoveryAnswer, HoldRefusal, HoldRound, HoldSeal, HoldSealedMove, HoldToken, HoldVote,
 };
 use crate::worker::WorkerError;
 
@@ -746,6 +747,10 @@ const KNOWN_EPOCHS: usize = 16;
 /// Rounds of the hold between two sends of a move's unanswered requests.
 const MOVE_RESEND: u64 = 2;
 
+/// Rounds of the hold between two asks of a voter that recovers to those
+/// that have not answered.
+const RECOVERY_RESEND: u64 = 3;
+
 /// Rounds of the hold a move runs before its mover gives it up; it moves
 /// again, under a larger ballot, after its rank's wait.
 const MOVE_ATTEMPT: u64 = 20;
@@ -861,6 +866,11 @@ struct RtState {
     /// A voter said it promised a move of the set: this worker completes
     /// it.
     frozen: bool,
+    /// The recovery of this worker's voter, which lost its state, while it
+    /// reads the others of its set.
+    recovery: Option<VoterRecovery>,
+    /// The recovered state is being stored.
+    storing_recovery: bool,
 }
 
 impl RtState {
@@ -911,6 +921,15 @@ enum Answer {
     Moved(Vec<MoveCertificate>),
 }
 
+/// The file whose presence says that the voter whose state is in `file`
+/// stored a state once: it is written, synced, before the first state, so
+/// that a voter whose state is gone later is not taken for a new one.
+pub(crate) fn voted_marker(file: &Path) -> std::path::PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(".voted");
+    file.with_file_name(name)
+}
+
 /// Where the voter of hold `name` keeps its state in `data_dir`. A data
 /// directory that keeps it in the older place, `leases/`, has it moved
 /// first, so that the voter never starts from nothing while its state
@@ -937,6 +956,9 @@ impl HoldRt {
         data_dir: Option<&Path>,
     ) -> Result<Arc<Self>, WorkerError> {
         let file = data_dir.map(|d| voter_file(d, name)).transpose()?;
+        // The voter stored a state once: its file is gone, or not its own,
+        // and it lost its state.
+        let voted = file.as_ref().is_some_and(|f| voted_marker(f).exists());
         let stored = match &file {
             None => None,
             Some(path) => match std::fs::read(path) {
@@ -944,19 +966,19 @@ impl HoldRt {
                     let stored: Stored = wire::from_cbor(&bytes).map_err(|f| {
                         WorkerError::Invalid(format!("{}: {}", path.display(), f.message))
                     })?;
-                    let moving = stored.moving().ok_or_else(|| {
+                    let loaded = stored.loaded().ok_or_else(|| {
                         WorkerError::Invalid(format!("{}: a malformed move", path.display()))
                     })?;
-                    // Another worker's state: this worker never voted.
-                    (stored.worker == me)
-                        .then(|| (stored.durable(), stored.voters, moving, stored.lost))
+                    // Another worker's state: not this voter's.
+                    (stored.worker == me).then_some(loaded)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             },
         };
-        let pinned = stored.as_ref().and_then(|(_, p, _, _)| p.clone());
-        let store = file.map(|f| Arc::new(FileStore(f)) as Arc<dyn VoterStore>);
+        let lost = voted && stored.is_none();
+        let pinned = stored.as_ref().and_then(|l| l.pinned.clone());
+        let store = file.map(|f| Arc::new(FileStore::new(f)) as Arc<dyn VoterStore>);
         let evidence = data_dir.map(|d| d.join("evidence"));
         let evicted = match &evidence {
             Some(dir) => load_evidence(dir)?,
@@ -971,7 +993,13 @@ impl HoldRt {
             me,
             incarnation,
             evidence,
-            desk: Desk::new(me, store, stored),
+            desk: {
+                let desk = Desk::new(me, store, stored);
+                if lost {
+                    desk.lose();
+                }
+                desk
+            },
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
                 chosen: false,
@@ -1005,6 +1033,8 @@ impl HoldRt {
                 move_round: 0,
                 move_wait: 0,
                 frozen: false,
+                recovery: None,
+                storing_recovery: false,
             }),
             advert: Mutex::new(pinned),
             rounds: AtomicU64::new(0),
@@ -1261,6 +1291,7 @@ impl HoldRt {
             }
             self.probe(mesh, &mut st);
             self.move_round(mesh, &mut st);
+            self.recovery_round(mesh, &mut st, None);
         }
         drop(st);
         self.ticked.notify_waiters();
@@ -1432,8 +1463,7 @@ impl HoldRt {
 
     /// Takes in that this worker lost its state: a member before this start
     /// whose data directory holds no state of an earlier one. Its voter, if
-    /// it did not read back a state of its own, votes on nothing from now
-    /// on.
+    /// it did not read back a state of its own, recovers before it votes.
     pub(crate) fn lost_state(&self) {
         self.desk.lose();
     }
@@ -1443,12 +1473,19 @@ impl HoldRt {
     /// stored. Run by [`crate::replicas::Replicas::catch_up`] before it
     /// ends.
     pub(crate) async fn learned(&self, mesh: &Mesh) -> bool {
+        let named = self.listed(mesh);
+        // A voter without its state that the set named holds was a voter
+        // before this start, whatever its data directory says: a set holds
+        // only workers that ran when it was placed or moved to. It lost its
+        // state, and recovers before it votes.
+        if named.first().is_some_and(|set| set.contains(&self.me)) {
+            self.desk.lose();
+        }
         // A voter that lost its state keeps knowing it once the worker's
         // data directory no longer says so, which is after this.
         if !self.desk.keep_lost().await {
             return false;
         }
-        let named = self.listed(mesh);
         let Some(set) = named.into_iter().next() else {
             return true;
         };
@@ -1580,6 +1617,130 @@ impl HoldRt {
         self.after(st);
     }
 
+    /// One round of the recovery of this worker's voter, if it lost its
+    /// state: once the worker caught up, it starts on the set the voter is
+    /// pinned to, or, if it is not pinned, on `asked`, the set a request
+    /// named that placement over this worker's base gives; it asks again
+    /// those that have not answered. It ends when enough voters answered,
+    /// and never otherwise: a set none of whose other voters keeps state,
+    /// such as a set of one, cannot recover, and the voter answers
+    /// `recovering` until an operator gives it a new identity.
+    fn recovery_round(&self, mesh: &Arc<Mesh>, st: &mut RtState, asked: Option<Vec<WorkerId>>) {
+        if !self.desk.is_lost() || st.storing_recovery || mesh.pins(Pins::is_catching_up) {
+            return;
+        }
+        let ask = match st.recovery.as_mut() {
+            Some(r) => {
+                if asked.is_some() {
+                    return;
+                }
+                r.tick()
+            }
+            None => {
+                let Some(set) = self.desk.pinned().or(asked) else {
+                    return;
+                };
+                let Ok(config) = self.options.config(set.clone(), self.instance(mesh)) else {
+                    return;
+                };
+                let (r, ask) = VoterRecovery::start(self.me, set, config.faults(), RECOVERY_RESEND);
+                st.recovery = Some(r);
+                ask
+            }
+        };
+        self.ask_recovery(mesh, st, ask);
+    }
+
+    fn ask_recovery(&self, mesh: &Arc<Mesh>, st: &RtState, ask: Vec<WorkerId>) {
+        let Some(voters) = st.recovery.as_ref().map(|r| r.set().to_vec()) else {
+            return;
+        };
+        for to in ask {
+            self.send(
+                mesh,
+                to,
+                HoldMessage::Recover {
+                    voters: voters.clone(),
+                },
+            );
+        }
+    }
+
+    /// Answers a recovery read from the worker at the other end of `link`,
+    /// in a task: the voter records the recovery, stored, before it
+    /// answers.
+    fn answer_recovery(&self, mesh: &Arc<Mesh>, link: &Arc<Link>) {
+        let (Some(rt), mesh, link) = (self.this.upgrade(), mesh.clone(), link.clone()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let incarnation = link_incarnation(&link);
+            let answer = match rt.desk.answer_recovery(link.worker, incarnation).await {
+                Ok(Some(a)) => a,
+                Ok(None) => return,
+                Err(e) => {
+                    fault(
+                        &mesh,
+                        format!("hold {}: cannot store the voter's state: {e}", rt.name),
+                    );
+                    return;
+                }
+            };
+            let _ = link.post(&wire::Frame::Hold(HoldFrame {
+                name: rt.name.clone(),
+                key: None,
+                message: HoldMessage::Recovery(recovery_answer_to_wire(&answer)),
+            }));
+        });
+    }
+
+    /// Takes a voter's answer to this worker's recovery; once enough
+    /// answered, stores the state recovered, in a task, and the voter
+    /// votes again.
+    fn take_recovery(&self, mesh: &Arc<Mesh>, from: WorkerId, answer: RecoveryAnswer) {
+        let mut st = self.lock();
+        let Some(r) = st.recovery.as_mut() else {
+            return;
+        };
+        let Ok(config) = self.options.config(r.set().to_vec(), self.instance(mesh)) else {
+            return;
+        };
+        let ask = r.handle(from, answer, config.instance(), config.scheme());
+        let done = r.done();
+        self.ask_recovery(mesh, &st, ask);
+        let Some(recovered) = done else {
+            return;
+        };
+        st.recovery = None;
+        st.storing_recovery = true;
+        drop(st);
+        let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let set = recovered.set.clone();
+            let moves = recovered.moving.moves.clone();
+            let stored = rt.desk.recovered(recovered, rt.incarnation).await;
+            if !stored {
+                fault(
+                    &mesh,
+                    format!("hold {}: cannot store the voter's recovered state", rt.name),
+                );
+            }
+            *rt.advert.lock().expect("advert lock") = Some(set.clone());
+            mesh.publish_meta();
+            let mut st = rt.lock();
+            st.storing_recovery = false;
+            if stored {
+                if st.voters.is_none() || st.chosen {
+                    st.voters = Some(set);
+                    st.chosen = false;
+                }
+                rt.take_moves(&mesh, &mut st, moves);
+            }
+        });
+    }
+
     /// Hands a request of this worker's candidate to its own voter, in a
     /// task: the voter may have to store first.
     fn ask_self(&self, mesh: &Arc<Mesh>, voters: Vec<WorkerId>, request: HoldRequest) {
@@ -1596,7 +1757,13 @@ impl HoldRt {
                 return;
             }
             match answer {
-                Answer::Reply(reply) => rt.take_reply(&mesh, &mut st, rt.me, reply),
+                Answer::Reply(reply) => {
+                    let recorded = rt.desk.recorded();
+                    if let Some(c) = st.candidate.as_mut() {
+                        c.lifetime_of(rt.me, rt.incarnation, &recorded);
+                    }
+                    rt.take_reply(&mesh, &mut st, rt.me, reply);
+                }
                 Answer::Voters(set) => rt.adopt(&mesh, &mut st, rt.me, set),
                 Answer::Moved(chain) => rt.take_moves(&mesh, &mut st, chain),
             }
@@ -1803,6 +1970,11 @@ impl HoldRt {
         self.seed(mesh);
         let agreed = (!mesh.pins(Pins::is_catching_up)).then(|| self.placed(mesh, voters));
         let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
+        // A voter that lost its state and is not pinned recovers on the
+        // set a request names, if placement over its base gives it.
+        if self.desk.is_lost() && self.desk.pinned().is_none() && agreed == Some(voters) {
+            self.recovery_round(mesh, &mut self.lock(), Some(voters.to_vec()));
+        }
         match self.desk.vote(from, voters, request, agreed).await {
             Decision::Reply { reply, pinned } => {
                 let reply = SignedReply::sign(
@@ -1901,6 +2073,7 @@ impl HoldRt {
                                 trust: signed.trust,
                                 signature: signed.signature.to_vec(),
                             },
+                            recovered: recoveries_to_wire(&rt.desk.recorded()),
                         },
                         Some(Answer::Voters(pinned)) => HoldMessage::Voters(pinned),
                         Some(Answer::Moved(chain)) => HoldMessage::Moved(chain_to_wire(&chain)),
@@ -1915,7 +2088,11 @@ impl HoldRt {
                 });
                 return;
             }
-            HoldMessage::Reply { reply, seal } => {
+            HoldMessage::Reply {
+                reply,
+                seal,
+                recovered,
+            } => {
                 // Signed by the key of the link it came on, or not counted.
                 let Some(seal) = seal_from_wire(seal) else {
                     return;
@@ -1930,6 +2107,13 @@ impl HoldRt {
                     signature: seal.signature,
                 };
                 let mut st = self.lock();
+                if let Some(c) = st.candidate.as_mut() {
+                    c.lifetime_of(
+                        from,
+                        link_incarnation(link),
+                        &recoveries_from_wire(&recovered),
+                    );
+                }
                 self.take_reply(mesh, &mut st, from, signed);
             }
             HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), from, set),
@@ -1944,11 +2128,28 @@ impl HoldRt {
                 }
                 return;
             }
-            HoldMessage::MoveReply(reply) => {
+            HoldMessage::MoveReply { reply, recovered } => {
                 if let Some(reply) = move_reply_from_wire(reply) {
                     let mut st = self.lock();
+                    if let Some(m) = st.mover.as_mut() {
+                        m.lifetime_of(
+                            from,
+                            link_incarnation(link),
+                            &recoveries_from_wire(&recovered),
+                        );
+                    }
                     self.take_move_reply(mesh, &mut st, from, reply);
                 }
+            }
+            HoldMessage::Recover { voters: _ } => {
+                self.answer_recovery(mesh, link);
+                return;
+            }
+            HoldMessage::Recovery(answer) => {
+                if let Some(answer) = recovery_answer_from_wire(answer) {
+                    self.take_recovery(mesh, from, answer);
+                }
+                return;
             }
             HoldMessage::PinQuery { .. } | HoldMessage::PinAnswer { .. } => {}
             HoldMessage::Peer { voters, message } => {
@@ -2237,13 +2438,20 @@ impl HoldRt {
                 rt.take_moves(&mesh, &mut st, chain);
             }
             if from == rt.me {
+                let recorded = rt.desk.recorded();
                 let mut st = rt.lock();
+                if let Some(m) = st.mover.as_mut() {
+                    m.lifetime_of(me, rt.incarnation, &recorded);
+                }
                 rt.take_move_reply(&mesh, &mut st, me, reply);
             } else {
                 rt.send(
                     &mesh,
                     from,
-                    HoldMessage::MoveReply(move_reply_to_wire(&reply)),
+                    HoldMessage::MoveReply {
+                        reply: move_reply_to_wire(&reply),
+                        recovered: recoveries_to_wire(&rt.desk.recorded()),
+                    },
                 );
             }
         });
@@ -2481,6 +2689,55 @@ fn parse_ids(text: &str) -> Option<Vec<WorkerId>> {
 }
 
 // ----- wire conversions ------------------------------------------------------
+
+/// The incarnation the hello of `link` named: the lifetime of the worker
+/// at its other end.
+fn link_incarnation(link: &Link) -> Incarnation {
+    link.incarnation().unwrap_or(0)
+}
+
+fn recoveries_to_wire(r: &[(WorkerId, Incarnation)]) -> Vec<HoldRecovery> {
+    r.iter()
+        .map(|&(worker, incarnation)| HoldRecovery {
+            worker,
+            incarnation,
+        })
+        .collect()
+}
+
+fn recoveries_from_wire(r: &[HoldRecovery]) -> Vec<(WorkerId, Incarnation)> {
+    r.iter().map(|r| (r.worker, r.incarnation)).collect()
+}
+
+pub(crate) fn recovery_answer_to_wire(a: &RecoveryAnswer) -> HoldRecoveryAnswer {
+    HoldRecoveryAnswer {
+        highest: token_to_wire(a.durable.highest),
+        holder: a.durable.holder.map(holder_to_wire),
+        released: a.durable.released,
+        version: a.durable.version,
+        moving: (a.moving != MoveDurable::default()).then(|| move_state_to_wire(&a.moving)),
+        voters: a.set.clone(),
+        recovered: recoveries_to_wire(&a.recorded),
+    }
+}
+
+/// A recovery answer from the wire; `None` if a seal is malformed.
+pub(crate) fn recovery_answer_from_wire(a: HoldRecoveryAnswer) -> Option<RecoveryAnswer> {
+    Some(RecoveryAnswer {
+        durable: VoterDurable {
+            highest: token_from_wire(a.highest),
+            holder: a.holder.map(holder_from_wire),
+            released: a.released,
+            version: a.version,
+        },
+        moving: match a.moving {
+            Some(m) => move_state_from_wire(m)?,
+            None => MoveDurable::default(),
+        },
+        set: a.voters,
+        recorded: recoveries_from_wire(&a.recovered),
+    })
+}
 
 pub(crate) fn token_to_wire(t: Token) -> HoldToken {
     HoldToken {
