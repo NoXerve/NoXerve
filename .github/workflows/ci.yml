@@ -112,7 +112,9 @@ jobs:
       # workers of examples/local that Python processes call and take a
       # hold through over Unix sockets. Not on Windows, which has no Unix
       # sockets for the runtime library. 3.10 is the oldest Python it
-      # supports.
+      # supports. The tests run twice: with cbor2 5.8, the oldest release
+      # the library supports (and the one of nixpkgs 26.05), then with the
+      # newest.
       - uses: actions/setup-python@v5
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         with:
@@ -122,8 +124,12 @@ jobs:
         run: |
           cargo build --locked -p noxerve-example-local
           python -m pip install './clients/python[test]'
-          NOXERVE_LOCAL_BIN="$PWD/target/debug/local" python -m pytest -v clients/python
-        timeout-minutes: 10
+          for cbor2 in 'cbor2==5.8.0' 'cbor2'; do
+            python -m pip install --upgrade "$cbor2"
+            python -c 'import importlib.metadata as m; print("cbor2", m.version("cbor2"))'
+            NOXERVE_LOCAL_BIN="$PWD/target/debug/local" python -m pytest -v clients/python
+          done
+        timeout-minutes: 15
 
   # The oldest Rust release the workspace supports: the rust-version of
   # Cargo.toml, as its first patch release. The README's MSRV badge must

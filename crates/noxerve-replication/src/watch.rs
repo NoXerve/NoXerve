@@ -80,8 +80,11 @@ pub fn serve_map(map: &Map, prefix: &[u8], digest: &map::Digest) -> MapBatch {
 /// watcher of `prefix` needs: a live batch, not marked synced.
 pub fn map_live(changed: &Delta, prefix: &[u8]) -> MapBatch {
     let mut delta = Delta::default();
-    for (k, e) in changed.entries().filter(|(k, _)| k.starts_with(prefix)) {
-        delta.insert(k.to_vec(), e.clone());
+    for (k, c, e) in changed
+        .with_premises()
+        .filter(|(k, _, _)| k.starts_with(prefix))
+    {
+        delta.insert_with(k.to_vec(), c, e.clone());
     }
     MapBatch {
         delta,

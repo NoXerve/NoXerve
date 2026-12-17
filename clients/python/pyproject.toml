@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "The NoXerve Authors" }]
-dependencies = ["cryptography>=41", "cbor2>=6"]
+dependencies = ["cryptography>=41", "cbor2>=5.8"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]

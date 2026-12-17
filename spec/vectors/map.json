@@ -1,0 +1,538 @@
+{
+  "about": "Map entries that name a premise (docs/protocol.md, section 9.5). A premise is a register tag (epoch, sequence, writer, incarnation, op), or null for the zero tag, which a frame leaves out. `entries`: entries under distinct keys, each with its bucket and its hash (the 128-bit value in hex); `digest`: the non-zero buckets [index, value in hex] of a map that holds them all. `order`: pairs of entries of one key, and the one a merge keeps. `writes`: sequences of steps on the replica of worker 1 at incarnation 1, which starts empty: `merge` an entry from elsewhere, `put` or `remove` with `after`, the premise the write names, or without it; each step's outcome (`merged`: whether it changed the map; `written` with the premise and counter the write took; `superseded` with the premise held), and the entries at the end.",
+  "digest": [
+    [
+      11,
+      "eee61920d4bc45e97709f94204b10e22"
+    ],
+    [
+      47,
+      "464b8de8fdc86e4984a3351a364ee6e5"
+    ],
+    [
+      49,
+      "c61e76cadb98d63bcd78d859a3f3467a"
+    ],
+    [
+      63,
+      "dc93d0fa46f29628e0a5ed6c30199ed2"
+    ]
+  ],
+  "entries": [
+    {
+      "bucket": 49,
+      "counter": 1,
+      "hash": "c61e76cadb98d63bcd78d859a3f3467a",
+      "incarnation": 2,
+      "key": "61",
+      "premise": null,
+      "value": "61",
+      "writer": 10
+    },
+    {
+      "bucket": 11,
+      "counter": 2,
+      "hash": "eee61920d4bc45e97709f94204b10e22",
+      "incarnation": 1,
+      "key": "76657273696f6e",
+      "premise": {
+        "epoch": 1,
+        "incarnation": 1,
+        "op": 4,
+        "sequence": 7,
+        "writer": 3
+      },
+      "value": "37",
+      "writer": 1
+    },
+    {
+      "bucket": 47,
+      "counter": 5,
+      "hash": "464b8de8fdc86e4984a3351a364ee6e5",
+      "incarnation": 18446744073709551615,
+      "key": "726f6f6d2f37",
+      "premise": {
+        "epoch": 18446744073709551615,
+        "incarnation": 18446744073709551615,
+        "op": 9,
+        "sequence": 1,
+        "writer": 7796016907071811936
+      },
+      "value": "736576656e",
+      "writer": 7796016907071811936
+    },
+    {
+      "bucket": 63,
+      "counter": 9,
+      "hash": "dc93d0fa46f29628e0a5ed6c30199ed2",
+      "incarnation": 3,
+      "key": "676f6e65",
+      "premise": {
+        "epoch": 2,
+        "incarnation": 5,
+        "op": 1,
+        "sequence": 1,
+        "writer": 2
+      },
+      "value": null,
+      "writer": 10
+    }
+  ],
+  "order": [
+    {
+      "a": {
+        "counter": 40,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 1,
+          "op": 6,
+          "sequence": 6,
+          "writer": 1
+        },
+        "value": "36",
+        "writer": 1
+      },
+      "b": {
+        "counter": 2,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 1,
+          "op": 7,
+          "sequence": 7,
+          "writer": 2
+        },
+        "value": "37",
+        "writer": 2
+      },
+      "kept": "b",
+      "name": "the larger premise wins over a larger counter"
+    },
+    {
+      "a": {
+        "counter": 1,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 0,
+          "incarnation": 0,
+          "op": 1,
+          "sequence": 0,
+          "writer": 0
+        },
+        "value": "736f6d65",
+        "writer": 1
+      },
+      "b": {
+        "counter": 40,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": null,
+        "value": "6e6f6e65",
+        "writer": 1
+      },
+      "kept": "a",
+      "name": "any premise wins over none"
+    },
+    {
+      "a": {
+        "counter": 1,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 9,
+          "op": 9,
+          "sequence": 7,
+          "writer": 2
+        },
+        "value": "61",
+        "writer": 1
+      },
+      "b": {
+        "counter": 1,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 0,
+          "op": 0,
+          "sequence": 7,
+          "writer": 3
+        },
+        "value": "62",
+        "writer": 2
+      },
+      "kept": "b",
+      "name": "premises are ordered by stamp, then writer, incarnation and op"
+    },
+    {
+      "a": {
+        "counter": 3,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 1,
+          "op": 7,
+          "sequence": 7,
+          "writer": 2
+        },
+        "value": "61",
+        "writer": 2
+      },
+      "b": {
+        "counter": 3,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 1,
+          "op": 7,
+          "sequence": 7,
+          "writer": 2
+        },
+        "value": "62",
+        "writer": 3
+      },
+      "kept": "b",
+      "name": "equal premises: the larger tag wins"
+    },
+    {
+      "a": {
+        "counter": 1,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 1,
+          "op": 8,
+          "sequence": 8,
+          "writer": 2
+        },
+        "value": null,
+        "writer": 1
+      },
+      "b": {
+        "counter": 9,
+        "incarnation": 1,
+        "key": "6b",
+        "premise": {
+          "epoch": 1,
+          "incarnation": 1,
+          "op": 7,
+          "sequence": 7,
+          "writer": 2
+        },
+        "value": "76",
+        "writer": 1
+      },
+      "kept": "a",
+      "name": "a tombstone with the larger premise wins"
+    }
+  ],
+  "writes": [
+    {
+      "entries": [
+        {
+          "counter": 41,
+          "incarnation": 1,
+          "key": "76657273696f6e",
+          "premise": {
+            "epoch": 1,
+            "incarnation": 1,
+            "op": 7,
+            "sequence": 7,
+            "writer": 1
+          },
+          "value": "37",
+          "writer": 1
+        }
+      ],
+      "name": "news of a newer version is written over the news held",
+      "outcomes": [
+        {
+          "merged": true
+        },
+        {
+          "written": {
+            "counter": 41,
+            "premise": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 1
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "merge": {
+            "counter": 40,
+            "incarnation": 1,
+            "key": "76657273696f6e",
+            "premise": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 6,
+              "sequence": 6,
+              "writer": 1
+            },
+            "value": "36",
+            "writer": 2
+          }
+        },
+        {
+          "put": {
+            "after": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 1
+            },
+            "key": "76657273696f6e",
+            "value": "37"
+          }
+        }
+      ]
+    },
+    {
+      "entries": [
+        {
+          "counter": 3,
+          "incarnation": 1,
+          "key": "76657273696f6e",
+          "premise": {
+            "epoch": 1,
+            "incarnation": 1,
+            "op": 7,
+            "sequence": 7,
+            "writer": 2
+          },
+          "value": "37",
+          "writer": 2
+        }
+      ],
+      "name": "news of an older version is superseded and changes nothing",
+      "outcomes": [
+        {
+          "merged": true
+        },
+        {
+          "superseded": {
+            "epoch": 1,
+            "incarnation": 1,
+            "op": 7,
+            "sequence": 7,
+            "writer": 2
+          }
+        },
+        {
+          "superseded": {
+            "epoch": 1,
+            "incarnation": 1,
+            "op": 7,
+            "sequence": 7,
+            "writer": 2
+          }
+        }
+      ],
+      "steps": [
+        {
+          "merge": {
+            "counter": 3,
+            "incarnation": 1,
+            "key": "76657273696f6e",
+            "premise": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 2
+            },
+            "value": "37",
+            "writer": 2
+          }
+        },
+        {
+          "put": {
+            "after": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 6,
+              "sequence": 6,
+              "writer": 1
+            },
+            "key": "76657273696f6e",
+            "value": "36"
+          }
+        },
+        {
+          "remove": {
+            "after": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 6,
+              "sequence": 6,
+              "writer": 1
+            },
+            "key": "76657273696f6e"
+          }
+        }
+      ]
+    },
+    {
+      "entries": [
+        {
+          "counter": 4,
+          "incarnation": 1,
+          "key": "76657273696f6e",
+          "premise": {
+            "epoch": 1,
+            "incarnation": 1,
+            "op": 7,
+            "sequence": 7,
+            "writer": 2
+          },
+          "value": "3720616761696e",
+          "writer": 1
+        }
+      ],
+      "name": "a write that names the premise held is written",
+      "outcomes": [
+        {
+          "merged": true
+        },
+        {
+          "written": {
+            "counter": 4,
+            "premise": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 2
+            }
+          }
+        }
+      ],
+      "steps": [
+        {
+          "merge": {
+            "counter": 3,
+            "incarnation": 1,
+            "key": "76657273696f6e",
+            "premise": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 2
+            },
+            "value": "37",
+            "writer": 2
+          }
+        },
+        {
+          "put": {
+            "after": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 2
+            },
+            "key": "76657273696f6e",
+            "value": "3720616761696e"
+          }
+        }
+      ]
+    },
+    {
+      "entries": [
+        {
+          "counter": 5,
+          "incarnation": 1,
+          "key": "6f74686572",
+          "premise": null,
+          "value": "78",
+          "writer": 1
+        },
+        {
+          "counter": 4,
+          "incarnation": 1,
+          "key": "76657273696f6e",
+          "premise": {
+            "epoch": 1,
+            "incarnation": 1,
+            "op": 7,
+            "sequence": 7,
+            "writer": 2
+          },
+          "value": "656469746564",
+          "writer": 1
+        }
+      ],
+      "name": "a write that names no premise takes the premise held",
+      "outcomes": [
+        {
+          "merged": true
+        },
+        {
+          "written": {
+            "counter": 4,
+            "premise": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 2
+            }
+          }
+        },
+        {
+          "written": {
+            "counter": 5,
+            "premise": null
+          }
+        }
+      ],
+      "steps": [
+        {
+          "merge": {
+            "counter": 3,
+            "incarnation": 1,
+            "key": "76657273696f6e",
+            "premise": {
+              "epoch": 1,
+              "incarnation": 1,
+              "op": 7,
+              "sequence": 7,
+              "writer": 2
+            },
+            "value": "37",
+            "writer": 2
+          }
+        },
+        {
+          "put": {
+            "key": "76657273696f6e",
+            "value": "656469746564"
+          }
+        },
+        {
+          "put": {
+            "key": "6f74686572",
+            "value": "78"
+          }
+        }
+      ]
+    }
+  ]
+}
