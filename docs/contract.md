@@ -36,7 +36,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | S5 | **Start and stop fast,** within the limits the manifest declares. |
 | S6 | **Any worker may vanish.** The service is correct if any worker stops at any instant. |
 | S7 | **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state. |
-| S8 | **Declared laws hold.** A function declared `read-only` or `idempotent` is so; a combiner declared associative, commutative or with an identity is so; a state type declared to merge has a merge that is associative, commutative and idempotent. |
+| S8 | **Declared laws hold.** A function declared `read-only` or `idempotent` is so; the effect key of a `once` function names its effect, so calls with the same key and arguments are one effect; a combiner declared associative, commutative or with an identity is so; a state type declared to merge has a merge that is associative, commutative and idempotent. |
 
 **Assumptions about the environment.**
 
@@ -53,10 +53,11 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 |---|---|
 | G1 | No interface lets the service name a node, an address, a number of workers per node or a moment to act. |
 | G2 | A worker runs only on an eligible node. |
-| G3 | A call not declared idempotent is never sent to a second worker. |
+| G3 | A call not declared idempotent is never sent to a second worker, unless its function names an effect key (G12). |
 | G4 | No call waits past its deadline: it returns a result or fails by then. |
 | G5 | Workers that share the same view of their group agree on which worker is responsible for each key, and a call with that key goes to it unless its caller sees it overloaded, then to the next in the same ranking. |
 | G6 | Declared state keeps the semantics of its kind: a `register` behaves as a single copy; copies of a `map` that received the same updates hold the same value; a `hold` has at most one holder per epoch, its epochs only grow, and a fenced sink takes a holder's effects in epoch order, never an older epoch after a newer one. |
+| G12 | A `once` function that names an effect key runs at most once for each key while the key's record is kept: until every call tree that used it is 1,024 calls behind on the worker where it began, or that worker has started again. Every other copy of the call, on any worker, answers with that run's outcome, or says that the run may or may not have taken effect; one with other arguments is refused. No call tree runs a key twice. |
 | G11 | The runtime library repeats, reorders, regroups or runs at once only operations whose declared laws allow it, so a result never depends on how many times, in what order, in what grouping or how concurrently the parts of an operation ran. G3 is the case of repetition. |
 
 **Guarantees: liveness.** These hold eventually, whenever E2–E4 hold.
@@ -70,7 +71,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 
 **Not guaranteed.**
 
-- Exactly-once execution: a call that failed by its deadline may or may not have taken effect. S2 makes retries safe.
+- Exactly-once execution: a call that failed by its deadline may or may not have taken effect. S2 makes retries safe, and an effect key makes the retries of a `once` call safe while its record is kept (G12).
 - Progress for quorum state on the side of a network split that holds less than a majority: those calls fail by their deadline.
 - Any response time while the links are unstable.
 - Failure detection without mistakes: a slow worker can be taken for a stopped one. S4 and S6 make this safe.

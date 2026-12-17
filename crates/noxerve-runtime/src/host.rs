@@ -34,9 +34,13 @@ use crate::spaces::wasi::{SpacesCtx, SpacesView};
 use crate::spaces::{Mode, Spaces, local::Local};
 
 use crate::callables::{Handle, Route};
+use crate::effects::EffectKey;
 use crate::mesh::{Answer, Mesh};
+use crate::pedigree::Pedigree;
 use crate::serve::Job;
 use crate::wire::{DROP_SESSION, Failure, FailureKind, Stored};
+use noxerve_replication::effect::RequestId;
+use std::collections::HashMap;
 
 pub use crate::callables::CallableRef;
 
@@ -263,6 +267,12 @@ pub(crate) struct WorkerState {
     kernel: Option<kernel::KernelState>,
     /// Who made the call the worker is running, as its credential says.
     caller: Option<Arc<crate::credentials::Caller>>,
+    /// The request id, root and mark of the call the worker is running:
+    /// the calls the component makes are its children.
+    pedigree: Option<Pedigree>,
+    /// How many times the component sent each of its calls while running
+    /// this one: a call sent again is its next attempt.
+    attempts: HashMap<RequestId, u32>,
 }
 
 impl WasiView for WorkerState {
@@ -402,11 +412,27 @@ fn arguments(value: Value) -> Result<Vec<Value>, WitError> {
 }
 
 impl WorkerState {
-    /// Sends a peer call once to `target`, a worker the runtime library
-    /// chose, with the deadline of every peer call.
+    /// The pedigree of a call of `function` with `args` that the component
+    /// makes: a child of the call it runs, or a new root; and the attempt
+    /// it is, counting the times the component sent the same call while
+    /// running this one.
+    pub(super) fn begin(
+        &mut self,
+        function: &str,
+        args: &[Value],
+    ) -> (Pedigree, Option<crate::pedigree::RootGuard>, u32) {
+        let (pedigree, root) = self.mesh.begin(self.pedigree, function, args);
+        let n = self.attempts.entry(pedigree.request).or_insert(0);
+        let attempt = *n;
+        *n += 1;
+        (pedigree, root, attempt)
+    }
+
+    /// Sends a peer call once to the worker `choose` picks for its
+    /// pedigree and attempt, with the deadline of every peer call.
     async fn call_chosen(
         &mut self,
-        target: Option<WorkerId>,
+        choose: impl FnOnce(&Mesh, &Pedigree, u32) -> Option<WorkerId>,
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
@@ -414,14 +440,15 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
-        let Some(target) = target else {
-            return Ok(Err(WitError::Invalid(format!(
-                "`{function}` has no other worker to run on; this worker calls its own functions directly"
-            ))));
-        };
         let args = match arguments(value) {
             Ok(args) => args,
             Err(e) => return Ok(Err(e)),
+        };
+        let (pedigree, _root, attempt) = self.begin(&function, &args);
+        let Some(target) = choose(&self.mesh, &pedigree, attempt) else {
+            return Ok(Err(WitError::Invalid(format!(
+                "`{function}` has no other worker to run on; this worker calls its own functions directly"
+            ))));
         };
         let deadline = std::time::Instant::now() + crate::mesh::CALL_DEADLINE;
         let answer = self
@@ -433,6 +460,7 @@ impl WorkerState {
                 handles,
                 crate::mesh::Origin {
                     caller: self.caller.clone(),
+                    pedigree: Some(pedigree),
                     ..Default::default()
                 },
                 deadline,
@@ -463,9 +491,17 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(Err(e)),
         };
+        let (pedigree, _root, _) = self.begin(&function, &args);
         let answer = self
             .mesh
-            .peer_call(target, &function, args, handles, self.caller.as_deref())
+            .peer_call(
+                target,
+                &function,
+                args,
+                handles,
+                self.caller.as_deref(),
+                pedigree,
+            )
             .await;
         self.answer(answer)
     }
@@ -475,8 +511,9 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let target = self.mesh.choose_any(false, &[]);
-        self.call_chosen(target, function, args).await
+        // Attempt n draws its two choices at the call's request id and n.
+        let choose = |mesh: &Mesh, p: &Pedigree, n: u32| mesh.choose_any(false, &[], &p.request, n);
+        self.call_chosen(choose, function, args).await
     }
 
     async fn call_key(
@@ -486,9 +523,11 @@ impl peer::Host for WorkerState {
         function: String,
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
-        let order = self.mesh.key_order(&key, false);
-        let target = (!order.is_empty()).then(|| order[attempt as usize % order.len()]);
-        self.call_chosen(target, function, args).await
+        let choose = |mesh: &Mesh, _: &Pedigree, _: u32| {
+            let order = mesh.key_order(&key, false);
+            (!order.is_empty()).then(|| order[attempt as usize % order.len()])
+        };
+        self.call_chosen(choose, function, args).await
     }
 
     async fn broadcast(
@@ -512,9 +551,10 @@ impl peer::Host for WorkerState {
             Ok(args) => args,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
+        let (pedigree, _root, _) = self.begin(&function, &args);
         let answers = self
             .mesh
-            .broadcast(&function, args, handles, self.caller.clone())
+            .broadcast(&function, args, handles, self.caller.clone(), pedigree)
             .await;
         let mut out = Vec::with_capacity(answers.len());
         for (w, answer) in answers {
@@ -696,6 +736,8 @@ impl Hosted {
                 .collect(),
             kernel: config.kernel.map(kernel::KernelState::new),
             caller: None,
+            pedigree: None,
+            attempts: HashMap::new(),
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -777,15 +819,21 @@ impl Hosted {
                 handles,
                 sessions,
                 caller,
+                pedigree,
                 reply,
                 ..
             } => {
-                self.store.data_mut().caller = caller;
+                let state = self.store.data_mut();
+                state.caller = caller;
+                state.pedigree = pedigree;
                 let answer = match self.call_with(&function, args, handles, sessions).await {
                     Ok(r) => Ok((r.value, r.callables)),
                     Err(e) => Err(e.failure()),
                 };
-                self.store.data_mut().caller = None;
+                let state = self.store.data_mut();
+                state.caller = None;
+                state.pedigree = None;
+                state.attempts.clear();
                 let _ = reply.send(answer);
             }
             Job::Invoke {
@@ -925,8 +973,10 @@ impl Hosted {
     /// manifest's `[laws]`, under both names a call may use: with the
     /// interface's short name (`greet.echo`) and with its full name
     /// (`example:hello/greet@0.1.0.echo`). A function without a law, which
-    /// a checked package cannot have, is `once`.
-    pub fn laws(&self) -> Vec<(String, Law)> {
+    /// a checked package cannot have, is `once`. With each, its effect key
+    /// if it names one: the position of the parameter, and the function's
+    /// full name.
+    pub(crate) fn keyed_laws(&self) -> Vec<(String, Law, Option<EffectKey>)> {
         let engine = self.store.engine();
         let mut out = Vec::new();
         for (name, export) in self.component.component_type().exports(engine) {
@@ -936,13 +986,18 @@ impl Hosted {
             if let ComponentItem::ComponentInstance(instance) = export.ty {
                 let short = short_name(name);
                 for (function, item) in instance.exports(engine) {
-                    if matches!(item.ty, ComponentItem::ComponentFunc(_)) {
-                        let law = self
-                            .manifest
-                            .law_of(Some(name), function)
-                            .map_or(Law::Once, |l| l.law);
-                        out.push((format!("{short}.{function}"), law));
-                        out.push((format!("{name}.{function}"), law));
+                    if let ComponentItem::ComponentFunc(f) = item.ty {
+                        let declared = self.manifest.law_of(Some(name), function);
+                        let law = declared.map_or(Law::Once, |l| l.law);
+                        let key = declared
+                            .and_then(|l| l.effect_key.as_deref())
+                            .and_then(|param| f.params().position(|(p, _)| p == param))
+                            .map(|param| EffectKey {
+                                param,
+                                function: format!("{name}.{function}"),
+                            });
+                        out.push((format!("{short}.{function}"), law, key.clone()));
+                        out.push((format!("{name}.{function}"), law, key));
                     }
                 }
             }
@@ -1548,7 +1603,14 @@ mod tests {
         }
 
         // The laws come from the manifest, under both names of a function.
-        let laws: std::collections::HashMap<String, Law> = w.laws().into_iter().collect();
+        let laws: std::collections::HashMap<String, Law> = w
+            .keyed_laws()
+            .into_iter()
+            .map(|(name, law, key)| {
+                assert_eq!(key, None, "{name} names no effect key");
+                (name, law)
+            })
+            .collect();
         assert_eq!(laws["greet.echo"], Law::ReadOnly);
         assert_eq!(laws["example:hello/greet@0.1.0.echo"], Law::ReadOnly);
         assert_eq!(laws["greet.greeter"], Law::Idempotent);

@@ -1,0 +1,873 @@
+{
+  "about": "Draws by pedigree (docs/protocol.md, section 6.10). keys: a group's placement seed (hex) and the draw key derived from it. draws: the seed, the pedigree (hex), the purpose label, the counter (decimal text, since it may pass 2^53), the draw as a 64-bit value in hex, and the index (value × n) >> 64 for n = 2 to 16. Pedigrees: a request id of 16 bytes; a worker's loop, u64be(worker id) || u64be(incarnation) of worker 0x0102030405060708 at incarnation 3, with the counter round × 65536 + n for round 9; a broadcast message, u64be(sender) || u64be(seq) of sender 42 and seq 7. two-choices: for attempt a of a call, the draws at counters 2a and 2a + 1 pick two members other than the caller's own (local), sorted by worker id; candidates are the two picked, and chosen-at-equal-cost the winner when every cost is equal, which is the caller's own worker if it is a candidate, else the first picked.",
+  "draws": [
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7,
+        7
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6c6162",
+      "value": "7cdd8c1a5b4a3dd6"
+    },
+    {
+      "counter": "1",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        3
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6c6162",
+      "value": "3ba9a2d54e365ae5"
+    },
+    {
+      "counter": "2",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        12,
+        13
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6c6162",
+      "value": "dd8b2e197628b6fb"
+    },
+    {
+      "counter": "5",
+      "index-2-to-16": [
+        1,
+        1,
+        2,
+        3,
+        3,
+        4,
+        5,
+        5,
+        6,
+        7,
+        7,
+        8,
+        9,
+        9,
+        10
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6c6162",
+      "value": "a9516bc05714f104"
+    },
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "retry-order",
+      "seed": "6c6162",
+      "value": "fc3311ee308c0c81"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "join-order",
+      "seed": "6c6162",
+      "value": "71e873586833ffe1"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "anti-entropy",
+      "seed": "6c6162",
+      "value": "13748f0a1a158a46"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        1,
+        1,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        6,
+        6,
+        7,
+        7,
+        8,
+        9,
+        9
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "sync-phase",
+      "seed": "6c6162",
+      "value": "9d640d77b2c2063f"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        5,
+        6,
+        6
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "probe-ring",
+      "seed": "6c6162",
+      "value": "6d177a03ca34f480"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "probe-insert",
+      "seed": "6c6162",
+      "value": "0d5809f0e11f7a37"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "probe-helpers",
+      "seed": "6c6162",
+      "value": "38b2db496c073932"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        11,
+        12,
+        13,
+        14
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "peers",
+      "seed": "6c6162",
+      "value": "ebb17d18354058db"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        3
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "fanout-digest",
+      "seed": "6c6162",
+      "value": "3d1dc552d845caf9"
+    },
+    {
+      "counter": "589825",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "peers",
+      "seed": "6c6162",
+      "value": "e1cac47639e13e07"
+    },
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7,
+        7
+      ],
+      "pedigree": "000000000000002a0000000000000007",
+      "purpose": "fanout-pull",
+      "seed": "6c6162",
+      "value": "7b7fb62e4fa711a1"
+    },
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        1,
+        2,
+        2,
+        3,
+        4,
+        4,
+        5,
+        6,
+        7,
+        7,
+        8,
+        9,
+        9,
+        10,
+        11
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "b5b3d44edab3cd51"
+    },
+    {
+      "counter": "1",
+      "index-2-to-16": [
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7,
+        7,
+        8
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "835103f559d686ae"
+    },
+    {
+      "counter": "2",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "0c3fcbf544201a8c"
+    },
+    {
+      "counter": "5",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        3,
+        4,
+        5,
+        6,
+        7,
+        7,
+        8,
+        9,
+        10,
+        10,
+        11,
+        12
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "two-choices",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "c8c078e9ca037fca"
+    },
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4,
+        5,
+        5
+      ],
+      "pedigree": "000102030405060708090a0b0c0d0e0f",
+      "purpose": "retry-order",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "5a422418fbdc229f"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        5,
+        6,
+        6,
+        7
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "join-order",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "74a9955b4088d863"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4,
+        5
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "anti-entropy",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "549dc42886fc5459"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7,
+        7
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "sync-phase",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "7a99961c83038d24"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        1,
+        2,
+        2,
+        3,
+        4,
+        5,
+        5,
+        6,
+        7,
+        8,
+        8,
+        9,
+        10,
+        11,
+        11
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "probe-ring",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "bee9558e01fa4cdd"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "probe-insert",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "7436fe97cf821ff4"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7,
+        7,
+        8
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "probe-helpers",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "83bb610051f56222"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        12,
+        13
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "peers",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "dcda86426468262d"
+    },
+    {
+      "counter": "589824",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        14
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "fanout-digest",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "ef44f3e09f697cd2"
+    },
+    {
+      "counter": "589825",
+      "index-2-to-16": [
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4,
+        5,
+        5
+      ],
+      "pedigree": "01020304050607080000000000000003",
+      "purpose": "peers",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "5ae38b57e1dfb750"
+    },
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "pedigree": "000000000000002a0000000000000007",
+      "purpose": "fanout-pull",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "f9aa75a8fe508878"
+    },
+    {
+      "counter": "18446744073709551615",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pedigree": "",
+      "purpose": "two-choices",
+      "seed": "",
+      "value": "07c44f713de715d4"
+    }
+  ],
+  "keys": [
+    {
+      "key": "3642da3861b8b6fc6cd49be4e4c076c7123d2ac0cbdec03e10d6d1e2899bc38a",
+      "seed": "6c6162"
+    },
+    {
+      "key": "c44dc20b8b8e8adee158e4a9b0335d7ee3f42ea1f98d55b563fbf3bae7f2fb22",
+      "seed": "6f72672e6578616d706c652e67726565746572"
+    },
+    {
+      "key": "25a766594164b298e00b22499a2df89eecad95e0dd4b816e6b35ec3492d4c0d5",
+      "seed": ""
+    }
+  ],
+  "two-choices": [
+    {
+      "attempt": 0,
+      "candidates": [
+        3,
+        7
+      ],
+      "chosen-at-equal-cost": 3,
+      "local": null,
+      "members": [
+        11,
+        3,
+        7,
+        19,
+        5
+      ],
+      "request": "6465666768696a6b6c6d6e6f70717273",
+      "seed": "6c6162"
+    },
+    {
+      "attempt": 1,
+      "candidates": [
+        19,
+        11
+      ],
+      "chosen-at-equal-cost": 19,
+      "local": null,
+      "members": [
+        11,
+        3,
+        7,
+        19,
+        5
+      ],
+      "request": "6465666768696a6b6c6d6e6f70717273",
+      "seed": "6c6162"
+    },
+    {
+      "attempt": 2,
+      "candidates": [
+        3,
+        19
+      ],
+      "chosen-at-equal-cost": 3,
+      "local": null,
+      "members": [
+        11,
+        3,
+        7,
+        19,
+        5
+      ],
+      "request": "6465666768696a6b6c6d6e6f70717273",
+      "seed": "6c6162"
+    },
+    {
+      "attempt": 0,
+      "candidates": [
+        3,
+        11
+      ],
+      "chosen-at-equal-cost": 7,
+      "local": 7,
+      "members": [
+        11,
+        3,
+        7,
+        19,
+        5
+      ],
+      "request": "6465666768696a6b6c6d6e6f70717273",
+      "seed": "6c6162"
+    },
+    {
+      "attempt": 1,
+      "candidates": [
+        19,
+        11
+      ],
+      "chosen-at-equal-cost": 7,
+      "local": 7,
+      "members": [
+        11,
+        3,
+        7,
+        19,
+        5
+      ],
+      "request": "6465666768696a6b6c6d6e6f70717273",
+      "seed": "6c6162"
+    },
+    {
+      "attempt": 2,
+      "candidates": [
+        3,
+        19
+      ],
+      "chosen-at-equal-cost": 7,
+      "local": 7,
+      "members": [
+        11,
+        3,
+        7,
+        19,
+        5
+      ],
+      "request": "6465666768696a6b6c6d6e6f70717273",
+      "seed": "6c6162"
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 //! with reads, writes and compare-and-sets, and checks every history for
 //! linearizability and every operation for completion.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_replication::register::{
     Config, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request,
@@ -48,7 +48,7 @@ fn linearizable(history: &[HistOp]) -> bool {
         .filter(|o| o.response.is_some() || !matches!(o.action, Action::Read(_)))
         .collect();
     assert!(ops.len() <= 128, "history too long for the checker");
-    let mut seen = HashSet::new();
+    let mut seen = BTreeSet::new();
     search(&ops, 0, None, &mut seen)
 }
 
@@ -56,7 +56,7 @@ fn search(
     ops: &[HistOp],
     done: u128,
     value: Option<u64>,
-    seen: &mut HashSet<(u128, Option<u64>)>,
+    seen: &mut BTreeSet<(u128, Option<u64>)>,
 ) -> bool {
     let open = |i: usize| done & (1 << i) == 0;
     if (0..ops.len()).all(|i| !open(i) || ops[i].response.is_none()) {

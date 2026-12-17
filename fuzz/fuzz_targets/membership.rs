@@ -7,6 +7,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use noxerve_membership::{Config, Membership, Meta, Outgoing, decode, encode};
+use noxerve_placement::draw::{DrawKey, NodeDraws};
 
 const IDS: [u64; 3] = [11, 22, 33];
 const STEPS: usize = 2_000;
@@ -82,8 +83,10 @@ fuzz_target!(|data: &[u8]| {
     let mut net = Net {
         members: IDS
             .iter()
-            .enumerate()
-            .map(|(i, &id)| Membership::new(id, addr(id), Meta::new(), Config::default(), i as u64))
+            .map(|&id| {
+                let draws = NodeDraws::new(DrawKey::derive(b"fuzz"), id, 1);
+                Membership::new(id, addr(id), Meta::new(), Config::default(), draws)
+            })
             .collect(),
         left: [false; 3],
         epochs: [0; 3],

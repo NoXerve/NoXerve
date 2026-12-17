@@ -421,9 +421,9 @@ fn is_digest(s: &str) -> bool {
 fn tempdir_in(parent: &Path) -> std::io::Result<PathBuf> {
     for _ in 0u32..100 {
         let dir = parent.join(format!(
-            ".install-{}-{:016x}",
+            ".install-{}-{}",
             std::process::id(),
-            crate::mesh::random_u64()
+            crate::serve::next_temp()
         ));
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),

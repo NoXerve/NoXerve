@@ -25,6 +25,11 @@
 //! choices over a peak-EWMA cost for a call without one. Each caller
 //! decides from the load it observes itself.
 //!
+//! The [`draw`] module makes every random choice a function of a group's
+//! seed and the position of the computation that draws it: a call's
+//! request id, or a worker's own round. A retried or replayed call draws
+//! the same numbers, whatever else ran at the same time.
+//!
 //! Placement assumes everyone agrees on the membership. That agreement is the
 //! [`View`]: an epoch number plus the member list. Producing views is the job
 //! of membership (gossip), not of this crate. There is no coordinator or
@@ -34,6 +39,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod balance;
+pub mod draw;
 pub mod fanout;
 
 /// Identifies a worker: derived from its peer ID, unique across a deployment.

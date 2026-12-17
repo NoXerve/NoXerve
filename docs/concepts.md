@@ -131,7 +131,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Per-node service.** A service with one worker on every node whose profile meets its needs, declared with `[workers] placement = "per-node"`, for what cannot be distributed: a GPU, a disk, a device ([architecture.md](architecture.md#distributed-protocol-local-edges)).
 
-**Load-aware routing.** How a caller picks the worker for one call from what it observes itself: the first in a key's ranking unless that one is overloaded (**bounded loads**), or the cheaper of two drawn at random when any worker will do (**two choices**) ([R5](foundations.md#r5-placement)).
+**Load-aware routing.** How a caller picks the worker for one call from what it observes itself: the first in a key's ranking unless that one is overloaded (**bounded loads**), or the cheaper of two drawn for the call when any worker will do (**two choices**) ([R5](foundations.md#r5-placement)).
 
 **Scaling** (planned). The runtime library keeps a service between `[workers] min` and `max`, starting and stopping workers by a computed choice over the view and load ([architecture.md](architecture.md#scaling-and-spawning-planned)).
 
@@ -168,6 +168,14 @@ The README names four properties. Each is a precise guarantee with conditions, n
 **Fence.** A sink's record of the largest epoch and the effect ids it has taken, by which it refuses a former holder's late effects and takes each effect once ([definition](foundations.md#10-holds-and-fences)).
 
 **Effect key.** The value that names one effect, such as an order id, so that the receiver takes it once and the call may be retried ([R8](foundations.md#r8-effect-keys)).
+
+**Effect record.** What the callee's runtime library keeps for one effect key: the arguments that claimed it, the call trees that used it, and the claim of the run or its outcome. Records are collected by counted calls, never by time ([R8](foundations.md#r8-effect-keys)).
+
+**Root and mark.** A root is a call that begins a call tree on a worker, numbered among that start's roots; the mark is the number of its oldest root still open. Every call carries its root and its root's mark, and a root below its mark is closed: no copy of its calls will be sent again ([R8](foundations.md#r8-effect-keys)).
+
+**Request id.** The id of one call, the same for every attempt and copy of it: a root's derives from the root, and a call made while another runs derives from its parent's id, its function and its arguments ([R5](foundations.md#r5-placement)).
+
+**Draw.** A random number as a function of the group's seed and the position of the computation that draws it (a call's request id, a worker's loop or a message), a purpose and a counter, so it never depends on what else was drawn first ([R5](foundations.md#r5-placement)).
 
 ## Calls
 

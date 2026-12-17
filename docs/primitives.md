@@ -21,7 +21,7 @@ Every service primitive and pattern is described the same way:
 
 | Group | Service primitives | Status |
 |---|---|---|
-| [Declaring laws](#declaring-laws) | function laws, combiner laws, ordered and unordered results | built: `[laws]` in the manifest, combiner laws with generated tests, compile-time refusals; effect keys and stream laws planned |
+| [Declaring laws](#declaring-laws) | function laws, combiner laws, ordered and unordered results | built: `[laws]` in the manifest, combiner laws with generated tests, compile-time refusals, effect keys; stream laws planned |
 | [Talking](#talking) | [call](#call), [stream](#stream), [event](#event) | calls to a named worker, by key, by load and to all built between processes, as four operations; one call with a target, streams and service events planned |
 | [Doing several things at once](#doing-several-things-at-once) | [task group](#task-group-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other worker built; task groups, gather and reduce planned |
 | [Keeping state](#keeping-state) | [state](#state) | keyed state as the kinds `map` (`merge`) and `register` (`linearizable`), and `blob`, run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
@@ -41,7 +41,7 @@ Every operation a service writes states the laws it obeys. Each law lets the run
 | `idempotent` | running it twice has the same effect as running it once | retry it, and send a second copy when the first is slow |
 | `once` | it must not run twice | run it at most once; with an effect key, retry it |
 
-A `once` function may name one of its parameters as its **effect key**. The runtime library on the callee's side then takes each key once ([R8](foundations.md#r8-effect-keys)), so callers may retry it.
+A `once` function may name one of its parameters as its **effect key**. The runtime library on the callee's side then takes each key once ([R8](foundations.md#r8-effect-keys)), so callers may retry it: the first copy to claim the key runs the function, and every other copy, on any worker, answers with that run's outcome, while the key's record is kept (guarantee G12). Records are collected by counted calls, never by time: a record stays until every call tree that used it is 1,024 calls behind on the worker where it began.
 
 - **No default.** `cargo noxerve pack` will refuse an exported function without a law, a law for a function the WIT does not have, and a version whose laws are weaker than its predecessor's (`idempotent` to `once`), which rule S7 forbids.
 - **The callee's law decides.** The runtime library repeats a call only if the law of the function being called allows it, whatever the caller asks. Today the caller marks a call `idempotent` in its frame ([protocol.md, section 9.3](protocol.md#93-calls-and-their-routing)).
@@ -69,7 +69,8 @@ Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; cases
 [laws]
 "example:notes/notes@0.1.0#get" = "read-only"
 "example:notes/notes@0.1.0#put" = "idempotent"
-"example:pay/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }   # effect keys taken once: planned
+"example:pay/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }
+"example:pay/billing@1.0.0#refund" = "once"
 ```
 
 and the Rust SDK turns each law into the type of the function's handle:
@@ -77,7 +78,8 @@ and the Rust SDK turns each law into the type of the function's handle:
 ```rust
 GET.call_key(&key, args).within(ms(50)).hedge_after(ms(20)).send()?;  // read-only
 PUT.call_any(args).within(ms(200)).retry(3).send()?;                    // idempotent
-CHARGE.call_key(&order_id, order).within(s(2)).send()?;               // once: no .retry()
+CHARGE.call_key(&order_id, order).within(s(2)).retry(3).send()?;      // once, with an effect key
+REFUND.call_key(&order_id, order).within(s(2)).send()?;               // once: no .retry()
 let total: Sum<u64> = COUNT.broadcast(args).within(ms(300)).send().at_least(2)?.map(..).reduce();
 
 #[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = means)]
@@ -102,7 +104,7 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
   |---|---|
   | `worker(w)` | the worker `w`, which [select](#select) returned |
   | `key(k)` | the first worker that placement ranks for `k`, or the next in rank while that one is overloaded as the caller sees it (bounded loads) |
-  | `any` | the cheaper of two workers drawn at random, by calls in flight and latency (two choices) |
+  | `any` | the cheaper of two workers drawn for the call and its attempt, by calls in flight and latency (two choices) |
   | `all` | every worker of the group, as a [gather](#gather) |
 
 - **Today:** one call with a target is planned; the runtime library offers the four targets as four operations: `Worker::call(worker, ...)`, `Worker::call_key(key, ...)`, `Worker::call_any(...)` and `Worker::broadcast(...)`, and `peer.call`, `peer.call-key`, `peer.call-any` and `peer.broadcast` in `noxerve:platform/peer` for a hosted component, which the SDK offers as `F.call(worker, args)`, `F.call_key(key, args)`, `F.call_any(args)` and `F.broadcast(args)`. A client's call goes to the worker it is linked to, and a call with a key is forwarded once to the worker placement ranks first. Calls are typed by WIT and carry [NoxDataType](datatype.md) values, so callables and sessions travel as arguments and results. Every call has a deadline, and the time left travels with each hop. A call to a `read-only` or `idempotent` function is retried on another worker; a `once` call goes to one worker. Many calls share one connection. See [architecture.md](architecture.md#how-a-call-travels).
@@ -266,7 +268,7 @@ Patterns are compositions of the service primitives above. They add no mechanism
 
 - **Use it when:** work arrives faster than one worker can handle, and any worker can do any piece of it.
 - **Limits:** pieces of work must be independent, or share it through [state](#state).
-- **Composed of:** [workers](#workers-planned), [select](#select) and [calls](#call): each piece of work goes to the worker responsible for its key, or, when any worker will do, to the less loaded of two drawn at random (`F.call_any`), so there is no dispatcher; each caller balances its own calls, and the pool grows and shrinks with its workers.
+- **Composed of:** [workers](#workers-planned), [select](#select) and [calls](#call): each piece of work goes to the worker responsible for its key, or, when any worker will do, to the less loaded of two drawn for the call (`F.call_any`), so there is no dispatcher; each caller balances its own calls, and the pool grows and shrinks with its workers.
 - **Terms:** *pool size*, *two choices*, *bounded loads*.
 
 ### Room

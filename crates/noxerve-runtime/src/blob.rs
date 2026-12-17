@@ -1529,9 +1529,10 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
-        ".{}.{:016x}.tmp",
+        ".{}.{}-{}.tmp",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("item"),
-        crate::mesh::random_u64()
+        std::process::id(),
+        crate::serve::next_temp()
     ));
     let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;

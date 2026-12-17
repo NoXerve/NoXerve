@@ -9,6 +9,9 @@
 //! - [`blob`]: coordination-free. Large immutable objects addressed by
 //!   their BLAKE3 hash, cut into chunks that replicas pull from each other.
 //! - [`register`]: leaderless quorum. A multi-writer atomic register (ABD).
+//! - [`effect`]: leaderless quorum. The records by which a callee takes
+//!   each effect key of a `once` function once: compare-and-sets on a
+//!   register, collected by its callers' marks.
 //! - [`epoch`]: leaderless quorum. A monotone counter whose increments are
 //!   unique and ordered in real time: the epochs that fence registers.
 //! - [`hold`]: leaderless quorum. A hold held by a majority of voters,
@@ -25,8 +28,10 @@
 //! an older epoch, and a [`Quorum`] checks that quorum sizes overlap.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod blob;
+pub mod effect;
 pub mod epoch;
 pub mod hold;
 pub mod ladder;

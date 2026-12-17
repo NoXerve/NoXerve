@@ -43,7 +43,7 @@ async fn client(worker: Worker, history: Arc<History>, id: i64, ops: i64) {
                 Err(_) => history.record(key, Op::Read(None), call, false),
             },
             1 => {
-                let ok = kv.put(key, value).await.is_ok();
+                let ok = kv.put(key, value, &format!("c{id}-{n}")).await.is_ok();
                 history.record(key, Op::Write(value), call, ok);
             }
             _ => {
@@ -241,7 +241,10 @@ async fn a_replica_restarted_without_data_does_not_bring_back_an_old_value() {
     let history = Arc::new(History::new());
     let write = |w: Worker, v: i64, h: Arc<History>| async move {
         let call = h.now();
-        let ok = kv::Client { worker: &w }.put("k", v).await.is_ok();
+        let ok = kv::Client { worker: &w }
+            .put("k", v, &format!("w{v}"))
+            .await
+            .is_ok();
         h.record("k", Op::Write(v), call, ok);
     };
     write(c.worker(0).clone(), 1, history.clone()).await;
@@ -264,4 +267,42 @@ async fn a_replica_restarted_without_data_does_not_bring_back_an_old_value() {
     history.record("k", Op::Read(read), call, true);
     c.net.slow(1, None);
     history.check().unwrap();
+}
+
+/// A write's id is taken once across workers, crashes and retries: a copy
+/// of an earlier write that arrives after a later write, on another
+/// worker, answers with the earlier write's outcome instead of running
+/// again, so it does not bring the earlier value back; and so does a copy
+/// sent after the worker that ran the write crashed and restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_id_is_taken_once_across_workers_and_restarts() {
+    let mut c = Cluster::start(SERVICE, 3, true, |b, _| kv::declare(b)).await;
+    let put = |c: &Cluster, i: usize, v: i64, write: &'static str| {
+        let w = c.worker(i).clone();
+        async move {
+            kv::Client { worker: &w }
+                .put("k", v, write)
+                .await
+                .unwrap_or_else(|f| panic!("{write} through {i}: {f}"));
+        }
+    };
+    let read = |c: &Cluster, i: usize| {
+        let w = c.worker(i).clone();
+        async move { kv::Client { worker: &w }.get("k").await.unwrap() }
+    };
+    put(&c, 0, 1, "write-1").await;
+    put(&c, 1, 2, "write-2").await;
+    // A copy of write 1, through another worker: answered, not run.
+    put(&c, 2, 1, "write-1").await;
+    assert_eq!(read(&c, 0).await, Some(2));
+    // The worker that wrote first crashes and comes back; another copy of
+    // write 1 still does not run.
+    c.crash(0).await;
+    c.restart(0, true).await;
+    c.until_views(&[0, 1, 2]).await;
+    put(&c, 1, 1, "write-1").await;
+    assert_eq!(read(&c, 2).await, Some(2));
+    // A new write id is a new write.
+    put(&c, 0, 3, "write-3").await;
+    assert_eq!(read(&c, 1).await, Some(3));
 }

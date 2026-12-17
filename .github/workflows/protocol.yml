@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, epoch model, register model, calls, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,6 +58,13 @@ jobs:
           NOXERVE_MODEL_FAULTS: "2"
           NOXERVE_MODEL_STATES: "60000000"
         run: cargo test --release --locked -p noxerve-check --test register_model -- --nocapture --test-threads 1
+      - name: Calls bus, 20,000 seeds
+        if: ${{ matrix.check == 'calls' }}
+        run: |
+          start=$(( $(date -u +%s) / 86400 * 1000000 ))
+          echo "seeds $start..$(( start + 20000 ))"
+          NOXERVE_SIM_SEEDS="$start..$(( start + 20000 ))" \
+            cargo test --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
       - name: Simulation bus, 50,000 seeds
         if: ${{ startsWith(matrix.check, 'seeds') }}
         # Seeds of this night and shard: day number × 10⁶ + shard × 50,000.

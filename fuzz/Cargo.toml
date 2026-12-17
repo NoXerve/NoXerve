@@ -27,6 +27,7 @@ noxerve-datatype = { path = "../crates/noxerve-datatype" }
 noxerve-membership = { path = "../crates/noxerve-membership" }
 noxerve-net = { path = "../crates/noxerve-net", features = ["fuzzing"] }
 noxerve-pkg = { path = "../crates/noxerve-pkg" }
+noxerve-placement = { path = "../crates/noxerve-placement" }
 noxerve-runtime = { path = "../crates/noxerve-runtime" }
 tokio = { version = "1", features = ["rt", "io-util", "macros"] }
 
