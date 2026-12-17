@@ -192,7 +192,9 @@ pub(crate) async fn run(
             Ok(r) => r,
             Err(f) if f.is_retryable() => {
                 last = f;
-                mesh.ticks(WAIT_TICKS).await;
+                if !mesh.ticks(WAIT_TICKS).await {
+                    break;
+                }
                 continue;
             }
             Err(f) => return Err(f),
@@ -226,7 +228,9 @@ pub(crate) async fn run(
                 Ok(false) => {}
                 Err(f) => {
                     last = f;
-                    mesh.ticks(WAIT_TICKS).await;
+                    if !mesh.ticks(WAIT_TICKS).await {
+                        break;
+                    }
                 }
             },
             Step::Adopt(next) => {
@@ -245,7 +249,7 @@ pub(crate) async fn run(
                 let woken = mesh.effects.done.notified();
                 tokio::select! {
                     () = woken => {}
-                    () = mesh.ticks(WAIT_TICKS) => {}
+                    on = mesh.ticks(WAIT_TICKS) => if !on { break },
                 }
             }
         }
@@ -293,7 +297,9 @@ async fn record(
 ) -> bool {
     while until.is_none_or(|d| Instant::now() < d) {
         let Ok((found, slot)) = read(mesh, slot_key).await else {
-            mesh.ticks(WAIT_TICKS).await;
+            if !mesh.ticks(WAIT_TICKS).await {
+                break;
+            }
             continue;
         };
         let base = effect::collect(&slot, &mesh.roots.known(), effect::RETAIN);
@@ -304,7 +310,11 @@ async fn record(
         match write(mesh, slot_key, found, &next).await {
             Ok(true) => return true,
             Ok(false) => {}
-            Err(_) => mesh.ticks(WAIT_TICKS).await,
+            Err(_) => {
+                if !mesh.ticks(WAIT_TICKS).await {
+                    break;
+                }
+            }
         }
     }
     false
