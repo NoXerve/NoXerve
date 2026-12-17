@@ -8,6 +8,7 @@ Test vectors for [the NoXerve protocol, version 0 (draft)](../../docs/protocol.m
 | [`datatype.json`](datatype.json) | section 5 | NoxDataType payloads: every kind, nested and repeated callables, map key order, float widths; decoding of non-canonical and invalid inputs; dangling callable indices |
 | [`placement.json`](placement.json) | section 6 | salt derivation, scores, the fixed-point `-log2` and weighted scores, `place` and `place_on` results for fixed views, weights and needs, needs checks, `prefer_site` |
 | [`draw.json`](draw.json) | sections 6.9 and 6.10 | draw keys from placement seeds; draws at a call's request id, a worker's loop and a broadcast message, with every label, as values and as indices for `n` from 2 to 16; the two-choices candidates of several attempts of one call |
+| [`select.json`](select.json) | sections 6.11 and 6.12 | the hierarchy of a declared and of a measured cost table (a pair given twice, a missing pair, an unlisted node): distances, balls with their heights, and `cover(k)`; selections by `N(n)`, exact shares and sampled shares, at the root, around a node at a radius or at `cover(k)`, and at a key's home, in the global and the local order; sampled decisions with `h`, `h_p` and `L(h_p)`; the sizes of exact shares |
 | [`fencing.json`](fencing.json) | section 7 | tag order, stamped writes on a replica, freshest reads, quorum validity and majority sizes |
 | [`register.json`](register.json) | section 9.5 | a register replica's answers to queries, prepares and stores: promises, rejections, fencing; tags carry the writer's incarnation |
 | [`epoch.json`](epoch.json) | section 7.8 | epoch order; an epoch counter replica's answers to queries, prepares and stores, the recoveries it records and names in its replies, and a replica without its state answering `recovering` |
@@ -29,6 +30,7 @@ The vectors are generated from the reference implementation by ignored tests, an
 | `datatype.json` | `crates/noxerve-datatype/tests/vectors.rs` |
 | `placement.json` | `crates/noxerve-placement/tests/vectors.rs` |
 | `draw.json` | `crates/noxerve-placement/tests/draw_vectors.rs` |
+| `select.json` | `crates/noxerve-placement/tests/select_vectors.rs` |
 | `fencing.json` | `crates/noxerve-replication/tests/fencing_vectors.rs` |
 | `effects.json` | `crates/noxerve-replication/tests/effect_vectors.rs` |
 | `register.json` | `crates/noxerve-replication/tests/register_vectors.rs` |
@@ -52,9 +54,10 @@ The checks go further than comparing outputs:
 
 - `net.json`: the tests play one side of a Unix-socket link, of a QUIC link and of a relayed link's session by hand, with the bytes from the file, against the crate's driver on the other side.
 - `placement.json`: the test file contains a second implementation of section 6, written from the specification. It computes the scores in the file, and both it and the crate must produce every ranking.
+- `select.json`: the test file contains a second implementation of sections 6.11 and 6.12, written from the specification. It computes the ultrametric by its definition, as a minimax closure over every path rather than a spanning tree, and both it and the crate must give every distance, ball, cover and selection.
 
 ## Notes
 
 - The package digest in `pkg.json` is the hash of the tar stream, not of the compressed file, so an implementation with another Zstandard encoder matches it too.
 - `datatype.json` decode cases record what the reference decoder does with non-canonical input. Senders must produce the canonical `encode` bytes; matching the lenient decode cases is optional (specification, section 5.4).
-- Large values in JSON: worker and node identifiers in `placement.json` stay below 2^53, and 128-bit weighted scores and 64-bit `h` values are hex strings, so that every JSON parser reads them exactly. `fencing.json` uses the full 64-bit range for stamps (up to 18446744073709551615); read it with a parser that keeps 64-bit integers.
+- Large values in JSON: worker and node identifiers in `placement.json` and `select.json` stay below 2^53, an infinite cost in `select.json` is the text `"infinite"`, and 128-bit weighted scores and 64-bit `h` values are hex strings, so that every JSON parser reads them exactly. `fencing.json` uses the full 64-bit range for stamps (up to 18446744073709551615); read it with a parser that keeps 64-bit integers.
