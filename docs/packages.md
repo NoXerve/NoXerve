@@ -83,8 +83,9 @@ Unknown keys are rejected, so typos fail loudly.
 | `read-only` | changes nothing (implies `idempotent`) | retried, hedged, run concurrently |
 | `idempotent` | running it twice has the effect of running it once | retried and hedged |
 | `once` | must not run twice for one call | sent once, to one worker |
+| `once` with an `effect-key` | must not run twice for one value of the key | retried and hedged: the callee runs it once per key |
 
-An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `once` function names an `effect-key`, which must be one of its parameters: the value that names the call's effect, such as an order id (taking each key once is planned).
+An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `once` function names an `effect-key`, which must be one of its parameters: the value that names the call's effect, such as an order id. The callee's runtime library takes each key once, so callers may retry such a function ([sdk.md](sdk.md#declaring-laws)).
 
 There is no default: a function without a law is refused, as are unknown laws and laws for functions the component does not export. The runtime library that hosts the service reads the laws from the package and retries or hedges a call only when the function's law allows it; nothing the caller sends overrides that. [sdk.md](sdk.md#declaring-laws) explains how a Rust service declares and uses them, and why they live here rather than in a file beside the WIT: the package carries the manifest, not the WIT sources, so the laws travel with the code they describe and are checked against the component in one place.
 
