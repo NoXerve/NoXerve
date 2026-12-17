@@ -18,12 +18,13 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use noxerve_datatype::Value;
+use noxerve_placement::WorkerId;
 use noxerve_replication::effect::{self, Claim, KeyHash, Slot, Step};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -31,14 +32,16 @@ use tokio::sync::Notify;
 use crate::driver::Deadline;
 use crate::mesh::{Answer, Mesh};
 use crate::pedigree::Pedigree;
-use crate::wire::{self, Failure, FailureKind, Stored};
+use crate::wire::{self, EffectClaim, EffectDone, EffectWait, Failure, FailureKind, Frame, Stored};
 
 /// The register that holds the service's effect records. Its name cannot
 /// be declared: a declared state name has no `:`.
 pub(crate) const EFFECTS: &str = "noxerve:effects";
 
-/// The ticks of the worker's pacer after which an attempt that waits for
-/// another's outcome reads the slot again: a pace, which decides nothing.
+/// The ticks of the worker's pacer after which an attempt reads or writes
+/// the slot again when the register failed to: a pace, which decides
+/// nothing. An attempt that waits for another's outcome takes no ticks: an
+/// event wakes it.
 const WAIT_TICKS: u64 = 2;
 
 /// An effect key of a function: which parameter it is, and the function's
@@ -51,13 +54,22 @@ pub(crate) struct EffectKey {
     pub function: String,
 }
 
+/// A worker that waits for a run of this start, and the key it waits on.
+type Waiter = (WorkerId, Vec<u8>);
+
 /// What this worker keeps for its effect records.
 #[derive(Default)]
 pub(crate) struct Effects {
     /// The slots this worker wrote, to collect on its rounds.
     touched: Mutex<BTreeSet<Vec<u8>>>,
-    /// Woken when an attempt on this worker recorded an outcome.
-    done: Notify,
+    /// Woken when an attempt this worker's attempts may wait for ended:
+    /// one of its own, or one of another worker, which says so with an
+    /// `effect-done`; and when the view changes, since a claim's start may
+    /// be over.
+    pub(crate) done: Notify,
+    /// The workers that wait for a run of this start, by run: each gets an
+    /// `effect-done` once the run ends.
+    waiting: Mutex<BTreeMap<u64, Vec<Waiter>>>,
     /// A sweep is under way.
     sweeping: AtomicBool,
 }
@@ -162,9 +174,58 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.mesh.roots.ran(self.claim);
+        // Under the lock of the waiting workers, so that a wait that comes
+        // now either finds the run running and is told below, or finds it
+        // ended and is told at once.
+        let waiting = {
+            let mut waiting = self.mesh.effects.waiting.lock().expect("waiting lock");
+            self.mesh.roots.ran(self.claim);
+            waiting.remove(&self.claim.run).unwrap_or_default()
+        };
+        for (to, key) in waiting {
+            self.mesh.send_frame(
+                to,
+                Frame::EffectDone(EffectDone {
+                    key,
+                    claim: wire_claim(self.claim),
+                }),
+            );
+        }
         self.mesh.effects.done.notify_waiters();
     }
+}
+
+fn wire_claim(c: Claim) -> EffectClaim {
+    EffectClaim {
+        worker: c.worker,
+        incarnation: c.incarnation,
+        run: c.run,
+    }
+}
+
+/// Worker `from` waits for the attempt that runs under a claim of this
+/// worker: it gets an `effect-done` once no attempt runs under the claim
+/// here, at once if none does.
+pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
+    let claim = Claim {
+        worker: wait.claim.worker,
+        incarnation: wait.claim.incarnation,
+        run: wait.claim.run,
+    };
+    {
+        let mut waiting = mesh.effects.waiting.lock().expect("waiting lock");
+        if mesh.roots.runs(claim) {
+            waiting.entry(claim.run).or_default().push((from, wait.key));
+            return;
+        }
+    }
+    mesh.send_frame(
+        from,
+        Frame::EffectDone(EffectDone {
+            key: wait.key,
+            claim: wait.claim,
+        }),
+    );
 }
 
 /// Runs a call of `function`, whose effect key has the value `key`, with
@@ -247,11 +308,24 @@ pub(crate) async fn run(
                     last = f;
                 }
             }
-            Step::Wait(_) => {
+            Step::Wait(claim) => {
+                // Woken when the claim's run ends, or when the view
+                // changes: the claim's start may be over.
                 let woken = mesh.effects.done.notified();
+                tokio::pin!(woken);
+                woken.as_mut().enable();
+                if !mesh.roots.mine(claim) {
+                    mesh.send_frame(
+                        claim.worker,
+                        Frame::EffectWait(EffectWait {
+                            key: hash.to_vec(),
+                            claim: wire_claim(claim),
+                        }),
+                    );
+                }
                 tokio::select! {
                     () = woken => {}
-                    on = mesh.ticks(WAIT_TICKS) => if !on { break },
+                    () = mesh.driver.until(deadline) => {}
                 }
             }
         }

@@ -193,6 +193,18 @@ impl Roots {
         }
     }
 
+    /// Whether `claim` is a claim of this start.
+    pub(crate) fn mine(&self, claim: Claim) -> bool {
+        claim.worker == self.me && claim.incarnation == self.incarnation
+    }
+
+    /// Whether `claim` is a run of this start that still runs.
+    pub(crate) fn runs(&self, claim: Claim) -> bool {
+        claim.worker == self.me
+            && claim.incarnation == self.incarnation
+            && self.lock().running.contains(&claim.run)
+    }
+
     /// The run of `claim` ended.
     pub(crate) fn ran(&self, claim: Claim) {
         self.lock().running.remove(&claim.run);

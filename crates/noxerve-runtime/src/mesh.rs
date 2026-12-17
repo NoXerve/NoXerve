@@ -913,6 +913,11 @@ impl Mesh {
         link.shut();
         link.held.close();
         self.relay_closed(link.id);
+        // A wait for an effect record sent over the link may be lost: the
+        // attempts that wait read their record again, and ask again.
+        if link.is_member() {
+            self.effects.done.notify_waiters();
+        }
         for lending in self.lending.values() {
             lending.closed(self, link.id);
         }
@@ -1004,8 +1009,12 @@ impl Mesh {
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
                     }
+                    // A claim's start may be over: the attempts that wait
+                    // read their record again.
+                    self.effects.done.notify_waiters();
                 }
                 view::Output::Gone(id) => {
+                    self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
                         tokio::spawn(async move { link.conn.close().await });
@@ -1305,6 +1314,16 @@ impl Mesh {
             Frame::State(StateFrame { name, message }) => {
                 if link.is_member() {
                     self.state.receive(self, link, name, message);
+                }
+            }
+            Frame::EffectWait(wait) => {
+                if link.is_member() {
+                    effects::wait_for(self, link.worker, wait);
+                }
+            }
+            Frame::EffectDone(_) => {
+                if link.is_member() {
+                    self.effects.done.notify_waiters();
                 }
             }
             Frame::Hold(HoldFrame { name, key, message }) => {
@@ -2030,6 +2049,16 @@ impl Mesh {
         tokio::spawn(async move {
             if let Ok(link) = mesh.member_link(to).await {
                 let _ = link.post(&Frame::State(frame));
+            }
+        });
+    }
+
+    /// Sends `frame` to worker `to` of this service, if a link takes it.
+    pub(crate) fn send_frame(self: &Arc<Self>, to: WorkerId, frame: Frame) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            if let Ok(link) = mesh.member_link(to).await {
+                let _ = link.post(&frame);
             }
         });
     }
