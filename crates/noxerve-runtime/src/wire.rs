@@ -516,6 +516,9 @@ pub struct KeyPin {
     pub key: Vec<u8>,
     /// The set, sorted.
     pub set: Vec<WorkerId>,
+    /// Whether a growth reached the set (protocol.md, section 9.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grown: bool,
 }
 
 /// An epoch: its number, the worker that made it and that worker's

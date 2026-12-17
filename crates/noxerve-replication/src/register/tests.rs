@@ -1067,6 +1067,29 @@ fn joiners_that_await_an_install_answer_no_read() {
         assert_eq!(ws[&j].set(), five);
         assert_eq!(ws[&j].durable().value, Some(7));
     }
+    // The sealed replica and the installed ones know a growth reached the
+    // set, which a worker catching up learns from them.
+    for j in 1..=4 {
+        assert!(ws[&j].durable().grown, "{j}");
+    }
+}
+
+/// A key's first set is not grown: the replicas an operation's requests
+/// pin do not mark it, so a worker catching up that it names is pinned to
+/// it and awaits no install.
+#[test]
+fn a_first_set_is_not_grown() {
+    let mut ws = Workers::new();
+    for w in 1..=3 {
+        ws.insert(w, RegisterReplica::new(1));
+    }
+    let (mut w, out) = Operation::write((10, 1), Config::majority([1, 2, 3]).unwrap(), 1, 1, 7);
+    deliver(&mut w, &mut ws, out, &[1, 2]);
+    assert!(matches!(w.outcome(), Some(Outcome::Written { .. })));
+    for w in [1, 2] {
+        assert_eq!(ws[&w].set(), [1, 2, 3]);
+        assert!(!ws[&w].durable().grown);
+    }
 }
 
 /// A growth that reached a write quorum of the old set with its seal but

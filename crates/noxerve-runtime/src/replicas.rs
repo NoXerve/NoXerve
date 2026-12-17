@@ -243,6 +243,9 @@ struct DurableRegister {
     /// install.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     awaiting: bool,
+    /// A growth reached the replica's set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    grown: bool,
 }
 
 /// A register replica's record of a growth it sealed, on disk.
@@ -387,6 +390,7 @@ impl Replicas {
                         lineage: s.lineage.into_iter().map(tag_from_wire).collect(),
                     }),
                     awaiting: d.awaiting,
+                    grown: d.grown,
                 };
                 registers.insert(
                     (name.clone(), key),
@@ -471,7 +475,7 @@ impl Replicas {
             id,
             from,
             object: Object::Hold(name.to_string()),
-            pins: vec![(Vec::new(), voters)],
+            pins: vec![(Vec::new(), pins::PinnedSet::first(voters))],
             complete: true,
         });
     }
@@ -539,9 +543,14 @@ impl Replicas {
     /// * if it holds this worker, and this worker lost its state, the
     ///   replica recovers, as before the loss it may have counted in a
     ///   quorum;
-    /// * if it holds this worker otherwise, a growth added this worker
-    ///   while it caught up, and its install did not arrive: the replica
-    ///   awaits it;
+    /// * if it holds this worker otherwise, and a growth reached it, the
+    ///   growth added this worker while it caught up, and its install did
+    ///   not arrive: the replica awaits it;
+    /// * if it holds this worker otherwise, and no growth reached it, it is
+    ///   the key's first set, placed with this worker in the universe while
+    ///   this worker answered nothing: every quorum of it so far was formed
+    ///   without this worker, and the replica is pinned to it and holds
+    ///   nothing, as a replica that missed every request;
     /// * if not, the replica is pinned to that set and holds nothing: it
     ///   names the set to an operation that places the key elsewhere.
     ///
@@ -566,11 +575,11 @@ impl Replicas {
     /// [`Replicas::catch_up`] says, and each hold's voter set. Returns
     /// whether all of it is stored; if not, the worker stays one that has
     /// not caught up, and a later start catches up again.
-    async fn take_listed(mesh: &Arc<Mesh>, listed: BTreeMap<RegisterKey, Vec<WorkerId>>) -> bool {
+    async fn take_listed(mesh: &Arc<Mesh>, listed: BTreeMap<RegisterKey, pins::PinnedSet>) -> bool {
         let this = &mesh.state;
         let amnesic = this.is_amnesic();
         for (k, widest) in &listed {
-            this.learn(mesh, widest);
+            this.learn(mesh, &widest.set);
             let turn = this.turn(k);
             let _turn = turn.lock().await;
             let held = this
@@ -591,10 +600,11 @@ impl Replicas {
                     EpochReplica::new(this.incarnation)
                 }
             });
-            let register = if !widest.contains(&this.me) {
+            let register = if !widest.set.contains(&this.me) || (!amnesic && !widest.grown) {
                 RegisterReplica::from_durable(
                     RegisterDurable {
-                        set: widest.clone(),
+                        set: widest.set.clone(),
+                        grown: widest.grown,
                         ..RegisterDurable::default()
                     },
                     this.incarnation,
@@ -1819,6 +1829,7 @@ impl Replicas {
                     .map(|((_, key), r)| wire::KeyPin {
                         key: key.clone(),
                         set: r.register.set().to_vec(),
+                        grown: r.register.durable().grown,
                     })
                     .collect();
                 // A worker that lost its state may have held pins it cannot
@@ -1834,7 +1845,18 @@ impl Replicas {
                     id,
                     from: link.worker,
                     object: Object::Register(name),
-                    pins: pins.into_iter().map(|p| (p.key, p.set)).collect(),
+                    pins: pins
+                        .into_iter()
+                        .map(|p| {
+                            (
+                                p.key,
+                                pins::PinnedSet {
+                                    set: p.set,
+                                    grown: p.grown,
+                                },
+                            )
+                        })
+                        .collect(),
                     complete,
                 });
             }
@@ -2288,6 +2310,7 @@ fn durable_of(r: &KeyReplicas) -> DurableRegister {
             lineage: s.lineage.iter().copied().map(tag_to_wire).collect(),
         }),
         awaiting: d.awaiting,
+        grown: d.grown,
         counter: DurableCounter {
             epoch: epoch_to_wire(counter.epoch),
             accepted: epoch_to_wire(counter.accepted),

@@ -433,7 +433,7 @@ impl Bus {
                             id,
                             from,
                             object: Object::Hold(HOLD.into()),
-                            pins: vec![(Vec::new(), set)],
+                            pins: vec![(Vec::new(), pins::PinnedSet::first(set))],
                             complete: true,
                         }),
                     );

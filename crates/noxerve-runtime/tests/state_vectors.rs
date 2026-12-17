@@ -521,10 +521,12 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         wire::KeyPin {
                             key: b"k".to_vec(),
                             set: vec![10],
+                            grown: false,
                         },
                         wire::KeyPin {
                             key: b"n".to_vec(),
                             set: vec![10, 20, 30],
+                            grown: true,
                         },
                     ],
                     complete: true,

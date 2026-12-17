@@ -88,8 +88,9 @@ pub(crate) enum Input {
         from: WorkerId,
         /// What about.
         object: Object,
-        /// The pins.
-        pins: Vec<(Vec<u8>, Vec<WorkerId>)>,
+        /// The pins: per key, the set and whether a growth reached it. A
+        /// hold's answer names one set, under an empty key.
+        pins: Vec<(Vec<u8>, PinnedSet)>,
         /// Whether the list is complete: false from a worker that lost its
         /// state and has not caught up.
         complete: bool,
@@ -113,13 +114,30 @@ pub(crate) enum Output {
         object: Object,
     },
     /// Every worker answered: for each register key listed, the widest set
-    /// named, its newest. Store each key's replica, and each hold's voter
-    /// set ([`Pins::named`]), then give [`Input::Stored`].
-    Learned(BTreeMap<Key, Vec<WorkerId>>),
+    /// named, its newest, and whether a growth reached it. Store each key's
+    /// replica, and each hold's voter set ([`Pins::named`]), then give
+    /// [`Input::Stored`].
+    Learned(BTreeMap<Key, PinnedSet>),
     /// The worker is settled: a first set may be chosen now.
     Settled,
     /// The universe grew after the worker settled.
     Grown,
+}
+
+/// A set a worker named in a listing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PinnedSet {
+    /// The set, sorted.
+    pub(crate) set: Vec<WorkerId>,
+    /// Whether a growth reached it.
+    pub(crate) grown: bool,
+}
+
+impl PinnedSet {
+    /// A set no growth reached.
+    pub(crate) fn first(set: Vec<WorkerId>) -> Self {
+        Self { set, grown: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,7 +146,7 @@ struct CatchUp {
     /// [`Input::CatchUp`].
     pending: Option<BTreeSet<(Object, WorkerId)>>,
     /// Per register key, the widest set named.
-    widest: BTreeMap<Key, Vec<WorkerId>>,
+    widest: BTreeMap<Key, PinnedSet>,
     /// [`Output::Learned`] was given.
     learned: bool,
 }
@@ -322,10 +340,14 @@ impl Machine for Pins {
                         if !complete || !pending.remove(&(object.clone(), from)) {
                             return;
                         }
-                        for (key, set) in pins {
+                        // Sets only grow: the widest is the newest. Every
+                        // replica pinned to a set a growth reached knows it.
+                        for (key, named) in pins {
                             let widest = c.widest.entry((name.clone(), key)).or_default();
-                            if set.len() > widest.len() {
-                                *widest = set;
+                            if named.set.len() > widest.set.len() {
+                                *widest = named;
+                            } else if named.set == widest.set {
+                                widest.grown |= named.grown;
                             }
                         }
                     }
@@ -333,7 +355,9 @@ impl Machine for Pins {
                         if !pending.remove(&(object.clone(), from)) {
                             return;
                         }
-                        if let Some((_, set)) = pins.into_iter().find(|(_, s)| !s.is_empty()) {
+                        if let Some((_, PinnedSet { set, .. })) =
+                            pins.into_iter().find(|(_, l)| !l.set.is_empty())
+                        {
                             self.named
                                 .entry(name.clone())
                                 .or_default()
@@ -406,21 +430,31 @@ mod tests {
                 // A worker that lost its state lists nothing it can vouch
                 // for: asked again.
                 listed(2, register("r"), vec![], false),
-                listed(2, register("r"), vec![(b"k".to_vec(), vec![2])], true),
-                listed(3, register("r"), vec![(b"k".to_vec(), vec![2, 3])], true),
-                listed(2, hold("h"), vec![(Vec::new(), vec![2])], true),
+                listed(
+                    2,
+                    register("r"),
+                    vec![(b"k".to_vec(), first(vec![2]))],
+                    true,
+                ),
+                listed(
+                    3,
+                    register("r"),
+                    vec![(b"k".to_vec(), grown(vec![2, 3]))],
+                    true,
+                ),
+                listed(2, hold("h"), vec![(Vec::new(), first(vec![2]))], true),
                 // Another listing's answer counts for nothing.
                 Input::Listed {
                     id: 6,
                     from: 3,
                     object: hold("h"),
-                    pins: vec![(Vec::new(), vec![3])],
+                    pins: vec![(Vec::new(), first(vec![3]))],
                     complete: true,
                 },
                 listed(3, hold("h"), vec![], true),
             ],
         );
-        let learned = BTreeMap::from([(("r".to_string(), b"k".to_vec()), vec![2, 3])]);
+        let learned = BTreeMap::from([(("r".to_string(), b"k".to_vec()), grown(vec![2, 3]))]);
         assert_eq!(
             trace,
             vec![
@@ -455,6 +489,14 @@ mod tests {
         assert_eq!(ticks.iter().sum::<usize>(), 2);
     }
 
+    fn first(set: Vec<WorkerId>) -> PinnedSet {
+        PinnedSet::first(set)
+    }
+
+    fn grown(set: Vec<WorkerId>) -> PinnedSet {
+        PinnedSet { set, grown: true }
+    }
+
     /// Inputs drawn from `seed` by a fixed rule.
     fn inputs(seed: u64, n: usize) -> Vec<Input> {
         let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -480,7 +522,13 @@ mod tests {
                         id: 6 + next(2),
                         from: next(5) + 1,
                         object,
-                        pins: vec![(vec![next(2) as u8], set)],
+                        pins: vec![(
+                            vec![next(2) as u8],
+                            PinnedSet {
+                                set,
+                                grown: next(2) == 1,
+                            },
+                        )],
                         complete: next(3) > 0,
                     }
                 }

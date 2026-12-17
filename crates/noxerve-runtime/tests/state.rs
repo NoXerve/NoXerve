@@ -253,3 +253,50 @@ async fn a_key_used_alone_stays_linearizable_as_workers_join() {
         a.shutdown().await;
     }
 }
+
+/// A worker that joins without state answers nothing until it has caught
+/// up, and the worker it joined places a key's first set over both of them
+/// meanwhile. Once caught up, the joiner learns that set as the key's
+/// first, which no growth reached: it is pinned to it and answers as a
+/// replica that missed every request, so operations of both workers
+/// complete, instead of waiting for an install that no growth sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_set_that_names_a_worker_catching_up_completes() {
+    for round in 0..5 {
+        let a = Worker::builder("org.example.first")
+            .admit_any()
+            .register("r")
+            .start()
+            .await
+            .unwrap();
+        a.view_complete().await;
+        let b = Worker::builder("org.example.first")
+            .admit_any()
+            .register("r")
+            .join(a.addrs()[0].clone())
+            .start()
+            .await
+            .unwrap();
+        // The first set of each key is placed with both in view.
+        for _ in 0..200 {
+            if a.peers().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (ra, rb) = (a.register("r").unwrap(), b.register("r").unwrap());
+        let value = Value::Int(round);
+        let (put_a, put_b) =
+            tokio::join!(ra.put(b"a", &value, vec![]), rb.put(b"b", &value, vec![]),);
+        put_a.unwrap();
+        put_b.unwrap();
+        for r in [&ra, &rb] {
+            for key in [b"a", b"b"] {
+                let got = r.get(key).await.unwrap().map(|r| r.value);
+                assert_eq!(got, Some(Value::Int(round)), "round {round}");
+            }
+        }
+        b.shutdown().await;
+        a.shutdown().await;
+    }
+}

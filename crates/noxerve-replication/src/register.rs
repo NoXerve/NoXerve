@@ -484,6 +484,13 @@ pub struct RegisterDurable<V> {
     /// install, which ends this, and a recovery; every other request gets
     /// [`Answer::Awaiting`].
     pub awaiting: bool,
+    /// The set was reached by a growth: the replica sealed it or was
+    /// installed in it, or its worker learned it so as it caught up. A
+    /// worker that catches up awaits an install only in such a set: a
+    /// first set that names it was placed with it in the universe, and
+    /// every quorum of it held, so far, a majority of replicas that answered
+    /// without it.
+    pub grown: bool,
 }
 
 /// A replica's record of a growth it sealed: what a later growth of the old
@@ -520,6 +527,7 @@ impl<V> Default for RegisterDurable<V> {
             moving: Vec::new(),
             sealed: None,
             awaiting: false,
+            grown: false,
         }
     }
 }
@@ -558,6 +566,7 @@ impl<V: Clone> RegisterDurable<V> {
         }
         if self.set.is_empty() {
             self.set = other.set.clone();
+            self.grown = other.grown;
         }
     }
 }
@@ -894,6 +903,7 @@ fn seal_into<V: Clone>(
     d.lineage = lineage.clone();
     d.adopted = false;
     d.set = to.clone();
+    d.grown = true;
     d.moving.clear();
     d.sealed = Some(Seal {
         from,
@@ -926,6 +936,7 @@ fn install<V: Clone>(
         return Answer::Pinned { set: d.set.clone() };
     }
     d.set = set.to_vec();
+    d.grown = true;
     d.tag = tag;
     d.value = value;
     d.lineage = lineage;
@@ -2250,6 +2261,7 @@ impl<V: Clone> Recovery<V> {
                     moving,
                     sealed: None,
                     awaiting: false,
+                    grown: false,
                 });
             }
             Answer::Pinned { set } => self.pinned = Some(set),
