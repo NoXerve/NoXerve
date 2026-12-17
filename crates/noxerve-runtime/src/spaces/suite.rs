@@ -305,24 +305,39 @@ fn renames_into_a_space_must_fit(f: &dyn Fixture) {
     // A tree moves with everything in it.
     s.create_dir_at(big, "tree").unwrap();
     s.create_dir_at(big, "tree/sub").unwrap();
-    let leaf = file_of(&s, big, "tree/sub/leaf", 8 * K);
+    let mut leaf = Some(file_of(&s, big, "tree/sub/leaf", 8 * K));
     let before = s.used(0);
-    s.rename_at(big, "tree", small, "moved").unwrap();
     let tree = 3 * ENTRY + 8 * K;
+    let renamed = s.rename_at(big, "tree", small, "moved");
+    if cfg!(windows) && renamed == Err(Error::Access) {
+        // Windows refuses to rename a directory with a file open in it,
+        // and nothing changed.
+        assert_eq!((s.used(0), s.used(1)), (before, 0));
+        s.close(leaf.take().unwrap());
+        s.rename_at(big, "tree", small, "moved").unwrap();
+    } else {
+        renamed.unwrap();
+    }
     assert_eq!(s.used(0), before - tree);
     assert_eq!(s.used(1), tree);
-    // A file still open moved too: what it writes now counts in its new
-    // space.
-    assert_eq!(s.space_of(leaf).unwrap(), 1);
-    s.write(leaf, 8 * K, &vec![0; 4 * K as usize]).unwrap();
-    assert_eq!(s.used(1), tree + 4 * K);
-    assert_eq!(s.used(0), before - tree);
-    let room = 32 * K - s.used(1);
-    assert_eq!(
-        s.write(leaf, 12 * K, &vec![0; room as usize + 1]),
-        Err(Error::InsufficientSpace)
-    );
-    s.close(leaf);
+    if let Some(leaf) = leaf {
+        // A file still open moved too: what it writes now counts in its
+        // new space.
+        assert_eq!(s.space_of(leaf).unwrap(), 1);
+        s.write(leaf, 8 * K, &vec![0; 4 * K as usize]).unwrap();
+        assert_eq!(s.used(1), tree + 4 * K);
+        assert_eq!(s.used(0), before - tree);
+        let room = 32 * K - s.used(1);
+        assert_eq!(
+            s.write(leaf, 12 * K, &vec![0; room as usize + 1]),
+            Err(Error::InsufficientSpace)
+        );
+        s.close(leaf);
+    } else {
+        let leaf = s.open_at(small, "moved/sub/leaf", false, rw()).unwrap();
+        s.write(leaf, 8 * K, &vec![0; 4 * K as usize]).unwrap();
+        s.close(leaf);
+    }
 
     // Replacing a file frees it in the space it was in.
     let small_file = file_of(&s, big, "small", K);
@@ -469,11 +484,13 @@ fn nothing_leads_out_of_a_space(f: &dyn Fixture) {
                 Some(Error::NotPermitted),
                 "{name}"
             );
+            // On Windows a link to a file is no directory to pass through.
             let through = format!("{name}/x");
-            assert_eq!(
-                s.open_at(root, &through, true, create()).err(),
-                Some(Error::NotPermitted),
-                "{through}"
+            let err = s.open_at(root, &through, true, create()).err();
+            let windows = cfg!(windows) && err == Some(Error::NotDirectory);
+            assert!(
+                windows || err == Some(Error::NotPermitted),
+                "{through}: {err:?}"
             );
             assert_eq!(
                 s.open_at(root, name, true, create()).err(),

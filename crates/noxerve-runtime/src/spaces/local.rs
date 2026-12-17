@@ -157,6 +157,28 @@ fn stat_by_handle(dir: &Dir, path: &str, follows: bool) -> std::io::Result<Metad
     dir.open_with(path, &options)?.metadata()
 }
 
+/// Whether to open `path` so that it may be a directory. Anywhere but on
+/// Windows, always. On Windows a handle that may be a directory is opened
+/// without `FILE_SHARE_DELETE`, so that no one renames a directory beneath
+/// a path being resolved; a file opened so could be neither removed nor
+/// renamed while open, as POSIX allows. So there, only what is a directory,
+/// or is asked for as one, is opened as one; should a file become a
+/// directory in between, the open fails.
+#[cfg(windows)]
+fn maybe_dir(dir: &Dir, path: &str, follows: bool, open: Open) -> bool {
+    let meta = if follows {
+        dir.metadata(path)
+    } else {
+        dir.symlink_metadata(path)
+    };
+    open.directory || meta.is_ok_and(|m| m.is_dir())
+}
+
+#[cfg(not(windows))]
+fn maybe_dir(_: &Dir, _: &str, _: bool, _: Open) -> bool {
+    true
+}
+
 impl Backend for Local {
     fn root(&self, space: usize) -> Result<Handle> {
         let dir = self.roots.get(space).ok_or(Error::BadDescriptor)?;
@@ -201,7 +223,7 @@ impl Backend for Local {
                 .write(open.write)
                 .truncate(open.truncate)
                 .follow(follow(follows))
-                .maybe_dir(true);
+                .maybe_dir(maybe_dir(dir, path, follows, open));
             if open.create {
                 if open.exclusive {
                     options.create_new(true);
