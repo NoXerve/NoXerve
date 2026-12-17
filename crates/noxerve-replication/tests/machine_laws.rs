@@ -173,3 +173,165 @@ proptest! {
             .map_err(|d| TestCaseError::fail(d.to_string()))?;
     }
 }
+
+mod blobs {
+    //! Three blob stores, as one composite state machine whose inputs are
+    //! a schedule: puts and pins at one store, ticks, and the delivery or
+    //! loss of each message on its way.
+
+    use noxerve_machine::{Machine, law};
+    use noxerve_placement::WorkerId;
+    use noxerve_replication::blob::{
+        BlobConfig, BlobId, BlobMessage, BlobOutput, BlobStore, Manifest, MemoryStorage,
+    };
+    use noxerve_replication::machine::{BlobInput, BlobStoreOutput};
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Put(usize, u8),
+        Pin(usize, u8),
+        Unpin(usize, u8),
+        Tick(usize),
+        Collect(usize),
+        Deliver(usize),
+        Lose(usize),
+    }
+
+    #[derive(Clone)]
+    struct Net {
+        stores: Vec<BlobStore<MemoryStorage>>,
+        wire: Vec<(WorkerId, WorkerId, BlobMessage)>,
+    }
+
+    const IDS: [WorkerId; 3] = [1, 2, 3];
+
+    fn blob(n: u8) -> (Manifest, Vec<Vec<u8>>) {
+        Manifest::split(&vec![n; 3 + usize::from(n) * 5], 4).unwrap()
+    }
+
+    impl Net {
+        fn new() -> Self {
+            Net {
+                stores: IDS
+                    .iter()
+                    .map(|&id| BlobStore::new(id, BlobConfig::default(), MemoryStorage::new()))
+                    .collect(),
+                wire: Vec::new(),
+            }
+        }
+
+        fn input(&mut self, i: usize, input: BlobInput, out: &mut Vec<BlobStoreOutput>) {
+            let mut o = Vec::new();
+            self.stores[i].step(input, &mut o);
+            for o in o {
+                match o {
+                    BlobStoreOutput::Out(BlobOutput::Send(to, m)) => {
+                        self.wire.push((IDS[i], to, m));
+                    }
+                    o => out.push(o),
+                }
+            }
+        }
+    }
+
+    impl Machine for Net {
+        type Input = Step;
+        type Output = BlobStoreOutput;
+
+        fn step(&mut self, step: Step, out: &mut Vec<BlobStoreOutput>) {
+            let others = |i: usize| -> Vec<WorkerId> {
+                IDS.iter().copied().filter(|&w| w != IDS[i]).collect()
+            };
+            match step {
+                Step::Put(i, n) => {
+                    let (manifest, chunks) = blob(n % 3);
+                    let sources = others(i % 3);
+                    self.input(
+                        i % 3,
+                        BlobInput::Put {
+                            manifest,
+                            chunks,
+                            holder: vec![1],
+                            sources,
+                        },
+                        out,
+                    );
+                }
+                Step::Pin(i, n) => {
+                    let id: BlobId = blob(n % 3).0.id();
+                    let sources = others(i % 3);
+                    self.input(
+                        i % 3,
+                        BlobInput::Pin {
+                            blob: id,
+                            manifest: None,
+                            holder: vec![2],
+                            sources,
+                        },
+                        out,
+                    );
+                }
+                Step::Unpin(i, n) => {
+                    let id = blob(n % 3).0.id();
+                    self.input(i % 3, BlobInput::Unpin(id, vec![1 + n % 2]), out);
+                }
+                Step::Tick(i) => self.input(i % 3, BlobInput::Tick, out),
+                Step::Collect(i) => self.input(i % 3, BlobInput::Collect, out),
+                Step::Lose(k) if !self.wire.is_empty() => {
+                    let n = self.wire.len();
+                    self.wire.remove(k % n);
+                }
+                Step::Deliver(k) if !self.wire.is_empty() => {
+                    let n = self.wire.len();
+                    let (from, to, m) = self.wire.remove(k % n);
+                    let i = IDS.iter().position(|&w| w == to).unwrap();
+                    self.input(i, BlobInput::Receive(from, m), out);
+                }
+                Step::Lose(_) | Step::Deliver(_) => {}
+            }
+        }
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            1 => (0usize..3, any::<u8>()).prop_map(|(i, n)| Step::Put(i, n)),
+            1 => (0usize..3, any::<u8>()).prop_map(|(i, n)| Step::Pin(i, n)),
+            1 => (0usize..3, any::<u8>()).prop_map(|(i, n)| Step::Unpin(i, n)),
+            4 => (0usize..3).prop_map(Step::Tick),
+            1 => (0usize..3).prop_map(Step::Collect),
+            10 => (0usize..64).prop_map(Step::Deliver),
+            1 => (0usize..64).prop_map(Step::Lose),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Whatever the schedule, the network of blob stores is
+        /// deterministic, and a copy of it at any point behaves as it does.
+        #[test]
+        fn the_blob_network_obeys_the_laws_of_state_machines(
+            steps in prop::collection::vec(step(), 1..300)
+        ) {
+            prop_assert!(law::determinism(Net::new, &steps).is_ok());
+            prop_assert!(law::whole_state(Net::new(), &steps).is_ok());
+        }
+    }
+
+    /// The schedules reach a copy: a blob put at one store, with every
+    /// message delivered, is complete at a store that pins it.
+    #[test]
+    fn a_pinned_blob_arrives_when_every_message_is_delivered() {
+        let mut net = Net::new();
+        net.step(Step::Put(0, 1), &mut Vec::new());
+        net.step(Step::Pin(1, 1), &mut Vec::new());
+        for _ in 0..50 {
+            net.step(Step::Tick(1), &mut Vec::new());
+            while !net.wire.is_empty() {
+                net.step(Step::Deliver(0), &mut Vec::new());
+            }
+        }
+        assert!(net.stores[1].is_complete(blob(1).0.id()));
+    }
+}
