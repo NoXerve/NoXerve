@@ -1686,6 +1686,7 @@ dependencies = [
  "blake3",
  "noxerve-credential",
  "noxerve-datatype",
+ "semver",
  "serde",
  "tar",
  "thiserror 2.0.21",
