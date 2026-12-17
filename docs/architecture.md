@@ -315,7 +315,28 @@ The runtime library:
 - keeps the NoxDataType import and export tables, so a callable created by one worker can be invoked from any other worker;
 - computes placement and takes part in gossip membership with the other workers;
 - replicates the declared state its worker holds;
-- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, calls to other workers of its group, replicated state, logging, and in kernel mode calls to any service by name and the service management contract).
+- for a hosted component, implements the `noxerve:platform` WIT interfaces that the component imports (its worker id and peers, calls to other workers of its group, replicated state, logging, and in kernel mode calls to any service by name and the service management contract);
+- for a hosted component, implements `wasi:filesystem` over the service's storage spaces (below).
+
+### Storage spaces
+
+A hosted component reaches files only through `wasi:filesystem`, and the runtime library implements that interface itself; the rest of WASI comes from wasmtime. One owner, `Spaces`, decides every file operation of a worker: it resolves the descriptor, checks that the space may change, counts what the change costs against the space's size, and only then asks a backend to do it. Nothing else touches the files, so the count cannot drift from what the files hold.
+
+```mermaid
+flowchart LR
+    guest["hosted component<br/>std::fs, wasi:filesystem"]
+    wasi["wasi:filesystem<br/>descriptors, streams, errors"]
+    spaces["Spaces<br/>sizes, read-only, hard links,<br/>open handles"]
+    local["Local backend<br/>cap-std, one directory per space"]
+    memory["Memory backend<br/>for tests and the fuzzer"]
+    guest --> wasi --> spaces
+    spaces -- "Backend trait" --> local
+    spaces -- "Backend trait" --> memory
+```
+
+The `Backend` trait is the file system's operations on handles and paths relative to a directory handle: open, stat, read, write, set the size, sync, set times, read a directory, create a directory, remove, rename, and symbolic links. Every node has an id, so `Spaces` knows which space each open file is in and when a removed file's last handle closes. The local backend resolves paths with cap-std, beneath each space's directory; the memory backend keeps a tree in memory, with the same answers, and both pass one shared suite of tests. A replicated file space (planned) is a third backend over the same trait, keeping its tree in a `log` and its contents as `blob`s, with `Spaces` counting it as it counts the others.
+
+Wrapping wasmtime's own `wasi:filesystem` would leave two owners of the same files. Its file descriptors are operating system files, so it could serve neither the memory backend nor a replicated one, and its output streams write in the background and report a failure on a later call, after the bytes are counted or not. Implementing the interface over `Spaces` keeps the trusted part to one module that checks every operation synchronously, before it happens, with no timers and no clock reads.
 
 ## The WIT boundary
 

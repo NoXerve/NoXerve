@@ -1,0 +1,11 @@
+// The part of WASI that the host serves itself: `wasi:filesystem`, over a
+// worker's storage spaces (src/spaces). wasmtime-wasi serves the rest of
+// WASI. The files in deps/ are the WASI 0.2.12 interfaces, unchanged, as
+// wasmtime 51 ships them; a component that imports an earlier 0.2 release
+// links to these.
+package noxerve:host;
+
+world spaces {
+    import wasi:filesystem/types@0.2.12;
+    import wasi:filesystem/preopens@0.2.12;
+}

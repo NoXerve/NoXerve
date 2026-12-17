@@ -26,12 +26,14 @@
 //! over it and gives a [`Connection`] like any other, which the member in
 //! between can neither read nor change.
 
-// Only the shared-memory region (`shm::region`) allows `unsafe` code.
+// Only the shared-memory region (`shm::region`) and the Windows access
+// lists of private directories (`private::windows`) allow `unsafe` code.
 #![deny(unsafe_code)]
 
 mod addr;
 mod frame;
 mod peer;
+mod private;
 mod quic;
 mod relay;
 #[cfg(unix)]
@@ -75,6 +77,7 @@ use bytes::Bytes;
 
 pub use addr::LinkAddr;
 pub use peer::{KeyError, PeerId, PeerKey};
+pub use private::create_private_dir;
 pub use quic::QuicLink;
 pub use relay::{Carrier, MAX_CHUNK, RELAY_ALPN, RELAY_HEADER, RelaySession};
 #[cfg(unix)]

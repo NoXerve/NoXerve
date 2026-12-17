@@ -1,0 +1,27 @@
+[service]
+id = "org.noxerve.example.files"
+name = "Files"
+version = "0.1.0"
+description = "Writes, reads and removes files in its storage spaces."
+world = "example:files/service@0.1.0"
+
+[interfaces]
+exports = ["example:files/files@0.1.0"]
+imports = []
+
+[laws]
+"example:files/files@0.1.0#fill" = "once"
+"example:files/files@0.1.0#size" = "read-only"
+"example:files/files@0.1.0#remove" = "idempotent"
+"example:files/files@0.1.0#write-raw" = "once"
+
+# /data holds at most 1 MiB, which the host enforces.
+[storage.data]
+size-mb = 1
+
+[workers]
+min = 1
+replicas = 1
+
+[limits]
+memory-mb = 32

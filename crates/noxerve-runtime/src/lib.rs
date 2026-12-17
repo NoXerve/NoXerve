@@ -17,6 +17,8 @@
 //! * [`credentials`]: caller credentials on calls and admission credentials
 //!   on links, checked offline against the deployment's trust set;
 //! * [`host`]: the wasmtime engine that hosts components;
+//! * [`spaces`]: a hosted component's storage spaces, with their sizes
+//!   enforced, behind the `wasi:filesystem` the host implements;
 //! * [`blob`]: declared `blob` objects, content-addressed and replicated
 //!   in chunks;
 //! * [`hold`]: declared holds, fenced and held by a majority of voters;
@@ -81,6 +83,7 @@ pub mod packages;
 mod replicas;
 mod serve;
 mod settle;
+pub mod spaces;
 mod values;
 pub mod watch;
 pub mod wire;
