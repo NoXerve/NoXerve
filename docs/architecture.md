@@ -429,7 +429,7 @@ flowchart LR
 | effect records, roots and marks, sweeps | `effects` |
 | the event channel and the program's event callback | driver |
 
-**Status.** The `Machine` trait and its laws are built (`noxerve-machine`), and membership, the `register` and epoch counter replicas, and the hold voter and candidate implement it. The core's seven machines, the driver's single loop, its four interfaces and the bus over the whole runtime library are planned: today a worker's `Mesh` drives these parts under locks, from several tokio tasks.
+**Status.** The `Machine` trait and its laws are built (`noxerve-machine`), and membership, the `register` and epoch counter replicas, and the hold voter and candidate implement it. Of the core's machines, `view` is built, and the pacer drives it and the maps' digest rounds. The other six machines, the driver's single loop, its four interfaces and the bus over the whole runtime library are planned: today a worker's `Mesh` drives those parts under locks, from several tokio tasks, and holds, blobs and lending still keep timers of their own.
 
 ## The WIT boundary
 

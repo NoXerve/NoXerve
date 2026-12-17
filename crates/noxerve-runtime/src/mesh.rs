@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use noxerve_datatype::Value;
-use noxerve_membership::{Config as MembershipConfig, Event as MemberEvent, Membership, Output};
+use noxerve_machine::Machine;
+use noxerve_membership::{Config as MembershipConfig, Membership};
 use noxerve_net::{
     Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey, QuicLink,
 };
@@ -58,6 +59,8 @@ use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Present
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::lend::Lending;
+use crate::machines::pacer::{Every, PACE};
+use crate::machines::view::{self, ViewMachine};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
@@ -66,7 +69,7 @@ use crate::wire::{
     Frame, Hello, HoldFrame, Invoke, LocalHold, LocalHoldAnswer, LocalHoldReply, MEMBERS, Refused,
     RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
-use crate::worker::{Admit, Decision, Detail, Event, Gone, OnEvent, PeerInfo, Presented, Role};
+use crate::worker::{Admit, Decision, Detail, Event, OnEvent, PeerInfo, Presented, Role};
 
 /// How long a call waits by default.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
@@ -83,11 +86,7 @@ const DIAL_BACKOFF: Duration = Duration::from_millis(500);
 /// worker's own loop only. Every membership rule counts rounds and other
 /// members' heartbeats, so a worker whose loop runs late or stalls delays
 /// its own probes and accuses nobody for it.
-pub(crate) const ROUND: Duration = Duration::from_secs(1);
-
-/// Membership rounds between two collections of the effect records a
-/// worker wrote.
-const SWEEP_ROUNDS: u64 = 10;
+pub(crate) const ROUND: Duration = view::ROUND;
 
 /// The largest frame the mesh sends.
 const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
@@ -182,8 +181,6 @@ pub(crate) struct Mesh {
     pub(crate) roots: Arc<Roots>,
     /// The effect records this worker wrote.
     pub(crate) effects: Effects,
-    /// Membership rounds run, for the rounds that come every few.
-    rounds: AtomicU64,
     credential: Vec<u8>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
@@ -199,8 +196,12 @@ pub(crate) struct Mesh {
     replicas: usize,
     started: Instant,
     listen: OnceLock<String>,
+    /// The view as the `view` state machine last gave it.
     view: RwLock<View>,
-    membership: Mutex<Option<Membership>>,
+    /// The `view` state machine, once the worker starts.
+    members: Mutex<Option<ViewMachine>>,
+    /// Told once the first view is complete.
+    complete: OnceLock<Arc<tokio::sync::watch::Sender<bool>>>,
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,
@@ -228,9 +229,6 @@ pub(crate) struct Mesh {
     pub(crate) blobs: BTreeMap<String, Arc<BlobRt>>,
     lending: BTreeMap<String, Arc<Lending>>,
     pub(crate) relays: relay::Relays,
-    /// What the program last heard about each member, so that it hears of
-    /// an update only when the addresses or the detail changed.
-    reported: Mutex<HashMap<WorkerId, PeerInfo>>,
 }
 
 impl std::fmt::Debug for Mesh {
@@ -263,7 +261,6 @@ impl Mesh {
             draw_key,
             roots: Roots::new(me, config.incarnation),
             effects: Effects::default(),
-            rounds: AtomicU64::new(0),
             credential: config.credential,
             detail: Mutex::new(config.detail),
             announced: Mutex::new(config.announced),
@@ -278,7 +275,8 @@ impl Mesh {
             started: Instant::now(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
-            membership: Mutex::new(None),
+            members: Mutex::new(None),
+            complete: OnceLock::new(),
             in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
@@ -299,7 +297,6 @@ impl Mesh {
             blobs: config.blobs,
             lending: config.lending,
             relays: relay::Relays::new(config.relay_limits),
-            reported: Mutex::new(HashMap::new()),
         });
         (mesh, inbox)
     }
@@ -531,27 +528,20 @@ impl Mesh {
         let mesh = self.clone();
         tokio::spawn(async move {
             let meta = mesh.meta();
-            let out = {
-                let mut guard = mesh.membership.lock().expect("membership lock");
-                guard.as_mut().map(|m| m.set_meta(meta))
-            };
-            if let Some(out) = out {
-                mesh.handle_output(out, None);
-            }
+            mesh.step_view(view::Input::SetMeta(meta));
         });
     }
 
     /// The value that each member in the view, other than this worker,
     /// gives the metadata key `key`, by worker.
     pub(crate) fn peer_meta_of(&self, key: &str) -> BTreeMap<WorkerId, String> {
-        let guard = self.membership.lock().expect("membership lock");
-        let Some(m) = guard.as_ref() else {
-            return BTreeMap::new();
-        };
-        m.members()
-            .filter(|m| m.id != self.me && m.status.in_view())
-            .filter_map(|m| Some((m.id, m.meta.get(key)?.clone())))
-            .collect()
+        self.with_membership(|m| {
+            m.members()
+                .filter(|m| m.id != self.me && m.status.in_view())
+                .filter_map(|m| Some((m.id, m.meta.get(key)?.clone())))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Reports a fault to the program.
@@ -574,29 +564,25 @@ impl Mesh {
         *self.addrs.lock().expect("addrs lock") = addrs;
         *self.detail.lock().expect("detail lock") = detail;
         let meta = self.meta();
-        let out = {
-            let mut guard = self.membership.lock().expect("membership lock");
-            guard.as_mut().map(|m| m.set_meta(meta))
-        };
-        if let Some(out) = out {
-            self.handle_output(out, None);
-        }
+        self.step_view(view::Input::SetMeta(meta));
     }
 
     /// Runs `f` on the membership state machine, once it runs.
     pub(crate) fn with_membership<R>(&self, f: impl FnOnce(&Membership) -> R) -> Option<R> {
-        self.membership
+        self.members
             .lock()
-            .expect("membership lock")
+            .expect("view machine lock")
             .as_ref()
-            .map(f)
+            .map(|v| f(v.membership()))
     }
 
     /// What the group knows about worker `id`.
     pub(crate) fn peer_info(&self, id: WorkerId) -> Option<PeerInfo> {
-        let guard = self.membership.lock().expect("membership lock");
-        let m = guard.as_ref()?.member(id)?;
-        Some(peer_info(id, m.addr, m.meta))
+        self.members
+            .lock()
+            .expect("view machine lock")
+            .as_ref()?
+            .peer_info(id)
     }
 
     // ----- links -----------------------------------------------------------
@@ -605,28 +591,31 @@ impl Mesh {
     /// (joining through `join`, or starting a group of its own), and keeps
     /// the state replicas in sync. `addr` is the member address, which the
     /// first listener serves; the other listeners' addresses are advertised
-    /// next to it. Returns at once; the work runs in tasks.
+    /// next to it. `listed` is the join answer's member list (`None` for a
+    /// worker that starts a group), and `complete` is told once the first
+    /// view is complete. Returns at once; the work runs in tasks.
     pub(crate) fn start(
         self: &Arc<Self>,
         listeners: Vec<Box<dyn Listener>>,
         addr: String,
         join: Vec<String>,
+        listed: Option<Vec<WorkerId>>,
+        complete: Arc<tokio::sync::watch::Sender<bool>>,
     ) {
         let addrs = listeners.iter().skip(1).map(|l| l.local_addr().to_string());
         *self.addrs.lock().expect("addrs lock") = addrs.collect();
         let _ = self.listen.set(addr.clone());
-        let mut membership = Membership::new(
+        let _ = self.complete.set(complete);
+        let membership = Membership::new(
             self.me,
             addr,
             self.meta(),
             MembershipConfig::default(),
             NodeDraws::new(self.draw_key.clone(), self.me, self.incarnation),
         );
-        let out = membership.join(join);
-        *self.view.write().expect("view lock") = membership.view();
-        *self.membership.lock().expect("membership lock") = Some(membership);
-        self.in_group.notify_waiters();
-        self.handle_output(out, None);
+        *self.members.lock().expect("view machine lock") =
+            Some(ViewMachine::new(membership, listed));
+        self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
         for listener in listeners {
             let mesh = Arc::downgrade(self);
@@ -651,20 +640,24 @@ impl Mesh {
                 .expect("tasks lock")
                 .push(task.abort_handle());
         }
-        // The membership loop: one round per `ROUND`. The clock only paces
-        // it; each tick carries no value.
+        // The pacer: one tick per `PACE`. The clock only paces the worker;
+        // each tick carries no value, and the state machines count them.
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut every = tokio::time::interval(ROUND);
+            let mut every = tokio::time::interval(PACE);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut entropy = Every::pace(crate::replicas::ANTI_ENTROPY);
             loop {
                 every.tick().await;
-                // Frames that arrived before the round go first: the link
-                // tasks that are ready run before the tick, so that a
-                // process that was paused hears the answers that waited.
+                // Frames that arrived before the tick go first: the link
+                // tasks that are ready run before it, so that a process
+                // that was paused hears the answers that waited.
                 tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
-                m.tick();
+                m.step_view(view::Input::Tick);
+                if entropy.tick() {
+                    m.anti_entropy();
+                }
             }
         });
         for hold in self.holds.values() {
@@ -688,33 +681,34 @@ impl Mesh {
                 .expect("tasks lock")
                 .push(task.abort_handle());
         }
-        let mesh = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(crate::replicas::ANTI_ENTROPY);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                every.tick().await;
-                let Some(m) = mesh.upgrade() else { break };
-                m.anti_entropy();
-            }
-        });
     }
 
-    /// Runs one membership round.
-    fn tick(self: &Arc<Self>) {
-        let out = {
-            let mut guard = self.membership.lock().expect("membership lock");
-            let Some(m) = guard.as_mut() else {
-                return;
-            };
-            m.tick()
-        };
-        self.handle_output(out, None);
-        self.refresh_via();
-        // Every few rounds, collect the effect records this worker wrote.
-        if self.rounds.fetch_add(1, Ordering::Relaxed) % SWEEP_ROUNDS == SWEEP_ROUNDS - 1 {
-            effects::sweep(self);
+    /// Feeds `input` to the `view` state machine, if it runs, and carries
+    /// out what it gives.
+    pub(crate) fn step_view(self: &Arc<Self>, input: view::Input) {
+        self.step_view_then(input, || {});
+    }
+
+    /// Feeds `input` to the `view` state machine and carries out what it
+    /// gives, running `then` after the step and before the outputs. The
+    /// view the machine gives is taken while it is locked, so that the
+    /// worker's view follows the machine's steps in order.
+    fn step_view_then(self: &Arc<Self>, input: view::Input, then: impl FnOnce()) {
+        let mut out = Vec::new();
+        {
+            let mut guard = self.members.lock().expect("view machine lock");
+            if let Some(machine) = guard.as_mut() {
+                machine.step(input, &mut out);
+                if let Some(view) = out.iter().rev().find_map(|o| match o {
+                    view::Output::ViewChanged(v) => Some(v),
+                    _ => None,
+                }) {
+                    *self.view.write().expect("view lock") = view.clone();
+                }
+            }
         }
+        then();
+        self.apply_view(out);
     }
 
     /// Leaves the group, tells a few members, stops listening and closes
@@ -731,13 +725,9 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.stop();
         }
-        let out = {
-            let mut guard = self.membership.lock().expect("membership lock");
-            guard.as_mut().map(|m| m.leave())
-        };
-        self.in_group.notify_waiters();
-        if let Some(out) = out {
-            self.handle_output(out, None);
+        let running = self.members.lock().expect("view machine lock").is_some();
+        self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
+        if running {
             // Let the announcements go out.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -961,124 +951,100 @@ impl Mesh {
 
     // ----- membership ------------------------------------------------------
 
-    fn handle_output(self: &Arc<Self>, out: Output, via: Option<&Arc<Link>>) {
-        if !out.events.is_empty() {
-            let view = {
-                let guard = self.membership.lock().expect("membership lock");
-                guard.as_ref().expect("membership runs").view()
-            };
-            *self.view.write().expect("view lock") = view.clone();
-            self.balance
-                .lock()
-                .expect("balance lock")
-                .loads
-                .retain(|w| view.contains(w));
-            let mut changed = false;
-            for event in &out.events {
-                for hold in self.holds.values() {
-                    hold.member_event(self, event);
+    /// Carries out what the `view` state machine gave, in order.
+    fn apply_view(self: &Arc<Self>, out: Vec<view::Output>) {
+        for o in out {
+            match o {
+                view::Output::Send {
+                    to,
+                    addr,
+                    via,
+                    message,
+                } => self.send_membership(to, addr, via, message),
+                view::Output::ViewChanged(view) => {
+                    self.balance
+                        .lock()
+                        .expect("balance lock")
+                        .loads
+                        .retain(|w| view.contains(w));
                 }
-                let emitted = match *event {
-                    MemberEvent::Joined(id) => self.peer_info(id).map(|info| {
-                        self.reported
-                            .lock()
-                            .expect("reported lock")
-                            .insert(id, info.clone());
-                        Event::Joined(info)
-                    }),
-                    // Only a change the program can see: other metadata,
-                    // such as the relays a member lists, changes quietly.
-                    MemberEvent::Updated(id) if id != self.me => self
-                        .peer_info(id)
-                        .filter(|info| {
-                            self.reported
-                                .lock()
-                                .expect("reported lock")
-                                .insert(id, info.clone())
-                                .as_ref()
-                                != Some(info)
-                        })
-                        .map(Event::Updated),
-                    MemberEvent::Died(id) => Some(Event::Left {
-                        worker: id,
-                        how: Gone::Failed,
-                    }),
-                    MemberEvent::Left(id) => Some(Event::Left {
-                        worker: id,
-                        how: Gone::Left,
-                    }),
-                    _ => None,
-                };
-                changed |= matches!(
-                    event,
-                    MemberEvent::Joined(_) | MemberEvent::Died(_) | MemberEvent::Left(_)
-                );
-                if let MemberEvent::Died(id) | MemberEvent::Left(id) = *event {
-                    self.reported.lock().expect("reported lock").remove(&id);
+                view::Output::Member(event) => {
+                    for hold in self.holds.values() {
+                        hold.member_event(self, &event);
+                    }
+                }
+                view::Output::Gone(id) => {
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
                         tokio::spawn(async move { link.conn.close().await });
                     }
                 }
-                if let Some(e) = emitted {
-                    self.events.emit(e);
+                view::Output::Event(e) => self.events.emit(e),
+                view::Output::InGroup => self.in_group.notify_waiters(),
+                view::Output::Round => self.refresh_via(),
+                // Every few rounds, collect the effect records this worker
+                // wrote.
+                view::Output::Sweep => effects::sweep(self),
+                view::Output::Complete(view) => {
+                    self.events.emit(Event::ViewComplete(view));
+                    if let Some(complete) = self.complete.get() {
+                        complete.send_replace(true);
+                    }
                 }
-            }
-            if changed {
-                self.events.emit(Event::ViewChanged(view));
             }
         }
-        for message in out.messages {
-            let frame = Frame::Membership(message.message);
-            match (message.addr, message.to, via) {
-                (None, _, Some(link)) => {
+    }
+
+    /// Sends a membership message: to member `to` over its link, to the
+    /// address `addr`, or back on link `via`.
+    fn send_membership(
+        self: &Arc<Self>,
+        to: Option<WorkerId>,
+        addr: Option<String>,
+        via: Option<u64>,
+        message: noxerve_membership::Message,
+    ) {
+        let frame = Frame::Membership(message);
+        let via = via.and_then(|id| self.links.lock().expect("links lock").get(&id).cloned());
+        match (addr, to, via) {
+            (None, _, Some(link)) => {
+                let _ = link.post(&frame);
+            }
+            (None, Some(id), None) => {
+                let mesh = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(link) = mesh.member_link(id).await {
+                        let _ = link.post(&frame);
+                    }
+                });
+            }
+            (None, None, None) => {}
+            (Some(addr), to, _) => {
+                let pooled = to.and_then(|id| {
+                    self.pool
+                        .lock()
+                        .expect("pool lock")
+                        .get(&id)
+                        .filter(|l| !l.is_closed())
+                        .cloned()
+                });
+                if let Some(link) = pooled {
                     let _ = link.post(&frame);
+                    return;
                 }
-                (None, Some(id), None) => {
-                    let mesh = self.clone();
-                    tokio::spawn(async move {
-                        if let Ok(link) = mesh.member_link(id).await {
+                let mesh = self.clone();
+                tokio::spawn(async move {
+                    match mesh.dial(&addr).await {
+                        Ok(link) if to.is_none_or(|id| id == link.worker) => {
                             let _ = link.post(&frame);
                         }
-                    });
-                }
-                (None, None, None) => {}
-                (Some(addr), to, _) => {
-                    let pooled = to.and_then(|id| {
-                        self.pool
-                            .lock()
-                            .expect("pool lock")
-                            .get(&id)
-                            .filter(|l| !l.is_closed())
-                            .cloned()
-                    });
-                    if let Some(link) = pooled {
-                        let _ = link.post(&frame);
-                        continue;
+                        Ok(_) => {}
+                        // A join request that could not go out: the join
+                        // tries the next address at once.
+                        Err(_) if to.is_none() => mesh.step_view(view::Input::Unreachable(addr)),
+                        Err(_) => {}
                     }
-                    let mesh = self.clone();
-                    tokio::spawn(async move {
-                        match mesh.dial(&addr).await {
-                            Ok(link) if to.is_none_or(|id| id == link.worker) => {
-                                let _ = link.post(&frame);
-                            }
-                            Ok(_) => {}
-                            // A join request that could not go out: the
-                            // join tries the next address at once.
-                            Err(_) if to.is_none() => {
-                                let out = {
-                                    let mut guard =
-                                        mesh.membership.lock().expect("membership lock");
-                                    guard.as_mut().map(|m| m.unreachable(&addr))
-                                };
-                                if let Some(out) = out {
-                                    mesh.handle_output(out, None);
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    });
-                }
+                });
             }
         }
     }
@@ -1185,21 +1151,11 @@ impl Mesh {
                 if !link.is_member() {
                     return;
                 }
-                let (out, joined) = {
-                    let mut guard = self.membership.lock().expect("membership lock");
-                    match guard.as_mut() {
-                        Some(m) => {
-                            let joining = !m.is_joined();
-                            let out = m.receive(link.worker, message);
-                            (out, joining && m.is_joined())
-                        }
-                        None => return,
-                    }
-                };
-                if joined {
-                    self.in_group.notify_waiters();
-                }
-                self.handle_output(out, Some(link));
+                self.step_view(view::Input::Receive {
+                    from: link.worker,
+                    link: link.id,
+                    message,
+                });
             }
             Frame::Call(mut call) => {
                 // In the order the calls came: a credential presented with
@@ -1444,10 +1400,7 @@ impl Mesh {
             let woken = self.in_group.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
-            let joined = {
-                let guard = self.membership.lock().expect("membership lock");
-                guard.as_ref().map(|m| (m.is_joined(), m.has_left()))
-            };
+            let joined = self.with_membership(|m| (m.is_joined(), m.has_left()));
             match joined {
                 Some((true, false)) => break,
                 Some((_, true)) => {
@@ -2727,10 +2680,6 @@ async fn write_loop(
     }
 }
 
-fn peer_info(worker: WorkerId, addr: &str, meta: &BTreeMap<String, String>) -> PeerInfo {
-    PeerInfo::from_meta(worker, addr, meta)
-}
-
 fn remaining_ms(deadline: Instant) -> u64 {
     deadline
         .saturating_duration_since(Instant::now())
@@ -2979,7 +2928,7 @@ mod tests {
         .await
         .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at, vec![]);
+        mesh.start(vec![listener], at, vec![], None, Default::default());
         let peer = PeerKey::generate().unwrap().peer_id();
         let (first, _a) = link_from(&mesh, peer, 7);
         // A second link of the same start does not replace the first.
@@ -3050,7 +2999,7 @@ mod tests {
             .await
             .unwrap();
         let at = listener.local_addr().to_string();
-        mesh.start(vec![listener], at.clone(), vec![]);
+        mesh.start(vec![listener], at.clone(), vec![], None, Default::default());
         let mut c = client(&at).await;
         let refused = c.call("notes.get", vec![]).await.unwrap_err();
         assert!(

@@ -2075,6 +2075,7 @@ dependencies = [
  "fs-set-times",
  "noxerve-credential",
  "noxerve-datatype",
+ "noxerve-machine",
  "noxerve-membership",
  "noxerve-net",
  "noxerve-pkg",

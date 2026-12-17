@@ -66,9 +66,9 @@
 //! See [`worker`] and [`client`] for more.
 
 #![forbid(unsafe_code)]
-// The drivers own the clock and pace their loops; the decision modules
-// (`pedigree`, `settle`, `hold`, `lend`) deny clocks and OS randomness
-// again (clippy.toml).
+// The drivers own the clock and pace their loops; the state machines
+// (`machines`) and the decision modules (`pedigree`, `hold`, `lend`) deny
+// clocks and OS randomness again (clippy.toml).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod blob;
@@ -81,6 +81,7 @@ pub mod host;
 mod incarnation;
 pub mod kernel;
 pub mod lend;
+mod machines;
 pub mod manage;
 mod mesh;
 mod nodes;
@@ -88,7 +89,6 @@ pub mod packages;
 mod pedigree;
 mod replicas;
 mod serve;
-mod settle;
 pub mod spaces;
 mod values;
 pub mod watch;
