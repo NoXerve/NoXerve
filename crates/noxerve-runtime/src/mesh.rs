@@ -707,6 +707,25 @@ impl Mesh {
             .collect()
     }
 
+    /// Feeds `input` to the `effects` state machine, and gives what it
+    /// gives: the outputs of the attempt the input was for.
+    pub(crate) fn step_effects(
+        &self,
+        input: machines::effects::EffectsInput,
+    ) -> Vec<(u64, machines::effects::Output)> {
+        let mut out = Vec::new();
+        self.core
+            .lock()
+            .expect("core lock")
+            .step(machines::Input::Effects(input), &mut out);
+        out.into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Effects(id, o) => Some((id, o)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Forgets which members a direct link failed to (tests only).
     #[cfg(test)]
     pub(crate) fn forget_direct_failures(&self) {

@@ -73,6 +73,7 @@ fn core(id: WorkerId, incarnation: u64) -> Core {
     Core {
         links: links::LinksMachine::default(),
         view: Some(ViewMachine::new(membership, None)),
+        effects: Default::default(),
     }
 }
 

@@ -1,6 +1,8 @@
 //! Effect keys on the callee's side (protocol.md, section 9.11): the
-//! driver of [`noxerve_replication::effect`] over the service's reserved
-//! register [`EFFECTS`].
+//! driver of the `effects` state machine
+//! ([`crate::machines::effects`]), which decides by
+//! [`noxerve_replication::effect`], over the service's reserved register
+//! [`EFFECTS`].
 //!
 //! A call of a `once` function that names an effect key runs through
 //! [`run`] on the worker that runs it: the attempt reads the key's slot,
@@ -11,9 +13,10 @@
 //! and this worker also collects the slots it wrote on its own rounds,
 //! by what it knows of its callers' marks.
 //!
-//! Waiting for another attempt's outcome reads the slot again at the pace
-//! of this worker's own loop, and ends with the outcome, with the other
-//! attempt's start ending, or with the caller's deadline: no record expires
+//! An attempt that waits for another attempt's outcome reads the slot
+//! again when that attempt ends (on this worker, or through an
+//! `effect-done` from the other), when the view changes, or at the
+//! caller's deadline: it reads nothing on a timer, and no record expires
 //! with time.
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -25,11 +28,12 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
-use noxerve_replication::effect::{self, Claim, KeyHash, Slot, Step};
+use noxerve_replication::effect::{self, Claim, KeyHash, Knowledge, Slot};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::driver::Deadline;
+use crate::machines::effects::{self as machine, Attempt, EffectsInput, Event, Output};
 use crate::mesh::{Answer, Mesh};
 use crate::pedigree::Pedigree;
 use crate::wire::{self, EffectClaim, EffectDone, EffectWait, Failure, FailureKind, Frame, Stored};
@@ -37,12 +41,6 @@ use crate::wire::{self, EffectClaim, EffectDone, EffectWait, Failure, FailureKin
 /// The register that holds the service's effect records. Its name cannot
 /// be declared: a declared state name has no `:`.
 pub(crate) const EFFECTS: &str = "noxerve:effects";
-
-/// The ticks of the worker's pacer after which an attempt reads or writes
-/// the slot again when the register failed to: a pace, which decides
-/// nothing. An attempt that waits for another's outcome takes no ticks: an
-/// event wakes it.
-const WAIT_TICKS: u64 = 2;
 
 /// An effect key of a function: which parameter it is, and the function's
 /// name as its records know it, the same under every name a call may use.
@@ -90,6 +88,11 @@ fn uncertain() -> Failure {
         FailureKind::Failed,
         "an attempt took this effect key and stopped before it finished: its effect may or may not have taken place",
     )
+}
+
+/// The outcome recorded for a run that stopped before it finished.
+pub(crate) fn uncertain_outcome() -> Vec<u8> {
+    encode(&Err(uncertain()))
 }
 
 fn encode(answer: &Answer) -> Vec<u8> {
@@ -232,6 +235,13 @@ pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
 /// `args`: `body` runs at most once for the key, on whichever worker
 /// claims it first, and every other copy of the call answers with its
 /// outcome.
+///
+/// The `effects` state machine decides (an [`Attempt`]); this is its
+/// driver: it reads and writes the slot, runs `body`, waits, and gives
+/// back what came of each. A claim is never left unrecorded while its
+/// start lives: past the caller's deadline, the answer goes out and the
+/// outcome is recorded in the background, the claim still held, until it
+/// lands or the record no longer holds the claim.
 pub(crate) async fn run(
     mesh: &Arc<Mesh>,
     function: &str,
@@ -245,155 +255,155 @@ pub(crate) async fn run(
     let args = effect::args_hash(&wire::to_cbor(&args));
     let slot_key = effect::slot_key(function, effect::slot_of(&hash));
     let claim = mesh.roots.claim();
-    let mut running = Some(Running {
+    let running = Running {
         mesh: mesh.clone(),
         claim,
-    });
-    let mut last = Failure::new(FailureKind::Timeout, "the deadline passed");
-    while !mesh.driver.passed(deadline) {
-        let (found, slot) = match read(mesh, &slot_key).await {
-            Ok(r) => r,
-            Err(f) if f.is_retryable() => {
-                last = f;
-                if !mesh.ticks(WAIT_TICKS).await {
-                    break;
-                }
-                continue;
+    };
+    let attempt = Attempt::new(hash, args, pedigree.root, claim, deadline.tick());
+    let mut out = mesh.step_effects(EffectsInput::Begin(attempt, mesh.driver.now()));
+    let id = out.first().map_or(0, |(id, _)| *id);
+    let mut body = Some(body);
+    let mut ran: Option<Answer> = None;
+    let attempt = Driving {
+        mesh: mesh.clone(),
+        id,
+        slot_key,
+        hash,
+        deadline,
+        _running: running,
+    };
+    loop {
+        let (mut answer, mut action) = (None, None);
+        for (_, o) in out.drain(..) {
+            match o {
+                Output::Answer(a) => answer = Some(a),
+                Output::Over { .. } => {}
+                Output::Run => action = Some(Action::Run),
+                other => action = Some(Action::Other(other)),
             }
-            Err(f) => return Err(f),
+        }
+        if let Some(answer) = answer {
+            let answer = match answer {
+                machine::Answer::Replay(outcome) => decode(&outcome),
+                machine::Answer::Ran => ran.take().unwrap_or_else(|| Err(attempt.last_failure())),
+                machine::Answer::Failed(f) => Err(f),
+            };
+            // What is left writes the outcome: it needs no more of the
+            // call, and goes on in the background.
+            if action.is_some() {
+                tokio::spawn(attempt.drive(action));
+            }
+            return answer;
+        }
+        let event = match action {
+            Some(Action::Run) => {
+                let answer = settled(body.take().expect("one run").await);
+                let outcome = encode(&answer);
+                ran = Some(answer);
+                Event::Ran(outcome)
+            }
+            Some(Action::Other(o)) => attempt.act(o).await,
+            None => return Err(attempt.last_failure()),
         };
-        let known = mesh.roots.known();
-        let base = effect::collect(&slot, &known, effect::RETAIN);
-        match effect::step(&base, &hash, &args, pedigree.root, claim, &known) {
-            Step::Closed => {
-                return Err(Failure::new(
-                    FailureKind::Failed,
-                    "the call this copy belongs to has ended",
-                ));
-            }
-            Step::Conflict => {
-                return Err(Failure::new(
-                    FailureKind::Invalid,
-                    "the effect key was taken by a call with other arguments",
-                ));
-            }
-            Step::Replay(outcome) => return decode(&outcome),
-            Step::Mine => {
-                let running = running.take().expect("one run");
-                return finish(mesh, slot_key, hash, running, deadline, body).await;
-            }
-            Step::Claim(next) => match write(mesh, &slot_key, found, &next).await {
-                Ok(true) => {
-                    let running = running.take().expect("one run");
-                    return finish(mesh, slot_key, hash, running, deadline, body).await;
-                }
-                // Taken by another, or not known: read again.
-                Ok(false) => {}
-                Err(f) => {
-                    last = f;
-                    if !mesh.ticks(WAIT_TICKS).await {
-                        break;
-                    }
-                }
+        out = attempt.feed(event);
+    }
+}
+
+/// What the attempt asked the driver to do.
+enum Action {
+    /// Run the function.
+    Run,
+    /// Read, write or wait.
+    Other(Output),
+}
+
+/// The driving of one attempt of the `effects` state machine: what it
+/// acts on, and its claim, which runs until the attempt is over.
+struct Driving {
+    mesh: Arc<Mesh>,
+    id: u64,
+    slot_key: Vec<u8>,
+    hash: KeyHash,
+    deadline: Deadline,
+    _running: Running,
+}
+
+impl Driving {
+    /// Gives the attempt `event`, at the pacer's tick now.
+    fn feed(&self, event: Event) -> Vec<(u64, Output)> {
+        self.mesh.step_effects(EffectsInput::To(
+            self.id,
+            machine::Input {
+                now: self.mesh.driver.now(),
+                event,
             },
-            Step::Adopt(next) => {
-                if let Err(f) = write(mesh, &slot_key, found, &next).await {
-                    last = f;
+        ))
+    }
+
+    /// The failure of an attempt that ended without an answer, which the
+    /// state machine never does.
+    fn last_failure(&self) -> Failure {
+        Failure::new(FailureKind::Failed, "the effect attempt ended unanswered")
+    }
+
+    /// Carries out `o`, and gives what came of it.
+    async fn act(&self, o: Output) -> Event {
+        let mesh = &self.mesh;
+        match o {
+            Output::Read => Event::Read(read(mesh, &self.slot_key).await, mesh.roots.known()),
+            Output::Write { found, next } => {
+                Event::Wrote(write(mesh, &self.slot_key, found, &next).await)
+            }
+            Output::Pause(ticks) => {
+                if mesh.ticks(ticks).await {
+                    Event::Woken
+                } else {
+                    Event::Stopped
                 }
             }
-            Step::Uncertain(stopped) => {
-                if let Some(next) = effect::finish(&base, &hash, stopped, encode(&Err(uncertain())))
-                    && let Err(f) = write(mesh, &slot_key, found, &next).await
-                {
-                    last = f;
-                }
-            }
-            Step::Wait(claim) => {
+            Output::Wait(claim) => {
                 // Woken when the claim's run ends, or when the view
                 // changes: the claim's start may be over.
                 let woken = mesh.effects.done.notified();
                 tokio::pin!(woken);
                 woken.as_mut().enable();
+                if mesh.roots.known().stopped(claim) {
+                    // It ended between the read and now.
+                    return Event::Woken;
+                }
                 if !mesh.roots.mine(claim) {
                     mesh.send_frame(
                         claim.worker,
                         Frame::EffectWait(EffectWait {
-                            key: hash.to_vec(),
+                            key: self.hash.to_vec(),
                             claim: wire_claim(claim),
                         }),
                     );
                 }
                 tokio::select! {
                     () = woken => {}
-                    () = mesh.driver.until(deadline) => {}
+                    () = mesh.driver.until(self.deadline) => {}
+                }
+                Event::Woken
+            }
+            // Answers, runs and ends are not actions on the process.
+            Output::Run | Output::Answer(_) | Output::Over { .. } => Event::Woken,
+        }
+    }
+
+    /// Drives the attempt on from `action` until it is over: the writing
+    /// of an outcome after its call was answered.
+    async fn drive(self, mut action: Option<Action>) {
+        while let Some(Action::Other(o)) = action.take() {
+            let event = self.act(o).await;
+            for (_, o) in self.feed(event) {
+                match o {
+                    Output::Over { .. } | Output::Answer(_) | Output::Run => {}
+                    other => action = Some(Action::Other(other)),
                 }
             }
         }
     }
-    Err(last)
-}
-
-/// Runs `body` under the claim `running` holds, then records its outcome
-/// and answers. A claim is never left unrecorded while its start lives:
-/// past the caller's deadline, the answer goes out and the outcome is
-/// recorded in the background, the claim still held, until it lands or the
-/// record no longer holds the claim.
-async fn finish(
-    mesh: &Arc<Mesh>,
-    slot_key: Vec<u8>,
-    hash: KeyHash,
-    running: Running,
-    deadline: Deadline,
-    body: impl Future<Output = Answer>,
-) -> Answer {
-    let answer = settled(body.await);
-    let outcome = encode(&answer);
-    let claim = running.claim;
-    if record(mesh, &slot_key, &hash, claim, &outcome, Some(deadline)).await {
-        return answer;
-    }
-    let mesh = mesh.clone();
-    tokio::spawn(async move {
-        let _running = running;
-        record(&mesh, &slot_key, &hash, claim, &outcome, None).await;
-    });
-    answer
-}
-
-/// Replaces `claim` with `outcome` in its record, read by read, at this
-/// worker's pace, until it lands, the record no longer holds the claim,
-/// or `until` passes: whether it ended.
-async fn record(
-    mesh: &Arc<Mesh>,
-    slot_key: &[u8],
-    hash: &KeyHash,
-    claim: Claim,
-    outcome: &[u8],
-    until: Option<Deadline>,
-) -> bool {
-    while until.is_none_or(|d| !mesh.driver.passed(d)) {
-        let Ok((found, slot)) = read(mesh, slot_key).await else {
-            if !mesh.ticks(WAIT_TICKS).await {
-                break;
-            }
-            continue;
-        };
-        let base = effect::collect(&slot, &mesh.roots.known(), effect::RETAIN);
-        let Some(next) = effect::finish(&base, hash, claim, outcome.to_vec()) else {
-            // The record holds the outcome already, or was collected.
-            return true;
-        };
-        match write(mesh, slot_key, found, &next).await {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(_) => {
-                if !mesh.ticks(WAIT_TICKS).await {
-                    break;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Collects the slots this worker wrote, by what it knows now; forgets a

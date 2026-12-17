@@ -176,6 +176,13 @@ impl Executor for Tokio {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Deadline(u64);
 
+impl Deadline {
+    /// The tick at which it passes, as the state machines count.
+    pub(crate) fn tick(self) -> u64 {
+        self.0
+    }
+}
+
 /// A wait reached its deadline first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Elapsed;

@@ -226,12 +226,27 @@ impl Roots {
 }
 
 /// A snapshot of what a worker knows of starts, marks and its own runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Known {
     me: (WorkerId, Incarnation),
     marks: BTreeMap<(WorkerId, Incarnation), u64>,
     lifetimes: BTreeMap<WorkerId, Incarnation>,
     running: BTreeSet<u64>,
     next_run: u64,
+}
+
+#[cfg(test)]
+impl Known {
+    /// What start `(me, incarnation)` knows before it ran anything.
+    pub(crate) fn test(me: WorkerId, incarnation: Incarnation) -> Self {
+        Self {
+            me: (me, incarnation),
+            marks: BTreeMap::new(),
+            lifetimes: BTreeMap::new(),
+            running: BTreeSet::new(),
+            next_run: 0,
+        }
+    }
 }
 
 impl Knowledge for Known {
