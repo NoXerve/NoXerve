@@ -23,6 +23,7 @@ thiserror = "2.0.21"
 noxerve-net.workspace = true
 noxerve-credential.workspace = true
 noxerve-datatype.workspace = true
+noxerve-machine.workspace = true
 noxerve-membership.workspace = true
 noxerve-pkg.workspace = true
 noxerve-placement.workspace = true

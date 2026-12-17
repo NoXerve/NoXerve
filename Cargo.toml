@@ -20,6 +20,7 @@ authors = ["The NoXerve Authors"]
 noxerve-net = { path = "crates/noxerve-net" }
 noxerve-credential = { path = "crates/noxerve-credential" }
 noxerve-datatype = { path = "crates/noxerve-datatype" }
+noxerve-machine = { path = "crates/noxerve-machine" }
 noxerve-membership = { path = "crates/noxerve-membership" }
 noxerve-pkg = { path = "crates/noxerve-pkg" }
 noxerve-placement = { path = "crates/noxerve-placement" }
