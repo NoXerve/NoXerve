@@ -131,11 +131,15 @@ A **key** is a byte string; a **domain** separates unrelated uses of keys (a ser
 
 **Watches.** A **projection** is a join-preserving map π: S → S′, such as the entries of a `map` under a key prefix. A **watch** is a read-only replica of π(s), and its **cursor** is an element of S′, or a version vector, that only grows; the values a watch reports may be overwritten or removed.
 
+**Definition (change).** The **rows** of a state are what it holds: the present (key, value) pairs of a `map`, the entries of a `log`. A **change** of rows is an element of the free abelian group ℤ[Row], a **Z-set**: an insert is +1, a removal −1. The **edge** edge(x, δ) = rows(x ⊔ δ) − rows(x) turns a lattice delta δ into the change it makes to the rows of the state x it is joined into ([R11](#r11-change-group)).
+
+**Definition (query).** A **query** Q is a map from an input to a result in a **carrier**: a join-semilattice, labelled **monotone**, or an abelian group, labelled **linear**. An **operator** is a query that is a morphism of its label's category: of join-semilattices with ⊥ (it commutes with joins), or of abelian groups (it distributes over sums). The edge is the one functor between the two. **Derived state** is the result of a query kept up to date from the changes of its input; **partitioned derived state** keeps it per block of a split of the input and combines the blocks ([R12](#r12-query)).
+
 **Definition (`linearizable`).** Each replica holds a tagged value, so replicas again form a chain under the tag order; a history of operations, ordered by real-time precedence, is a thin category, and it is **linearizable** when it has a linearization: a functor into (ℕ, ≤) that is injective on objects and lists a legal sequence of the register.
 
 **Unfolding.** A linearization is a linear extension of real-time precedence in which every read returns the value of the latest write before it; failed operations may be counted as taken effect or not. Merging by the largest tag gives convergence, but not recency: a read must see the latest completed write. A register therefore runs every operation through a quorum system (section 8), and a read writes back what it read. This is why `linearizable` sits one rung above `merge` on the coordination ladder (section 12).
 
-**Laws.** The laws of [R1](#r1-merge) for `merge`; a linearizability check of every simulated history for `linearizable` ([R4](#r4-quorum-system)).
+**Laws.** The laws of [R1](#r1-merge) for `merge`, of [R11](#r11-change-group) for changes and of [R12](#r12-query) for queries; a linearizability check of every simulated history for `linearizable` ([R4](#r4-quorum-system)).
 
 ### 10. Holds and fences
 
@@ -368,6 +372,8 @@ Each runtime primitive is an object of the ontology, or built from them, with it
 | R8 | [Effect keys](#r8-effect-keys) | a join-semilattice of ids taken, with fencing | turning an effect into an idempotent one | built |
 | R9 | [Agreed sequence](#r9-agreed-sequence-planned) | a chain agreed by a majority | operations that are not invariant-confluent | planned |
 | R10 | [Epoch counter](#r10-epoch-counter) | a counter of real-time increments, held by a quorum | fencing with no clock; a new holder that every sink can tell from an old one | built |
+| R11 | [Change group](#r11-change-group) | the free abelian group on rows; the edge from a lattice with rows | retractions as values; counts and sums kept from changes; changes derived from deltas delivered at least once | built (sans-IO) |
+| R12 | [Query](#r12-query) | morphisms of join-semilattices (monotone) and of abelian groups (linear), composed through the edge | results kept from changes; monotone results kept anywhere without coordination; results split into blocks and combined | built (sans-IO) |
 
 Each runtime primitive gets one property test per law. The service primitives each is used by are in [primitives.md](primitives.md).
 
@@ -394,7 +400,7 @@ Each runtime primitive gets one property test per law. The service primitives ea
 
 **Watches.** A watch is a read-only replica of the image of a join-preserving projection: it applies deltas idempotently, so it tolerates at-least-once delivery, and its cursor, which names writes and never a replica's offsets, never goes back. The values the watch reports are not monotone: they may be overwritten or removed.
 
-**Maps between lattices.** A read that is a monotone function of the state (a ≤ b ⇒ f(a) ≤ f(b)), such as a threshold read, is a functor between thin categories, and its answers never go back.
+**Maps between lattices.** A read that is a monotone function of the state (a ≤ b ⇒ f(a) ≤ f(b)), such as a threshold read, is a functor between thin categories, and its answers never go back. A map that also preserves joins and ⊥ is a monotone operator ([R12](#r12-query)): it is kept up to date from deltas alone.
 
 **Licenses.** Delivering updates in any order, in any batches, any number of times and over any topology; repairing a replica by copying any other; serving a watch from any replica; and skipping coordination.
 
@@ -710,6 +716,83 @@ A compare-and-set swaps only when the counter holds the expected epoch, and at m
 
 **Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs), over seeded runs of three replicas and three clients that lose, duplicate and reorder messages, with restarts that keep or lose state, and partitions: `epoch_replicas_are_monotone` (1), `epoch_increments_are_unique` (2), `epoch_increments_are_ordered_in_real_time` (3), `epoch_reads_see_completed_increments` (4, with the compare-and-set's rules), `epoch_needs_a_quorum` (5), `epoch_recovery_reads_a_quorum_first` (6). `epoch_runs_cover_recovery_and_compare_and_set` checks that the runs reach recoveries, swaps and mismatches.
 
+### R11. Change group
+
+**Object.** For a set of rows T, the free abelian group ℤ[T]: the finite functions T → ℤ, added pointwise, with the unit T → ℤ[T] that sends a row to its insert. An element is a **Z-set**: an insert is weight +1, a removal −1, an overwrite −old + new. Weights are integers modulo 2⁶⁴, a commutative ring, so every law holds exactly, on overflow too. Unfolded:
+
+- (a + b) + c = a + (b + c)
+- a + b = b + a
+- 0 + a = a
+- a + (−a) = 0
+
+**The edge.** A join-semilattice S of state comes with its rows, rows: S → ℤ[Row], each row held with weight 1. Rows are not a homomorphism: an overwrite raises a `map` in its order and removes a row. So a change of rows is derived where the state it describes is held, against that integrated state x:
+
+- edge(x, δ) = rows(x ⊔ δ) − rows(x), and the edge moves x to x ⊔ δ
+- edge(x ⊔ δ, δ) = 0: a delta delivered twice yields nothing the second time
+- rows(x₀) + Σᵢ edge(xᵢ, δᵢ) = rows(xₙ): the changes add up to the rows of the state reached
+
+**Licenses.** A removal as a value, not as silence; counts and sums kept from changes rather than recomputed; changes derived from lattice deltas that arrive at least once, in any order.
+
+**Not licensed.** Sending a Z-set across a hop between workers: adding a change twice counts it twice. Changes cross as lattice deltas and become Z-sets at the edge, inside the one evaluator that holds the state; a block's linear result crosses as a stamped contribution, which is a lattice again ([R12](#r12-query)).
+
+**In NoXerve.** [`zset.rs`](../crates/noxerve-replication/src/zset.rs): `ZSet`, `Group`, and `Rows` with its edge for `map` (rows are the present keys with their values; a tombstone holds none), sets, maxima, minima and pointwise lattices. Each computes the edge from the parts that inflated, not by comparing all rows.
+
+**Law tests.** [`replication/tests/query_laws.rs`](../crates/noxerve-replication/tests/query_laws.rs): `zset_addition_is_an_abelian_group`, `zset_weights_wrap_and_stay_a_group`, and `edge_is_the_change_of_the_rows` (the three edge laws, for maps, sets, maxima, minima and pointwise maxima, under duplicate deliveries).
+
+### R12. Query
+
+**Object.** A **carrier** is a join-semilattice (L, ⊔, ⊥), labelled **monotone**, or an abelian group (G, +, 0), labelled **linear** ([`lattice.rs`](../crates/noxerve-replication/src/lattice.rs) and R11). A **query** Q: I → O maps an input to a result in a carrier and is kept up to date from changes of its input. An **operator** is a query that is a morphism in the category of its label, **SLat** (join-semilattices and maps that preserve ⊔ and ⊥) or **Ab** (abelian groups and homomorphisms):
+
+- monotone operators commute with joins: Q(a ⊔ b) = Q(a) ⊔ Q(b), and Q(⊥) = ⊥
+- linear operators distribute over sums: Q(a + b) = Q(a) + Q(b), and Q(0) = 0
+
+So an operator keeps up from changes alone, Q(x ⊕ δ) = Q(x) ⊕ Q(δ), and keeps no state. A monotone result's changes are lattice deltas: idempotent, so they may be delivered any number of times, in any order, and from any replica, with no coordination. A linear result's changes are signed: each is added exactly once, inside one evaluator.
+
+**The operators.** A set, Set(T) under union, is the free join-semilattice on T: every function f: T → L into a lattice extends in exactly one way to a morphism Set(T) → L, x ↦ ⊔ₜ f(t). So every function of rows gives a monotone operator on sets, whatever the function does. Likewise ℤ[T] is the free abelian group on T, so every function of rows gives a linear operator on Z-sets. On a `map`, whose parts are entries ordered per key by tag, a function of entries preserves joins exactly when it keeps each entry's tag, so that the newer write of a key still wins.
+
+| Operator | Monotone, on | Linear, on | What it computes |
+|---|---|---|---|
+| filter(p) | sets; `map` (an entry whose row fails becomes a tombstone with its tag) | Z-sets | the rows that satisfy p |
+| image(f), flat image(f) | sets | Z-sets (weights summed) | the rows f gives; a count per group is the image under the group |
+| fold(f), group by(k, f) | sets into any lattice | | ⊔ₜ f(t), per group k(t): a maximum, a minimum, a union |
+| rekey(h), revalue(g), nest(h) | `map` | | the entries under new keys, with new values, or grouped by a function of their keys |
+| weigh(f) | | Z-sets | each weight times f(row): with an image, a sum per group |
+| union | pairs of lattices (the join L × L → L) | pairs of groups (the sum G ⊕ G → G) | the combination of two inputs |
+| pairing ⟨Q, Q′⟩ | lattices (product) | groups (direct sum) | two queries of one input side by side |
+
+Two queries are not operators. The **join** of two relations on a key is a bimorphism on sets, (a ⊔ a′) ⋈ b = (a ⋈ b) ⊔ (a′ ⋈ b) and likewise on the right, and bilinear on Z-sets, with weights multiplied; it keeps both integrated inputs, and a change (δa, δb) changes its result by δa ⋈ b + a ⋈ δb + δa ⋈ δb, with a and b the inputs before the change. The **edge** of R11 takes a lattice with rows to the Z-set of its rows and keeps the integrated input.
+
+**Composition.** Queries compose when the result carrier of the first is the input carrier of the second, and the label of a composite is the label of its last stage:
+
+| then → | monotone | linear |
+|---|---|---|
+| **after monotone** | monotone | linear, through the edge |
+| **after linear** | none: a Z-set has no join | linear |
+
+A composite of operators is an operator, since morphisms compose in SLat and in Ab. A linear stage after monotone ones starts at the edge, the one query that changes the label. A monotone stage after a linear one does not compile. A linear result over state with removals, such as a count, converges on every replica that took the same changes, but it can go down, so it is no threshold read: a decision taken on it once and for all needs a coordination point (planned).
+
+**Derived state.** The result of a query kept up to date from the changes of its input. Its law:
+
+- **incremental equals recomputed**: after every change c₁, …, cₙ, the result kept from the changes equals Q(c₁ ⊕ … ⊕ cₙ); for a monotone query, and for a linear one after the edge, also when a change is delivered more than once
+
+Taking a change into a monotone result returns only the parts that raised it, Δ(change, result), so a change taken twice passes nothing on.
+
+**Partitioned derived state.** A **split** of an input into n **blocks** is a family of restrictions s₀, …, sₙ₋₁ (each keeps the parts whose key, or row, lies in its block) whose combination is the whole, ⊕ᵢ sᵢ(x) = x, and whose rows are disjoint, rows(x) = Σᵢ rows(sᵢ(x)). A restriction is an operator, so each block is kept from its restriction of every change, wherever that change comes from. When placement chooses the blocks, each block is a shard. A query **splits** when
+
+- **partitioned equals whole**: Q(x) = ⊕ᵢ Q(sᵢ(x)), the blocks' results joined (monotone) or added (linear)
+
+Every operator splits, under every split. The edge splits, because the blocks' rows are disjoint. A join splits under splits by its join key. A composite B ∘ A splits when A splits and B is an operator, or when A **keeps splits** (it takes every split of its input to a split of its result, as a filter does and an image does not) and B splits. Each query states whether it is an operator, splits and keeps splits, composition computes the three for a composite, and partitioning a query that does not split does not compile. A `map` split by a function of its rows, with a filter per block, places a linear result by its output group: a key whose value moves to another group leaves its old block, because there the filter's tombstone outranks the old value.
+
+**Contributions.** A block's linear result is a Z-set, which may not cross a hop. It crosses as a contribution: the block's whole partial, stamped (epoch, sequence), where the epoch is that of the evaluator holding the block, fenced by its [hold](#10-holds-and-fences), and the sequence counts the changes it took in that epoch. Contributions keep, per block, the partial with the largest stamp: a product of chains, so a join-semilattice. Their total, the sum of the winning partials, is the result of the whole:
+
+- **contributions total the whole**: delivered in any order and any number of times, while a block moves to a new evaluator that computes its partial from the block's whole input and the old one goes on sending its stale partial, the total equals Q(x)
+
+**Licenses.** Keeping a result from changes instead of recomputing it; keeping a monotone result on any replica, from deltas delivered at least once, in any order and over any topology, with no coordination; splitting a result into blocks placed by key or by output group and combining them; moving a block to another evaluator without a handover protocol, since a newer epoch replaces an older one's contribution.
+
+**In NoXerve.** [`query.rs`](../crates/noxerve-replication/src/query.rs): `Label`, `Carrier`, `Query` (with `HOMOMORPHISM`, `SPLITS` and `KEEPS_SPLITS`), the operators, `Then`, `Edge`, `Join` and `Derived`, and law checkers (`laws::preserves`, `laws::incremental`, `laws::splits`) that a query written elsewhere can run on its own samples. [`partition.rs`](../crates/noxerve-replication/src/partition.rs): `Partitioned` and `Contributions`. [`lattice.rs`](../crates/noxerve-replication/src/lattice.rs): the carriers `Set`, `Max`, `Min`, `Pointwise`, pairs and `map`, each with its optimal delta. Built as pure code; derived state run by the runtime library, declared in the manifest and in the SDK, is planned.
+
+**Law tests.** [`replication/tests/query_laws.rs`](../crates/noxerve-replication/tests/query_laws.rs): the carriers are join-semilattices with optimal deltas, and accumulating a change returns what raised the result (`carriers_are_join_semilattices`, `carrier_optimal_delta_joined_with_its_base_is_the_join`, `accumulating_a_monotone_change_returns_what_raised_the_result`); `monotone_operators_commute_with_joins`; `linear_operators_distribute_over_sums`; `set_join_is_a_bimorphism`; `zset_join_is_bilinear`; `map_operators_act_on_rows`; incremental equals recomputed for monotone queries, linear queries and linear queries after the edge, with duplicate deliveries (`monotone_incremental_equals_recomputed`, `linear_incremental_equals_recomputed`, `edge_incremental_equals_recomputed`, `a_log_keeps_derived_state_from_what_merge_returns`); `composition_follows_the_label_table` and `composition_carries_the_properties`; `partitioned_equals_whole` (by key, by output group and by join key) and `blocks_by_output_group_hold_only_their_groups`; `contributions_total_the_whole`. Checks of the checks: a set's size declared an operator and squared weights declared linear are found (`a_planted_false_operator_is_found`), an edge after an image that makes rows meet does not split (`a_query_that_does_not_split_says_so`), and a monotone stage after a linear one does not compile (a doctest of `Then`). Planting a bug in the join's change, in the `map` filter's tombstone, in the edge's removal, in the composition of `SPLITS`, or in the stamp's epoch makes these tests fail.
+
 ## Composition laws
 
 The combinators of [R7](#r7-task-groups-partly-planned) obey these laws, where 0 is the expression that publishes nothing and ends:
@@ -761,7 +844,7 @@ What they mean for NoXerve:
 
 The tests follow the tiers.
 
-- **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists its law tests; they are in `tests/laws.rs` in the replication, placement and membership crates. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
+- **Runtime primitives get law tests:** one property test per law, small and fast enough to run on every change. Each runtime primitive above lists its law tests; they are in `tests/laws.rs` in the replication, placement and membership crates, with effect keys in `tests/effect_laws.rs` and the change group and queries in `tests/query_laws.rs` of the replication crate. A shared module of generic checks (planned) provides the semigroup, monoid, commutative monoid, semilattice, homomorphism, tree-reduction and scan checks, and the SDK's law declarations call the same checks, so runtime and service laws are checked by one implementation.
 - **Runtime primitives also get deterministic simulations** under reordering, duplication, loss, crashes and pauses. They exist today for membership, `register`, `hold`, the epoch counter, `blob` and the fan-out tree (see [replication.md](replication.md#how-it-is-tested)).
 - **The epoch counter is model checked.** The `noxerve-check` crate runs three real epoch counter replicas and two or three clients with Stateright, with lost requests and replies, duplicates, restarts that keep the stored state, and a replica that loses its state and recovers. It checks the counter's laws on the history of every run, that no replica's ballot goes down, that a replica without its state answers nothing, and that a recovered replica holds every completed epoch. Every order of every request is explored for an increment against a read and a compare-and-set against a read (about 50,000 states each), and longer runs are explored by random walks (5 million states each): five operations of two clients with three faults, and two compare-and-sets racing three reads of a third client while replicas lose their state twice. A nightly run explores every order for an increment against a read with one fault, and a compare-and-set against an increment (about 5 million states each), and 300 million states of random walks. Two planted bugs are found: an operation that counts an answer whose state a recovery lost, and a replica that answers from nothing after losing its state. A third, an operation that counts an epoch a replica adopted in a recovery as held, breaks the laws on a fixed history of the model, and the random walks over three clients find it.
 - **The `hold` runtime primitive is model checked.** The `noxerve-check` crate explores every schedule of the real hold voters and candidates with Stateright, within bounds: 3 voters, 2 candidates and a few rounds. A round is a step of the model in which every candidate may tick once, in any order; no worker reads it. A shared budget of faults is spent on lost, duplicated and postponed messages, a candidate that stalls through a round, a voter that wrongly declares a live candidate dead, a candidate wrongly told that it is suspected, and a crash: a voter that restarts from what it stored, or a candidate that starts again in a new incarnation. The model checks the three epoch properties: each epoch has one holder, epochs grow from holder to holder, and the sink never takes an older epoch after a newer one. Once calm (faults end, and every voter learns the truth about every candidate), it also checks that some candidate comes to have the hold, and that no holder is superseded unless a voter declared it dead. It does not ask that two holders never overlap: a holder that has not yet learned of a newer epoch still holds in its own eyes, and the sink's fence stops its effects. Every change checks a budget of 3 faults (about 460,000 states); a nightly run checks 4 (about 4.3 million).
