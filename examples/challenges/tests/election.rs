@@ -3,10 +3,16 @@
 #![cfg(unix)]
 
 use noxerve_example_challenges::cluster::{Cluster, eventually};
-use noxerve_example_challenges::election::{self, Leader, Sink};
+use noxerve_example_challenges::election::{self, HOLD, Leader, Sink};
+use noxerve_runtime::placement::GroupSalt;
+use noxerve_runtime::replication::hold::succession;
 use noxerve_runtime::{HoldError, Refusal, SinkRefusal};
 
 const SERVICE: &str = "org.example.challenges.election";
+
+/// Attempts that a lone voter must all refuse: enough that a second voter
+/// that voted would make one of them a majority.
+const ATTEMPTS: usize = 8;
 
 /// Offers job `job` to every live worker; returns the indexes of those
 /// whose effect the sink took.
@@ -49,8 +55,19 @@ async fn one_acting_leader_through_crashes_and_partitions() {
     let mut leaders: Vec<Option<Leader>> = (0..3).map(|i| Some(start(&c, i, &sink))).collect();
     let mut job = 0;
 
-    // Someone leads, and keeps leading while nothing fails.
-    let first = until_led(&c, &leaders, &mut job, |_| true).await;
+    // The first-ranked worker leads, and keeps leading while nothing
+    // fails. A worker that ranks later may lead first, while the
+    // first-ranked one has not asked yet (its worker still catches up, say):
+    // it hands the hold over at the first-ranked one's ask, under the next
+    // epoch, and the sink takes that worker's effects from then on.
+    let ids: Vec<_> = (0..3).map(|i| c.worker(i).id()).collect();
+    let order = succession(
+        &GroupSalt::derive(SERVICE.as_bytes()),
+        &c.worker(0).view(),
+        HOLD.as_bytes(),
+    );
+    let ranked_first = ids.iter().position(|&w| w == order[0]).unwrap();
+    let first = until_led(&c, &leaders, &mut job, |i| i == ranked_first).await;
     for _ in 0..20 {
         job += 1;
         assert_eq!(offer(&c, &leaders, job), [first]);
@@ -110,5 +127,65 @@ async fn without_data_directories_nobody_votes() {
     match hold.try_acquire().await {
         Err(HoldError::Refused(Refusal::Recovering)) | Err(HoldError::NoMajority) => {}
         other => panic!("{other:?}"),
+    }
+}
+
+/// No vote of a voter whose disk is lost, nor of a later start: a voter
+/// that lost its state may have voted for an epoch that a round still
+/// counts, and remembers none of it. With the holder down too, the one
+/// voter left is no majority, and nobody is granted the hold; once the
+/// holder's worker is back with its data, a majority grants a newer epoch.
+/// A later start of the voter that lost its state, with its data
+/// directory, still votes on nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voter_that_lost_its_disk_votes_on_nothing() {
+    let mut c = Cluster::start(SERVICE, 3, true, |b, _| election::declare(b)).await;
+    let hold = |c: &Cluster, i: usize| c.worker(i).hold(HOLD).unwrap();
+    let first = hold(&c, 0).acquire().await.unwrap();
+    // Every voter keeps the grant before the disk goes.
+    eventually("every voter keeps the grant", || {
+        (0..3).all(|i| hold(&c, i).holder().is_some_and(|(_, t)| t == first))
+    })
+    .await;
+    c.crash(1).await;
+    c.restart(1, false).await;
+    c.until_views(&[0, 1, 2]).await;
+    // The holder lets go, and its worker goes down: worker 2's voter would
+    // grant, but is alone, whether worker 1 still catches up (it waits for
+    // worker 0's answer) or not.
+    hold(&c, 0).release().await.unwrap();
+    c.crash(0).await;
+    c.until_views(&[1, 2]).await;
+    for _ in 0..ATTEMPTS {
+        assert!(
+            hold(&c, 2).try_acquire().await.is_err(),
+            "a voter that lost its state voted"
+        );
+    }
+    c.restart(0, true).await;
+    c.until_views(&[0, 1, 2]).await;
+    let mut next = None;
+    for _ in 0..100 {
+        if let Ok(t) = hold(&c, 2).try_acquire().await {
+            next = Some(t);
+            break;
+        }
+    }
+    let next = next.expect("a majority grants the hold");
+    assert!(next > first, "{next:?} after {first:?}");
+    hold(&c, 2).release().await.unwrap();
+    // Started again with its data directory, caught up by then, it still
+    // votes on nothing: the attempts below would all be granted if it
+    // did.
+    c.crash(1).await;
+    c.restart(1, true).await;
+    c.until_views(&[0, 1, 2]).await;
+    c.crash(0).await;
+    c.until_views(&[1, 2]).await;
+    for _ in 0..ATTEMPTS {
+        assert!(
+            hold(&c, 2).try_acquire().await.is_err(),
+            "a voter that lost its state voted after a restart"
+        );
     }
 }

@@ -40,6 +40,7 @@ pub mod calls;
 pub mod epoch_model;
 pub mod hold_model;
 pub mod linearizable;
+pub mod move_model;
 pub mod register_model;
 
 use noxerve_placement::WorkerId;
@@ -95,7 +96,7 @@ pub const MODEL: Scheme = Scheme::new(&MODEL_SCHEME);
 /// The scheme of [`Mutant::TrustingFence`].
 pub const TRUSTING: Scheme = Scheme::new(&TRUSTING_SCHEME);
 
-fn owner(key: &VoterKey) -> WorkerId {
+pub(crate) fn owner(key: &VoterKey) -> WorkerId {
     let mut first = [0u8; 8];
     first.copy_from_slice(&key[..8]);
     u64::from_be_bytes(first)
@@ -194,6 +195,15 @@ pub enum Mutant {
     /// successor takes it, whatever the versions they know. A successor
     /// behind the state is then stopped at its first confirm.
     BlindHandover,
+    /// A voter that lost its state votes again, from nothing: it grants an
+    /// epoch it granted before it lost its state, to another candidate.
+    AmnesicVoter,
+    /// A voter that promised a move of its set still grants and confirms
+    /// on it.
+    FrozenVoter,
+    /// An install that leaves a new voter's epochs where they were,
+    /// instead of raising them to the move's floor.
+    MoveWithoutFloor,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug

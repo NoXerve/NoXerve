@@ -948,13 +948,14 @@ impl HoldRt {
                         WorkerError::Invalid(format!("{}: a malformed move", path.display()))
                     })?;
                     // Another worker's state: this worker never voted.
-                    (stored.worker == me).then(|| (stored.durable(), stored.voters, moving))
+                    (stored.worker == me)
+                        .then(|| (stored.durable(), stored.voters, moving, stored.lost))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             },
         };
-        let pinned = stored.as_ref().and_then(|(_, p, _)| p.clone());
+        let pinned = stored.as_ref().and_then(|(_, p, _, _)| p.clone());
         let store = file.map(|f| Arc::new(FileStore(f)) as Arc<dyn VoterStore>);
         let evidence = data_dir.map(|d| d.join("evidence"));
         let evicted = match &evidence {
@@ -1429,11 +1430,24 @@ impl HoldRt {
         }
     }
 
+    /// Takes in that this worker lost its state: a member before this start
+    /// whose data directory holds no state of an earlier one. Its voter, if
+    /// it did not read back a state of its own, votes on nothing from now
+    /// on.
+    pub(crate) fn lost_state(&self) {
+        self.desk.lose();
+    }
+
     /// Pins the voter to the voter set the workers in scope named as this
     /// worker caught up, if they named one; returns whether that is
     /// stored. Run by [`crate::replicas::Replicas::catch_up`] before it
     /// ends.
     pub(crate) async fn learned(&self, mesh: &Mesh) -> bool {
+        // A voter that lost its state keeps knowing it once the worker's
+        // data directory no longer says so, which is after this.
+        if !self.desk.keep_lost().await {
+            return false;
+        }
         let named = self.listed(mesh);
         let Some(set) = named.into_iter().next() else {
             return true;

@@ -287,3 +287,57 @@ fn a_blind_handover_is_found() {
         "a handover to a successor behind the state",
     );
 }
+
+/// A voter whose disk is lost, during a grant or after it, comes back
+/// without its state and votes on nothing from then on: no epoch has two
+/// holders, the sink takes one holder per epoch, and once calm the hold is
+/// still held, by the other two voters.
+#[test]
+fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
+    let m = HoldModel {
+        amnesia: true,
+        ..HoldModel::new(CALM_BY, faults().min(2))
+    };
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let failed: Vec<_> = [
+        "each epoch has one holder",
+        "epochs grow from tenure to tenure",
+        "the sink never takes an older token",
+        "the sink takes one holder per epoch",
+        "once calm, some candidate holds",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, c.discovery(name)?)))
+    .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    assert!(
+        failed.is_empty(),
+        "{:?}",
+        failed.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+}
+
+/// A planted bug: a voter that lost its state votes again, from nothing.
+/// It grants an epoch it granted before to another candidate, which then
+/// holds it too.
+#[test]
+fn a_voter_that_votes_after_losing_its_state_is_found() {
+    let m = HoldModel {
+        amnesia: true,
+        mutant: Mutant::AmnesicVoter,
+        liveness: false,
+        ..HoldModel::new(CALM_BY, 2)
+    };
+    let name = "each epoch has one holder";
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .finish_when(HasDiscoveries::AnyOf([name].into()))
+        .spawn_bfs()
+        .join();
+    let path = c.discovery(name).expect("one epoch, two holders");
+    eprintln!("{name}, voted after losing its state:\n{}", trace(&m, path));
+}

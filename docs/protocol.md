@@ -730,7 +730,7 @@ From a voter to a candidate, each with the voter's signature (below):
 | `released` | round |
 | `refused` | round, refusal, highest |
 
-A refusal is one of `recovering`, `behind` (with the voter's version), `held` (with the holder), `stale` and `superseded`. `version` is the sender's state version; `highest` is the voter's newest granted token.
+A refusal is one of `recovering`, `behind` (with the voter's version), `held` (with the holder), `stale`, `superseded` and `moving` (the voter promised a move of its voter set, section 9.5). `version` is the sender's state version; `highest` is the voter's newest granted token.
 
 Between candidates:
 
@@ -751,7 +751,7 @@ answer = "noxerve hold answer" || 0x00 || lp(instance) || trust || candidate
          || highest.epoch || highest.sequence
 ```
 
-`kind` is one byte: 1 for `pre-vote`, 2 for `released`, 3 for `refused`. `refusal` is one byte: 0 for none, 1 `recovering`, 2 `behind`, 3 `held`, 4 `stale`, 5 `superseded`; `parameter` is the version of `behind`, the holder of `held`, and 0 otherwise. A `released` answer has `highest` `(0, 0)`.
+`kind` is one byte: 1 for `pre-vote`, 2 for `released`, 3 for `refused`. `refusal` is one byte: 0 for none, 1 `recovering`, 2 `behind`, 3 `held`, 4 `stale`, 5 `superseded`, 6 `moving`; `parameter` is the version of `behind`, the holder of `held`, and 0 otherwise. A `released` answer has `highest` `(0, 0)`.
 
 A candidate MUST count a reply only if its signature verifies under the key of the link it came on, and that key's worker id (section 2.4) is a voter of its set.
 
@@ -1614,12 +1614,15 @@ A client's loop ticks every 300 ms in the reference implementation: an operation
 |---|---|---|---|
 | `{"request": {...}}` | `voters`: the candidate's voter set, an array of worker ids in ascending order; `request` | a candidate, to each voter of its set | `reply` or `voters` |
 | `{"reply": {...}}` | `reply`: a voter's reply; `seal`: its signature (below) | a voter | none |
-| `{"voters": [id, ...]}` | the voter set the voter is pinned to | a voter whose pin differs from the request's set | none |
+| `{"voters": [id, ...]}` | the voter set the voter is pinned to; empty from a voter not pinned yet that does not place the request's set | a voter whose pin differs from the request's set | none |
 | `{"peer": {...}}` | `voters`; `message` | a candidate, to another | none |
 | `{"holder": {...}}` | `token`: the holder's epoch, which orders holders; `holding`: a boolean; `certificate`: the certificate of its grant, absent when it stops | the holder, to every other worker in scope, when it acquires or stops | none |
 | `{"proof": {...}}` | `first`, `second`: two votes | a worker that found a proof against a voter (section 7.5), to the other workers in scope | none |
 | `{"pin-query": {...}}` | `id` | a worker that catches up (section 9.5, "Lost state and joining"), to every other worker of its universe | `pin-answer` |
 | `{"pin-answer": {...}}` | `id`; `voters`: the set the sender's voter is pinned to, else the set its candidate uses, in ascending order; empty if it knows none | a worker, also one whose hold has stopped | none |
+| `{"move": request}` | a move request (below) | a mover, to each voter of the old set, and for an install of the new set | `move-reply` |
+| `{"move-reply": reply}` | a move reply (below) | a voter | none |
+| `{"moved": [move, ...]}` | the moves from the set the request named to the set the voter is pinned to, oldest first | a voter pinned to a set that the request's set moved to | none |
 
 The messages of section 7.5 are encoded as follows. An epoch, in a `token` field, is a map of `epoch` and `sequence`; a round is a map of `incarnation` and `seq`; a lifetime, in a `holder` or `successor` field, is a map of `worker` and `incarnation`.
 
@@ -1627,23 +1630,48 @@ The messages of section 7.5 are encoded as follows. An epoch, in a `token` field
 |---|---|
 | request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"confirm": {round, token, version}}`, `{"release": {round, token, successor, version}}`, with `successor` absent when there is none |
 | reply | `{"pre-vote": {round, refusal, highest}}`, with `refusal` absent when the voter would grant; `{"granted": {round, token, holder}}`; `{"released": {round}}`; `{"refused": {round, refusal, highest}}` |
-| refusal | `"recovering"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `"stale"`, `"superseded"` |
+| refusal | `"recovering"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `"stale"`, `"superseded"`, `"moving"` |
 | seal | a map of `key` (the voter's 32-byte public key), `trust` (an unsigned integer, absent when 0) and `signature` (64 bytes): over the vote's bytes for `granted`, over the answer's bytes otherwise (section 7.5) |
 | vote | a map of `token`, `holder` and `seal` |
-| certificate | a map of `token`, `holder` and `votes`, an array of seals in ascending order of key |
+| certificate | a map of `token`, `holder`, `votes`, an array of seals in ascending order of key, and `moves`, the moves from the hold's first voter set to the set whose voters signed the votes, oldest first, absent when empty |
+| ballot | a map of `round` and `mover` |
+| move seal | a map of `key`, `trust` (absent when 0), `highest`: the voter's newest epoch, `holder`: the lifetime it keeps it for, absent if none, and `signature` (64 bytes) over the move's bytes (below) |
+| move | a map of `ballot`, `from` and `to`, arrays of worker ids in ascending order, and `seals`, the move seals of a majority of `from` |
+| move request | `{"freeze": {ballot, from}}`, `{"seal": {ballot, from, to}}`, `{"install": {chain}}` with `chain` an array of moves, oldest first |
+| move reply | `{"promised": {ballot, highest, holder, sealed, moves}}` with `holder` absent if none, `sealed` a map of `ballot` and `to` absent if the voter sealed no move, `moves` absent when empty; `{"sealed": {ballot, seal}}`; `"installed"`; `{"refused": {"promised": ballot}}`; `{"moved": {chain}}` |
 | peer message | `{"back": {rank, version, incarnation, token}}`, `{"take-over": {token, certificate, version}}`, with `certificate` absent for a take-over without one |
 
 Answers go back over the link the request came in on. A worker ignores a `request` whose `voters` does not contain it, and a `reply` whose seal's key is not the key of the link it came on. A `holder` frame without a valid certificate for the receiver's voter set changes nothing.
 
 **Voter set.** A hold's voter set is pinned by the rules that pin a register key's set (above): placed over the universe, chosen only once the worker is settled, and voted for by a voter with no pin only when placement gives it. The voters a worker **places** with extra members `m` are the first `k` workers of the hold's succession order (section 7.5) over its universe and `m`, restricted to the hold's scope (section 7.5; for a machine hold, the workers whose `node` metadata is the worker's own, and `m`), sorted. `k` is a parameter of the hold; by default it is `min(5, n)` for `n` such workers, minus one if that is even; with fewer than `k` workers there is none. A worker is **settled** once its first view is complete and, if it started without state, it has caught up. Its first view is complete once its membership join finished (the member it joined through answered with its member list; at once for a worker that starts a group), every worker the `admitted` frame it joined with listed is in its view or membership declared it dead or gone, and its view's members then stayed the same for one round of membership (section 9.2). Each is an event; a worker MUST NOT stand a count of rounds in for one. The set is **pinned**: it does not follow later views.
 
-1. A voter that has not pinned a set answers a request only if its `voters` is the set it places with the request's `voters` as `m`, and only once its worker has caught up; before that it answers `recovering`. It pins the request's `voters` when it first grants, and stores the pin with its durable state, before the reply leaves.
-2. A voter pinned to a set answers a request that names another set with `voters` and its own set, and changes nothing.
+1. A voter that has not pinned a set answers a request only if its `voters` is the set it places with the request's `voters` as `m`, and only once its worker has caught up; before that it answers `recovering`, and after it, to a request for another set, `voters` with an empty set. It pins the request's `voters` when it first grants, and stores the pin with its durable state, before the reply leaves. A pinned voter votes whether its worker catches up or not.
+2. A voter pinned to a set answers a request that names another set with `voters` and its own set, and changes nothing; if the request's set moved to its set, it answers with `moved` and the moves instead.
 3. A candidate uses, in this order: the set its own voter is pinned to; a set that another worker advertises in its metadata (section 9.2), or named in a `pin-answer` as it caught up, the one most workers name if they differ; a set a voter answers with; or, if it contends and is settled, the set it places with no `m`. Until a voter names its set, it places it again, between attempts, whenever its universe grows.
 4. Every worker advertises the set its voter is pinned to.
 5. A worker that catches up sends `pin-query` for each hold to every other worker of its universe until each has answered. A worker that receives `pin-query` adds the sender to its universe before it answers. Before the catching-up worker answers anything, it pins its voter, and stores the pin, to the set most `pin-answer`s from workers in the hold's scope named, if any named one, also when the set does not hold it.
 
-**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage, and store a change before the reply that follows from it leaves; a voter whose write fails keeps its old state and sends no reply. A worker that cannot store state MUST answer every request with `recovering`: with a `pre-vote` reply or a `refused` reply whose refusal is `recovering` and whose `highest` is `(0, 0)`. A worker that starts with stored state votes at once. A stored state that does not say whether its holder released counts as released; a stored `highest` may carry a sequence, and the next grant takes the next epoch all the same.
+**Moves.** A set `V` smaller than the set placement gives moves to `T ⊋ V` in one round of Paxos on `V`, under a ballot `(round, mover)`, ordered by round, then mover:
+
+1. **Freeze.** A voter pinned to `V` that gets `freeze` with a ballot larger than every one it promised promises it, stores the promise, and answers `promised` with its newest epoch, the holder it keeps that epoch for (none if released), the move it sealed, if any, and the moves into `V`. Otherwise it answers `refused` with the ballot it promised. Once it promised a move, it refuses every `pre-vote`, `grant`, `confirm` and `release` with `moving`.
+2. **Seal.** With `promised` from a majority of `V`, the mover sends `seal` with the `to` of the sealed move with the largest ballot among them, or its own `T` if none. A voter that promised no larger ballot stores the sealed move and answers `sealed` with its move seal, signed over:
+
+   ```text
+   move = "noxerve hold move" || 0x00 || lp(instance) || trust || ballot.round || ballot.mover
+          || |from| || from... || |to| || to... || highest.epoch || highest.sequence
+          || kept || holder.worker || holder.incarnation
+   ```
+
+   with every integer 64-bit big-endian, `kept` one byte, 1 if the voter keeps `highest` for a holder and 0 with zero holder fields if not. The move seals of a majority of `V` with one ballot and one `to` are the move. Its **floor** is the largest `highest` among its seals; it **carries** the holder that every seal at the floor names, if they all name the same one.
+3. **Install.** The mover sends `install` with the moves from the hold's first set to `T` to every voter of `V` and `T`. A voter checks each move from its own set on (from the last move, if it is not pinned): each from the set the one before ends at, with valid seals of distinct keys of a majority of its `from`. It pins `T`, stores the moves, clears its promise and sealed move, and, if it is in `T` and its newest epoch is below the floor, takes the floor, kept for the carried holder and not released, or released if none is carried; then it answers `installed`. A voter pinned to a set the moves do not start from answers `moved` with its own moves. The move is complete once a majority of `T` answered `installed`.
+
+A mover that gets `refused` moves again under a larger ballot after a number of its rounds set by its rank; one that gets `moved` installs those moves. A worker that holds the hold on a set smaller than the one placement gives it moves it, to `V` and the first workers of the succession order over its universe that are not in `V`, up to `k`; a worker refused with `moving` completes the move under way. A set never moves to itself.
+
+A candidate that learns moves ending at another set than its own uses the set they end at and sends its current round there under a new round id; a holder keeps its epoch, and the certificate its first confirm there gathers carries the moves. A candidate that gets `voters` with a set its moves start from, or an empty set from a voter of its own set, sends that voter `install` with its moves.
+
+A fence that pinned a voter set takes a certificate's `moves` before the certificate: from the move whose `from` is its set on, each valid as above. It then raises its newest epoch to the largest floor among them and takes certificates of the set they end at. A certificate whose votes are of a set the fence has not taken a move to is refused.
+
+**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage, and store a change before the reply that follows from it leaves; a voter whose write fails keeps its old state and sends no reply. A worker that cannot store state MUST answer every request with `recovering`: with a `pre-vote` reply or a `refused` reply whose refusal is `recovering` and whose `highest` is `(0, 0)`. A worker that starts with stored state votes at once. A voter also keeps its promised ballot, its sealed move and the moves into its set. A worker that lost its state (section 9.5, a member before this start whose data directory holds no state of an earlier one) MUST answer every request with `recovering`, and every move request with nothing, from then on, unless its voter read back a state of its own; it stores that it lost its state before it ends its catch-up, so that a later start does the same. A stored state that does not say whether its holder released counts as released; a stored `highest` may carry a sequence, and the next grant takes the next epoch all the same.
 
 **Verdicts.** A voter takes its verdicts from membership (section 9.2): a worker that joined or came back is alive, a suspected one is alive, one that died or left is dead, and, once the worker has run long enough to have heard the group, a worker that membership does not know is dead. It learns a worker's incarnation from the `hello` of each link the worker opens (section 9.1). A worker that membership tells it was suspected, and that refuted the suspicion, stops having the hold and asks again (section 7.5, candidate rule 4).
 

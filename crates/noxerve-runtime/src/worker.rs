@@ -1192,6 +1192,12 @@ impl WorkerBuilder {
             }
             mesh.state.started_empty()?;
         }
+        // A voter of a worker that lost its state does not vote again.
+        if mesh.state.is_amnesic() {
+            for hold in mesh.holds.values() {
+                hold.lost_state();
+            }
+        }
         let (universe, catching_up) = mesh.state.take_restored();
         mesh.restore_pins(universe, catching_up);
         if catching_up {

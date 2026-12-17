@@ -173,7 +173,11 @@ A **key** is a byte string; a **domain** separates unrelated uses of keys (a ser
 
 **Unfolding.** A fence that takes any epoch it is shown is fenced out by anyone who can send it a large one; a certified fence is fenced out only by an epoch a quorum of V granted. Shown a second valid certificate for an epoch it took, naming another holder, it refuses it and keeps the two as proofs against the voters in both. A plain fence remains for sinks that cannot check signatures, and trusts whoever can reach them.
 
-**Laws.** Tests: `sink_fence_refuses_stale_tokens`, `sink_fence_takes_each_key_at_most_once`, `sink_fence_is_idempotent_under_duplicate_delivery`, `the_fence_takes_only_certified_epochs_and_catches_equivocation`, `a_certificate_needs_a_quorum_of_distinct_valid_voters`; in the model checker, `a_forged_certificate_is_refused`, `a_trusting_fence_is_found` and `a_sink_without_certificates_is_found`.
+**Definition.** A **move** of an instance's voters is an arrow V → T between voter sets with V ⊊ T, certified by a quorum of V: each voter's seal of (V, T, ballot) with the newest epoch it granted. The largest of those epochs is the move's **floor**. The moves of an instance compose into one chain V₀ → V₁ → ⋯ → Vₙ, and a voter set of the chain is the codomain of at most one move.
+
+**Unfolding.** Every epoch granted on V was voted by a quorum of V, which meets the quorum that sealed the move, so the floor is at least every epoch granted on V; a voter of T grants only above the floor. The epochs granted along the chain therefore form one counter, with at most one holder per epoch, and the holder of the floor keeps its epoch on T. A certified fence pinned to V takes a certificate of T only together with the moves from V to T, and then raises its epoch to their floor: it follows the chain, and never takes an epoch that V's quorum did not order.
+
+**Laws.** Tests: `sink_fence_refuses_stale_tokens`, `sink_fence_takes_each_key_at_most_once`, `sink_fence_is_idempotent_under_duplicate_delivery`, `the_fence_takes_only_certified_epochs_and_catches_equivocation`, `a_certificate_needs_a_quorum_of_distinct_valid_voters`; in the model checker, `a_forged_certificate_is_refused`, `a_trusting_fence_is_found` and `a_sink_without_certificates_is_found`. Moves: `a_hold_used_alone_moves_to_three_with_its_holder`, `two_movers_with_different_sets_move_to_one`, `an_install_without_a_quorum_of_the_old_set_changes_nothing`.
 
 ### 11. Calls
 

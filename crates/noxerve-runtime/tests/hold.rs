@@ -552,8 +552,11 @@ async fn joiners_use_the_voter_set_pinned_before_they_joined() {
 /// carries; and the next epoch, granted by the new voters, is newer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_used_alone_moves_to_three_voters_with_its_holder() {
-    // Only the first worker asks for the hold: the others vote.
-    let opts = options();
+    // Only the first worker asks for the hold: the others vote. While the
+    // voters are frozen, the holder's confirms are refused; it stops after
+    // `stop_after` rounds without one, which a slow runner can spend on the
+    // joiners' start, so the test gives it many.
+    let opts = options().stop_after(400);
     for _ in 0..3 {
         let dir = tempfile::tempdir().unwrap();
         let first = worker(dir.path(), 0, None, &opts, true).await;

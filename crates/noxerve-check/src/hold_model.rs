@@ -30,6 +30,10 @@
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
+//!   With [`HoldModel::amnesia`], a crashed voter may instead come back
+//!   without its state, as a worker whose disk was lost: it answers every
+//!   request with `recovering` from then on, as the runtime library's voter
+//!   of a worker that lost its state does.
 //! - **Faults.** Every loss, postponement, duplicate, stall, wrong verdict
 //!   and crash counts against one budget, [`HoldModel::faults`]: the model
 //!   explores every placement of up to that many faults, of any kind, at
@@ -77,7 +81,7 @@ use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
     Holder, Instance, Output, PeerMessage, Proof, SignedReply, SinkFence, StopReason, Verdict,
-    VoteSeal, VoterDurable, VoterSet, next_token,
+    VoteSeal, VoterDurable, VoterSet, next_token, recovering,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -180,6 +184,8 @@ impl Net {
 enum Voter {
     Up(HoldVoter),
     Down(VoterDurable),
+    /// Back without its state: it votes on nothing.
+    Lost,
 }
 
 impl Voter {
@@ -187,6 +193,7 @@ impl Voter {
         match self {
             Self::Up(v) => v.durable(),
             Self::Down(d) => *d,
+            Self::Lost => VoterDurable::default(),
         }
     }
 }
@@ -315,6 +322,8 @@ pub enum Action {
     Forge,
     /// A crashed voter starts again.
     Restart(WorkerId),
+    /// A crashed voter starts again without its state.
+    RestartLost(WorkerId),
     /// The holder hands the hold to the other candidate's lifetime.
     HandOver(WorkerId, WorkerId),
     /// The holder writes: its state version rises past the others'.
@@ -346,6 +355,8 @@ pub struct HoldModel {
     pub liar: Option<WorkerId>,
     /// The forger sends the sink one effect under a made-up certificate.
     pub forge: bool,
+    /// A crashed voter may come back without its state.
+    pub amnesia: bool,
 }
 
 impl HoldModel {
@@ -377,6 +388,7 @@ impl HoldModel {
             liveness: true,
             liar: None,
             forge: false,
+            amnesia: false,
         }
     }
 
@@ -450,10 +462,10 @@ impl HoldModel {
         let mut out = format!("r={}{}", w.round, if w.calm { " calm" } else { "" });
         for (v, id) in w.voters.iter().zip(self.voters()) {
             let d = v.durable();
-            let up = if matches!(v, Voter::Up(_)) {
-                ""
-            } else {
-                " down"
+            let up = match v {
+                Voter::Up(_) => "",
+                Voter::Down(_) => " down",
+                Voter::Lost => " lost",
             };
             let holder = d
                 .holder
@@ -585,15 +597,18 @@ impl HoldModel {
                     return;
                 };
                 let incarnation = w.candidates[c].incarnation;
-                let Voter::Up(voter) = &mut w.voters[v] else {
-                    return;
-                };
-                // The link names the sender's lifetime.
-                voter.lifetime(from, incarnation);
-                let reply = if self.liar == Some(to) {
-                    lie(from, incarnation, &request)
-                } else {
-                    answer(self.mutant, voter, from, &request)
+                let reply = match &mut w.voters[v] {
+                    Voter::Down(_) => return,
+                    Voter::Lost => recovering(&request),
+                    Voter::Up(voter) => {
+                        // The link names the sender's lifetime.
+                        voter.lifetime(from, incarnation);
+                        if self.liar == Some(to) {
+                            lie(from, incarnation, &request)
+                        } else {
+                            answer(self.mutant, voter, from, &request)
+                        }
+                    }
                 };
                 let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
                 w.net.insert(Envelope {
@@ -811,8 +826,13 @@ impl Model for HoldModel {
         for (v, &id) in w.voters.iter().zip(self.voters()) {
             match v {
                 Voter::Up(_) if crash => actions.push(Action::Crash(id)),
-                Voter::Up(_) => {}
-                Voter::Down(_) => actions.push(Action::Restart(id)),
+                Voter::Up(_) | Voter::Lost => {}
+                Voter::Down(_) => {
+                    actions.push(Action::Restart(id));
+                    if self.amnesia {
+                        actions.push(Action::RestartLost(id));
+                    }
+                }
             }
         }
         if crash {
@@ -835,7 +855,7 @@ impl Model for HoldModel {
                         *voter = Voter::Up(HoldVoter::from_durable(*d));
                     }
                     let Voter::Up(voter) = voter else {
-                        unreachable!()
+                        continue;
                     };
                     for (c, &id) in w.candidates.iter().zip(&self.candidates) {
                         voter.verdict(id, Verdict::Alive);
@@ -949,6 +969,14 @@ impl Model for HoldModel {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
                 w.voters[v] = Voter::Up(HoldVoter::from_durable(d));
+            }
+            Action::RestartLost(id) => {
+                let v = self.voter_index(id)?;
+                w.voters[v] = if self.mutant == Mutant::AmnesicVoter {
+                    Voter::Up(HoldVoter::new())
+                } else {
+                    Voter::Lost
+                };
             }
             Action::HandOver(id, to) => {
                 w.handed = true;
