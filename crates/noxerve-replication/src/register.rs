@@ -88,7 +88,8 @@
 //! most [`PATIENCE`] such polls in any case, so a proposer that stopped
 //! holds nobody up for good. The highest-ranked proposer never waits, so
 //! one of any set of contenders completes. Nothing here reads a clock: a
-//! tick is one round of the caller's loop.
+//! tick is one round of the caller's loop. The epoch counter's rounds
+//! contend by the same rule ([`crate::epoch`]).
 //!
 //! # Outcomes under contention
 //!
@@ -144,11 +145,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
+use crate::contention::{Next, Ranking, Wait};
 use crate::{Error, Incarnation, Quorum, Stamp};
 
-/// How many polls an operation that waits for a higher-ranked proposer's
-/// round makes before it goes on regardless.
-pub const PATIENCE: u32 = 3;
+pub use crate::contention::PATIENCE;
 
 /// The most tags a value's lineage keeps: an operation can tell whether it
 /// took effect as long as fewer rounds than this made new values after its
@@ -769,17 +769,6 @@ enum Trace {
     Unknown,
 }
 
-/// A wait for a higher-ranked proposer's round.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Waiting {
-    /// The round's ballot.
-    ballot: Tag,
-    /// Polls made so far that showed it unresolved.
-    polls: u32,
-    /// A read quorum answered the current poll, unresolved.
-    polled: bool,
-}
-
 /// One read or write, run by a client: a state machine that takes replies
 /// and returns requests.
 #[derive(Clone, Debug)]
@@ -809,9 +798,10 @@ pub struct Operation<V> {
     found: (Tag, Option<V>, Vec<Tag>),
     /// What the store phase stores: tag, value and lineage.
     store: (Tag, Option<V>, Vec<Tag>),
-    /// Proposers in order of rank, highest first.
-    ranking: Vec<WorkerId>,
-    waiting: Option<Waiting>,
+    /// The order in which proposers go.
+    ranking: Ranking,
+    /// The round of a higher-ranked proposer it waits for.
+    waiting: Option<Wait<Tag>>,
     outcome: Option<Outcome<V>>,
 }
 
@@ -847,7 +837,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             mine: Vec::new(),
             found: (Tag::default(), None, Vec::new()),
             store: (Tag::default(), None, Vec::new()),
-            ranking: Vec::new(),
+            ranking: Ranking::default(),
             waiting: None,
             outcome: None,
         };
@@ -907,7 +897,7 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// rather than bidding again. Proposers left out rank below every one
     /// listed; ties go by worker id, incarnation and operation.
     pub fn set_ranking(&mut self, ranking: Vec<WorkerId>) {
-        self.ranking = ranking;
+        self.ranking = Ranking::new(ranking);
     }
 
     /// The operation's number and current attempt.
@@ -970,18 +960,18 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// an operation that waits for another proposer's round polls again,
     /// and goes on after [`PATIENCE`] polls that found it unresolved.
     pub fn tick(&mut self) -> Outgoing<V> {
-        if let (Phase::Wait, Some(w)) = (self.phase, &mut self.waiting)
-            && w.polled
-        {
-            w.polls += 1;
-            w.polled = false;
-            if w.polls >= PATIENCE {
-                return self.prepare();
+        let next = match (self.phase, &mut self.waiting) {
+            (Phase::Wait, Some(w)) => w.tick(),
+            _ => Next::Wait,
+        };
+        match next {
+            Next::Wait => self.resend(),
+            Next::Poll => {
+                self.id.attempt += 1;
+                self.enter(Phase::Wait)
             }
-            self.id.attempt += 1;
-            return self.enter(Phase::Wait);
+            Next::Bid => self.prepare(),
         }
-        self.resend()
     }
 
     fn enter(&mut self, phase: Phase) -> Outgoing<V> {
@@ -1014,27 +1004,12 @@ impl<V: Clone + PartialEq> Operation<V> {
         self.enter(Phase::Prepare)
     }
 
-    /// The order in which proposers go: smaller first.
-    fn precedence(
-        &self,
-        writer: WorkerId,
-        incarnation: Incarnation,
-        op: u64,
-    ) -> (usize, WorkerId, Incarnation, u64) {
-        let rank = self
-            .ranking
-            .iter()
-            .position(|&w| w == writer)
-            .unwrap_or(usize::MAX);
-        (rank, writer, incarnation, op)
-    }
-
     /// Whether this operation yields to the round of `ballot`.
     fn yields_to(&self, ballot: &Tag) -> bool {
-        let me = (self.client, self.id.incarnation, self.id.op);
-        let other = (ballot.writer, ballot.incarnation, ballot.op);
-        other != me
-            && self.precedence(other.0, other.1, other.2) < self.precedence(me.0, me.1, me.2)
+        self.ranking.yields(
+            (self.client, self.id.incarnation, self.id.op),
+            (ballot.writer, ballot.incarnation, ballot.op),
+        )
     }
 
     /// A phase was rejected for `above`: wait for that round if its
@@ -1042,11 +1017,7 @@ impl<V: Clone + PartialEq> Operation<V> {
     fn rejected(&mut self, above: Tag) -> Outgoing<V> {
         self.above = self.above.max(above);
         if self.yields_to(&above) {
-            self.waiting = Some(Waiting {
-                ballot: above,
-                polls: 0,
-                polled: false,
-            });
+            self.waiting = Some(Wait::new(above));
             self.id.attempt += 1;
             return self.enter(Phase::Wait);
         }
@@ -1196,25 +1167,15 @@ impl<V: Clone + PartialEq> Operation<V> {
         };
         let (tag, _, _) = self.answers.found();
         let promised = self.answers.promised();
-        if tag >= w.ballot {
-            // The round stored its value: go on, and find it.
-            return self.prepare();
-        }
-        if promised > w.ballot {
-            if !self.yields_to(&promised) {
-                return self.prepare();
+        match w.polled(tag, promised, |b| self.yields_to(b)) {
+            // The round stored its value, or a round of a proposer that
+            // does not go first passed it: go on, and find the value.
+            Next::Bid => self.prepare(),
+            _ => {
+                self.waiting = Some(w);
+                Vec::new()
             }
-            // A newer round, of a proposer ranked above this one too.
-            w = Waiting {
-                ballot: promised,
-                polls: 0,
-                polled: true,
-            };
-        } else {
-            w.polled = true;
         }
-        self.waiting = Some(w);
-        Vec::new()
     }
 
     /// Decides what to store under the ballot, once a read quorum promised

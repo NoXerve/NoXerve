@@ -2153,7 +2153,11 @@ pub enum SinkRefusal {
 ///
 /// Effect ids should come from the request an effect answers, so that a new
 /// holder redoing unanswered work produces the same ids. Taken ids are kept
-/// for good.
+/// for good: an id is taken once, whatever the epoch, and a newer holder
+/// that redoes it is refused [`SinkRefusal::Duplicate`], which it takes
+/// as done. A sink whose effects a newer epoch must be able to redo, with
+/// the newest outcome kept, needs a ledger of each id's epoch and outcome
+/// instead (`docs/protocol.md`, section 7.5).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SinkFence<K> {
     newest: Option<Stamp>,

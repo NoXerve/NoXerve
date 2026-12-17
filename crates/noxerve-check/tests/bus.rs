@@ -11,6 +11,14 @@ use noxerve_check::bus::{self, Bus, Params};
 /// every change.
 const REGRESSIONS: &[(u64, &str)] = &[
     (
+        20804061086,
+        "two epoch rounds passed each other's ballots hundreds of times: neither yielded",
+    ),
+    (
+        20805005227,
+        "a tenure handed over by a handover begun before healing was taken for one asked after",
+    ),
+    (
         20804071531,
         "an attempt took a late handover of an epoch older than one granted before it began",
     ),
@@ -114,8 +122,8 @@ const REGRESSIONS: &[(u64, &str)] = &[
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. About one seed in twenty finds it.
-const MISSED_GRANT: &[u64] = &[27, 88, 92];
+/// protocol as it is passes. About one seed in thirty finds it.
+const MISSED_GRANT: &[u64] = &[39, 59, 90];
 
 #[test]
 fn seeds_pass() {
@@ -126,6 +134,7 @@ fn seeds_pass() {
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
     let (mut overlap, mut fenced, mut handovers) = (0, 0, (0, 0));
+    let mut bids = 0;
     let mut failed = Vec::new();
     for &seed in &seeds {
         match bus::run(Params::for_seed(seed), seed) {
@@ -139,6 +148,7 @@ fn seeds_pass() {
                 fenced += r.fenced;
                 handovers.0 += r.handovers.0;
                 handovers.1 += r.handovers.1;
+                bids = bids.max(r.epoch_bids);
             }
             Err(e) => failed.push(format!("seed {seed}: {e}")),
         }
@@ -148,7 +158,8 @@ fn seeds_pass() {
         "{} seeds: hold held {:.1}% of the time, {:.1}% once settled; \
          {tenures} tenures, {ops} register operations, {crashes} crashes; \
          holders overlapped for {overlap} µs at most, the sink fenced {fenced} effects; \
-         {} handovers, {} held by their successor",
+         {} handovers, {} held by their successor; \
+         an epoch operation started {bids} rounds at most",
         seeds.len(),
         100.0 * held / n,
         100.0 * settled / n,
