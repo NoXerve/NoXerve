@@ -566,6 +566,90 @@ A choice that needs more numbers than one draw seeds a generator of its own from
 
 A worker never chooses from the operating system's randomness; that is kept for secrets, such as keys. [`spec/vectors/draw.json`](../spec/vectors/draw.json) lists draw keys from seeds, draws at the three kinds of pedigree with their indices for `n` from 2 to 16, and two-choices candidates for several attempts.
 
+### 6.11 Hierarchy
+
+The **hierarchy** groups nodes by the cost of communicating between them. Every process that holds the same cost table computes the same hierarchy, bit for bit.
+
+**Costs.** A cost is a value of `ℕ ∪ {∞}`: an unsigned 32-bit integer, or `∞`, which is larger than every integer. A **cost table** is a hierarchy epoch `η` (an unsigned 64-bit integer), a set of node identifiers (unsigned 64-bit integers), and entries `(a, b, cost)`. The table is read as a symmetric dissimilarity `d` over its nodes:
+
+- `d(a, a) = 0`, and an entry of a node with itself is ignored;
+- a pair given in more than one entry, in either order, costs the least of its entries;
+- a pair given in no entry costs `∞`, and an entry that names a node outside the table is ignored.
+
+`d` need not satisfy the triangle inequality. Under the node convention, `d(a, b) ≥ 1` for distinct nodes, since cost 0 means one machine. The epoch names the table; it does not enter the computation.
+
+**Declared cost.** An operator may instead give each node a **location path**, a sequence of place names such as `["asia", "taipei", "rack-3"]`, compared as exact byte strings. With `K` the length of the longest path, two distinct nodes whose paths share a common prefix of `c` places cost `K + 1 − c`: the node itself is the last step of its own path, so nodes with equal paths cost 1. A node given more than once keeps its least path in lexicographic order.
+
+**Distance.** The distance `u(a, b)` is the subdominant ultrametric of `d`:
+
+```text
+u(a, a) = 0
+u(a, b) = min over paths a = x0, x1, ..., xk = b of max_i d(x_i, x_i+1)      for a ≠ b
+```
+
+the least, over paths through the table's nodes, of the largest cost along the path. If `a` or `b` is not a node of the table and `a ≠ b`, `u(a, b) = ∞`. `u` satisfies `u(a, c) ≤ max(u(a, b), u(b, c))` and `u ≤ d`, and it is the largest such function below `d`. For declared costs, `u = d`. The reference implementation computes `u` by Kruskal's algorithm over the entries, ordered by `(cost, smaller id, larger id)`: `u(a, b)` is the largest cost on the spanning tree's path from `a` to `b`. Any algorithm that gives the same `u` conforms.
+
+**Balls.** For a node `p` and a radius `r`, the **ball** `B(p, r)` is the set of nodes `q` with `u(p, q) ≤ r`; for `r = ∞` it is every node, listed in the table or not. A **cluster** is a ball, a **node** is `B(p, 0)` under the node convention, and the **root cluster** is `B(p, ∞)`. Two balls are nested or disjoint, every node of a ball gives the same ball at the same radius, and the balls of one radius partition the nodes. A ball's **height** is the largest distance between two of its nodes (`∞` for the root cluster), and its **least node** is its least identifier.
+
+**Cover.** Given a list of nodes, one entry per candidate (section 6.12), so that a node may appear more than once, `cover(p, k)` is the least radius `r` for which `B(p, r)` holds at least `k` entries: the `k`-th smallest of `u(p, n)` over the entries. `cover(p, 0) = 0`, and `cover(p, k) = ∞` when there are fewer than `k` entries.
+
+### 6.12 Select
+
+Select chooses candidates for a key at a scope. It is a pure function of its inputs, computed alike by every process that holds them.
+
+**Inputs.**
+
+| Input | Type |
+|---|---|
+| `salt`, `domain`, `key` | as in sections 6.2 and 6.3 |
+| candidates | a view epoch `e` and entries `(id, node, weight)`: unsigned 64-bit id and node, unsigned 32-bit weight |
+| hierarchy | a cost table at a hierarchy epoch `η` (section 6.11) |
+| scope | the root; a ball around a node, with a radius or `cover(k)`; or the key's home at a radius |
+| order | global, or local from a node |
+| count | `N(n)`; an exact share `(p, min, max)`; or a sampled share `p`. Shares are in parts per million, unsigned 32-bit |
+
+The candidates are a set by id: an id given in more than one entry keeps the entry with the largest weight, and among those the least node. A candidate is **eligible** when its weight is above 0. A candidate of weight 0 is never selected and never counted.
+
+**Global order.** For each candidate `m`, with `S(m)` its score (section 6.3) and `W(m)` its weighted score at its weight (section 6.5), the global order lists candidates by `(W(m), S(m), m)` descending. Each candidate's key depends only on the candidate, so the order of a set of candidates is the global order restricted to it.
+
+**Local order from node `p`.** Candidates by `u(p, node)` ascending, and by the global order among candidates at the same distance.
+
+**Scope.** The candidates **in scope** are the eligible candidates whose node lies in the scope's ball:
+
+- **Root:** every eligible candidate; the radius is `∞`.
+- **Around `p` at radius `r`:** `B(p, r)`.
+- **Around `p` at `cover(k)`:** `B(p, r)` for `r = cover(p, k)` over the nodes of the eligible candidates, one entry per candidate.
+- **Home at radius `r`:** `home(key, r)`, below.
+
+**Home.** `home(key, r)` is the ball of radius `r` that the key ranks first among the balls of radius `r` that hold an eligible candidate. Each such ball is named by its least node `b`, weighted by the sum `w` of the weights of the eligible candidates in it (an unsigned 64-bit integer), and ordered by `(W, S, b)` descending, where `S` is the score of `b` under the domain `domain || "/home"` and `W = (w << 64) / L(h)` from that score as in section 6.5. At `r = ∞` the home is the root cluster. With no eligible candidate there is no home and nothing is selected.
+
+**Counts.** With `c` candidates in scope, ranked in the chosen order:
+
+- **`N(n)`:** the first `min(n, c)`.
+- **Exact share `(p, min, max)`:** the first `size` of the ranking, where `p` above 1,000,000 counts as 1,000,000 and, in 128-bit arithmetic,
+
+  ```text
+  size = min(c, min(max, max(min, ceil(p × c / 1000000))))
+  ```
+
+- **Sampled share `p`:** every candidate in scope for which `sampled(m, p)` holds, in ranking order:
+
+  ```text
+  sampled(m, p) = false                              if weight(m) = 0 or p = 0
+                  true                               if p ≥ 1000000
+                  L(h) ≤ weight(m) × L(h_p)          otherwise (128-bit)
+      where h   = u64be-decode(S(m)[0..8]) | 1       as in section 6.5
+            h_p = ((1000000 − p) << 64) / 1000000    128-bit, rounded down
+  ```
+
+  A candidate of weight `w` is selected with chance `1 − (1 − p / 10^6)^w`. The decision depends only on the salt, the domain, the key, the candidate's id and weight, and `p`, so every process, the candidate included, makes it alone and alike, without a view.
+
+**Result.** The selected ids in ranking order, the radius the scope came to (`cover(k)` as the cost it resolved to), and the epochs `(e, η)` of the inputs.
+
+**Agreement.** A selection is as agreed as its inputs. Two processes agree on a sampled share for every candidate they both consider. Every other selection is agreed between processes that hold the same candidates and the same hierarchy; a selection on which correctness depends (voters, replica sets of linearizable keys, exact shares) is computed from an agreed view and an agreed hierarchy and names both epochs, so that a receiver that knows a newer epoch can refuse what was decided on an older one (planned, with the agreed view and the agreed hierarchy).
+
+**Disruption.** At a fixed scope, removing a candidate that `N(n)` or a sampled share did not select changes nothing; a new candidate changes `N(n)` only by entering it, and a sampled share only by its own selection; a join or a leave changes at most two candidates of an exact share. [`spec/vectors/select.json`](../spec/vectors/select.json) lists distances, balls, heights and covers for a declared and a measured cost table, selections for every kind of scope, order and count, sampled decisions and exact sizes.
+
 ## 7. Fencing: stamps and quorums
 
 ### 7.1 Stamps
@@ -1752,6 +1836,7 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `datatype.json` | payload encodings, including nested callables, and how the reference decoder treats other inputs (section 5) |
 | `placement.json` | salts, scores, `h`, `L` and weighted scores, `place`, `place_on`, needs and `prefer_cluster` results, the last under the key `prefer_site` (section 6) |
 | `draw.json` | draw keys, draws at every kind of pedigree and label with their indices, two-choices candidates by attempt (sections 6.9 and 6.10) |
+| `select.json` | distances, balls, heights and covers of a declared and a measured cost table; selections at every kind of scope, order and count; sampled decisions; exact sizes (sections 6.11 and 6.12) |
 | `fencing.json` | tag order, stamped writes, freshest reads, quorum validity (section 7) |
 | `effects.json` | effect key and argument hashes, slots and their register keys, root and child request ids, slot values byte for byte (sections 9.3 and 9.11) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
@@ -1761,7 +1846,7 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |
 | `credentials.json` | issuer keys and key ids, issued, attenuated and crafted credentials byte for byte, checks with their results, target patterns (section 14) |
 
-The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-placement/tests/draw_vectors.rs`, `crates/noxerve-replication/tests/effect_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, and the draw and effect vector tests one of sections 6.10 and 9.11, each written from this text.
+The tests in `crates/*/tests/vectors.rs`, `crates/noxerve-pkg/tests/signing_vectors.rs`, `crates/noxerve-placement/tests/draw_vectors.rs`, `crates/noxerve-placement/tests/select_vectors.rs`, `crates/noxerve-replication/tests/effect_vectors.rs`, `crates/noxerve-replication/tests/fencing_vectors.rs`, `crates/noxerve-replication/tests/epoch_vectors.rs`, `crates/noxerve-runtime/tests/blob_vectors.rs` and `crates/noxerve-runtime/tests/state_vectors.rs` check the code against these files. The placement tests include a second implementation of section 6, and the draw, select and effect vector tests one of sections 6.10, 6.11 and 6.12, and 9.11, each written from this text.
 
 ## 13. Open questions
 
