@@ -59,6 +59,14 @@
     },
     {
       "callables": 0,
+      "data": "a163496e74c34105",
+      "name": "int, negative bignum tag",
+      "value": {
+        "int": -6
+      }
+    },
+    {
+      "callables": 0,
       "data": "a163496e74f93e00",
       "error": "decode",
       "name": "int, given as a float"
@@ -84,6 +92,30 @@
       "data": "a165466c6f617401",
       "error": "decode",
       "name": "float, given as an int"
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f97c11",
+      "name": "float, binary16 NaN with a payload",
+      "value": {
+        "float": "7ff8440000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174fa7f800001",
+      "name": "float, binary32 signaling NaN",
+      "value": {
+        "float": "7ff8000020000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f98001",
+      "name": "float, binary16 subnormal",
+      "value": {
+        "float": "be70000000000000"
+      }
     },
     {
       "callables": 0,
@@ -159,6 +191,28 @@
       "value": {
         "int": 1
       }
+    },
+    {
+      "callables": 0,
+      "data": "d9d9f7a163496e7401",
+      "name": "self-described CBOR tag before a value",
+      "value": {
+        "int": 1
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a16454657874d903ec6161",
+      "name": "tag inside a value",
+      "value": {
+        "text": "a"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a163496e74f7",
+      "error": "decode",
+      "name": "undefined"
     },
     {
       "callables": 2,
@@ -382,6 +436,54 @@
       "name": "float NaN",
       "value": {
         "float": "7ff8000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f9fe00",
+      "name": "float -NaN",
+      "value": {
+        "float": "fff8000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f97e11",
+      "name": "float NaN with a payload (fits binary16)",
+      "value": {
+        "float": "7ff8440000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174fa7fc00001",
+      "name": "float NaN with a payload (fits binary32)",
+      "value": {
+        "float": "7ff8000020000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174fb7ff4000000000000",
+      "name": "float signaling NaN (needs binary64)",
+      "value": {
+        "float": "7ff4000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f90001",
+      "name": "float smallest binary16 subnormal",
+      "value": {
+        "float": "3e70000000000000"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a165466c6f6174f97bff",
+      "name": "float 65504 (largest binary16)",
+      "value": {
+        "float": "40effc0000000000"
       }
     },
     {
