@@ -193,6 +193,10 @@ pub(crate) struct Mesh {
     access: OnceLock<Access>,
     events: Events,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Set once the worker leaves: its holds and blobs take no more rounds.
+    stopping: AtomicBool,
+    /// The ticks of the pacer so far: every wait of the worker counts them.
+    paced: tokio::sync::watch::Sender<u64>,
     replicas: usize,
     started: Instant,
     listen: OnceLock<String>,
@@ -271,6 +275,8 @@ impl Mesh {
             access: OnceLock::new(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
+            stopping: AtomicBool::new(false),
+            paced: tokio::sync::watch::Sender::new(0),
             replicas: config.replicas.max(1),
             started: Instant::now(),
             listen: OnceLock::new(),
@@ -644,31 +650,61 @@ impl Mesh {
         // each tick carries no value, and the state machines count them.
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut every = tokio::time::interval(PACE);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut entropy = Every::pace(crate::replicas::ANTI_ENTROPY);
+            let (mut holds, mut blobs) = match mesh.upgrade() {
+                Some(m) => (
+                    m.holds
+                        .values()
+                        .map(|h| (h.clone(), Every::pace(h.pace())))
+                        .collect::<Vec<_>>(),
+                    m.blobs
+                        .values()
+                        .map(|b| (b.clone(), Every::pace(crate::blob::TICK)))
+                        .collect::<Vec<_>>(),
+                ),
+                None => return,
+            };
+            // The schedule is anchored: a wake that comes late gives the
+            // ticks that fell due meanwhile, up to `CATCH_UP`, so that the
+            // rounds keep their pace on a coarse timer.
+            let mut next = tokio::time::Instant::now();
+            let mut given = 0;
             loop {
-                every.tick().await;
+                if given == 0 {
+                    tokio::time::sleep_until(next).await;
+                    let behind = tokio::time::Instant::now().saturating_duration_since(next);
+                    let fell;
+                    (given, fell) = crate::machines::pacer::due(behind);
+                    next += PACE * u32::try_from(fell).unwrap_or(u32::MAX);
+                }
+                given -= 1;
                 // Frames that arrived before the tick go first: the link
                 // tasks that are ready run before it, so that a process
                 // that was paused hears the answers that waited.
                 tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
+                m.paced.send_modify(|n| *n += 1);
                 m.step_view(view::Input::Tick);
                 if entropy.tick() {
                     m.anti_entropy();
+                }
+                // Holds and blobs take no rounds once the worker leaves.
+                if !m.stopping.load(Ordering::Relaxed) {
+                    for (hold, every) in &mut holds {
+                        if every.tick() {
+                            hold.round(&m);
+                        }
+                    }
+                    for (blob, every) in &mut blobs {
+                        if every.tick() {
+                            blob.tick(&m);
+                        }
+                    }
                 }
             }
         });
         for hold in self.holds.values() {
             let task = tokio::spawn(hold.clone().drive(Arc::downgrade(self)));
-            self.tasks
-                .lock()
-                .expect("tasks lock")
-                .push(task.abort_handle());
-        }
-        for blob in self.blobs.values() {
-            let task = tokio::spawn(blob.clone().drive(Arc::downgrade(self)));
             self.tasks
                 .lock()
                 .expect("tasks lock")
@@ -680,6 +716,22 @@ impl Mesh {
                 .lock()
                 .expect("tasks lock")
                 .push(task.abort_handle());
+        }
+    }
+
+    /// The count of the pacer's ticks, to wait on.
+    pub(crate) fn pacer(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.paced.subscribe()
+    }
+
+    /// Waits for `n` ticks of the pacer, or for the worker to stop.
+    pub(crate) async fn ticks(&self, n: u64) {
+        let mut pacer = self.pacer();
+        let until = *pacer.borrow_and_update() + n;
+        while *pacer.borrow_and_update() < until {
+            if pacer.changed().await.is_err() {
+                return;
+            }
         }
     }
 
@@ -719,6 +771,7 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.hand_off(self).await;
         }
+        self.stopping.store(true, Ordering::Relaxed);
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }

@@ -11,6 +11,20 @@ use std::time::Duration;
 /// driver keeps.
 pub(crate) const PACE: Duration = Duration::from_millis(10);
 
+/// The most ticks the driver gives at one wake: the ticks that fell due
+/// while the process was late by less than this are all given, so a timer
+/// that fires late (a coarse system timer, a busy executor) does not slow
+/// the rounds; ticks missed in a longer pause are not made up.
+pub(crate) const CATCH_UP: u64 = 10;
+
+/// At a wake `behind` the tick that was due: the ticks to give now, and
+/// the ticks that fell due, by which the schedule moves on. Only the
+/// driver calls it; the state machines see the ticks alone.
+pub(crate) fn due(behind: Duration) -> (u64, u64) {
+    let fell = (behind.as_nanos() / PACE.as_nanos()).min(u128::from(u32::MAX)) as u64 + 1;
+    (fell.min(CATCH_UP), fell)
+}
+
 /// The ticks in `pace`, at least one: how a pace given as a duration, such
 /// as a hold's, becomes a count of ticks.
 pub(crate) fn ticks(pace: Duration) -> u64 {
@@ -62,6 +76,13 @@ mod tests {
         let mut every = Every::new(3);
         let rounds: Vec<bool> = (0..7).map(|_| every.tick()).collect();
         assert_eq!(rounds, [true, false, false, true, false, false, true]);
+    }
+
+    #[test]
+    fn a_late_wake_gives_the_ticks_that_fell_due_up_to_a_bound() {
+        assert_eq!(due(Duration::ZERO), (1, 1));
+        assert_eq!(due(Duration::from_micros(15_600)), (2, 2));
+        assert_eq!(due(Duration::from_secs(5)), (CATCH_UP, 501));
     }
 
     #[test]

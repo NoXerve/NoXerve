@@ -1171,28 +1171,25 @@ impl HoldRt {
             })
     }
 
-    /// Runs this worker's rounds until it stops.
+    /// Takes in what changed whenever something wakes the hold, until the
+    /// worker stops. Its rounds come from the worker's pacer, every
+    /// [`pace`](Self::pace).
     pub(crate) async fn drive(self: Arc<Self>, mesh: Weak<Mesh>) {
-        let mut every = tokio::time::interval(self.options.pace);
-        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let woken = self.wake.notified();
-            tokio::select! {
-                _ = every.tick() => {
-                    let Some(m) = mesh.upgrade() else { break };
-                    self.round(&m);
-                }
-                () = woken => {
-                    let Some(m) = mesh.upgrade() else { break };
-                    self.look(&m);
-                }
-            }
+            self.wake.notified().await;
+            let Some(m) = mesh.upgrade() else { break };
+            self.look(&m);
         }
+    }
+
+    /// The time between two of this worker's rounds of the hold.
+    pub(crate) fn pace(&self) -> Duration {
+        self.options.pace
     }
 
     /// One round: the candidate's, if it contends or has a round under
     /// way.
-    fn round(&self, mesh: &Arc<Mesh>) {
+    pub(crate) fn round(&self, mesh: &Arc<Mesh>) {
         self.rounds.fetch_add(1, Ordering::Relaxed);
         let mut st = self.lock();
         if !st.stopped {
