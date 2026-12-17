@@ -247,6 +247,24 @@ impl Known {
             next_run: 0,
         }
     }
+
+    /// What start `(me, incarnation)` knows when the latest start of
+    /// each worker is `lifetimes`, its runs below `next_run` were begun
+    /// and `running` still run.
+    pub(crate) fn sim(
+        me: (WorkerId, Incarnation),
+        lifetimes: BTreeMap<WorkerId, Incarnation>,
+        running: BTreeSet<u64>,
+        next_run: u64,
+    ) -> Self {
+        Self {
+            me,
+            marks: BTreeMap::new(),
+            lifetimes,
+            running,
+            next_run,
+        }
+    }
 }
 
 impl Knowledge for Known {

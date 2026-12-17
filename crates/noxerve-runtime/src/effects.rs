@@ -133,16 +133,29 @@ fn settled(answer: Answer) -> Answer {
 /// the slot it encodes.
 async fn read(mesh: &Arc<Mesh>, key: &[u8]) -> Result<(Option<Stored>, Slot), Failure> {
     let stored = mesh.state.get(mesh, EFFECTS, key).await?;
-    let slot = match &stored {
-        None => Slot::default(),
+    let slot = slot_in(&stored)?;
+    Ok((stored, slot))
+}
+
+/// The slot a register's value encodes: empty if it holds nothing.
+pub(crate) fn slot_in(stored: &Option<Stored>) -> Result<Slot, Failure> {
+    match stored {
+        None => Ok(Slot::default()),
         Some(s) => match wire::from_cbor::<Value>(&s.data)? {
             Value::Bytes(b) => {
-                Slot::decode(&b).map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
+                Slot::decode(&b).map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))
             }
-            _ => return Err(Failure::new(FailureKind::Failed, "effect slot: not bytes")),
+            _ => Err(Failure::new(FailureKind::Failed, "effect slot: not bytes")),
         },
-    };
-    Ok((stored, slot))
+    }
+}
+
+/// The register's value for `slot`: nothing once the slot is empty.
+pub(crate) fn stored_of(slot: &Slot) -> Option<Stored> {
+    (!slot.records.is_empty() || !slot.floors.is_empty()).then(|| Stored {
+        data: wire::to_cbor(&Value::Bytes(slot.encode())),
+        callables: Vec::new(),
+    })
 }
 
 /// Writes `next` to slot `key` if it still holds `found`; whether it did.
@@ -152,13 +165,9 @@ async fn write(
     found: Option<Stored>,
     next: &Slot,
 ) -> Result<bool, Failure> {
-    let new = (!next.records.is_empty() || !next.floors.is_empty()).then(|| Stored {
-        data: wire::to_cbor(&Value::Bytes(next.encode())),
-        callables: Vec::new(),
-    });
     let done = mesh
         .state
-        .compare_and_set(mesh, EFFECTS, key, found, new)
+        .compare_and_set(mesh, EFFECTS, key, found, stored_of(next))
         .await?;
     mesh.effects
         .touched
