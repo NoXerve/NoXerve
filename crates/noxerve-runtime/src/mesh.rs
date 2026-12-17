@@ -793,9 +793,11 @@ impl Mesh {
     pub async fn leave(self: &Arc<Self>) {
         // Assigned holds move to their next candidate, and other holds this
         // worker has are released, while the holds' rounds still run.
+        eprintln!("DBG {} leave: hand_off", self.me);
         for hold in self.holds.values() {
             hold.hand_off(self).await;
         }
+        eprintln!("DBG {} leave: handed off", self.me);
         self.driver.stop();
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
@@ -825,6 +827,7 @@ impl Mesh {
         }
         let closed = self.driver.deadline(Duration::from_secs(3));
         let _ = self.driver.within(closed, closing.join_all()).await;
+        eprintln!("DBG {} leave: closed", self.me);
     }
 
     /// Takes in a new connection: hello first, then frames until it closes.
