@@ -58,21 +58,35 @@
 //!    has read enough others to hold every completed epoch. A replica that
 //!    restarts with its stored state goes on at once.
 //!
+//! # Contention
+//!
+//! Two operations whose rounds reject each other could outbid each other
+//! for ever. They contend as the register's rounds do
+//! ([`crate::register`]): an operation rejected for the ballot of a maker
+//! ranked above it ([`EpochClient::with_ranking`], then by worker id and
+//! incarnation) waits for that round, polling once per
+//! [`EpochOp::tick`], until a read quorum shows the round's epoch accepted
+//! or its ballot passed, or for at most
+//! [`PATIENCE`](crate::register::PATIENCE) polls. The highest-ranked maker
+//! never waits, so one of any set of contenders completes.
+//!
 //! A compare-and-set swaps only when the counter holds the expected epoch,
 //! and at most one compare-and-set swaps from a given epoch. One that ends
 //! in [`EpochOutcome::Conflict`] may or may not take effect, also later, as
 //! an increment would.
 //!
 //! Everything here is sans-IO: replicas and operations take messages and
-//! return messages, and nothing waits on a clock. The caller sends an
-//! operation's current phase again with [`EpochOp::resend`] when it
-//! chooses to.
+//! return messages, and nothing waits on a clock. The caller calls
+//! [`EpochOp::tick`] once per round of its loop, which sends the current
+//! phase again to the replicas that have not answered, and polls for the
+//! round an operation waits for.
 
 use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 
 use crate::Incarnation;
+use crate::contention::{Next, Proposer, Ranking, Wait};
 use crate::register::{Config, RequestId};
 
 /// One value of an epoch counter: a number, the worker that made it and
@@ -420,6 +434,8 @@ enum Phase {
     Query,
     Prepare,
     Store,
+    /// Waits for a higher-ranked maker's round, querying.
+    Wait,
     Done,
 }
 
@@ -430,9 +446,10 @@ struct Answers {
     /// Per replica: the latest incarnation it recovered in.
     recovered: BTreeMap<WorkerId, Incarnation>,
     /// Per replica that answered the current phase: its incarnation, the
-    /// ballot and epoch it reported accepting (zeros for a store), and
-    /// whether it adopted them in a recovery.
-    current: BTreeMap<WorkerId, (Incarnation, Epoch, Epoch, bool)>,
+    /// ballot and epoch it reported accepting (zeros for a store), whether
+    /// it adopted them in a recovery, and the ballot it promised (zero but
+    /// for a query).
+    current: BTreeMap<WorkerId, (Incarnation, Epoch, Epoch, bool, Epoch)>,
 }
 
 impl Answers {
@@ -445,7 +462,7 @@ impl Answers {
         }
         let recovered = &self.recovered;
         self.current
-            .retain(|w, (inc, _, _, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
+            .retain(|w, (inc, ..)| recovered.get(w).is_none_or(|r| *inc >= *r));
         recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
     }
 
@@ -456,15 +473,24 @@ impl Answers {
         let found = self
             .current
             .values()
-            .map(|&(_, accepted, epoch, _)| (accepted, epoch))
+            .map(|&(_, accepted, epoch, ..)| (accepted, epoch))
             .max()
             .unwrap_or_default();
         let with = self
             .current
             .values()
-            .filter(|(_, accepted, _, adopted)| *accepted == found.0 && !adopted)
+            .filter(|(_, accepted, _, adopted, _)| *accepted == found.0 && !adopted)
             .count();
         (found, self.current.len(), with)
+    }
+
+    /// The largest promise among the answers that stand.
+    fn promised(&self) -> Epoch {
+        self.current
+            .values()
+            .map(|&(.., promised)| promised)
+            .max()
+            .unwrap_or_default()
     }
 }
 
@@ -486,6 +512,12 @@ pub struct EpochOp {
     mine: Vec<Epoch>,
     /// What the store phase stores, and under which ballot.
     store: (Epoch, Epoch),
+    /// The order in which makers go.
+    ranking: Ranking,
+    /// The round of a higher-ranked maker it waits for.
+    waiting: Option<Wait<Epoch>>,
+    /// The rounds it started under ballots of its own.
+    bids: u64,
     outcome: Option<EpochOutcome>,
 }
 
@@ -493,6 +525,7 @@ impl EpochOp {
     fn start(
         maker: (WorkerId, Incarnation),
         config: Config,
+        ranking: Ranking,
         op: u64,
         kind: Kind,
     ) -> (Self, Outgoing) {
@@ -511,6 +544,9 @@ impl EpochOp {
             ballot: Epoch::ZERO,
             mine: Vec::new(),
             store: (Epoch::ZERO, Epoch::ZERO),
+            ranking,
+            waiting: None,
+            bids: 0,
             outcome: None,
         };
         let out = match kind {
@@ -534,10 +570,24 @@ impl EpochOp {
         self.outcome
     }
 
-    /// Whether the operation is in its query phase. A query changes no
-    /// replica, so a query sent in an earlier phase need not be delivered.
+    /// Whether the operation is in a phase that queries: its query phase,
+    /// or a wait for another maker's round. A query changes no replica, so
+    /// a query sent in an earlier phase need not be delivered.
     pub fn is_querying(&self) -> bool {
-        self.phase == Phase::Query
+        matches!(self.phase, Phase::Query | Phase::Wait)
+    }
+
+    /// Whether the operation waits for a higher-ranked maker's round.
+    pub fn is_waiting(&self) -> bool {
+        self.phase == Phase::Wait
+    }
+
+    /// How many rounds of Paxos the operation started under ballots of its
+    /// own: the first after its query (none for a read that finds its
+    /// epoch held), and one more each time another round passed it and it
+    /// did not wait for that round, or waited for it in vain.
+    pub fn bids(&self) -> u64 {
+        self.bids
     }
 
     /// The epoch the current store phase stores, if the operation is in
@@ -552,7 +602,7 @@ impl EpochOp {
     pub fn resend(&self) -> Outgoing {
         let request = match self.phase {
             Phase::Done => return Vec::new(),
-            Phase::Query => EpochRequest::Query { id: self.id },
+            Phase::Query | Phase::Wait => EpochRequest::Query { id: self.id },
             Phase::Prepare => EpochRequest::Prepare {
                 id: self.id,
                 ballot: self.ballot,
@@ -571,16 +621,79 @@ impl EpochOp {
             .collect()
     }
 
+    /// One round of the caller's loop has passed: messages may be lost, so
+    /// the current phase goes again to the replicas that have not answered;
+    /// an operation that waits for another maker's round polls again, and
+    /// goes on after [`PATIENCE`](crate::register::PATIENCE) polls that
+    /// found it unresolved.
+    pub fn tick(&mut self) -> Outgoing {
+        let next = match (self.phase, &mut self.waiting) {
+            (Phase::Wait, Some(w)) => w.tick(),
+            _ => Next::Wait,
+        };
+        match next {
+            Next::Wait => self.resend(),
+            Next::Poll => {
+                self.id.attempt += 1;
+                self.enter(Phase::Wait)
+            }
+            Next::Bid => self.again(),
+        }
+    }
+
     fn enter(&mut self, phase: Phase) -> Outgoing {
         self.phase = phase;
         self.answers.current.clear();
         self.resend()
     }
 
+    /// This operation as a proposer of rounds.
+    fn proposer(&self) -> Proposer {
+        (self.maker.0, self.maker.1, 0)
+    }
+
+    /// Whether this operation yields to the round of `ballot`.
+    fn yields_to(&self, ballot: &Epoch) -> bool {
+        self.ranking
+            .yields(self.proposer(), (ballot.maker, ballot.incarnation, 0))
+    }
+
+    /// A phase was rejected for `above`: wait for that round if its maker
+    /// ranks above this one, else start over above it.
+    fn rejected(&mut self, above: Epoch) -> Outgoing {
+        self.above = self.above.max(above);
+        if self.yields_to(&above) {
+            self.waiting = Some(Wait::new(above));
+            self.id.attempt += 1;
+            return self.enter(Phase::Wait);
+        }
+        self.again()
+    }
+
+    /// A read quorum answered a poll while the operation waits for another
+    /// maker's round.
+    fn polled(&mut self) -> Outgoing {
+        let Some(mut w) = self.waiting else {
+            return self.again();
+        };
+        let ((accepted, _), _, _) = self.answers.found();
+        let promised = self.answers.promised();
+        match w.polled(accepted, promised, |b| self.yields_to(b)) {
+            // The round stored its epoch, or a round of a maker that does
+            // not go first passed it: start over above it.
+            Next::Bid => self.again(),
+            _ => {
+                self.waiting = Some(w);
+                Vec::new()
+            }
+        }
+    }
+
     /// Starts over in a new attempt, as a round above everything seen: a
     /// read refused while it stores an epoch again goes on as a round that
     /// stores it under a ballot of its own.
     fn again(&mut self) -> Outgoing {
+        self.waiting = None;
         self.id.attempt += 1;
         self.prepare()
     }
@@ -588,6 +701,8 @@ impl EpochOp {
     /// Starts a round of Paxos with a ballot above everything seen.
     fn prepare(&mut self) -> Outgoing {
         self.ballot = self.above.next(self.maker.0, self.maker.1);
+        self.bids += 1;
+        self.waiting = None;
         self.enter(Phase::Prepare)
     }
 
@@ -615,7 +730,7 @@ impl EpochOp {
         let quorum = self.config.quorum();
         let reported = match (self.phase, reply.answer) {
             (
-                Phase::Query,
+                Phase::Query | Phase::Wait,
                 EpochAnswer::Query {
                     epoch,
                     accepted,
@@ -624,7 +739,7 @@ impl EpochOp {
                 },
             ) => {
                 self.above = self.above.max(promised);
-                (accepted, epoch, adopted)
+                (accepted, epoch, adopted, promised)
             }
             (
                 Phase::Prepare,
@@ -633,24 +748,30 @@ impl EpochOp {
                     accepted,
                     adopted,
                 },
-            ) => (accepted, epoch, adopted),
+            ) => (accepted, epoch, adopted, Epoch::ZERO),
             (Phase::Store, EpochAnswer::Stored) => Default::default(),
             // One rejection ends the phase: the replica will not change its
             // mind, and the others may be down for good. The operation
-            // starts over above what the replica reported.
+            // waits for the round that passed it, or starts over above it.
             (Phase::Prepare | Phase::Store, EpochAnswer::Rejected { above }) => {
-                self.above = self.above.max(above);
-                return self.again();
+                return self.rejected(above);
             }
             _ => return Vec::new(),
         };
         self.above = self.above.max(reported.0);
         self.answers.current.insert(
             from,
-            (reply.incarnation, reported.0, reported.1, reported.2),
+            (
+                reply.incarnation,
+                reported.0,
+                reported.1,
+                reported.2,
+                reported.3,
+            ),
         );
         let ((accepted, found), answered, with_found) = self.answers.found();
         match self.phase {
+            Phase::Wait if answered >= quorum.read() => self.polled(),
             Phase::Query if answered >= quorum.read() => match self.kind {
                 // A new value needs a round of its own: a store under a
                 // ballot that no read quorum promised could pass a round
@@ -740,6 +861,7 @@ pub struct EpochClient {
     incarnation: Incarnation,
     config: Config,
     next_op: u64,
+    ranking: Vec<WorkerId>,
 }
 
 impl EpochClient {
@@ -753,7 +875,17 @@ impl EpochClient {
             incarnation,
             config,
             next_op: 0,
+            ranking: Vec::new(),
         }
+    }
+
+    /// Ranks the makers of this counter's rounds, highest first: an
+    /// operation rejected for the ballot of a maker ranked above it waits
+    /// for that round rather than bidding again. Makers left out rank below
+    /// every one listed; ties go by worker id and incarnation.
+    pub fn with_ranking(mut self, ranking: Vec<WorkerId>) -> Self {
+        self.ranking = ranking;
+        self
     }
 
     /// Numbers this client's next operation `op`, for a worker that keeps
@@ -774,6 +906,7 @@ impl EpochClient {
         EpochOp::start(
             (self.id, self.incarnation),
             self.config.clone(),
+            Ranking::new(self.ranking.clone()),
             self.next_op,
             kind,
         )
@@ -1168,18 +1301,26 @@ mod tests {
         for (_, r, _) in rs.iter_mut() {
             store(r, a);
         }
-        let mut p = EpochClient::new(20, 1, config());
-        let mut q = EpochClient::new(10, 1, config());
+        // Worker 20 ranks first.
+        let mut p = EpochClient::new(20, 1, config()).with_ranking(vec![20, 10]);
+        let mut q = EpochClient::new(10, 1, config()).with_ranking(vec![20, 10]);
         // Worker 20 prepares (2, 20) on replicas 1 and 3, and stores its
         // epoch on replica 1 only.
         let (mut slow, out) = p.advance_if(a);
         let p_stores = send(&mut slow, &mut rs, 20, &out, &[1, 3]);
         send(&mut slow, &mut rs, 20, &p_stores, &[1]);
-        // Worker 10 is refused by replica 3, then prepares (3, 10) on
-        // replicas 2 and 3, finds `a`, and stores its epoch on replica 2
-        // only.
+        // Worker 10 is refused by replica 3, and waits for worker 20's
+        // round, which replicas 2 and 3 show unresolved for as many polls
+        // as it waits. It then prepares (3, 10) on replicas 2 and 3, finds
+        // `a`, and stores its epoch on replica 2 only.
         let (mut fast, out) = q.advance_if(a);
-        let out = send(&mut fast, &mut rs, 10, &out, &[3]);
+        let mut out = send(&mut fast, &mut rs, 10, &out, &[3]);
+        assert!(fast.is_waiting());
+        while fast.is_waiting() {
+            send(&mut fast, &mut rs, 10, &out, &[2, 3]);
+            out = fast.tick();
+        }
+        assert_eq!(fast.bids(), 2);
         let q_stores = send(&mut fast, &mut rs, 10, &out, &[2, 3]);
         let theirs = rs[1].1.epoch();
         send(&mut fast, &mut rs, 10, &q_stores, &[2]);

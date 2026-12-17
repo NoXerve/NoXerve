@@ -16,6 +16,13 @@
 //! writer also puts the new version into a `map` that every worker
 //! watches: the register holds the fact, the watch wakes the workers, and
 //! each worker applies only versions newer than its own.
+//!
+//! Each version is news under a key of its own. The map orders the writes
+//! of one key by what each writer had merged of the map, not by the
+//! register: a writer that read the newest version from the register, but
+//! had not yet merged the news of the versions before it, writes news that
+//! the map takes for older, and drops. A key that no one wrote before is
+//! always news. The map grows by one small entry per version.
 
 use std::sync::{Arc, Mutex};
 
@@ -101,9 +108,14 @@ pub async fn change(
     };
     worker
         .map(NEWS)?
-        .put(b"version", &Value::Int(next.version), vec![])
+        .put(&news_key(next.version), &Value::Int(next.version), vec![])
         .await?;
     Ok(next)
+}
+
+/// The key of the news of `version`: no two changes write the same one.
+fn news_key(version: i64) -> Vec<u8> {
+    format!("version/{version}").into_bytes()
 }
 
 /// Applies every newer configuration on `worker` as the news arrives,

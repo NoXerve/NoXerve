@@ -2191,6 +2191,9 @@ mod composite {
     enum Step {
         Tick(usize),
         Release(usize),
+        /// The first candidate hands the hold, if it holds it, to the
+        /// second, and stops contending, as the runtime library does.
+        HandOver(usize, usize),
         Contend(usize, bool),
         Deliver(usize),
         Lose(usize),
@@ -2208,6 +2211,10 @@ mod composite {
     struct Net {
         voters: BTreeMap<WorkerId, HoldVoter>,
         cands: BTreeMap<WorkerId, HoldCandidate>,
+        /// The candidates that want the hold. As in the runtime library,
+        /// one that does not is not ticked and claims nothing from a
+        /// holder; a handover to it makes it want the hold.
+        wants: BTreeSet<WorkerId>,
         wire: Vec<Wire>,
     }
 
@@ -2225,7 +2232,16 @@ mod composite {
                     .zip(0..)
                     .map(|(&id, rank)| (id, HoldCandidate::new(id, 1, config(), rank)))
                     .collect(),
+                wants: CANDIDATES.into_iter().collect(),
                 wire: Vec::new(),
+            }
+        }
+
+        fn want(&mut self, id: WorkerId, on: bool) {
+            if on {
+                self.wants.insert(id);
+            } else {
+                self.wants.remove(&id);
             }
         }
 
@@ -2235,6 +2251,22 @@ mod composite {
             for o in o {
                 match o {
                     Output::Request(v, req) => self.wire.push(Wire::Request(id, v, req)),
+                    Output::Peer(_, PeerMessage::Back { .. }) if !self.wants.contains(&id) => {
+                        let mut kept = Vec::new();
+                        self.cands
+                            .get_mut(&id)
+                            .unwrap()
+                            .step(CandidateInput::ReleaseKept, &mut kept);
+                        for k in kept {
+                            match k {
+                                Output::Request(v, req) => {
+                                    self.wire.push(Wire::Request(id, v, req))
+                                }
+                                Output::Peer(to, msg) => self.wire.push(Wire::Peer(id, to, msg)),
+                                Output::Event(e) => out.push(e),
+                            }
+                        }
+                    }
                     Output::Peer(to, msg) => self.wire.push(Wire::Peer(id, to, msg)),
                     Output::Event(e) => out.push(e),
                 }
@@ -2249,9 +2281,23 @@ mod composite {
         fn step(&mut self, step: Step, out: &mut Vec<HoldEvent>) {
             let pick = |i: usize| CANDIDATES[i % CANDIDATES.len()];
             match step {
-                Step::Tick(i) => self.candidate(pick(i), CandidateInput::Tick, out),
+                Step::Tick(i) if self.wants.contains(&pick(i)) => {
+                    self.candidate(pick(i), CandidateInput::Tick, out)
+                }
+                Step::Tick(_) => {}
                 Step::Release(i) => self.candidate(pick(i), CandidateInput::Release, out),
+                Step::HandOver(i, j) if pick(i) != pick(j) => {
+                    let to = Holder {
+                        worker: pick(j),
+                        incarnation: 1,
+                    };
+                    self.want(pick(i), false);
+                    self.candidate(pick(i), CandidateInput::SetContending(false), out);
+                    self.candidate(pick(i), CandidateInput::HandOver(to), out);
+                }
+                Step::HandOver(..) => {}
                 Step::Contend(i, on) => {
+                    self.want(pick(i), on);
                     self.candidate(pick(i), CandidateInput::SetContending(on), out)
                 }
                 Step::Lose(i) if !self.wire.is_empty() => {
@@ -2278,6 +2324,11 @@ mod composite {
                             self.candidate(to, CandidateInput::Reply(v, signed), out);
                         }
                         Wire::Peer(from, to, msg) => {
+                            if let PeerMessage::TakeOver { .. } = msg {
+                                self.want(to, true);
+                            }
+                            let on = self.wants.contains(&to);
+                            self.candidate(to, CandidateInput::SetContending(on), out);
                             self.candidate(to, CandidateInput::Peer(from, msg), out)
                         }
                     }
@@ -2291,6 +2342,7 @@ mod composite {
         prop_oneof![
             3 => (0usize..3).prop_map(Step::Tick),
             1 => (0usize..3).prop_map(Step::Release),
+            1 => (0usize..3, 0usize..3).prop_map(|(i, j)| Step::HandOver(i, j)),
             1 => (0usize..3, any::<bool>()).prop_map(|(i, on)| Step::Contend(i, on)),
             12 => (0usize..64).prop_map(Step::Deliver),
             1 => (0usize..64).prop_map(Step::Lose),
@@ -2314,6 +2366,58 @@ mod composite {
         assert_eq!(holders.len(), 1, "{holders:?}");
     }
 
+    /// Delivers everything on the wire, then ticks every candidate, for
+    /// `rounds` rounds.
+    fn settle(net: &mut Net, rounds: usize, out: &mut Vec<HoldEvent>) {
+        for _ in 0..rounds {
+            while !net.wire.is_empty() {
+                net.step(Step::Deliver(0), out);
+            }
+            for i in 0..3 {
+                net.step(Step::Tick(i), out);
+            }
+        }
+    }
+
+    /// Every candidate contends. The first-ranked holds and hands the hold
+    /// to the second, which hands it back, again and again: with every
+    /// message delivered, each successor holds the very epoch it is handed
+    /// and keeps it, though the last-ranked candidate keeps asking. A hold
+    /// handed over is never lost to a later-ranked contender, and its
+    /// successor never hands it on unasked.
+    #[test]
+    fn a_successor_holds_the_epoch_it_is_handed_and_keeps_it() {
+        let mut net = Net::new();
+        let mut out = Vec::new();
+        settle(&mut net, 30, &mut out);
+        let (mut from, mut to) = (0, 1);
+        let mut held = net.cands[&CANDIDATES[0]].holding().expect("first holds");
+        for round in 0..8 {
+            net.step(Step::Contend(to, true), &mut Vec::new());
+            out.clear();
+            net.step(Step::HandOver(from, to), &mut out);
+            settle(&mut net, 30, &mut out);
+            let successor = &net.cands[&CANDIDATES[to]];
+            assert_eq!(
+                successor.holding(),
+                Some(next_token(held)),
+                "round {round}: {out:?}"
+            );
+            assert!(net.cands[&CANDIDATES[from]].holding().is_none());
+            assert!(net.cands[&CANDIDATES[2]].holding().is_none());
+            let stops = out
+                .iter()
+                .filter(|e| matches!(e, HoldEvent::Stopped { .. }))
+                .count();
+            assert_eq!(
+                stops, 1,
+                "round {round}: only the handover stops a holder: {out:?}"
+            );
+            held = next_token(held);
+            (from, to) = (to, from);
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -2329,7 +2433,36 @@ mod composite {
             let mut net = Net::new();
             let mut held: BTreeMap<Stamp, WorkerId> = BTreeMap::new();
             for s in steps {
-                net.step(s, &mut Vec::new());
+                // A candidate hands the hold over when asked, or when one
+                // that ranks before it is back; never otherwise.
+                let asked = match &s {
+                    Step::HandOver(..) => None,
+                    Step::Deliver(i) if !net.wire.is_empty() => {
+                        match &net.wire[i % net.wire.len()] {
+                            Wire::Peer(from, to, PeerMessage::Back { .. }) => Some((*from, *to)),
+                            _ => Some((0, 0)),
+                        }
+                    }
+                    _ => Some((0, 0)),
+                };
+                let mut out = Vec::new();
+                net.step(s, &mut out);
+                for e in &out {
+                    if let (
+                        Some((back, holder)),
+                        HoldEvent::Stopped {
+                            reason: StopReason::HandingOver { successor },
+                            ..
+                        },
+                    ) = (asked, e)
+                    {
+                        let rank = |w: WorkerId| CANDIDATES.iter().position(|&c| c == w);
+                        prop_assert!(
+                            successor.worker == back && rank(back) < rank(holder),
+                            "handed over to {:?} unasked", successor
+                        );
+                    }
+                }
                 for (&id, c) in &net.cands {
                     if let Some(t) = c.holding() {
                         let first = *held.entry(t).or_insert(id);

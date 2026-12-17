@@ -1393,8 +1393,8 @@ impl EpochRun {
             EpochStep::Deliver { .. } | EpochStep::Drop { .. } => {}
             EpochStep::Resend => {
                 for c in 0..3 {
-                    if let Some((_, op)) = &self.running[c] {
-                        let out = op.resend();
+                    if let Some((_, op)) = &mut self.running[c] {
+                        let out = op.tick();
                         self.send(EpochTo::Client(c), out);
                     }
                 }
