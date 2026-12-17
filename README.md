@@ -150,6 +150,7 @@ spec/vectors/             test vectors for the protocol
 crates/
   noxerve-runtime         the runtime library: workers (embedded or hosted), clients, admission, routing, state
   noxerve-net             links: peer keys and IDs, QUIC with mutual TLS, Unix sockets, shared memory
+  noxerve-machine         the state machine trait of the runtime library and its laws: determinism, and the state is the whole state
   noxerve-membership      leaderless gossip membership counted in rounds and heartbeats, sans-IO
   noxerve-credential      caller credentials: issue, attenuate, check offline (Biscuit)
   noxerve-placement       rendezvous placement, views, node profiles and needs, choosing by load

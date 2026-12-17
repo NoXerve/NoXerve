@@ -106,10 +106,12 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub mod machine;
 mod rng;
 pub mod sim;
 mod wire;
 
+pub use machine::Input;
 pub use rng::Rng;
 
 use noxerve_placement::draw::{NodeDraws, Purpose};
@@ -514,7 +516,7 @@ struct Forward {
 
 /// A shuffled round-robin list of probe targets: each member in it is
 /// probed once per pass.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Ring {
     order: Vec<WorkerId>,
     pos: usize,
@@ -578,13 +580,14 @@ struct Joining {
 /// fresh suspicions and confirmations keep coming, and must not crowd it
 /// out. Within each class, least-sent rumors go first, and the newest
 /// among equals.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Rumors {
     by_id: BTreeMap<WorkerId, Rumor>,
     queue: BTreeSet<RumorKey>,
     next: u64,
 }
 
+#[derive(Clone)]
 struct Rumor {
     update: Update,
     key: RumorKey,
@@ -655,6 +658,7 @@ impl Rumors {
 }
 
 /// One worker's membership state machine. See the crate documentation.
+#[derive(Clone)]
 pub struct Membership {
     config: Config,
     id: WorkerId,

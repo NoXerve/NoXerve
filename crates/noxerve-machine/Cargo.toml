@@ -1,0 +1,14 @@
+[package]
+name = "noxerve-machine"
+description = "The state machine of the NoXerve runtime library: one trait, a step from a state and an input to the next state and its outputs, and the determinism law that every state machine obeys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
