@@ -12,6 +12,9 @@
 //! it took: the hold reads no clock, and a runner that stalls (a slow disk
 //! flush under a voter's write, say) changes when things happen, not what.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

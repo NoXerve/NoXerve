@@ -193,6 +193,18 @@ impl Roots {
         }
     }
 
+    /// Whether `claim` is a claim of this start.
+    pub(crate) fn mine(&self, claim: Claim) -> bool {
+        claim.worker == self.me && claim.incarnation == self.incarnation
+    }
+
+    /// Whether `claim` is a run of this start that still runs.
+    pub(crate) fn runs(&self, claim: Claim) -> bool {
+        claim.worker == self.me
+            && claim.incarnation == self.incarnation
+            && self.lock().running.contains(&claim.run)
+    }
+
     /// The run of `claim` ended.
     pub(crate) fn ran(&self, claim: Claim) {
         self.lock().running.remove(&claim.run);
@@ -214,12 +226,45 @@ impl Roots {
 }
 
 /// A snapshot of what a worker knows of starts, marks and its own runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Known {
     me: (WorkerId, Incarnation),
     marks: BTreeMap<(WorkerId, Incarnation), u64>,
     lifetimes: BTreeMap<WorkerId, Incarnation>,
     running: BTreeSet<u64>,
     next_run: u64,
+}
+
+#[cfg(test)]
+impl Known {
+    /// What start `(me, incarnation)` knows before it ran anything.
+    pub(crate) fn test(me: WorkerId, incarnation: Incarnation) -> Self {
+        Self {
+            me: (me, incarnation),
+            marks: BTreeMap::new(),
+            lifetimes: BTreeMap::new(),
+            running: BTreeSet::new(),
+            next_run: 0,
+        }
+    }
+
+    /// What start `(me, incarnation)` knows when the latest start of
+    /// each worker is `lifetimes`, its runs below `next_run` were begun
+    /// and `running` still run.
+    pub(crate) fn sim(
+        me: (WorkerId, Incarnation),
+        lifetimes: BTreeMap<WorkerId, Incarnation>,
+        running: BTreeSet<u64>,
+        next_run: u64,
+    ) -> Self {
+        Self {
+            me,
+            marks: BTreeMap::new(),
+            lifetimes,
+            running,
+            next_run,
+        }
+    }
 }
 
 impl Knowledge for Known {

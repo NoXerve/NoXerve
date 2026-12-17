@@ -6,6 +6,8 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub(crate) mod calls;
+pub(crate) mod effects;
 pub(crate) mod links;
 pub(crate) mod pacer;
 pub(crate) mod view;
@@ -17,12 +19,15 @@ use noxerve_machine::Machine;
 
 /// The core so far: the composite of the state machines built, wired as
 /// the driver drives them. A tick of the pacer reaches every machine, in
-/// one order: `links`, then `view`. The `view` machine runs once the
+/// one order: `links`, then `view`; the attempts of `effects` count no
+/// ticks, since each input they take carries the tick it came at. The `view` machine runs once the
 /// worker starts; an input for it before then is dropped.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Core {
     pub(crate) links: links::LinksMachine,
     pub(crate) view: Option<view::ViewMachine>,
+    pub(crate) calls: calls::Calls,
+    pub(crate) effects: effects::Effects,
 }
 
 /// One input to the core.
@@ -34,6 +39,10 @@ pub(crate) enum Input {
     Links(links::Input),
     /// An input for `view`.
     View(view::Input),
+    /// An input for `calls`.
+    Calls(calls::Input),
+    /// An input for `effects`.
+    Effects(effects::EffectsInput),
 }
 
 /// One output of the core, tagged with the machine that gave it.
@@ -43,9 +52,29 @@ pub(crate) enum Output {
     Links(links::Output),
     /// From `view`.
     View(view::Output),
+    /// From `calls`.
+    Calls(calls::Output),
+    /// From `effects`: an output of the attempt with this number.
+    Effects(u64, effects::Output),
 }
 
 impl Core {
+    /// The core of a worker before it starts: no view yet.
+    pub(crate) fn new(calls: calls::Calls) -> Self {
+        Self {
+            links: links::LinksMachine::default(),
+            view: None,
+            calls,
+            effects: effects::Effects::default(),
+        }
+    }
+
+    fn calls(&mut self, input: calls::Input, out: &mut Vec<Output>) {
+        let mut o = Vec::new();
+        self.calls.step(input, &mut o);
+        out.extend(o.into_iter().map(Output::Calls));
+    }
+
     fn links(&mut self, input: links::Input, out: &mut Vec<Output>) {
         let mut o = Vec::new();
         self.links.step(input, &mut o);
@@ -58,7 +87,18 @@ impl Core {
         };
         let mut o = Vec::new();
         view.step(input, &mut o);
+        // The wiring: `calls` forgets the load of workers that left.
+        let changed: Vec<Vec<noxerve_placement::WorkerId>> = o
+            .iter()
+            .filter_map(|o| match o {
+                view::Output::ViewChanged(v) => Some(v.members().to_vec()),
+                _ => None,
+            })
+            .collect();
         out.extend(o.into_iter().map(Output::View));
+        for members in changed {
+            self.calls(calls::Input::View(members), out);
+        }
     }
 }
 
@@ -74,6 +114,12 @@ impl Machine for Core {
             }
             Input::Links(i) => self.links(i, out),
             Input::View(i) => self.view(i, out),
+            Input::Calls(i) => self.calls(i, out),
+            Input::Effects(i) => {
+                let mut o = Vec::new();
+                self.effects.step(i, &mut o);
+                out.extend(o.into_iter().map(|(id, o)| Output::Effects(id, o)));
+            }
         }
     }
 }

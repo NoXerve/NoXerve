@@ -3,6 +3,9 @@
 //! damaged chunk, pins and garbage collection, and a restart with a data
 //! directory.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

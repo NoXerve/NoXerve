@@ -3,6 +3,9 @@
 //! share a map and a register, announce updates and leave; and a client
 //! that calls them.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;

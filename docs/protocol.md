@@ -1305,6 +1305,8 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `relay-refused` | `stream`, `reason`, `message` (section 9.8) | the next hop, refusing a `relay-open` |
 | `relay-data` | `stream`, `opener`, `data` (section 9.8) | either side of a relayed stream |
 | `relay-close` | `stream`, `opener` (section 9.8) | either side of a relayed stream |
+| `effect-wait` | `key`, `claim` (section 9.11) | a worker whose attempt waits for an attempt of another worker |
+| `effect-done` | `key`, `claim` (section 9.11) | the claim's worker, once no attempt runs under the claim there |
 
 **Hello.** Each side sends a hello as its first frame, without waiting for the other's.
 
@@ -1959,7 +1961,16 @@ Floors only rise, so a root closed once stays closed. A record outlives its root
 5. `r` is not among the record's roots: **adopt**. Write the collected slot with `r` added, by compare-and-set, and read again.
 6. The record is done: answer with its outcome.
 7. The record runs under a claim that has stopped: write the record done, with the outcome `{"failure": {"kind": "failed", ...}}` saying that its effect may or may not have taken place, by compare-and-set, and read again.
-8. Otherwise another attempt runs: read again at the worker's own pace, until the call's deadline.
+8. Otherwise another attempt runs, under claim `c'`: wait for it to end (below), then read again, until the call's deadline.
+
+**Waiting for another attempt.** An attempt that waits for an attempt of its own worker reads again when that attempt ends. One that waits for an attempt of another worker sends that worker, `c'`'s worker, an `effect-wait` frame, and reads again when an `effect-done` for `c'` arrives, when the view changes or a member's status does (`c'`'s start may be over), or when its link to that worker closes (the frames on it may be lost; reading again sends a new `effect-wait`). A waiting attempt reads nothing on a timer. A worker that receives an `effect-wait` for a claim of its own start whose run still runs keeps the sender, and sends it an `effect-done` for the claim once the run ends, whether it wrote the outcome or the record no longer runs under the claim; for any other claim it answers with an `effect-done` at once. Both frames are accepted only between workers of the same group:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key` | byte string | the effect key's 32-byte hash, `key` above |
+| `claim` | map | the claim: `worker`, `incarnation` and `run`, unsigned integers |
+
+A read or a write of the slot that fails with `unavailable` or `timeout` is tried again at the worker's own pace (2 ticks of its pacer in the reference implementation), until the call's deadline.
 
 After the function runs, the attempt reads, collects and writes the record done with its outcome by compare-and-set, as long as the record runs under `c`; then it answers with the outcome. If the call's deadline passes first, it answers and goes on recording in the background, its claim still running, until the outcome is written or the record no longer runs under `c`. Every few of its membership rounds (10 in the reference implementation), a worker also collects each slot it has written, and writes any record that runs under a claim of its own start that stopped done as above.
 
@@ -2030,7 +2041,7 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `effects.json` | effect key and argument hashes, slots and their register keys, root and child request ids, slot values byte for byte (sections 9.3 and 9.11) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
 | `epoch.json` | epoch order, an epoch counter replica's answers, recoveries recorded and answers while recovering (section 7.8) |
-| `state.json` | `hello` frames with an incarnation, `map` entries with their digests, and `register` and `epoch` frames byte for byte (sections 2.5, 9.1 and 9.5) |
+| `state.json` | `hello` frames with an incarnation, `map` entries with their digests, `register`, `epoch`, `effect-wait` and `effect-done` frames byte for byte (sections 2.5, 9.1, 9.5 and 9.11) |
 | `map.json` | `map` entries that name a premise, with their buckets and hashes and the digest of a map that holds them; which of two entries of one key a merge keeps; and the outcomes of writes that name a premise or none, written or superseded (section 9.5) |
 | `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
 | `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |

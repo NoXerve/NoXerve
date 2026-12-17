@@ -4,6 +4,9 @@
 //! when they forward a call, and refuse what is revoked, for another
 //! service, or narrowed away. No clock is read anywhere.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
