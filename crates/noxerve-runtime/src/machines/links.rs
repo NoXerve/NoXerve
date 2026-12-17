@@ -1,19 +1,30 @@
 //! The `links` state machine: what this worker decides about its links.
 //!
-//! Today it holds the dial gate: after an attempt to open a link to an
-//! address fails, the address is not dialed again for [`BACKOFF_TICKS`]
-//! ticks of the pacer, and what was meant for it is dropped meanwhile
-//! (membership and every other sender tolerate lost messages). The rest of
-//! the link table moves here next (docs/architecture.md, "The
+//! Today it holds two gates, both counted in ticks of the pacer:
+//!
+//! - **Dials.** After an attempt to open a link to an address fails, the
+//!   address is not dialed again for [`BACKOFF_TICKS`], and what was meant
+//!   for it is dropped meanwhile (membership and every other sender
+//!   tolerate lost messages).
+//! - **Direct links.** After a direct link to a member fails, the worker
+//!   goes through relays for [`DIRECT_TICKS`] before it tries a direct link
+//!   again.
+//!
+//! The rest of the link table moves here next (docs/architecture.md, "The
 //! deterministic core").
 
 use std::collections::BTreeMap;
 
 use noxerve_machine::Machine;
+use noxerve_placement::WorkerId;
 
 /// After a failed attempt, the ticks before the same address is dialed
 /// again.
 pub(crate) const BACKOFF_TICKS: u64 = 50;
+
+/// After a direct link to a member failed, the ticks the worker goes
+/// through relays before it tries a direct link again.
+pub(crate) const DIRECT_TICKS: u64 = 3_000;
 
 /// One input to the `links` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +37,10 @@ pub(crate) enum Input {
     Failed(String),
     /// A link to this address opened.
     Opened(String),
+    /// A link to this member is wanted: directly, or through relays?
+    Direct(WorkerId),
+    /// A direct link to this member failed (`true`) or opened (`false`).
+    DirectFailed(WorkerId, bool),
 }
 
 /// One output of the `links` state machine.
@@ -40,6 +55,8 @@ pub(crate) enum Output {
         /// The ticks since it failed.
         ago: u64,
     },
+    /// Try a direct link to this member (`true`), or go through relays.
+    Direct(WorkerId, bool),
 }
 
 /// The `links` state machine. See the module documentation.
@@ -49,6 +66,8 @@ pub(crate) struct LinksMachine {
     now: u64,
     /// The tick of the last failed attempt, by address, while it counts.
     failed: BTreeMap<String, u64>,
+    /// The tick a direct link to a member last failed, while it counts.
+    direct: BTreeMap<WorkerId, u64>,
 }
 
 impl Machine for LinksMachine {
@@ -61,6 +80,7 @@ impl Machine for LinksMachine {
                 self.now += 1;
                 let now = self.now;
                 self.failed.retain(|_, &mut at| now - at < BACKOFF_TICKS);
+                self.direct.retain(|_, &mut at| now - at < DIRECT_TICKS);
             }
             Input::Dial(addr) => match self.failed.get(&addr) {
                 Some(&at) => out.push(Output::Refuse {
@@ -74,6 +94,13 @@ impl Machine for LinksMachine {
             }
             Input::Opened(addr) => {
                 self.failed.remove(&addr);
+            }
+            Input::Direct(id) => out.push(Output::Direct(id, !self.direct.contains_key(&id))),
+            Input::DirectFailed(id, true) => {
+                self.direct.insert(id, self.now);
+            }
+            Input::DirectFailed(id, false) => {
+                self.direct.remove(&id);
             }
         }
     }
@@ -113,7 +140,10 @@ mod tests {
             .map(|_| {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let addr = format!("quic://10.0.0.{}:1", (x >> 61) % 4);
-                match (x >> 40) % 8 {
+                match (x >> 40) % 11 {
+                    8 => Input::Direct((x >> 61) % 4),
+                    9 => Input::DirectFailed((x >> 61) % 4, true),
+                    10 => Input::DirectFailed((x >> 61) % 4, false),
                     0 => Input::Failed(addr),
                     1 => Input::Opened(addr),
                     2 | 3 => Input::Dial(addr),

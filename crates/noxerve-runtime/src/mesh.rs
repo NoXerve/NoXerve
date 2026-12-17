@@ -718,10 +718,19 @@ impl Mesh {
     }
 
     /// Feeds `input` to the `links` state machine and gives its outputs.
-    fn step_links(&self, input: links::Input) -> Vec<links::Output> {
+    pub(crate) fn step_links(&self, input: links::Input) -> Vec<links::Output> {
         let mut out = Vec::new();
         self.gate.lock().expect("gate lock").step(input, &mut out);
         out
+    }
+
+    /// Forgets which members a direct link failed to (tests only).
+    #[cfg(test)]
+    pub(crate) fn forget_direct_failures(&self) {
+        let ids: Vec<WorkerId> = self.view().members().to_vec();
+        for id in ids {
+            self.step_links(links::Input::DirectFailed(id, false));
+        }
     }
 
     /// The count of the pacer's ticks, to wait on.
