@@ -177,9 +177,11 @@ def encode(value, callables: int | None = None) -> bytes:
 
 
 #: How deep CBOR arrays, maps and tags may nest in one data item. Each level
-#: of a value is two items (the kind map and its body), inside a frame of a
-#: few more, so this leaves room for :data:`MAX_DEPTH` levels of values.
-MAX_ITEM_DEPTH = 4 * MAX_DEPTH
+#: of a value is two items (the kind map and its body), and a frame holds a
+#: value a few maps deep, so this leaves room for :data:`MAX_DEPTH` levels of
+#: values in a frame. The reader takes one Python frame per level, well
+#: within Python's default recursion limit.
+MAX_ITEM_DEPTH = 2 * MAX_DEPTH + 16
 
 
 class _Reader:
@@ -249,11 +251,13 @@ class _Reader:
         if depth >= MAX_ITEM_DEPTH:
             raise DecodeError(f"items nest more than {MAX_ITEM_DEPTH} deep")
         if major == 4:
-            if n is not None:
-                return [self.item(depth + 1) for _ in range(self.length(n))]
             out = []
-            while not self.at_break():
-                out.append(self.item(depth + 1))
+            if n is not None:
+                for _ in range(self.length(n)):
+                    out.append(self.item(depth + 1))
+            else:
+                while not self.at_break():
+                    out.append(self.item(depth + 1))
             return out
         if major == 5:
             out = {}
