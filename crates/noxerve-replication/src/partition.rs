@@ -9,9 +9,9 @@
 //! change of the whole: block i takes sᵢ(δ). When the blocks are chosen by
 //! placement, each block is a shard.
 //!
-//! For a query that splits ([`Query::SPLITS`]), the combination of the blocks' results is
-//! the result of the whole: Q(x) = ⊕ᵢ Q(sᵢ(x)) (law `partitioned equals
-//! whole`). Which combination depends on the label:
+//! For a query that splits ([`Query::SPLITS`]), the combination of the
+//! blocks' results is the result of the whole: Q(x) = ⊕ᵢ Q(sᵢ(x)) (law
+//! `partitioned equals whole`). Which combination depends on the label:
 //!
 //! - **Monotone**: the blocks' results join. Each block's changes are
 //!   lattice deltas, so they may reach the place that combines them any
@@ -19,9 +19,10 @@
 //! - **Linear**: the blocks' results add. A block's partial result is a
 //!   Z-set, which never crosses a hop as a change; it crosses as a
 //!   [`Contributions`] part instead: the block's whole partial, stamped by
-//!   the epoch of the block's evaluator and the number of changes it took.
-//!   Per block the largest stamp wins, so contributions are a lattice, and
-//!   the total is the sum of the winning partials.
+//!   the epoch of the hold under which a worker keeps the block and the
+//!   number of changes it took. Per block the largest stamp wins, so
+//!   contributions are a lattice, and the total is the sum of the winning
+//!   partials.
 //!
 //! Splitting by the input's key keeps a key's parts in one block. Splitting
 //! a `map` by a function of its rows, with [`filter`](crate::query::filter)
@@ -127,8 +128,9 @@ where
     S: Fn(&In, usize) -> In,
 {
     /// Block `block`'s partial result as a contribution, stamped `stamp`:
-    /// the epoch of the block's evaluator, and the number of changes it
-    /// has taken in that epoch. `None` if there is no such block.
+    /// the epoch of the hold under which this worker keeps the block, and
+    /// the number of changes it has taken in that epoch. `None` if there
+    /// is no such block.
     pub fn contribution(&self, block: usize, stamp: Stamp) -> Option<Contributions<Q::Out>> {
         let partial = self.result(block)?.clone();
         Some(Contributions::of(block as u64, stamp, partial))
@@ -141,14 +143,14 @@ where
 /// delivered any number of times, in any order, over any hop, and the
 /// [`total`](Self::total) is the sum of the winning partials.
 ///
-/// A block's stamp is (epoch, sequence): the epoch of the evaluator that
-/// holds the block, fenced by its hold, and the number of changes the
-/// evaluator has taken in that epoch. A new evaluator computes the block's
-/// partial from the block's whole input, so its first contribution
-/// replaces every contribution of an earlier epoch, however many changes
-/// that one had taken. Two evaluators never share an epoch, so two
-/// partials never share a stamp; if they did, the larger partial would
-/// win, which keeps the join deterministic.
+/// A block's stamp is (epoch, sequence): the epoch of the hold under
+/// which a worker keeps the block, and the number of changes that worker
+/// has taken in that epoch. A worker that takes the block over, under a
+/// newer epoch, computes the block's partial from the block's whole input,
+/// so its first contribution replaces every contribution of an earlier
+/// epoch, however many changes that one had taken. A hold has one holder
+/// per epoch, so two partials never share a stamp; if they did, the
+/// larger partial would win, which keeps the join deterministic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Contributions<G: Ord>(Pointwise<u64, Max<(Stamp, G)>>);
 

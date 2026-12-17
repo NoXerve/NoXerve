@@ -12,7 +12,7 @@
 //! - **Linear**: the result is an abelian group ([`Group`]), a Z-set, and
 //!   a change of the result is signed, added in. Addition is not
 //!   idempotent, so such a change is applied exactly once, inside the one
-//!   evaluator that derived it; it never crosses a hop.
+//!   worker that derived it; it never crosses a hop.
 //!
 //! An **operator** is a query that is a homomorphism of its carrier
 //! ([`Query::HOMOMORPHISM`]): a monotone operator commutes with joins,

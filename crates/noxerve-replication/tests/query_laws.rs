@@ -751,7 +751,7 @@ proptest! {
 
     /// R12: linear partials cross as contributions: blocks publish their
     /// partials stamped (epoch, changes taken), delivered in any order and
-    /// any number of times, while a block moves to a new evaluator that
+    /// any number of times, while a block moves to a new worker that
     /// recomputes from the block's input and the old one, which takes no
     /// more changes, goes on publishing its stale partial with larger
     /// counts; the total of the contributions is the query's result over
@@ -769,7 +769,7 @@ proptest! {
         let mut p = Partitioned::new(query.clone(), n_blocks(n), by_key);
         let moved = moved.index(n);
         let at = if ms.is_empty() { 0 } else { at.index(ms.len()) };
-        // The new evaluator of block `moved`, from change `at` on, at epoch 2.
+        // The new worker of block `moved`, from change `at` on, at epoch 2.
         let mut successor: Option<(Derived<Map, _>, u64)> = None;
         let mut block_input = Map::new();
         let mut steps = vec![0u64; n];
@@ -787,7 +787,7 @@ proptest! {
                 *taken += 1;
             }
             for (i, taken) in steps.iter_mut().enumerate() {
-                // Once moved, the old evaluator takes no more changes, but
+                // Once moved, the old worker takes no more changes, but
                 // goes on publishing its stale partial at epoch 1, with
                 // ever larger counts.
                 if i != moved || successor.is_none() {

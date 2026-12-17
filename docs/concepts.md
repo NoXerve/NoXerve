@@ -171,7 +171,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Derived state.** The result of a query, kept up to date from the changes of its input. **Partitioned derived state** keeps it per **block** of the input's keys and combines the blocks ([R12](foundations.md#r12-query)).
 
-**Contribution.** A block's partial linear result, stamped by the epoch of the evaluator that holds the block and the number of changes it took, so that the newest partial of each block wins whatever order they arrive in ([R12](foundations.md#r12-query)).
+**Contribution.** A block's partial linear result, stamped by the epoch of the hold under which a worker keeps the block and the number of changes that worker took, so that the newest partial of each block wins whatever order they arrive in ([R12](foundations.md#r12-query)).
 
 ## Holds and fences
 
