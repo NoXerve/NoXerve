@@ -800,9 +800,10 @@ impl WorkerBuilder {
         self
     }
 
-    /// Lets the clients on this worker's node hold the declared hold
-    /// `name` through this worker, over a Unix socket it listens on (see
-    /// [`crate::lend`]). The worker contends for the hold on behalf of one
+    /// Lets the clients on this worker's node hold the declared machine
+    /// hold `name` ([`Scope::Machine`](crate::Scope::Machine)) through this
+    /// worker, over a Unix socket it listens on (see [`crate::lend`]). The
+    /// worker contends for the hold on behalf of one
     /// client at a time, and releases it when that client says so, closes
     /// its connection, dies, or stops asking whether it has the hold.
     /// The program should not contend for a hold it lends.
@@ -941,6 +942,27 @@ impl WorkerBuilder {
                     self.blobs.insert(name.clone(), options);
                 }
             }
+            // The manifest declares the holds; options the builder gave a
+            // hold of the same name keep their pace and rounds.
+            for (name, h) in &m.holds {
+                let mut options = self.holds.remove(name).unwrap_or_default();
+                options = options
+                    .scope(match h.scope {
+                        noxerve_pkg::HoldScope::Group => crate::Scope::Group,
+                        noxerve_pkg::HoldScope::Machine => crate::Scope::Machine,
+                    })
+                    .assign(match h.assign {
+                        noxerve_pkg::Assign::Contend => crate::Assign::Contend,
+                        noxerve_pkg::Assign::Runtime => crate::Assign::Runtime,
+                    });
+                if let Some(v) = h.voters {
+                    options = options.voters(v as usize);
+                }
+                self.holds.insert(name.clone(), options);
+                if h.lend && !self.lend.contains(name) {
+                    self.lend.push(name.clone());
+                }
+            }
             if m.workers.placement == noxerve_pkg::Placement::PerNode && self.node.is_none() {
                 return Err(WorkerError::Invalid(format!(
                     "{} runs one worker per node; name the node with WorkerBuilder::node",
@@ -965,9 +987,20 @@ impl WorkerBuilder {
             ));
         }
         for name in &self.lend {
-            if !self.holds.contains_key(name) {
+            let Some(options) = self.holds.get(name) else {
                 return Err(WorkerError::Invalid(format!(
                     "the worker lends the hold {name}, which it does not declare"
+                )));
+            };
+            if options.scope_of() != crate::Scope::Machine {
+                return Err(WorkerError::Invalid(format!(
+                    "the worker lends the hold {name}, which is not a machine hold: \
+                     declare it with HoldOptions::scope(Scope::Machine)"
+                )));
+            }
+            if options.assign_of() == crate::Assign::Runtime {
+                return Err(WorkerError::Invalid(format!(
+                    "the worker lends the hold {name}, which the runtime library assigns"
                 )));
             }
             if cfg!(not(unix)) {
@@ -2002,12 +2035,12 @@ async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Rece
         let job = tokio::select! {
             biased;
             _ = &mut stopped => break,
-            job = hosted.next_job() => match job {
-                Some(job) => job,
+            work = hosted.next_work() => match work {
+                Some(work) => work,
                 None => break,
             },
         };
-        if let Err(e) = hosted.run(job).await {
+        if let Err(e) = hosted.work(job).await {
             events.emit(Event::Fault(e.to_string()));
         }
     }

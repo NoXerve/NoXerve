@@ -22,6 +22,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 bytes = "1"
+ed25519-dalek = "3"
 noxerve-credential = { path = "../crates/noxerve-credential" }
 noxerve-datatype = { path = "../crates/noxerve-datatype" }
 noxerve-membership = { path = "../crates/noxerve-membership" }
@@ -85,6 +86,13 @@ bench = false
 [[bin]]
 name = "signing"
 path = "fuzz_targets/signing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hold"
+path = "fuzz_targets/hold.rs"
 test = false
 doc = false
 bench = false

@@ -165,7 +165,11 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Holder.** The worker an epoch of a hold names ([definition](foundations.md#10-holds-and-fences)).
 
-**Fence.** A sink's record of the largest epoch and the effect ids it has taken, by which it refuses a former holder's late effects and takes each effect once ([definition](foundations.md#10-holds-and-fences)).
+**Certificate.** The signed votes of a quorum of a hold's voters for one epoch and one holder, which anyone who knows the voters' keys checks from them alone ([definition](foundations.md#10-holds-and-fences)).
+
+**Proof.** Two statements signed by one key that no correct process signs together, such as two votes for two holders of one epoch; it convicts the key's owner, and anyone checks it from the key alone ([definition](foundations.md#15-faults)).
+
+**Fence.** A sink's record of the largest epoch and the effect ids it has taken, by which it refuses a former holder's late effects and takes each effect once; a certified fence takes an epoch only with a valid certificate from the voters it pinned ([definition](foundations.md#10-holds-and-fences)).
 
 **Effect key.** The value that names one effect, such as an order id, so that the receiver takes it once and the call may be retried ([R8](foundations.md#r8-effect-keys)).
 

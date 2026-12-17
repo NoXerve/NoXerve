@@ -30,6 +30,25 @@ interface greet {
     /// here, and returns its greeting.
     relay: func(worker: worker-id) -> result<string, string>;
 
+    /// A tenure of a hold: the token's epoch and sequence, its holder, and
+    /// the certificate of its grant, which a sink checks.
+    record tenure {
+        epoch: u64,
+        sequence: u64,
+        holder: worker-id,
+        certificate: list<u8>,
+    }
+
+    /// The hold `leader`, which the runtime library assigns: the tenure
+    /// this worker heard it holds, if it holds it.
+    leader: func() -> option<tenure>;
+
+    /// One attempt at the hold `turn`, which workers contend for.
+    take-turn: func() -> result<tenure, string>;
+
+    /// Releases `turn`, if this worker holds it.
+    end-turn: func() -> result<_, string>;
+
     /// A Session: one per connected client, holding per-connection state.
     resource session {
         /// Opens a session for `name`. Refuses an empty name: opening a
@@ -44,5 +63,6 @@ interface greet {
 
 world service {
     include noxerve:platform/service-worker@0.1.0;
+    export noxerve:platform/holds@0.1.0;
     export greet;
 }

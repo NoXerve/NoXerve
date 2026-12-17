@@ -103,6 +103,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 HoldEvent::Lost(t, why) => println!("lost {} {why:?}", token(t)),
                 HoldEvent::Confirmed(_) => {}
                 HoldEvent::Holder(w, t) => println!("holder {w} {}", token(t)),
+                HoldEvent::Evicted(w) => println!("evicted {w}"),
             }
         }
     });

@@ -33,34 +33,37 @@ with Client.connect_unix("/run/app/worker.sock", call_credential=token) as c:
 
 ## Holds
 
-A worker that lends a hold (`WorkerBuilder::lend` in the runtime library) holds it for one local client at a time:
+A worker that lends a hold (`WorkerBuilder::lend` in the runtime library, for a hold scoped to the node) holds it for one local client at a time:
 
 ```python
 with c.hold("scheduler") as hold:   # waits until granted
     while hold.held():                # asks the worker: True while it has the hold for this program
-        do_work(hold.token)           # send the epoch with every effect
+        do_work(hold.token, hold.certificate)   # send both with every effect
 ```
 
 - `c.hold(name)` waits until the worker has the hold for this program. `wait=0` makes one attempt and raises `HoldRefused` with the voters' reason; another `wait` gives up after that many seconds of this program's own, tells the worker to stop contending for it, and raises `HoldTimeout`. The wait is the program's patience; nothing in the hold depends on it.
 - `hold.held()` asks the worker whether this program still has the hold. `held(refresh=False)` answers from the worker's last answer, without asking.
 - `hold.confirm()` has the worker ask a majority of the voters whether the epoch is still their newest and this worker's, and returns True once they answer yes, False if the hold was lost. Use it before an effect on a sink that cannot check epochs: it narrows the time in which a newer holder may exist unknown to the worker; it cannot close it.
-- `hold.token` is the hold's epoch, a `Token(epoch, 0)` with a newer epoch for every grant. Send it with every effect, so that the receiver's `SinkFence` refuses a former holder's effects.
+- `hold.token` is the hold's epoch, a `Token(epoch, 0)` with a newer epoch for every grant, and `hold.certificate` the certificate of its grant: the signed votes of a majority of the voters for that epoch and the lending worker. Send both with every effect, so that the receiver's `Fence` refuses a former holder's effects and any epoch nobody granted.
 - `hold.release()` stops acting and releases the hold, and another contender is granted it at once; leaving the `with` block does the same. `hold.handover(worker)` stops acting and hands it to another worker of the service, which gives it to a client waiting there, or releases it if none waits.
-- `hold.watch()` and `c.watch(name)` stream `HoldEvent`s: `held`, `lost` and `holder`. `c.holder(name)` says who has it.
+- `hold.watch()` and `c.watch(name)` stream `HoldEvent`s: `held` (with its certificate), `lost` and `holder`. `c.holder(name)` says who has it.
+- `c.voters(name)` is the hold's `VoterSet`: the bytes that name its instance and the voters' public keys, which a sink pins. It raises `CallFailed` with kind `unavailable` while the worker does not know every voter's key yet.
 
 **No clocks.** Whether this program has the hold is what the worker last answered; neither side reads a clock to decide it. The worker has the hold until a newer epoch supersedes it, which the voters grant only once membership declares the worker dead or the worker stops; then the worker stops, and says so to the program's next question. The rules are in [protocol.md, section 9.5.1](../../docs/protocol.md#951-holds-lent-to-local-clients-version-0-provisional).
 
 **Tied to the process.** The worker releases the hold at once when the program's connection closes: when it closes it, and when its process dies, since the system then closes its socket. Each question (`held`, `confirm`) is a sign of life; a program that asks nothing for a number of the worker's own rounds (`HoldOptions::stop_after`) loses the hold.
 
-**Receivers.** `SinkFence` is the receiving side of a holder's effects:
+**Receivers.** `Fence` is the receiving side of a holder's effects. It pins the voters, got through a channel the sink trusts, and checks every certificate with Ed25519 under the strict rules of protocol.md, section 2.1:
 
 ```python
-from noxerve import SinkFence, Stale, Duplicate
+from noxerve import Fence, Stale, Duplicate, Uncertified, Equivocation
 
-fence = SinkFence()
-fence.raise_to(token)            # a new holder raises the fence before it reads
-fence.accept(token, effect_id)   # raises Stale (an older epoch than one seen) or Duplicate
+fence = Fence(voters)                              # c.voters(name), pinned once
+fence.raise_to(token, certificate)                 # a new holder raises the fence before it reads
+fence.accept(token, certificate, effect_id)        # raises Stale, Duplicate or Uncertified
 ```
+
+A second valid certificate for an epoch the fence took, naming another holder, raises `Equivocation` with the keys of the voters that signed both; `fence.liars` keeps them. `SinkFence` fences by the epoch alone, for a sink that cannot check signatures: it trusts whoever can reach it.
 
 ## asyncio
 

@@ -31,7 +31,17 @@
 ///
 /// The package has two worlds. `service-worker`, the user world, holds what
 /// every service needs: lifecycle, information about this worker and its
-/// group, replicated state, logging and untyped callables. `kernel-worker`,
+/// group, replicated state, holds, logging and untyped callables. A service
+/// whose manifest declares a hold that the runtime library assigns
+/// (`assign = "runtime"`) also exports `holds`, next to the world:
+///
+/// ```wit
+/// world service {
+///     include noxerve:platform/service-worker@0.1.0;
+///     export noxerve:platform/holds@0.1.0;
+///     export chat;
+/// }
+/// ``` `kernel-worker`,
 /// the kernel world, adds the interfaces that reach across services:
 /// `dynamic`, to describe and call any service by name, and `manage`, to
 /// manage the deployment's services. A host links the kernel world only into
@@ -174,6 +184,110 @@ interface state {
         /// Removes `key`.
         remove: func(key: list<u8>) -> result<_, error>;
     }
+}
+
+/// Holds declared in the manifest under `[holds.<name>]` (docs/protocol.md,
+/// section 7.5). A hold has at most one holder per epoch. Its voters grant
+/// each epoch to one holder, with a signed vote each; the votes of a
+/// majority of them make the grant's certificate. A holder acts only under
+/// its token, sends the token with every effect, and stops at once on
+/// seeing a newer epoch. A sink checks the certificate against the voters'
+/// keys before it raises its fence, so no epoch that the voters did not
+/// grant fences the holder out.
+interface hold {
+    use types.{worker-id, error};
+
+    /// A stamp: an epoch and a sequence, ordered by epoch, then sequence
+    /// (docs/protocol.md, section 7.1). A grant makes `(epoch, 0)`.
+    record stamp {
+        epoch: u64,
+        sequence: u64,
+    }
+
+    /// Why the voters refused an attempt: the most telling reason among
+    /// their answers.
+    variant refusal {
+        /// Another worker holds it, and its lifetime is not over.
+        held(worker-id),
+        /// This worker's view of the voters is behind theirs, at this
+        /// version.
+        behind(u64),
+        /// A voter has no durable state it can vouch for yet.
+        recovering,
+        /// The epoch is no newer than one the voters granted.
+        stale,
+        /// The voters granted a newer epoch.
+        superseded,
+        /// No majority of the voters answered.
+        no-majority,
+    }
+
+    /// The pinned voters of a hold's instance, as a sink checks
+    /// certificates against them.
+    record voter-set {
+        /// The bytes that name the instance in every signed vote.
+        instance: list<u8>,
+        /// The voters' Ed25519 public keys, 32 bytes each, sorted.
+        keys: list<list<u8>>,
+    }
+
+    /// A granted epoch with the certificate of its grant. Only a grant
+    /// makes one.
+    resource token {
+        /// The epoch and sequence.
+        stamp: func() -> stamp;
+        /// The worker the epoch was granted to.
+        holder: func() -> worker-id;
+        /// The certificate: the signed votes of a majority of the voters,
+        /// in CBOR as docs/protocol.md section 9.5 encodes it. A sink
+        /// outside the group checks it against the voter set before it
+        /// raises its fence.
+        certificate: func() -> list<u8>;
+    }
+
+    /// One instance of a declared hold.
+    resource holding {
+        /// Opens the hold declared as `[holds.<name>]`. `key` names an
+        /// instance of a hold declared per key; for any other hold it is
+        /// `none`, and a key is refused with `invalid`.
+        open: static func(name: string, key: option<list<u8>>) -> result<holding, error>;
+        /// Contends until this worker holds it. The worker runs no other
+        /// call while it waits, so a worker that must keep serving uses
+        /// `try-acquire`, or lets the runtime library assign the hold.
+        acquire: func() -> result<token, error>;
+        /// One attempt: granted now, or refused with the reason.
+        try-acquire: func() -> result<token, refusal>;
+        /// This worker's token, if it holds the hold. Sends no message.
+        held: func() -> option<token>;
+        /// Asks a majority of the voters whether the epoch is still this
+        /// worker's: the token if it is.
+        confirm: func() -> result<token, error>;
+        /// Releases the hold, if `token` is the one this worker holds.
+        release: func(token: borrow<token>) -> result<_, error>;
+        /// Hands the hold to the worker `to`, which holds the next epoch
+        /// with no gap and no overlap. A handover that too few voters took
+        /// becomes a release, and `to` is told to ask.
+        handover: func(token: borrow<token>, to: worker-id) -> result<_, error>;
+        /// The pinned voters, once this worker knows all their keys.
+        voters: func() -> option<voter-set>;
+    }
+}
+
+/// Exported by a service whose manifest declares a hold that the runtime
+/// library assigns (`assign = "runtime"`): the runtime library keeps such a
+/// hold on the first live candidate of the succession order, and tells the
+/// worker when it holds it and when it lost it. A worker of such a service
+/// does not start without this export.
+interface holds {
+    use hold.{token};
+
+    /// This worker holds the hold `name` (of the instance `key`, for a
+    /// hold declared per key) under `token`.
+    held: func(name: string, key: option<list<u8>>, token: token);
+
+    /// This worker no longer holds `name` under `token`: it acts no more
+    /// under it.
+    lost: func(name: string, key: option<list<u8>>, token: token);
 }
 
 /// Structured logging through the host.
@@ -419,6 +533,7 @@ world service-worker {
     import group;
     import peer;
     import state;
+    import hold;
     import log;
     export lifecycle;
     export callables;

@@ -284,6 +284,11 @@ impl Mesh {
         &self.service
     }
 
+    /// This worker's peer key, which signs its hold votes.
+    pub(crate) fn peer_key(&self) -> &Arc<PeerKey> {
+        &self.key
+    }
+
     /// The current view of the service's workers.
     pub fn view(&self) -> View {
         self.view.read().expect("view lock").clone()
@@ -451,16 +456,16 @@ impl Mesh {
         });
     }
 
-    /// The values that the members in the view, other than this worker,
-    /// give the metadata key `key`.
-    pub(crate) fn peer_meta(&self, key: &str) -> Vec<String> {
+    /// The value that each member in the view, other than this worker,
+    /// gives the metadata key `key`, by worker.
+    pub(crate) fn peer_meta_of(&self, key: &str) -> BTreeMap<WorkerId, String> {
         let guard = self.membership.lock().expect("membership lock");
         let Some(m) = guard.as_ref() else {
-            return Vec::new();
+            return BTreeMap::new();
         };
         m.members()
             .filter(|m| m.id != self.me && m.status.in_view())
-            .filter_map(|m| m.meta.get(key).cloned())
+            .filter_map(|m| Some((m.id, m.meta.get(key)?.clone())))
             .collect()
     }
 
@@ -625,6 +630,11 @@ impl Mesh {
     /// Leaves the group, tells a few members, stops listening and closes
     /// every link.
     pub async fn leave(self: &Arc<Self>) {
+        // Assigned holds move to their next candidate, and other holds this
+        // worker has are released, while the holds' rounds still run.
+        for hold in self.holds.values() {
+            hold.hand_off(self).await;
+        }
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
@@ -1201,8 +1211,11 @@ impl Mesh {
                     self.state.receive(self, link, name, message);
                 }
             }
-            Frame::Hold(HoldFrame { name, message }) => {
+            Frame::Hold(HoldFrame { name, key, message }) => {
+                // Every declared hold has one instance per scope; a frame
+                // for a per-key instance names none of them.
                 if link.is_member()
+                    && key.is_none()
                     && let Some(hold) = self.holds.get(&name)
                 {
                     hold.receive(self, link, message);
@@ -2007,6 +2020,11 @@ impl std::fmt::Debug for Link {
 impl Link {
     pub(crate) fn counts(&self) -> &Counts {
         &self.counts
+    }
+
+    /// The peer ID the link authenticated.
+    pub(crate) fn peer_id(&self) -> PeerId {
+        self.peer
     }
 
     /// Whether the peer is an admitted worker of the same service and

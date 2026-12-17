@@ -15,6 +15,9 @@ workspace = true
 thiserror = "2.0.21"
 noxerve-placement.workspace = true
 blake3 = "1.8.9"
+# Hold votes are signed with the voter's peer key and checked by the strict
+# rules of protocol.md, section 2.1.
+ed25519-dalek = "3"
 
 [dev-dependencies]
 serde_json = "1"

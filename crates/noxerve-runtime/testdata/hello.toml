@@ -20,6 +20,11 @@ imports = []
 # Each call hands out a new callable; a second one is harmless.
 "example:hello/greet@0.1.0#greeter" = "idempotent"
 "example:hello/greet@0.1.0#relay" = "idempotent"
+"example:hello/greet@0.1.0#leader" = "read-only"
+# A second attempt may be granted a newer epoch; ending a turn twice ends it
+# once.
+"example:hello/greet@0.1.0#take-turn" = "once"
+"example:hello/greet@0.1.0#end-turn" = "idempotent"
 # Opening a session and greeting in it count: never repeat them.
 "example:hello/greet@0.1.0#[constructor]session" = "once"
 "example:hello/greet@0.1.0#[method]session.greet" = "once"
@@ -28,6 +33,17 @@ imports = []
 # Replicated state, opened in code by name. The kind sets the consistency.
 [state.visitors]
 kind = "map"
+
+# Holds: at most one holder per epoch. The runtime library keeps `leader`
+# on one worker and tells it through the `holds` export; workers contend
+# for `turn`. Each has three voters: the first worker to need one waits
+# until it sees three workers, and pins them for good.
+[holds.leader]
+assign = "runtime"
+voters = 3
+
+[holds.turn]
+voters = 3
 
 [workers]
 min = 1

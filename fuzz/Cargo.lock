@@ -1374,6 +1374,7 @@ name = "noxerve-fuzz"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "ed25519-dalek",
  "libfuzzer-sys",
  "noxerve-credential",
  "noxerve-datatype",
@@ -1444,6 +1445,7 @@ name = "noxerve-replication"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "ed25519-dalek",
  "noxerve-placement",
  "thiserror 2.0.21",
 ]

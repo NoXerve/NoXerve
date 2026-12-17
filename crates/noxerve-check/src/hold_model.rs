@@ -4,9 +4,15 @@
 //! # What is modelled
 //!
 //! - **Actors.** Each voter and candidate is the real state machine. A
-//!   voter answers requests through [`answer`]; a candidate takes replies,
-//!   peer messages and its own rounds. The holder's effects go to a real
-//!   [`SinkFence`].
+//!   voter answers requests through [`answer`] and signs its answer; a
+//!   candidate takes signed replies, peer messages and its own rounds. The
+//!   holder's effects carry its certificate to a real [`Fence`], which
+//!   pinned the voters' keys.
+//! - **Liar.** One voter may equivocate ([`HoldModel::liar`]): it answers
+//!   through [`lie`], signing a grant for whoever asks.
+//! - **Forger.** A process outside the hold may send the sink one effect
+//!   under an epoch nobody granted, with a certificate it made up
+//!   ([`HoldModel::forge`]).
 //! - **Rounds.** The model advances in rounds. In each round, the messages
 //!   in flight are handled one at a time in a fixed order, then every
 //!   candidate takes one round ([`HoldCandidate::tick`]), in order. No
@@ -41,10 +47,17 @@
 //!
 //! # Properties
 //!
-//! - always: each epoch is acquired by one candidate at most;
-//! - always: a tenure's epoch is newer than that of every tenure that began
-//!   before its holder started the attempt;
+//! - always, unless a voter lies: each epoch is acquired by one candidate
+//!   at most;
+//! - always, unless a voter lies: a tenure's epoch is newer than that of
+//!   every tenure that began before its holder started the attempt;
+//! - always: two certificates for one epoch with different holders hold a
+//!   proof against a liar, and against no other voter;
 //! - always: the sink never takes a token older than one it took before;
+//! - always: the sink takes effects of one holder per epoch, and only under
+//!   a certificate a holder acquired; an equivocation that reaches it
+//!   convicts the liar and no other voter;
+//! - sometimes, with a liar: the sink convicts it;
 //! - leads to: once calm, some candidate has the hold;
 //! - leads to: once calm, no holder is superseded unless a voter declared
 //!   it dead before calm and its epoch was granted before calm too, and
@@ -56,18 +69,22 @@
 //! has not yet learned of a newer epoch still holds in its own eyes, and
 //! the sink's fence is what stops its effects.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldEvent, HoldReply, HoldRequest, HoldVoter, Output, PeerMessage,
-    SinkFence, StopReason, Verdict, VoterDurable,
+    Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
+    Holder, Instance, Output, PeerMessage, Proof, SignedReply, SinkFence, StopReason, Verdict,
+    VoteSeal, VoterDurable, VoterSet, next_token,
 };
 use stateright::{Fairness, Model, Property};
 
-use crate::{Mutant, answer};
+use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
+
+/// The process that forges a certificate, outside the hold.
+pub const FORGER: WorkerId = 66;
 
 /// The member that takes the holders' effects.
 pub const SINK: WorkerId = 0;
@@ -82,12 +99,12 @@ const ACQUIRE: u64 = 10;
 pub enum Msg {
     /// From a candidate to a voter.
     Request(HoldRequest),
-    /// From a voter to a candidate.
-    Reply(HoldReply),
+    /// From a voter to a candidate, signed.
+    Reply(SignedReply),
     /// Between candidates.
     Peer(PeerMessage),
-    /// An effect of the holder of this token, to the sink.
-    Effect(Stamp),
+    /// An effect of the holder that this certificate names, to the sink.
+    Effect(Certificate),
 }
 
 /// A message with its sender and receiver.
@@ -194,6 +211,23 @@ struct CandidateNode {
     floor: Option<Stamp>,
 }
 
+/// The sink: a fence that checks certificates, or under
+/// [`Mutant::PlainSink`] one that checks tokens alone.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Sink {
+    Fence(Fence<Holder>),
+    Plain(SinkFence<Holder>),
+}
+
+impl Sink {
+    fn newest(&self) -> Option<Stamp> {
+        match self {
+            Sink::Fence(f) => f.newest(),
+            Sink::Plain(f) => f.newest(),
+        }
+    }
+}
+
 /// A state of the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct World {
@@ -204,7 +238,7 @@ pub struct World {
     voters: Vec<Voter>,
     candidates: Vec<CandidateNode>,
     net: Net,
-    sink: SinkFence<Stamp>,
+    sink: Sink,
     faults: u8,
     crashed: bool,
     /// The epochs acquired so far.
@@ -218,6 +252,21 @@ pub struct World {
     pub regressed: bool,
     /// The sink took a token older than one it took before.
     pub sink_regressed: bool,
+    /// The certificates acquired so far.
+    pub certificates: BTreeSet<Certificate>,
+    /// The holder whose effects the sink took, by epoch.
+    pub sink_took: BTreeMap<Stamp, Holder>,
+    /// The sink took effects of two holders in one epoch.
+    pub sink_split: bool,
+    /// The sink took an effect under a certificate no holder acquired.
+    pub sink_forged: bool,
+    /// Two certificates for one epoch did not prove that the liar lied, or
+    /// proved it of another voter; or a conviction at the sink did.
+    pub wrongly: bool,
+    /// The sink convicted a voter of lying.
+    pub convicted: bool,
+    /// The forger sent its effect.
+    pub forged: bool,
     /// While calm, a holder lost the hold without giving it up or being
     /// declared dead.
     pub lost: bool,
@@ -253,6 +302,8 @@ pub enum Action {
     Suspect(WorkerId),
     /// A member crashes. A candidate starts again at once.
     Crash(WorkerId),
+    /// The forger sends the sink an effect under a made-up certificate.
+    Forge,
     /// A crashed voter starts again.
     Restart(WorkerId),
 }
@@ -275,6 +326,10 @@ pub struct HoldModel {
     /// Also check the liveness properties, which take a search of their
     /// own.
     pub liveness: bool,
+    /// The voter that equivocates, if any.
+    pub liar: Option<WorkerId>,
+    /// The forger sends the sink one effect under a made-up certificate.
+    pub forge: bool,
 }
 
 impl HoldModel {
@@ -286,7 +341,13 @@ impl HoldModel {
     /// rounds.
     pub fn new(calm_by: u64, faults: u8) -> Self {
         let config = HoldConfig::new([1, 2, 3])
-            .map(|c| c.with_step(1).with_retry(2).with_resend(1).with_attempt(3))
+            .map(|c| {
+                c.with_scheme(MODEL)
+                    .with_step(1)
+                    .with_retry(2)
+                    .with_resend(1)
+                    .with_attempt(3)
+            })
             .and_then(|c| c.with_confirm(2, 6))
             .expect("valid hold rounds");
         Self {
@@ -297,7 +358,33 @@ impl HoldModel {
             faults,
             mutant: Mutant::None,
             liveness: true,
+            liar: None,
+            forge: false,
         }
+    }
+
+    /// The voters' keys, as the sink pins them.
+    fn voter_set(&self) -> VoterSet {
+        VoterSet::new(
+            Instance::default(),
+            self.voters().iter().map(|&v| ModelKey(v).public()),
+        )
+    }
+
+    fn new_sink(&self) -> Sink {
+        match self.mutant {
+            Mutant::PlainSink => Sink::Plain(SinkFence::new()),
+            Mutant::TrustingFence => Sink::Fence(Fence::with_scheme(self.voter_set(), TRUSTING)),
+            _ => Sink::Fence(Fence::with_scheme(self.voter_set(), MODEL)),
+        }
+    }
+
+    /// Whether `proofs` convict the liar, and only the liar.
+    fn convict_liar(&self, proofs: &[Proof]) -> bool {
+        !proofs.is_empty()
+            && proofs.iter().all(|p| {
+                p.verify(MODEL) && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
+            })
     }
 
     /// The voters.
@@ -366,6 +453,12 @@ impl HoldModel {
         if w.lost {
             out += " | LOST";
         }
+        if w.sink_split || w.sink_forged || w.wrongly {
+            out += " | SINK OR PROOF WRONG";
+        }
+        if w.convicted {
+            out += " | liar convicted";
+        }
         out
     }
 
@@ -381,9 +474,11 @@ impl HoldModel {
                 };
                 format!("{verb} {}->{} {:?}", e.from, e.to, e.msg)
             }
-            Action::Stall(_) | Action::Accuse(..) | Action::Suspect(_) | Action::Crash(_) => {
-                format!("{a:?}").to_uppercase()
-            }
+            Action::Stall(_)
+            | Action::Accuse(..)
+            | Action::Suspect(_)
+            | Action::Crash(_)
+            | Action::Forge => format!("{a:?}").to_uppercase(),
             a => format!("{a:?}"),
         }
     }
@@ -404,7 +499,16 @@ impl HoldModel {
                     to,
                     msg: Msg::Peer(m),
                 }),
-                Output::Event(HoldEvent::Acquired { token }) => {
+                Output::Event(HoldEvent::Acquired { token, certificate }) => {
+                    // A second certificate for this epoch, for another
+                    // holder, must hold a proof against the liar alone.
+                    for other in &w.certificates {
+                        if other.token == token && other.holder != certificate.holder {
+                            let proofs = Proof::between(&Instance::default(), other, &certificate);
+                            w.wrongly |= !self.convict_liar(&proofs);
+                        }
+                    }
+                    w.certificates.insert(certificate);
                     let c = &mut w.candidates[i];
                     if c.floor.is_some_and(|f| token <= f) {
                         w.regressed = true;
@@ -436,7 +540,11 @@ impl HoldModel {
                     };
                     w.lost |= w.calm && lost;
                 }
-                Output::Event(HoldEvent::HandedOver { .. } | HoldEvent::Released { .. }) => {}
+                Output::Event(
+                    HoldEvent::HandedOver { .. }
+                    | HoldEvent::NotHandedOver { .. }
+                    | HoldEvent::Released { .. },
+                ) => {}
             }
         }
         let c = &mut w.candidates[i];
@@ -460,11 +568,16 @@ impl HoldModel {
                 };
                 // The link names the sender's lifetime.
                 voter.lifetime(from, incarnation);
-                let reply = answer(self.mutant, voter, from, &request);
+                let reply = if self.liar == Some(to) {
+                    lie(from, incarnation, &request)
+                } else {
+                    answer(self.mutant, voter, from, &request)
+                };
+                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
                 w.net.insert(Envelope {
                     from: to,
                     to: from,
-                    msg: Msg::Reply(reply),
+                    msg: Msg::Reply(signed),
                 });
             }
             Msg::Reply(reply) => {
@@ -481,10 +594,36 @@ impl HoldModel {
                 let out = w.candidates[c].candidate.handle_peer(from, m);
                 self.outputs(w, c, out);
             }
-            Msg::Effect(token) => {
+            Msg::Effect(certificate) => {
+                let (token, holder) = (certificate.token, certificate.holder);
                 let before = w.sink.newest();
-                if w.sink.accept(token, token).is_ok() && before.is_some_and(|b| token < b) {
+                let taken = match &mut w.sink {
+                    Sink::Fence(f) => match f.accept(token, &certificate, holder) {
+                        Ok(()) => true,
+                        Err(FenceRefusal::Equivocation(proofs)) => {
+                            w.convicted = true;
+                            w.wrongly |= !self.convict_liar(&proofs);
+                            false
+                        }
+                        Err(_) => false,
+                    },
+                    Sink::Plain(f) => f.accept(token, holder).is_ok(),
+                };
+                if !taken {
+                    return;
+                }
+                if before.is_some_and(|b| token < b) {
                     w.sink_regressed = true;
+                }
+                if *w.sink_took.entry(token).or_insert(holder) != holder {
+                    w.sink_split = true;
+                }
+                if !w
+                    .certificates
+                    .iter()
+                    .any(|c| c.token == token && c.holder == holder)
+                {
+                    w.sink_forged = true;
                 }
             }
         }
@@ -526,7 +665,7 @@ impl Model for HoldModel {
                 .map(|i| self.new_candidate(i, 1))
                 .collect(),
             net: Net::default(),
-            sink: SinkFence::new(),
+            sink: self.new_sink(),
             faults: self.faults,
             crashed: false,
             epochs: BTreeSet::new(),
@@ -534,6 +673,13 @@ impl Model for HoldModel {
             shared: false,
             regressed: false,
             sink_regressed: false,
+            certificates: BTreeSet::new(),
+            sink_took: BTreeMap::new(),
+            sink_split: false,
+            sink_forged: false,
+            wrongly: false,
+            convicted: false,
+            forged: false,
             lost: false,
             calm_from: None,
         }]
@@ -574,6 +720,9 @@ impl Model for HoldModel {
         if let Some((_, &id)) = acting {
             actions.push(Action::Act(id));
             return;
+        }
+        if self.forge && !w.forged {
+            actions.push(Action::Forge);
         }
         if w.round < self.calm_by {
             actions.push(Action::Round);
@@ -656,11 +805,39 @@ impl Model for HoldModel {
             Action::Act(id) => {
                 let c = self.candidate_index(id)?;
                 let token = w.candidates[c].candidate.holding()?;
+                let certificate = w.candidates[c].candidate.certificate()?.clone();
                 w.candidates[c].acted = Some(token);
                 w.net.insert(Envelope {
                     from: id,
                     to: SINK,
-                    msg: Msg::Effect(token),
+                    msg: Msg::Effect(certificate),
+                });
+            }
+            Action::Forge => {
+                // An epoch above any granted, for the forger, "signed" by
+                // every voter with signatures it cannot make.
+                w.forged = true;
+                let token = next_token(w.newest.unwrap_or_default());
+                let certificate = Certificate {
+                    token,
+                    holder: Holder {
+                        worker: FORGER,
+                        incarnation: 1,
+                    },
+                    votes: self
+                        .voters()
+                        .iter()
+                        .map(|&v| VoteSeal {
+                            key: ModelKey(v).public(),
+                            trust: 0,
+                            signature: [7; 64],
+                        })
+                        .collect(),
+                };
+                w.net.insert(Envelope {
+                    from: FORGER,
+                    to: SINK,
+                    msg: Msg::Effect(certificate),
                 });
             }
             Action::Accuse(voter, candidate) => {
@@ -707,15 +884,34 @@ impl Model for HoldModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         let mut properties = vec![
-            Property::always("each epoch has one holder", |_, w: &World| !w.shared),
-            Property::always("epochs grow from tenure to tenure", |_, w: &World| {
-                !w.regressed
-            }),
             Property::always("the sink never takes an older token", |_, w: &World| {
                 !w.sink_regressed
             }),
+            Property::always(
+                "two certificates for one epoch convict the liar alone",
+                |_, w: &World| !w.wrongly,
+            ),
+            Property::always("the sink takes one holder per epoch", |_, w: &World| {
+                !w.sink_split
+            }),
+            Property::always("the sink takes only certified epochs", |_, w: &World| {
+                !w.sink_forged
+            }),
             Property::sometimes("a second tenure", |_, w: &World| w.epochs.len() >= 2),
         ];
+        if self.liar.is_none() {
+            properties.extend([
+                Property::always("each epoch has one holder", |_, w: &World| !w.shared),
+                Property::always("epochs grow from tenure to tenure", |_, w: &World| {
+                    !w.regressed
+                }),
+            ]);
+        } else {
+            properties.push(Property::sometimes(
+                "the sink convicts the liar",
+                |_, w: &World| w.convicted,
+            ));
+        }
         if self.liveness {
             properties.extend([
                 // From any calm moment that leaves rounds to acquire the

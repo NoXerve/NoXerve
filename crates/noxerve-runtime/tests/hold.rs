@@ -1,6 +1,8 @@
 //! Holds between workers in one process: one holder per epoch, epochs that
-//! only grow, release, handover, confirm, a holder that stops, voters that
-//! restart with their stored state, and workers without a data directory.
+//! only grow, certificates a sink's fence checks, release, handover,
+//! confirm, a holder that stops, a voter convicted of signing two grants of
+//! one epoch, voters that restart with their stored state, and workers
+//! without a data directory.
 //!
 //! A recorder polls every worker's `held()` in turn, in one task, so its
 //! records are in real-time order: the tokens it sees must never go down,
@@ -15,10 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noxerve_runtime::placement::GroupSalt;
-use noxerve_runtime::replication::hold::succession;
+use noxerve_runtime::replication::hold::{Holder, Instance, SignedVote, succession};
 use noxerve_runtime::{
-    Hold, HoldError, HoldEvent, HoldOptions, LostReason, Refusal, SinkFence, SinkRefusal, Token,
-    Worker, WorkerId,
+    Assign, Certificate, Fence, FenceRefusal, Hold, HoldError, HoldEvent, HoldOptions, LostReason,
+    PeerKey, Refusal, Scope, SinkFence, SinkRefusal, Token, VoterSet, Worker, WorkerId,
 };
 
 const SERVICE: &str = "org.example.hold";
@@ -92,6 +94,15 @@ async fn next<T>(
             other => panic!("no such event: {other:?}"),
         }
     }
+}
+
+/// The voters' keys a sink pins, once the worker knows them all.
+async fn voter_set(hold: &Hold) -> VoterSet {
+    until("the worker knows every voter's key", || {
+        hold.voter_set().is_some()
+    })
+    .await;
+    hold.voter_set().unwrap()
 }
 
 /// One attempt that a majority of the voters answers: an attempt that too
@@ -200,6 +211,22 @@ async fn one_holder_per_epoch(n: usize) {
     assert_eq!(voters, sorted);
     // A majority still answers that the epoch is the holder's.
     assert_eq!(holds[a].confirm().await, Ok(first));
+    // A sink outside the group pins the voters' keys, and takes the
+    // holder's effects with the certificate of its grant; an epoch that
+    // nobody granted does not fence the holder out.
+    let mut sink: Fence<&str> = Fence::new(voter_set(&holds[a]).await);
+    let certificate = holds[a].certificate().expect("a holder has a certificate");
+    assert_eq!(certificate.token, first);
+    assert_eq!(certificate.holder.worker, ids[a]);
+    assert_eq!(sink.accept(first, &certificate, "effect 1"), Ok(()));
+    let mut invented = certificate.clone();
+    invented.token.epoch += 1;
+    assert!(matches!(
+        sink.raise(invented.token, &invented),
+        Err(FenceRefusal::Uncertified(_))
+    ));
+    assert_eq!(sink.newest(), Some(first));
+    let first_certificate = certificate;
     // Roles by succession rank: `b` ranks last, `c` is the best-ranked of
     // the rest.
     let b = index(order[n - 1]);
@@ -245,16 +272,16 @@ async fn one_holder_per_epoch(n: usize) {
     })
     .await;
 
-    // A handover reaches the named worker, which was not contending.
+    // A handover reaches the named worker, which was not contending: it
+    // holds the next epoch under the certificate the former holder sends
+    // it.
     let mut news = holds[c].watch();
-    match holds[b].handover(ids[c]).await {
+    let handed = holds[b].handover(ids[c]).await;
+    match handed {
         Ok(()) => {}
-        // Too few voters stored the reservation within the round: the
-        // named worker asks on its own, as a contender.
-        Err(HoldError::NoMajority) => {
-            let hold = holds[c].clone();
-            tokio::spawn(async move { hold.acquire().await });
-        }
+        // Too few voters took the handover within the round: it became a
+        // release, and the named worker was told to ask.
+        Err(HoldError::NoMajority) => {}
         Err(e) => panic!("handover: {e:?}"),
     }
     let third = next(&mut news, |e| match e {
@@ -263,8 +290,19 @@ async fn one_holder_per_epoch(n: usize) {
     })
     .await;
     assert!(third > second);
+    if handed.is_ok() {
+        assert_eq!(third.epoch, second.epoch + 1, "no gap");
+    }
     assert_eq!(holds[c].held(), Some(third));
     assert!(holds[b].held().is_none());
+    let certificate = holds[c].certificate().unwrap();
+    assert_eq!(certificate.holder.worker, ids[c]);
+    assert_eq!(sink.raise(third, &certificate), Ok(()));
+    // The first holder's late effect is refused.
+    assert_eq!(
+        sink.accept(first, &first_certificate, "late"),
+        Err(FenceRefusal::Stale { newest: third })
+    );
     tokens.push(third);
     until("the recorder sees the third tenure", || recorder.saw(third)).await;
 
@@ -335,6 +373,170 @@ async fn a_holder_that_learns_of_a_newer_epoch_stops() {
     .await;
     assert_eq!(lost, (token, LostReason::Superseded));
     assert_eq!(hold.confirm().await, Err(HoldError::NotHeld));
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+/// Two voters sign a second grant of the holder's epoch, to another
+/// worker. The holder is shown the second certificate: the two together
+/// prove that the voters in both lied. Their answers no longer count, the
+/// proof is kept in the data directory, and the other workers hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(dir.path(), 3, &options(), true).await;
+    let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
+    let token = holds[0].acquire().await.unwrap();
+    let honest = holds[0].certificate().unwrap();
+    let mut news: Vec<_> = holds.iter().map(Hold::watch).collect();
+    // The liars: workers 1 and 2, with their own keys.
+    let keys: Vec<PeerKey> = (1..3)
+        .map(|i| PeerKey::load(dir.path().join(format!("{i}.key"))).unwrap())
+        .collect();
+    struct Lie<'a>(&'a PeerKey);
+    impl noxerve_runtime::replication::hold::Signer for Lie<'_> {
+        fn key(&self) -> [u8; 32] {
+            self.0.public_key()
+        }
+        fn sign(&self, message: &[u8]) -> [u8; 64] {
+            self.0.sign(message)
+        }
+    }
+    let rival = Holder {
+        worker: workers[1].id(),
+        incarnation: 1,
+    };
+    let instance = Instance::new(SERVICE, HOLD, "group", None);
+    let lie = Certificate::from_votes(
+        token,
+        rival,
+        keys.iter()
+            .map(|k| SignedVote::sign(&instance, 0, token, rival, &Lie(k))),
+    );
+    holds[0].observe_certified(&lie);
+    let liars: Vec<WorkerId> = honest
+        .votes
+        .iter()
+        .map(|v| v.key)
+        .filter(|k| keys.iter().any(|l| l.public_key() == *k))
+        .map(|k| noxerve_runtime::replication::hold::worker_of_key(&k))
+        .collect();
+    assert!(!liars.is_empty(), "two quorums of three meet");
+    for (i, n) in news.iter_mut().enumerate() {
+        let evicted = next(n, |e| match e {
+            HoldEvent::Evicted(w) => Some(w),
+            _ => None,
+        })
+        .await;
+        assert!(liars.contains(&evicted), "worker {i} evicted {evicted}");
+    }
+    // The proof is kept, by the worker that found it and by those that
+    // heard of it.
+    for i in 0..3 {
+        let evidence = dir.path().join(i.to_string()).join("evidence");
+        until("the proof is stored", || {
+            std::fs::read_dir(&evidence).is_ok_and(|d| d.count() >= liars.len())
+        })
+        .await;
+    }
+    // The holder's epoch stands: the lie names the same epoch, not a newer
+    // one.
+    assert_eq!(holds[0].held(), Some(token));
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+/// The runtime library keeps an assigned hold on the first candidate of
+/// the succession order, with no worker asking; it cannot be released by
+/// hand; and when its holder leaves, it hands the hold to the next
+/// candidate under the next epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options().assign(Assign::Runtime);
+    let mut workers = group(dir.path(), 3, &opts, true).await;
+    let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
+    let ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
+    let order = succession(
+        &GroupSalt::derive(SERVICE.as_bytes()),
+        &workers[0].view(),
+        HOLD.as_bytes(),
+    );
+    let index = |w: WorkerId| ids.iter().position(|&i| i == w).unwrap();
+    let (a, b) = (index(order[0]), index(order[1]));
+    until("the first candidate holds", || holds[a].held().is_some()).await;
+    let first = holds[a].held().unwrap();
+    assert_eq!(holds[a].release().await, Err(HoldError::Assigned));
+    assert_eq!(holds[a].held(), Some(first));
+    let mut news = holds[b].watch();
+    let holder = workers.remove(a);
+    holder.shutdown().await;
+    let next_token = next(&mut news, |e| match e {
+        HoldEvent::Held(t) => Some(t),
+        _ => None,
+    })
+    .await;
+    assert_eq!(next_token.epoch, first.epoch + 1, "handed over, no gap");
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+/// A machine hold has one instance per node: workers on two nodes hold
+/// their node's hold at once, each voted on by the workers of its node
+/// alone, and each certificate names its node's instance.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_hold_has_one_instance_per_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options().scope(Scope::Machine);
+    let start = |i: usize, node: &'static str, join: Option<String>| {
+        let mut b = Worker::builder(SERVICE)
+            .admit_any()
+            .key_file(dir.path().join(format!("{i}.key")))
+            .data_dir(dir.path().join(format!("{i}")))
+            .node(node)
+            .hold_with(HOLD, opts.clone());
+        if let Some(at) = join {
+            b = b.join(at);
+        }
+        async move { b.start().await.unwrap() }
+    };
+    let first = start(0, "a", None).await;
+    let at = first.addrs()[0].clone();
+    let mut workers = vec![first];
+    for (i, node) in [(1, "a"), (2, "b"), (3, "b")] {
+        workers.push(start(i, node, Some(at.clone())).await);
+    }
+    until("every worker sees every other", || {
+        workers.iter().all(|w| w.peers().len() == 4)
+    })
+    .await;
+    let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
+    let on_a = holds[0].acquire().await.unwrap();
+    let on_b = holds[2].acquire().await.unwrap();
+    assert!(holds[0].held() == Some(on_a) && holds[2].held() == Some(on_b));
+    let mut node_a = [workers[0].id(), workers[1].id()];
+    node_a.sort_unstable();
+    let mut node_b = [workers[2].id(), workers[3].id()];
+    node_b.sort_unstable();
+    // Two workers on a node: one voter, odd, among them.
+    let voters_a = holds[0].voters().unwrap();
+    let voters_b = holds[2].voters().unwrap();
+    assert!(voters_a.len() == 1 && node_a.contains(&voters_a[0]));
+    assert!(voters_b.len() == 1 && node_b.contains(&voters_b[0]));
+    let set_a = voter_set(&holds[0]).await;
+    let set_b = voter_set(&holds[2]).await;
+    assert_eq!(
+        set_a.instance(),
+        &Instance::new(SERVICE, HOLD, "machine/a", None)
+    );
+    assert_ne!(set_a.instance(), set_b.instance());
+    // Node a's certificate passes a fence of node a's hold, not node b's.
+    let cert_a = holds[0].certificate().unwrap();
+    assert_eq!(Fence::<u8>::new(set_a).raise(on_a, &cert_a), Ok(()));
+    assert!(Fence::<u8>::new(set_b).raise(on_a, &cert_a).is_err());
     for w in workers {
         w.shutdown().await;
     }

@@ -28,9 +28,50 @@ def write(target, data):
 
 
 def frame():
-    # Frames between workers byte for byte: the blob frames.
-    for case in load("blob.json")["frames"]:
+    # Frames between workers byte for byte: the blob frames, and the state
+    # and hold frames.
+    for case in load("blob.json")["frames"] + load("state.json")["frames"]:
         write("frame", bytes.fromhex(case["cbor"]))
+
+
+def cbor(value):
+    """The deterministic CBOR of maps with text keys, arrays, unsigned
+    integers, byte strings and text, as the runtime library writes them."""
+
+    def head(major, n):
+        if n < 24:
+            return bytes([major << 5 | n])
+        for extra, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+            if n < 1 << (8 * size):
+                return bytes([major << 5 | extra]) + n.to_bytes(size, "big")
+
+    if isinstance(value, int):
+        return head(0, value)
+    if isinstance(value, bytes):
+        return head(2, len(value)) + value
+    if isinstance(value, str):
+        return head(3, len(value.encode())) + value.encode()
+    if isinstance(value, list):
+        return head(4, len(value)) + b"".join(cbor(v) for v in value)
+    return head(5, len(value)) + b"".join(cbor(k) + cbor(v) for k, v in value.items())
+
+
+def hold():
+    # The first two bytes split the rest into two certificates: each of the
+    # vectors' certificates alone, and the two of the fence's equivocation.
+    def encode(c):
+        votes = [
+            {"key": bytes.fromhex(v["key"]), "trust": v["trust"], "signature": bytes.fromhex(v["signature"])}
+            for v in c["votes"]
+        ]
+        return cbor({"token": c["token"], "holder": c["holder"], "votes": votes})
+
+    vectors = load("hold.json")
+    for case in vectors["certificates"]:
+        one = encode(case["certificate"])
+        write("hold", len(one).to_bytes(2, "big") + one)
+    a, b = (encode(vectors["fence"][i]["certificate"]) for i in (1, 5))
+    write("hold", len(a).to_bytes(2, "big") + a + b)
 
 
 def datatype():
@@ -105,6 +146,7 @@ for make in (
     nox_unpack,
     credential,
     signing,
+    hold,
 ):
     make()
 print("seeded", ", ".join(sorted(p.name for p in CORPUS.iterdir())))

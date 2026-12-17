@@ -21,6 +21,11 @@
 //!
 //! [`linearizable`] checks the register and epoch counter histories the bus
 //! and the models record.
+//!
+//! Voters sign their answers, and holders carry certificates, as in the
+//! runtime, under [`MODEL`]: a signature scheme as unforgeable within the
+//! checks as Ed25519, and cheaper. An equivocating voter ([`lie`]) signs
+//! whatever it is asked to.
 
 #![forbid(unsafe_code)]
 
@@ -30,7 +35,130 @@ pub mod hold_model;
 pub mod linearizable;
 
 use noxerve_placement::WorkerId;
-use noxerve_replication::hold::{HoldReply, HoldRequest, HoldVoter, Refusal};
+use noxerve_replication::Stamp;
+use noxerve_replication::hold::{
+    HoldReply, HoldRequest, HoldVoter, Holder, Refusal, Scheme, Signature, SignatureScheme, Signer,
+    VoterKey, next_token,
+};
+
+/// The checks' signature scheme: a key names its worker in its first 8
+/// bytes, and a signature is a keyed BLAKE3 hash of the message under the
+/// key. Nothing in the checks signs for a key but its owner.
+pub struct ModelScheme;
+
+impl SignatureScheme for ModelScheme {
+    fn name(&self) -> &'static str {
+        "model"
+    }
+
+    fn verify(&self, key: &VoterKey, message: &[u8], signature: &Signature) -> bool {
+        *signature == model_signature(key, message)
+    }
+
+    fn owner(&self, key: &VoterKey) -> WorkerId {
+        owner(key)
+    }
+}
+
+/// A scheme that takes every signature: a sink built on it checks nothing,
+/// which [`Mutant::TrustingFence`] plants.
+pub struct TrustingScheme;
+
+impl SignatureScheme for TrustingScheme {
+    fn name(&self) -> &'static str {
+        "trusting"
+    }
+
+    fn verify(&self, _: &VoterKey, _: &[u8], _: &Signature) -> bool {
+        true
+    }
+
+    fn owner(&self, key: &VoterKey) -> WorkerId {
+        owner(key)
+    }
+}
+
+static MODEL_SCHEME: ModelScheme = ModelScheme;
+static TRUSTING_SCHEME: TrustingScheme = TrustingScheme;
+
+/// The checks' signature scheme.
+pub const MODEL: Scheme = Scheme::new(&MODEL_SCHEME);
+
+/// The scheme of [`Mutant::TrustingFence`].
+pub const TRUSTING: Scheme = Scheme::new(&TRUSTING_SCHEME);
+
+fn owner(key: &VoterKey) -> WorkerId {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&key[..8]);
+    u64::from_be_bytes(first)
+}
+
+fn model_signature(key: &VoterKey, message: &[u8]) -> Signature {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(message);
+    let mut out = [0u8; 64];
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+/// The key of worker `id` under [`MODEL`], which signs for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModelKey(pub WorkerId);
+
+impl ModelKey {
+    /// The public key.
+    pub fn public(self) -> VoterKey {
+        let mut k = [0x5a; 32];
+        k[..8].copy_from_slice(&self.0.to_be_bytes());
+        k
+    }
+}
+
+impl Signer for ModelKey {
+    fn key(&self) -> VoterKey {
+        self.public()
+    }
+
+    fn sign(&self, message: &[u8]) -> Signature {
+        model_signature(&self.public(), message)
+    }
+}
+
+/// The answer of an equivocating voter to `request` from candidate `from`
+/// in its lifetime `incarnation`: it grants every grant and confirm, would
+/// grant every pre-vote, and takes every release and handover, keeping
+/// nothing. A voter that keeps its rules never votes for two holders in one
+/// epoch; this one does whenever it is asked to.
+pub fn lie(from: WorkerId, incarnation: u64, request: &HoldRequest) -> HoldReply {
+    let asker = Holder {
+        worker: from,
+        incarnation,
+    };
+    match *request {
+        HoldRequest::PreVote { round, .. } => HoldReply::PreVote {
+            round,
+            refusal: None,
+            highest: Stamp::default(),
+        },
+        HoldRequest::Grant { round, token, .. } | HoldRequest::Confirm { round, token, .. } => {
+            HoldReply::Granted {
+                round,
+                token,
+                holder: asker,
+            }
+        }
+        HoldRequest::Release {
+            round,
+            token,
+            successor: Some(successor),
+        } => HoldReply::Granted {
+            round,
+            token: next_token(token),
+            holder: successor,
+        },
+        HoldRequest::Release { round, .. } => HoldReply::Released { round },
+    }
+}
 
 /// A bug planted in the checks' adapters, to show that the checks find it.
 /// The protocol's code is never changed.
@@ -46,6 +174,13 @@ pub enum Mutant {
     /// A voter answers a grant before it stores it, and the write is lost:
     /// the voter grants the same epoch again.
     AnswerBeforeStore,
+    /// The sink's fence takes every signature as valid: an epoch nobody
+    /// granted, under a forged certificate, fences out the holder.
+    TrustingFence,
+    /// The sink is a plain fence on tokens, which checks no certificate: it
+    /// takes effects of two holders of one epoch, and an epoch nobody
+    /// granted.
+    PlainSink,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug

@@ -110,7 +110,7 @@ let worker = Worker::builder("org.example.echo")
     .await?;
 ```
 
-A hold grants epochs, each to one worker that acts for the group under it. Each grant names a newer epoch, which the worker sends with its effects, so that a sink refuses a former holder's:
+A hold grants epochs, each to one worker that acts for the group under it. Each grant names a newer epoch and carries the certificate of its grant, the signed votes of a majority of the voters, which the worker sends with its effects, so that a sink refuses a former holder's and any epoch nobody granted:
 
 ```rust
 let worker = Worker::builder("org.example.jobs")
@@ -122,11 +122,11 @@ let worker = Worker::builder("org.example.jobs")
 let hold = worker.hold("scheduler")?;
 hold.acquire().await?;                   // waits until this worker has the hold
 while let Some(epoch) = hold.held() {    // `None` once it learns of a newer epoch
-    run_one_job(epoch).await?;
+    run_one_job(epoch, hold.certificate()).await?;   // a sink checks it with `Fence`
 }
 ```
 
-A worker can also lend its hold to programs on its node (`.lend("scheduler")`, with a `unix://` listen address). From Python, with [`clients/python`](clients/python):
+A hold scoped to a node (`HoldOptions::new().scope(Scope::Machine)`), on which the workers of that node vote, can be lent to programs on the node (`.lend("scheduler")`, with a `unix://` listen address). From Python, with [`clients/python`](clients/python):
 
 ```python
 from noxerve import Client
@@ -135,7 +135,7 @@ c = Client.connect_unix("/run/jobs/worker.sock", key_file="me.key")
 print(c.call("org.example.jobs", "jobs.whoami"))   # the worker knows this process's uid and pid from the kernel
 with c.hold("scheduler") as hold:              # waits until granted
     while hold.held():                           # asks the worker; False once the hold is lost
-        run_one_job(hold.token)
+        run_one_job(hold.token, hold.certificate)
 ```
 
 The worker releases the hold as soon as the program's connection closes, so a killed program frees it at once, and when the program stops asking for a number of the worker's rounds.

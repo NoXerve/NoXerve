@@ -11,6 +11,10 @@
 //! linked only into a component whose manifest declares kernel mode and
 //! whose host program granted it ([`crate::kernel::Kernel`]). Anywhere else
 //! those imports have no definition, and the component does not start.
+//!
+//! A component reaches its declared holds through the `hold` import, and
+//! hears about the holds the runtime library assigns through its `holds`
+//! export (see [`holds`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -37,8 +41,10 @@ use crate::wire::{DROP_SESSION, Failure, FailureKind, Stored};
 
 pub use crate::callables::CallableRef;
 
+mod holds;
 mod kernel;
 
+pub use holds::{HoldingRef, TokenRef};
 pub use kernel::SessionRef;
 
 /// The bindings of the kernel world, which includes the user world: one
@@ -54,12 +60,14 @@ mod bindings {
             "noxerve:platform/types.callable": crate::callables::Handle,
             "noxerve:platform/state.store": super::StoreRef,
             "noxerve:platform/dynamic.session": super::kernel::SessionRef,
+            "noxerve:platform/hold.token": super::holds::TokenRef,
+            "noxerve:platform/hold.holding": super::holds::HoldingRef,
         },
     });
 }
 
 use bindings::noxerve::platform::types::{Error as WitError, Payload as WitPayload};
-use bindings::noxerve::platform::{group, log, peer, state, types};
+use bindings::noxerve::platform::{group, hold, log, peer, state, types};
 
 pub use bindings::noxerve::platform::types::Error as CallError;
 
@@ -115,6 +123,10 @@ pub enum HostError {
     /// without the grant, or was granted kernel mode it does not declare.
     #[error("{0}")]
     KernelMode(String),
+    /// The manifest declares a hold that the runtime library assigns, and
+    /// the component does not export `noxerve:platform/holds`.
+    #[error("{0}")]
+    Holds(String),
 }
 
 impl HostError {
@@ -123,7 +135,7 @@ impl HostError {
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
             HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
-            HostError::KernelMode(_) => FailureKind::Denied,
+            HostError::KernelMode(_) | HostError::Holds(_) => FailureKind::Denied,
             _ => FailureKind::Failed,
         };
         Failure::new(kind, self.to_string())
@@ -190,6 +202,7 @@ impl Host {
         group::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         peer::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         state::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+        hold::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         log::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         let mut kernel = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut kernel)?;
@@ -643,6 +656,17 @@ pub(crate) struct Hosted {
     /// Sessions that clients hold, by connection, then by number.
     sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
     next_session: u64,
+    /// What the runtime library tells the worker about its assigned holds.
+    hold_news: mpsc::UnboundedReceiver<holds::HoldNews>,
+}
+
+/// The worker's next piece of work: a job from the mesh, or news of an
+/// assigned hold for its `holds` export.
+pub(crate) enum Work {
+    /// A job from the mesh.
+    Job(Job),
+    /// News of an assigned hold.
+    Hold(holds::HoldNews),
 }
 
 impl Hosted {
@@ -687,6 +711,30 @@ impl Hosted {
         let instance = linker.instantiate_async(&mut store, component).await?;
         // Both worlds export the same interfaces.
         let bindings = bindings::KernelWorker::new(&mut store, &instance)?;
+        // A worker with assigned holds hears of them through its `holds`
+        // export, which it must have.
+        let assigned = holds::assigned(&config.mesh);
+        let (news, hold_news) = mpsc::unbounded_channel();
+        if !assigned.is_empty() {
+            if instance
+                .get_export_index(&mut store, None, holds::HOLDS_EXPORT)
+                .is_none()
+            {
+                return Err(HostError::Holds(format!(
+                    "{} declares the assigned holds {}, and does not export {}",
+                    manifest.service.id,
+                    assigned
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    holds::HOLDS_EXPORT
+                )));
+            }
+            for (name, rt) in assigned {
+                holds::forward(name, rt, news.clone());
+            }
+        }
         Ok(Self {
             store,
             instance,
@@ -699,6 +747,7 @@ impl Hosted {
             counts: BTreeMap::new(),
             sessions: BTreeMap::new(),
             next_session: 0,
+            hold_news,
         })
     }
 
@@ -732,11 +781,23 @@ impl Hosted {
             .await?)
     }
 
-    /// The next job from the mesh.
-    pub async fn next_job(&mut self) -> Option<Job> {
-        match self.backlog.pop_front() {
-            Some(job) => Some(job),
-            None => self.inbox.recv().await,
+    /// The next piece of work: a job from the mesh, or news of an assigned
+    /// hold. `None` once the mesh gives no more jobs.
+    pub async fn next_work(&mut self) -> Option<Work> {
+        if let Some(job) = self.backlog.pop_front() {
+            return Some(Work::Job(job));
+        }
+        tokio::select! {
+            job = self.inbox.recv() => job.map(Work::Job),
+            Some(news) = self.hold_news.recv() => Some(Work::Hold(news)),
+        }
+    }
+
+    /// Runs one piece of work.
+    pub async fn work(&mut self, work: Work) -> Result<(), HostError> {
+        match work {
+            Work::Job(job) => self.run(job).await,
+            Work::Hold(news) => self.tell(news).await,
         }
     }
 

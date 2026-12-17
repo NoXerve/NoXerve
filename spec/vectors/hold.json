@@ -1,0 +1,695 @@
+{
+  "about": "Signed statements of a hold, certificates, proofs and a sink's fence (docs/protocol.md, section 7.5). `keys`: Ed25519 keys from fixed seeds, with the worker id each names (section 2.4); voters 1 to 3 are the hold's, 8 and 9 are not. `instances`: the bytes that name a hold's instance in every statement. `statements`: votes and other answers of a voter, with the bytes signed and the signature; every vote and answer here is by the instance `org.example.jobs`/`scheduler`/`group` and trust epoch 0. `certificates`: certificates of that instance, each with its result when checked against the voters 1 to 3 (quorum 2): `ok`, `not-a-voter`, `repeated`, `bad-signature` or `too-few`. `proofs`: pairs of votes, whether each proves its key lied, and the key. `fence`: raises and effects on a sink's fence that pinned the voters 1 to 3, in order, each with its epoch, its certificate and the fence's answer.",
+  "certificates": [
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "a quorum of two of three voters",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          },
+          {
+            "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+            "signature": "a0dccf86a6a0736efc364df4d9dfef422926f165495ba41e8e7192f90f685d9dc4ba99bf8e37bed739c7265781773f6242748d076bd3cf3835c4a76d39677206",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "all three voters",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "one vote: too few",
+      "result": "too-few"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          },
+          {
+            "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+            "signature": "7d7dcb2d8b08e0fe3d5e46b1be32955755f94cfce08403544dfd191e5e7b38d9b78efa2fe2a3a89612621f3fa8ed79d6cca7de90ad1cc2ac91a1cec23ff03f0c",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "a vote by a key that is not a voter's",
+      "result": "not-a-voter"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "one voter's vote twice",
+      "result": "repeated"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9e0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "a signature changed in one bit",
+      "result": "bad-signature"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210050
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "votes for another holder",
+      "result": "bad-signature"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "9db84060c7ec19114af2791fc1a4d0c79a4245d20c81e0973f180272cdacf84c1f286c8bf1a30d8cac63f4e5e599c5680aab473d33c6720d561a7d000e63af00",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "14fd78247abf7a00cf34288dd567fac2fcaeb39c3aca4b25f51ab0b3a4685c767b69f1352eba963f999f1026da140da9cf402acbcd1a5e46f57eb53c0050370b",
+            "trust": 0
+          }
+        ]
+      },
+      "name": "votes about another instance",
+      "result": "bad-signature"
+    }
+  ],
+  "fence": [
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 66
+        },
+        "token": {
+          "epoch": 9,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+            "signature": "81db6a7ce1a9d23caa988399f19cc7c868c03730f70a7ce2819c9d0059982919df3831dfca853fb5722f19633d85487649d5beecff56b785d2ec758fda29c80c",
+            "trust": 0
+          },
+          {
+            "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+            "signature": "31224f72ae82c50ce50598f4330bdfd259bad9efaf92bcfa554a3a0c44442fbd78f7860150c92ab78698015fdc87be3bf749316dc0e1cad9bb9fde81452ab603",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 9,
+        "sequence": 0
+      },
+      "id": null,
+      "op": "raise",
+      "result": {
+        "uncertified": "not-a-voter"
+      }
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "id": null,
+      "op": "raise",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "id": "x",
+      "op": "accept",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "id": "x",
+      "op": "accept",
+      "result": "duplicate"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "id": "y",
+      "op": "accept",
+      "result": {
+        "uncertified": "other-epoch"
+      }
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210050
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "e6a46e158a9de0b391563d47bc8a0f3e678d36eab16e79c781246e795d265399400de3cb513fa1b36406cc0bc71cca3f89f03828ba3803b25b1ecb1eee470002",
+            "trust": 0
+          },
+          {
+            "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+            "signature": "3d49b045031764331c2a4ec965f88d3dd012723ff34c7f7e9e33dbfc9925e77f9d73462ea2647717a3b8f6f844470e066f7d797958e8bf5b7aaac042f5711003",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "id": "y",
+      "op": "accept",
+      "result": {
+        "equivocation": [
+          "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+        ]
+      }
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210050
+        },
+        "token": {
+          "epoch": 5,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "0726c3271b6c64ead0fa6575b6fe53146853ac622ef8bb411be705c86946419b0ae489846ad1417f8140002b967e28517dfed4d463c9e56fee6198ba010bdb00",
+            "trust": 0
+          },
+          {
+            "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+            "signature": "b559289519ca81fbb3c6423d8bf541211d1b29427f4edc20c527e16b4aeb5a34a0bb1aa0209bc912a7b4d8c92994aca898a274a078dee1b1cd61a4765f6bb30e",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 5,
+        "sequence": 0
+      },
+      "id": "z",
+      "op": "accept",
+      "result": "ok"
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "trust": 0
+          },
+          {
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "trust": 0
+          }
+        ]
+      },
+      "epoch": {
+        "epoch": 4,
+        "sequence": 0
+      },
+      "id": "w",
+      "op": "accept",
+      "result": {
+        "stale": {
+          "epoch": 5,
+          "sequence": 0
+        }
+      }
+    }
+  ],
+  "instances": [
+    {
+      "bytes": "000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f757000",
+      "key": null,
+      "name": "scheduler",
+      "scope": "group",
+      "service": "org.example.jobs"
+    },
+    {
+      "bytes": "000000106f72672e6578616d706c652e6a6f6273000000097363686564756c6572000000096d616368696e652f6100",
+      "key": null,
+      "name": "scheduler",
+      "scope": "machine/a",
+      "service": "org.example.jobs"
+    },
+    {
+      "bytes": "000000106f72672e6578616d706c652e6a6f6273000000066f72646572730000000567726f757001000000076f726465722d37",
+      "key": "6f726465722d37",
+      "name": "orders",
+      "scope": "group",
+      "service": "org.example.jobs"
+    }
+  ],
+  "keys": [
+    {
+      "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "seed": "0101010101010101010101010101010101010101010101010101010101010101",
+      "worker": 240409158976788607
+    },
+    {
+      "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "seed": "0202020202020202020202020202020202020202020202020202020202020202",
+      "worker": 2228483232503938217
+    },
+    {
+      "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "seed": "0303030303030303030303030303030303030303030303030303030303030303",
+      "worker": 2033390002129529913
+    },
+    {
+      "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+      "seed": "0808080808080808080808080808080808080808080808080808080808080808",
+      "worker": 5877207896475198498
+    },
+    {
+      "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+      "seed": "0909090909090909090909090909090909090909090909090909090909090909",
+      "worker": 1140577341217022502
+    }
+  ],
+  "proofs": [
+    {
+      "first": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "seal": {
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "liar": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "name": "voter 2 voted for two holders in epoch 4",
+      "second": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210050
+        },
+        "seal": {
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "e6a46e158a9de0b391563d47bc8a0f3e678d36eab16e79c781246e795d265399400de3cb513fa1b36406cc0bc71cca3f89f03828ba3803b25b1ecb1eee470002",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "valid": true
+    },
+    {
+      "first": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "seal": {
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "liar": null,
+      "name": "two votes for one holder prove nothing",
+      "second": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "seal": {
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "e6a46e158a9de0b391563d47bc8a0f3e678d36eab16e79c781246e795d265399400de3cb513fa1b36406cc0bc71cca3f89f03828ba3803b25b1ecb1eee470002",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "valid": false
+    }
+  ],
+  "statements": {
+    "answers": [
+      {
+        "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030100000000000000000000000000000000030000000000000000",
+        "name": "pre-vote, would grant",
+        "signature": "ebed704b031f2e34b0efe85ac6cd4745bfc549e970e594e848a718e24451251a9ffc1c8e4085774ebd777f282673c4e2d44868733f95a54173f26ace4d66a304",
+        "to": 9023524803390210049,
+        "trust": 0,
+        "voter": 1
+      },
+      {
+        "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030103000000000000001400000000000000030000000000000000",
+        "name": "pre-vote, held",
+        "signature": "fd013dcbcffb19b8a33bb6b2dc6dce42785cf6b81dd81d19f7da419cae874af02d7554f8b58bd76bd8d6694ea4bd795b3140da3178613694db1804eb5ae50a0f",
+        "to": 9023524803390210049,
+        "trust": 0,
+        "voter": 1
+      },
+      {
+        "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030200000000000000000000000000000000000000000000000000",
+        "name": "released",
+        "signature": "0a944cde865bab27dc21f00e3c82a82c4a1588bd4ebe5c7c35bdd4f8cac3f80166a24ec063bb76ae8866d4a1f0cef734b3d7393b6382181c1d814214e1364909",
+        "to": 9023524803390210049,
+        "trust": 0,
+        "voter": 1
+      },
+      {
+        "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030302000000000000000900000000000000030000000000000000",
+        "name": "refused, behind",
+        "signature": "fb0b4d9da38220796d6fc5e7c8a8881686d0286978837595a2559ca165a60a670d8920546affc30036635563ef91d8077262a8445f76f7691264afd9d547f702",
+        "to": 9023524803390210049,
+        "trust": 0,
+        "voter": 1
+      },
+      {
+        "message": "6e6f786572766520686f6c6420616e73776572000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f75700000000000000000007d3a000000000001000000000000000700000000000000030305000000000000000000000000000000050000000000000000",
+        "name": "refused, superseded",
+        "signature": "61c09322cfeb3407057ee1640525edc6cb40cb31363cb967f2549ad240a6468a70f7bac84a6ec1bebf635af769b452b7db4bb36e296d2669baae943330067806",
+        "to": 9023524803390210049,
+        "trust": 0,
+        "voter": 1
+      }
+    ],
+    "votes": [
+      {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a0000000000010000000000000001",
+        "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "trust": 0,
+        "voter": 1
+      },
+      {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a0000000000010000000000000001",
+        "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "trust": 0,
+        "voter": 2
+      },
+      {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a0000000000010000000000000001",
+        "signature": "a0dccf86a6a0736efc364df4d9dfef422926f165495ba41e8e7192f90f685d9dc4ba99bf8e37bed739c7265781773f6242748d076bd3cf3835c4a76d39677206",
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "trust": 0,
+        "voter": 3
+      }
+    ]
+  },
+  "voters": {
+    "instance": "000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f757000",
+    "keys": [
+      "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
+    ],
+    "quorum": 2
+  }
+}

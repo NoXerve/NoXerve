@@ -11,8 +11,8 @@ use proc_macro::{Delimiter, TokenStream, TokenTree};
 /// `service-worker`, and the kernel interfaces of `kernel-worker`. The
 /// service's bindings use the SDK's types for those its world imports, so
 /// values pass between the two without conversion.
-const PLATFORM_IMPORTS: [&str; 7] = [
-    "types", "group", "peer", "state", "log", "dynamic", "manage",
+const PLATFORM_IMPORTS: [&str; 8] = [
+    "types", "group", "peer", "state", "hold", "log", "dynamic", "manage",
 ];
 
 /// The version of `noxerve:platform` this SDK is built for.
@@ -36,7 +36,10 @@ const PLATFORM_VERSION: &str = "0.1.0";
 /// 2. implements the platform's `lifecycle` export with the type's
 ///    `noxerve::Service` implementation and the `callables` export with the
 ///    SDK's callables registry;
-/// 3. exports the type as the component's implementation.
+/// 3. if the world exports `noxerve:platform/holds`, for the holds the
+///    runtime library assigns, implements it with the type's
+///    `noxerve::Holds` implementation;
+/// 4. exports the type as the component's implementation.
 ///
 /// Without a world, the macro reads `world` from the `[service]` table of
 /// the crate's `manifest.toml`, so the name is written once.
@@ -84,7 +87,11 @@ fn expand(input: TokenStream) -> Result<TokenStream, String> {
 
     let platform_wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wit");
     let platform_wit = platform_wit.canonicalize().unwrap_or(platform_wit);
-    let (exported, imported) = world_items(&platform_wit, &crate_dir.join("wit"), &world)?;
+    let WorldItems {
+        exported,
+        imported,
+        platform_exports,
+    } = world_items(&platform_wit, &crate_dir.join("wit"), &world)?;
     // Problems with the laws do not stop the bindings, so that the law
     // error is the only one.
     let (laws, problems) = check_laws(&exported, manifest.get("laws"));
@@ -136,6 +143,28 @@ export!({ty});
 "#,
         platform_wit = platform_wit.display().to_string(),
     );
+    if platform_exports.iter().any(|e| e == "holds") {
+        out.push_str(&format!(
+            r#"
+impl {platform}::holds::Guest for {ty} {{
+    fn held(
+        name: ::std::string::String,
+        key: ::core::option::Option<::std::vec::Vec<u8>>,
+        token: ::noxerve::hold::Token,
+    ) {{
+        <{ty} as ::noxerve::Holds>::held(name, key, token)
+    }}
+    fn lost(
+        name: ::std::string::String,
+        key: ::core::option::Option<::std::vec::Vec<u8>>,
+        token: ::noxerve::hold::Token,
+    ) {{
+        <{ty} as ::noxerve::Holds>::lost(name, key, token)
+    }}
+}}
+"#
+        ));
+    }
     out.push_str(&functions_module(&exported, &laws));
     if !problems.is_empty() {
         let msg = laws_error(&manifest_path, &problems);
@@ -173,14 +202,19 @@ impl Exported {
     }
 }
 
-/// The functions `world` exports, outside the platform, and the platform
-/// interfaces it imports by short name, from the platform WIT and the
-/// service's own `wit/` directory.
-fn world_items(
-    platform: &Path,
-    own: &Path,
-    world: &str,
-) -> Result<(Vec<Exported>, Vec<String>), String> {
+/// What a world imports and exports, as the macro needs it.
+struct WorldItems {
+    /// The functions the world exports, outside the platform.
+    exported: Vec<Exported>,
+    /// The platform interfaces it imports, by short name.
+    imported: Vec<String>,
+    /// The platform interfaces it exports, by short name.
+    platform_exports: Vec<String>,
+}
+
+/// The items of `world`, from the platform WIT and the service's own
+/// `wit/` directory.
+fn world_items(platform: &Path, own: &Path, world: &str) -> Result<WorldItems, String> {
     let mut resolve = wit_parser::Resolve::default();
     resolve
         .push_dir(platform)
@@ -192,6 +226,7 @@ fn world_items(
         .select_world(&[pkg], Some(world))
         .map_err(|e| format!("world `{world}`: {e:#}"))?;
     let mut out = Vec::new();
+    let mut platform_exports = Vec::new();
     let params = |f: &wit_parser::Function| f.params.iter().map(|p| p.name.clone()).collect();
     for (key, item) in &resolve.worlds[world].exports {
         match item {
@@ -200,6 +235,7 @@ fn world_items(
                     continue;
                 };
                 if full.starts_with("noxerve:platform/") {
+                    platform_exports.push(short_name(&full).to_string());
                     continue;
                 }
                 let short = short_name(&full).to_string();
@@ -229,7 +265,11 @@ fn world_items(
         .filter(|full| full.starts_with("noxerve:platform/"))
         .map(|full| short_name(&full).to_string())
         .collect();
-    Ok((out, imported))
+    Ok(WorldItems {
+        exported: out,
+        imported,
+        platform_exports,
+    })
 }
 
 /// `example:hello/greet@0.1.0` -> `greet`.
@@ -618,7 +658,7 @@ world = "nope"
         assert_eq!(manifest_world(&other), None);
     }
 
-    fn hello_world() -> (Vec<Exported>, Vec<String>) {
+    fn hello_world() -> WorldItems {
         let wit = Path::new(env!("CARGO_MANIFEST_DIR"));
         world_items(
             &wit.join("../../../wit"),
@@ -629,18 +669,26 @@ world = "nope"
     }
 
     fn hello() -> Vec<Exported> {
-        hello_world().0
+        hello_world().exported
     }
 
     #[test]
     fn maps_only_the_platform_interfaces_the_world_imports() {
         // The hello service is in user mode: its world imports the user
         // world, and no kernel interface.
-        let (_, imported) = hello_world();
-        for i in ["types", "group", "peer", "state", "log"] {
+        let WorldItems {
+            imported,
+            platform_exports: exported,
+            ..
+        } = hello_world();
+        for i in ["types", "group", "peer", "state", "hold", "log"] {
             assert!(imported.iter().any(|m| m == i), "{i}: {imported:?}");
         }
         assert!(!imported.iter().any(|m| m == "dynamic" || m == "manage"));
+        // It declares an assigned hold, so it exports `holds`.
+        for e in ["lifecycle", "callables", "holds"] {
+            assert!(exported.iter().any(|m| m == e), "{e}: {exported:?}");
+        }
     }
 
     fn laws(text: &str) -> toml::Value {

@@ -48,8 +48,9 @@ use noxerve_net::{Connection, LinkAddr, LinkError, PeerId, PeerKey};
 use crate::callables::CallableRef;
 use crate::wire::{self, Call, Desc, Frame, Hello, Invoke, LocalHold, Reply, Target};
 pub use crate::wire::{
-    FUNCTIONS, Failure, FailureKind, HoldRefusal, HoldToken, LocalHoldAnswer, LocalHoldEvent,
-    LocalHoldNews, LocalHoldOp, LocalHolder, RefusedReason,
+    FUNCTIONS, Failure, FailureKind, HoldCertificate, HoldHolder, HoldKey, HoldRefusal, HoldSeal,
+    HoldToken, LocalHoldAnswer, LocalHoldEvent, LocalHoldNews, LocalHoldOp, LocalHolder,
+    RefusedReason,
 };
 use crate::worker::Detail;
 

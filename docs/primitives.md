@@ -25,7 +25,7 @@ Every service primitive and pattern is described the same way:
 | [Talking](#talking) | [call](#call), [stream](#stream), [event](#event) | calls to a named worker, by key, by load and to all built between processes, as four operations; one call with a target, streams and service events planned |
 | [Doing several things at once](#doing-several-things-at-once) | [task group](#task-group-planned), [gather](#gather), [reduce and scan](#reduce-and-scan-planned) | `broadcast` to every other worker built; task groups, gather and reduce planned |
 | [Keeping state](#keeping-state) | [state](#state) | keyed state as the kinds `map` (`merge`) and `register` (`linearizable`), and `blob`, run by the runtime library; `log` built as a state machine; other kinds and custom kinds planned |
-| [Choosing and acting alone](#choosing-and-acting-alone) | [select](#select), [hold](#hold), [queue](#queue-planned), [fenced effects](#fenced-effects) | select built; holds built as the state kind `hold`; the sink fence built; queue planned |
+| [Choosing and acting alone](#choosing-and-acting-alone) | [select](#select), [hold](#hold), [queue](#queue-planned), [fenced effects](#fenced-effects) | select built; holds built, with certificates, for program workers and hosted components; the certified and the plain sink fence built; queue planned |
 | [Growing](#growing) | [workers](#workers-planned) | planned |
 | [Patterns](#patterns) | [pool](#pool), [room](#room), [scatter-gather](#scatter-gather), [pipeline](#pipeline) | planned |
 
@@ -63,7 +63,7 @@ A `once` function may name one of its parameters as its **effect key**. The runt
 8. a law declaration without a generator for its tests;
 9. any way to name a node: the SDK has no type for one (G1).
 
-Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; cases 4 and 7 wait for streams and for holds in the platform interface. A function's law is declared in the manifest:
+Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; case 4 waits for streams, and case 7 for a token type per declared hold in the SDK. A function's law is declared in the manifest:
 
 ```toml
 [laws]
@@ -217,11 +217,11 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **Use it when:** exactly one worker may act at a time: run a scheduler, compact a log, talk to a device that allows one client, take exclusive access to a resource.
 - **Limits:** a round of the hold's epoch counter per change of holder; needs a majority of its replicas up. A hold scoped to a cluster is lost with that cluster. It orders its holders by epoch; it does not exclude them in real time: a holder that pauses may act once more after a newer holder began, so effects that must not overlap go through a [fenced sink](#fenced-effects).
 - **Laws it asks of you:** none; every effect of the holder carries the hold's epoch and an effect id ([fenced effects](#fenced-effects)).
-- **What the runtime library may do:** pass the hold to another worker when its holder fails, or hand it over on purpose; the candidates ask in the order placement ranks them.
-- **Rules it enforces:** S4 and S6: at most one holder per epoch, under any minority of failures; a hold has no deadline: the holder acts until a newer epoch exists, and epochs only grow; the holder stops once it learns of a newer epoch, from its confirm rounds, from the new holder or from a sink's refusal, and a fenced sink refuses a slow former holder's effects.
+- **What the runtime library may do:** pass the hold to another worker when its holder fails, or hand it over on purpose, with no gap and no overlap; the candidates ask in the order placement ranks them; for an assigned hold (`assign = "runtime"`), keep it on the first live candidate and tell the worker through its `holds` export.
+- **Rules it enforces:** S4 and S6: at most one holder per epoch, under any minority of failures; a hold has no deadline: the holder acts until a newer epoch exists, and epochs only grow; the holder stops once it learns of a newer epoch, from its confirm rounds, from the new holder or from a sink's refusal, and a fenced sink refuses a slow former holder's effects. Every epoch carries the certificate of its grant, the signed votes of a majority of the voters; a voter that signs votes for two holders of one epoch is proved to have lied, and its votes no longer count.
 - **Built from:** [epoch counter](foundations.md#r10-epoch-counter), [quorum system](foundations.md#r4-quorum-system), [tag order](foundations.md#r3-tag-order), [effect keys](foundations.md#r8-effect-keys), [placement](foundations.md#r5-placement) (the order of candidates). Defined in the [ontology](foundations.md#10-holds-and-fences).
-- **Today:** the state kind `hold`, run by the runtime library between program workers, with each voter's state stored in the worker's data directory, and lent to local clients; holds for hosted components are planned. Its succession, grants, confirm rounds, planned handover and the voters' stored state are in [replication.md](replication.md#hold-leaderless-quorum).
-- **Terms:** *hold*, *holder*, *epoch*, *confirm*, *succession order*.
+- **Today:** run by the runtime library between program workers (`HoldOptions`, with `Scope::Group` or `Scope::Machine` and `Assign::Contend` or `Assign::Runtime`) and for hosted components (`[holds.<name>]` in the manifest, the platform's `hold` import and `holds` export), with each voter's state and the proofs it found stored in the worker's data directory; a machine hold is lent to local clients, with its certificate. Holds per key, at cluster scope and under `faults = "byzantine"` are planned. Its succession, grants, signed votes, certificates, confirm rounds, planned handover and the voters' stored state are in [replication.md](replication.md#hold-leaderless-quorum).
+- **Terms:** *hold*, *holder*, *epoch*, *certificate*, *confirm*, *succession order*.
 
 ### Queue (planned)
 
@@ -240,10 +240,10 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 - **Limits:** the receiver keeps every effect id it has taken (bounded memory is planned).
 - **Laws it asks of you:** every effect carries an id derived from the request it answers.
 - **What the runtime library may do:** let a new holder redo what the old one left unanswered: nothing happens twice.
-- **Rules it enforces:** S4: a write to a fenced sink needs an epoch that only a hold can produce (planned in the SDK).
-- **Built from:** [effect keys](foundations.md#r8-effect-keys), [tag order](foundations.md#r3-tag-order).
-- **Today:** `SinkFence`, exported by the runtime library and the Python client for programs that receive a holder's effects: it takes each id at most once and refuses epochs older than the newest it has seen. A new holder raises the fence to its epoch before it reads, so what it reads comes after every effect of an older epoch the sink will take. A refusal names the newest epoch; the former holder passes it to its hold, which stops.
-- **Terms:** *sink*, *fence*, *effect id*.
+- **Rules it enforces:** S4: a write to a certified fence needs an epoch that only a hold's voters can certify; a typed token per declared hold in the SDK is planned.
+- **Built from:** [effect keys](foundations.md#r8-effect-keys), [tag order](foundations.md#r3-tag-order), the hold's certificates.
+- **Today:** `Fence` and `SinkFence`, exported by the runtime library and the Python client for programs that receive a holder's effects: each takes each id at most once and refuses epochs older than the newest it has seen. `Fence` pins the voters' keys and the hold's instance, and takes an epoch only with a valid certificate from a majority of them, so no process can fence the holder out with an epoch nobody granted; `SinkFence` is for sinks that cannot check signatures, and trusts whoever can reach it. A new holder raises the fence to its epoch before it reads, so what it reads comes after every effect of an older epoch the sink will take. A refusal names the newest epoch; the former holder passes it to its hold, which stops.
+- **Terms:** *sink*, *fence*, *certificate*, *effect id*.
 
 ## Growing
 

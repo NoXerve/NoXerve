@@ -90,7 +90,9 @@ pub use blob::{Blob, BlobOptions, BlobReader};
 pub use callables::CallableRef;
 pub use credentials::{Caller, Credentials};
 pub use hold::{
-    Hold, HoldError, HoldEvent, HoldOptions, LostReason, Refusal, SinkFence, SinkRefusal, Token,
+    Assign, Certificate, CertificateError, Fence, FenceRefusal, Hold, HoldError, HoldEvent,
+    HoldOptions, LostReason, Proof, Refusal, Scope, SinkFence, SinkRefusal, Token, VoterSet,
+    certificate_from_cbor, certificate_to_cbor,
 };
 pub use mesh::relay::RelayLimits;
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
