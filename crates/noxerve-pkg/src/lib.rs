@@ -57,6 +57,9 @@ pub struct Manifest {
     /// Replicated state objects, by name (`[state.<name>]`).
     #[serde(default)]
     pub state: BTreeMap<String, State>,
+    /// Holds, by name (`[holds.<name>]`): at most one holder per epoch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub holds: BTreeMap<String, Hold>,
     /// What a node must offer to run this service's workers.
     #[serde(default)]
     pub needs: Needs,
@@ -268,6 +271,67 @@ pub struct State {
     /// `[workers].replicas`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
+}
+
+/// `[holds.<name>]`: a hold, opened in code by its name (docs/protocol.md,
+/// section 7.5). Its voters grant each epoch to one holder, with a
+/// certificate of their signed votes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Hold {
+    /// Where the hold has its instances, and who votes on each.
+    #[serde(default)]
+    pub scope: HoldScope,
+    /// Who decides which worker holds it.
+    #[serde(default)]
+    pub assign: Assign,
+    /// How many workers vote on each instance: odd. By default the
+    /// smaller of 5 and the workers in scope, made odd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voters: Option<u32>,
+    /// Whether the workers lend the hold to clients on their node; for a
+    /// `machine` hold that workers contend for only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lend: bool,
+    /// The faults the voters tolerate.
+    #[serde(default)]
+    pub faults: Faults,
+}
+
+/// Where a hold has its instances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HoldScope {
+    /// One instance for the whole group; every worker is a candidate.
+    #[default]
+    Group,
+    /// One instance per node: the workers on the node vote and are its
+    /// candidates.
+    Machine,
+}
+
+/// Who decides which worker holds a hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Assign {
+    /// Workers ask for it in code (`acquire`, `try-acquire`).
+    #[default]
+    Contend,
+    /// The runtime library keeps it on the first live candidate of the
+    /// succession order, and calls the service's `holds` export when its
+    /// worker holds it and when it lost it.
+    Runtime,
+}
+
+/// The faults a hold's voters tolerate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Faults {
+    /// Crashes: a majority of the voters grants each epoch. Votes are
+    /// signed all the same, and a voter that signs two grants of one
+    /// epoch is proved to have lied and is evicted.
+    #[default]
+    Crash,
 }
 
 /// The kind of a state object, from the weakest coordination that is
@@ -662,6 +726,37 @@ impl Manifest {
             if state.kind == StateKind::Blob && state.key.is_some() {
                 return Err(Error::Manifest(format!(
                     "state.{name}.key does not apply to a blob, which is placed by its id"
+                )));
+            }
+        }
+        for (name, hold) in &self.holds {
+            if !is_kebab(name) {
+                return Err(Error::Manifest(format!(
+                    "hold name `{name}` must be lowercase kebab-case"
+                )));
+            }
+            if self.state.contains_key(name) {
+                return Err(Error::Manifest(format!(
+                    "`{name}` is declared as both a hold and a state object"
+                )));
+            }
+            if let Some(k) = hold.voters
+                && k % 2 == 0
+            {
+                return Err(Error::Manifest(format!(
+                    "holds.{name}.voters must be odd, not {k}"
+                )));
+            }
+            if hold.lend && hold.scope != HoldScope::Machine {
+                return Err(Error::Manifest(format!(
+                    "holds.{name}.lend needs scope = \"machine\": only a machine hold is \
+                     lent to the clients on a node"
+                )));
+            }
+            if hold.lend && hold.assign == Assign::Runtime {
+                return Err(Error::Manifest(format!(
+                    "holds.{name}.lend needs assign = \"contend\": the runtime library \
+                     keeps an assigned hold on a worker"
                 )));
             }
         }
@@ -1129,6 +1224,11 @@ world kernel-service {
     export greet;
 }
 
+world holding-service {
+    include service;
+    export noxerve:platform/holds@0.1.0;
+}
+
 /// Shapes, colors and sessions.
 interface rich {
     use noxerve:platform/types@0.1.0.{callable};
@@ -1420,9 +1520,58 @@ world rich-service {
             format!("{base}[storage]\ndata={{size-mb=0}}"),
             format!("{base}[storage]\nhome={{size-mb=1}}"),
             format!("{base}[capabilities]\nstorage=true"),
+            format!("{base}[holds.Leader]\n"),
+            format!("{base}[holds.leader]\nvoters=4"),
+            format!("{base}[holds.leader]\nvoters=0"),
+            format!("{base}[holds.leader]\nlend=true"),
+            format!("{base}[holds.leader]\nscope=\"machine\"\nassign=\"runtime\"\nlend=true"),
+            format!("{base}[holds.leader]\nscope=\"cluster\""),
+            format!("{base}[holds.leader]\nfaults=\"byzantine\""),
+            format!("{base}[holds.leader]\nper-key=true"),
+            format!("{base}[holds.leader]\nfences=[\"jobs\"]"),
+            format!("{base}[holds.rooms]\n[state.rooms]\nkind=\"map\""),
         ] {
             assert!(Manifest::parse(&bad).is_err(), "accepted:\n{bad}");
         }
+    }
+
+    #[test]
+    fn holds_parse() {
+        let base = "[service]\nid=\"a\"\nname=\"x\"\nversion=\"1\"\n";
+        let m = Manifest::parse(&format!(
+            "{base}[holds.leader]\n[holds.turn]\nscope = \"machine\"\nvoters = 3\nlend = true\n\
+             [holds.scheduler]\nassign = \"runtime\"\nfaults = \"crash\"\n"
+        ))
+        .unwrap();
+        assert_eq!(m.holds["leader"], Hold::default());
+        assert_eq!(m.holds["leader"].scope, HoldScope::Group);
+        assert_eq!(m.holds["turn"].scope, HoldScope::Machine);
+        assert_eq!(m.holds["turn"].voters, Some(3));
+        assert!(m.holds["turn"].lend);
+        assert_eq!(m.holds["scheduler"].assign, Assign::Runtime);
+        assert_eq!(m.holds["scheduler"].faults, Faults::Crash);
+    }
+
+    /// A service exports `holds` exactly when it declares an assigned
+    /// hold, and imports `hold` as any other user import.
+    #[test]
+    fn assigned_holds_need_the_holds_export() {
+        let out = tempfile::tempdir().unwrap();
+        let assigned = format!("{MANIFEST_TEXT}\n[holds.scheduler]\nassign = \"runtime\"\n");
+        let contended = format!("{MANIFEST_TEXT}\n[holds.scheduler]\n");
+        pack(source(&assigned, "holding-service").path(), out.path()).unwrap();
+        pack(source(&contended, "service").path(), out.path()).unwrap();
+        let err = pack(source(&assigned, "service").path(), out.path()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not export noxerve:platform/holds, which the runtime library calls for the assigned holds scheduler"),
+            "{err}"
+        );
+        let err = pack(source(&contended, "holding-service").path(), out.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("declares no hold with assign"),
+            "{err}"
+        );
     }
 
     #[test]

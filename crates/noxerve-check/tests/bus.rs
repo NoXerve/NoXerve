@@ -11,6 +11,58 @@ use noxerve_check::bus::{self, Bus, Params};
 /// every change.
 const REGRESSIONS: &[(u64, &str)] = &[
     (
+        20804071531,
+        "an attempt took a late handover of an epoch older than one granted before it began",
+    ),
+    (
+        20804118198,
+        "an attempt took a late handover of an epoch older than one granted before it began",
+    ),
+    (
+        20804168415,
+        "a contender released an epoch handed to another at a voter that missed the handover",
+    ),
+    (
+        20804081919,
+        "a contender released an epoch handed to another at a voter that missed the handover",
+    ),
+    (
+        20803111432,
+        "a holder handed the hold to a successor behind the state version",
+    ),
+    (
+        20804007776,
+        "a successor took a handed-over epoch older than one granted meanwhile",
+    ),
+    (
+        20804106868,
+        "a successor took a handed-over epoch older than one granted meanwhile",
+    ),
+    (
+        20804181805,
+        "a successor behind the former holder's state version took the hold",
+    ),
+    (
+        20804015576,
+        "a successor behind the former holder's state version took the hold",
+    ),
+    (
+        20804035065,
+        "a former holder released its successor's epoch at a voter that missed the handover",
+    ),
+    (
+        20804129356,
+        "a former holder released its successor's epoch at a voter that missed the handover",
+    ),
+    (
+        20804182556,
+        "a holder never asked again a voter that had refused its confirm",
+    ),
+    (
+        20804004250,
+        "a holder never asked again a voter that had refused its confirm",
+    ),
+    (
         20803142292,
         "a holder stopped on a refusal of its own older confirm",
     ),
@@ -63,7 +115,7 @@ const REGRESSIONS: &[(u64, &str)] = &[
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
 /// protocol as it is passes. About one seed in twenty finds it.
-const MISSED_GRANT: &[u64] = &[11, 47, 62];
+const MISSED_GRANT: &[u64] = &[27, 88, 92];
 
 #[test]
 fn seeds_pass() {
@@ -73,7 +125,7 @@ fn seeds_pass() {
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
-    let (mut overlap, mut fenced) = (0, 0);
+    let (mut overlap, mut fenced, mut handovers) = (0, 0, (0, 0));
     let mut failed = Vec::new();
     for &seed in &seeds {
         match bus::run(Params::for_seed(seed), seed) {
@@ -85,6 +137,8 @@ fn seeds_pass() {
                 crashes += r.crashes;
                 overlap = overlap.max(r.overlap.0);
                 fenced += r.fenced;
+                handovers.0 += r.handovers.0;
+                handovers.1 += r.handovers.1;
             }
             Err(e) => failed.push(format!("seed {seed}: {e}")),
         }
@@ -93,10 +147,13 @@ fn seeds_pass() {
     eprintln!(
         "{} seeds: hold held {:.1}% of the time, {:.1}% once settled; \
          {tenures} tenures, {ops} register operations, {crashes} crashes; \
-         holders overlapped for {overlap} µs at most, the sink fenced {fenced} effects",
+         holders overlapped for {overlap} µs at most, the sink fenced {fenced} effects; \
+         {} handovers, {} held by their successor",
         seeds.len(),
         100.0 * held / n,
         100.0 * settled / n,
+        handovers.0,
+        handovers.1,
     );
     if !failed.is_empty()
         && let Ok(path) = std::env::var("NOXERVE_SIM_FAILED")
@@ -104,6 +161,7 @@ fn seeds_pass() {
         std::fs::write(path, failed.join("\n") + "\n").expect("write the failing seeds");
     }
     assert!(failed.is_empty(), "failing seeds:\n{}", failed.join("\n"));
+    assert!(handovers.1 > 0, "no successor ever held what it was handed");
 }
 
 #[test]
@@ -149,6 +207,74 @@ fn overlapping_holders_are_fenced() {
     }
     assert!(overlap > 0, "no two holders ever overlapped");
     assert!(fenced > 0, "the sink never fenced an effect");
+}
+
+/// The last server signs a grant for whoever asks. Two clients then hold
+/// one epoch under two valid certificates; the certificates convict the
+/// liar alone, the sink refuses the second holder and convicts the liar,
+/// and the clients stop counting its answers. (No liveness phase: a liar
+/// that is never convicted may keep two holders confirmed.)
+#[test]
+fn an_equivocating_server_is_convicted() {
+    let mut convictions = 0;
+    for seed in 0..16 {
+        let p = Params {
+            liar: true,
+            settle: 0,
+            ..Params::for_seed(seed)
+        };
+        let r = bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        convictions += r.convictions;
+    }
+    eprintln!("the sink convicted the liar {convictions} times");
+    assert!(convictions > 0, "the liar was never convicted");
+}
+
+/// A process outside the hold sends the sink effects under epochs nobody
+/// granted: the sink refuses them all, and the runs pass, liveness
+/// included.
+#[test]
+fn forged_certificates_are_refused() {
+    let mut forgeries = 0;
+    for seed in 0..8 {
+        let p = Params {
+            forge_every: 300_000,
+            ..Params::for_seed(seed)
+        };
+        let r = bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        forgeries += r.forgeries;
+    }
+    assert!(forgeries > 0, "no forgery reached the sink");
+}
+
+/// A planted bug: the sink's fence takes any signature, and a forged epoch
+/// gets through.
+#[test]
+fn a_trusting_fence_is_found() {
+    let p = Params {
+        forge_every: 300_000,
+        mutant: Mutant::TrustingFence,
+        ..Params::for_seed(0)
+    };
+    let e = bus::run(p, 0).expect_err("the planted bug is found");
+    assert!(e.contains("which no holder acquired"), "{e}");
+}
+
+/// A planted bug: the sink checks tokens alone. With a liar, it takes the
+/// effects of two holders of one epoch.
+#[test]
+fn a_sink_without_certificates_is_found() {
+    let found = (0..16).find_map(|seed| {
+        let p = Params {
+            liar: true,
+            settle: 0,
+            mutant: Mutant::PlainSink,
+            ..Params::for_seed(seed)
+        };
+        bus::run(p, seed).err()
+    });
+    let e = found.expect("the planted bug is found");
+    assert!(e.contains("the sink took effects of"), "{e}");
 }
 
 #[test]

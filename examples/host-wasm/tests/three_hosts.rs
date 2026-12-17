@@ -1,8 +1,11 @@
 //! Three `host-wasm` processes host the hello component and form its
 //! group. A client drives them through the client library: every worker
 //! sees three, a session written on one is read on another, calls route by
-//! key, a callable is invoked through another worker and relayed; then one
-//! process is killed, the others drop it within the bound and keep serving.
+//! key, a callable is invoked through another worker and relayed, workers
+//! take turns at a contended hold, and the runtime library keeps an assigned
+//! hold on one worker, whose certificate a sink checks with the hosts' keys;
+//! then one process is killed, the others drop it within the bound, keep
+//! serving, and the assigned hold moves on.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,7 +14,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use noxerve_runtime::client::{Client, Connect, Options, Returned};
-use noxerve_runtime::{CALL_DEADLINE, Value};
+use noxerve_runtime::replication::hold::Instance;
+use noxerve_runtime::{
+    CALL_DEADLINE, Fence, PeerKey, Token, Value, VoterSet, certificate_from_cbor,
+};
 
 const HOST_WASM: &str = env!("CARGO_BIN_EXE_host-wasm");
 const SERVICE: &str = "org.noxerve.example.hello";
@@ -154,6 +160,60 @@ async fn whoami(addr: &str, options: &Options) -> (u64, Vec<u64>) {
     (id(&info["worker"]), peers)
 }
 
+/// A tenure of a hold, as `greet.leader` and `greet.take-turn` return it:
+/// its token, its holder and its certificate's bytes.
+fn tenure(v: &Value) -> (Token, u64, Vec<u8>) {
+    let Value::Map(t) = v else {
+        panic!("a tenure is a record: {v:?}")
+    };
+    let int = |k: &str| match &t[k] {
+        Value::Int(n) => *n as u64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let Value::Bytes(certificate) = &t["certificate"] else {
+        panic!("certificate: {:?}", t["certificate"])
+    };
+    (
+        Token {
+            epoch: int("epoch"),
+            sequence: int("sequence"),
+        },
+        int("holder"),
+        certificate.clone(),
+    )
+}
+
+/// The tenure of `leader` that the worker at `addr` holds, if it does.
+async fn leader(addr: &str) -> Option<(Token, u64, Vec<u8>)> {
+    match call(addr, "greet.leader", vec![]).await {
+        Value::Null => None,
+        v => Some(tenure(&v)),
+    }
+}
+
+/// One attempt at `turn` that a majority of the voters answered.
+async fn take_turn(addr: &str) -> Result<(Token, u64, Vec<u8>), String> {
+    loop {
+        let Value::Map(r) = call(addr, "greet.take-turn", vec![]).await else {
+            panic!("take-turn returns a result")
+        };
+        match (r.get("ok"), r.get("err")) {
+            (Some(t), _) => return Ok(tenure(t)),
+            (_, Some(Value::Text(e))) if e.contains("NoMajority") || e.contains("Recovering") => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            (_, Some(Value::Text(e))) => return Err(e.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The public key of a host's worker, from its data directory.
+fn public_key(data: &Path, worker: u64) -> [u8; 32] {
+    let dir = data.join("workers").join(SERVICE).join(worker.to_string());
+    PeerKey::load(dir.join("peer.key")).unwrap().public_key()
+}
+
 async fn until<F: Future<Output = bool>>(
     what: &str,
     limit: Duration,
@@ -188,6 +248,63 @@ async fn three_hosts_form_hello_group() {
         .await;
     }
     w3.expect("event: 3 worker(s) in view", Duration::from_secs(5));
+
+    // A sink outside the group pins the voters of `leader` and `turn`: all
+    // three hosts, by their public keys.
+    let data = |i: usize| dir.path().join(format!("h{i}"));
+    let keys = [
+        public_key(&data(1), w1.worker),
+        public_key(&data(2), w2.worker),
+        public_key(&data(3), w3.worker),
+    ];
+    let voters = |hold: &str| VoterSet::new(Instance::new(SERVICE, hold, "group", None), keys);
+
+    // `leader` is assigned: the runtime library keeps it on one worker,
+    // and tells that worker through its `holds` export.
+    let start = Instant::now();
+    let (holder, (token, named, bytes)) = loop {
+        let mut held = Vec::new();
+        for w in [&w1, &w2, &w3] {
+            if let Some(t) = leader(&w.addr).await {
+                held.push((w.worker, t));
+            }
+        }
+        if held.len() == 1 {
+            break held.pop().unwrap();
+        }
+        // While the hold settles on its first candidate, a former holder
+        // may not have heard yet that it lost it: wait for one.
+        assert!(start.elapsed() < STARTUP, "nobody holds leader");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(named, holder);
+    let certificate = certificate_from_cbor(&bytes).expect("a certificate in CBOR");
+    let mut sink: Fence<u64> = Fence::new(voters("leader"));
+    assert_eq!(sink.accept(token, &certificate, 1), Ok(()));
+    assert!(
+        Fence::<u64>::new(voters("turn"))
+            .accept(token, &certificate, 1)
+            .is_err()
+    );
+
+    // Workers contend for `turn`: one holds it at a time, and the next
+    // epoch goes to the next worker once the first ends its turn.
+    let (t2, h2, _) = take_turn(&w2.addr).await.unwrap();
+    assert_eq!(h2, w2.worker);
+    let refused = take_turn(&w3.addr).await.unwrap_err();
+    assert!(refused.contains(&w2.worker.to_string()), "{refused}");
+    assert_eq!(
+        call(&w2.addr, "greet.end-turn", vec![]).await,
+        Value::Map([("ok".to_string(), Value::Null)].into())
+    );
+    let (t3, h3, c3) = take_turn(&w3.addr).await.unwrap();
+    assert_eq!(h3, w3.worker);
+    assert!(t3 > t2, "{t3:?} after {t2:?}");
+    let mut turns: Fence<u64> = Fence::new(voters("turn"));
+    assert_eq!(
+        turns.accept(t3, &certificate_from_cbor(&c3).unwrap(), 3),
+        Ok(())
+    );
 
     // A session on worker 1 records a visitor in the replicated map;
     // worker 2 reads it.
@@ -267,6 +384,20 @@ async fn three_hosts_form_hello_group() {
     .await;
     eprintln!("worker 1 left both views {took:?} after it was killed");
     w3.expect(&format!("event: failed {gone}"), Duration::from_secs(1));
+    // `leader` is on a live worker, under the first epoch or a newer one.
+    let start = Instant::now();
+    'moved: loop {
+        for w in [&w2, &w3] {
+            if let Some((t, _, bytes)) = leader(&w.addr).await {
+                let c = certificate_from_cbor(&bytes).unwrap();
+                assert!(t >= token, "{t:?} after {token:?}");
+                assert_eq!(sink.raise(t, &c), Ok(()));
+                break 'moved;
+            }
+        }
+        assert!(start.elapsed() < STARTUP, "no live worker holds leader");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(
         call(
             &w3.addr,

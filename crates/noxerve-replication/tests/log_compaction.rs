@@ -7,8 +7,49 @@ use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
-use noxerve_replication::hold::{HoldCandidate, HoldConfig, HoldVoter, Output, Verdict};
+use noxerve_replication::hold::{
+    HoldCandidate, HoldConfig, HoldVoter, Instance, Output, Scheme, Signature, SignatureScheme,
+    SignedReply, Signer, Verdict, VoterKey,
+};
 use noxerve_replication::log::{Compactor, Entry, LogMessage, LogReplica};
+
+/// Signatures for the test: a key names its worker, and a signature is a
+/// keyed hash of the message.
+struct TestScheme;
+
+impl SignatureScheme for TestScheme {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    fn verify(&self, key: &VoterKey, message: &[u8], signature: &Signature) -> bool {
+        *signature == Key(self.owner(key)).sign(message)
+    }
+
+    fn owner(&self, key: &VoterKey) -> WorkerId {
+        u64::from_be_bytes(key[..8].try_into().unwrap())
+    }
+}
+
+static TEST: TestScheme = TestScheme;
+
+struct Key(WorkerId);
+
+impl Signer for Key {
+    fn key(&self) -> VoterKey {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&self.0.to_be_bytes());
+        k
+    }
+
+    fn sign(&self, message: &[u8]) -> Signature {
+        let mut h = blake3::Hasher::new_keyed(&self.key());
+        h.update(message);
+        let mut out = [0u8; 64];
+        h.finalize_xof().fill(&mut out);
+        out
+    }
+}
 
 fn fold(state: &mut Vec<u8>, e: &Entry) {
     state.extend(e.writer.to_le_bytes());
@@ -28,7 +69,9 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let config = HoldConfig::new([1, 2, 3]).unwrap();
+        let config = HoldConfig::new([1, 2, 3])
+            .unwrap()
+            .with_scheme(Scheme::new(&TEST));
         Self {
             voters: (1..=3).map(|v| (v, HoldVoter::new())).collect(),
             cands: (1..=3)
@@ -45,7 +88,8 @@ impl World {
             let (by, next) = match o {
                 Output::Request(v, req) if !self.down.contains(&v) => {
                     let reply = self.voters.get_mut(&v).unwrap().handle(from, &req);
-                    (from, self.cands.get_mut(&from).unwrap().handle(v, reply))
+                    let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &Key(v));
+                    (from, self.cands.get_mut(&from).unwrap().handle(v, signed))
                 }
                 Output::Peer(to, msg) if !self.down.contains(&to) => {
                     (to, self.cands.get_mut(&to).unwrap().handle_peer(from, msg))

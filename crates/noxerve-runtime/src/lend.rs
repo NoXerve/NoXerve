@@ -1,9 +1,14 @@
-//! Lending a declared hold to the clients on the worker's node.
+//! Lending a machine hold to the clients on the worker's node.
 //!
 //! A program lets local clients have a hold through its worker with
-//! [`WorkerBuilder::lend`](crate::WorkerBuilder::lend). The worker is the
-//! hold's candidate; it has the hold for one client at a time, the
-//! **lessee**, and other clients that ask wait in turn. A client is local
+//! [`WorkerBuilder::lend`](crate::WorkerBuilder::lend). The hold must be
+//! declared at [`Scope::Machine`](crate::Scope::Machine): its voters are the
+//! group's workers on the node, so the hold a client is lent is the
+//! machine's, and never reaches beyond it. The worker is the hold's
+//! candidate; it has the hold for one client at a time, the **lessee**, and
+//! other clients that ask wait in turn. Every answer that says the client
+//! has the hold carries the certificate of its epoch, and `voters` gives
+//! what a sink pins to check certificates. A client is local
 //! when its link is a Unix socket, so that the kernel names its process
 //! ([`noxerve_net::LocalPeer`]); clients on other links are refused.
 //!
@@ -20,17 +25,21 @@
 //! Each lending is a grant of its own: a client never gets the token of the
 //! client before it. The rules and frames are in protocol.md, section 9.5.1.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
 use noxerve_placement::WorkerId;
 use tokio::sync::{Notify, broadcast};
 
-use crate::hold::{Hold, HoldError, HoldEvent, HoldRt, Token, refusal_to_wire, token_to_wire};
+use crate::hold::{
+    Hold, HoldError, HoldEvent, HoldRt, Token, certificate_to_wire, refusal_to_wire, token_to_wire,
+};
 use crate::mesh::{Link, Mesh};
 use crate::wire::{
-    Failure, FailureKind, Frame, LocalHoldAnswer, LocalHoldEvent, LocalHoldNews, LocalHoldOp,
-    LocalHolder,
+    Failure, FailureKind, Frame, HoldKey, LocalHoldAnswer, LocalHoldEvent, LocalHoldNews,
+    LocalHoldOp, LocalHolder,
 };
 
 /// One hold that a worker lends to local clients.
@@ -121,6 +130,16 @@ impl Lending {
                 self.lock().watchers.push((link.clone(), id));
                 Ok(LocalHoldAnswer::Done)
             }
+            LocalHoldOp::Voters => match self.hold(mesh).voter_set() {
+                Some(set) => Ok(LocalHoldAnswer::Voters {
+                    instance: set.instance().as_bytes().to_vec(),
+                    keys: set.keys().iter().map(|k| HoldKey(k.to_vec())).collect(),
+                }),
+                None => Err(Failure::new(
+                    FailureKind::Unavailable,
+                    "the worker does not know every voter's key yet",
+                )),
+            },
         }
     }
 
@@ -130,12 +149,14 @@ impl Lending {
         let Some(lent) = st.lent.filter(|_| st.lessee == Some(link) && !st.releasing) else {
             return LocalHoldAnswer::NotHeld;
         };
-        if self.hold(mesh).held() != Some(lent) {
+        let hold = self.hold(mesh);
+        let Some(certificate) = hold.certificate().filter(|c| c.token == lent) else {
             return LocalHoldAnswer::NotHeld;
-        }
+        };
         st.asked = self.rt.rounds();
         LocalHoldAnswer::Held {
             token: token_to_wire(lent),
+            certificate: certificate_to_wire(&certificate),
         }
     }
 
@@ -250,6 +271,7 @@ impl Lending {
         match result {
             Ok(token) if !link.is_closed() && !gave_up => {
                 st.lent = Some(token);
+                self.rt.set_lent(true);
                 st.last = Some((link.id, token));
                 let answer = self.answer(mesh, &mut st, link.id);
                 if answer == LocalHoldAnswer::NotHeld {
@@ -280,6 +302,9 @@ impl Lending {
                         "no majority of the voters answered the attempt",
                     )),
                     Err(HoldError::NotHeld) => Ok(LocalHoldAnswer::NotHeld),
+                    Err(e @ (HoldError::UnknownSuccessor | HoldError::Assigned)) => {
+                        Err(Failure::new(FailureKind::Invalid, e.to_string()))
+                    }
                 }
             }
         }
@@ -308,6 +333,7 @@ impl Lending {
             }
             st.releasing = true;
             st.lent = None;
+            self.rt.set_lent(false);
         }
         let hold = self.hold(mesh);
         let result = match to {
@@ -319,9 +345,8 @@ impl Lending {
             Ok(()) => Ok(LocalHoldAnswer::Done),
             // Lost already; the client is no longer the holder.
             Err(HoldError::NotHeld) => Ok(LocalHoldAnswer::NotHeld),
-            // It stopped acting either way; a release that no majority
-            // took is repeated whenever a contender reports a voter that
-            // still names this worker.
+            // It stopped acting either way, and the release goes on until
+            // a majority took it.
             Err(_) if to.is_none() => Ok(LocalHoldAnswer::Done),
             Err(e) => Err(Failure::new(FailureKind::Unavailable, e.to_string())),
         }
@@ -335,6 +360,7 @@ impl Lending {
         }
         st.releasing = true;
         st.lent = None;
+        self.rt.set_lent(false);
         let hold = self.hold(mesh);
         let this = self.clone();
         tokio::spawn(async move {
@@ -350,6 +376,7 @@ impl Lending {
             st.releasing = false;
             st.lessee = None;
             st.lent = None;
+            self.rt.set_lent(false);
         }
         self.changed.notify_waiters();
     }
@@ -424,7 +451,13 @@ impl Lending {
         for (link, id) in &st.watchers {
             let news = match event {
                 HoldEvent::Held(t) if st.lessee == Some(link.id) => {
-                    LocalHoldNews::Held(token_to_wire(t))
+                    let Some(certificate) = self.rt.certificate().filter(|c| c.token == t) else {
+                        continue;
+                    };
+                    LocalHoldNews::Held {
+                        token: token_to_wire(t),
+                        certificate: certificate_to_wire(&certificate),
+                    }
                 }
                 HoldEvent::Held(t) => LocalHoldNews::Holder {
                     worker: self.me(),
@@ -433,7 +466,7 @@ impl Lending {
                 HoldEvent::Lost(t, _) if st.last == Some((link.id, t)) => {
                     LocalHoldNews::Lost(token_to_wire(t))
                 }
-                HoldEvent::Lost(..) | HoldEvent::Confirmed(_) => continue,
+                HoldEvent::Lost(..) | HoldEvent::Confirmed(_) | HoldEvent::Evicted(_) => continue,
                 HoldEvent::Holder(worker, t) => LocalHoldNews::Holder {
                     worker,
                     token: token_to_wire(t),

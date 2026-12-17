@@ -8,12 +8,18 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use ed25519_dalek::SigningKey;
+use noxerve_runtime::replication::Stamp;
+use noxerve_runtime::replication::hold::{
+    self as machine, Holder, Instance, RoundId, SignedReply, SignedVote, Signer,
+};
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldFrame, HoldMessage,
-    HoldPeer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldToken, LocalHold,
-    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId,
-    RegisterReply, RegisterRequest, RegisterTag, StateFrame, StateMessage,
+    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate,
+    HoldFrame, HoldHolder, HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply,
+    HoldRequest, HoldRound, HoldSeal, HoldToken, HoldVote, LocalHold, LocalHoldAnswer, LocalHoldOp,
+    LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply,
+    RegisterRequest, RegisterTag, StateFrame, StateMessage,
 };
 use serde_json::{Value as Json, json};
 
@@ -59,8 +65,77 @@ const ID: RegisterId = RegisterId {
 fn hold(message: HoldMessage) -> Frame {
     Frame::Hold(HoldFrame {
         name: "leader".to_string(),
+        key: None,
         message,
     })
+}
+
+/// Voter `i`'s key: the Ed25519 key of 32 bytes of `i`, as in
+/// `spec/vectors/hold.json`.
+fn voter(i: u8) -> SigningKey {
+    SigningKey::from_bytes(&[i; 32])
+}
+
+/// The hold `leader` of the service of `hello` below, at group scope.
+fn instance() -> Instance {
+    Instance::new("org.noxerve.example.hello", "leader", "group", None)
+}
+
+/// The holder of the vectors: worker 10 in its incarnation 7.
+const HOLDER: HoldHolder = HoldHolder {
+    worker: 10,
+    incarnation: 7,
+};
+
+fn holder() -> Holder {
+    Holder {
+        worker: HOLDER.worker,
+        incarnation: HOLDER.incarnation,
+    }
+}
+
+fn seal(key: &SigningKey, signature: [u8; 64]) -> HoldSeal {
+    HoldSeal {
+        key: key.key().to_vec(),
+        trust: 0,
+        signature: signature.to_vec(),
+    }
+}
+
+/// Voter `i`'s signed answer `reply` to worker 10.
+fn signed(i: u8, reply: machine::HoldReply) -> HoldSeal {
+    let s = SignedReply::sign(reply, HOLDER.worker, &instance(), 0, &voter(i));
+    seal(&voter(i), s.signature)
+}
+
+/// Voter `i`'s vote for `to` in epoch `epoch`.
+fn vote(i: u8, epoch: u64, to: Holder) -> HoldVote {
+    let token = Stamp { epoch, sequence: 0 };
+    let v = SignedVote::sign(&instance(), 0, token, to, &voter(i));
+    HoldVote {
+        token: grant(epoch),
+        holder: HoldHolder {
+            worker: to.worker,
+            incarnation: to.incarnation,
+        },
+        seal: seal(&voter(i), v.seal.signature),
+    }
+}
+
+/// The certificate of epoch 5 for worker 10: the votes of voters 1 and 2.
+fn certificate() -> HoldCertificate {
+    HoldCertificate {
+        token: grant(5),
+        holder: HOLDER,
+        votes: [1, 2].map(|i| vote(i, 5, holder()).seal).to_vec(),
+    }
+}
+
+fn machine_round() -> RoundId {
+    RoundId {
+        incarnation: ROUND.incarnation,
+        seq: ROUND.seq,
+    }
 }
 
 /// A hold request from a candidate that uses the voters 10, 20 and 30.
@@ -484,45 +559,90 @@ fn frames() -> Vec<(&'static str, Frame)> {
             ask(HoldRequest::Release {
                 round: ROUND,
                 token: grant(5),
-                successor: Some(20),
+                successor: Some(HoldHolder {
+                    worker: 20,
+                    incarnation: 3,
+                }),
+                version: 6,
             }),
         ),
         (
-            "hold reply granted",
-            hold(HoldMessage::Reply(HoldReply::Granted {
-                round: ROUND,
-                token: grant(5),
-            })),
+            "hold reply granted, signed by voter 1",
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Granted {
+                    round: ROUND,
+                    token: grant(5),
+                    holder: HOLDER,
+                },
+                seal: vote(1, 5, holder()).seal,
+            }),
         ),
         (
             "hold reply refused: recovering",
-            hold(HoldMessage::Reply(HoldReply::Refused {
-                round: ROUND,
-                refusal: HoldRefusal::Recovering,
-                highest: HoldToken::default(),
-            })),
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Refused {
+                    round: ROUND,
+                    refusal: HoldRefusal::Recovering,
+                    highest: HoldToken::default(),
+                },
+                seal: signed(
+                    1,
+                    machine::HoldReply::Refused {
+                        round: machine_round(),
+                        refusal: machine::Refusal::Recovering,
+                        highest: Stamp::default(),
+                    },
+                ),
+            }),
         ),
         (
             "hold reply refused: held by a holder whose lifetime is not over",
-            hold(HoldMessage::Reply(HoldReply::Refused {
-                round: ROUND,
-                refusal: HoldRefusal::Held { holder: 10 },
-                highest: grant(5),
-            })),
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Refused {
+                    round: ROUND,
+                    refusal: HoldRefusal::Held { holder: 30 },
+                    highest: grant(5),
+                },
+                seal: signed(
+                    2,
+                    machine::HoldReply::Refused {
+                        round: machine_round(),
+                        refusal: machine::Refusal::Held { holder: 30 },
+                        highest: Stamp {
+                            epoch: 5,
+                            sequence: 0,
+                        },
+                    },
+                ),
+            }),
         ),
         (
             "hold reply refused: superseded",
-            hold(HoldMessage::Reply(HoldReply::Refused {
-                round: ROUND,
-                refusal: HoldRefusal::Superseded,
-                highest: grant(6),
-            })),
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Refused {
+                    round: ROUND,
+                    refusal: HoldRefusal::Superseded,
+                    highest: grant(6),
+                },
+                seal: signed(
+                    3,
+                    machine::HoldReply::Refused {
+                        round: machine_round(),
+                        refusal: machine::Refusal::Superseded,
+                        highest: Stamp {
+                            epoch: 6,
+                            sequence: 0,
+                        },
+                    },
+                ),
+            }),
         ),
         (
-            "holder of the hold with its epoch",
+            "holder of the hold with its epoch and certificate",
             hold(HoldMessage::Holder {
                 token: grant(5),
                 holding: true,
+                certificate: Some(certificate()),
             }),
         ),
         (
@@ -532,8 +652,35 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 message: HoldPeer::Back {
                     rank: 1,
                     version: 2,
+                    incarnation: 4,
+                    token: grant(5),
                 },
             }),
+        ),
+        (
+            "hold peer take-over with the certificate",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                message: HoldPeer::TakeOver {
+                    token: grant(5),
+                    certificate: Some(certificate()),
+                    version: 6,
+                },
+            }),
+        ),
+        (
+            "hold proof: voter 2 voted for two holders in epoch 5",
+            hold(HoldMessage::Proof(HoldProof {
+                first: vote(2, 5, holder()),
+                second: vote(
+                    2,
+                    5,
+                    Holder {
+                        worker: 30,
+                        incarnation: 1,
+                    },
+                ),
+            })),
         ),
         (
             "local-hold confirm",
@@ -547,7 +694,28 @@ fn frames() -> Vec<(&'static str, Frame)> {
             "local-hold-reply held",
             Frame::LocalHoldReply(LocalHoldReply {
                 id: 4,
-                result: Ok(LocalHoldAnswer::Held { token: grant(5) }),
+                result: Ok(LocalHoldAnswer::Held {
+                    token: grant(5),
+                    certificate: certificate(),
+                }),
+            }),
+        ),
+        (
+            "local-hold voters",
+            Frame::LocalHold(LocalHold {
+                id: 5,
+                name: "leader".to_string(),
+                op: LocalHoldOp::Voters,
+            }),
+        ),
+        (
+            "local-hold-reply voters",
+            Frame::LocalHoldReply(LocalHoldReply {
+                id: 5,
+                result: Ok(LocalHoldAnswer::Voters {
+                    instance: instance().as_bytes().to_vec(),
+                    keys: [1, 2, 3].map(|i| HoldKey(voter(i).key().to_vec())).to_vec(),
+                }),
             }),
         ),
     ]

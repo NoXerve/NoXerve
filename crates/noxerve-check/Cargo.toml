@@ -15,6 +15,9 @@ workspace = true
 [dependencies]
 noxerve-placement.workspace = true
 noxerve-replication.workspace = true
+# The models sign hold answers with a keyed hash: cheap, and as unforgeable
+# within a model as a signature.
+blake3 = "1.8.9"
 # Leads-to properties and fairness are on the master branch only, after the
 # 0.31.0 release: pinned to a commit.
 stateright = { git = "https://github.com/stateright/stateright", rev = "82a0b9433b314999f80e02574ff8bef6229533e8" }

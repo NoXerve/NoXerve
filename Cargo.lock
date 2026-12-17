@@ -1896,6 +1896,7 @@ dependencies = [
 name = "noxerve-check"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "noxerve-placement",
  "noxerve-replication",
  "stateright",
@@ -2048,6 +2049,7 @@ name = "noxerve-replication"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "ed25519-dalek",
  "noxerve-placement",
  "proptest",
  "serde_json",
@@ -2063,6 +2065,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "ciborium",
+ "ed25519-dalek",
  "fs-set-times",
  "noxerve-credential",
  "noxerve-datatype",

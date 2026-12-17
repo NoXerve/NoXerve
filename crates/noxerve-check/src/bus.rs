@@ -20,9 +20,26 @@
 //!   [`EpochClient`] that reads, increments and compares-and-sets one epoch
 //!   counter, one operation of each at a time. A client that holds the
 //!   hold sends effects to the sink. Its incarnation counts its boots.
-//! - **The sink** (`0`) is a [`SinkFence`] outside the group. It answers a
-//!   refused effect with the newest token it has taken, which stops a
-//!   holder that a newer epoch superseded.
+//! - **The sink** (`0`) is a [`Fence`] outside the group, which pinned the
+//!   servers' keys. Every effect carries its holder's certificate. The sink
+//!   answers a stale effect with the certificate of the newest epoch it has
+//!   taken, which stops a holder that a newer epoch superseded.
+//!
+//! Voters sign their answers under [`MODEL`](crate::MODEL), and holders
+//! gather certificates from them, as in the runtime. A holder hands the
+//! hold over now and then to another client's lifetime, which holds the
+//! next epoch under the certificate it is sent.
+//!
+//! # Liars and forgers
+//!
+//! In some runs the last server lies ([`Params::liar`]): it signs a grant
+//! for whoever asks. In others a process outside the hold ([`FORGER`])
+//! sends the sink effects under epochs nobody granted, with signatures it
+//! cannot make ([`Params::forge`]). Two certificates for one epoch must
+//! then convict the liar and no other server; the sink must refuse the
+//! second holder of an epoch, convict the liar, and refuse every forged
+//! certificate; and once the sink convicts the liar, every client stops
+//! counting its answers.
 //!
 //! # Faults
 //!
@@ -65,10 +82,13 @@
 //!
 //! # Checks
 //!
-//! Each epoch is acquired by one client at most; a tenure's epoch is newer
-//! than that of every tenure acquired before its holder started the
-//! attempt; every effect is sent inside its sender's tenure; and the sink
-//! never takes a token older than one it took. How long tenures overlap in
+//! Unless a server lies, each epoch is acquired by one client at most, and
+//! a tenure's epoch is newer than that of every tenure acquired before its
+//! holder started the attempt. Every certificate acquired or handed over
+//! is valid for its epoch and holder; every effect is sent inside its
+//! sender's tenure; and the sink never takes a token older than one it
+//! took, takes one holder per epoch, and takes only epochs a holder
+//! acquired. How long tenures overlap in
 //! true time (a holder that has not yet learned of a newer epoch) is
 //! measured and reported, never checked: the sink's fence is what stops
 //! that holder's effects. The register's
@@ -92,8 +112,9 @@ use noxerve_replication::epoch::{
     EpochRequest, Recovery,
 };
 use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldEvent, HoldReply, HoldRequest, HoldVoter, Output, PeerMessage,
-    SinkFence, SinkRefusal, StopReason, Verdict, VoterDurable,
+    Certificate, Faults, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest,
+    HoldVoter, Holder, Instance, Output, PeerMessage, Proof, SignedReply, SinkFence, SinkRefusal,
+    StopReason, Verdict, VoteSeal, VoterDurable, VoterKey, VoterSet, next_token,
 };
 use noxerve_replication::register::{
     self, Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply,
@@ -101,7 +122,7 @@ use noxerve_replication::register::{
 };
 
 use crate::linearizable::{self, CasResult, EpochCall, Op, RegisterOp};
-use crate::{Mutant, answer};
+use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
 
 /// SplitMix64: small, fast and the same everywhere.
 #[derive(Clone, Debug)]
@@ -180,6 +201,10 @@ pub struct Params {
     pub pause: (u64, u64),
     /// After healing, some client must have the hold within this time.
     pub progress: u64,
+    /// The last server lies: it signs a grant for whoever asks.
+    pub liar: bool,
+    /// Mean time between forged effects at the sink; 0 for none.
+    pub forge_every: u64,
     /// Register stores that fail, per mille of the requests that change a
     /// replica.
     pub store_fails: u64,
@@ -216,6 +241,8 @@ impl Params {
         pause_every: 3_000_000,
         pause: (1_000, 1_500_000),
         progress: 5_000_000,
+        liar: false,
+        forge_every: 0,
         store_fails: 20,
         isolate: false,
         mutant: Mutant::None,
@@ -246,6 +273,16 @@ impl Params {
 /// The sink's id.
 pub const SINK: WorkerId = 0;
 
+/// The process outside the hold that forges certificates.
+pub const FORGER: WorkerId = 66;
+
+/// The sink: a fence that checks certificates, or under
+/// [`Mutant::PlainSink`] one that checks tokens alone.
+enum Sink {
+    Fence(Fence<(WorkerId, u64)>),
+    Plain(SinkFence<(WorkerId, u64)>),
+}
+
 /// The id of client `i`.
 fn client_id(i: usize) -> WorkerId {
     101 + i as WorkerId
@@ -254,16 +291,17 @@ fn client_id(i: usize) -> WorkerId {
 #[derive(Clone, Debug)]
 enum Msg {
     Hold(HoldRequest),
-    HoldReply(HoldReply),
+    HoldReply(SignedReply),
     Peer(PeerMessage),
     Register(Request<u64>),
     RegisterReply(Reply<u64>),
     Epoch(EpochRequest),
     EpochReply(EpochReply),
-    /// An effect of a holder: its token and the effect's id.
-    Effect(Stamp, (WorkerId, u64)),
-    /// The sink refused an effect: the newest token it has taken.
-    Fenced(Stamp),
+    /// An effect of a holder: its certificate and the effect's id.
+    Effect(Certificate, (WorkerId, u64)),
+    /// The sink refused an effect: the newest token it has taken, with its
+    /// certificate if the sink checks them.
+    Fenced(Stamp, Option<Certificate>),
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +332,8 @@ enum Ev {
     Unpartition,
     Pause,
     Heal,
+    /// The forger sends the sink an effect.
+    Forge,
 }
 
 struct Client {
@@ -370,6 +410,9 @@ struct Tenure {
     stopped: Option<u64>,
     /// Why it stopped; `None` if it crashed or the run ended.
     reason: Option<StopReason>,
+    /// The holder's state version was behind the newest written when it
+    /// acquired: a quorum that never heard of that write granted it.
+    stale: bool,
 }
 
 impl Tenure {
@@ -377,12 +420,13 @@ impl Tenure {
         self.stopped.unwrap_or(u64::MAX)
     }
 
-    /// The holder released the hold or handed it over.
+    /// The holder released the hold or handed it over, or stopped as it
+    /// must: behind the state, and told so by a voter that saw the write.
     fn planned(&self) -> bool {
         matches!(
             self.reason,
             Some(StopReason::Released | StopReason::HandingOver { .. })
-        )
+        ) || (self.stale && self.reason == Some(StopReason::Behind))
     }
 }
 
@@ -401,6 +445,13 @@ pub struct Report {
     pub overlap: (u64, u64),
     /// Effects the sink refused as older than the newest it took.
     pub fenced: u64,
+    /// Handovers that a quorum took, and those whose successor held the
+    /// epoch it was handed.
+    pub handovers: (u64, u64),
+    /// Times the sink convicted the liar.
+    pub convictions: u64,
+    /// Forged effects the sink refused.
+    pub forgeries: u64,
     /// Register operations completed, and in the history.
     pub ops: (usize, usize),
     /// Epoch counter operations completed, and in the history.
@@ -435,8 +486,17 @@ pub struct Bus {
     /// one direction only (from them to the others).
     partition: Option<(Vec<WorkerId>, bool)>,
     healed: Option<u64>,
-    sink: SinkFence<(WorkerId, u64)>,
+    sink: Sink,
     sink_newest: Option<Stamp>,
+    /// The holder whose effects the sink took, by epoch.
+    sink_took: BTreeMap<Stamp, WorkerId>,
+    /// The lying server, if any.
+    liar: Option<WorkerId>,
+    /// Keys the sink convicted: no client counts their answers.
+    evicted: Vec<VoterKey>,
+    /// Certificates acquired, and those handed over.
+    certificates: Vec<Certificate>,
+    handed: Vec<Certificate>,
     /// The newest epoch any client acquired.
     acquired: Option<Stamp>,
     tenures: Vec<Tenure>,
@@ -465,7 +525,13 @@ impl Bus {
     pub fn new(p: Params, seed: u64, log: bool) -> Self {
         let servers: Vec<WorkerId> = (1..=p.servers as WorkerId).collect();
         let hold = HoldConfig::new(servers.clone())
-            .map(|c| c.with_step(2).with_retry(4).with_resend(2).with_attempt(10))
+            .map(|c| {
+                c.with_scheme(MODEL)
+                    .with_step(2)
+                    .with_retry(4)
+                    .with_resend(2)
+                    .with_attempt(10)
+            })
             .and_then(|c| c.with_confirm(5, 40))
             .expect("valid hold rounds");
         let register = RegisterConfig::majority(servers.clone()).expect("servers");
@@ -483,8 +549,23 @@ impl Bus {
             version: 0,
             partition: None,
             healed: None,
-            sink: SinkFence::new(),
+            sink: {
+                let keys = VoterSet::new(
+                    Instance::default(),
+                    servers.iter().map(|&s| ModelKey(s).public()),
+                );
+                match p.mutant {
+                    Mutant::PlainSink => Sink::Plain(SinkFence::new()),
+                    Mutant::TrustingFence => Sink::Fence(Fence::with_scheme(keys, TRUSTING)),
+                    _ => Sink::Fence(Fence::with_scheme(keys, MODEL)),
+                }
+            },
             sink_newest: None,
+            sink_took: BTreeMap::new(),
+            liar: p.liar.then(|| *servers.last().expect("servers")),
+            evicted: Vec::new(),
+            certificates: Vec::new(),
+            handed: Vec::new(),
             acquired: None,
             tenures: Vec::new(),
             open: BTreeMap::new(),
@@ -545,6 +626,10 @@ impl Bus {
         if p.settle > 0 {
             bus.at(p.faults, Ev::Heal);
         }
+        if p.forge_every > 0 {
+            let t = bus.rng.range(0, 2 * p.forge_every);
+            bus.at(t, Ev::Forge);
+        }
         bus
     }
 
@@ -588,8 +673,13 @@ impl Bus {
         let node = self.nodes.get_mut(&id).unwrap();
         node.up = true;
         if Self::is_client(id) {
+            let mut candidate = HoldCandidate::new(id, boot, config, rank);
+            for &key in &self.evicted {
+                candidate.evict(key);
+            }
+            let node = self.nodes.get_mut(&id).unwrap();
             node.client = Some(Client {
-                candidate: HoldCandidate::new(id, boot, config, rank),
+                candidate,
                 attempting: false,
                 asked: 0,
                 floor: None,
@@ -782,25 +872,50 @@ impl Bus {
     fn event(&mut self, id: WorkerId, e: HoldEvent) {
         self.log(format_args!("{id} {e:?}"));
         match e {
-            HoldEvent::Acquired { token } => {
+            HoldEvent::Acquired { token, certificate } => {
                 if self.open.contains_key(&id) {
                     self.errors.push(format!("{id} acquired while holding"));
                 }
-                if let Some(t) = self.tenures.iter().find(|t| t.token == token) {
-                    self.errors.push(format!(
-                        "{id} acquired {token:?}, which {} acquired before",
-                        t.holder
-                    ));
+                self.certified(&certificate, token, id, "acquired");
+                if self.handed.contains(&certificate) {
+                    self.report.handovers.1 += 1;
                 }
+                if let Some(t) = self.tenures.iter().find(|t| t.token == token) {
+                    if self.liar.is_none() {
+                        self.errors.push(format!(
+                            "{id} acquired {token:?}, which {} acquired before",
+                            t.holder
+                        ));
+                    }
+                    // Two certificates for one epoch: the liar signed both,
+                    // and they prove it of nobody else.
+                    for other in &self.certificates {
+                        if other.token == token && other.holder != certificate.holder {
+                            let proofs = Proof::between(&Instance::default(), other, &certificate);
+                            if !self.convicts_liar(&proofs) {
+                                self.errors.push(format!(
+                                    "two certificates for {token:?} convict {proofs:?}, not the liar"
+                                ));
+                            }
+                        }
+                    }
+                }
+                self.certificates.push(certificate);
                 let now = self.now;
                 let (floor, asked) = self.client(id).map_or((None, now), |c| (c.floor, c.asked));
-                if let Some(floor) = floor.filter(|&f| token <= f) {
+                if let Some(floor) = floor.filter(|&f| token <= f)
+                    && self.liar.is_none()
+                {
                     self.errors.push(format!(
                         "{id} acquired {token:?}, not newer than {floor:?} acquired before its attempt"
                     ));
                 }
                 self.acquired = self.acquired.max(Some(token));
                 self.open.insert(id, self.tenures.len());
+                let newest = self.version;
+                let stale = self
+                    .client(id)
+                    .is_some_and(|c| c.candidate.version() < newest);
                 self.tenures.push(Tenure {
                     holder: id,
                     token,
@@ -808,6 +923,7 @@ impl Bus {
                     start: self.now,
                     stopped: None,
                     reason: None,
+                    stale,
                 });
             }
             HoldEvent::Confirmed { token } => {
@@ -823,8 +939,154 @@ impl Bus {
                     self.tenures[i].reason = Some(reason);
                 }
             }
-            HoldEvent::HandedOver { .. } | HoldEvent::Released { .. } => {}
+            HoldEvent::HandedOver {
+                token,
+                successor,
+                certificate,
+            } => {
+                self.report.handovers.0 += 1;
+                if certificate.holder != successor {
+                    self.errors.push(format!(
+                        "{id} handed {token:?} over to {successor:?} under {certificate:?}"
+                    ));
+                }
+                self.certified(
+                    &certificate,
+                    next_token(token),
+                    successor.worker,
+                    "handed over",
+                );
+                self.handed.push(certificate);
+            }
+            HoldEvent::NotHandedOver { .. } | HoldEvent::Released { .. } => {}
         }
+    }
+
+    /// Checks that `certificate` shows epoch `token` granted to `who`.
+    fn certified(&mut self, certificate: &Certificate, token: Stamp, who: WorkerId, what: &str) {
+        let voters = self.servers();
+        let valid =
+            certificate.verify_by_worker(&Instance::default(), &voters, Faults::Crash, MODEL);
+        if certificate.token != token || certificate.holder.worker != who || valid.is_err() {
+            self.errors.push(format!(
+                "{who} {what} {token:?} under {certificate:?}: {valid:?}"
+            ));
+        }
+    }
+
+    /// Whether `proofs` convict the liar, and only the liar.
+    fn convicts_liar(&self, proofs: &[Proof]) -> bool {
+        !proofs.is_empty()
+            && proofs.iter().all(|p| {
+                p.verify(MODEL) && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
+            })
+    }
+
+    /// The sink takes effect `id` of `from` under `certificate`, or refuses
+    /// it.
+    fn sink(&mut self, from: WorkerId, certificate: Certificate, id: (WorkerId, u64)) {
+        let token = certificate.token;
+        let result = match &mut self.sink {
+            Sink::Fence(f) => f.accept(token, &certificate, id),
+            Sink::Plain(f) => f.accept(token, id).map_err(|r| match r {
+                SinkRefusal::Stale { newest } => FenceRefusal::Stale { newest },
+                SinkRefusal::Duplicate => FenceRefusal::Duplicate,
+            }),
+        };
+        self.log(format_args!("sink {token:?} {id:?} {result:?}"));
+        match result {
+            Ok(()) => {
+                if self.sink_newest.is_some_and(|n| token < n) {
+                    self.errors
+                        .push(format!("the sink took {token:?} after a newer token"));
+                }
+                self.sink_newest = self.sink_newest.max(Some(token));
+                let first = *self.sink_took.entry(token).or_insert(from);
+                if first != from {
+                    self.errors.push(format!(
+                        "the sink took effects of {first} and {from} under {token:?}"
+                    ));
+                }
+                if !self
+                    .certificates
+                    .iter()
+                    .any(|c| c.token == token && c.holder == certificate.holder)
+                {
+                    self.errors.push(format!(
+                        "the sink took {token:?} from {from}, which no holder acquired"
+                    ));
+                }
+            }
+            Err(FenceRefusal::Stale { newest }) => {
+                self.report.fenced += 1;
+                let proof = match &self.sink {
+                    Sink::Fence(f) => f.certificate().cloned(),
+                    Sink::Plain(_) => None,
+                };
+                self.send(SINK, from, Msg::Fenced(newest, proof));
+            }
+            Err(FenceRefusal::Duplicate) => {}
+            Err(FenceRefusal::Uncertified(e)) => {
+                if from == FORGER {
+                    self.report.forgeries += 1;
+                } else {
+                    self.errors.push(format!(
+                        "the sink refused {from}'s certificate for {token:?}: {e}"
+                    ));
+                }
+            }
+            Err(FenceRefusal::Equivocation(proofs)) => {
+                if !self.convicts_liar(&proofs) {
+                    self.errors
+                        .push(format!("the sink convicted {proofs:?}, not the liar"));
+                    return;
+                }
+                self.report.convictions += 1;
+                // The liar is evicted: no client counts its answers again.
+                for p in proofs {
+                    let key = p.liar();
+                    if self.evicted.contains(&key) {
+                        continue;
+                    }
+                    self.log(format_args!("evict {}", MODEL.owner(&key)));
+                    self.evicted.push(key);
+                    for id in self.members() {
+                        if let Some(c) = self.client(id) {
+                            c.candidate.evict(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The forger sends the sink an effect under the epoch after the newest
+    /// acquired, for itself, with signatures it cannot make.
+    fn forge(&mut self) {
+        if self.healed.is_some() {
+            return;
+        }
+        let t = self.now + self.rng.range(1, 2 * self.p.forge_every);
+        self.at(t, Ev::Forge);
+        let certificate = Certificate {
+            token: next_token(self.acquired.unwrap_or_default()),
+            holder: Holder {
+                worker: FORGER,
+                incarnation: 1,
+            },
+            votes: self
+                .servers()
+                .into_iter()
+                .map(|s| VoteSeal {
+                    key: ModelKey(s).public(),
+                    trust: 0,
+                    signature: [7; 64],
+                })
+                .collect(),
+        };
+        self.seq += 1;
+        let id = (FORGER, self.seq);
+        self.send(FORGER, SINK, Msg::Effect(certificate, id));
     }
 
     fn handle(&mut self, ev: Ev) {
@@ -1016,6 +1278,7 @@ impl Bus {
                 self.at(t, Ev::Pause);
             }
             Ev::Heal => self.heal(),
+            Ev::Forge => self.forge(),
         }
     }
 
@@ -1148,23 +1411,8 @@ impl Bus {
     }
 
     fn deliver(&mut self, from: WorkerId, to: WorkerId, msg: Msg) {
-        if let Msg::Effect(token, id) = msg {
-            let result = self.sink.accept(token, id);
-            self.log(format_args!("sink {token:?} {id:?} {result:?}"));
-            match result {
-                Ok(()) => {
-                    if self.sink_newest.is_some_and(|n| token < n) {
-                        self.errors
-                            .push(format!("the sink took {token:?} after a newer token"));
-                    }
-                    self.sink_newest = self.sink_newest.max(Some(token));
-                }
-                Err(SinkRefusal::Stale { newest }) => {
-                    self.report.fenced += 1;
-                    self.send(SINK, from, Msg::Fenced(newest));
-                }
-                Err(SinkRefusal::Duplicate) => {}
-            }
+        if let Msg::Effect(certificate, id) = msg {
+            self.sink(from, certificate, id);
             return;
         }
         let mutant = self.p.mutant;
@@ -1183,10 +1431,15 @@ impl Bus {
                 if let Some(boot) = lifetime {
                     voter.lifetime(from, boot);
                 }
-                let reply = answer(mutant, voter, from, &r);
+                let reply = if self.liar == Some(to) {
+                    lie(from, lifetime.unwrap_or_default(), &r)
+                } else {
+                    answer(mutant, voter, from, &r)
+                };
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
-                self.send(to, from, Msg::HoldReply(reply));
+                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                self.send(to, from, Msg::HoldReply(signed));
             }
             Msg::Register(r) => {
                 if let Request::Store { tag, value, .. } = &r {
@@ -1220,9 +1473,12 @@ impl Bus {
                 self.outputs(to, out);
                 self.wake_client(to);
             }
-            Msg::Fenced(newest) => {
+            Msg::Fenced(newest, certificate) => {
                 let Some(c) = self.client(to) else { return };
-                let out = c.candidate.observe(newest);
+                let out = match certificate {
+                    Some(certificate) => c.candidate.observe_certified(&certificate),
+                    None => c.candidate.observe(newest),
+                };
                 self.outputs(to, out);
                 self.wake_client(to);
             }
@@ -1459,6 +1715,10 @@ impl Bus {
         let healed = self.healed.is_some();
         let (version, chance) = (self.version, self.rng.next_u64() % 10_000);
         let pick = client_id((self.rng.next_u64() % self.p.clients as u64) as usize);
+        let successor = Holder {
+            worker: pick,
+            incarnation: self.nodes[&pick].boot,
+        };
         let think = self.rng.range(20_000, 80_000);
         let kind = self.rrng.next_u64() % 3;
         let index = self.history.len() as u64;
@@ -1466,15 +1726,16 @@ impl Bus {
         let mut out = Vec::new();
         let mut effect = None;
         if let Some(token) = c.candidate.holding()
+            && let Some(certificate) = c.candidate.certificate().cloned()
             && real >= c.next_act
         {
             c.next_act = real + think;
             if !healed && chance < 20 && pick != id {
-                out.extend(c.candidate.hand_over(pick));
+                out.extend(c.candidate.hand_over(successor));
             } else if !healed && chance < 30 {
                 out.extend(c.candidate.release());
             } else {
-                effect = Some(token);
+                effect = Some((token, certificate));
                 if chance < 500 {
                     c.candidate.set_version(version + 1);
                 }
@@ -1535,11 +1796,11 @@ impl Bus {
         for (to, req) in requests {
             self.send(id, to, Msg::Register(req));
         }
-        if let Some(token) = effect {
+        if let Some((token, certificate)) = effect {
             // Effect ids unique across restarts.
             let eid = (id, self.seq);
             self.acts.push((real, id, token));
-            self.send(id, SINK, Msg::Effect(token, eid));
+            self.send(id, SINK, Msg::Effect(certificate, eid));
         }
         self.outputs(id, out);
         self.wake_client(id);

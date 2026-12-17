@@ -16,7 +16,7 @@ import asyncio
 import os
 
 from .client import Client, Holder, Hold, HoldEvent, Watch
-from .fence import Token
+from .fence import Certificate, Token, VoterSet
 
 
 class AsyncHold:
@@ -28,6 +28,10 @@ class AsyncHold:
     @property
     def token(self) -> Token | None:
         return self.hold.token
+
+    @property
+    def certificate(self) -> Certificate:
+        return self.hold.certificate
 
     async def held(self, refresh: bool = True) -> bool:
         return await asyncio.to_thread(self.hold.held, refresh)
@@ -102,6 +106,9 @@ class AsyncClient:
 
     async def holder(self, name: str) -> Holder | None:
         return await asyncio.to_thread(self.client.holder, name)
+
+    async def voters(self, name: str) -> VoterSet:
+        return await asyncio.to_thread(self.client.voters, name)
 
     async def watch(self, name: str) -> AsyncWatch:
         return AsyncWatch(await asyncio.to_thread(self.client.watch, name))

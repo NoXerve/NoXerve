@@ -36,8 +36,8 @@
 //!
 //! The state machines are those of `noxerve-replication`'s
 //! [`hold`](noxerve_replication::hold) module: a voter on every worker, a
-//! candidate on every worker that contends, and a [`SinkFence`] wherever a
-//! holder's effects land. This module carries their messages as
+//! candidate on every worker that contends, and a [`Fence`] (or a
+//! [`SinkFence`]) wherever a holder's effects land. This module carries their messages as
 //! [`Frame::Hold`](crate::wire::Frame::Hold) frames, runs the candidate's
 //! rounds at the pace [`HoldOptions::pace`] sets, feeds the voter
 //! membership's verdicts, and stores each voter's durable state.
@@ -81,6 +81,47 @@
 //! in the worker's handshake, and which have ended from membership: a
 //! worker declared dead or gone. A suspicion alone ends nothing.
 //!
+//! # Signed answers and certificates
+//!
+//! Every voter signs its answers with its peer key (protocol.md, section
+//! 7.5). A candidate counts an answer only if it verifies under the key of
+//! the link it came on. The votes of a quorum for one grant form the
+//! grant's [`Certificate`]: [`Hold::certificate`] gives it, and the holder
+//! announces it to the other members, which take an announcement only with
+//! a valid one. A sink outside the group checks it with a [`Fence`],
+//! against the voters' keys [`Hold::voter_set`] gives, so that no process
+//! can fence out the holder with an epoch nobody granted. A sink that
+//! cannot check certificates uses a [`SinkFence`], which takes any token it
+//! is shown.
+//!
+//! # Evidence
+//!
+//! A voter that keeps its rules never votes for two holders in one epoch.
+//! Two certificates for one epoch with different holders therefore prove
+//! that the voters in both lied. A worker that finds such a pair, among
+//! the certificates it is announced or handed, keeps the [`Proof`] in
+//! `evidence/` of its data directory, sends it to the hold's members, and
+//! stops counting the liar's answers ([`HoldEvent::Evicted`]). A worker
+//! that starts with stored evidence counts none of the liars' answers.
+//!
+//! # Scope
+//!
+//! A hold at [`Scope::Group`] has one instance for the whole group. At
+//! [`Scope::Machine`] it has one instance per node: its voters and
+//! candidates are the group's workers on the worker's node (`node` in the
+//! membership metadata, from [`WorkerBuilder::node`]), and a worker whose
+//! node is not named is a machine of its own. Only a machine hold can be
+//! lent to local clients ([`crate::lend`]).
+//!
+//! # Contended and assigned holds
+//!
+//! A [contended](Assign::Contend) hold is held by the workers that ask for
+//! it. The runtime library keeps an [assigned](Assign::Runtime) hold on the
+//! first live candidate of the succession order: every worker contends
+//! from its start, a holder hands the hold to an earlier candidate that is
+//! back, and a holder that leaves hands it to the next candidate, with no
+//! gap and no overlap.
+//!
 //! # Durable state
 //!
 //! With a data directory ([`WorkerBuilder::data_dir`]), each voter stores
@@ -99,11 +140,14 @@
 //! [`WorkerBuilder::hold`]: crate::WorkerBuilder::hold
 //! [`WorkerBuilder::hold_with`]: crate::WorkerBuilder::hold_with
 //! [`WorkerBuilder::data_dir`]: crate::WorkerBuilder::data_dir
+//! [`WorkerBuilder::node`]: crate::WorkerBuilder::node
 //! [`Worker::hold`]: crate::Worker::hold
+
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 mod desk;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,27 +156,60 @@ use std::time::Duration;
 
 use noxerve_membership::Event as MemberEvent;
 use noxerve_membership::Status;
-use noxerve_placement::WorkerId;
+use noxerve_net::{PeerId, PeerKey};
+use noxerve_placement::{View, WorkerId};
 use noxerve_replication::Incarnation;
-use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Output,
-    PeerMessage, RoundId, StopReason, Verdict, succession,
+pub use noxerve_replication::hold::{
+    Certificate, CertificateError, Fence, FenceRefusal, Proof, Refusal, SinkFence, SinkRefusal,
+    VoterSet,
 };
-pub use noxerve_replication::hold::{Refusal, SinkFence, SinkRefusal};
+use noxerve_replication::hold::{
+    HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Holder, Instance,
+    Output, PeerMessage, RoundId, Scheme, Signature, SignedReply, SignedVote, Signer, StopReason,
+    Verdict, VoteSeal, VoterKey, succession, worker_of_key,
+};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
 use crate::mesh::{Link, Mesh};
-use crate::wire::{self, HoldFrame, HoldMessage, HoldPeer, HoldRefusal, HoldRound, HoldToken};
+use crate::wire::{
+    self, HoldCertificate, HoldFrame, HoldHolder, HoldMessage, HoldPeer, HoldProof, HoldRefusal,
+    HoldRound, HoldSeal, HoldToken, HoldVote,
+};
 use crate::worker::WorkerError;
 
 /// The epoch of a grant of a hold, as a stamp `(epoch, 0)`: a new one for
-/// every grant. Send it with every effect of the holder, so that a
-/// [`SinkFence`] can refuse the effects of a former holder.
+/// every grant. Send it with every effect of the holder, with the grant's
+/// [`Certificate`] ([`Hold::certificate`]), so that a [`Fence`] can refuse
+/// the effects of a former holder and every epoch nobody granted.
 pub type Token = noxerve_replication::Stamp;
 
+/// Which workers a hold's instance spans, around this worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Scope {
+    /// The whole group: one instance.
+    #[default]
+    Group,
+    /// The group's workers on this worker's node: one instance per node.
+    Machine,
+}
+
+/// Who decides which worker has a hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Assign {
+    /// The workers that ask for it, with [`Hold::acquire`].
+    #[default]
+    Contend,
+    /// The runtime library: it keeps the hold on the first live candidate
+    /// of the succession order.
+    Runtime,
+}
+
 /// How this worker runs a hold. All counts are of this worker's own
-/// rounds, so the options may differ from worker to worker.
+/// rounds, so the options may differ from worker to worker; the scope and
+/// the assignment must be the same on every worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldOptions {
     pace: Duration,
@@ -140,6 +217,8 @@ pub struct HoldOptions {
     confirm_every: u32,
     stop_after: u32,
     voters: Option<usize>,
+    scope: Scope,
+    assign: Assign,
 }
 
 impl Default for HoldOptions {
@@ -150,6 +229,8 @@ impl Default for HoldOptions {
             confirm_every: 5,
             stop_after: 20,
             voters: None,
+            scope: Scope::Group,
+            assign: Assign::Contend,
         }
     }
 }
@@ -203,19 +284,43 @@ impl HoldOptions {
         self
     }
 
+    /// Which workers the hold spans: the whole group, by default, or the
+    /// workers on this worker's node.
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Who decides which worker has the hold: the workers that contend,
+    /// by default, or the runtime library.
+    pub fn assign(mut self, assign: Assign) -> Self {
+        self.assign = assign;
+        self
+    }
+
+    /// The hold's scope.
+    pub fn scope_of(&self) -> Scope {
+        self.scope
+    }
+
+    /// Who decides which worker has the hold.
+    pub fn assign_of(&self) -> Assign {
+        self.assign
+    }
+
     pub(crate) fn stop_rounds(&self) -> u64 {
         u64::from(self.stop_after)
     }
 
-    fn config(&self, voters: Vec<WorkerId>) -> Result<HoldConfig, String> {
+    fn config(&self, voters: Vec<WorkerId>, instance: Instance) -> Result<HoldConfig, String> {
         HoldConfig::new(voters)
-            .map(|c| c.with_step(u64::from(self.step)))
+            .map(|c| c.with_instance(instance).with_step(u64::from(self.step)))
             .and_then(|c| c.with_confirm(u64::from(self.confirm_every), u64::from(self.stop_after)))
             .map_err(|e| e.to_string())
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
-        self.config(vec![0])?;
+        self.config(vec![0], Instance::default())?;
         if self.pace.is_zero() {
             return Err("a hold needs a pace above zero".into());
         }
@@ -270,8 +375,12 @@ pub enum HoldEvent {
     Confirmed(Token),
     /// This worker no longer has the hold it held under the token.
     Lost(Token, LostReason),
-    /// Another worker said it has the hold under the token.
+    /// Another worker said it has the hold under the token, with a valid
+    /// certificate.
     Holder(WorkerId, Token),
+    /// A voter signed grants of one epoch to two holders: its answers no
+    /// longer count, and the proof is kept.
+    Evicted(WorkerId),
 }
 
 /// Why a hold operation failed.
@@ -286,6 +395,13 @@ pub enum HoldError {
     /// This worker does not have the hold.
     #[error("this worker does not have the hold")]
     NotHeld,
+    /// The successor's lifetime is not known: no link to it has opened.
+    #[error("the successor is not known")]
+    UnknownSuccessor,
+    /// The runtime library assigns the hold: it is not released or handed
+    /// over by hand.
+    #[error("the runtime library assigns this hold")]
+    Assigned,
     /// The worker stopped.
     #[error("the worker stopped")]
     Stopped,
@@ -444,15 +560,43 @@ impl Hold {
         }
     }
 
-    /// Takes in a token learned elsewhere, such as the newest token a sink
-    /// names when it refuses an effect: if it is newer than this worker's,
-    /// this worker stops having the hold ([`LostReason::Superseded`]).
+    /// The certificate of the token under which this worker has the hold:
+    /// the signed votes of the quorum that granted it. Send it with every
+    /// effect to a sink that checks certificates.
+    pub fn certificate(&self) -> Option<Certificate> {
+        self.rt.certificate()
+    }
+
+    /// What a sink pins to check this hold's certificates with a
+    /// [`Fence`]: the instance and the voters' keys, once this worker knows
+    /// every voter's key from its signed answers.
+    pub fn voter_set(&self) -> Option<VoterSet> {
+        let st = self.rt.lock();
+        self.rt.voter_set(&self.mesh, &st)
+    }
+
+    /// Takes in a token learned from a sink that cannot check certificates,
+    /// such as the newest token it names when it refuses an effect: if it
+    /// is newer than this worker's, this worker stops having the hold
+    /// ([`LostReason::Superseded`]).
     pub fn observe(&self, token: Token) {
         let mut st = self.rt.lock();
         if let Some(c) = st.candidate.as_mut() {
             let out = c.observe(token);
             self.rt.run(&self.mesh, &mut st, out);
         }
+    }
+
+    /// Takes in a certified token learned elsewhere, such as the newest
+    /// certificate a [`Fence`] names when it refuses an effect. A
+    /// certificate that does not show a quorum of the hold's voters changes
+    /// nothing; one for a newer epoch stops this worker having the hold
+    /// ([`LostReason::Superseded`]), and one for this worker's own epoch
+    /// with another holder convicts the voters that signed both.
+    pub fn observe_certified(&self, certificate: &Certificate) {
+        let mut st = self.rt.lock();
+        self.rt
+            .take_certificate(&self.mesh, &mut st, certificate.clone());
     }
 
     /// The holder this worker knows of: itself, or the worker that last
@@ -478,27 +622,50 @@ impl Hold {
 
     /// Stops contending, and if this worker has the hold, stops acting
     /// under it and releases it, so that another contender can be granted
-    /// it at once. Returns once a majority of the voters took the release;
-    /// [`HoldError::NoMajority`] if none did within the round, in which
-    /// case this worker releases it again whenever a contender reports a
-    /// voter that still names it; [`HoldError::NotHeld`] if this worker
-    /// did not hold it.
+    /// it at once. Returns once a majority of the voters took the release,
+    /// however long that takes: the release is asked again of the voters
+    /// that have not taken it. Fails with [`HoldError::NotHeld`] if this
+    /// worker did not hold it, [`HoldError::NoMajority`] if it was handed
+    /// the hold again before the release completed, or if membership
+    /// declared so many voters dead or departed that no majority can take
+    /// it, and
+    /// [`HoldError::Assigned`] for an assigned hold.
     pub async fn release(&self) -> Result<(), HoldError> {
         self.give_up(None).await
     }
 
-    /// Stops acting under the hold and hands it over to worker `to`: the
-    /// voters reserve it for `to`, which then takes it at once under the
-    /// next epoch. This worker stops contending; `to` contends from then
-    /// on, as if it had called [`acquire`](Self::acquire). Fails with
-    /// [`HoldError::NoMajority`] if no majority of the voters reserved it
-    /// within the round.
+    /// Stops acting under the hold and hands it over to worker `to`, in its
+    /// current lifetime: each voter that takes the handover grants the next
+    /// epoch to `to`, and with the votes of a majority this worker sends
+    /// `to` the certificate, under which it has the hold at once. There is
+    /// no gap and no overlap. This worker stops contending; `to` contends
+    /// from then on, as if it had called [`acquire`](Self::acquire).
+    ///
+    /// Fails with [`HoldError::UnknownSuccessor`] if no link to `to` has
+    /// told this worker its lifetime, and with [`HoldError::NoMajority`] if
+    /// no majority of the voters took the handover within the round; the
+    /// hold is then released, and `to` is told to ask for it.
     pub async fn handover(&self, to: WorkerId) -> Result<(), HoldError> {
-        self.give_up(Some(to)).await
+        let successor = {
+            let st = self.rt.lock();
+            let incarnation = st
+                .lifetimes
+                .get(&to)
+                .copied()
+                .ok_or(HoldError::UnknownSuccessor)?;
+            Holder {
+                worker: to,
+                incarnation,
+            }
+        };
+        self.give_up(Some(successor)).await
     }
 
-    async fn give_up(&self, to: Option<WorkerId>) -> Result<(), HoldError> {
-        let let_go = {
+    async fn give_up(&self, to: Option<Holder>) -> Result<(), HoldError> {
+        if self.rt.options.assign == Assign::Runtime {
+            return Err(HoldError::Assigned);
+        }
+        let (let_go, handed, not_handed) = {
             let mut st = self.rt.lock();
             st.contend = false;
             if HoldRt::holding(&st).is_none() {
@@ -515,9 +682,9 @@ impl Hold {
                 Some(to) => c.hand_over(to),
                 None => c.release(),
             };
-            let let_go = st.let_go;
+            let counts = (st.let_go, st.handed, st.not_handed);
             self.rt.run(&self.mesh, &mut st, out);
-            let_go
+            counts
         };
         self.rt.wake.notify_one();
         loop {
@@ -526,7 +693,14 @@ impl Hold {
             changed.as_mut().enable();
             {
                 let st = self.rt.lock();
-                if st.let_go > let_go {
+                if to.is_some() {
+                    if st.handed > handed {
+                        return Ok(());
+                    }
+                    if st.not_handed > not_handed {
+                        return Err(HoldError::NoMajority);
+                    }
+                } else if st.let_go > let_go {
                     return Ok(());
                 }
                 if st.stopped {
@@ -549,6 +723,38 @@ impl Hold {
 /// join answer listed, before it may pin a voter set anyway.
 const SETTLE_ROUNDS: u64 = 150;
 
+/// Rounds between two asks for the voters' keys this worker does not know.
+const PROBE_ROUNDS: u64 = 10;
+
+/// Epochs whose certificates a worker keeps, to find two for one epoch.
+const KNOWN_EPOCHS: usize = 16;
+
+/// Signs a voter's answers with the worker's peer key.
+struct PeerSigner<'a>(&'a PeerKey);
+
+impl Signer for PeerSigner<'_> {
+    fn key(&self) -> VoterKey {
+        self.0.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Signature {
+        self.0.sign(message)
+    }
+}
+
+/// A proof against a voter, as a worker keeps it in its data directory.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Evidence {
+    /// The hold it was found in.
+    hold: String,
+    /// The instance both votes are about.
+    #[serde(with = "wire::plain_bytes")]
+    instance: Vec<u8>,
+    /// The two votes.
+    proof: HoldProof,
+}
+
 /// One declared hold on one worker: its voter, its candidate and its
 /// rounds.
 pub(crate) struct HoldRt {
@@ -559,6 +765,9 @@ pub(crate) struct HoldRt {
     me: WorkerId,
     /// This start's incarnation: names the candidate's rounds.
     incarnation: Incarnation,
+    /// Where proofs against voters are kept, if the worker has a data
+    /// directory.
+    evidence: Option<std::path::PathBuf>,
     /// The voter.
     desk: Desk,
     /// The members the join answer listed: the voter set is not chosen
@@ -587,6 +796,9 @@ struct RtState {
     acquiring: usize,
     trying: usize,
     keep: bool,
+    /// The worker lends the hold to a client now: it keeps it until the
+    /// lending ends, and hands it to no better-ranked candidate meanwhile.
+    lent: bool,
     /// A `try_acquire` waits for its attempt to start.
     kick: bool,
     stopped: bool,
@@ -603,6 +815,17 @@ struct RtState {
     confirmed: u64,
     held: Option<Token>,
     conflict: bool,
+    /// Handovers a majority took, and those it did not.
+    handed: u64,
+    not_handed: u64,
+    /// The lifetimes of other workers, as their handshakes said.
+    lifetimes: BTreeMap<WorkerId, Incarnation>,
+    /// Certificates seen for recent epochs, to find two for one epoch.
+    known: BTreeMap<Token, Vec<Certificate>>,
+    /// Keys that a proof shows lied: their answers do not count.
+    evicted: BTreeSet<VoterKey>,
+    /// Rounds until the next ask for voters' keys.
+    probe_in: u64,
 }
 
 impl RtState {
@@ -627,8 +850,14 @@ impl Drop for Busy<'_> {
         } else {
             st.acquiring -= 1;
         }
-        if HoldRt::holding(&st).is_none() && st.busy() == 0 && !st.keep {
+        if HoldRt::holding(&st).is_none()
+            && st.busy() == 0
+            && !st.keep
+            && self.rt.options.assign == Assign::Contend
+        {
             st.contend = false;
+            // Between rounds, it releases an epoch it kept for a handover.
+            self.rt.wake.notify_one();
         }
         if st.trying == 0 {
             st.keep = false;
@@ -639,7 +868,7 @@ impl Drop for Busy<'_> {
 
 /// What a voter answers.
 enum Answer {
-    Reply(HoldReply),
+    Reply(SignedReply),
     Voters(Vec<WorkerId>),
 }
 
@@ -686,6 +915,12 @@ impl HoldRt {
         };
         let pinned = stored.as_ref().and_then(|(_, p)| p.clone());
         let store = file.map(|f| Arc::new(FileStore(f)) as Arc<dyn VoterStore>);
+        let evidence = data_dir.map(|d| d.join("evidence"));
+        let evicted = match &evidence {
+            Some(dir) => load_evidence(dir)?,
+            None => BTreeSet::new(),
+        };
+        let contend = options.assign == Assign::Runtime;
         let (events, _) = broadcast::channel(256);
         Ok(Arc::new_cyclic(|this| Self {
             this: this.clone(),
@@ -693,16 +928,18 @@ impl HoldRt {
             options,
             me,
             incarnation,
+            evidence,
             desk: Desk::new(me, store, stored),
             admitted,
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
                 candidate: None,
                 cand_voters: Vec::new(),
-                contend: false,
+                contend,
                 acquiring: 0,
                 trying: 0,
                 keep: false,
+                lent: false,
                 kick: false,
                 stopped: false,
                 holder: None,
@@ -714,6 +951,12 @@ impl HoldRt {
                 confirmed: 0,
                 held: None,
                 conflict: false,
+                handed: 0,
+                not_handed: 0,
+                lifetimes: BTreeMap::new(),
+                known: BTreeMap::new(),
+                evicted,
+                probe_in: 0,
             }),
             advert: Mutex::new(pinned),
             rounds: AtomicU64::new(0),
@@ -728,9 +971,21 @@ impl HoldRt {
         self.state.lock().expect("hold lock")
     }
 
+    /// Whether the worker lends the hold to a client now.
+    pub(crate) fn set_lent(&self, lent: bool) {
+        self.lock().lent = lent;
+    }
+
     /// The hold's name.
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The certificate of the token this worker holds, if it has the hold.
+    pub(crate) fn certificate(&self) -> Option<Certificate> {
+        let st = self.lock();
+        Self::holding(&st)?;
+        st.candidate.as_ref()?.certificate().cloned()
     }
 
     /// This worker's id.
@@ -815,6 +1070,105 @@ impl HoldRt {
     /// its handshake said.
     pub(crate) fn lifetime(&self, member: WorkerId, incarnation: Incarnation) {
         self.desk.lifetime(member, incarnation);
+        self.lock().lifetimes.insert(member, incarnation);
+    }
+
+    /// The instance this worker's hold is, at its scope: the bytes every
+    /// vote signs.
+    pub(crate) fn instance(&self, mesh: &Mesh) -> Instance {
+        let scope = match self.options.scope {
+            Scope::Group => "group".to_string(),
+            Scope::Machine => match mesh.announced(wire::META_NODE) {
+                Some(node) => format!("machine/{node}"),
+                None => format!("machine/worker:{}", self.me),
+            },
+        };
+        Instance::new(mesh.service(), &self.name, &scope, None)
+    }
+
+    /// The view's workers in this hold's scope: all of them, or those on
+    /// this worker's node.
+    fn scoped(&self, mesh: &Mesh) -> View {
+        let view = mesh.view();
+        match self.options.scope {
+            Scope::Group => view,
+            Scope::Machine => {
+                let mine = mesh.announced(wire::META_NODE);
+                let nodes = mesh.peer_meta_of(wire::META_NODE);
+                let members = view
+                    .members()
+                    .iter()
+                    .copied()
+                    .chain([self.me])
+                    .filter(|w| *w == self.me || (mine.is_some() && nodes.get(w) == mine.as_ref()))
+                    .collect::<BTreeSet<_>>();
+                View::new(view.epoch(), members)
+            }
+        }
+    }
+
+    /// The voters' keys, with the instance, once every voter's is known.
+    fn voter_set(&self, mesh: &Mesh, st: &RtState) -> Option<VoterSet> {
+        let c = st.candidate.as_ref()?;
+        let known = c.voter_keys();
+        let keys: Option<Vec<VoterKey>> = c
+            .config()
+            .voters()
+            .iter()
+            .map(|v| known.get(v).copied())
+            .collect();
+        Some(VoterSet::new(self.instance(mesh), keys?))
+    }
+
+    /// Hands the hold on before the worker leaves: an assigned hold to the
+    /// next candidate, any other released. Returns once a handover round
+    /// ends; a release is not waited for, as the worker's departure ends
+    /// its lifetime at every voter, and with it the voter's grant.
+    pub(crate) async fn hand_off(&self, mesh: &Arc<Mesh>) {
+        {
+            let mut st = self.lock();
+            if Self::holding(&st).is_none() {
+                return;
+            }
+            st.contend = false;
+            let successor = match self.options.assign {
+                Assign::Runtime => self.successor(mesh, &st),
+                Assign::Contend => None,
+            };
+            let c = st.candidate.as_mut().expect("a holder has a candidate");
+            let out = match successor {
+                Some(s) => c.hand_over(s),
+                None => c.release(),
+            };
+            self.run(mesh, &mut st, out);
+        }
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let st = self.lock();
+                if st.stopped || st.candidate.as_ref().is_none_or(|c| !c.is_handing_over()) {
+                    return;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// The next candidate after this worker in the succession order whose
+    /// lifetime this worker knows.
+    fn successor(&self, mesh: &Mesh, st: &RtState) -> Option<Holder> {
+        let view = self.scoped(mesh);
+        succession(mesh.salt(), &view, self.name.as_bytes())
+            .into_iter()
+            .filter(|&w| w != self.me)
+            .find_map(|w| {
+                Some(Holder {
+                    worker: w,
+                    incarnation: *st.lifetimes.get(&w)?,
+                })
+            })
     }
 
     /// Runs this worker's rounds until it stops.
@@ -844,14 +1198,23 @@ impl HoldRt {
         if !st.stopped {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
+            self.gone(mesh, &mut st);
             let active = st.contend || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
             match st.candidate.as_mut() {
                 Some(c) if active => {
                     let out = c.tick();
                     self.run(mesh, &mut st, out);
                 }
-                _ => self.after(&mut st),
+                // A member that no longer contends releases the epoch it
+                // kept after a failed attempt.
+                Some(c) => {
+                    let out = c.release_kept();
+                    self.run(mesh, &mut st, out);
+                    self.after(&mut st);
+                }
+                None => self.after(&mut st),
             }
+            self.probe(mesh, &mut st);
         }
         drop(st);
         self.ticked.notify_waiters();
@@ -865,7 +1228,43 @@ impl HoldRt {
         }
         self.refresh(mesh, &mut st);
         self.kick(mesh, &mut st);
+        if !st.contend
+            && let Some(c) = st.candidate.as_mut()
+        {
+            let out = c.release_kept();
+            self.run(mesh, &mut st, out);
+        }
         self.after(&mut st);
+    }
+
+    /// Tells a release under way which voters membership declared dead or
+    /// departed: one that those left can no longer finish ends.
+    fn gone(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        let releasing = st
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.is_releasing() && !c.is_handing_over());
+        let Some(voters) = st.voters.as_ref().filter(|_| releasing) else {
+            return;
+        };
+        let gone: BTreeSet<WorkerId> = voters
+            .iter()
+            .copied()
+            .filter(|&w| {
+                w != self.me
+                    && matches!(
+                        mesh.with_membership(|ms| ms.status(w)).flatten(),
+                        Some(Status::Dead | Status::Left)
+                    )
+            })
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        if let Some(c) = st.candidate.as_mut() {
+            let out = c.voters_gone(&gone);
+            self.run(mesh, st, out);
+        }
     }
 
     /// Starts the attempt a `try_acquire` waits for, once there is a
@@ -881,6 +1280,8 @@ impl HoldRt {
                 self.me,
                 PeerMessage::TakeOver {
                     token: Token::default(),
+                    certificate: None,
+                    version: 0,
                 },
             ),
             _ => return,
@@ -895,8 +1296,8 @@ impl HoldRt {
         if st.voters.is_none() {
             st.voters = self.advertised(mesh);
         }
-        let view = mesh.view();
-        if st.voters.is_none() && st.contend && self.settled(&view) {
+        let view = self.scoped(mesh);
+        if st.voters.is_none() && st.contend && self.settled(mesh) {
             let order = succession(mesh.salt(), &view, self.name.as_bytes());
             let n = order.len();
             let k = match self.options.voters {
@@ -924,33 +1325,42 @@ impl HoldRt {
             .as_ref()
             .is_some_and(|c| c.is_idle() && (c.rank() != rank || st.cand_voters != voters));
         if st.candidate.is_none() || stale {
-            let Ok(config) = self.options.config(voters.clone()) else {
+            let Ok(config) = self.options.config(voters.clone(), self.instance(mesh)) else {
                 return;
             };
             let mut candidate = HoldCandidate::new(self.me, self.incarnation, config, rank);
             if let Some(earlier) = &st.candidate {
                 candidate.continue_from(earlier);
             }
+            for &key in &st.evicted {
+                candidate.evict(key);
+            }
             st.cand_voters = voters;
             st.candidate = Some(candidate);
+        } else if let Some(c) = st.candidate.as_mut() {
+            c.set_rank(rank);
         }
     }
 
     /// Whether the view has settled enough to choose a voter set from it,
     /// or to take a worker it does not hold for gone.
-    fn settled(&self, view: &noxerve_placement::View) -> bool {
-        let members = view.members();
-        let listed = self.admitted.iter().all(|w| members.contains(w));
-        let enough = members.len() >= self.options.voters.unwrap_or(1);
+    fn settled(&self, mesh: &Mesh) -> bool {
+        let view = mesh.view();
+        let listed = self.admitted.iter().all(|w| view.contains(*w));
+        let enough = self.scoped(mesh).members().len() >= self.options.voters.unwrap_or(1);
         enough && (listed || self.rounds() >= SETTLE_ROUNDS)
     }
 
-    /// The voter set another member advertises, if any; the one most of
-    /// them advertise if they disagree.
+    /// The voter set another member in scope advertises, if any; the one
+    /// most of them advertise if they disagree.
     fn advertised(&self, mesh: &Arc<Mesh>) -> Option<Vec<WorkerId>> {
         let key = format!("{}{}", wire::META_HOLD, self.name);
+        let scoped = self.scoped(mesh);
         let mut counts: Vec<(Vec<WorkerId>, usize)> = Vec::new();
-        for text in mesh.peer_meta(&key) {
+        for (w, text) in mesh.peer_meta_of(&key) {
+            if !scoped.contains(w) {
+                continue;
+            }
             let Some(set) = parse_ids(&text) else {
                 continue;
             };
@@ -968,6 +1378,8 @@ impl HoldRt {
     /// events.
     fn run(&self, mesh: &Arc<Mesh>, st: &mut RtState, out: Vec<Output>) {
         let mut queue: VecDeque<Output> = out.into();
+        // Ranks in this worker's view, for the backs it sends.
+        let mut order: Option<Vec<WorkerId>> = None;
         while let Some(o) = queue.pop_front() {
             match o {
                 Output::Request(to, request) => {
@@ -988,8 +1400,27 @@ impl HoldRt {
                 // A worker that no longer contends does not claim the
                 // hold from a holder that ranks later, though an attempt
                 // of its own may still be under way.
-                Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {}
+                Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {
+                    if let Some(c) = st.candidate.as_mut() {
+                        queue.extend(c.release_kept());
+                    }
+                }
                 Output::Peer(to, message) => {
+                    // A holder that ranks before this worker does not hand
+                    // it the hold: the epoch its attempt asked for is
+                    // released at once, not kept for a handover. The back
+                    // still goes, for a worker that no longer holds.
+                    if matches!(message, PeerMessage::Back { .. }) {
+                        let order = order.get_or_insert_with(|| {
+                            succession(mesh.salt(), &self.scoped(mesh), self.name.as_bytes())
+                        });
+                        let place = |w| order.iter().position(|&o| o == w);
+                        if place(to).is_some_and(|h| place(self.me).is_none_or(|me| h < me))
+                            && let Some(c) = st.candidate.as_mut()
+                        {
+                            queue.extend(c.release_kept());
+                        }
+                    }
                     if to == self.me {
                         if let Some(c) = st.candidate.as_mut() {
                             queue.extend(c.handle_peer(self.me, message));
@@ -1042,9 +1473,9 @@ impl HoldRt {
         });
     }
 
-    fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: HoldReply) {
+    fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: SignedReply) {
         if st.attempting {
-            note_refusal(st, &reply);
+            note_refusal(st, &reply.reply);
         }
         match st.candidate.as_mut() {
             Some(c) => {
@@ -1053,6 +1484,101 @@ impl HoldRt {
             }
             None => self.after(st),
         }
+    }
+
+    /// Asks the voters whose keys this worker does not know yet, every
+    /// [`PROBE_ROUNDS`] rounds, until it knows them all.
+    fn probe(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if self.voter_set(mesh, st).is_some() || st.candidate.is_none() {
+            return;
+        }
+        if st.probe_in > 0 {
+            st.probe_in -= 1;
+            return;
+        }
+        st.probe_in = PROBE_ROUNDS;
+        let out = st.candidate.as_mut().map(HoldCandidate::probe);
+        self.run(mesh, st, out.unwrap_or_default());
+    }
+
+    /// Takes in a certificate shown by another worker or a sink: kept if
+    /// valid, checked against the others for its epoch, and passed to the
+    /// candidate, which stops holding an older epoch.
+    fn take_certificate(&self, mesh: &Arc<Mesh>, st: &mut RtState, certificate: Certificate) {
+        if !st
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.certified(&certificate))
+        {
+            return;
+        }
+        self.remember(mesh, st, certificate.clone());
+        if let Some(c) = st.candidate.as_mut() {
+            let out = c.observe_certified(&certificate);
+            self.run(mesh, st, out);
+        }
+    }
+
+    /// Keeps `certificate`, already checked, among those of recent epochs;
+    /// one for an epoch that another certificate gave another holder
+    /// convicts the voters that signed both.
+    fn remember(&self, mesh: &Arc<Mesh>, st: &mut RtState, certificate: Certificate) {
+        let instance = self.instance(mesh);
+        let seen = st.known.entry(certificate.token).or_default();
+        let proofs: Vec<Proof> = seen
+            .iter()
+            .flat_map(|c| Proof::between(&instance, c, &certificate))
+            .collect();
+        if seen.iter().all(|c| c.holder != certificate.holder) {
+            seen.push(certificate);
+        }
+        while st.known.len() > KNOWN_EPOCHS {
+            st.known.pop_first();
+        }
+        for proof in proofs {
+            self.convict(mesh, st, proof);
+        }
+    }
+
+    /// Takes in a proof against a voter: once valid and new, its answers no
+    /// longer count, it is kept and sent to the hold's members, and the
+    /// program hears of it.
+    fn convict(&self, mesh: &Arc<Mesh>, st: &mut RtState, proof: Proof) {
+        if proof.instance != self.instance(mesh) || !proof.verify(Scheme::ED25519) {
+            return;
+        }
+        let key = proof.liar();
+        if !st.evicted.insert(key) {
+            return;
+        }
+        let liar = worker_of_key(&key);
+        if let Some(c) = st.candidate.as_mut() {
+            c.evict(key);
+        }
+        let wire = proof_to_wire(&proof);
+        if let Some(dir) = &self.evidence {
+            let record = Evidence {
+                hold: self.name.clone(),
+                instance: proof.instance.as_bytes().to_vec(),
+                proof: wire.clone(),
+            };
+            let path = dir.join(hex(&key));
+            let bytes = wire::to_cbor(&record);
+            tokio::task::spawn_blocking(move || write_atomic(&path, &bytes));
+        }
+        for w in self.scoped(mesh).members() {
+            if *w != self.me {
+                self.send(mesh, *w, HoldMessage::Proof(wire.clone()));
+            }
+        }
+        let _ = self.events.send(HoldEvent::Evicted(liar));
+        fault(
+            mesh,
+            format!(
+                "hold {}: voter {liar} signed grants of epoch {} to two holders; its answers no longer count",
+                self.name, proof.first.token.epoch
+            ),
+        );
     }
 
     /// Notes the end of attempts and wakes whoever waits.
@@ -1074,37 +1600,46 @@ impl HoldRt {
 
     fn event(&self, mesh: &Arc<Mesh>, st: &mut RtState, event: MachineEvent) {
         match event {
-            MachineEvent::Acquired { token } => {
+            MachineEvent::Acquired { token, certificate } => {
                 st.held = Some(token);
+                self.remember(mesh, st, certificate.clone());
                 let _ = self.events.send(HoldEvent::Held(token));
-                self.announce(mesh, token, true);
+                self.announce(mesh, token, Some(&certificate));
             }
             MachineEvent::Confirmed { token } => {
                 st.confirmed += 1;
                 let _ = self.events.send(HoldEvent::Confirmed(token));
-                self.announce(mesh, token, true);
+                let certificate = st.candidate.as_ref().and_then(|c| c.certificate().cloned());
+                self.announce(mesh, token, certificate.as_ref());
             }
             MachineEvent::Stopped { token, reason } => {
                 if st.held.take().is_some() {
                     let _ = self.events.send(HoldEvent::Lost(token, reason.into()));
                 }
-                self.announce(mesh, token, false);
+                self.announce(mesh, token, None);
             }
-            MachineEvent::Released { .. } | MachineEvent::HandedOver { .. } => st.let_go += 1,
+            MachineEvent::Released { .. } => st.let_go += 1,
+            MachineEvent::HandedOver { certificate, .. } => {
+                st.let_go += 1;
+                st.handed += 1;
+                self.remember(mesh, st, certificate);
+            }
+            MachineEvent::NotHandedOver { .. } => st.not_handed += 1,
         }
     }
 
-    /// Tells every other member that this worker holds, or stopped holding,
-    /// the hold under `token`.
-    fn announce(&self, mesh: &Arc<Mesh>, token: Token, holding: bool) {
-        for w in mesh.view().members() {
+    /// Tells every other member in scope that this worker holds the hold
+    /// under `token`, by `certificate`, or, without one, that it stopped.
+    fn announce(&self, mesh: &Arc<Mesh>, token: Token, certificate: Option<&Certificate>) {
+        for w in self.scoped(mesh).members() {
             if *w != self.me {
                 self.send(
                     mesh,
                     *w,
                     HoldMessage::Holder {
                         token: token_to_wire(token),
-                        holding,
+                        holding: certificate.is_some(),
+                        certificate: certificate.map(certificate_to_wire),
                     },
                 );
             }
@@ -1116,6 +1651,7 @@ impl HoldRt {
             to,
             HoldFrame {
                 name: self.name.clone(),
+                key: None,
                 message,
             },
         );
@@ -1136,6 +1672,13 @@ impl HoldRt {
         self.seed(mesh);
         match self.desk.vote(from, voters, request).await {
             Decision::Reply { reply, pinned } => {
+                let reply = SignedReply::sign(
+                    reply,
+                    from,
+                    &self.instance(mesh),
+                    0,
+                    &PeerSigner(mesh.peer_key()),
+                );
                 if let Some(set) = pinned {
                     *self.advert.lock().expect("advert lock") = Some(set.clone());
                     mesh.publish_meta();
@@ -1157,28 +1700,23 @@ impl HoldRt {
         }
     }
 
-    /// Tells the voter what membership knows of the workers its state
-    /// names, the holder and the successor: whether their lifetimes are
-    /// over. A worker that membership does not know, once the view has
-    /// settled, counts as gone. A voter that restarted learns this way of
-    /// deaths that happened before it.
+    /// Tells the voter what membership knows of the holder its state
+    /// names: whether its lifetime is over. A worker that membership does
+    /// not know, once the view has settled, counts as gone. A voter that
+    /// restarted learns this way of deaths that happened before it.
     fn seed(&self, mesh: &Arc<Mesh>) {
         let d = self.desk.durable();
-        let named = d.holder.map(|h| h.worker).into_iter().chain(d.reserved);
-        let settled = self.settled(&mesh.view());
-        for w in named {
-            if w == self.me {
-                continue;
-            }
-            let status = mesh.with_membership(|ms| ms.status(w)).flatten();
-            let gone = match status {
-                Some(Status::Dead | Status::Left) => true,
-                None => settled,
-                Some(Status::Alive | Status::Suspect) => false,
-            };
-            if gone {
-                self.desk.verdict(w, Verdict::Dead);
-            }
+        let Some(w) = d.holder.map(|h| h.worker).filter(|&w| w != self.me) else {
+            return;
+        };
+        let status = mesh.with_membership(|ms| ms.status(w)).flatten();
+        let gone = match status {
+            Some(Status::Dead | Status::Left) => true,
+            None => self.settled(mesh),
+            Some(Status::Alive | Status::Suspect) => false,
+        };
+        if gone {
+            self.desk.verdict(w, Verdict::Dead);
         }
     }
 
@@ -1197,54 +1735,136 @@ impl HoldRt {
                 };
                 tokio::spawn(async move {
                     let answer = match rt.answer(&mesh, from, &voters, &request).await {
-                        Some(Answer::Reply(reply)) => HoldMessage::Reply(reply_to_wire(reply)),
+                        Some(Answer::Reply(signed)) => HoldMessage::Reply {
+                            reply: reply_to_wire(signed.reply),
+                            seal: HoldSeal {
+                                key: signed.key.to_vec(),
+                                trust: signed.trust,
+                                signature: signed.signature.to_vec(),
+                            },
+                        },
                         Some(Answer::Voters(pinned)) => HoldMessage::Voters(pinned),
                         None => return,
                     };
                     // Posting only queues the frame.
                     let _ = link.post(&wire::Frame::Hold(HoldFrame {
                         name: rt.name.clone(),
+                        key: None,
                         message: answer,
                     }));
                 });
                 return;
             }
-            HoldMessage::Reply(reply) => {
+            HoldMessage::Reply { reply, seal } => {
+                // Signed by the key of the link it came on, or not counted.
+                let Some(seal) = seal_from_wire(seal) else {
+                    return;
+                };
+                if PeerId::from_public_key(&seal.key) != link.peer_id() {
+                    return;
+                }
+                let signed = SignedReply {
+                    reply: reply_from_wire(reply),
+                    key: seal.key,
+                    trust: seal.trust,
+                    signature: seal.signature,
+                };
                 let mut st = self.lock();
-                self.take_reply(mesh, &mut st, from, reply_from_wire(reply));
+                self.take_reply(mesh, &mut st, from, signed);
             }
             HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), set),
             HoldMessage::Peer { voters, message } => {
+                let Some(message) = peer_from_wire(message) else {
+                    return;
+                };
                 let mut st = self.lock();
                 if st.voters.is_none() && !voters.is_empty() {
                     st.voters = Some(voters);
                 }
-                let message = peer_from_wire(message);
-                if let PeerMessage::TakeOver { .. } = message {
+                if let PeerMessage::TakeOver { certificate, .. } = &message {
                     // The hold was handed to this worker: it takes it.
                     st.contend = true;
                     self.refresh(mesh, &mut st);
+                    if let Some(c) = certificate
+                        && st.candidate.as_ref().is_some_and(|cand| cand.certified(c))
+                    {
+                        self.remember(mesh, &mut st, c.clone());
+                    }
                 }
-                if let Some(c) = st.candidate.as_mut() {
+                // Ranks from two views do not compare: the holder ranks the
+                // sender of a back in its own view, beside its own rank
+                // there, and leaves a sender outside that view unanswered.
+                let message = match message {
+                    PeerMessage::Back {
+                        version,
+                        incarnation,
+                        token,
+                        ..
+                    } => {
+                        self.refresh(mesh, &mut st);
+                        let view = self.scoped(mesh);
+                        let Some(rank) = succession(mesh.salt(), &view, self.name.as_bytes())
+                            .iter()
+                            .position(|&w| w == from)
+                        else {
+                            return;
+                        };
+                        PeerMessage::Back {
+                            rank: rank as u32,
+                            version,
+                            incarnation,
+                            token,
+                        }
+                    }
+                    other => other,
+                };
+                // A lent hold stays with its lessee: the lending ends only
+                // as protocol.md section 9.5.1 says.
+                let lent_away = st.lent
+                    && matches!(message, PeerMessage::Back { .. })
+                    && Self::holding(&st).is_some();
+                let contend = st.contend;
+                if let Some(c) = st.candidate.as_mut()
+                    && !lent_away
+                {
+                    c.set_contending(contend);
                     let out = c.handle_peer(from, message);
                     self.run(mesh, &mut st, out);
                 }
             }
-            HoldMessage::Holder { token, holding } => {
+            HoldMessage::Holder {
+                token,
+                holding,
+                certificate,
+            } => {
                 let token = token_from_wire(token);
                 let mut st = self.lock();
-                if holding {
+                if !holding {
+                    if st.holder == Some((from, token)) {
+                        st.holder = None;
+                    }
+                } else if let Some(certificate) = certificate.and_then(certificate_from_wire)
+                    && certificate.token == token
+                    && certificate.holder.worker == from
+                    && st
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|c| c.certified(&certificate))
+                {
+                    // Only a certified announcement counts: a member that
+                    // invents an epoch stops no holder.
                     let newest = st.holder.is_none_or(|(_, t)| token >= t);
                     if newest && st.holder != Some((from, token)) {
                         st.holder = Some((from, token));
                         let _ = self.events.send(HoldEvent::Holder(from, token));
                     }
-                    if let Some(c) = st.candidate.as_mut() {
-                        let out = c.observe(token);
-                        self.run(mesh, &mut st, out);
-                    }
-                } else if st.holder == Some((from, token)) {
-                    st.holder = None;
+                    self.take_certificate(mesh, &mut st, certificate);
+                }
+            }
+            HoldMessage::Proof(proof) => {
+                if let Some(proof) = proof_from_wire(self.instance(mesh), proof) {
+                    let mut st = self.lock();
+                    self.convict(mesh, &mut st, proof);
                 }
             }
         }
@@ -1313,13 +1933,38 @@ fn note_refusal(st: &mut RtState, reply: &HoldReply) {
 fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
     let order = |r: &Refusal| match r {
         Refusal::Held { .. } => 0,
-        Refusal::Reserved { .. } => 1,
-        Refusal::Recovering => 2,
-        Refusal::Behind { .. } => 3,
-        Refusal::Stale => 4,
-        Refusal::Superseded => 5,
+        Refusal::Recovering => 1,
+        Refusal::Behind { .. } => 2,
+        Refusal::Stale => 3,
+        Refusal::Superseded => 4,
     };
     refusals.iter().min_by_key(|r| order(r)).copied()
+}
+
+/// The keys that the proofs kept in `dir` show lied. A record that does not
+/// hold is not trusted.
+fn load_evidence(dir: &Path) -> Result<BTreeSet<VoterKey>, WorkerError> {
+    let mut keys = BTreeSet::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some() {
+            continue;
+        }
+        let Ok(record) = wire::from_cbor::<Evidence>(&std::fs::read(&path)?) else {
+            continue;
+        };
+        if let Some(proof) = proof_from_wire(Instance::from_bytes(record.instance), record.proof)
+            && proof.verify(Scheme::ED25519)
+        {
+            keys.insert(proof.liar());
+        }
+    }
+    Ok(keys)
 }
 
 /// Writes `bytes` to `path` so that a crash leaves either the old or the
@@ -1402,12 +2047,109 @@ fn round_from_wire(r: HoldRound) -> RoundId {
     }
 }
 
+fn holder_to_wire(h: Holder) -> HoldHolder {
+    HoldHolder {
+        worker: h.worker,
+        incarnation: h.incarnation,
+    }
+}
+
+fn holder_from_wire(h: HoldHolder) -> Holder {
+    Holder {
+        worker: h.worker,
+        incarnation: h.incarnation,
+    }
+}
+
+fn seal_to_wire(s: &VoteSeal) -> HoldSeal {
+    HoldSeal {
+        key: s.key.to_vec(),
+        trust: s.trust,
+        signature: s.signature.to_vec(),
+    }
+}
+
+/// A seal from the wire; `None` unless the key has 32 bytes and the
+/// signature 64.
+fn seal_from_wire(s: HoldSeal) -> Option<VoteSeal> {
+    Some(VoteSeal {
+        key: s.key.try_into().ok()?,
+        trust: s.trust,
+        signature: s.signature.try_into().ok()?,
+    })
+}
+
+pub(crate) fn certificate_to_wire(c: &Certificate) -> HoldCertificate {
+    HoldCertificate {
+        token: token_to_wire(c.token),
+        holder: holder_to_wire(c.holder),
+        votes: c.votes.iter().map(seal_to_wire).collect(),
+    }
+}
+
+/// A certificate in CBOR, as docs/protocol.md section 9.5 encodes it: the
+/// form a component's `token.certificate` gives, and a sink receives with
+/// an effect.
+pub fn certificate_to_cbor(certificate: &Certificate) -> Vec<u8> {
+    wire::to_cbor(&certificate_to_wire(certificate))
+}
+
+/// A certificate from CBOR; `None` if the bytes are not one. A decoded
+/// certificate is not yet checked: a sink checks it against its voter set
+/// ([`Certificate::verify`], or a [`Fence`]).
+pub fn certificate_from_cbor(bytes: &[u8]) -> Option<Certificate> {
+    certificate_from_wire(wire::from_cbor(bytes).ok()?)
+}
+
+/// A certificate from the wire; `None` if a seal is malformed.
+pub(crate) fn certificate_from_wire(c: HoldCertificate) -> Option<Certificate> {
+    Some(Certificate {
+        token: token_from_wire(c.token),
+        holder: holder_from_wire(c.holder),
+        votes: c
+            .votes
+            .into_iter()
+            .map(seal_from_wire)
+            .collect::<Option<_>>()?,
+    })
+}
+
+fn vote_to_wire(v: &SignedVote) -> HoldVote {
+    HoldVote {
+        token: token_to_wire(v.token),
+        holder: holder_to_wire(v.holder),
+        seal: seal_to_wire(&v.seal),
+    }
+}
+
+fn vote_from_wire(v: HoldVote) -> Option<SignedVote> {
+    Some(SignedVote {
+        token: token_from_wire(v.token),
+        holder: holder_from_wire(v.holder),
+        seal: seal_from_wire(v.seal)?,
+    })
+}
+
+fn proof_to_wire(p: &Proof) -> HoldProof {
+    HoldProof {
+        first: vote_to_wire(&p.first),
+        second: vote_to_wire(&p.second),
+    }
+}
+
+fn proof_from_wire(instance: Instance, p: HoldProof) -> Option<Proof> {
+    Some(Proof {
+        instance,
+        first: vote_from_wire(p.first)?,
+        second: vote_from_wire(p.second)?,
+    })
+}
+
 pub(crate) fn refusal_to_wire(r: Refusal) -> HoldRefusal {
     match r {
         Refusal::Recovering => HoldRefusal::Recovering,
         Refusal::Behind { version } => HoldRefusal::Behind { version },
         Refusal::Held { holder } => HoldRefusal::Held { holder },
-        Refusal::Reserved { successor } => HoldRefusal::Reserved { successor },
         Refusal::Stale => HoldRefusal::Stale,
         Refusal::Superseded => HoldRefusal::Superseded,
     }
@@ -1418,7 +2160,6 @@ fn refusal_from_wire(r: HoldRefusal) -> Refusal {
         HoldRefusal::Recovering => Refusal::Recovering,
         HoldRefusal::Behind { version } => Refusal::Behind { version },
         HoldRefusal::Held { holder } => Refusal::Held { holder },
-        HoldRefusal::Reserved { successor } => Refusal::Reserved { successor },
         HoldRefusal::Stale => Refusal::Stale,
         HoldRefusal::Superseded => Refusal::Superseded,
     }
@@ -1452,10 +2193,12 @@ pub(crate) fn request_to_wire(r: HoldRequest) -> wire::HoldRequest {
             round,
             token,
             successor,
+            version,
         } => wire::HoldRequest::Release {
             round: round_to_wire(round),
             token: token_to_wire(token),
-            successor,
+            successor: successor.map(holder_to_wire),
+            version,
         },
     }
 }
@@ -1488,10 +2231,12 @@ pub(crate) fn request_from_wire(r: wire::HoldRequest) -> HoldRequest {
             round,
             token,
             successor,
+            version,
         } => HoldRequest::Release {
             round: round_from_wire(round),
             token: token_from_wire(token),
-            successor,
+            successor: successor.map(holder_from_wire),
+            version,
         },
     }
 }
@@ -1507,9 +2252,14 @@ pub(crate) fn reply_to_wire(r: HoldReply) -> wire::HoldReply {
             refusal: refusal.map(refusal_to_wire),
             highest: token_to_wire(highest),
         },
-        HoldReply::Granted { round, token } => wire::HoldReply::Granted {
+        HoldReply::Granted {
+            round,
+            token,
+            holder,
+        } => wire::HoldReply::Granted {
             round: round_to_wire(round),
             token: token_to_wire(token),
+            holder: holder_to_wire(holder),
         },
         HoldReply::Released { round } => wire::HoldReply::Released {
             round: round_to_wire(round),
@@ -1537,9 +2287,14 @@ fn reply_from_wire(r: wire::HoldReply) -> HoldReply {
             refusal: refusal.map(refusal_from_wire),
             highest: token_from_wire(highest),
         },
-        wire::HoldReply::Granted { round, token } => HoldReply::Granted {
+        wire::HoldReply::Granted {
+            round,
+            token,
+            holder,
+        } => HoldReply::Granted {
             round: round_from_wire(round),
             token: token_from_wire(token),
+            holder: holder_from_wire(holder),
         },
         wire::HoldReply::Released { round } => HoldReply::Released {
             round: round_from_wire(round),
@@ -1558,20 +2313,57 @@ fn reply_from_wire(r: wire::HoldReply) -> HoldReply {
 
 fn peer_to_wire(m: PeerMessage) -> HoldPeer {
     match m {
-        PeerMessage::Back { rank, version } => HoldPeer::Back { rank, version },
-        PeerMessage::TakeOver { token } => HoldPeer::TakeOver {
+        PeerMessage::Back {
+            rank,
+            version,
+            incarnation,
+            token,
+        } => HoldPeer::Back {
+            rank,
+            version,
+            incarnation,
             token: token_to_wire(token),
+        },
+        PeerMessage::TakeOver {
+            token,
+            certificate,
+            version,
+        } => HoldPeer::TakeOver {
+            token: token_to_wire(token),
+            certificate: certificate.as_ref().map(certificate_to_wire),
+            version,
         },
     }
 }
 
-fn peer_from_wire(m: HoldPeer) -> PeerMessage {
-    match m {
-        HoldPeer::Back { rank, version } => PeerMessage::Back { rank, version },
-        HoldPeer::TakeOver { token } => PeerMessage::TakeOver {
+/// A message between candidates from the wire; `None` if its certificate
+/// is malformed.
+fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
+    Some(match m {
+        HoldPeer::Back {
+            rank,
+            version,
+            incarnation,
+            token,
+        } => PeerMessage::Back {
+            rank,
+            version,
+            incarnation,
             token: token_from_wire(token),
         },
-    }
+        HoldPeer::TakeOver {
+            token,
+            certificate,
+            version,
+        } => PeerMessage::TakeOver {
+            token: token_from_wire(token),
+            certificate: match certificate {
+                Some(c) => Some(certificate_from_wire(c)?),
+                None => None,
+            },
+            version,
+        },
+    })
 }
 
 #[cfg(test)]

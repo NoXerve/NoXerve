@@ -47,8 +47,6 @@ pub(crate) struct Stored {
     pub(crate) holder_incarnation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) released: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reserved: Option<WorkerId>,
     pub(crate) version: u64,
 }
 
@@ -61,7 +59,6 @@ impl Stored {
             holder: d.holder.map(|h| h.worker),
             holder_incarnation: d.holder.map(|h| h.incarnation),
             released: Some(d.released),
-            reserved: d.reserved,
             version: d.version,
         }
     }
@@ -80,7 +77,6 @@ impl Stored {
                 incarnation: self.holder_incarnation.unwrap_or(0),
             }),
             released: self.released.unwrap_or(true),
-            reserved: self.reserved.filter(|_| self.released == Some(true)),
             version: self.version,
         }
     }

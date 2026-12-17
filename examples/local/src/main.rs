@@ -3,8 +3,10 @@
 //! programs on its node call it and hold the service's hold `leader`
 //! through it, over a Unix socket.
 //!
-//! Run three. The first starts a group; the others join it through the
-//! first. Each also listens on a Unix socket for local clients:
+//! Run three on one node. The first starts a group; the others join it
+//! through the first. Each also listens on a Unix socket for local clients.
+//! `leader` is a machine hold: the workers that name the same `--node`
+//! vote on one instance of it, and lend it to local clients.
 //!
 //! ```text
 //! local --data a --socket /tmp/a.sock
@@ -29,6 +31,7 @@
 //! held <epoch>.<sequence>        (this worker holds it, for a client)
 //! lost <epoch>.<sequence> <why>
 //! holder <worker> <epoch>.<sequence>
+//! evicted <worker>               (a voter signed two grants of one epoch)
 //! ```
 //!
 //! With `--trust <issuer public key, hex>`, the worker also checks the
@@ -72,6 +75,10 @@ struct Args {
     /// Join the group through the worker at this address.
     #[arg(long)]
     join: Option<String>,
+    /// The node this worker runs on: workers that name the same node vote
+    /// on one instance of the machine hold `leader`.
+    #[arg(long, default_value = "local")]
+    node: String,
     /// How many workers vote on the hold.
     #[arg(long, default_value_t = 3)]
     voters: usize,
@@ -120,8 +127,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     use noxerve_runtime::credential::{Policy, TrustSet};
     use noxerve_runtime::{
-        Credentials, Decision, Event, Functions, HoldEvent, HoldOptions, Law, Reply, Role, Value,
-        Who, Worker,
+        Credentials, Decision, Event, Functions, HoldEvent, HoldOptions, Law, Reply, Role, Scope,
+        Value, Who, Worker,
     };
 
     std::fs::create_dir_all(&args.data)?;
@@ -130,6 +137,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None => std::fs::metadata(&args.data)?.uid(),
     };
     let options = HoldOptions::new()
+        .scope(Scope::Machine)
         .pace(Duration::from_millis(args.pace_ms))
         .stop_after(args.stop_after)
         .voters(args.voters);
@@ -180,6 +188,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .data_dir(&args.data)
         .listen(&args.listen)
         .listen(format!("unix://{}", args.socket.display()))
+        .node(args.node.clone())
         .hold_with(HOLD, options)
         .lend(HOLD)
         .admit(move |p| match (p.role, p.local) {
@@ -222,6 +231,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 HoldEvent::Lost(t, why) => println!("lost {}.{} {why:?}", t.epoch, t.sequence),
                 HoldEvent::Confirmed(_) => {}
                 HoldEvent::Holder(w, t) => println!("holder {w} {}.{}", t.epoch, t.sequence),
+                HoldEvent::Evicted(w) => println!("evicted {w}"),
             }
         }
     });

@@ -16,9 +16,15 @@ pub const PLATFORM: &str = "noxerve:platform/";
 /// The platform interfaces every service must export.
 pub const REQUIRED_EXPORTS: [&str; 2] = ["lifecycle", "callables"];
 
+/// The platform interface a service exports, next to its world, when its
+/// manifest declares a hold that the runtime library assigns: the runtime
+/// library tells the worker through it when it holds such a hold and when
+/// it lost it.
+pub const HOLDS_EXPORT: &str = "holds";
+
 /// The platform interfaces of the user world, `service-worker`, that a
 /// service may import.
-pub const USER_IMPORTS: [&str; 5] = ["types", "group", "peer", "state", "log"];
+pub const USER_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "hold", "log"];
 
 /// The platform interfaces that only the kernel world, `kernel-worker`,
 /// imports. A component imports them only if its manifest declares
@@ -120,8 +126,9 @@ impl Interfaces {
     ///   exported function, and an effect key names one of its parameters.
     /// * Every `[access]` entry but `*` names an exported function.
     /// * Platform imports are those of the user world, and the kernel
-    ///   interfaces only with `[service] mode = "kernel"`; the only
-    ///   platform exports are `lifecycle` and `callables`.
+    ///   interfaces only with `[service] mode = "kernel"`; the platform
+    ///   exports are `lifecycle` and `callables`, and `holds` exactly when
+    ///   `[holds]` declares a hold with `assign = "runtime"`.
     pub fn check(&self, manifest: &Manifest) -> Result<(), Error> {
         let mut problems = Vec::new();
 
@@ -142,14 +149,37 @@ impl Interfaces {
                 ));
             }
         }
+        let assigned: Vec<&String> = manifest
+            .holds
+            .iter()
+            .filter(|(_, h)| h.assign == crate::Assign::Runtime)
+            .map(|(name, _)| name)
+            .collect();
         for e in &self.exports {
-            if let Some(name) = platform_interface(e)
-                && !REQUIRED_EXPORTS.contains(&name)
-            {
-                problems.push(format!(
-                    "exports `{e}`; a service exports only lifecycle and callables of the platform"
-                ));
+            match platform_interface(e) {
+                Some(name) if REQUIRED_EXPORTS.contains(&name) => {}
+                Some(HOLDS_EXPORT) if !assigned.is_empty() => {}
+                Some(HOLDS_EXPORT) => problems.push(format!(
+                    "exports `{e}`, but [holds] declares no hold with assign = \"runtime\""
+                )),
+                Some(_) => problems.push(format!(
+                    "exports `{e}`; a service exports only lifecycle, callables and holds \
+                     of the platform"
+                )),
+                None => {}
             }
+        }
+        let holds_prefix = format!("{PLATFORM}{HOLDS_EXPORT}@");
+        if !assigned.is_empty() && !self.exports.iter().any(|e| e.starts_with(&holds_prefix)) {
+            problems.push(format!(
+                "does not export {PLATFORM}{HOLDS_EXPORT}, which the runtime library calls \
+                 for the assigned holds {}",
+                assigned
+                    .iter()
+                    .map(|n| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
 
         for required in REQUIRED_EXPORTS {

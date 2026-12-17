@@ -40,7 +40,7 @@ A **node** is a machine. A **worker** is one running instance of a service, in i
 
 A worker's peer key is an Ed25519 key pair (RFC 8032). Each worker process MUST have its own peer key. The public key is the 32-byte encoding of RFC 8032, section 5.1.5.
 
-A verifier MUST verify the Ed25519 signatures that this specification has it check itself, by peer keys and by the keys of section 8, by these **strict rules**: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation. A key of small order belongs to no one: with `R` of small order and `S = 0`, the check of RFC 8032 accepts a signature by it for about one message in four, so without these rules anyone could complete a handshake under such a key (vector `net.json`, `unix.small_order_key`). A key that a worker generates is never of small order.
+A verifier MUST verify the Ed25519 signatures that this specification has it check itself, by peer keys (the handshakes, and a hold's votes, answers, certificates and proofs, section 7.5) and by the keys of section 8, by these **strict rules**: it refuses a signature whose `S` is not below the group order, refuses a public key or an `R` that is a point of small order, and accepts only if the encoding of `[S]B - [k]A` equals the 32 bytes of `R`, where `k` is computed as RFC 8032 specifies. One signature then verifies for one key and one message only, on every implementation. A key of small order belongs to no one: with `R` of small order and `S = 0`, the check of RFC 8032 accepts a signature by it for about one message in four, so without these rules anyone could complete a handshake under such a key (vector `net.json`, `unix.small_order_key`). A key that a worker generates is never of small order.
 
 Storing the key is local to a node and not part of the protocol. The reference implementation stores it as a PKCS#8 document (RFC 5958, RFC 8410) in PEM form with the label `PRIVATE KEY`, with file permissions `0600` on Unix; it reads PKCS#8 v1 and v2, PEM or DER.
 
@@ -686,9 +686,19 @@ Section 9.5 defines the messages that read and write replicas.
 
 ### 7.5 Holds (version 0, provisional)
 
-This section and the next are provisional. They fix the fields of the messages and the rules for handling them. Section 9.5 gives the encoding of the hold messages between workers, and `spec/vectors/state.json` fixes some of them byte for byte; the log's encoding is not defined yet. They may change before version 1.
+This section and the next are provisional. They fix the fields of the messages and the rules for handling them. Section 9.5 gives the encoding of the hold messages between workers; `spec/vectors/state.json` fixes some of them byte for byte, and `spec/vectors/hold.json` fixes the signed statements, certificates, proofs and a sink's fence. The log's encoding is not defined yet. They may change before version 1.
 
 A **hold** grants **epochs**, each to at most one worker, its **holder**. A majority of a fixed set of `n` **voters** grants them; `q = floor(n / 2) + 1`. The workers that may have the hold are **candidates**. No clock decides anything: no message carries a time or a duration, and no worker compares its clock with another's. A worker's only notion of time is its own **round**, a step of its own loop, at a pace it chooses. A candidate has four parameters, all counts of its own rounds: `step`, `retry`, `confirm_every` and `stop_after`, with `0 < confirm_every < stop_after` or `stop_after = 0`. Workers MAY run with different values.
+
+**Instances.** A hold has one **instance** per scope it is declared with: one for the whole group (`group`), or one per node (`machine`), whose voters and candidates are the workers on that node. Every signed statement names its instance by these bytes, where `lp(x)` is the length of `x` as a 32-bit big-endian integer followed by `x`:
+
+```text
+instance = lp(service id) || lp(hold name) || lp(scope) || 0x00            (one instance per scope)
+         = lp(service id) || lp(hold name) || lp(scope) || 0x01 || lp(key) (an instance per key)
+scope    = "group" | "machine/" || node name
+```
+
+A worker on a node without a name uses `machine/worker:<its worker id>`: it is a node of its own.
 
 **Epochs.** A hold's epoch travels as a stamp (section 7.1), in the fields named `token`. A grant names `(e + 1, 0)`, where `e` is the largest epoch among the `highest` stamps a candidate has seen in replies and the epochs it asked for before. The epoch alone names a holder's time with the hold. These hold under any pace, pause, loss or clock step:
 
@@ -709,58 +719,93 @@ They do not keep two workers from acting at the same instant: a holder that has 
 | `pre-vote` | round, version |
 | `grant` | round, token, version |
 | `confirm` | round, token, version |
-| `release` | round, token, successor (optional worker) |
+| `release` | round, token, successor (optional lifetime), version |
 
-From a voter to a candidate:
+From a voter to a candidate, each with the voter's signature (below):
 
 | Reply | Fields |
 |---|---|
 | `pre-vote` | round, refusal (optional), highest |
-| `granted` | round, token |
+| `granted` | round, token, holder (a lifetime) |
 | `released` | round |
 | `refused` | round, refusal, highest |
 
-A refusal is one of `recovering`, `behind` (with the voter's version), `held` (with the holder), `reserved` (with the successor), `stale` and `superseded`. `version` is the sender's state version; `highest` is the voter's newest granted token.
+A refusal is one of `recovering`, `behind` (with the voter's version), `held` (with the holder), `stale` and `superseded`. `version` is the sender's state version; `highest` is the voter's newest granted token.
 
 Between candidates:
 
 | Message | Fields |
 |---|---|
-| `back` | rank, version |
-| `take-over` | token |
+| `back` | rank, version, incarnation, token |
+| `take-over` | token, certificate (optional), version |
 
-**Voter state.** A voter keeps durable state: `highest` (a stamp, initially `(0, 0)`), `holder` (a lifetime or none), `released` (a boolean, initially false), `reserved` (a worker or none, kept only with `released`) and `version` (initially 0). It also keeps, without storing them, the verdicts and the newest incarnation it knows of each candidate. A voter MUST decide without changing its state, store the state that follows from its decision, and only then take it in memory and send its reply. A voter whose write fails MUST keep its old state and send nothing.
+Between any workers of the group: `proof`, two votes (below).
+
+**Signed statements.** A voter signs every reply with its peer key, under the strict rules of section 2.1. A reply `granted` is a **vote**: "I grant epoch `token` of `instance` to `holder`". It names no round and no candidate, so that the votes of one grant can be gathered. Every other reply is an **answer**, signed over its round and the candidate it goes to. Both name the **trust epoch** `trust` they were made under, an unsigned integer (0 for now). The signed bytes, with every integer 64-bit big-endian:
+
+```text
+vote   = "noxerve hold vote" || 0x00 || lp(instance) || trust || token.epoch || token.sequence
+         || holder.worker || holder.incarnation
+answer = "noxerve hold answer" || 0x00 || lp(instance) || trust || candidate
+         || round.incarnation || round.seq || kind || refusal || parameter
+         || highest.epoch || highest.sequence
+```
+
+`kind` is one byte: 1 for `pre-vote`, 2 for `released`, 3 for `refused`. `refusal` is one byte: 0 for none, 1 `recovering`, 2 `behind`, 3 `held`, 4 `stale`, 5 `superseded`; `parameter` is the version of `behind`, the holder of `held`, and 0 otherwise. A `released` answer has `highest` `(0, 0)`.
+
+A candidate MUST count a reply only if its signature verifies under the key of the link it came on, and that key's worker id (section 2.4) is a voter of its set.
+
+**Certificates.** The votes of `q` distinct voters for one epoch and one holder form the grant's **certificate**: the epoch, the holder, and one seal per vote, of the voter's public key, `trust` and signature. Anyone who knows the voters' public keys checks a certificate from them alone. A certificate is **valid** for a voter set when every seal is by a key of the set, no key signs twice, every signature verifies over the vote's bytes, and there are at least `q` seals. A holder sends its epoch with its certificate, to other workers (section 9.5) and with its effects.
+
+**Proofs.** A voter that keeps its rules never votes for two holders in one epoch (below). Two valid votes by one key for one epoch and two holders are a **proof** that the key's owner lied; anyone checks it from the key alone. Two valid certificates for one epoch with two holders hold a proof against every voter that signed both, and two quorums always share one. A worker that finds a proof MUST stop counting the liar's replies and votes, SHOULD keep the proof on stable storage, and SHOULD send it to the other workers of the instance's scope, which do the same once they checked it. With crash-tolerant majorities, a voter that lies can give one epoch to two holders when it is in the meet of two quorums, but not without signing the proof that evicts it.
+
+**Voter state.** A voter keeps durable state: `highest` (a stamp, initially `(0, 0)`), `holder` (a lifetime or none), `released` (a boolean, initially false) and `version` (initially 0). It also keeps, without storing them, the verdicts and the newest incarnation it knows of each candidate. A voter MUST decide without changing its state, store the state that follows from its decision, and only then take it in memory and send its signed reply. A voter whose write fails MUST keep its old state and send nothing.
 
 **Voter rules.** For a request from candidate `c` with version `v`, in a round of incarnation `i`:
 
-1. The **check** for a new grant, of epoch `T` if the request names one, fails with `behind` if `v < version`; with `reserved` if `released`, `reserved` names a worker other than `c`, that worker is not declared dead, and the request names no `T` or `T <= (highest.epoch + 1, 0)`; with `held` if not `released`, `holder` is a lifetime of a worker other than `c`, and that lifetime is not over. A reservation is made at `highest` and binds the next epoch only: a token past it shows that the next epoch was asked for, which takes a majority of pre-votes, so the reservation was used or passed over at other voters.
+1. The **check** for a new grant fails with `behind` if `v < version`, and with `held` if not `released`, `holder` is a lifetime of a worker other than `c`, and that lifetime is not over.
 2. `pre-vote`: reply with the result of the check and `highest`. A pre-vote MUST NOT change any state.
-3. `grant` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. Otherwise refuse if the check fails, and with `stale` if `T <= highest`. To grant, set `highest = T`, `holder = (c, i)`, `released = false`, no reservation, `version = max(version, v)`, and reply `granted`.
+3. `grant` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. Otherwise refuse if the check fails, and with `stale` if `T <= highest`. To grant, set `highest = T`, `holder = (c, i)`, `released = false`, `version = max(version, v)`, and vote for `T` and `(c, i)`.
 4. `confirm` with epoch `T`: if `T = highest` and `holder = (c, i)`, answer as in rule 6. If `T > highest`, the voter missed the grant of `T`, which a majority gave without it: handle it as `grant`. Otherwise refuse with `superseded`.
-5. `release` with epoch `T` and successor `s`: if `T = highest` and `holder = (c, i)`, set `released = true` and `reserved = s`, and reply `released`. If `T > highest` and the check passes, take the epoch as released: set `highest = T`, `holder = (c, i)`, `released = true`, `reserved = s`, and reply `released`, so that a late grant of `T` finds it used. Otherwise refuse with `superseded`.
-6. The epoch of record, again: refuse with `superseded` if `released`, with `behind` if `v < version`; otherwise set `version = max(version, v)` and reply `granted`.
+5. `release` with epoch `T` and successor `s`. If `s` is given, `highest` is `T` with its epoch plus one, `holder = s` and not `released`, this is a copy of a handover the voter applied: vote again for that epoch and `s`. Otherwise the release is the candidate's if `T = highest` and `holder = (c, i)`, or if `T > highest` and the check passes, a grant of `T` that has not reached the voter; any other release is refused with `superseded`. For a release that is the candidate's: with a successor `s` and `v < version`, refuse with `behind`, and change nothing: a successor at the holder's version would be refused a grant. With a successor `s` whose lifetime is not over, it is a **handover**: set `highest` to the next epoch `(T.epoch + 1, 0)`, `holder = s` and `released = false`, and vote for that epoch and `s`. Without one, set `highest = T`, `holder = (c, i)` and `released = true`, and reply `released`, so that a late grant of `T` finds it used.
+6. The epoch of record, again: refuse with `superseded` if `released`, with `behind` if `v < version`; otherwise set `version = max(version, v)` and vote for it again.
 
 A voter that restarts with its stored state goes on at once. A voter that has no stored state it can vouch for MUST answer every request with `recovering`: it would have forgotten `highest`, and could grant an epoch granted before.
 
 **Candidate rules.** A candidate has a rank `r` from the succession order: the workers of the view ranked by section 6.4 with domain `"noxerve hold"` and the hold's name as key, `r = 0` first. Every wait below is a count of its own rounds.
 
 1. A candidate MUST wait `r * step` rounds after it starts, and `retry + r * step` after a failed attempt, before it starts an attempt.
-2. An attempt sends `pre-vote` to every voter. A reply that refuses with `reserved` counts as without a refusal when the candidate knows an epoch newer than the reply's `highest`, since its grant will name an epoch past the reserved one. With `q` replies without a refusal, the candidate sends `grant` with a new epoch (section 7.5, epochs) to every voter. If more than `n - q` voters refuse, or one refuses with `behind` and a version above the candidate's own, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder. An attempt that fails after the candidate asked for an epoch MUST release that epoch (rule 7), so that no voter keeps a grant for it. A candidate whose program no longer wants the hold gives up an attempt under way the same way, and sends no `back`; if such an attempt wins anyway, it releases the hold at once.
-3. With `q` replies `granted` with its epoch, the candidate has the hold. It SHOULD announce its epoch to the other workers.
-4. A holder starts a **confirm** round, sending `confirm` with its epoch to every voter, every `confirm_every` rounds, and whenever its program asks. With `q` replies `granted`, the round succeeds. The holder MUST stop holding when:
+2. An attempt sends `pre-vote` to every voter. With `q` replies without a refusal, the candidate sends `grant` with a new epoch (section 7.5, epochs) to every voter. If more than `n - q` voters refuse, or one refuses with `behind` and a version above the candidate's own, the attempt fails; if a refusal was `held`, the candidate SHOULD send `back` to that holder, with its incarnation and the newest epoch that a voter naming that holder keeps (the refusal's `highest`). An attempt that fails after the candidate asked for an epoch MUST release that epoch (rule 7), so that no voter keeps a grant for it. When it sent `back`, it keeps the epoch instead: the holder hands over the epoch after its own, which is as a rule the one asked for, and a release of it would void the handover at every voter it reaches. It releases a kept epoch when an attempt fails again, or when its program no longer wants the hold; a `take-over` of it or of a newer epoch makes it its own. A candidate whose program no longer wants the hold gives up an attempt under way the same way, and sends no `back`; if such an attempt wins anyway, it releases the hold at once.
+3. With votes from `q` voters for its epoch and its lifetime, the candidate has the hold, and the votes are its certificate. It SHOULD announce its epoch with the certificate to the other workers.
+4. A holder starts a **confirm** round, sending `confirm` with its epoch to every voter, every `confirm_every` rounds, and whenever its program asks. With `q` votes, the round succeeds. The holder MUST stop holding when:
    - more than `n - q` voters refuse a confirm round (`superseded`);
    - a voter refuses with `behind` and a version above the holder's own: its state is behind;
-   - it learns of an epoch newer than its own, from another holder's announcement or from a sink's refusal;
+   - it learns of an epoch newer than its own, from another holder's certified announcement or from a sink's refusal;
    - its membership tells it that its own lifetime was suspected; it then starts a new attempt at once, which can only hold a newer epoch;
    - `stop_after > 0` rounds pass without a successful confirm round. This rule is local and serves liveness: a holder cut off from the voters stops on its own.
-5. Replies to other rounds, repeated replies and replies from workers that are not voters MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
-6. A holder that stops MUST release its epoch (rule 7).
-7. To release or hand over the hold, the holder MUST stop acting first, then send `release` (with the successor, for a handover) to every voter. With `q` replies `released`, it sends `take-over` to the successor, which starts an attempt at once.
-8. A holder that receives `back` from a candidate of a smaller rank whose version is not behind its own SHOULD hand the hold over to it. A candidate that does not have the hold and receives `back` SHOULD release the last epoch it asked for, so that no voter keeps it for a lifetime that no longer holds.
 
-**Why each epoch has one holder.** A voter grants an epoch only if it is newer than every epoch it has granted, and stores it before it answers. Two candidates that have one epoch would each have `q` grants of it, and any two sets of `q` voters share a voter, which would have granted the same epoch twice. Epochs grow from holder to holder for the same reason: a candidate that starts an attempt after an epoch was granted reads `highest` from `q` voters, one of which granted that epoch, and asks for a newer one. Neither argument needs a clock, a bound on message delay or a correct verdict. A wrong verdict can only let a newer epoch begin while an older holder still acts; the sink's fence refuses the older holder's effects, and its refusal makes that holder stop.
+   A confirm round that has neither succeeded nor failed after `attempt` rounds is replaced by a new one, sent to every voter: a voter that refused, for example while it named a holder that has since released, may vote now.
+5. Replies to other rounds, repeated replies, replies whose signature does not verify, and replies from workers that are not voters or were proved to lie MUST be ignored. So MUST a `pre-vote` or `refused` reply whose refusal is `behind` with a version at or below the candidate's own: it answers a copy of the request sent before the candidate's version rose, and the voter counts as not having answered. Unanswered requests MAY be resent with the same round and the candidate's current version.
+6. A holder that stops MUST release its epoch (rule 7).
+7. To release the hold, the holder MUST stop acting first, then send `release` to every voter; with `q` voters that took it, it is done. A voter takes it with `released`, and also when it refuses with `superseded`: it keeps no grant of the epoch for this lifetime. A release has no deadline: it is sent again to the voters that have not taken it, those that answered `recovering` included, until `q` have. It ends unfinished only when membership has declared voters dead or departed so that fewer than `q` are left, counting those that took it. To **hand it over** to the lifetime `s`, the holder stops acting and sends `release` naming `s`. The `release` and the `take-over` carry the holder's state version. With votes from `q` voters for the next epoch and `s`, it sends `take-over` with that epoch and the certificate of those votes to `s`, which holds the hold under it at once: no epoch passes between the two holders, and the successor's epoch is larger. If too few voters vote within the round, or one refuses with `behind` and a version above the holder's own, the holder releases its epoch plainly and sends `take-over` without a certificate, and `s` starts an attempt at once. A holder that handed over epoch `E` never releases `E` itself, nor names it as its own: `E` is the successor's.
+8. A candidate takes a `take-over` with a certificate only if the certificate is valid for its voter set, names its own lifetime, is newer than every epoch it released, is not older than an epoch it knows, and its own version is not below the `take-over`'s. A candidate that does not take a valid one MUST release that epoch (rule 7), at once if it is idle. A candidate's rank follows the view, also while it holds. A holder that receives `back` from a candidate ranked before it, both ranked in the holder's current view, whose version is not behind its own SHOULD hand the hold over to that candidate's lifetime; the `rank` of the `back` is the sender's own, and ranks from two views do not compare. A candidate that does not have the hold and receives `back` SHOULD ask for the hold at once if its program wants it, keeping the `token` of the `back` as rule 2 keeps an epoch; otherwise it SHOULD release the last epoch it asked for, at least that `token`, so that no voter keeps it for a lifetime that no longer holds. While an attempt is reading the voters with `pre-vote`, a candidate takes a valid `take-over` only once more than `n - q` voters answered and none showed a newer epoch; otherwise it releases that epoch.
+
+```mermaid
+sequenceDiagram
+    participant A as holder A, epoch 5
+    participant V as voters
+    participant B as successor B
+    A->>V: release (5, 0), successor B
+    V-->>A: vote: epoch (6, 0) to B, from each voter
+    A->>B: take-over (6, 0), certificate of q votes
+    Note over B: holds (6, 0) at once
+```
+
+**Why each epoch has one holder.** A voter votes for an epoch only if it is newer than every epoch it has granted, and stores it before it answers; a handover's epoch is the next one after the epoch of record, so it too is newer. Two holders of one epoch would each have `q` votes for it, and any two sets of `q` voters share a voter, which would have voted for the same epoch twice. Epochs grow from holder to holder for the same reason: a candidate that starts an attempt after an epoch was granted reads `highest` from `q` voters, one of which granted that epoch, and asks for a newer one. Neither argument needs a clock, a bound on message delay or a correct verdict. A wrong verdict can only let a newer epoch begin while an older holder still acts; the sink's fence refuses the older holder's effects, and its refusal makes that holder stop. A voter that breaks the rules can break the argument only by signing two votes for one epoch, which is a proof against it.
 
 **Sink fence.** A receiver of a holder's effects keeps the newest epoch it has seen and the ids of the effects it has taken. It MUST refuse an effect whose epoch is older than the newest, and an effect whose id it has taken; otherwise it takes the effect and keeps its epoch if newer. A new holder SHOULD first **raise** the fence of each sink it will read or write to its epoch, which refuses older epochs from then on without taking an effect, and only then read: what it reads then comes after every effect of an older epoch the sink will ever take. A refusal SHOULD name the newest epoch, which the former holder takes in (candidate rule 4). Effect ids SHOULD be derived from the request an effect answers, so that a new holder redoing unanswered work produces the same ids.
+
+A sink that can check signatures **pins** the voters of the instance, by their public keys, and the instance's bytes, and takes an epoch, with an effect or a raise, only with a certificate valid for that set and naming that epoch. Such a sink cannot be fenced by an epoch nobody granted. When it is shown a second valid certificate for an epoch it took, naming another holder, it refuses it, and the two certificates are a proof against every voter in both. A sink that cannot check signatures fences by the epoch alone, and trusts whoever can send to it not to invent an epoch.
 
 ### 7.6 Logs (version 0, provisional)
 
@@ -1561,26 +1606,30 @@ A client's loop ticks every 300 ms in the reference implementation: an operation
 | answer `{"rejected": {...}}` | `above` |
 | answer `{"stored": {}}`, `{"recovering": {}}` | |
 
-**Hold.** A declared hold (section 7.5) named `name` is carried by `hold` frames: `{"hold": {"name": name, "message": message}}`, between workers of the group. Every worker runs a voter, and a candidate while its program contends for the hold.
+**Hold.** A declared hold (section 7.5) named `name` is carried by `hold` frames: `{"hold": {"name": name, "message": message}}`, between workers of the group. A `key` field, bytes, names the instance of a hold declared per key; it is absent otherwise, and a worker ignores a frame with a `key` for a hold it does not declare per key. Every worker in the instance's scope runs a voter, and a candidate while its program contends for the hold.
 
 | `message` | Fields | Sent by | Answer |
 |---|---|---|---|
 | `{"request": {...}}` | `voters`: the candidate's voter set, an array of worker ids in ascending order; `request` | a candidate, to each voter of its set | `reply` or `voters` |
-| `{"reply": reply}` | a voter's reply | a voter | none |
+| `{"reply": {...}}` | `reply`: a voter's reply; `seal`: its signature (below) | a voter | none |
 | `{"voters": [id, ...]}` | the voter set the voter is pinned to | a voter whose pin differs from the request's set | none |
 | `{"peer": {...}}` | `voters`; `message` | a candidate, to another | none |
-| `{"holder": {...}}` | `token`: the holder's epoch, which orders holders; `holding`: a boolean | the holder, to every other worker, when it acquires or stops | none |
+| `{"holder": {...}}` | `token`: the holder's epoch, which orders holders; `holding`: a boolean; `certificate`: the certificate of its grant, absent when it stops | the holder, to every other worker in scope, when it acquires or stops | none |
+| `{"proof": {...}}` | `first`, `second`: two votes | a worker that found a proof against a voter (section 7.5), to the other workers in scope | none |
 
-The messages of section 7.5 are encoded as follows. An epoch, in a `token` field, is a map of `epoch` and `sequence`; a round is a map of `incarnation` and `seq`.
+The messages of section 7.5 are encoded as follows. An epoch, in a `token` field, is a map of `epoch` and `sequence`; a round is a map of `incarnation` and `seq`; a lifetime, in a `holder` or `successor` field, is a map of `worker` and `incarnation`.
 
 | Message | Encoding |
 |---|---|
-| request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"confirm": {round, token, version}}`, `{"release": {round, token, successor}}`, with `successor` absent when there is none |
-| reply | `{"pre-vote": {round, refusal, highest}}`, with `refusal` absent when the voter would grant; `{"granted": {round, token}}`; `{"released": {round}}`; `{"refused": {round, refusal, highest}}` |
-| refusal | `"recovering"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `{"reserved": {"successor": id}}`, `"stale"`, `"superseded"` |
-| peer message | `{"back": {rank, version}}`, `{"take-over": {token}}` |
+| request | `{"pre-vote": {round, version}}`, `{"grant": {round, token, version}}`, `{"confirm": {round, token, version}}`, `{"release": {round, token, successor, version}}`, with `successor` absent when there is none |
+| reply | `{"pre-vote": {round, refusal, highest}}`, with `refusal` absent when the voter would grant; `{"granted": {round, token, holder}}`; `{"released": {round}}`; `{"refused": {round, refusal, highest}}` |
+| refusal | `"recovering"`, `{"behind": {"version": v}}`, `{"held": {"holder": id}}`, `"stale"`, `"superseded"` |
+| seal | a map of `key` (the voter's 32-byte public key), `trust` (an unsigned integer, absent when 0) and `signature` (64 bytes): over the vote's bytes for `granted`, over the answer's bytes otherwise (section 7.5) |
+| vote | a map of `token`, `holder` and `seal` |
+| certificate | a map of `token`, `holder` and `votes`, an array of seals in ascending order of key |
+| peer message | `{"back": {rank, version, incarnation, token}}`, `{"take-over": {token, certificate, version}}`, with `certificate` absent for a take-over without one |
 
-Answers go back over the link the request came in on. A worker ignores a `request` whose `voters` does not contain it.
+Answers go back over the link the request came in on. A worker ignores a `request` whose `voters` does not contain it, and a `reply` whose seal's key is not the key of the link it came on. A `holder` frame without a valid certificate for the receiver's voter set changes nothing.
 
 **Voter set.** The voters of a hold are the first `k` workers of its succession order (section 7.5) in the view of the worker that chooses them, sorted. `k` is a parameter of the hold; by default it is `min(5, n)` for a view of `n` workers, minus one if that is even. The set is **pinned**: it does not follow later views.
 
@@ -1589,13 +1638,15 @@ Answers go back over the link the request came in on. A worker ignores a `reques
 3. A candidate uses, in this order: the set its own voter is pinned to; a set that another worker advertises in its metadata (section 9.2), the one most workers advertise if they differ; or, if it contends and knows none, a set it chooses from its view. It chooses only once its view holds the workers listed in the `admitted` frame it joined with, and at least `k` workers when `k` is set. It SHOULD take a set a voter answers with.
 4. Every worker advertises the set its voter is pinned to.
 
-**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage, and store a change before the reply that follows from it leaves; a voter whose write fails keeps its old state and sends no reply. A worker that cannot store state MUST answer every request with `recovering`: with a `pre-vote` reply or a `refused` reply whose refusal is `recovering` and whose `highest` is `(0, 0)`. A worker that starts with stored state votes at once. A stored state that does not say whether its holder released counts as released, with no reservation; a stored `highest` may carry a sequence, and the next grant takes the next epoch all the same.
+**Voter state.** A voter MUST keep its durable state (section 7.5) and its pin on stable storage, and store a change before the reply that follows from it leaves; a voter whose write fails keeps its old state and sends no reply. A worker that cannot store state MUST answer every request with `recovering`: with a `pre-vote` reply or a `refused` reply whose refusal is `recovering` and whose `highest` is `(0, 0)`. A worker that starts with stored state votes at once. A stored state that does not say whether its holder released counts as released; a stored `highest` may carry a sequence, and the next grant takes the next epoch all the same.
 
 **Verdicts.** A voter takes its verdicts from membership (section 9.2): a worker that joined or came back is alive, a suspected one is alive, one that died or left is dead, and, once the worker has run long enough to have heard the group, a worker that membership does not know is dead. It learns a worker's incarnation from the `hello` of each link the worker opens (section 9.1). A worker that membership tells it was suspected, and that refuted the suspicion, stops having the hold and asks again (section 7.5, candidate rule 4).
 
 **Rounds.** Each worker runs its hold's rounds at a pace of its own. The reference implementation runs a round every 100 ms unless the program sets another pace, with `step` 2, `retry` 4, `confirm_every` 5 and `stop_after` 20, and sends unanswered requests again every 2 rounds. Workers of a group MAY run with different paces and counts; they MUST use the same `k`.
 
-A `holder` frame lets the others know who has the hold, until the holder announces that it stopped or a newer epoch is announced. A worker that holds an older epoch than the one announced stops (section 7.5, candidate rule 4). Neither the frame nor its loss can break the properties of section 7.5.
+A `holder` frame lets the others know who has the hold, until the holder announces that it stopped or a newer epoch is announced. A worker that holds an older epoch than the one announced stops (section 7.5, candidate rule 4). Neither the frame nor its loss can break the properties of section 7.5. A worker keeps the certificates it hears of for its newest epochs, and two for one epoch with two holders give it the proofs of section 7.5.
+
+**Evidence.** A worker that finds a proof, or receives a valid `proof` frame, keeps it on stable storage when it has a data directory, stops counting the liar's replies and votes, and sends the proof on to the other workers in scope once. A worker that restarts reads its proofs back. Proofs are kept for good: the signatures in them stay valid.
 
 **Blob.** A declared `blob` object `name` (section 7.7) is carried by `blob` frames: `{"blob": {"name": name, "message": message}}`, between workers of the group. A blob's replica set is
 
@@ -1628,7 +1679,7 @@ The reference implementation asks with a deadline of 2 s, uses the timings of se
 
 #### 9.5.1 Holds lent to local clients (version 0, provisional)
 
-A worker MAY **lend** a hold it declares to the clients on its own node, so that a program that is not a worker can have the hold through it. A client is **local** when its link is a Unix-socket link (section 4.3) and the worker learned the client's process from the operating system (section 9.7, local identity). The worker answers a request from any other peer, workers of its group included, with the failure `denied`, and a request about a hold it does not lend with `not-found`.
+A worker MAY **lend** a machine hold it declares (section 7.5, instances) to the clients on its own node, so that a program that is not a worker can have the hold through it. Only a machine hold is lent: its voters are the workers on the node, so a client depends on no other node to have it. A client is **local** when its link is a Unix-socket link (section 4.3) and the worker learned the client's process from the operating system (section 9.7, local identity). The worker answers a request from any other peer, workers of its group included, with the failure `denied`, and a request about a hold it does not lend with `not-found`.
 
 The worker is the hold's candidate (section 7.5); the voters see only the worker, never the client. The worker has the hold for one client at a time, the **lessee**. Whether the client has the hold is what the worker last answered; neither side reads a clock to decide it.
 
@@ -1650,10 +1701,12 @@ The worker is the hold's candidate (section 7.5); the voters see only the worker
 | `{"handover": {"to": id}}` | this client has stopped acting; hand the hold over to worker `id` of the same group (section 7.5, candidate rule 7) | `"done"`; `"not-held"`; the failure `unavailable` |
 | `"holder"` | who has the hold, as the worker knows it | `holder` |
 | `"watch"` | send this connection the hold's news | `"done"`, then `local-hold-event` frames until the connection closes |
+| `"voters"` | the voters a sink pins to check certificates | `voters`; the failure `unavailable` while the worker does not know every voter's key |
 
 | Answer | Meaning |
 |---|---|
-| `{"held": {"token": t}}` | this client has the hold under epoch `t` (a map of `epoch` and `sequence`, section 9.5) |
+| `{"held": {"token": t, "certificate": c}}` | this client has the hold under epoch `t` (a map of `epoch` and `sequence`, section 9.5), which `c` certifies (section 9.5): the votes name the worker as holder |
+| `{"voters": {"instance": i, "keys": [k, ...]}}` | `i`: the instance's bytes (section 7.5); `k`: the voters' public keys, 32 bytes each, in ascending order |
 | `"not-held"` | this client does not have the hold |
 | `{"refused": refusal}` | the voters refused the attempt; `refusal` is encoded as in section 9.5, the most telling of the voters' refusals |
 | `"done"` | the request was carried out |
@@ -1661,7 +1714,7 @@ The worker is the hold's candidate (section 7.5); the voters see only the worker
 
 | `event` | Meaning |
 |---|---|
-| `{"held": t}` | the client that watches now has the hold under `t` |
+| `{"held": {"token": t, "certificate": c}}` | the client that watches now has the hold under `t`, certified by `c` |
 | `{"lost": t}` | the client that watches no longer has the hold it held under `t` |
 | `{"holder": {"worker": id, "token": t}}` | worker `id` has the hold under `t`, for itself or for one of its clients |
 
@@ -1674,8 +1727,9 @@ The worker is the hold's candidate (section 7.5); the voters see only the worker
 5. When the lessee's connection closes, because the client closed it or because its process ended and the operating system closed the socket, the worker MUST end the lending and release the hold at once.
 6. When the worker stops having the hold (section 7.5, candidate rule 4), the lending ends: the worker answers `"not-held"` from then on, and sends `{"lost": t}` to the lessee's watches. It does not acquire the hold again for that client.
 7. A hold the worker holds while it lends it to no client, such as one handed over to it while no client waits, it releases, unless a client is waiting; then that client becomes the lessee.
+8. While a lending runs, the worker does not hand the hold over on `back` (section 7.5, candidate rule 8): the lending ends only as rules 4 to 6 say.
 
-**Client rules.** The client MUST stop acting under the hold at once when an answer is `"not-held"` or an event is `lost`, and sends `t` with every effect, for the sink fence (section 7.5). It SHOULD ask the worker before every action, which also keeps the lending alive (worker rule 4). Before an effect on a sink that cannot check tokens, it MAY ask `confirm`, which narrows the time in which a newer holder may exist unknown to the worker; it cannot close it. A client that waits only so long sends `release` when it gives up.
+**Client rules.** The client MUST stop acting under the hold at once when an answer is `"not-held"` or an event is `lost`, and sends `t` and its certificate with every effect, for the sink fence (section 7.5). A sink that checks certificates pins what `voters` answers, through a channel it trusts. It SHOULD ask the worker before every action, which also keeps the lending alive (worker rule 4). Before an effect on a sink that cannot check tokens, it MAY ask `confirm`, which narrows the time in which a newer holder may exist unknown to the worker; it cannot close it. A client that waits only so long sends `release` when it gives up.
 
 ```mermaid
 sequenceDiagram
@@ -1684,8 +1738,8 @@ sequenceDiagram
     participant V as voters
     P->>W: local-hold acquire
     W->>V: pre-vote, grant (5, 0) (section 7.5)
-    V-->>W: granted
-    W-->>P: held, epoch (5, 0)
+    V-->>W: votes for (5, 0)
+    W-->>P: held, epoch (5, 0), certificate
     P->>W: local-hold held
     W-->>P: held, epoch (5, 0)
     P->>W: local-hold confirm
