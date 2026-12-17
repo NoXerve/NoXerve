@@ -471,7 +471,7 @@ impl Model for EpochModel {
             }
             Action::Resend(id) => {
                 let out = if let Some(c) = Self::client(id) {
-                    w.clients[c].running.as_ref()?.1.resend()
+                    w.clients[c].running.as_mut()?.1.tick()
                 } else {
                     w.replicas[Self::replica(id)?].recovery.as_ref()?.resend()
                 };

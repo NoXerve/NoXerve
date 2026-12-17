@@ -42,6 +42,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod blob;
+mod contention;
 pub mod effect;
 pub mod epoch;
 pub mod hold;

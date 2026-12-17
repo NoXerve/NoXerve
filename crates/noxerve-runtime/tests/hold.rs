@@ -640,3 +640,213 @@ fn a_sink_fences_former_holders() {
     assert_eq!(sink.accept(new, "job 2"), Ok(()));
     assert_eq!(sink.accept(new, "job 2"), Err(SinkRefusal::Duplicate));
 }
+
+/// Every worker's hold events, in the order they arrive.
+struct Journal {
+    events: Arc<Mutex<Vec<(usize, HoldEvent)>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Journal {
+    fn start(holds: &[Hold]) -> Self {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let tasks = holds
+            .iter()
+            .enumerate()
+            .map(|(i, hold)| {
+                let (mut news, log) = (hold.watch(), events.clone());
+                tokio::spawn(async move {
+                    while let Ok(e) = news.recv().await {
+                        if !matches!(e, HoldEvent::Confirmed(_)) {
+                            log.lock().unwrap().push((i, e));
+                        }
+                    }
+                })
+            })
+            .collect();
+        Journal { events, tasks }
+    }
+
+    fn text(&self) -> String {
+        let events = self.events.lock().unwrap();
+        events
+            .iter()
+            .map(|(i, e)| format!("{i}: {e:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The next event of `news` that `pick` takes; with none in time, the
+    /// test fails and shows every event so far.
+    async fn next<T>(
+        &self,
+        news: &mut tokio::sync::broadcast::Receiver<HoldEvent>,
+        what: &str,
+        mut pick: impl FnMut(HoldEvent) -> Option<T>,
+    ) -> T {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), news.recv()).await {
+                Ok(Ok(e)) => {
+                    if let Some(t) = pick(e) {
+                        return t;
+                    }
+                }
+                other => panic!("{what}: {other:?}\n{}", self.text()),
+            }
+        }
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// Hands `hold` over to `to`, once a link has told this worker `to`'s
+/// lifetime: until then the handover is refused, and nothing changes.
+async fn hand_over(hold: &Hold, to: WorkerId) -> Result<(), HoldError> {
+    for _ in 0..1_000 {
+        match hold.handover(to).await {
+            Err(HoldError::UnknownSuccessor) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            done => return done,
+        }
+    }
+    panic!("never: a link tells the holder its successor's lifetime");
+}
+
+/// Every worker contends, as a service with one holder process per node
+/// does. The first-ranked worker hands the hold to the second, which hands
+/// it back, again and again: each successor holds the epoch it is handed,
+/// or a newer one it asked for itself meanwhile, and keeps it, for the
+/// worker that ranks last asks in vain and nobody else asks. A successor
+/// never loses the hold unless it hands it on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successor_keeps_the_hold_it_was_handed() {
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(dir.path(), 3, &options(), true).await;
+    let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
+    let ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
+    let order = succession(
+        &GroupSalt::derive(SERVICE.as_bytes()),
+        &workers[0].view(),
+        HOLD.as_bytes(),
+    );
+    let index = |w: WorkerId| ids.iter().position(|&i| i == w).unwrap();
+    let (a, b, c) = (index(order[0]), index(order[1]), index(order[2]));
+    let journal = Journal::start(&holds);
+    let mut contenders = tokio::task::JoinSet::new();
+    for hold in &holds {
+        let hold = hold.clone();
+        contenders.spawn(async move { hold.acquire().await });
+    }
+    until("the first-ranked worker holds", || {
+        holds[a].held().is_some()
+    })
+    .await;
+    let mut held = holds[a].held().unwrap();
+    for round in 0..8 {
+        let (from, to) = if round % 2 == 0 { (a, b) } else { (b, a) };
+        let mut news = holds[to].watch();
+        let handed = hand_over(&holds[from], ids[to]).await;
+        assert!(
+            matches!(handed, Ok(()) | Err(HoldError::NoMajority)),
+            "handover {round}: {handed:?}\n{}",
+            journal.text()
+        );
+        let what = format!("handover {round}: the successor holds");
+        let token = journal
+            .next(&mut news, &what, |e| match e {
+                HoldEvent::Held(t) => Some(t),
+                _ => None,
+            })
+            .await;
+        assert!(token > held, "handover {round}: {token:?} after {held:?}");
+        held = token;
+        // The successor keeps the hold through many confirms, while the
+        // last-ranked worker keeps asking.
+        let mut confirmed = 0;
+        while confirmed < 10 {
+            match journal.next(&mut news, &what, Some).await {
+                HoldEvent::Confirmed(t) if t == token => confirmed += 1,
+                HoldEvent::Lost(t, why) => panic!(
+                    "handover {round}: the successor lost {t:?}: {why:?}\n{}",
+                    journal.text()
+                ),
+                _ => {}
+            }
+        }
+        assert_eq!(holds[to].held(), Some(token));
+        assert!(holds[c].held().is_none());
+    }
+    contenders.abort_all();
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+/// Every worker contends all along, as a service with one holder process
+/// per node does: the first-ranked worker hands the hold to another and
+/// asks for it again at once. Told by the first-ranked worker that it is
+/// back, the successor hands the hold on, and the hold ends with the
+/// first-ranked worker again, every time: someone always holds it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handed_hold_returns_to_the_first_ranked_contender() {
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(dir.path(), 3, &options(), true).await;
+    let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
+    let ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
+    let order = succession(
+        &GroupSalt::derive(SERVICE.as_bytes()),
+        &workers[0].view(),
+        HOLD.as_bytes(),
+    );
+    let index = |w: WorkerId| ids.iter().position(|&i| i == w).unwrap();
+    let a = index(order[0]);
+    let recorder = Recorder::start(holds.clone());
+    let journal = Journal::start(&holds);
+    let mut contenders = tokio::task::JoinSet::new();
+    for hold in &holds {
+        let hold = hold.clone();
+        contenders.spawn(async move { hold.acquire().await });
+    }
+    until("the first-ranked worker holds", || {
+        holds[a].held().is_some()
+    })
+    .await;
+    let mut held = holds[a].held().unwrap();
+    for round in 0..6 {
+        let to = index(order[1 + round % 2]);
+        let handed = hand_over(&holds[a], ids[to]).await;
+        assert!(
+            matches!(handed, Ok(()) | Err(HoldError::NoMajority)),
+            "handover {round}: {handed:?}\n{}",
+            journal.text()
+        );
+        // The first-ranked worker contends again at once.
+        let hold = holds[a].clone();
+        contenders.spawn(async move { hold.acquire().await });
+        for _ in 0..1_000 {
+            if holds[a].held().is_some_and(|t| t > held) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            holds[a].held().is_some_and(|t| t > held),
+            "handover {round}: the hold never returned\n{}",
+            journal.text()
+        );
+        held = holds[a].held().unwrap();
+    }
+    contenders.abort_all();
+    // Each epoch had one holder, and epochs only grew.
+    recorder.check();
+    for w in workers {
+        w.shutdown().await;
+    }
+}

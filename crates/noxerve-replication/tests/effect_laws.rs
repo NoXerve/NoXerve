@@ -81,7 +81,9 @@ fn action() -> impl Strategy<Value = Action> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
     Reading,
-    Read(Slot),
+    /// It read the slot, when the key's run, if any, was the given one,
+    /// with the given outcome, if it had one.
+    Read(Slot, Option<u64>, Option<Vec<u8>>),
     Running,
     Stopped,
 }
@@ -122,6 +124,8 @@ fn run(actions: &[Action]) -> Result<(), String> {
     // Per key: the roots that used the current run's record, and its outcome.
     let mut users: BTreeMap<KeyHash, BTreeSet<Root>> = BTreeMap::new();
     let mut outcome: BTreeMap<KeyHash, Vec<u8>> = BTreeMap::new();
+    // Per key: the run of its current record, by the run of its claim.
+    let mut run_of: BTreeMap<KeyHash, u64> = BTreeMap::new();
     let mut runs = 0u64;
     let mut incarnation = [1u64; STARTS as usize];
     // Every (key, root) that ran or used a record of the key.
@@ -196,12 +200,16 @@ fn run(actions: &[Action]) -> Result<(), String> {
                 let n = attempts.len();
                 let a = &mut attempts[i % n];
                 if a.phase == Phase::Reading {
-                    a.phase = Phase::Read(cell.clone());
+                    a.phase = Phase::Read(
+                        cell.clone(),
+                        run_of.get(&a.key).copied(),
+                        outcome.get(&a.key).cloned(),
+                    );
                 }
             }
             Action::Write { a: i, lost } if !attempts.is_empty() => {
                 let i = i % attempts.len();
-                let Phase::Read(seen) = attempts[i].phase.clone() else {
+                let Phase::Read(seen, read_run, read_outcome) = attempts[i].phase.clone() else {
                     continue;
                 };
                 let a = attempts[i].clone();
@@ -216,10 +224,14 @@ fn run(actions: &[Action]) -> Result<(), String> {
                         continue;
                     }
                     Step::Replay(o) => {
-                        if outcome.get(&a.key) != Some(&o) {
+                        // The outcome of the run whose record it read, which
+                        // a newer run of the key may have replaced since.
+                        if read_outcome.as_ref() != Some(&o) {
                             return Err(format!("replayed {o:?}, not the outcome of the run"));
                         }
-                        users.entry(a.key).or_default().insert(a.root);
+                        if read_run == run_of.get(&a.key).copied() {
+                            users.entry(a.key).or_default().insert(a.root);
+                        }
                         used.insert((a.key, a.root));
                         attempts[i].phase = Phase::Stopped;
                         continue;
@@ -251,6 +263,7 @@ fn run(actions: &[Action]) -> Result<(), String> {
                 cell = next.0;
                 if next.1 {
                     outcome.remove(&a.key);
+                    run_of.insert(a.key, a.claim.run);
                 }
                 // A claim that takes effect is the key's run: the function
                 // runs under it, now or once the attempt learns of it.
@@ -306,6 +319,45 @@ fn run(actions: &[Action]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Found under coverage: a worker that has not heard that its caller's
+/// start is over reads the record of key 1, done by run 0; the start ends,
+/// collection drops the record, and a root of the next start runs the key
+/// again. The first attempt then replays what it read: run 0's outcome,
+/// the right answer for its root, though the key's newest run is another.
+#[test]
+fn a_replay_answers_with_the_run_it_read() {
+    let attempt = |k, n, deaf| Action::Attempt {
+        k,
+        s: 0,
+        n,
+        late: false,
+        deaf,
+    };
+    let write = |a| Action::Write { a, lost: false };
+    let mut actions = vec![
+        attempt(1, 1, false),
+        Action::Read(0),
+        write(0),
+        Action::Finish(0),
+        attempt(1, 0, true),
+        Action::Read(13745),
+        write(10237),
+    ];
+    actions.extend(std::iter::repeat_n(attempt(0, 0, false), 5));
+    actions.push(Action::Read(21967));
+    actions.extend(std::iter::repeat_n(attempt(0, 0, false), 3));
+    actions.push(Action::Over(0));
+    actions.extend([
+        attempt(0, 0, false),
+        attempt(1, 0, false),
+        attempt(0, 0, false),
+    ]);
+    actions.extend([Action::Read(2013), write(50516)]);
+    actions.extend(std::iter::repeat_n(attempt(0, 0, false), 8));
+    actions.push(write(15310));
+    assert_eq!(run(&actions), Ok(()));
 }
 
 proptest! {

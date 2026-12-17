@@ -37,6 +37,16 @@ use clap::Parser;
 use noxerve_runtime::{HoldError, HoldEvent, HoldOptions, Token, Worker};
 use tokio::io::AsyncBufReadExt;
 
+/// Prints a line on standard output, like `println!`, but drops it when
+/// the output is closed (its reader went away, as when a pipe's reader
+/// exits first) rather than panic.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 /// The service this example's workers run.
 const SERVICE: &str = "org.noxerve.example.hold";
 
@@ -91,19 +101,19 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.join(addr);
     }
     let worker = builder.start().await?;
-    println!("worker: {}", worker.id());
-    println!("listen: {}", worker.addrs()[0]);
+    say!("worker: {}", worker.id());
+    say!("listen: {}", worker.addrs()[0]);
 
     let hold = worker.hold(HOLD)?;
     let mut news = hold.watch();
     tokio::spawn(async move {
         while let Ok(event) = news.recv().await {
             match event {
-                HoldEvent::Held(t) => println!("held {}", token(t)),
-                HoldEvent::Lost(t, why) => println!("lost {} {why:?}", token(t)),
+                HoldEvent::Held(t) => say!("held {}", token(t)),
+                HoldEvent::Lost(t, why) => say!("lost {} {why:?}", token(t)),
                 HoldEvent::Confirmed(_) => {}
-                HoldEvent::Holder(w, t) => println!("holder {w} {}", token(t)),
-                HoldEvent::Evicted(w) => println!("evicted {w}"),
+                HoldEvent::Holder(w, t) => say!("holder {w} {}", token(t)),
+                HoldEvent::Evicted(w) => say!("evicted {w}"),
             }
         }
     });
@@ -115,7 +125,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             match contender.acquire().await {
                 Ok(_) => {
                     if let Some(voters) = contender.voters() {
-                        println!("voters: {voters:?}");
+                        say!("voters: {voters:?}");
                     }
                     break;
                 }
@@ -130,7 +140,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let _ = hold.release().await;
     }
     worker.shutdown().await;
-    println!("left the group");
+    say!("left the group");
     Ok(())
 }
 
