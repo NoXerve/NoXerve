@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
-    HoldReply, HoldRequest, HoldVoter, Holder, Verdict, VoterDurable, recovering,
+    HoldReply, HoldRequest, HoldVoter, Holder, MoveCertificate, MoveDurable, MoveReply, MoveVote,
+    Verdict, VoterDurable, recovering,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +36,8 @@ impl VoterStore for FileStore {
     }
 }
 
-/// The voter's durable state as stored, with the voter set it is pinned to.
+/// The voter's durable state as stored, with the voter set it is pinned to
+/// and what it keeps of moves of that set.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct Stored {
@@ -48,10 +50,17 @@ pub(crate) struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) released: Option<bool>,
     pub(crate) version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) moving: Option<wire::HoldMoveState>,
 }
 
 impl Stored {
-    pub(crate) fn new(worker: WorkerId, d: VoterDurable, voters: Option<Vec<WorkerId>>) -> Self {
+    pub(crate) fn new(
+        worker: WorkerId,
+        d: VoterDurable,
+        voters: Option<Vec<WorkerId>>,
+        moving: &MoveDurable,
+    ) -> Self {
         Self {
             worker,
             voters,
@@ -60,6 +69,17 @@ impl Stored {
             holder_incarnation: d.holder.map(|h| h.incarnation),
             released: Some(d.released),
             version: d.version,
+            moving: (*moving != MoveDurable::default())
+                .then(|| crate::hold::move_state_to_wire(moving)),
+        }
+    }
+
+    /// What the voter keeps of moves; `None` if a stored seal is
+    /// malformed.
+    pub(crate) fn moving(&self) -> Option<MoveDurable> {
+        match &self.moving {
+            None => Some(MoveDurable::default()),
+            Some(m) => crate::hold::move_state_from_wire(m.clone()),
         }
     }
 
@@ -93,6 +113,9 @@ pub(crate) enum Decision {
     },
     /// The request named a voter set other than the pinned one.
     Voters(Vec<WorkerId>),
+    /// The request named a voter set that moved: the moves, from the first
+    /// set of the hold to the one the voter is pinned to.
+    Moved(Vec<MoveCertificate>),
     /// The voter is not pinned, and the request named a set other than the
     /// one placement over its base gives: no answer.
     Disagree,
@@ -122,14 +145,14 @@ impl Desk {
     pub(crate) fn new(
         me: WorkerId,
         store: Option<Arc<dyn VoterStore>>,
-        stored: Option<(VoterDurable, Option<Vec<WorkerId>>)>,
+        stored: Option<(VoterDurable, Option<Vec<WorkerId>>, MoveDurable)>,
     ) -> Self {
-        let (durable, pinned) = stored.unwrap_or_default();
+        let (durable, pinned, moving) = stored.unwrap_or_default();
         Self {
             me,
             store,
             state: Mutex::new(DeskState {
-                voter: HoldVoter::from_durable(durable),
+                voter: HoldVoter::from_durable(durable).with_moving(moving),
                 pinned,
             }),
             turn: tokio::sync::Mutex::new(()),
@@ -150,6 +173,11 @@ impl Desk {
         self.lock().pinned.clone()
     }
 
+    /// The moves that brought the hold to the set the voter is pinned to.
+    pub(crate) fn moves(&self) -> Vec<MoveCertificate> {
+        self.lock().voter.moving().moves.clone()
+    }
+
     /// Takes in membership's verdict on `member`'s lifetime.
     pub(crate) fn verdict(&self, member: WorkerId, verdict: Verdict) {
         self.lock().voter.verdict(member, verdict);
@@ -168,14 +196,14 @@ impl Desk {
             return true;
         };
         let _turn = self.turn.lock().await;
-        let durable = {
+        let (durable, moving) = {
             let st = self.lock();
             if st.pinned.is_some() {
                 return true;
             }
-            st.voter.durable()
+            (st.voter.durable(), st.voter.moving().clone())
         };
-        let bytes = wire::to_cbor(&Stored::new(self.me, durable, Some(set.clone())));
+        let bytes = wire::to_cbor(&Stored::new(self.me, durable, Some(set.clone()), &moving));
         let store = store.clone();
         match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
             Ok(Ok(())) => {
@@ -189,8 +217,8 @@ impl Desk {
     /// Decides on `request` from `from`, which names `voters`; stores the
     /// change, if any, before it returns the answer. `agreed` is the set
     /// placement over this worker's base gives, which a voter not pinned
-    /// yet requires; `None` while this worker catches up, when the voter
-    /// answers `recovering`.
+    /// yet requires; `None` while this worker catches up, when a voter not
+    /// pinned yet answers `recovering`.
     pub(crate) async fn vote(
         &self,
         from: WorkerId,
@@ -198,16 +226,31 @@ impl Desk {
         request: &HoldRequest,
         agreed: Option<&[WorkerId]>,
     ) -> Decision {
-        let (Some(store), Some(agreed)) = (&self.store, agreed) else {
-            return Decision::Reply {
-                reply: recovering(request),
-                pinned: None,
-            };
+        let recovering = || Decision::Reply {
+            reply: recovering(request),
+            pinned: None,
+        };
+        let Some(store) = &self.store else {
+            return recovering();
         };
         let _turn = self.turn.lock().await;
         let (vote, pin, pinned) = {
             let st = self.lock();
+            // A voter not pinned yet has no set to vote for while its
+            // worker catches up; a pinned one, by a grant it stored or a
+            // move it installed, has.
+            let Some(agreed) = agreed.or(st.pinned.as_ref().map(|_| voters)) else {
+                return recovering();
+            };
             match &st.pinned {
+                // A set that moved on to the pinned one: the candidate is
+                // told the moves, and follows them.
+                Some(p)
+                    if p.as_slice() != voters
+                        && st.voter.moving().moves.iter().any(|m| m.from == voters) =>
+                {
+                    return Decision::Moved(st.voter.moving().moves.clone());
+                }
                 Some(p) if p.as_slice() != voters => return Decision::Voters(p.clone()),
                 // A set placement does not give: the voter votes for none
                 // but the one it gives, and names none, since a set it
@@ -220,7 +263,8 @@ impl Desk {
             (vote, pin.clone(), pin.or_else(|| st.pinned.clone()))
         };
         if let Some(durable) = vote.store {
-            let bytes = wire::to_cbor(&Stored::new(self.me, durable, pinned));
+            let moving = self.lock().voter.moving().clone();
+            let bytes = wire::to_cbor(&Stored::new(self.me, durable, pinned, &moving));
             let store = store.clone();
             match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
                 Ok(Ok(())) => {}
@@ -237,6 +281,52 @@ impl Desk {
             reply: vote.reply,
             pinned: pin,
         }
+    }
+
+    /// Decides on a step of a move of the voter set by `decide`, given the
+    /// voter and the set it is pinned to (empty if none), as
+    /// [`noxerve_replication::hold::decide`] says; stores the change, if
+    /// any, before it returns the answer, with the set the voter is pinned
+    /// to from now on if that changes. `None` without durable storage,
+    /// when the voter takes no part in moves.
+    pub(crate) async fn step_move(
+        &self,
+        decide: impl FnOnce(&HoldVoter, &[WorkerId]) -> MoveVote,
+    ) -> Result<Option<(MoveReply, Option<Vec<WorkerId>>)>, std::io::Error> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let _turn = self.turn.lock().await;
+        let (vote, durable, pinned) = {
+            let st = self.lock();
+            let set = st.pinned.clone().unwrap_or_default();
+            let vote = decide(&st.voter, &set);
+            (vote, st.voter.durable(), st.pinned.clone())
+        };
+        if vote.store.is_some() || vote.moving.is_some() || vote.pin.is_some() {
+            let durable = vote.store.unwrap_or(durable);
+            let moving = vote
+                .moving
+                .clone()
+                .unwrap_or_else(|| self.lock().voter.moving().clone());
+            let pinned = vote.pin.clone().or(pinned);
+            let bytes = wire::to_cbor(&Stored::new(self.me, durable, pinned, &moving));
+            let store = store.clone();
+            match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+            }
+            let mut st = self.lock();
+            if let Some(d) = vote.store {
+                st.voter.stored(d);
+            }
+            st.voter.stored_moving(moving);
+            if vote.pin.is_some() {
+                st.pinned.clone_from(&vote.pin);
+            }
+        }
+        Ok(Some((vote.reply, vote.pin)))
     }
 }
 
@@ -382,7 +472,11 @@ mod tests {
         let desk = Desk::new(
             7,
             Some(hook(false).0),
-            Some((VoterDurable::default(), Some(vec![5, 7, 9]))),
+            Some((
+                VoterDurable::default(),
+                Some(vec![5, 7, 9]),
+                MoveDurable::default(),
+            )),
         );
         let d = desk.vote(10, &[7], &grant(1, 1), Some(&[7])).await;
         assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
@@ -397,6 +491,85 @@ mod tests {
             self.0.lock().unwrap().push(bytes.to_vec());
             Ok(())
         }
+    }
+
+    /// A voter a move installed: pinned to the new set, it names the moves
+    /// to a request for the old set, and votes on the new one while its
+    /// worker still catches up.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_voter_a_move_installed_names_the_moves_and_votes() {
+        use noxerve_replication::hold::{
+            Ballot, Faults, MoveCertificate, MoveContext, MoveRequest, MoveSeal, Scheme, Signer,
+            worker_of_key,
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let first = worker_of_key(&key.key());
+        let instance = noxerve_replication::hold::Instance::default();
+        let from = vec![first];
+        let mut to = vec![first, 7, 9];
+        to.sort_unstable();
+        let ballot = Ballot {
+            round: 1,
+            mover: first,
+        };
+        let held = Token {
+            epoch: 4,
+            sequence: 0,
+        };
+        let holder = Holder {
+            worker: first,
+            incarnation: 1,
+        };
+        let seal = MoveSeal::sign(&instance, 0, ballot, &from, &to, held, Some(holder), &key);
+        let chain = vec![MoveCertificate {
+            ballot,
+            from: from.clone(),
+            to: to.clone(),
+            seals: vec![seal],
+        }];
+        let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
+        let mine = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let install = MoveRequest::Install {
+            chain: chain.clone(),
+        };
+        let (reply, pin) = desk
+            .step_move(|voter, set| {
+                let cx = MoveContext {
+                    me: 7,
+                    instance: &instance,
+                    faults: Faults::Crash,
+                    scheme: Scheme::ED25519,
+                    trust: 0,
+                    signer: &mine,
+                };
+                voter.move_vote(set, &install, &cx)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, MoveReply::Installed);
+        assert_eq!(pin.as_ref(), Some(&to));
+        assert_eq!(desk.pinned(), Some(to.clone()));
+        assert_eq!(desk.durable().highest, held);
+        assert_eq!(desk.moves(), chain);
+        // A request for the old set gets the moves.
+        let d = desk.vote(10, &from, &grant(1, 5), None).await;
+        assert!(matches!(&d, Decision::Moved(c) if *c == chain), "{d:?}");
+        // One for the new set is voted on, though the worker catches up.
+        let d = desk.vote(10, &to, &grant(1, 5), None).await;
+        assert!(
+            matches!(
+                d,
+                Decision::Reply {
+                    reply: HoldReply::Refused {
+                        refusal: Refusal::Held { .. },
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{d:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -505,7 +678,7 @@ mod tests {
         );
         assert!(matches!(reply, HoldReply::Granted { token, .. } if token == next));
         // Once stored again, the record keeps everything.
-        let again = Stored::new(7, voter.durable(), stored.voters.clone());
+        let again = Stored::new(7, voter.durable(), stored.voters.clone(), voter.moving());
         let bytes = wire::to_cbor(&again);
         let back: Stored = wire::from_cbor(&bytes).unwrap();
         assert_eq!(back.durable(), voter.durable());

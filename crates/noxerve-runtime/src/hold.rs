@@ -166,14 +166,15 @@ use noxerve_membership::Status;
 use noxerve_net::{PeerId, PeerKey};
 use noxerve_placement::{View, WorkerId};
 use noxerve_replication::Incarnation;
+use noxerve_replication::hold::{
+    Ballot, HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Holder,
+    Instance, MoveCertificate, MoveContext, MoveDurable, MoveOutcome, MoveReply, MoveRequest,
+    MoveSeal, Mover, Output, PeerMessage, RoundId, Scheme, Sealed, Signature, SignedReply,
+    SignedVote, Signer, StopReason, Verdict, VoteSeal, VoterKey, follow, succession, worker_of_key,
+};
 pub use noxerve_replication::hold::{
     Certificate, CertificateError, Fence, FenceRefusal, Proof, Refusal, SinkFence, SinkRefusal,
     VoterSet,
-};
-use noxerve_replication::hold::{
-    HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Holder, Instance,
-    Output, PeerMessage, RoundId, Scheme, Signature, SignedReply, SignedVote, Signer, StopReason,
-    Verdict, VoteSeal, VoterKey, succession, worker_of_key,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
@@ -182,8 +183,9 @@ use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
 use crate::machines::pins::Pins;
 use crate::mesh::{Link, Mesh};
 use crate::wire::{
-    self, HoldCertificate, HoldFrame, HoldHolder, HoldMessage, HoldPeer, HoldProof, HoldRefusal,
-    HoldRound, HoldSeal, HoldToken, HoldVote,
+    self, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldMessage, HoldMoveCertificate,
+    HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldMoveState, HoldPeer, HoldProof, HoldRefusal,
+    HoldRound, HoldSeal, HoldSealedMove, HoldToken, HoldVote,
 };
 use crate::worker::WorkerError;
 
@@ -741,6 +743,13 @@ const PROBE_ROUNDS: u64 = 10;
 /// Epochs whose certificates a worker keeps, to find two for one epoch.
 const KNOWN_EPOCHS: usize = 16;
 
+/// Rounds of the hold between two sends of a move's unanswered requests.
+const MOVE_RESEND: u64 = 2;
+
+/// Rounds of the hold a move runs before its mover gives it up; it moves
+/// again, under a larger ballot, after its rank's wait.
+const MOVE_ATTEMPT: u64 = 20;
+
 /// Signs a voter's answers with the worker's peer key.
 struct PeerSigner<'a>(&'a PeerKey);
 
@@ -840,6 +849,18 @@ struct RtState {
     evicted: BTreeSet<VoterKey>,
     /// Rounds until the next ask for voters' keys.
     probe_in: u64,
+    /// The moves that brought the hold to `voters`, oldest first.
+    moves: Vec<MoveCertificate>,
+    /// The move of the voter set this worker runs, if any.
+    mover: Option<Mover>,
+    /// The largest ballot round of a move this worker used or was refused
+    /// for: its next move goes above it.
+    move_round: u64,
+    /// Rounds until this worker may move the voter set again.
+    move_wait: u64,
+    /// A voter said it promised a move of the set: this worker completes
+    /// it.
+    frozen: bool,
 }
 
 impl RtState {
@@ -883,7 +904,11 @@ impl Drop for Busy<'_> {
 /// What a voter answers.
 enum Answer {
     Reply(SignedReply),
+    /// The voter's pinned set, or none if it is not pinned and the request
+    /// named a set placement does not give.
     Voters(Vec<WorkerId>),
+    /// The moves from the set the request named to the voter's.
+    Moved(Vec<MoveCertificate>),
 }
 
 /// Where the voter of hold `name` keeps its state in `data_dir`. A data
@@ -919,14 +944,17 @@ impl HoldRt {
                     let stored: Stored = wire::from_cbor(&bytes).map_err(|f| {
                         WorkerError::Invalid(format!("{}: {}", path.display(), f.message))
                     })?;
+                    let moving = stored.moving().ok_or_else(|| {
+                        WorkerError::Invalid(format!("{}: a malformed move", path.display()))
+                    })?;
                     // Another worker's state: this worker never voted.
-                    (stored.worker == me).then(|| (stored.durable(), stored.voters))
+                    (stored.worker == me).then(|| (stored.durable(), stored.voters, moving))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             },
         };
-        let pinned = stored.as_ref().and_then(|(_, p)| p.clone());
+        let pinned = stored.as_ref().and_then(|(_, p, _)| p.clone());
         let store = file.map(|f| Arc::new(FileStore(f)) as Arc<dyn VoterStore>);
         let evidence = data_dir.map(|d| d.join("evidence"));
         let evicted = match &evidence {
@@ -971,6 +999,11 @@ impl HoldRt {
                 known: BTreeMap::new(),
                 evicted,
                 probe_in: 0,
+                moves: Vec::new(),
+                mover: None,
+                move_round: 0,
+                move_wait: 0,
+                frozen: false,
             }),
             advert: Mutex::new(pinned),
             rounds: AtomicU64::new(0),
@@ -1226,6 +1259,7 @@ impl HoldRt {
                 None => self.after(&mut st),
             }
             self.probe(mesh, &mut st);
+            self.move_round(mesh, &mut st);
         }
         drop(st);
         self.ticked.notify_waiters();
@@ -1347,6 +1381,7 @@ impl HoldRt {
             for &key in &st.evicted {
                 candidate.evict(key);
             }
+            candidate.moved(st.moves.clone());
             st.cand_voters = voters;
             st.candidate = Some(candidate);
         } else if let Some(c) = st.candidate.as_mut() {
@@ -1548,7 +1583,8 @@ impl HoldRt {
             }
             match answer {
                 Answer::Reply(reply) => rt.take_reply(&mesh, &mut st, rt.me, reply),
-                Answer::Voters(set) => rt.adopt(&mesh, &mut st, set),
+                Answer::Voters(set) => rt.adopt(&mesh, &mut st, rt.me, set),
+                Answer::Moved(chain) => rt.take_moves(&mesh, &mut st, chain),
             }
         });
     }
@@ -1705,6 +1741,7 @@ impl HoldRt {
                 self.remember(mesh, st, certificate);
             }
             MachineEvent::NotHandedOver { .. } => st.not_handed += 1,
+            MachineEvent::Moving => st.frozen = true,
         }
     }
 
@@ -1773,7 +1810,10 @@ impl HoldRt {
                 Some(Answer::Reply(reply))
             }
             Decision::Voters(set) => Some(Answer::Voters(set)),
-            Decision::Disagree => None,
+            Decision::Moved(chain) => Some(Answer::Moved(chain)),
+            // Not pinned: it says so, so that a candidate that knows moves
+            // ending at the set it named installs them.
+            Decision::Disagree => Some(Answer::Voters(Vec::new())),
             Decision::Failed(e) => {
                 fault(
                     mesh,
@@ -1849,6 +1889,7 @@ impl HoldRt {
                             },
                         },
                         Some(Answer::Voters(pinned)) => HoldMessage::Voters(pinned),
+                        Some(Answer::Moved(chain)) => HoldMessage::Moved(chain_to_wire(&chain)),
                         None => return,
                     };
                     // Posting only queues the frame.
@@ -1877,7 +1918,24 @@ impl HoldRt {
                 let mut st = self.lock();
                 self.take_reply(mesh, &mut st, from, signed);
             }
-            HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), set),
+            HoldMessage::Voters(set) => self.adopt(mesh, &mut self.lock(), from, set),
+            HoldMessage::Moved(chain) => {
+                if let Some(chain) = chain_from_wire(chain) {
+                    self.take_moves(mesh, &mut self.lock(), chain);
+                }
+            }
+            HoldMessage::Move(request) => {
+                if let Some(request) = move_request_from_wire(request) {
+                    self.vote_move(mesh, from, request);
+                }
+                return;
+            }
+            HoldMessage::MoveReply(reply) => {
+                if let Some(reply) = move_reply_from_wire(reply) {
+                    let mut st = self.lock();
+                    self.take_move_reply(mesh, &mut st, from, reply);
+                }
+            }
             HoldMessage::PinQuery { .. } | HoldMessage::PinAnswer { .. } => {}
             HoldMessage::Peer { voters, message } => {
                 let Some(message) = peer_from_wire(message) else {
@@ -1978,10 +2036,292 @@ impl HoldRt {
         self.wake.notify_one();
     }
 
+    /// The set a move of `voters` goes to: `voters` and the first workers
+    /// of the succession order over this worker's base that are not in it,
+    /// up to the `k` voters [`HoldRt::placed`] would place; `None` if
+    /// `voters` has `k` already, or the base too few others.
+    fn grown(&self, mesh: &Mesh, voters: &[WorkerId]) -> Option<Vec<WorkerId>> {
+        let placed = self.placed(mesh, voters)?;
+        if placed.len() <= voters.len() {
+            return None;
+        }
+        let base: BTreeSet<WorkerId> = crate::replicas::Replicas::pin_base(mesh, voters)
+            .into_iter()
+            .filter(|&w| voters.contains(&w) || self.in_scope(mesh, w))
+            .collect();
+        let order = succession(mesh.salt(), &View::new(0, base), self.name.as_bytes());
+        let mut to: Vec<WorkerId> = voters.to_vec();
+        to.extend(
+            order
+                .into_iter()
+                .filter(|w| !voters.contains(w))
+                .take(placed.len() - voters.len()),
+        );
+        to.sort_unstable();
+        (to.len() == placed.len()).then_some(to)
+    }
+
+    /// One round of moves of the voter set. A move under way ticks. Else,
+    /// once this worker caught up and its `pins` state machine settled, it
+    /// starts one if it holds the hold on fewer voters than placement over
+    /// the universe gives now, or if a voter said it promised a move, which
+    /// this worker then completes: under a ballot above every one it saw,
+    /// after its rank's wait if a larger ballot refused it.
+    fn move_round(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        if let Some(m) = st.mover.as_mut() {
+            let out = m.tick();
+            self.send_moves(mesh, out);
+            self.after_move(mesh, st);
+            return;
+        }
+        if st.move_wait > 0 {
+            st.move_wait -= 1;
+            return;
+        }
+        if mesh.pins(Pins::is_catching_up) || !mesh.pins(Pins::is_settled) {
+            return;
+        }
+        let Some(voters) = st.voters.clone().filter(|_| !st.chosen) else {
+            return;
+        };
+        // A worker that places no larger set leaves a frozen set to one
+        // that does: its universe is behind the mover's, and grows.
+        let Some(to) = self
+            .grown(mesh, &voters)
+            .filter(|_| st.frozen || Self::holding(st).is_some())
+        else {
+            return;
+        };
+        st.frozen = false;
+        let Ok(config) = self.options.config(voters.clone(), self.instance(mesh)) else {
+            return;
+        };
+        st.move_round += 1;
+        let ballot = Ballot {
+            round: st.move_round,
+            mover: self.me,
+        };
+        let (mover, out) = Mover::start(
+            config.instance().clone(),
+            config.faults(),
+            config.scheme(),
+            ballot,
+            voters,
+            to,
+            st.moves.clone(),
+            MOVE_RESEND,
+            MOVE_ATTEMPT,
+        );
+        st.mover = Some(mover);
+        self.send_moves(mesh, out);
+    }
+
+    /// Sends a mover's requests: to this worker's own voter in a task, to
+    /// the others as frames.
+    fn send_moves(&self, mesh: &Arc<Mesh>, out: Vec<(WorkerId, MoveRequest)>) {
+        for (to, request) in out {
+            self.send_move(mesh, to, request);
+        }
+    }
+
+    fn send_move(&self, mesh: &Arc<Mesh>, to: WorkerId, request: MoveRequest) {
+        if to == self.me {
+            self.vote_move(mesh, self.me, request);
+        } else {
+            self.send(mesh, to, HoldMessage::Move(move_request_to_wire(&request)));
+        }
+    }
+
+    /// Takes a voter's answer to this worker's move.
+    fn take_move_reply(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        from: WorkerId,
+        reply: MoveReply,
+    ) {
+        if let MoveReply::Refused { promised } = &reply {
+            st.move_round = st.move_round.max(promised.round);
+        }
+        let Some(m) = st.mover.as_mut() else {
+            return;
+        };
+        let out = m.handle(from, reply);
+        self.send_moves(mesh, out);
+        self.after_move(mesh, st);
+    }
+
+    /// Ends a move that ended: its moves are taken; a refused or given-up
+    /// mover waits its rank's rounds before it moves again.
+    fn after_move(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        let Some(outcome) = st.mover.as_ref().and_then(Mover::outcome) else {
+            return;
+        };
+        st.mover = None;
+        match outcome {
+            MoveOutcome::Moved { chain } => self.take_moves(mesh, st, chain),
+            MoveOutcome::Refused { promised } => {
+                st.move_round = st.move_round.max(promised.round);
+                st.move_wait = self.move_wait(st);
+            }
+            MoveOutcome::GaveUp => st.move_wait = self.move_wait(st),
+        }
+    }
+
+    /// The rounds a worker waits before it moves again: by its rank, so
+    /// that the first in the succession order moves first.
+    fn move_wait(&self, st: &RtState) -> u64 {
+        let rank = st.candidate.as_ref().map_or(0, HoldCandidate::rank);
+        1 + u64::from(rank) * u64::from(self.options.step)
+    }
+
+    /// Hands a move request from `from` to this worker's voter, in a task:
+    /// the voter stores before it answers. A voter whose set the move
+    /// installs pins to the new set and advertises it.
+    fn vote_move(&self, mesh: &Arc<Mesh>, from: WorkerId, request: MoveRequest) {
+        let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let instance = rt.instance(&mesh);
+            let Ok(config) = rt.options.config(vec![rt.me], instance.clone()) else {
+                return;
+            };
+            let key = mesh.peer_key().clone();
+            let me = rt.me;
+            let decided = rt
+                .desk
+                .step_move(|voter, set| {
+                    let signer = PeerSigner(&key);
+                    let cx = MoveContext {
+                        me,
+                        instance: &instance,
+                        faults: config.faults(),
+                        scheme: config.scheme(),
+                        trust: 0,
+                        signer: &signer,
+                    };
+                    voter.move_vote(set, &request, &cx)
+                })
+                .await;
+            let (reply, pin) = match decided {
+                Ok(Some(d)) => d,
+                Ok(None) => return,
+                Err(e) => {
+                    fault(
+                        &mesh,
+                        format!("hold {}: cannot store the voter's state: {e}", rt.name),
+                    );
+                    return;
+                }
+            };
+            if let Some(set) = pin {
+                *rt.advert.lock().expect("advert lock") = Some(set);
+                mesh.publish_meta();
+                let chain = rt.desk.moves();
+                let mut st = rt.lock();
+                rt.take_moves(&mesh, &mut st, chain);
+            }
+            if from == rt.me {
+                let mut st = rt.lock();
+                rt.take_move_reply(&mesh, &mut st, me, reply);
+            } else {
+                rt.send(
+                    &mesh,
+                    from,
+                    HoldMessage::MoveReply(move_reply_to_wire(&reply)),
+                );
+            }
+        });
+    }
+
+    /// Takes moves of the voter set that a voter named or a move
+    /// installed, if they are longer than the ones this worker knows and
+    /// pass through its set: its candidate follows them to the set they end
+    /// at, and its own voter, pinned to a set they moved on from, or not
+    /// pinned and in the end set, is installed.
+    fn take_moves(&self, mesh: &Arc<Mesh>, st: &mut RtState, chain: Vec<MoveCertificate>) {
+        let Some(first) = chain.first() else {
+            return;
+        };
+        if chain.len() <= st.moves.len() {
+            return;
+        }
+        let through =
+            |set: &Vec<WorkerId>| first.from == *set || chain.iter().any(|m| m.to == *set);
+        if st
+            .voters
+            .as_ref()
+            .is_some_and(|v| !st.chosen && !through(v))
+        {
+            return;
+        }
+        let Ok(config) = self.options.config(first.from.clone(), self.instance(mesh)) else {
+            return;
+        };
+        let Ok(end) = follow(
+            &chain,
+            &first.from,
+            config.instance(),
+            config.faults(),
+            config.scheme(),
+        ) else {
+            return;
+        };
+        st.moves.clone_from(&chain);
+        st.voters = Some(end.clone());
+        st.chosen = false;
+        // A refusal for the set the moves left says nothing of the new one.
+        st.frozen = false;
+        if let Some(c) = st.candidate.as_mut() {
+            let out = c.moved(chain.clone());
+            if c.config().voters() == end.as_slice() {
+                st.cand_voters.clone_from(&end);
+                self.run(mesh, st, out);
+            } else if c.is_idle() || c.is_attempting() {
+                // A candidate on a set of its own choice: a new one on the
+                // set the moves end at goes on from it.
+                let earlier = c.clone();
+                st.candidate = None;
+                st.attempting = false;
+                self.refresh(mesh, st);
+                if let Some(c) = st.candidate.as_mut() {
+                    c.continue_from(&earlier);
+                }
+            }
+        }
+        let pinned = self.desk.pinned();
+        let behind = match &pinned {
+            Some(p) => *p != end && chain.iter().any(|m| m.from == *p),
+            None => end.contains(&self.me),
+        };
+        if behind {
+            self.vote_move(mesh, self.me, MoveRequest::Install { chain });
+        }
+        self.wake.notify_one();
+    }
+
     /// A voter said it is pinned to `set`: use it, unless this worker's own
     /// voter is pinned to another one.
-    fn adopt(&self, mesh: &Arc<Mesh>, st: &mut RtState, set: Vec<WorkerId>) {
+    fn adopt(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, set: Vec<WorkerId>) {
         if st.voters.as_ref() == Some(&set) {
+            return;
+        }
+        // A voter of this worker's set that missed the moves into it, still
+        // pinned to a set they moved on from, or not pinned: it is
+        // installed now.
+        let behind = st.moves.iter().any(|m| m.from == set)
+            || (set.is_empty() && st.voters.as_ref().is_some_and(|v| v.contains(&from)));
+        if behind {
+            if !st.moves.is_empty() {
+                let install = MoveRequest::Install {
+                    chain: st.moves.clone(),
+                };
+                self.send_move(mesh, from, install);
+            }
+            return;
+        }
+        if set.is_empty() {
             return;
         }
         if let Some(pinned) = self.desk.pinned()
@@ -2045,6 +2385,7 @@ fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
         Refusal::Behind { .. } => 2,
         Refusal::Stale => 3,
         Refusal::Superseded => 4,
+        Refusal::Moving => 5,
     };
     refusals.iter().min_by_key(|r| order(r)).copied()
 }
@@ -2205,7 +2546,194 @@ pub(crate) fn certificate_to_wire(c: &Certificate) -> HoldCertificate {
         token: token_to_wire(c.token),
         holder: holder_to_wire(c.holder),
         votes: c.votes.iter().map(seal_to_wire).collect(),
+        moves: c.moves.iter().map(move_certificate_to_wire).collect(),
     }
+}
+
+fn ballot_to_wire(b: Ballot) -> HoldBallot {
+    HoldBallot {
+        round: b.round,
+        mover: b.mover,
+    }
+}
+
+fn ballot_from_wire(b: HoldBallot) -> Ballot {
+    Ballot {
+        round: b.round,
+        mover: b.mover,
+    }
+}
+
+fn move_seal_to_wire(s: &MoveSeal) -> HoldMoveSeal {
+    HoldMoveSeal {
+        key: s.key.to_vec(),
+        trust: s.trust,
+        highest: token_to_wire(s.highest),
+        holder: s.holder.map(holder_to_wire),
+        signature: s.signature.to_vec(),
+    }
+}
+
+fn move_seal_from_wire(s: HoldMoveSeal) -> Option<MoveSeal> {
+    Some(MoveSeal {
+        key: s.key.try_into().ok()?,
+        trust: s.trust,
+        highest: token_from_wire(s.highest),
+        holder: s.holder.map(holder_from_wire),
+        signature: s.signature.try_into().ok()?,
+    })
+}
+
+pub(crate) fn move_certificate_to_wire(m: &MoveCertificate) -> HoldMoveCertificate {
+    HoldMoveCertificate {
+        ballot: ballot_to_wire(m.ballot),
+        from: m.from.clone(),
+        to: m.to.clone(),
+        seals: m.seals.iter().map(move_seal_to_wire).collect(),
+    }
+}
+
+/// A move from the wire; `None` if a seal is malformed.
+pub(crate) fn move_certificate_from_wire(m: HoldMoveCertificate) -> Option<MoveCertificate> {
+    Some(MoveCertificate {
+        ballot: ballot_from_wire(m.ballot),
+        from: m.from,
+        to: m.to,
+        seals: m
+            .seals
+            .into_iter()
+            .map(move_seal_from_wire)
+            .collect::<Option<_>>()?,
+    })
+}
+
+pub(crate) fn chain_to_wire(chain: &[MoveCertificate]) -> Vec<HoldMoveCertificate> {
+    chain.iter().map(move_certificate_to_wire).collect()
+}
+
+pub(crate) fn chain_from_wire(chain: Vec<HoldMoveCertificate>) -> Option<Vec<MoveCertificate>> {
+    chain.into_iter().map(move_certificate_from_wire).collect()
+}
+
+fn sealed_to_wire(s: &Option<Sealed>) -> Option<HoldSealedMove> {
+    s.as_ref().map(|(ballot, to)| HoldSealedMove {
+        ballot: ballot_to_wire(*ballot),
+        to: to.clone(),
+    })
+}
+
+fn sealed_from_wire(s: Option<HoldSealedMove>) -> Option<Sealed> {
+    s.map(|s| (ballot_from_wire(s.ballot), s.to))
+}
+
+pub(crate) fn move_state_to_wire(m: &MoveDurable) -> HoldMoveState {
+    HoldMoveState {
+        promised: ballot_to_wire(m.promised),
+        sealed: sealed_to_wire(&m.sealed),
+        moves: chain_to_wire(&m.moves),
+    }
+}
+
+/// What a voter keeps of moves, from storage; `None` if a seal is
+/// malformed.
+pub(crate) fn move_state_from_wire(m: HoldMoveState) -> Option<MoveDurable> {
+    Some(MoveDurable {
+        promised: ballot_from_wire(m.promised),
+        sealed: sealed_from_wire(m.sealed),
+        moves: chain_from_wire(m.moves)?,
+    })
+}
+
+pub(crate) fn move_request_to_wire(r: &MoveRequest) -> HoldMoveRequest {
+    match r {
+        MoveRequest::Freeze { ballot, from } => HoldMoveRequest::Freeze {
+            ballot: ballot_to_wire(*ballot),
+            from: from.clone(),
+        },
+        MoveRequest::Seal { ballot, from, to } => HoldMoveRequest::Seal {
+            ballot: ballot_to_wire(*ballot),
+            from: from.clone(),
+            to: to.clone(),
+        },
+        MoveRequest::Install { chain } => HoldMoveRequest::Install {
+            chain: chain_to_wire(chain),
+        },
+    }
+}
+
+pub(crate) fn move_request_from_wire(r: HoldMoveRequest) -> Option<MoveRequest> {
+    Some(match r {
+        HoldMoveRequest::Freeze { ballot, from } => MoveRequest::Freeze {
+            ballot: ballot_from_wire(ballot),
+            from,
+        },
+        HoldMoveRequest::Seal { ballot, from, to } => MoveRequest::Seal {
+            ballot: ballot_from_wire(ballot),
+            from,
+            to,
+        },
+        HoldMoveRequest::Install { chain } => MoveRequest::Install {
+            chain: chain_from_wire(chain)?,
+        },
+    })
+}
+
+pub(crate) fn move_reply_to_wire(r: &MoveReply) -> HoldMoveReply {
+    match r {
+        MoveReply::Promised {
+            ballot,
+            highest,
+            holder,
+            sealed,
+            moves,
+        } => HoldMoveReply::Promised {
+            ballot: ballot_to_wire(*ballot),
+            highest: token_to_wire(*highest),
+            holder: holder.map(holder_to_wire),
+            sealed: sealed_to_wire(sealed),
+            moves: chain_to_wire(moves),
+        },
+        MoveReply::Sealed { ballot, seal } => HoldMoveReply::Sealed {
+            ballot: ballot_to_wire(*ballot),
+            seal: move_seal_to_wire(seal),
+        },
+        MoveReply::Installed => HoldMoveReply::Installed,
+        MoveReply::Refused { promised } => HoldMoveReply::Refused {
+            promised: ballot_to_wire(*promised),
+        },
+        MoveReply::Moved { chain } => HoldMoveReply::Moved {
+            chain: chain_to_wire(chain),
+        },
+    }
+}
+
+pub(crate) fn move_reply_from_wire(r: HoldMoveReply) -> Option<MoveReply> {
+    Some(match r {
+        HoldMoveReply::Promised {
+            ballot,
+            highest,
+            holder,
+            sealed,
+            moves,
+        } => MoveReply::Promised {
+            ballot: ballot_from_wire(ballot),
+            highest: token_from_wire(highest),
+            holder: holder.map(holder_from_wire),
+            sealed: sealed_from_wire(sealed),
+            moves: chain_from_wire(moves)?,
+        },
+        HoldMoveReply::Sealed { ballot, seal } => MoveReply::Sealed {
+            ballot: ballot_from_wire(ballot),
+            seal: move_seal_from_wire(seal)?,
+        },
+        HoldMoveReply::Installed => MoveReply::Installed,
+        HoldMoveReply::Refused { promised } => MoveReply::Refused {
+            promised: ballot_from_wire(promised),
+        },
+        HoldMoveReply::Moved { chain } => MoveReply::Moved {
+            chain: chain_from_wire(chain)?,
+        },
+    })
 }
 
 /// A certificate in CBOR, as docs/protocol.md section 9.5 encodes it: the
@@ -2232,6 +2760,7 @@ pub(crate) fn certificate_from_wire(c: HoldCertificate) -> Option<Certificate> {
             .into_iter()
             .map(seal_from_wire)
             .collect::<Option<_>>()?,
+        moves: chain_from_wire(c.moves)?,
     })
 }
 
@@ -2273,6 +2802,7 @@ pub(crate) fn refusal_to_wire(r: Refusal) -> HoldRefusal {
         Refusal::Held { holder } => HoldRefusal::Held { holder },
         Refusal::Stale => HoldRefusal::Stale,
         Refusal::Superseded => HoldRefusal::Superseded,
+        Refusal::Moving => HoldRefusal::Moving,
     }
 }
 
@@ -2283,6 +2813,7 @@ fn refusal_from_wire(r: HoldRefusal) -> Refusal {
         HoldRefusal::Held { holder } => Refusal::Held { holder },
         HoldRefusal::Stale => Refusal::Stale,
         HoldRefusal::Superseded => Refusal::Superseded,
+        HoldRefusal::Moving => Refusal::Moving,
     }
 }
 

@@ -93,8 +93,10 @@ use noxerve_placement::{GroupSalt, View, WorkerId, place};
 
 use crate::{Error, Incarnation, Stamp};
 
+mod moving;
 mod signed;
 
+pub use moving::*;
 pub use signed::*;
 
 /// Names one round of a candidate's requests, so replies can be matched.
@@ -354,6 +356,9 @@ pub enum Refusal {
     /// The token of a confirm or release is no longer the voter's newest,
     /// or belongs to another member.
     Superseded,
+    /// The voter promised a move of its voter set: it grants, confirms and
+    /// releases nothing for this set any more ([`MoveDurable`]).
+    Moving,
 }
 
 /// A voter's reply. Provisional: the wire format is defined by the protocol
@@ -538,6 +543,11 @@ pub enum HoldEvent {
         /// The successor.
         successor: Holder,
     },
+    /// A voter promised a move of the voter set ([`Refusal::Moving`]): the
+    /// set grants and confirms nothing until the move is installed. Run a
+    /// move of the set, which completes the one under way
+    /// ([`Mover`]), then hand its moves to [`HoldCandidate::moved`].
+    Moving,
 }
 
 /// What a candidate asks the caller to do.
@@ -592,6 +602,8 @@ pub struct Vote {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HoldVoter {
     durable: VoterDurable,
+    /// What it keeps of moves of its voter set: durable as well.
+    moving: MoveDurable,
     /// Members whose current lifetime membership declared dead or gone.
     dead: BTreeSet<WorkerId>,
     /// The incarnation each member is known to run now.
@@ -616,6 +628,53 @@ impl HoldVoter {
     /// The state stored.
     pub fn durable(&self) -> VoterDurable {
         self.durable
+    }
+
+    /// A voter restarted with the move state it stored as well.
+    pub fn with_moving(mut self, moving: MoveDurable) -> Self {
+        self.moving = moving;
+        self
+    }
+
+    /// The move state stored.
+    pub fn moving(&self) -> &MoveDurable {
+        &self.moving
+    }
+
+    /// Takes in a move state that was stored: the `moving` of a
+    /// [`MoveVote`], once it is on stable storage.
+    pub fn stored_moving(&mut self, moving: MoveDurable) {
+        self.moving = moving;
+    }
+
+    /// Decides on a move request, as [`decide`] says, for this voter pinned
+    /// to `set`. Changes nothing.
+    pub fn move_vote(
+        &self,
+        set: &[WorkerId],
+        request: &MoveRequest,
+        cx: &MoveContext<'_>,
+    ) -> MoveVote {
+        decide(self.durable, &self.moving, set, request, cx)
+    }
+
+    /// Decides on a move request and stores at once; returns the answer
+    /// and the set the voter is pinned to from now on, if it changes: for
+    /// callers whose storage cannot fail, such as simulations.
+    pub fn handle_move(
+        &mut self,
+        set: &[WorkerId],
+        request: &MoveRequest,
+        cx: &MoveContext<'_>,
+    ) -> (MoveReply, Option<Vec<WorkerId>>) {
+        let vote = self.move_vote(set, request, cx);
+        if let Some(d) = vote.store {
+            self.durable = d;
+        }
+        if let Some(m) = vote.moving {
+            self.moving = m;
+        }
+        (vote.reply, vote.pin)
     }
 
     /// Takes in a state that was stored: the `store` of a [`Vote`], or of
@@ -769,9 +828,27 @@ impl HoldVoter {
     }
 
     /// Decides on `request` from candidate `from`. Changes nothing: the
-    /// [`Vote`] says what to store before the reply leaves.
+    /// [`Vote`] says what to store before the reply leaves. A voter that
+    /// promised a move of its set refuses everything with
+    /// [`Refusal::Moving`]: no quorum of the set grants, confirms or
+    /// releases anything once a quorum froze.
     pub fn vote(&self, from: WorkerId, request: &HoldRequest) -> Vote {
         let d = self.durable;
+        if self.moving.frozen() {
+            let reply = match *request {
+                HoldRequest::PreVote { round, .. } => HoldReply::PreVote {
+                    round,
+                    refusal: Some(Refusal::Moving),
+                    highest: d.highest,
+                },
+                _ => HoldReply::Refused {
+                    round: request.round(),
+                    refusal: Refusal::Moving,
+                    highest: d.highest,
+                },
+            };
+            return Vote { reply, store: None };
+        }
         match *request {
             HoldRequest::PreVote { round, version } => Vote {
                 reply: HoldReply::PreVote {
@@ -1025,6 +1102,9 @@ pub struct HoldCandidate {
     /// Keys whose owners a proof shows to have lied: their answers count
     /// for nothing.
     evicted: BTreeSet<VoterKey>,
+    /// The moves that brought the hold to the voters of `config`, oldest
+    /// first: a holder sends them with its certificate.
+    moves: Vec<MoveCertificate>,
     next_round: u64,
     state: State,
 }
@@ -1050,6 +1130,7 @@ impl HoldCandidate {
             handed: None,
             keys: BTreeMap::new(),
             evicted: BTreeSet::new(),
+            moves: Vec::new(),
             next_round: 0,
             state: State::Idle { wait },
         }
@@ -1123,6 +1204,54 @@ impl HoldCandidate {
             self.keys.entry(w).or_insert(k);
         }
         self.evicted.extend(earlier.evicted.iter().copied());
+        if earlier.moves.len() > self.moves.len() {
+            self.moves.clone_from(&earlier.moves);
+        }
+    }
+
+    /// The moves that brought the hold to this candidate's voters.
+    pub fn moves(&self) -> &[MoveCertificate] {
+        &self.moves
+    }
+
+    /// Takes the moves `chain` of the hold's voter set, oldest first, which
+    /// a [`Mover`] installed or a voter named. Moves of one hold form one
+    /// chain: a set moves once, to the one set a quorum of it sealed, so
+    /// two chains are one the prefix of the other, and the longer is kept.
+    /// If the chain moves on from this candidate's set, the candidate uses
+    /// the set it ends at from now on, and sends the current round to its
+    /// voters. A holder keeps its epoch and confirms it there; its
+    /// certificate carries the moves, so that a fence pinned to an earlier
+    /// set takes it. A chain that does not verify, or that does not pass
+    /// through this candidate's set, changes nothing.
+    pub fn moved(&mut self, chain: Vec<MoveCertificate>) -> Vec<Output> {
+        let c = &self.config;
+        let Some(first) = chain.first() else {
+            return Vec::new();
+        };
+        let through = first.from == c.voters || chain.iter().any(|m| m.to == c.voters);
+        if !through || chain.len() <= self.moves.len() {
+            return Vec::new();
+        }
+        let Ok(end) = follow(&chain, &first.from, &c.instance, c.faults, c.scheme) else {
+            return Vec::new();
+        };
+        self.moves = chain;
+        let moves = self.moves.clone();
+        if let State::Holding { certificate, .. } = &mut self.state {
+            certificate.moves = moves;
+        }
+        if end == self.config.voters {
+            return Vec::new();
+        }
+        self.config.voters = end;
+        // The round under way starts again on the new set, under a new
+        // id: no answer from the old set counts there.
+        let id = self.next_id();
+        if let Some(round) = self.round_mut() {
+            *round = Round::new(id);
+        }
+        self.send_round()
     }
 
     /// Says whether the member wants the hold. One that does not releases
@@ -1622,6 +1751,30 @@ impl HoldCandidate {
         }
         self.keys.insert(from, signed.key);
         let reply = signed.reply;
+        // A frozen voter says nothing of this candidate: the round waits
+        // for the move, and the caller runs one. A refusal of an earlier
+        // round, perhaps on a set that moved since, says nothing.
+        if let HoldReply::PreVote {
+            refusal: Some(Refusal::Moving),
+            highest,
+            ..
+        }
+        | HoldReply::Refused {
+            refusal: Refusal::Moving,
+            highest,
+            ..
+        } = reply
+        {
+            self.highest = self.highest.max(highest);
+            let current = self
+                .round_mut()
+                .is_some_and(|round| round.id == reply.round());
+            return if current {
+                vec![Output::Event(HoldEvent::Moving)]
+            } else {
+                Vec::new()
+            };
+        }
         if let HoldReply::PreVote { highest, .. } | HoldReply::Refused { highest, .. } = reply {
             self.highest = self.highest.max(highest);
         }
@@ -1764,6 +1917,15 @@ impl HoldCandidate {
                     let then = self.after_failure();
                     self.stop(token, StopReason::Behind, then)
                 } else if yes >= quorum {
+                    // After a move, the first confirm on the new set gives
+                    // the certificate its voters sign, with the moves.
+                    let certificate = if self.certified(&certificate) {
+                        certificate
+                    } else {
+                        let mut renewed = Certificate::from_votes(token, me, votes);
+                        renewed.moves.clone_from(&self.moves);
+                        renewed
+                    };
                     self.state = State::Holding {
                         token,
                         certificate,
@@ -1821,7 +1983,10 @@ impl HoldCandidate {
     }
 
     /// Holds `token` under `certificate` from now on.
-    fn hold(&mut self, token: Stamp, certificate: Certificate) -> Vec<Output> {
+    fn hold(&mut self, token: Stamp, mut certificate: Certificate) -> Vec<Output> {
+        if certificate.moves.is_empty() {
+            certificate.moves.clone_from(&self.moves);
+        }
         self.stray = self.stray.filter(|&s| s > token);
         self.last = self.last.max(Some(token));
         self.highest = self.highest.max(token);

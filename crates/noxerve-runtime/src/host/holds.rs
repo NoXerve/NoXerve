@@ -159,6 +159,8 @@ impl hold::HostHolding for WorkerState {
                 Refusal::Recovering => hold::Refusal::Recovering,
                 Refusal::Stale => hold::Refusal::Stale,
                 Refusal::Superseded => hold::Refusal::Superseded,
+                // The voter set is moving: nobody granted it this time.
+                Refusal::Moving => hold::Refusal::NoMajority,
             })),
             // Too few answered, or the worker is stopping: nobody granted
             // it this time.

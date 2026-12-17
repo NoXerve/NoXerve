@@ -149,6 +149,11 @@ fn certificate(c: &HoldCertificate) -> Certificate {
                 signature: s.signature.clone().try_into().unwrap(),
             })
             .collect(),
+        // The voter set does not move in these tests.
+        moves: {
+            assert!(c.moves.is_empty());
+            Vec::new()
+        },
     }
 }
 

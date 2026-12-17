@@ -564,7 +564,8 @@ impl HoldModel {
                 Output::Event(
                     HoldEvent::HandedOver { .. }
                     | HoldEvent::NotHandedOver { .. }
-                    | HoldEvent::Released { .. },
+                    | HoldEvent::Released { .. }
+                    | HoldEvent::Moving,
                 ) => {}
             }
         }
@@ -899,6 +900,7 @@ impl Model for HoldModel {
                             signature: [7; 64],
                         })
                         .collect(),
+                    moves: Vec::new(),
                 };
                 w.net.insert(Envelope {
                     from: FORGER,

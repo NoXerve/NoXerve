@@ -2473,3 +2473,355 @@ mod composite {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Moves of the voter set
+// ---------------------------------------------------------------------------
+
+/// Voters with the sets they are pinned to, candidates over sets of their
+/// own, and movers. A candidate's request reaches a voter only if both
+/// use one set, as the runtime library's pin check lets it.
+struct Moves {
+    instance: Instance,
+    voters: BTreeMap<WorkerId, (HoldVoter, Vec<WorkerId>)>,
+    cands: BTreeMap<WorkerId, HoldCandidate>,
+    events: Vec<(WorkerId, HoldEvent)>,
+}
+
+impl Moves {
+    /// Voters `all`, every one pinned to `set`; candidates `cands` over it.
+    fn new(all: &[WorkerId], set: &[WorkerId], cands: &[WorkerId]) -> Self {
+        let config = HoldConfig::new(set.iter().copied())
+            .unwrap()
+            .with_scheme(scheme())
+            .with_confirm(3, 30)
+            .unwrap();
+        Self {
+            instance: Instance::default(),
+            voters: all
+                .iter()
+                .map(|&v| (v, (HoldVoter::new(), set.to_vec())))
+                .collect(),
+            cands: cands
+                .iter()
+                .enumerate()
+                .map(|(rank, &id)| {
+                    let rank = u32::try_from(rank).unwrap();
+                    (id, HoldCandidate::new(id, 1, config.clone(), rank))
+                })
+                .collect(),
+            events: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, from: WorkerId, out: Vec<Output>) {
+        let mut queue: Vec<(WorkerId, Output)> = out.into_iter().map(|o| (from, o)).collect();
+        while !queue.is_empty() {
+            let (from, o) = queue.remove(0);
+            let next = match o {
+                Output::Request(v, req) => {
+                    let Some(c) = self.cands.get_mut(&from) else {
+                        continue;
+                    };
+                    let (voter, set) = self.voters.get_mut(&v).unwrap();
+                    if *set != c.config().voters() {
+                        continue;
+                    }
+                    let reply = voter.handle(from, &req);
+                    c.handle(v, sign(v, from, reply))
+                }
+                Output::Peer(to, msg) => match self.cands.get_mut(&to) {
+                    Some(c) => c.handle_peer(from, msg),
+                    None => continue,
+                },
+                Output::Event(e) => {
+                    self.events.push((from, e));
+                    continue;
+                }
+            };
+            queue.extend(next.into_iter().map(|o| (from, o)));
+        }
+    }
+
+    fn rounds(&mut self, n: usize) {
+        for _ in 0..n {
+            let ids: Vec<_> = self.cands.keys().copied().collect();
+            for id in ids {
+                let out = self.cands.get_mut(&id).unwrap().tick();
+                self.run(id, out);
+            }
+        }
+    }
+
+    /// Delivers one move request to its voter and gives the answer.
+    fn ask(&mut self, to: WorkerId, req: &MoveRequest) -> MoveReply {
+        let key = Key(to);
+        let cx = MoveContext {
+            me: to,
+            instance: &self.instance,
+            faults: Faults::Crash,
+            scheme: scheme(),
+            trust: 0,
+            signer: &key,
+        };
+        let (voter, set) = self.voters.get_mut(&to).unwrap();
+        let (reply, pin) = voter.handle_move(set, req, &cx);
+        if let Some(p) = pin {
+            *set = p;
+        }
+        reply
+    }
+
+    /// Delivers `out` to the voters, and every request that follows, to
+    /// the voters `only` lets through.
+    fn deliver(
+        &mut self,
+        mover: &mut Mover,
+        out: Vec<(WorkerId, MoveRequest)>,
+        only: impl Fn(WorkerId, &MoveRequest) -> bool,
+    ) {
+        let mut queue = out;
+        while !queue.is_empty() {
+            let (to, req) = queue.remove(0);
+            if !only(to, &req) {
+                continue;
+            }
+            let reply = self.ask(to, &req);
+            queue.extend(mover.handle(to, reply));
+        }
+    }
+
+    fn mover(
+        &self,
+        ballot: Ballot,
+        from: &[WorkerId],
+        to: &[WorkerId],
+    ) -> (Mover, Vec<(WorkerId, MoveRequest)>) {
+        Mover::start(
+            self.instance.clone(),
+            Faults::Crash,
+            scheme(),
+            ballot,
+            from.to_vec(),
+            to.to_vec(),
+            Vec::new(),
+            2,
+            20,
+        )
+    }
+}
+
+fn ballot(round: u64, mover: WorkerId) -> Ballot {
+    Ballot { round, mover }
+}
+
+/// A hold first used on one worker moves to three while its holder holds
+/// it: a confirm during the freeze is refused, never granted on the old
+/// set; once the move is installed, the holder confirms its epoch on the
+/// new set, a fence pinned to the old voter takes the new set's
+/// certificate only with the move, and the next epoch is new.
+#[test]
+fn a_hold_used_alone_moves_to_three_with_its_holder() {
+    let mut w = Moves::new(&[1, 2, 3], &[1], &[1, 2]);
+    w.rounds(10);
+    let t = w.cands[&1].holding().expect("1 holds");
+    let first = w.cands[&1].certificate().unwrap().clone();
+
+    // The freeze reaches the old voter; its seal waits.
+    let (mut m, out) = w.mover(ballot(1, 1), &[1], &[1, 2, 3]);
+    w.deliver(&mut m, out, |_, r| matches!(r, MoveRequest::Freeze { .. }));
+    // The holder's confirm is refused, and says a move is under way.
+    w.events.clear();
+    let out = w.cands.get_mut(&1).unwrap().confirm();
+    w.run(1, out);
+    assert!(w.events.iter().any(|(_, e)| *e == HoldEvent::Moving));
+    assert!(
+        !w.events
+            .iter()
+            .any(|(_, e)| matches!(e, HoldEvent::Confirmed { .. }))
+    );
+    // So is a grant to another candidate.
+    let refused = w
+        .voters
+        .get_mut(&1)
+        .unwrap()
+        .0
+        .handle(2, &grant(9, t.epoch + 1));
+    assert!(matches!(
+        refused,
+        HoldReply::Refused {
+            refusal: Refusal::Moving,
+            ..
+        }
+    ));
+
+    // The seal and the install go through.
+    let out = m.tick();
+    let out = if out.is_empty() { m.tick() } else { out };
+    w.deliver(&mut m, out, |_, _| true);
+    let Some(MoveOutcome::Moved { chain }) = m.outcome() else {
+        panic!("the move ended {:?}", m.outcome());
+    };
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0].floor(), t);
+    assert_eq!(chain[0].carried(), Some(lifetime(1)));
+    for v in [1, 2, 3] {
+        assert_eq!(w.voters[&v].1, [1, 2, 3], "voter {v}");
+        assert_eq!(w.voters[&v].0.durable().highest, t, "voter {v}");
+        assert!(!w.voters[&v].0.moving().frozen(), "voter {v}");
+    }
+
+    // The holder follows the move, confirms its epoch there, and its
+    // certificate carries the move.
+    for c in w.cands.values_mut() {
+        c.moved(chain.clone());
+    }
+    assert_eq!(w.cands[&1].config().voters(), [1, 2, 3]);
+    w.events.clear();
+    let out = w.cands.get_mut(&1).unwrap().confirm();
+    w.run(1, out);
+    assert!(
+        w.events
+            .iter()
+            .any(|(_, e)| *e == HoldEvent::Confirmed { token: t })
+    );
+    let carried = w.cands[&1].certificate().unwrap().clone();
+    assert_eq!(carried.moves, chain);
+
+    // The holder lets go; the next epoch, on the new set, is new.
+    let out = w.cands.get_mut(&1).unwrap().release();
+    w.run(1, out);
+    w.rounds(20);
+    let (h, next) = w
+        .cands
+        .iter()
+        .find_map(|(&id, c)| Some((id, c.holding()?)))
+        .unwrap();
+    assert!(next > t, "{h} holds {next:?} after {t:?}");
+    let later = w.cands[&h].certificate().unwrap().clone();
+    assert_eq!(later.moves, chain);
+
+    // A fence pinned to the old voter takes the old certificate. The new
+    // set's certificate, without the move, it refuses; once it took the
+    // move, it takes it.
+    let mut fence: Fence<u32> = Fence::with_scheme(
+        VoterSet::new(Instance::default(), [Key(1).bytes()]),
+        scheme(),
+    );
+    fence.accept(t, &first, 1).unwrap();
+    let bare = Certificate {
+        moves: Vec::new(),
+        ..later.clone()
+    };
+    assert!(matches!(
+        fence.accept(next, &bare, 2),
+        Err(FenceRefusal::Uncertified(_))
+    ));
+    fence.moved(&chain).unwrap();
+    fence.accept(next, &bare, 2).unwrap();
+    // A fence that gets the moves with the certificate takes it at once.
+    let mut other: Fence<u32> = Fence::with_scheme(
+        VoterSet::new(Instance::default(), [Key(1).bytes()]),
+        scheme(),
+    );
+    other.accept(next, &later, 1).unwrap();
+    // And refuses the old set's epochs below the move's floor.
+    assert!(other.accept(t, &first, 2).is_err());
+}
+
+/// Two movers race to move one set to two different sets. The later
+/// ballot finds the earlier one's seal and adopts its set, so the one set
+/// sealed by a quorum is the only one any certificate names, and the
+/// earlier mover is refused.
+#[test]
+fn two_movers_with_different_sets_move_to_one() {
+    let mut w = Moves::new(&[1, 2, 3, 4, 5, 6, 7], &[1, 2, 3], &[]);
+    let ta = [1, 2, 3, 4, 5];
+    let tb = [1, 2, 3, 6, 7];
+    let (mut a, out) = w.mover(ballot(1, 10), &[1, 2, 3], &ta);
+    // a freezes all three, and seals on voter 1 alone.
+    w.deliver(&mut a, out, |v, r| {
+        matches!(r, MoveRequest::Freeze { .. }) || v == 1
+    });
+    // b freezes 1 and 2 under a larger ballot, finds a's seal on 1, and
+    // seals a's set.
+    let (mut b, out) = w.mover(ballot(2, 20), &[1, 2, 3], &tb);
+    w.deliver(&mut b, out, |v, r| {
+        !matches!(r, MoveRequest::Freeze { .. }) || v != 3
+    });
+    let Some(MoveOutcome::Moved { chain }) = b.outcome() else {
+        panic!("b ended {:?}", b.outcome());
+    };
+    assert_eq!(chain[0].to, ta);
+    // a's seal requests to 2 and 3 are refused now.
+    let out = (0..2).flat_map(|_| a.tick()).collect();
+    w.deliver(&mut a, out, |_, _| true);
+    assert!(matches!(
+        a.outcome(),
+        Some(MoveOutcome::Refused { .. } | MoveOutcome::Moved { .. })
+    ));
+    if let Some(MoveOutcome::Moved { chain: other }) = a.outcome() {
+        assert_eq!(other.last().unwrap().to, ta);
+    }
+    for v in ta {
+        assert_eq!(w.voters[&v].1, ta, "voter {v}");
+    }
+}
+
+/// A voter that missed the install is installed from the moves a voter
+/// that took them names; a voter outside the new set is pinned to it and
+/// names the moves to anyone who asks about the old set.
+#[test]
+fn a_voter_that_missed_the_install_takes_it_later() {
+    let mut w = Moves::new(&[1, 2, 3], &[1], &[]);
+    let (mut m, out) = w.mover(ballot(1, 1), &[1], &[1, 2, 3]);
+    w.deliver(&mut m, out, |v, _| v != 3);
+    let Some(MoveOutcome::Moved { chain }) = m.outcome() else {
+        panic!("the move ended {:?}", m.outcome());
+    };
+    assert_eq!(w.voters[&3].1, [1]);
+    // A freeze of the old set reaches voter 1, which names the moves.
+    let reply = w.ask(
+        1,
+        &MoveRequest::Freeze {
+            ballot: ballot(5, 9),
+            from: vec![1],
+        },
+    );
+    assert_eq!(
+        reply,
+        MoveReply::Moved {
+            chain: chain.clone()
+        }
+    );
+    let reply = w.ask(3, &MoveRequest::Install { chain });
+    assert_eq!(reply, MoveReply::Installed);
+    assert_eq!(w.voters[&3].1, [1, 2, 3]);
+}
+
+/// An install whose certificate is not a quorum of the set it names, or
+/// whose seals do not verify, changes nothing.
+#[test]
+fn an_install_without_a_quorum_of_the_old_set_changes_nothing() {
+    let mut w = Moves::new(&[1, 2, 3, 4], &[1, 2, 3], &[]);
+    let instance = Instance::default();
+    let seal = MoveSeal::sign(
+        &instance,
+        0,
+        ballot(1, 1),
+        &[1, 2, 3],
+        &[1, 2, 3, 4],
+        token(0),
+        None,
+        &Key(1),
+    );
+    let lone = MoveCertificate {
+        ballot: ballot(1, 1),
+        from: vec![1, 2, 3],
+        to: vec![1, 2, 3, 4],
+        seals: vec![seal],
+    };
+    let reply = w.ask(4, &MoveRequest::Install { chain: vec![lone] });
+    assert!(matches!(reply, MoveReply::Moved { .. }));
+    assert_eq!(w.voters[&4].1, [1, 2, 3]);
+}

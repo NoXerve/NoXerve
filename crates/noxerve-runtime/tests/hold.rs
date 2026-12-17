@@ -527,19 +527,85 @@ async fn joiners_use_the_voter_set_pinned_before_they_joined() {
             worker(dir.path(), 2, Some(&at), &fast, true),
         );
         let joined = [b, c];
+        // A joiner uses the pinned set, or the one the holder moved it to,
+        // which keeps the first worker: never one of its own choice.
         for w in &joined {
             let h = w.hold(HOLD).unwrap();
             until("a joiner knows the voters", || h.voters().is_some()).await;
-            assert_eq!(
-                h.voters(),
-                Some(vec![first.id()]),
-                "a joiner chose its own voters"
+            let voters = h.voters().unwrap();
+            assert!(
+                voters == [first.id()] || (voters.len() == 3 && voters.contains(&first.id())),
+                "a joiner chose its own voters: {voters:?}"
             );
         }
         for w in joined {
             w.shutdown().await;
         }
         first.shutdown().await;
+    }
+}
+
+/// A hold first used by one worker moves to three voters as two more join,
+/// while its holder holds it: the holder keeps its epoch across the move
+/// and confirms it on the new voters; a sink that pinned the first voter's
+/// key takes the holder's certificate after the move, by the moves it
+/// carries; and the next epoch, granted by the new voters, is newer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_used_alone_moves_to_three_voters_with_its_holder() {
+    // Only the first worker asks for the hold: the others vote.
+    let opts = options();
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let first = worker(dir.path(), 0, None, &opts, true).await;
+        let hold = first.hold(HOLD).unwrap();
+        let token = hold.acquire().await.unwrap();
+        let mut sink: Fence<&str> = Fence::new(voter_set(&hold).await);
+        sink.accept(token, &hold.certificate().unwrap(), "before")
+            .unwrap();
+        let mut news = hold.watch();
+        let at = first.addrs()[0].clone();
+        let (b, c) = tokio::join!(
+            worker(dir.path(), 1, Some(&at), &opts, true),
+            worker(dir.path(), 2, Some(&at), &opts, true),
+        );
+        let ids = {
+            let mut ids = vec![first.id(), b.id(), c.id()];
+            ids.sort_unstable();
+            ids
+        };
+        let holds = [hold.clone(), b.hold(HOLD).unwrap(), c.hold(HOLD).unwrap()];
+        until("every worker uses the three voters", || {
+            holds.iter().all(|h| h.voters().as_ref() == Some(&ids))
+        })
+        .await;
+        // The holder confirms its epoch on the new voters, and holds on.
+        until("the holder's certificate is the new voters'", || {
+            hold.certificate()
+                .is_some_and(|c| c.token == token && c.votes.len() >= 2 && !c.moves.is_empty())
+        })
+        .await;
+        loop {
+            match next(&mut news, Some).await {
+                HoldEvent::Confirmed(t) => {
+                    assert_eq!(t, token);
+                    break;
+                }
+                HoldEvent::Lost(t, why) => panic!("the holder lost {t:?} across the move: {why:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(hold.held(), Some(token), "the holder kept its epoch");
+        let certificate = hold.certificate().unwrap();
+        sink.accept(token, &certificate, "after").unwrap();
+        // The next epoch is the new voters' to grant, and newer.
+        hold.release().await.unwrap();
+        let later = try_once(&holds[1]).await.unwrap();
+        assert!(later > token, "{later:?} after {token:?}");
+        sink.accept(later, &holds[1].certificate().unwrap(), "next")
+            .unwrap();
+        for w in [b, c, first] {
+            w.shutdown().await;
+        }
     }
 }
 

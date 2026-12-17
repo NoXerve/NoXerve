@@ -996,7 +996,7 @@ impl Bus {
                 );
                 self.handed.push(certificate);
             }
-            HoldEvent::NotHandedOver { .. } | HoldEvent::Released { .. } => {}
+            HoldEvent::NotHandedOver { .. } | HoldEvent::Released { .. } | HoldEvent::Moving => {}
         }
     }
 
@@ -1121,6 +1121,7 @@ impl Bus {
                     signature: [7; 64],
                 })
                 .collect(),
+            moves: Vec::new(),
         };
         self.seq += 1;
         let id = (FORGER, self.seq);

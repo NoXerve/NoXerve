@@ -43,7 +43,7 @@ use std::fmt;
 
 use noxerve_placement::WorkerId;
 
-use super::{HoldReply, Holder, Refusal, RoundId, SinkFence, SinkRefusal};
+use super::{HoldReply, Holder, MoveCertificate, Refusal, RoundId, SinkFence, SinkRefusal, follow};
 use crate::Stamp;
 
 /// A voter's public key: a 32-byte Ed25519 public key (RFC 8032).
@@ -244,13 +244,13 @@ impl fmt::Debug for Instance {
     }
 }
 
-fn lp(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn lp(out: &mut Vec<u8>, bytes: &[u8]) {
     let len = u32::try_from(bytes.len()).expect("a field of a statement fits 4 GiB");
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn u64s(out: &mut Vec<u8>, values: &[u64]) {
+pub(super) fn u64s(out: &mut Vec<u8>, values: &[u64]) {
     for v in values {
         out.extend_from_slice(&v.to_be_bytes());
     }
@@ -290,6 +290,7 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
         Some(Refusal::Held { holder }) => (3, holder),
         Some(Refusal::Stale) => (4, 0),
         Some(Refusal::Superseded) => (5, 0),
+        Some(Refusal::Moving) => (6, 0),
     }
 }
 
@@ -303,7 +304,7 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
 ///
 /// with `kind` one byte (1 for a pre-vote, 2 for a release, 3 for a
 /// refusal); `refusal` one byte (0 for none, then `recovering`, `behind`,
-/// `held`, `stale`, `superseded` as 1 to 5); `parameter` the version of
+/// `held`, `stale`, `superseded`, `moving` as 1 to 6); `parameter` the version of
 /// `behind`, the holder of `held`, 0 otherwise; `highest` zero for a
 /// release; every other integer as 8 bytes, big-endian. `None` for a
 /// vote, which is signed by [`vote_message`].
@@ -511,6 +512,10 @@ pub struct Certificate {
     pub holder: Holder,
     /// The voters' signatures, by key.
     pub votes: Vec<VoteSeal>,
+    /// The moves of the hold's voter set, oldest first, that bring a fence
+    /// pinned to an earlier set to the one whose voters signed `votes`
+    /// ([`MoveCertificate`]); empty if the hold never moved.
+    pub moves: Vec<MoveCertificate>,
 }
 
 impl fmt::Debug for Certificate {
@@ -546,6 +551,7 @@ impl Certificate {
             token,
             holder,
             votes: by_key.into_values().collect(),
+            moves: Vec::new(),
         }
     }
 
@@ -728,7 +734,8 @@ pub enum FenceRefusal {
 
 /// The receiving side of a holder's effects, for a sink that can check
 /// certificates: a [`SinkFence`] that takes an epoch only with a valid
-/// certificate from a quorum of the voters it pinned.
+/// certificate from a quorum of the voters it pinned, or of the set the
+/// hold moved to from them ([`Fence::moved`]).
 ///
 /// A [`SinkFence`] trusts any epoch it is shown, so whoever can send to it
 /// can fence out the holder with an epoch nobody granted. A `Fence`
@@ -739,6 +746,8 @@ pub enum FenceRefusal {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Fence<K> {
     voters: VoterSet,
+    /// The set the hold moved to, by worker, once the fence took a move.
+    moved: Option<Vec<WorkerId>>,
     scheme: Scheme,
     sink: SinkFence<K>,
     /// The certificate of the newest epoch taken.
@@ -757,6 +766,7 @@ impl<K: Ord> Fence<K> {
     pub fn with_scheme(voters: VoterSet, scheme: Scheme) -> Self {
         Self {
             voters,
+            moved: None,
             scheme,
             sink: SinkFence::new(),
             certificate: None,
@@ -794,9 +804,63 @@ impl<K: Ord> Fence<K> {
         self.sink.is_empty()
     }
 
+    /// The workers of the set whose certificates the fence takes: the
+    /// owners of the pinned keys, or the set the hold moved to.
+    pub fn set(&self) -> Vec<WorkerId> {
+        match &self.moved {
+            Some(set) => set.clone(),
+            None => {
+                let mut ids: Vec<WorkerId> = self
+                    .voters
+                    .keys
+                    .iter()
+                    .map(|k| self.scheme.owner(k))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+        }
+    }
+
+    /// Takes the moves of `chain` that start at the fence's set: each
+    /// certificate valid, signed by a quorum of the set before it. From
+    /// then on the fence takes certificates of the set the last one ends
+    /// at, and refuses epochs below its floor. A chain that ends at the
+    /// fence's set changes nothing; one that does not pass through it is
+    /// refused.
+    pub fn moved(&mut self, chain: &[MoveCertificate]) -> Result<(), FenceRefusal> {
+        let set = self.set();
+        if chain.is_empty() || chain.last().is_some_and(|c| c.to == set) {
+            return Ok(());
+        }
+        let Some(i) = chain.iter().position(|c| c.from == set) else {
+            return Err(FenceRefusal::Uncertified(CertificateError::NotAVoter));
+        };
+        let end = follow(
+            &chain[i..],
+            &set,
+            &self.voters.instance,
+            self.voters.faults,
+            self.scheme,
+        )
+        .map_err(FenceRefusal::Uncertified)?;
+        let floor = chain[i..]
+            .iter()
+            .map(MoveCertificate::floor)
+            .max()
+            .unwrap_or_default();
+        if self.sink.newest().is_none_or(|n| n < floor) {
+            let _ = self.sink.raise(floor);
+        }
+        self.moved = Some(end);
+        Ok(())
+    }
+
     /// Checks `certificate` for `epoch`, without changing the fence but for
-    /// the proofs it finds.
+    /// the moves it takes and the proofs it finds.
     fn check(&mut self, epoch: Stamp, certificate: &Certificate) -> Result<(), FenceRefusal> {
+        self.moved(&certificate.moves)?;
         if certificate.token != epoch {
             return Err(FenceRefusal::Uncertified(CertificateError::OtherEpoch));
         }
@@ -810,9 +874,16 @@ impl<K: Ord> Fence<K> {
             Some(c) if c.token == epoch && c.holder == certificate.holder => return Ok(()),
             _ => {}
         }
-        certificate
-            .verify(&self.voters, self.scheme)
-            .map_err(FenceRefusal::Uncertified)?;
+        match &self.moved {
+            Some(set) => certificate.verify_by_worker(
+                &self.voters.instance,
+                set,
+                self.voters.faults,
+                self.scheme,
+            ),
+            None => certificate.verify(&self.voters, self.scheme),
+        }
+        .map_err(FenceRefusal::Uncertified)?;
         if let Some(c) = &self.certificate
             && c.token == epoch
         {

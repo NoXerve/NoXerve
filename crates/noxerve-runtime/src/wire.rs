@@ -961,6 +961,152 @@ pub enum HoldMessage {
         /// its candidate uses, sorted; empty if it knows none.
         voters: Vec<WorkerId>,
     },
+    /// From a mover to a voter: a step of a move of the voter set.
+    Move(HoldMoveRequest),
+    /// From a voter to a mover: the answer to a step of a move.
+    MoveReply(HoldMoveReply),
+    /// From a voter to a candidate: the request named a voter set that
+    /// moved; these are the moves, oldest first, the last of which ends at
+    /// the set this voter is pinned to.
+    Moved(Vec<HoldMoveCertificate>),
+}
+
+/// The ballot of a move of a hold's voter set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldBallot {
+    /// The mover's attempt.
+    pub round: u64,
+    /// The mover.
+    pub mover: WorkerId,
+}
+
+/// One voter's seal of a move: its newest epoch and the holder it keeps
+/// it for, signed with the move (protocol.md, section 9.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldMoveSeal {
+    /// The voter's 32-byte Ed25519 public key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The trust epoch; 0 for now.
+    #[serde(default)]
+    pub trust: u64,
+    /// The voter's newest epoch.
+    pub highest: HoldToken,
+    /// The holder it keeps that epoch for, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HoldHolder>,
+    /// The 64-byte signature.
+    #[serde(with = "plain_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// The seals of a quorum of a voter set for one move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldMoveCertificate {
+    /// The ballot it was sealed under.
+    pub ballot: HoldBallot,
+    /// The old set, sorted.
+    pub from: Vec<WorkerId>,
+    /// The new set, sorted.
+    pub to: Vec<WorkerId>,
+    /// The seals.
+    pub seals: Vec<HoldMoveSeal>,
+}
+
+/// A move a voter sealed: its ballot and new set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldSealedMove {
+    /// The ballot.
+    pub ballot: HoldBallot,
+    /// The new set, sorted.
+    pub to: Vec<WorkerId>,
+}
+
+/// A step of a move, from a mover to a voter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum HoldMoveRequest {
+    /// "Promise this ballot for a move of `from`."
+    Freeze {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// The set that moves, sorted.
+        from: Vec<WorkerId>,
+    },
+    /// "Seal the move of `from` to `to` under this ballot."
+    Seal {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// The set that moves, sorted.
+        from: Vec<WorkerId>,
+        /// The set it moves to, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// "Take these moves."
+    Install {
+        /// The moves, oldest first.
+        chain: Vec<HoldMoveCertificate>,
+    },
+}
+
+/// A voter's answer to a step of a move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum HoldMoveReply {
+    /// The voter promised the ballot.
+    Promised {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// Its newest epoch.
+        highest: HoldToken,
+        /// The holder it keeps that epoch for, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<HoldHolder>,
+        /// The move it sealed, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed: Option<HoldSealedMove>,
+        /// The moves that brought the hold to its set.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        moves: Vec<HoldMoveCertificate>,
+    },
+    /// The voter sealed the move.
+    Sealed {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// Its seal.
+        seal: HoldMoveSeal,
+    },
+    /// The voter installed the moves, or had.
+    Installed,
+    /// The voter promised a larger ballot.
+    Refused {
+        /// That ballot.
+        promised: HoldBallot,
+    },
+    /// The voter's set moved already: the moves.
+    Moved {
+        /// The moves, oldest first.
+        chain: Vec<HoldMoveCertificate>,
+    },
+}
+
+/// What a voter keeps of moves of its set, as stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldMoveState {
+    /// The largest ballot of a move of its set it promised.
+    #[serde(default)]
+    pub promised: HoldBallot,
+    /// The move it sealed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<HoldSealedMove>,
+    /// The moves that brought the hold to its set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<HoldMoveCertificate>,
 }
 
 /// A holder's lifetime: its worker and incarnation.
@@ -999,6 +1145,10 @@ pub struct HoldCertificate {
     pub holder: HoldHolder,
     /// The voters' signatures of the vote.
     pub votes: Vec<HoldSeal>,
+    /// The moves of the voter set, oldest first, from a set a fence may
+    /// have pinned to the one whose voters signed the votes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<HoldMoveCertificate>,
 }
 
 /// One signed vote: a voter granted `token` to `holder`.
@@ -1149,6 +1299,9 @@ pub enum HoldRefusal {
     Stale,
     /// The token is no longer the voter's newest, or is another member's.
     Superseded,
+    /// The voter promised a move of its voter set: it grants, confirms
+    /// and releases nothing for this set any more.
+    Moving,
 }
 
 /// A message between candidates.
@@ -2224,6 +2377,7 @@ mod tests {
                 incarnation: 9,
             },
             votes: vec![seal(1), seal(2)],
+            moves: Vec::new(),
         }
     }
 

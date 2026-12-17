@@ -11,12 +11,13 @@ use std::path::PathBuf;
 use ed25519_dalek::SigningKey;
 use noxerve_runtime::replication::Stamp;
 use noxerve_runtime::replication::hold::{
-    self as machine, Holder, Instance, RoundId, SignedReply, SignedVote, Signer,
+    self as machine, Ballot, Holder, Instance, MoveSeal, RoundId, SignedReply, SignedVote, Signer,
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate,
-    HoldFrame, HoldHolder, HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply,
+    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldBallot,
+    HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage, HoldMoveCertificate,
+    HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof, HoldRefusal, HoldReply,
     HoldRequest, HoldRound, HoldSeal, HoldToken, HoldVote, LocalHold, LocalHoldAnswer, LocalHoldOp,
     LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply,
     RegisterRequest, RegisterTag, StateFrame, StateMessage,
@@ -128,6 +129,51 @@ fn certificate() -> HoldCertificate {
         token: grant(5),
         holder: HOLDER,
         votes: [1, 2].map(|i| vote(i, 5, holder()).seal).to_vec(),
+        moves: Vec::new(),
+    }
+}
+
+/// The ballot of the move of the vectors: worker 10's first.
+const BALLOT: HoldBallot = HoldBallot {
+    round: 1,
+    mover: 10,
+};
+
+/// Voter `i`'s seal of the move of `[10]` to `[10, 20, 30]` under
+/// [`BALLOT`]: its newest epoch 5, kept for worker 10.
+fn move_seal(i: u8) -> HoldMoveSeal {
+    let s = MoveSeal::sign(
+        &instance(),
+        0,
+        Ballot {
+            round: BALLOT.round,
+            mover: BALLOT.mover,
+        },
+        &[10],
+        &[10, 20, 30],
+        Stamp {
+            epoch: 5,
+            sequence: 0,
+        },
+        Some(holder()),
+        &voter(i),
+    );
+    HoldMoveSeal {
+        key: voter(i).key().to_vec(),
+        trust: 0,
+        highest: grant(5),
+        holder: Some(HOLDER),
+        signature: s.signature.to_vec(),
+    }
+}
+
+/// The move of `[10]` to `[10, 20, 30]`, sealed by voter 1.
+fn hold_move() -> HoldMoveCertificate {
+    HoldMoveCertificate {
+        ballot: BALLOT,
+        from: vec![10],
+        to: vec![10, 20, 30],
+        seals: vec![move_seal(1)],
     }
 }
 
@@ -637,6 +683,93 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         },
                     },
                 ),
+            }),
+        ),
+        (
+            "hold reply refused: the voter set is moving",
+            hold(HoldMessage::Reply {
+                reply: HoldReply::Refused {
+                    round: ROUND,
+                    refusal: HoldRefusal::Moving,
+                    highest: grant(5),
+                },
+                seal: signed(
+                    1,
+                    machine::HoldReply::Refused {
+                        round: machine_round(),
+                        refusal: machine::Refusal::Moving,
+                        highest: Stamp {
+                            epoch: 5,
+                            sequence: 0,
+                        },
+                    },
+                ),
+            }),
+        ),
+        (
+            "hold move freeze",
+            hold(HoldMessage::Move(HoldMoveRequest::Freeze {
+                ballot: BALLOT,
+                from: vec![10],
+            })),
+        ),
+        (
+            "hold move-reply promised",
+            hold(HoldMessage::MoveReply(HoldMoveReply::Promised {
+                ballot: BALLOT,
+                highest: grant(5),
+                holder: Some(HOLDER),
+                sealed: None,
+                moves: Vec::new(),
+            })),
+        ),
+        (
+            "hold move seal",
+            hold(HoldMessage::Move(HoldMoveRequest::Seal {
+                ballot: BALLOT,
+                from: vec![10],
+                to: vec![10, 20, 30],
+            })),
+        ),
+        (
+            "hold move-reply sealed",
+            hold(HoldMessage::MoveReply(HoldMoveReply::Sealed {
+                ballot: BALLOT,
+                seal: move_seal(1),
+            })),
+        ),
+        (
+            "hold move install",
+            hold(HoldMessage::Move(HoldMoveRequest::Install {
+                chain: vec![hold_move()],
+            })),
+        ),
+        (
+            "hold move-reply installed",
+            hold(HoldMessage::MoveReply(HoldMoveReply::Installed)),
+        ),
+        (
+            "hold move-reply refused: a larger ballot",
+            hold(HoldMessage::MoveReply(HoldMoveReply::Refused {
+                promised: HoldBallot {
+                    round: 2,
+                    mover: 20,
+                },
+            })),
+        ),
+        (
+            "hold moved: the moves from the set the request named",
+            hold(HoldMessage::Moved(vec![hold_move()])),
+        ),
+        (
+            "holder of the hold after a move, with the moves",
+            hold(HoldMessage::Holder {
+                token: grant(5),
+                holding: true,
+                certificate: Some(HoldCertificate {
+                    moves: vec![hold_move()],
+                    ..certificate()
+                }),
             }),
         ),
         (
