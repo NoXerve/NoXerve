@@ -4,7 +4,7 @@
 //! A worker's manifest declares its spaces (`[storage]`): `/data` and
 //! `/cache`, each with a size, and the package's read-only `/assets`. The
 //! host serves them to the component through its own implementation of
-//! `wasi:filesystem` ([`wasi`]), over a [`Backend`] of this module's own:
+//! `wasi:filesystem` (the `wasi` module), over a [`Backend`] of this module's own:
 //!
 //! * [`local::Local`]: directories on the node, opened with cap-std, which
 //!   resolves every path beneath the directory it starts from, so neither
