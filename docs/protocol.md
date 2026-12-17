@@ -393,7 +393,7 @@ Examples (vector `datatype.json`):
 Senders MUST produce exactly this encoding, so that two implementations produce identical bytes for the same value:
 
 1. Every length and integer uses the shortest head that holds it (RFC 8949, section 4.2.1, "preferred serialization" of arguments). Lengths are definite. No tags are used.
-2. A float uses the shortest of binary16, binary32 and binary64 from which the original binary64 value is recovered **bit for bit**. Thus `1.5` is `f93e00`, `100000.0` is `fa47c35000`, `0.1` is `fb3fb999999999999a`, `-0.0` is `f98000`, infinity is `f97c00`, and the quiet NaN `0x7ff8000000000000` is `f97e00`.
+2. A float uses the shortest of binary16, binary32 and binary64 from which the original binary64 value is recovered **bit for bit**. Thus `1.5` is `f93e00`, `100000.0` is `fa47c35000`, `0.1` is `fb3fb999999999999a`, `-0.0` is `f98000`, infinity is `f97c00`, and the quiet NaN `0x7ff8000000000000` is `f97e00`. Widening a NaN keeps its sign and payload and sets its quiet bit, as IEEE 754 conversion does, so a quiet NaN is shortened when its low payload bits are zero, and a signaling NaN stays binary64.
 3. Map entries (kind map) are ordered by their keys as byte strings of UTF-8, compared bytewise (shorter first when one is a prefix of the other). This is **not** the RFC 8949 deterministic order, which compares the encoded keys: `{"b", "aa"}` is written `"aa"` first here.
 4. `data` contains the one data item and nothing after it.
 

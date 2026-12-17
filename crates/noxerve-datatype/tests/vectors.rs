@@ -198,6 +198,28 @@ fn generate_vectors() {
         ("float -0", Value::Float(-0.0), 0),
         ("float infinity", Value::Float(f64::INFINITY), 0),
         ("float NaN", Value::Float(f64::NAN), 0),
+        ("float -NaN", Value::Float(-f64::NAN), 0),
+        (
+            "float NaN with a payload (fits binary16)",
+            Value::Float(f64::from_bits(0x7ff8_4400_0000_0000)),
+            0,
+        ),
+        (
+            "float NaN with a payload (fits binary32)",
+            Value::Float(f64::from_bits(0x7ff8_0000_2000_0000)),
+            0,
+        ),
+        (
+            "float signaling NaN (needs binary64)",
+            Value::Float(f64::from_bits(0x7ff4_0000_0000_0000)),
+            0,
+        ),
+        (
+            "float smallest binary16 subnormal",
+            Value::Float(f64::from_bits(0x3e70_0000_0000_0000)),
+            0,
+        ),
+        ("float 65504 (largest binary16)", Value::Float(65504.0), 0),
         ("text empty", Value::Text(String::new()), 0),
         ("text hello", Value::Text("hello".into()), 0),
         ("text non-ASCII", Value::Text("grüße, 世界".into()), 0),
@@ -288,6 +310,7 @@ fn generate_vectors() {
             0,
         ),
         ("int, bignum tag", cbor(&["a1", int, "c24105"]), 0),
+        ("int, negative bignum tag", cbor(&["a1", int, "c34105"]), 0),
         ("int, given as a float", cbor(&["a1", int, "f93e00"]), 0),
         ("float, binary16 1.5", cbor(&["a1", float, "f93e00"]), 0),
         (
@@ -296,6 +319,21 @@ fn generate_vectors() {
             0,
         ),
         ("float, given as an int", cbor(&["a1", float, "01"]), 0),
+        (
+            "float, binary16 NaN with a payload",
+            cbor(&["a1", float, "f97c11"]),
+            0,
+        ),
+        (
+            "float, binary32 signaling NaN",
+            cbor(&["a1", float, "fa7f800001"]),
+            0,
+        ),
+        (
+            "float, binary16 subnormal",
+            cbor(&["a1", float, "f98001"]),
+            0,
+        ),
         ("text, invalid UTF-8", cbor(&["a1", text, "61ff"]), 0),
         (
             "text, indefinite length",
@@ -320,6 +358,17 @@ fn generate_vectors() {
         ),
         ("map, integer key", cbor(&["a1", map_, "a1", "01", null]), 0),
         ("tag before a value", cbor(&["c1", "a1", int, "01"]), 0),
+        (
+            "self-described CBOR tag before a value",
+            cbor(&["d9d9f7", "a1", int, "01"]),
+            0,
+        ),
+        (
+            "tag inside a value",
+            cbor(&["a1", text, "d903ec", "6161"]),
+            0,
+        ),
+        ("undefined", cbor(&["a1", int, "f7"]), 0),
         ("callable in range", cbor(&["a1", callable_, "01"]), 2),
         ("callable out of range", cbor(&["a1", callable_, "01"]), 1),
         (
