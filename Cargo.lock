@@ -2020,6 +2020,7 @@ dependencies = [
  "blake3",
  "noxerve-credential",
  "noxerve-datatype",
+ "rand_chacha",
  "serde",
  "serde_json",
  "tar",

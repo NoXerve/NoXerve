@@ -96,3 +96,10 @@ path = "fuzz_targets/spaces.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "threshold"
+path = "fuzz_targets/threshold.rs"
+test = false
+doc = false
+bench = false
