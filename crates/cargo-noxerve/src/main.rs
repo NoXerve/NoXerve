@@ -3,10 +3,12 @@
 //! * `cargo noxerve pack <dir>`: packs a service directory (`manifest.toml` and
 //!   the component) into a `.nox` package, after checking the component
 //!   against the manifest; it refuses a component that exports a function
-//!   without a law in `[laws]`;
+//!   without a law in `[laws]`, and with `--previous <package>` a version
+//!   that may not follow the previous one (see `noxerve_pkg::evolution`);
 //! * `cargo noxerve inspect <package>`: shows a package's manifest, its mode
 //!   (a component imports the kernel interfaces only in kernel mode), the
-//!   law of each exported function, files, digest and signer;
+//!   law of each exported function, files, digest and signer, and with
+//!   `--previous <package>` what changed since the previous version;
 //! * `cargo noxerve keygen <key-file>`: makes an Ed25519 key for signing
 //!   packages or revocation lists;
 //! * `cargo noxerve sign <package> --key <key-file>` (or `pack --sign`):
@@ -69,12 +71,21 @@ enum Command {
         /// next to it.
         #[arg(long, value_name = "KEY_FILE")]
         sign: Option<PathBuf>,
+        /// The package of the service's previous version: refuse to pack
+        /// unless this version may follow it, with a version high enough
+        /// for what changed.
+        #[arg(long, value_name = "PACKAGE")]
+        previous: Option<PathBuf>,
     },
     /// Show the manifest, function laws, files, digest and signer of a
     /// package.
     Inspect {
         /// The .nox file.
         package: PathBuf,
+        /// The package of the service's previous version: also show what
+        /// changed since it, and fail unless this version may follow it.
+        #[arg(long, value_name = "PACKAGE")]
+        previous: Option<PathBuf>,
     },
     /// Make an Ed25519 key for signing packages or revocation lists, and
     /// print its public key.
@@ -198,17 +209,29 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<(), Error> {
     match command {
-        Command::Pack { dir, out, sign } => {
+        Command::Pack {
+            dir,
+            out,
+            sign,
+            previous,
+        } => {
             // Read the key first, so that a bad key file writes nothing.
             let key = sign.as_deref().map(read_key).transpose()?;
-            let path = noxerve_pkg::pack(&dir, &out)?;
+            let path = match previous {
+                Some(previous) => {
+                    let (path, evolution) = noxerve_pkg::pack_after(&dir, &out, &previous)?;
+                    print_evolution(&evolution);
+                    path
+                }
+                None => noxerve_pkg::pack(&dir, &out)?,
+            };
             println!("{}", path.display());
             if let Some(key) = key {
                 let (sig, _) = noxerve_pkg::sign(&path, &key)?;
                 println!("{}", sig.display());
             }
         }
-        Command::Inspect { package } => inspect(&package)?,
+        Command::Inspect { package, previous } => inspect(&package, previous.as_deref())?,
         Command::Keygen { key_file } => {
             let key = SigningKey::generate();
             write_secret(&key_file, key.to_pkcs8_pem().as_bytes())?;
@@ -288,7 +311,7 @@ fn run(command: Command) -> Result<(), Error> {
     Ok(())
 }
 
-fn inspect(package: &Path) -> Result<(), Error> {
+fn inspect(package: &Path, previous: Option<&Path>) -> Result<(), Error> {
     let info = noxerve_pkg::inspect(package)?;
     let s = &info.manifest.service;
     println!("{} {} ({})", s.id, s.version, s.name);
@@ -333,7 +356,22 @@ fn inspect(package: &Path) -> Result<(), Error> {
     for f in &info.files {
         println!("  {f}");
     }
+    if let Some(previous) = previous {
+        let evolution = info.evolution_from(&noxerve_pkg::inspect(previous)?)?;
+        print_evolution(&evolution);
+        evolution.into_result()?;
+    }
     Ok(())
+}
+
+/// What changed since the previous version, as `pack` and `inspect` show
+/// it: the change, then each difference.
+fn print_evolution(evolution: &noxerve_pkg::evolution::Evolution) {
+    let (old, _) = &evolution.versions;
+    println!("since {old}: {} change", evolution.change);
+    for d in &evolution.differences {
+        println!("  {d}");
+    }
 }
 
 /// Who signed `package`, as `inspect` shows it: checked against the

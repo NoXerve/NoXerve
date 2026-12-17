@@ -864,3 +864,115 @@ fn threshold_keys_sign_packages_lists_and_credentials() {
         "{out:?}"
     );
 }
+
+/// `pack --previous` and `inspect --previous`: a version that changes the
+/// API or the declared state needs a version high enough for the change.
+#[test]
+fn pack_checks_the_previous_version() {
+    let testdata = testdata();
+    let dir = tempfile::tempdir().unwrap();
+    let source = |name: &str, manifest: &str| {
+        let src = dir.path().join(name);
+        std::fs::create_dir(&src).unwrap();
+        std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+        std::fs::write(src.join("manifest.toml"), manifest).unwrap();
+    };
+    let manifest = hello_manifest();
+    source("v1", &manifest);
+    let previous = cargo_noxerve(dir.path(), &["pack", "v1", "-o", "v1-dist"]);
+    let previous = previous.trim();
+    let version =
+        |v: &str, m: &str| m.replace("version = \"0.1.0\"", &format!("version = \"{v}\""));
+    let refused = |name: &str| {
+        let out = run(
+            dir.path(),
+            &[
+                "pack",
+                name,
+                "-o",
+                &format!("{name}-dist"),
+                "--previous",
+                previous,
+            ],
+        );
+        assert!(!out.status.success(), "{name} packed");
+        assert!(!dir.path().join(format!("{name}-dist")).exists());
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    // Removing the state is breaking: a new major version, which is 0.2.0
+    // below 1.0.0.
+    let without_state = manifest.replace("[state.visitors]\nkind = \"map\"\n", "");
+    assert_ne!(without_state, manifest);
+    source("drop-0.1.1", &version("0.1.1", &without_state));
+    assert!(refused("drop-0.1.1").contains(
+        "org.noxerve.example.hello: a breaking change needs a new major version, \
+             and 0.1.0 to 0.1.1 is a new feature version"
+    ));
+    source("drop-0.2.0", &version("0.2.0", &without_state));
+    let packed = cargo_noxerve(
+        dir.path(),
+        &["pack", "drop-0.2.0", "-o", "dist", "--previous", previous],
+    );
+    assert!(
+        packed
+            .starts_with("since 0.1.0: breaking change\n  breaking at state `visitors`: removed\n"),
+        "{packed}"
+    );
+    assert!(
+        packed
+            .trim_end()
+            .ends_with("org.noxerve.example.hello-0.2.0.nox")
+    );
+
+    // Adding state is compatible: a new feature version.
+    let more_state = format!("{manifest}\n[state.greeted]\nkind = \"counter\"\n");
+    source("add-0.1.0", &more_state);
+    assert!(refused("add-0.1.0").contains(
+        "a compatible change needs a new feature version, and 0.1.0 to 0.1.0 is the same version"
+    ));
+    source("add-0.1.1", &version("0.1.1", &more_state));
+    let packed = cargo_noxerve(
+        dir.path(),
+        &["pack", "add-0.1.1", "-o", "dist", "--previous", previous],
+    );
+    assert!(
+        packed.contains("compatible at state `greeted`: added"),
+        "{packed}"
+    );
+
+    // A weaker law breaks the interface's callers. Its own version stays
+    // 0.1.0 in the component, so no service version allows it.
+    let weaker = version(
+        "1.0.0",
+        &manifest.replace(
+            "\"example:hello/greet@0.1.0#echo\" = \"read-only\"",
+            "\"example:hello/greet@0.1.0#echo\" = \"idempotent\"",
+        ),
+    );
+    source("weaker", &weaker);
+    let error = refused("weaker");
+    assert!(
+        error.contains(
+            "example:hello/greet@0.1.0: a breaking change needs a new major version, \
+             and 0.1.0 to 0.1.0 is the same version"
+        ),
+        "{error}"
+    );
+
+    // `inspect --previous` shows the change, and fails when it is refused.
+    let package = dir.path().join("dist/org.noxerve.example.hello-0.2.0.nox");
+    let package = package.to_str().unwrap();
+    let shown = cargo_noxerve(dir.path(), &["inspect", package, "--previous", previous]);
+    assert!(
+        shown.contains("\nsince 0.1.0: breaking change\n  breaking at state `visitors`: removed\n"),
+        "{shown}"
+    );
+    let out = run(dir.path(), &["inspect", previous, "--previous", package]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("version 0.1.0 is lower than 0.2.0"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
