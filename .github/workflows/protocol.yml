@@ -30,11 +30,11 @@ jobs:
   protocol:
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.check == 'challenges loop' && 300 || 60 }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, seeds 0, seeds 1, seeds 2, seeds 3, challenges loop]
+        check: [model, epoch model, register model, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,19 +58,6 @@ jobs:
           NOXERVE_MODEL_FAULTS: "2"
           NOXERVE_MODEL_STATES: "60000000"
         run: cargo test --release --locked -p noxerve-check --test register_model -- --nocapture --test-threads 1
-      - name: Register challenges, 20 times (temporary)
-        if: ${{ matrix.check == 'challenges loop' }}
-        run: |
-          cargo test --release --locked -p noxerve-example-challenges --no-run
-          for i in $(seq 1 20); do
-            echo "round $i"
-            start=$(date +%s)
-            status=0
-            out=$(cargo test --release --locked -p noxerve-example-challenges --test kv --test saga --test ids --test ratelimit -- --nocapture 2>&1) || status=$?
-            echo "$out" | grep -E "^test |test result|panicked|admitted|not linearizable" || true
-            if [ "$status" -ne 0 ]; then echo "$out" | tail -150; echo "round $i failed"; exit 1; fi
-            echo "round $i took $(( $(date +%s) - start )) s"
-          done
       - name: Simulation bus, 50,000 seeds
         if: ${{ startsWith(matrix.check, 'seeds') }}
         # Seeds of this night and shard: day number × 10⁶ + shard × 50,000.
