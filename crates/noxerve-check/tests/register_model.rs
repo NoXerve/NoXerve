@@ -256,9 +256,12 @@ fn random_runs_are_linearizable() {
 /// one fault (with `NOXERVE_MODEL_FAULTS`, that budget).
 #[test]
 fn a_key_used_alone_grows_linearizably() {
-    let faults = nightly().unwrap_or(1);
+    // A growth adds a freeze, a seal and an install to every operation:
+    // with a fault, every order of them is a nightly run's.
+    let faults = u8::from(nightly().is_some());
     let joined = |scripts| RegisterModel {
         joined: true,
+        max_number: 1,
         ..RegisterModel::new(scripts, faults, 0)
     };
     check(

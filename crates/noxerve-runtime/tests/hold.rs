@@ -450,7 +450,10 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
     let dir = tempfile::tempdir().unwrap();
-    let opts = options().assign(Assign::Runtime);
+    // Three voters, declared: the hold outlives its first candidate only
+    // with more than one, and a set chosen while the first worker is
+    // alone has one.
+    let opts = options().assign(Assign::Runtime).voters(3);
     let mut workers = group(dir.path(), 3, &opts, true).await;
     let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
     let ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
@@ -483,14 +486,13 @@ async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
 
 /// A worker that starts alone with an assigned hold holds it with a voter
 /// set of itself. Workers that join it afterwards, two at once, with rounds
-/// so fast that a count of rounds would long have run out before their view
-/// settled, learn that set as they catch up and never choose one of their
-/// own: every worker uses the first worker's set.
+/// of 1 ms, so that a count of rounds would long have run out before their
+/// view settled, learn that set as they catch up and never choose one of
+/// their own: every worker uses the first worker's set.
 #[tokio::test(flavor = "multi_thread")]
 async fn joiners_use_the_voter_set_pinned_before_they_joined() {
-    let opts = options()
-        .assign(Assign::Runtime)
-        .pace(Duration::from_millis(1));
+    let opts = options().assign(Assign::Runtime);
+    let fast = opts.clone().pace(Duration::from_millis(1));
     for _ in 0..5 {
         let dir = tempfile::tempdir().unwrap();
         let first = worker(dir.path(), 0, None, &opts, true).await;
@@ -500,8 +502,8 @@ async fn joiners_use_the_voter_set_pinned_before_they_joined() {
         assert_eq!(hold.voters(), Some(vec![first.id()]));
         let at = first.addrs()[0].clone();
         let (b, c) = tokio::join!(
-            worker(dir.path(), 1, Some(&at), &opts, true),
-            worker(dir.path(), 2, Some(&at), &opts, true),
+            worker(dir.path(), 1, Some(&at), &fast, true),
+            worker(dir.path(), 2, Some(&at), &fast, true),
         );
         let joined = [b, c];
         for w in &joined {

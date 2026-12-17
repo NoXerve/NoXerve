@@ -7,4 +7,5 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub(crate) mod pacer;
+pub(crate) mod pins;
 pub(crate) mod view;

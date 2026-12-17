@@ -1129,13 +1129,7 @@ impl WorkerBuilder {
             .unwrap_or_default();
         let mut holds = BTreeMap::new();
         for (name, options) in std::mem::take(&mut self.holds) {
-            let rt = HoldRt::new(
-                &name,
-                options,
-                (me, incarnation),
-                self.data_dir.as_deref(),
-                listed.clone(),
-            )?;
+            let rt = HoldRt::new(&name, options, (me, incarnation), self.data_dir.as_deref())?;
             holds.insert(name, rt);
         }
 

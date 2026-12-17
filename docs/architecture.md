@@ -340,7 +340,7 @@ Wrapping wasmtime's own `wasi:filesystem` would leave two owners of the same fil
 
 ## The deterministic core
 
-Every part of the runtime library that decides anything is a **state machine** ([foundations.md, section 16](foundations.md#16-state-machines-and-drivers)): a state, and a step `step(state, input) → (state, outputs)` that reads nothing else. All of them implement one small trait, `Machine` in the `noxerve-machine` crate, and obey its two laws: equal sequences of inputs give equal sequences of outputs, and the state is the whole state. A worker's **core** is the composite of seven state machines, one for each object of the ontology a worker keeps state for. One **driver** per worker process is the only code that acts on the process: it alone touches tokio, the clock, links, storage and the operating system's randomness. It turns what happens to the process into inputs, and the outputs into actions.
+Every part of the runtime library that decides anything is a **state machine** ([foundations.md, section 16](foundations.md#16-state-machines-and-drivers)): a state, and a step `step(state, input) → (state, outputs)` that reads nothing else. All of them implement one small trait, `Machine` in the `noxerve-machine` crate, and obey its two laws: equal sequences of inputs give equal sequences of outputs, and the state is the whole state. A worker's **core** is the composite of eight state machines, one for each object of the ontology a worker keeps state for. One **driver** per worker process is the only code that acts on the process: it alone touches tokio, the clock, links, storage and the operating system's randomness. It turns what happens to the process into inputs, and the outputs into actions.
 
 ```mermaid
 flowchart LR
@@ -355,6 +355,7 @@ flowchart LR
     subgraph core["Core: state machines, with no clock, task or lock"]
         links["links"]
         view["view"]
+        pins["pins"]
         calls["calls"]
         replicas["replicas"]
         holds["holds"]
@@ -377,6 +378,10 @@ flowchart LR
     links -- "blob frames" --> blobs
     view -- "view changes, verdicts" --> calls
     view -- "view changes" --> replicas
+    view -- "view changes, the first view's completion" --> pins
+    links -- "listings of pins" --> pins
+    pins -- "listings to ask, sets learned, settled" --> replicas
+    pins -- "listings to ask, sets learned, settled, the universe grew" --> holds
     view -- "view changes, verdicts" --> holds
     view -- "view changes, verdicts" --> blobs
     calls -- "calls with an effect key" --> effects
@@ -389,6 +394,7 @@ flowchart LR
 |---|---|---|---|
 | `links` | each link's peer, hello, admission decision and role; the pool of one link per member; dial gates and the failures counted per address; relayed links: paths, streams and their credit, and the relays this worker lists | links opened and closed, every frame, the program's admission decisions, ticks | frames, links to open or close, the frames for the other machines |
 | `view` | membership, the view and its epoch, the members' metadata and what the program last heard of each, the first view's completion | membership frames, ticks, the program's updates and its leave | membership frames, events, view changes and verdicts for the other machines |
+| `pins` | the universe (every worker seen), the catch-up of a worker that started without state, whether a first set may be chosen; one rule for a register key's replicas and a hold's voters | view changes, the first view's completion, workers named in requests, listings answered, writes done, ticks | listings to ask, the universe to store, the sets learned, settled, the universe grew |
 | `calls` | the choice of a worker (key order, two choices, bounded loads, latency samples); attempts and retries by the callee's law; requests waiting for replies; the callable tables of each link; the credentials presented on each link; deadlines as counts of ticks | the program's calls and invocations, call, invoke, reply and release frames, functions returned, view changes, ticks | frames, functions to run, answers |
 | `replicas` | `map`, `register` and `log` replicas and operations, watches, the rounds of anti-entropy | state frames, writes done, view changes, the program's reads and writes, ticks | frames, the durable state to store before a reply leaves, answers |
 | `holds` | hold voters, candidates and fences, and the holds lent to local clients | hold frames, lifetimes, verdicts, writes done, the program's requests, ticks | frames, writes, events, answers |
@@ -423,13 +429,14 @@ flowchart LR
 | relayed links: reachability, paths, the relay hop, stream credit, the relays a worker lists | `links` |
 | membership, the view, metadata and announcements, events about members, the first view's completion, draining's wait | `view` |
 | the choice of a worker, load, retries, broadcast, requests waiting for replies, callables, caller credentials, local and forwarded calls | `calls` |
+| the universe, the catch-up of pins, when a first replica or voter set may be chosen | `pins` |
 | map and register replicas, watches, anti-entropy, durable register state | `replicas` |
 | hold voters and their desk, candidates, lending, local hold requests | `holds` |
 | blob replicas, chunk transfers on the bulk queue, pins, repair, collection | `blobs` |
 | effect records, roots and marks, sweeps | `effects` |
 | the event channel and the program's event callback | driver |
 
-**Status.** The `Machine` trait and its laws are built (`noxerve-machine`), and membership, the `register` and epoch counter replicas, and the hold voter and candidate implement it. Of the core's machines, `view` is built, and the pacer drives it and the maps' digest rounds. The other six machines, the driver's single loop, its four interfaces and the bus over the whole runtime library are planned: today a worker's `Mesh` drives those parts under locks, from several tokio tasks, and holds, blobs and lending still keep timers of their own.
+**Status.** The `Machine` trait and its laws are built (`noxerve-machine`), and membership, the `register` and epoch counter replicas, and the hold voter and candidate implement it. Of the core's machines, `view` and `pins` are built, and the pacer drives them and the maps' digest rounds. The other six machines, the driver's single loop, its four interfaces and the bus over the whole runtime library are planned: today a worker's `Mesh` drives those parts under locks, from several tokio tasks, and holds, blobs and lending still keep timers of their own.
 
 ## The WIT boundary
 

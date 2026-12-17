@@ -655,6 +655,7 @@ impl Mesh {
                 tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
                 m.step_view(view::Input::Tick);
+                m.state.step_pins(&m, crate::machines::pins::Input::Tick);
                 if entropy.tick() {
                     m.anti_entropy();
                 }
@@ -967,6 +968,10 @@ impl Mesh {
                         .expect("balance lock")
                         .loads
                         .retain(|w| view.contains(w));
+                    self.state.step_pins(
+                        self,
+                        crate::machines::pins::Input::View(view.members().to_vec()),
+                    );
                 }
                 view::Output::Member(event) => {
                     for hold in self.holds.values() {
@@ -986,6 +991,8 @@ impl Mesh {
                 // wrote.
                 view::Output::Sweep => effects::sweep(self),
                 view::Output::Complete(view) => {
+                    self.state
+                        .step_pins(self, crate::machines::pins::Input::Complete);
                     self.events.emit(Event::ViewComplete(view));
                     if let Some(complete) = self.complete.get() {
                         complete.send_replace(true);

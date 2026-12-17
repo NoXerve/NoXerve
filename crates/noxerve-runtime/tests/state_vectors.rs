@@ -683,6 +683,24 @@ fn frames() -> Vec<(&'static str, Frame)> {
             })),
         ),
         (
+            "hold pin-query of a worker that catches up",
+            hold(HoldMessage::PinQuery { id: 9 }),
+        ),
+        (
+            "hold pin-answer: the voter set the sender uses",
+            hold(HoldMessage::PinAnswer {
+                id: 9,
+                voters: vec![10, 20, 30],
+            }),
+        ),
+        (
+            "hold pin-answer of a worker that knows no voter set",
+            hold(HoldMessage::PinAnswer {
+                id: 9,
+                voters: Vec::new(),
+            }),
+        ),
+        (
             "local-hold confirm",
             Frame::LocalHold(LocalHold {
                 id: 4,

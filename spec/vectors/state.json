@@ -130,6 +130,18 @@
       "name": "hold proof: voter 2 voted for two holders in epoch 5"
     },
     {
+      "cbor": "a164686f6c64a2646e616d65666c6561646572676d657373616765a16970696e2d7175657279a162696409",
+      "name": "hold pin-query of a worker that catches up"
+    },
+    {
+      "cbor": "a164686f6c64a2646e616d65666c6561646572676d657373616765a16a70696e2d616e73776572a26269640966766f74657273830a14181e",
+      "name": "hold pin-answer: the voter set the sender uses"
+    },
+    {
+      "cbor": "a164686f6c64a2646e616d65666c6561646572676d657373616765a16a70696e2d616e73776572a26269640966766f7465727380",
+      "name": "hold pin-answer of a worker that knows no voter set"
+    },
+    {
       "cbor": "a16a6c6f63616c2d686f6c64a362696404646e616d65666c6561646572626f7067636f6e6669726d",
       "name": "local-hold confirm"
     },

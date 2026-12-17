@@ -2070,6 +2070,19 @@ mod tests {
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
             key: None,
+            message: HoldMessage::PinQuery { id: 7 },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            key: None,
+            message: HoldMessage::PinAnswer {
+                id: 7,
+                voters: vec![1, 2, 3],
+            },
+        }));
+        round_trip(Frame::Hold(HoldFrame {
+            name: "leader".into(),
+            key: None,
             message: HoldMessage::Proof(HoldProof {
                 first: HoldVote {
                     token: HoldToken {

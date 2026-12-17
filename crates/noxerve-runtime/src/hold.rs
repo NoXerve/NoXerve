@@ -56,23 +56,30 @@
 //!
 //! # Voters
 //!
-//! The voters are the first `k` workers of the hold's succession order,
-//! placement's ranking of the view keyed by the hold's name, with `k` from
-//! [`HoldOptions::voters`] or, by default, `min(5, n)` made odd for a view
-//! of `n` workers. The set is **pinned**: once chosen it no longer follows
-//! the view, because voter sets taken from two different views could hold
-//! two disjoint majorities.
+//! The voters are pinned by the rule that pins a register key's replicas,
+//! which the `pins` state machine keeps ([`crate::machines::pins`]):
 //!
-//! - The first worker that contends and knows no pinned set computes it
-//!   from its view. It waits until its view holds the members its join
-//!   answer listed, and at least [`HoldOptions::voters`] workers when that
-//!   is set.
+//! - They are the first `k` workers of the hold's succession order over
+//!   the universe, every worker seen, in the hold's scope, with `k` from
+//!   [`HoldOptions::voters`] or, by default, `min(5, n)` made odd for `n`
+//!   such workers. The universe only grows; a view also shrinks, and voter
+//!   sets taken from two different views could hold two disjoint
+//!   majorities.
+//! - A worker chooses only once it is settled: its first view is complete,
+//!   and it caught up if it started without state, learning the set every
+//!   worker of its universe uses, which its voter pins. A set it chose that
+//!   no voter named yet follows the universe as it grows.
 //! - Every request carries the candidate's voter set. A voter takes the set
 //!   of the first grant it accepts as its pin, stores it with its durable
 //!   state, and answers requests that name another set with its own, which
-//!   the candidate then uses.
+//!   the candidate then uses. A voter not pinned yet votes only for the
+//!   set placement over its own universe gives.
 //! - Every worker advertises the set it is pinned to in its membership
-//!   metadata, so a worker that joins later learns it before it contends.
+//!   metadata.
+//!
+//! A pinned set does not grow: a hold first chosen with one worker alone
+//! keeps one voter. Declare [`HoldOptions::voters`] for a hold that must
+//! outlive its first worker.
 //!
 //! A voter that leaves the group, or fails, still counts: the hold stays
 //! available while a majority of the pinned voters is up.
@@ -276,9 +283,10 @@ impl HoldOptions {
     }
 
     /// The number of voters, odd. By default `min(5, n)`, made odd, for the
-    /// `n` workers in the view of the worker that pins the voter set. When
-    /// set, the voter set is chosen only once the view holds at least that
-    /// many workers.
+    /// `n` workers the worker that chooses the voter set has seen. When set,
+    /// the voter set is chosen only once that many workers have been seen:
+    /// a pinned set does not grow, so a hold that must outlive the first
+    /// worker of its group declares it.
     pub fn voters(mut self, voters: usize) -> Self {
         self.voters = Some(voters);
         self
@@ -766,9 +774,6 @@ pub(crate) struct HoldRt {
     evidence: Option<std::path::PathBuf>,
     /// The voter.
     desk: Desk,
-    /// The members the join answer listed: the voter set is not chosen
-    /// before they are in the view.
-    admitted: Vec<WorkerId>,
     state: Mutex<RtState>,
     /// The pinned set, advertised in membership metadata. Kept apart from
     /// `state`, so that reading the metadata never waits for the hold.
@@ -787,6 +792,9 @@ struct RtState {
     voters: Option<Vec<WorkerId>>,
     /// `voters` is this worker's own choice, which no voter named yet.
     chosen: bool,
+    /// The `pins` state machine settled, or its universe grew, since the
+    /// last choice.
+    rechoose: bool,
     candidate: Option<HoldCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
@@ -894,7 +902,6 @@ impl HoldRt {
         options: HoldOptions,
         (me, incarnation): (WorkerId, Incarnation),
         data_dir: Option<&Path>,
-        admitted: Vec<WorkerId>,
     ) -> Result<Arc<Self>, WorkerError> {
         let file = data_dir.map(|d| voter_file(d, name)).transpose()?;
         let stored = match &file {
@@ -928,10 +935,10 @@ impl HoldRt {
             incarnation,
             evidence,
             desk: Desk::new(me, store, stored),
-            admitted,
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
                 chosen: false,
+                rechoose: false,
                 candidate: None,
                 cand_voters: Vec::new(),
                 contend,
@@ -1304,13 +1311,14 @@ impl HoldRt {
         let view = self.scoped(mesh);
         let open =
             st.voters.is_none() || (st.chosen && st.candidate.as_ref().is_none_or(|c| c.is_idle()));
-        if open
-            && st.contend
-            && self.settled(mesh)
-            && let Some(set) = self.placed(mesh, &[])
-        {
-            st.voters = Some(set);
-            st.chosen = true;
+        // Chosen on the `pins` state machine's events: once it settled, and
+        // again as the universe grows, never on a count of rounds.
+        if open && st.rechoose && st.contend && mesh.state.is_settled() {
+            st.rechoose = false;
+            if let Some(set) = self.placed(mesh, &[]) {
+                st.voters = Some(set);
+                st.chosen = true;
+            }
         }
         let Some(voters) = st.voters.clone() else {
             return;
@@ -1349,7 +1357,7 @@ impl HoldRt {
     fn placed(&self, mesh: &Mesh, with: &[WorkerId]) -> Option<Vec<WorkerId>> {
         let base: BTreeSet<WorkerId> = mesh
             .state
-            .pin_base(mesh, with)
+            .pin_base(with)
             .into_iter()
             .filter(|&w| with.contains(&w) || self.in_scope(mesh, w))
             .collect();
@@ -1414,25 +1422,12 @@ impl HoldRt {
         most_named(named)
     }
 
-    /// Whether the view has settled enough to choose a voter set from it,
-    /// or to take a worker it does not hold for gone: this worker, if it
-    /// started without state, has caught up on the voter sets every worker
-    /// it knows uses ([`crate::replicas::Replicas::catch_up`]); every member
-    /// its join answer listed is in the view, or membership declared it
-    /// dead or gone; and the view holds at least [`HoldOptions::voters`]
-    /// workers in scope, when that is set. Each is an event; no count of
-    /// rounds stands in for one.
-    fn settled(&self, mesh: &Mesh) -> bool {
-        let view = mesh.view();
-        let listed = self.admitted.iter().all(|&w| {
-            view.contains(w)
-                || matches!(
-                    mesh.with_membership(|ms| ms.status(w)).flatten(),
-                    Some(Status::Dead | Status::Left)
-                )
-        });
-        let enough = self.scoped(mesh).members().len() >= self.options.voters.unwrap_or(1);
-        !mesh.state.is_catching_up() && listed && enough
+    /// Tells the hold that the `pins` state machine settled, or that the
+    /// universe grew since: a voter set may be chosen now, or a chosen one
+    /// that no voter took yet may follow the universe.
+    pub(crate) fn pins_changed(&self) {
+        self.lock().rechoose = true;
+        self.wake.notify_one();
     }
 
     /// The voter set another member in scope advertises, or named as this
@@ -1800,7 +1795,7 @@ impl HoldRt {
         let status = mesh.with_membership(|ms| ms.status(w)).flatten();
         let gone = match status {
             Some(Status::Dead | Status::Left) => true,
-            None => self.settled(mesh),
+            None => mesh.state.is_settled(),
             Some(Status::Alive | Status::Suspect) => false,
         };
         if gone {
@@ -1815,19 +1810,19 @@ impl HoldRt {
         // answers too.
         let message = match message {
             HoldMessage::PinQuery { id } => {
-                // Under the lock a choice is made in: a set chosen after
-                // this answer is placed with the asker in the base.
-                let voters = {
-                    let st = self.lock();
-                    mesh.state.learn(mesh, &[from]);
-                    self.desk.pinned().or_else(|| st.voters.clone())
-                }
-                .unwrap_or_default();
+                // The asker is in the universe before the answer is read: a
+                // set chosen after it is placed with the asker in the base.
+                mesh.state.learn(mesh, &[from]);
+                let voters = self
+                    .desk
+                    .pinned()
+                    .or_else(|| self.lock().voters.clone())
+                    .unwrap_or_default();
                 self.send(mesh, from, HoldMessage::PinAnswer { id, voters });
                 return;
             }
             HoldMessage::PinAnswer { id, voters } => {
-                mesh.state.hold_listed(id, from, &self.name, voters);
+                mesh.state.hold_listed(mesh, id, from, &self.name, voters);
                 return;
             }
             message => message,

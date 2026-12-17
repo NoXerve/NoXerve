@@ -309,7 +309,7 @@ enum Ev {
     Deliver {
         from: WorkerId,
         to: WorkerId,
-        msg: Msg,
+        msg: Box<Msg>,
     },
     Wake(WorkerId),
     /// A client's next hold round.
@@ -845,7 +845,7 @@ impl Bus {
                 Ev::Deliver {
                     from,
                     to,
-                    msg: msg.clone(),
+                    msg: Box::new(msg.clone()),
                 },
             );
         }
@@ -1094,7 +1094,7 @@ impl Bus {
             Ev::Deliver { from, to, msg } => {
                 let Some(node) = self.nodes.get(&to) else {
                     // The sink: never down, never paused.
-                    self.deliver(from, to, msg);
+                    self.deliver(from, to, *msg);
                     return;
                 };
                 if !node.up {
@@ -1106,7 +1106,7 @@ impl Bus {
                     return;
                 }
                 self.log(format_args!("{from}->{to} {msg:?}"));
-                self.deliver(from, to, msg);
+                self.deliver(from, to, *msg);
             }
             Ev::Wake(id) => {
                 let node = self.nodes.get_mut(&id).unwrap();
