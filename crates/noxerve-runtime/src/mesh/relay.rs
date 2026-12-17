@@ -2,8 +2,9 @@
 //! no link to, through members that link to both.
 //!
 //! **Reachability.** A worker learns that it cannot link to a member when
-//! opening the link fails. It remembers that for [`DIRECT_RETRY`], and goes
-//! through a relay meanwhile. Each worker advertises, in its membership
+//! opening the link fails. Its `links` state machine remembers that for
+//! [`DIRECT_TICKS`](crate::machines::links::DIRECT_TICKS) ticks of the
+//! pacer, and the worker goes through a relay meanwhile. Each worker advertises, in its membership
 //! metadata (`via`), up to [`VIA_COUNT`] members that hold a direct link to
 //! it: a few worker ids, whatever the size of the group.
 //!
@@ -71,10 +72,6 @@ pub(crate) const RELAY_TRIES: usize = 3;
 
 /// How long opening a relayed stream may take, end to end.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// After a direct link to a member failed, how long the worker goes
-/// through relays before it tries a direct link again.
-const DIRECT_RETRY: Duration = Duration::from_secs(30);
 
 /// How many members a worker lists in its `via` metadata.
 pub(crate) const VIA_COUNT: usize = 3;
@@ -332,7 +329,6 @@ pub(crate) struct Relays {
     /// One relayed open at a time per destination.
     gates: Mutex<HashMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
     /// When a direct link to a member last failed.
-    direct_failed: Mutex<HashMap<WorkerId, Instant>>,
     /// The `via` list last announced, and when.
     via: Mutex<(String, Option<Instant>)>,
     session: OnceLock<Arc<RelaySession>>,
@@ -354,7 +350,6 @@ impl Relays {
             streams: Mutex::new(Streams::new(limits)),
             limits,
             gates: Mutex::new(HashMap::new()),
-            direct_failed: Mutex::new(HashMap::new()),
             via: Mutex::new((String::new(), None)),
             session: OnceLock::new(),
             hop_limit: AtomicU8::new(HOP_LIMIT),
@@ -368,23 +363,6 @@ impl Relays {
     /// The `via` list this worker announces.
     pub(crate) fn via(&self) -> String {
         self.via.lock().expect("via lock").0.clone()
-    }
-
-    fn direct_failed_recently(&self, id: WorkerId) -> bool {
-        self.direct_failed
-            .lock()
-            .expect("direct-failed lock")
-            .get(&id)
-            .is_some_and(|t| t.elapsed() < DIRECT_RETRY)
-    }
-
-    fn set_direct_failed(&self, id: WorkerId, failed: bool) {
-        let mut map = self.direct_failed.lock().expect("direct-failed lock");
-        if failed {
-            map.insert(id, Instant::now());
-        } else {
-            map.remove(&id);
-        }
     }
 
     /// Sets how many relays the streams this worker opens may pass through
@@ -464,7 +442,11 @@ impl Mesh {
         {
             return Ok(link.clone());
         }
-        let direct = if self.relays.direct_failed_recently(id) {
+        let tries = matches!(
+            self.step_links(links::Input::Direct(id))[..],
+            [links::Output::Direct(_, true)]
+        );
+        let direct = if !tries {
             Failure::new(
                 FailureKind::Unavailable,
                 format!("no direct link to worker {id}"),
@@ -472,12 +454,12 @@ impl Mesh {
         } else {
             match self.direct_link(id).await {
                 Ok(link) => {
-                    self.relays.set_direct_failed(id, false);
+                    self.step_links(links::Input::DirectFailed(id, false));
                     return Ok(link);
                 }
                 Err(f) if f.kind == FailureKind::NotFound => return Err(f),
                 Err(f) => {
-                    self.relays.set_direct_failed(id, true);
+                    self.step_links(links::Input::DirectFailed(id, true));
                     f
                 }
             }
@@ -1899,7 +1881,7 @@ mod tests {
         );
         // With one, B cannot pass it on to D.
         a.worker.mesh().relays.set_hop_limit(1);
-        a.worker.mesh().relays.direct_failed.lock().unwrap().clear();
+        a.worker.mesh().forget_direct_failures();
         let got = whoami(&a, &c).await;
         assert!(got.is_err(), "{got:?}");
         // With two, the stream goes through B and D.

@@ -622,7 +622,7 @@ impl Hold {
 
     /// Stops contending, and if this worker has the hold, stops acting
     /// under it and releases it, so that another contender can be granted
-    /// it at once. Returns once a majority of the voters took the release,
+    /// it. Returns once a majority of the voters took the release,
     /// however long that takes: the release is asked again of the voters
     /// that have not taken it. Fails with [`HoldError::NotHeld`] if this
     /// worker did not hold it, [`HoldError::NoMajority`] if it was handed
@@ -630,6 +630,13 @@ impl Hold {
     /// declared so many voters dead or departed that no majority can take
     /// it, and
     /// [`HoldError::Assigned`] for an assigned hold.
+    ///
+    /// A majority that took the release frees this worker's epoch, not
+    /// every voter: a voter of it may keep another worker's stray grant
+    /// from a race this worker won, and the voters outside it may not have
+    /// taken the release yet. An attempt that those refuse tells the
+    /// workers they name, which release what they do not hold, and a later
+    /// attempt is granted.
     pub async fn release(&self) -> Result<(), HoldError> {
         self.give_up(None).await
     }
@@ -1171,28 +1178,25 @@ impl HoldRt {
             })
     }
 
-    /// Runs this worker's rounds until it stops.
+    /// Takes in what changed whenever something wakes the hold, until the
+    /// worker stops. Its rounds come from the worker's pacer, every
+    /// [`pace`](Self::pace).
     pub(crate) async fn drive(self: Arc<Self>, mesh: Weak<Mesh>) {
-        let mut every = tokio::time::interval(self.options.pace);
-        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let woken = self.wake.notified();
-            tokio::select! {
-                _ = every.tick() => {
-                    let Some(m) = mesh.upgrade() else { break };
-                    self.round(&m);
-                }
-                () = woken => {
-                    let Some(m) = mesh.upgrade() else { break };
-                    self.look(&m);
-                }
-            }
+            self.wake.notified().await;
+            let Some(m) = mesh.upgrade() else { break };
+            self.look(&m);
         }
+    }
+
+    /// The time between two of this worker's rounds of the hold.
+    pub(crate) fn pace(&self) -> Duration {
+        self.options.pace
     }
 
     /// One round: the candidate's, if it contends or has a round under
     /// way.
-    fn round(&self, mesh: &Arc<Mesh>) {
+    pub(crate) fn round(&self, mesh: &Arc<Mesh>) {
         self.rounds.fetch_add(1, Ordering::Relaxed);
         let mut st = self.lock();
         if !st.stopped {
