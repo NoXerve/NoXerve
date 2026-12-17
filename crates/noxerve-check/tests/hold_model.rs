@@ -235,13 +235,14 @@ fn a_sink_without_certificates_is_found() {
 /// other candidate's, and hand the hold over once, at any moment and to a
 /// successor behind it or not. The hold stays safe and live: a successor
 /// behind the state never acts on a handover, and the hold moves on.
-/// One fault fewer than the other checks keeps the search short: 2 here,
-/// 3 in the nightly run (18 million states).
+/// Two faults, also in the nightly run: about 1.5 million states and
+/// 2.2 GB. Three faults reach 16 million states, more memory than a
+/// runner has.
 #[test]
 fn handovers_are_safe_and_live() {
     let m = HoldModel {
         handovers: true,
-        ..HoldModel::new(CALM_BY, faults().saturating_sub(1))
+        ..HoldModel::new(CALM_BY, faults().min(2))
     };
     let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_bfs().join();
