@@ -1,0 +1,128 @@
+# Runbook: operating a group
+
+Status: partly built. Parts marked (planned) are not built; the gaps that bear on safety are in the [hardening list](security.md#hardening-list).
+
+This document is for operators: whoever runs the programs that embed the runtime library, usually through a service manager such as NoxSystem. NoXerve has no command and no daemon, so an operator acts on a group only by starting, stopping and configuring the programs of its workers. For each situation, this runbook says what the protocol and the runtime library do by themselves, what the program can observe, and what is left to the operator. Tools of a service manager may name nodes; service code never does.
+
+Every count below is in rounds of a worker's own membership loop, one per 100 ticks of its pacer, about one second ([placement.md, section 3](placement.md#gossip-membership)). No rule depends on that pace.
+
+## What to observe
+
+| Observation | Where | What it means |
+|---|---|---|
+| `Joined`, `Updated`, `Left { how }`, `ViewChanged`, `ViewComplete`, `Fault` | `Worker::events()` or `on_event` | A worker entered the view, announced new addresses or detail, left (`Gone::Left`) or was declared failed (`Gone::Failed`); the view changed; the first view is complete; a hosted component trapped in a call and keeps serving |
+| `view_complete()` | `Worker` | Waits until the join answered, every worker it listed is seen or known gone, and the view stayed the same for one full round. Decide from the view only after it |
+| `view()`, `peers()`, `peer(worker)` | `Worker` | This worker's view, with its epoch, and what it knows of each worker: addresses, detail, node and announced health |
+| `is_degraded()` | `Worker` | This worker is the one cut off (below) |
+| `health()`, `set_health(health)` | `Worker` | What this worker announces: serving, degraded or draining. Keyed calls prefer healthier workers. It is the program's statement, not `is_degraded()` |
+| `held()`, `holder()`, `observe()` | a hold | Whether this worker has the hold, under which epoch; who holds it |
+| `members` | a reserved call any client may make ([protocol.md, section 9.3](protocol.md#93-calls-and-their-routing)) | The receiver's view, with each worker's node and health |
+| a call's failure | its `Failure` kind | `not-found`, `unavailable`, `denied`, `invalid`, `timeout` or `failed` |
+
+## Before a group starts
+
+- **Three or more workers hold quorum state, on different nodes.** Holds and `register` state need a majority of their replicas; with two, neither can tell a dead peer from a broken link ([zero-center.md](zero-center.md#what-physics-allows)).
+- **Each worker keeps its peer key file across restarts.** The key is the worker's identity: its worker id, its place in placement, and its place in every replica set and voter set it was pinned to.
+- **Each worker that holds `register` state or votes for a hold has a data directory**, which it keeps across restarts. A hold voter without one never votes.
+- **Each worker gets several join addresses.** It joins through any of them, in random order; no worker is an entry point.
+- **Every worker of a group runs the same admission decision and the same hold parameters.** Nothing checks this yet ([protocol.md, section 13](protocol.md#13-open-questions), items 18 and 28).
+- **Holds name their number of voters** (`HoldOptions::voters`), so that the voter set is chosen only once the group has formed.
+
+## Joining
+
+**What happens.** The newcomer listens, then tries its join addresses in random order. A worker that answers runs its program's admission decision and admits the newcomer with its worker id, its view and the group's seed, or refuses it with a reason. An admitted newcomer joins gossip membership, and every worker recomputes placement locally: only the keys that the newcomer now ranks first for move to it. It receives a full copy of every `map` by anti-entropy, and is pinned to the `blob`s whose replica sets now include it. `register` keys and holds keep the sets they were pinned to (see [Growing the group](#growing-the-group)).
+
+**Starting a group.** The first worker starts with no join addresses. Workers started at the same time are given each other's addresses: one still joining holds a `join` and answers once its own join has completed, so they find each other in any order.
+
+**What a failure looks like.**
+
+| The program sees | Meaning | What to do |
+|---|---|---|
+| `JoinError::Refused` with reason `denied` | The admission decision refused the newcomer, or it runs another service or package. The newcomer tries no other address | Check its credential, its detail, its service id and its package digest against the group's |
+| `JoinError::Refused` with `not-announced` or `unknown`, last of all | Every address refused for a reason of its own: a worker that has left, or another reason | Give addresses of workers that are in the group |
+| `JoinError::Unreachable`, listing each address and its error | No address answered | Check the addresses, the advertised address of the workers dialed, and the links between them |
+| no `ViewComplete` for long after joining | A worker listed in the join answer is neither seen nor known gone yet | Wait: gossip, or a full-list exchange, completes it |
+
+## A worker lost
+
+**What happens.** Workers probe each other in rounds. A worker that misses a probe is suspected; its observers probe it out of turn; a suspicion becomes a dead verdict after rounds in which the worker that holds it heard fresh heartbeats from at least three other workers. Every worker drops a crashed worker within a bound counted in rounds: 11.7 to 14.1 rounds at 50 workers (bound 19), 17.7 at 1,000 (bound 28), in simulation ([placement.md](placement.md#gossip-membership)). Programs see `Left { how: Gone::Failed }`. Then:
+
+- **Calls.** Placement recomputes from the new view: keys move to the next worker in their ranking. A call whose function is `read-only` or `idempotent` is retried on the next worker; a `once` function is sent again only with an effect key ([contract.md](contract.md#the-contract), G3 and G12).
+- **Holds.** The voters grant the next epoch once the holder released or membership declared its lifetime over. The new holder's epoch makes a fenced sink refuse the old holder's effects.
+- **`register` state.** A key stays available while a majority of its pinned replica set is up.
+- **`map` and `log` state.** Nothing waits; the other copies serve.
+- **`blob` state.** Reads find the blob on the other replicas.
+
+**Slow is not lost.** A worker that is paused, overloaded or slowed, up to eight times slower than the others in simulation, is not declared dead: its probes end inconclusive, so it accuses nobody, and it refutes a suspicion of itself with a higher incarnation. A worker that is wrongly declared dead refutes the verdict when it next hears it, and comes back into every view.
+
+**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
+
+```mermaid
+flowchart TD
+    q1{"Is the peer key file<br/>still there?"}
+    q2{"Is the data directory<br/>still there, with its state?"}
+    a1["Restart with the key and the data directory:<br/>it goes on at once"]
+    a2["Restart with the key and no data directory:<br/>its replicas recover from a quorum,<br/>its hold voters answer recovering"]
+    a3["Start a new worker with a new key:<br/>the old worker id stays in every set<br/>it was pinned to, as a lost replica"]
+    q1 -- yes --> q2
+    q1 -- no --> a3
+    q2 -- yes --> a1
+    q2 -- no --> a2
+```
+
+**What a failure looks like.**
+
+| The program sees | Meaning |
+|---|---|
+| `Left { how: Gone::Failed }`, then `ViewChanged` | A worker was declared dead |
+| a `register` operation fails with `timeout`: "no majority of the replicas of `[state.<name>]` answered" | The key's set has lost its majority, or this worker cannot reach it |
+| `acquire()` of a hold does not return | No majority of the pinned voters answers, or the holder has not released and has not been declared dead |
+| `held()` returns `None` | This worker learned of a newer epoch: another worker has the hold |
+
+## A partition healed
+
+**During the partition.** On every side, computed answers and coordination-free state keep working: placement, `map` and `log` writes, `blob` reads of copies on that side (rungs 1 and 2 of the [coordination ladder](zero-center.md#the-coordination-ladder)). Operations on `register` keys and holds complete only on a side that holds a majority of the key's set or the hold's voters; on the other sides they fail with `timeout`. A holder on a side without a majority keeps its epoch in its own eyes until it learns of a newer one; fenced sinks refuse its effects once they have taken a newer epoch. Each side declares the workers of the others dead: in simulation, two halves drop each other after 24 rounds at 50 workers and 86.5 at 1,000.
+
+**A worker cut off alone** is **degraded**: it has heard no fresh heartbeat for 5 rounds while others are in its view. It accuses nobody and keeps its view, while the others may declare it dead. `is_degraded()` returns `true`. It is a fact this worker knows about itself and nobody else sees; it is not the health it announces.
+
+**Reading `is_degraded()`.** Placement still computes over a degraded worker's old view, so the worker may believe it is responsible for keys that the other side has given to other workers. Work that must not run on both sides of a partition either checks `is_degraded()` before it acts, or uses state that needs a majority (a hold, `register` state), which a cut-off worker cannot reach. A program may also announce `Health::Degraded` while it is degraded, so that callers that still reach it prefer other workers. `is_degraded()` returns `false` again as soon as fresh heartbeats arrive.
+
+**When the partition heals.** Each worker keeps the workers it saw declared dead as **lost** for 3,600 of its own rounds. About five workers of each view try each lost worker every 10 rounds; a lost worker that is alive refutes the verdict, and a full-list exchange merges the two sides' memberships. In simulation, one view is formed again 7.3 to 10.4 rounds after the heal at 50 workers and 26.2 at 1,000, within the bound `10 + 20 × max(1, log10 n)` rounds. Then `map` and `log` copies merge, holders that learn of a newer epoch stop, and placement is the same on every worker again. Nothing is left to the operator.
+
+**A partition longer than 3,600 rounds** heals only through workers that remember the other side longer, or a restart: restart the workers of one side, each with its peer key, its data directory and join addresses of workers on the other side.
+
+## Amnesia recovery
+
+A worker that restarts with its peer key but without its durable state (no data directory, or one that holds no state of an earlier start) has **amnesia**. It counts as faulty until it has recovered from a quorum ([foundations.md, section 15](foundations.md#15-faults)).
+
+**What happens.**
+
+- **`register` and epoch counter replicas** answer `Recovering` until each has read enough other replicas of its key's set that every quorum includes one of them: with majorities, every other replica of a set of three. The value with the largest tag it read is held as **adopted**, and does not count toward a write quorum until it is written again. The worker catches up by asking every other worker which keys they keep with it, until each has answered with a complete list ([replication.md](replication.md#register-leaderless-quorum)).
+- **Hold voters** without a data directory answer `recovering` to every request and never vote, since a voter that forgot the newest epoch it granted could help grant it again.
+- **`map` and `log` copies** fill in by anti-entropy; **`blob`s** are pulled again from the replicas that pin them on the worker.
+
+**The rule.** A value stored on a quorum survives as long as fewer than a quorum of its replicas lose their state at once. Replicas that lose their state one after another, each catching up in between, lose nothing. So restart workers that lost their data one at a time.
+
+**What is not built yet.**
+
+- A program cannot see when a worker with amnesia has caught up on every key (planned), so an operator cannot yet tell when the next worker may lose its data safely. Until then, never have more than one worker without its data at a time, with the default of three replicas.
+- A hold voter whose data directory is present but has lost its hold's file starts from nothing and votes (planned: it recovers first, as a `register` replica does). Until then, a worker whose data directory was lost restarts with its peer key and **no** data directory, never an empty one, so that its hold voters answer `recovering`; or it starts as a new worker, with a new key.
+
+**What a failure looks like.** Operations on keys whose set includes the worker take longer, since its replies count only once it has recovered; a key whose set has a majority of replicas recovering at once fails with `timeout` until enough of them have read the others.
+
+## Growing the group
+
+**Adding workers.** A newcomer takes the keys it now ranks first for, a full copy of every `map`, and the `blob`s whose replica sets now include it. Calls by key and by load start reaching it at once.
+
+**`register` keys and holds keep their sets** (planned: moving them). A key's replica set is pinned when the key is first used, among every worker its replicas have seen, and does not follow later views; a hold's voter set is pinned when the hold is first used. A newcomer therefore holds replicas only of keys first used after it joined, and votes for no hold that exists already. Moving a `register` key or a hold to a new set, through a step that a majority of the old set accepts at the key's epoch counter, is planned ([roadmap](roadmap.md#m4-no-planned-downtime-updatesmd), "Zero time, replica sets"; [M5](roadmap.md#m5-data-and-executables), "Moving a hold's voter set safely").
+
+**Retiring workers.** Until sets move, a worker that leaves for good stays in every set it was pinned to, and counts there as a replica that is down. A key whose set has lost a majority for good waits until those workers come back.
+
+- To move a worker to another node, stop it and start it there with the same peer key file and data directory: it keeps its worker id and every place it holds.
+- Retire, for good, fewer workers than half of `[workers] replicas` (one, with the default of three) over the life of the group, since any key's set may include each of them. Each further retirement can stop keys whose sets it meets.
+
+**What grows without bound.** A worker's universe, the workers it has seen, only grows. Every worker keeps a full copy of every `map`, so a map's size is bounded by one worker's memory ([protocol.md, section 13](protocol.md#13-open-questions), item 21). A `SinkFence` keeps every effect id it has taken (planned: bounded). An effect record's slot keeps a floor for every worker whose calls used it, also after that worker has left for good (item 36). Records of dead and left workers are bounded: tombstones are kept for 240 fresh heartbeats, lost workers for 3,600 rounds.
+
+## Updating
+
+Updates replace workers in waves that keep a majority of every quorum answering: quorum holders last, one at a time, and never while only a bare majority answers. See [updates.md](updates.md).

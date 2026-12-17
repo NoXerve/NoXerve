@@ -64,7 +64,7 @@ Distributed behaviour comes from the framework, as long as services keep a few s
 | **Any worker may vanish.** Never depend on a particular worker staying alive. | Failures and updates replace workers. | Chaos tests (planned). |
 | **Declared laws hold.** A function, combiner or state type declared with a law obeys it (see [foundations.md](foundations.md)). | The runtime library repeats, reorders, regroups and runs work at once on the strength of declared laws. | Law tests generated from each declaration, and simulation (planned). |
 
-Chaos tests (planned) will run a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before release.
+Chaos tests (planned) will run a service's tests while killing, restarting and upgrading its workers, on the deterministic network simulator, so violations show up before release. Every rule that nothing enforces yet is in the [hardening list](security.md#hardening-list), with its task.
 
 ## What this needs from the platform
 

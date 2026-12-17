@@ -161,3 +161,23 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [ ] Recursive groups, following Astrolabe's zones
 - [ ] Optional OCI publishing of packages
 - [ ] Embedded nodes (see [platform.md](platform.md)); a possibility, not yet designed
+
+## Hardening
+
+Tasks that close gaps of the [hardening list](security.md#hardening-list) that no milestone above holds.
+
+- [ ] Eviction: a proof that a key signed two statements no correct worker signs together raises the root cluster's trust epoch, revokes the key's credentials and removes it from every agreed view, after which no correct process applies a statement by the key
+- [ ] `byzantine` declarations: masking quorum systems for declared state and holds (every two quorums share f + 1 of 3f + 1 replicas, on distinct nodes), and death verdicts that need more than f confirmations, each signed by a different worker
+- [ ] Hold voters that lost their state recover from a quorum before they vote, as `register` replicas do, also when their data directory is present but holds no state of an earlier start
+- [ ] One set per key and per hold whatever views the workers that first use it hold: no two replica sets pinned for one key across a partition, and no two voter sets chosen from different views ([protocol.md, section 13](protocol.md#13-open-questions), item 26)
+- [ ] A signal that a worker which lost its state has caught up on every key
+- [ ] Checks that the workers of a group decide admission alike and run each hold with the same parameters (items 18 and 28)
+- [ ] Bounded memory in the `SinkFence`, and floors of workers that never return collected (item 36)
+- [ ] The deterministic core finished: `calls`, `replicas`, `holds`, `blobs`, `effects` and the rest of `links` as state machines under the driver's single loop and its four interfaces, with the time lint over the whole core, so that link dials, join answers and draining count ticks
+- [ ] Protocol version 1 on the wire: a negotiated frame size, strict canonical decoding of NoxDataType, an envelope with versions that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)
+- [ ] The whole peer ID checked on relayed links, not 63 bits of it (item 30)
+- [ ] `quic://` link addresses without DNS names (item 16)
+- [ ] Bounds on the evaluation of credentials fixed by the protocol (item 24)
+- [ ] One worker per process, checked by the runtime library outside its own tests
+- [ ] A CI check that the workspace builds no program of NoXerve's own: only build tools, test harnesses and examples
+- [ ] The checks checked: one module of generic law checks shared by the runtime primitives and the SDK, and planted bugs that each check must catch, such as a combiner declared commutative that is not and an increment declared idempotent

@@ -104,3 +104,78 @@ A call marked `destructive` in its service's call hints needs the user's answer,
 - A service manager's daemon starts worker processes on its node and decides which services run in kernel mode. It is as trusted as the node's operator.
 - A kernel-mode service sees every service its host's directory lists, and every function they export. What it may call is what its caller's credential and the callee's checks allow. A caller credential bound to the caller's own peer ID cannot be passed on by a kernel-mode service, whose worker presents it from another peer ID.
 - The workers of a group trust each other: the worker where a call enters decides who may call, and the others check only that the credential is valid. A worker of the group could present a credential it was shown for a call its caller never made.
+
+## Hardening list
+
+Everything below bears on safety and is not yet enforced, or is planned. Each line names the task that closes it, in the [roadmap](roadmap.md); "Hardening" means the roadmap's [Hardening](roadmap.md#hardening) section. When a task is done, its line leaves this list, and the property it gives names its enforcer where it is stated.
+
+### Faults and quorums
+
+| Gap | What can go wrong today | Task |
+|---|---|---|
+| Byzantine workers are convicted but not evicted | A voter that signs two votes in one epoch is convicted by the proof it signed (`an_equivocating_voter_is_convicted`), but keeps its place in views and its credentials | Hardening: eviction |
+| No state can be declared `byzantine` | A replica that lies inside a quorum can break what that quorum decides, by signing the proof of it | Hardening: `byzantine` declarations |
+| A hold voter whose data directory is present but lost its state votes from nothing | It may help grant an epoch it granted before, to a second holder | Hardening: hold voters that lost their state recover |
+| Two sets for one key or one hold | A key first used on both sides of a partition, or a hold whose voter set is chosen from different views, can have two sets whose majorities do not meet ([protocol.md, section 13](protocol.md#13-open-questions), item 26) | Hardening: one set per key and per hold |
+| Replica sets and voter sets never move | A key whose set has lost a majority for good waits forever; a hold whose voters have mostly left can no longer be granted (item 27) | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, replica sets; [M5](roadmap.md#m5-data-and-executables): moving a hold's voter set safely |
+| Replica sets are not spread over the hierarchy | The failure of one cluster, such as a rack or a building, can take a majority of a key's replicas | [Later](roadmap.md#later): replica placement spread across the clusters |
+| No signal that a worker with amnesia has caught up | An operator cannot tell when another replica may lose its state without breaking the bound ([runbook](runbook.md#amnesia-recovery)) | Hardening: a signal of catching up |
+| Fences are not everywhere | `register` state and `log` compaction do not refuse an older hold epoch yet, so a former holder's writes still reach them | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, fences everywhere |
+| Admission and hold parameters may differ between workers | Workers that decide differently about one peer, or run one hold with different parameters, are not detected (items 18 and 28) | Hardening: checks that workers decide alike |
+| A `SinkFence` keeps every effect id; effect records keep floors of workers that never return | Memory grows without bound (item 36) | Hardening: bounded memory |
+
+### Zero time
+
+| Gap | What can go wrong today | Task |
+|---|---|---|
+| Timers still bound some waits outside the state machines: link dials, the join answer (5 seconds), the deadline a call carries on the wire, `drain(grace)`, and the host's 10 seconds for a component's calls | A pause or a slow clock ends such a wait early or late. None of them decides an epoch, a tag or a verdict; each can fail an operation that would have succeeded | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, calls; Hardening: the deterministic core |
+| `blob` collection waits a grace period counted in ticks | Whether a blob that no pinner pins on a worker is still there depends on how many ticks passed, not on any count of pins or reads | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, blob collection by pin version |
+| The time lint covers the crates that decide and the core's modules, not the rest of `noxerve-runtime` | Code there can read the clock or iterate in the operating system's random order without CI noticing | Hardening: the deterministic core |
+
+### Trust, credentials and packages
+
+| Gap | What can go wrong today | Task |
+|---|---|---|
+| How trust sets and policies reach each runtime is not specified | Two workers of a group that hold trust sets of different epochs disagree about a credential (item 22) | [M1](roadmap.md#m1-the-runtime-library): trust sets and policies that the identity service publishes |
+| Publishers are unlimited | A trusted publisher can sign a package that claims another publisher's service id (item 12) | [M3](roadmap.md#m3-declarative-install): limits on publishers |
+| Revocation lists reach a host only as it is given them | A host admits what the newest list it holds admits until it receives a newer one | [M3](roadmap.md#m3-declarative-install): revocation lists passed on between hosts |
+| The bounds on evaluating a credential are the reference library's | A credential near them passes on one runtime and fails on another (item 24) | Hardening: bounds fixed by the protocol |
+| Records have no access labels | A caller allowed to call a function sees every record that function returns | [M5](roadmap.md#m5-data-and-executables): access labels on records |
+| Calls are not marked `destructive` | A shell or an AI tool cannot ask its user before a destructive call | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): a `destructive` flag |
+
+### Links and the wire
+
+| Gap | What can go wrong today | Task |
+|---|---|---|
+| Links without encryption of their own (TCP, serial, radio) have no link driver yet | None today; such a driver must add encryption before it is offered | [Later](roadmap.md#later): more link drivers, with encryption added by the runtime library |
+| A relayed link checks 63 bits of the accepting end's peer ID | A worker that gossips another's record with a peer ID of its own needs a key that agrees with the target's in 63 bits (item 30) | Hardening: the whole peer ID |
+| `quic://` addresses accept DNS names | A resolver decides which process a link reaches, though the handshake still proves the peer's key (item 16) | Hardening: link addresses without DNS names |
+| The decoder is lenient, the envelope has no versions, membership frames are the reference crate's serde form, and the frame size is not negotiated | Two receivers can read one payload differently; an unknown field cannot be skipped (items 1, 5 and 17) | Hardening: protocol version 1 |
+
+### Services and their rules
+
+| Gap | What can go wrong today | Task |
+|---|---|---|
+| Executables are not sandboxed by the operating system | The kernel `exec` interface does not exist yet, so nothing starts executables for services | [M5](roadmap.md#m5-data-and-executables): the kernel `exec` interface |
+| `health` and `drain` are not required exports | A cutover cannot tell when a new version is ready or an old one is done | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): lifecycle exports |
+| Majority cutover is not built or tested | Nothing checks that an update keeps a majority of every quorum answering, so updating is not yet without downtime | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): a majority-cutover test on the simulator |
+| Routing is not fenced by a serving epoch | During an update, new calls can reach workers of either version | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): routing fenced by the serving epoch |
+| Rules S4 (no singletons) and S6 (any worker may vanish) are checked by review | A service that assumes it is alone, or that a worker survives, passes every check | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): chaos tests for services |
+| A function's declared law is trusted | A function declared `idempotent` that is not is retried as if it were (rule S8) | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): service primitives that ask for laws; Hardening: the checks checked |
+
+### Principles not yet enforced
+
+The [design principles](README.md#design-principles) each name their enforcer. The parts below have none yet.
+
+| Principle | Not yet enforced | Task |
+|---|---|---|
+| 2. Parallel by default | Restraint (G11) is tested for repetition (G3, G12) and for the SDK's refusals, not for every reordering and regrouping | Hardening: the checks checked |
+| 3 and 11. No special node; no failure of a minority blocks a key | The protocol has no role for a coordinator, and the protocol checks run without any one process, but no test runs every scenario of a service with any worker removed | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): chaos tests for services |
+| 6. No DNS | `quic://` link addresses accept DNS names | Hardening: link addresses without DNS names |
+| 8. Build an ecosystem | Installing by declaration does not exist | [M3](roadmap.md#m3-declarative-install): `deployment.toml` |
+| 9. Light enough for small computers | Nothing runs on a small node in CI | [M5](roadmap.md#m5-data-and-executables): platforms |
+| 10. One worker per process | The runtime library runs several workers in one process, as its own tests do | Hardening: one worker per process |
+| 12. Platform independence | The driver's four interfaces are planned; no build without an operating system is checked, and none is planned | Hardening: the deterministic core |
+| 13. Use published mechanisms | Review only, against the [decision checklist](decisions.md#the-decision-checklist) | none: a method, not a property |
+| 15. A protocol and a library, no program | Nothing checks that the workspace builds no program of NoXerve's own | Hardening: a CI check |
+| Minimal coordination ([foundations.md](foundations.md#the-principle-stated-formally), clause 4) | Checked for queries by the label laws of R13; elsewhere by review, against question 2 of the [decision checklist](decisions.md#the-decision-checklist) | none: review |
