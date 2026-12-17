@@ -193,6 +193,9 @@ pub(crate) struct Mesh {
     stopping: AtomicBool,
     /// The ticks of the pacer so far: every wait of the worker counts them.
     paced: tokio::sync::watch::Sender<u64>,
+    /// Set once the pacer runs: from the first wait for its ticks, or from
+    /// the start, whichever comes first.
+    pacing: AtomicBool,
     replicas: usize,
     started: Instant,
     listen: OnceLock<String>,
@@ -273,6 +276,7 @@ impl Mesh {
             tasks: Mutex::new(Vec::new()),
             stopping: AtomicBool::new(false),
             paced: tokio::sync::watch::Sender::new(0),
+            pacing: AtomicBool::new(false),
             replicas: config.replicas.max(1),
             started: Instant::now(),
             listen: OnceLock::new(),
@@ -646,8 +650,31 @@ impl Mesh {
                 .expect("tasks lock")
                 .push(task.abort_handle());
         }
-        // The pacer: one tick per `PACE`. The clock only paces the worker;
-        // each tick carries no value, and the state machines count them.
+        self.pace();
+        for hold in self.holds.values() {
+            let task = tokio::spawn(hold.clone().drive(Arc::downgrade(self)));
+            self.tasks
+                .lock()
+                .expect("tasks lock")
+                .push(task.abort_handle());
+        }
+        for lending in self.lending.values() {
+            let task = tokio::spawn(lending.clone().drive(Arc::downgrade(self)));
+            self.tasks
+                .lock()
+                .expect("tasks lock")
+                .push(task.abort_handle());
+        }
+    }
+
+    /// Runs the pacer, once: one tick per `PACE`. The clock only paces the
+    /// worker; each tick carries no value, and the state machines count
+    /// them. Before the worker starts, the ticks only count: the waits of a
+    /// program that calls from its start end, and nothing takes a round.
+    fn pace(self: &Arc<Self>) {
+        if self.pacing.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut entropy = Every::pace(crate::replicas::ANTI_ENTROPY);
@@ -684,6 +711,9 @@ impl Mesh {
                 tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
                 m.paced.send_modify(|n| *n += 1);
+                if m.core.lock().expect("core lock").view.is_none() {
+                    continue;
+                }
                 m.step_core_then(machines::Input::Tick, || {});
                 if entropy.tick() {
                     m.anti_entropy();
@@ -703,20 +733,6 @@ impl Mesh {
                 }
             }
         });
-        for hold in self.holds.values() {
-            let task = tokio::spawn(hold.clone().drive(Arc::downgrade(self)));
-            self.tasks
-                .lock()
-                .expect("tasks lock")
-                .push(task.abort_handle());
-        }
-        for lending in self.lending.values() {
-            let task = tokio::spawn(lending.clone().drive(Arc::downgrade(self)));
-            self.tasks
-                .lock()
-                .expect("tasks lock")
-                .push(task.abort_handle());
-        }
     }
 
     /// Feeds `input` to the `links` state machine and gives its outputs.
@@ -748,15 +764,18 @@ impl Mesh {
         self.paced.subscribe()
     }
 
-    /// Waits for `n` ticks of the pacer, or for the worker to stop.
-    pub(crate) async fn ticks(&self, n: u64) {
+    /// Waits for `n` ticks of the pacer: `true`, or `false` as soon as the
+    /// worker leaves.
+    pub(crate) async fn ticks(self: &Arc<Self>, n: u64) -> bool {
+        self.pace();
         let mut pacer = self.pacer();
-        let until = *pacer.borrow_and_update() + n;
-        while *pacer.borrow_and_update() < until {
+        let until = pacer.borrow_and_update().saturating_add(n);
+        while !self.stopping.load(Ordering::Relaxed) && *pacer.borrow_and_update() < until {
             if pacer.changed().await.is_err() {
-                return;
+                break;
             }
         }
+        !self.stopping.load(Ordering::Relaxed)
     }
 
     /// Feeds `input` to the `view` state machine, if it runs, and carries
@@ -840,6 +859,8 @@ impl Mesh {
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
+        // What waits for the pacer's ticks wakes, and sees the worker left.
+        self.paced.send_modify(|_| {});
         for hold in self.holds.values() {
             hold.stop();
         }

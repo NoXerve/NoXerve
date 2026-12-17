@@ -44,9 +44,9 @@ use noxerve_placement::WorkerId;
 
 use super::pacer::Every;
 
-/// The ticks of the pacer between two askings of a catch-up's listings.
-pub(crate) const RESEND_TICKS: u64 =
-    (crate::replicas::RESEND.as_millis() / super::pacer::PACE.as_millis()) as u64;
+/// The ticks of the pacer between two askings of a catch-up's listings:
+/// those between two resends of a register operation.
+pub(crate) const RESEND_TICKS: u64 = crate::replicas::RESEND_TICKS;
 
 /// An object whose set is pinned: a register object or a hold, by name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
