@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use noxerve_example_challenges::cluster::Cluster;
+use noxerve_example_challenges::cluster::{Cluster, eventually};
 use noxerve_example_challenges::ids::{self, BlockIds, Id, LocalIds};
 
 const SERVICE: &str = "org.example.challenges.ids";
@@ -25,7 +25,10 @@ async fn ids_stay_unique_across_restarts() {
         }
     };
 
-    // Each worker, before and after a crash, with and without its data.
+    // Each worker, before and after a crash, with and without its data. A
+    // worker restarted without its data catches up before the next one
+    // loses its own: two of a replica set that lose their state before
+    // either catches up exceed the fault bound, and the register waits.
     for i in 0..3 {
         add_local(take(&c, i, true));
     }
@@ -33,6 +36,10 @@ async fn ids_stay_unique_across_restarts() {
         c.crash(i).await;
         c.restart(i, keep).await;
         add_local(take(&c, i, keep));
+        eventually("the restarted worker to catch up", || {
+            !c.worker(i).is_catching_up()
+        })
+        .await;
     }
     c.until_views(&[0, 1, 2]).await;
 

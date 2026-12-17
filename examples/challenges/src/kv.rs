@@ -35,7 +35,10 @@ fn functions() -> Functions {
             let value = req.worker.register(KV)?.get(key.as_bytes()).await?;
             Ok(value.unwrap_or_else(|| Reply::new(Value::Null)))
         })
-        .add_with("kv.put", Law::Idempotent, |req| async move {
+        // A write is not idempotent: a copy that runs after another write
+        // brings its value back. So it runs once, and a write whose reply is
+        // lost may or may not have taken effect.
+        .add_with("kv.put", Law::Once, |req| async move {
             let (key, value) = (req.text(0)?, req.arg(1)?);
             req.worker
                 .register(KV)?

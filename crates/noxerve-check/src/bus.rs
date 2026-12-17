@@ -30,7 +30,10 @@
 //! a group of members off from the rest, in both directions or in one.
 //! Members crash and restart in a new incarnation. Members pause: they
 //! handle nothing until the pause ends. Each client runs its hold rounds
-//! at its own pace, which changes at random over a wide range.
+//! at its own pace, which changes at random over a wide range. A server
+//! loses its epoch and register state in some crashes, and recovers both
+//! from the others before it answers. A server's store fails now and then:
+//! the replica keeps its state as it was and sends no reply.
 //!
 //! Membership's verdicts come from an oracle. A voter learns a client's
 //! current incarnation from each message the client sends it, as from the
@@ -38,6 +41,13 @@
 //! crash. During the fault phase the oracle is also wrong: it tells a voter
 //! that a live client is dead (and takes it back later), and tells a client
 //! that it is suspected.
+//!
+//! # Isolation mode
+//!
+//! With [`Params::isolate`], one server is cut off from everyone for the
+//! whole run, and there are no other partitions, crashes or pauses: every
+//! register operation must complete, on the majority that the clients
+//! still reach.
 //!
 //! # Liveness mode
 //!
@@ -49,9 +59,9 @@
 //! within a factor of two of each other. Some client must then hold the
 //! hold within a bound, a tenure that starts after healing must not end
 //! unless its holder gives the hold up, and every register operation must
-//! complete. So must every
-//! epoch counter operation, unless a server of the core is still without
-//! its epoch state and too few others are in the core for it to recover.
+//! complete, or end in a conflict. So must every epoch counter operation.
+//! Both hold unless a server of the core is still without its state and
+//! too few others are in the core for it to recover.
 //!
 //! # Checks
 //!
@@ -66,9 +76,9 @@
 //! counter's history must keep the counter's laws
 //! ([`check_epochs`](crate::linearizable::check_epochs)); a recovered epoch
 //! replica must hold every epoch completed before its recovery started.
-//! The epoch counter draws its faults and delays from a second generator
-//! of the same seed, so that it leaves the hold's and the register's runs
-//! as they were. A run can keep
+//! The epoch counter and the register draw their choices, faults and
+//! delays from generators of their own, seeded from the same seed, so that
+//! a change to one leaves the others' runs as they were. A run can keep
 //! its event log, so that two runs of one seed can be compared byte for
 //! byte.
 
@@ -86,11 +96,11 @@ use noxerve_replication::hold::{
     SinkFence, SinkRefusal, StopReason, Verdict, VoterDurable,
 };
 use noxerve_replication::register::{
-    Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request,
-    Tag,
+    self, Config as RegisterConfig, Operation, Outcome, RegisterClient, RegisterReplica, Reply,
+    Request, Tag,
 };
 
-use crate::linearizable::{self, EpochCall, Op, RegisterOp};
+use crate::linearizable::{self, CasResult, EpochCall, Op, RegisterOp};
 use crate::{Mutant, answer};
 
 /// SplitMix64: small, fast and the same everywhere.
@@ -170,6 +180,12 @@ pub struct Params {
     pub pause: (u64, u64),
     /// After healing, some client must have the hold within this time.
     pub progress: u64,
+    /// Register stores that fail, per mille of the requests that change a
+    /// replica.
+    pub store_fails: u64,
+    /// Cut server 1 off for the whole run, with no other partition, crash
+    /// or pause, and require every register operation to complete.
+    pub isolate: bool,
     /// A planted bug, or none.
     pub mutant: Mutant,
 }
@@ -200,7 +216,20 @@ impl Params {
         pause_every: 3_000_000,
         pause: (1_000, 1_500_000),
         progress: 5_000_000,
+        store_fails: 20,
+        isolate: false,
         mutant: Mutant::None,
+    };
+
+    /// Isolation: 3 servers, 3 clients, server 1 cut off for 20 s, with
+    /// loss, duplication, delays and failing stores, and nothing else.
+    pub const ISOLATED: Params = Params {
+        settle: 0,
+        crash_every: u64::MAX / 4,
+        partition_every: u64::MAX / 4,
+        pause_every: u64::MAX / 4,
+        isolate: true,
+        ..Params::DEFAULT
     };
 
     /// The parameters of seed `seed` in a sweep: the defaults with 3 or 5
@@ -280,6 +309,8 @@ struct Client {
     op: Option<(Operation<u64>, usize, u64)>,
     /// When to start the next operation.
     next_op: u64,
+    /// The last register value it saw: what its compare-and-sets expect.
+    last: Option<u64>,
     /// When the holder acts next.
     next_act: u64,
     epoch: EpochClient,
@@ -308,8 +339,12 @@ struct Node {
     /// A server's voter while it is up, and what the voter stored.
     voter: Option<HoldVoter>,
     durable: VoterDurable,
-    /// A server's replica: all of it is stored.
+    /// A server's replica: all of it is stored, unless the server loses
+    /// its state.
     replica: RegisterReplica<u64>,
+    /// The server lost its register state, and its recovery while it runs.
+    register_lost: bool,
+    register_recovery: Option<register::Recovery<u64>>,
     /// A client's state while it is up.
     client: Option<Client>,
     /// A server's epoch replica, and what it stored.
@@ -386,6 +421,8 @@ pub struct Bus {
     rng: Rng,
     /// The epoch counter's faults and delays.
     erng: Rng,
+    /// The register's choices, faults and delays.
+    rrng: Rng,
     now: u64,
     seq: u64,
     /// Logical time of the register history: counts its events.
@@ -436,6 +473,7 @@ impl Bus {
             p,
             rng: Rng::new(seed),
             erng: Rng::new(seed ^ 0x6570_6f63_6873),
+            rrng: Rng::new(seed ^ 0x7265_6769_7374),
             now: 0,
             seq: 0,
             steps: 0,
@@ -477,7 +515,9 @@ impl Bus {
                 wake: None,
                 voter: None,
                 durable: VoterDurable::default(),
-                replica: RegisterReplica::new(),
+                replica: RegisterReplica::new(1),
+                register_lost: false,
+                register_recovery: None,
                 client: None,
                 epoch: EpochReplica::default(),
                 epoch_durable: EpochDurable::default(),
@@ -488,12 +528,16 @@ impl Bus {
             bus.nodes.insert(id, node);
             bus.start(id, &register);
         }
-        let t = bus.rng.range(0, 2 * p.crash_every);
-        bus.at(t, Ev::Crash);
-        let t = bus.rng.range(0, 2 * p.partition_every);
-        bus.at(t, Ev::Partition);
-        let t = bus.rng.range(0, 2 * p.pause_every);
-        bus.at(t, Ev::Pause);
+        if p.isolate {
+            bus.partition = Some((vec![1], false));
+        } else {
+            let t = bus.rng.range(0, 2 * p.crash_every);
+            bus.at(t, Ev::Crash);
+            let t = bus.rng.range(0, 2 * p.partition_every);
+            bus.at(t, Ev::Partition);
+            let t = bus.rng.range(0, 2 * p.pause_every);
+            bus.at(t, Ev::Pause);
+        }
         let t = bus.rng.range(0, 2 * p.pace_every);
         bus.at(t, Ev::Pace);
         let t = bus.rng.range(0, 2 * p.verdict_every);
@@ -552,6 +596,7 @@ impl Bus {
                 register: RegisterClient::new(id, boot, register.clone(), 1),
                 op: None,
                 next_op: self.now,
+                last: None,
                 next_act: self.now,
                 epoch: EpochClient::new(id, boot, register.clone()),
                 epoch_op: None,
@@ -582,6 +627,20 @@ impl Bus {
                     verdict: Verdict::Dead,
                 },
             );
+        }
+        let node = self.nodes.get_mut(&id).unwrap();
+        if node.register_lost {
+            node.replica = RegisterReplica::recovering(boot);
+            let (rec, out) = register::Recovery::start(id, boot, register.clone(), 1);
+            node.register_recovery = Some(rec);
+            self.log(format_args!("{id} recovers its register state"));
+            for (to, req) in out {
+                self.send(id, to, Msg::Register(req));
+            }
+            self.epoch_wake(id, self.now + 100_000);
+        } else if self.now > 0 {
+            let durable = node.replica.durable().clone();
+            node.replica = RegisterReplica::from_durable(durable, boot);
         }
         let node = self.nodes.get_mut(&id).unwrap();
         if node.lost {
@@ -669,6 +728,7 @@ impl Bus {
         let p = self.p;
         let rng = match msg {
             Msg::Epoch(_) | Msg::EpochReply(_) => &mut self.erng,
+            Msg::Register(_) | Msg::RegisterReply(_) => &mut self.rrng,
             _ => &mut self.rng,
         };
         if !healthy && (cut || rng.chance(p.loss)) {
@@ -971,6 +1031,7 @@ impl Bus {
         node.paused_until = 0;
         node.voter = None;
         node.recovery = None;
+        node.register_recovery = None;
         if let Some(c) = node.client.take() {
             // The operations may or may not have taken effect.
             if let Some((_, i, _)) = c.op {
@@ -982,12 +1043,16 @@ impl Bus {
         }
         // A server loses its epoch state in some crashes, while no other
         // server is without it.
-        let others_lost = self.nodes.iter().any(|(&o, n)| o != id && n.lost);
+        let others_lost = self
+            .nodes
+            .iter()
+            .any(|(&o, n)| o != id && (n.lost || n.register_lost));
         if !Self::is_client(id) && !others_lost && self.erng.chance(300) {
             let node = self.nodes.get_mut(&id).unwrap();
             node.lost = true;
             node.epoch_durable = EpochDurable::default();
-            self.log(format_args!("{id} loses its epoch state"));
+            node.register_lost = true;
+            self.log(format_args!("{id} loses its epoch and register state"));
         }
         self.report.crashes += 1;
         self.log(format_args!("crash {id}"));
@@ -1047,7 +1112,10 @@ impl Bus {
         // A server of the core without its epoch state recovers from
         // `n + 1 − quorum` others of the core.
         let n = self.hold.voters().len();
-        let lost = servers.iter().filter(|s| self.nodes[s].lost).count();
+        let lost = servers
+            .iter()
+            .filter(|s| self.nodes[s].lost || self.nodes[s].register_lost)
+            .count();
         self.epoch_live = lost == 0 || servers.len() - lost > n - quorum;
         self.healed = Some(self.now);
         self.partition = None;
@@ -1127,7 +1195,17 @@ impl Bus {
                         self.tag_reused = Some(*tag);
                     }
                 }
-                let reply = self.nodes.get_mut(&to).unwrap().replica.handle(r);
+                let fails = self.rrng.chance(self.p.store_fails);
+                let node = self.nodes.get_mut(&to).unwrap();
+                let before = node.replica.clone();
+                let reply = node.replica.handle(from, &[], r);
+                // The change must be stored before the reply leaves; when
+                // that fails, the replica keeps its state and stays silent.
+                if fails && node.replica.durable() != before.durable() {
+                    node.replica = before;
+                    self.log(format_args!("{to} fails to store"));
+                    return;
+                }
                 self.send(to, from, Msg::RegisterReply(reply));
             }
             Msg::HoldReply(r) => {
@@ -1148,6 +1226,21 @@ impl Bus {
                 self.outputs(to, out);
                 self.wake_client(to);
             }
+            Msg::RegisterReply(r) if !Self::is_client(to) => {
+                let node = self.nodes.get_mut(&to).unwrap();
+                let Some(rec) = node.register_recovery.as_mut() else {
+                    return;
+                };
+                rec.handle(from, r);
+                let Some(found) = rec.done().cloned() else {
+                    return;
+                };
+                node.replica.recover(&found);
+                node.register_recovery = None;
+                node.register_lost = false;
+                self.report.recoveries += 1;
+                self.log(format_args!("{to} recovered its register state"));
+            }
             Msg::RegisterReply(r) => {
                 let Some(c) = self.client(to) else { return };
                 let Some((op, i, _)) = c.op.as_mut() else {
@@ -1160,15 +1253,34 @@ impl Bus {
                     self.send(to, to2, Msg::Register(req));
                 }
                 if let Some(outcome) = outcome {
-                    let ret = self.step();
-                    self.history[i].ret = Some(ret);
-                    if let (Outcome::Read { value, .. }, RegisterOp::Read(_)) =
-                        (&outcome, self.history[i].op)
-                    {
-                        self.history[i].op = RegisterOp::Read(*value);
+                    let seen = match (&outcome, &mut self.history[i].op) {
+                        (Outcome::Read { value, .. }, RegisterOp::Read(r)) => {
+                            *r = *value;
+                            Some(*value)
+                        }
+                        (Outcome::Written { .. }, RegisterOp::Write(v)) => Some(Some(*v)),
+                        (Outcome::Swapped { .. }, RegisterOp::Cas { new, result, .. }) => {
+                            *result = CasResult::Swapped;
+                            Some(Some(*new))
+                        }
+                        (Outcome::Mismatch { value, .. }, RegisterOp::Cas { result, .. }) => {
+                            *result = CasResult::Found(*value);
+                            Some(*value)
+                        }
+                        _ => None,
+                    };
+                    match seen {
+                        Some(seen) => {
+                            let ret = self.step();
+                            self.history[i].ret = Some(ret);
+                            self.client(to).unwrap().last = seen;
+                        }
+                        // A conflict: it may or may not have taken effect,
+                        // and it is over.
+                        None => self.started[i].1 = true,
                     }
                     self.log(format_args!("{to} done {outcome:?}"));
-                    let next = self.now + self.rng.range(1_000, 50_000);
+                    let next = self.now + self.rrng.range(1_000, 50_000);
                     let c = self.client(to).unwrap();
                     c.op = None;
                     c.next_op = next;
@@ -1246,13 +1358,23 @@ impl Bus {
     fn on_epoch_wake(&mut self, id: WorkerId) {
         let real = self.now;
         if !Self::is_client(id) {
-            let Some((rec, _)) = &self.nodes[&id].recovery else {
-                return;
-            };
-            for (to, req) in rec.resend() {
+            let node = &self.nodes[&id];
+            let epoch: Vec<_> = node.recovery.iter().flat_map(|(r, _)| r.resend()).collect();
+            let reg: Vec<_> = node
+                .register_recovery
+                .iter()
+                .flat_map(|r| r.resend())
+                .collect();
+            let again = node.recovery.is_some() || node.register_recovery.is_some();
+            for (to, req) in epoch {
                 self.send(id, to, Msg::Epoch(req));
             }
-            self.epoch_wake(id, real + 100_000);
+            for (to, req) in reg {
+                self.send(id, to, Msg::Register(req));
+            }
+            if again {
+                self.epoch_wake(id, real + 100_000);
+            }
             return;
         }
         let kind = self.erng.range(0, 2);
@@ -1338,7 +1460,7 @@ impl Bus {
         let (version, chance) = (self.version, self.rng.next_u64() % 10_000);
         let pick = client_id((self.rng.next_u64() % self.p.clients as u64) as usize);
         let think = self.rng.range(20_000, 80_000);
-        let write = self.rng.chance(500);
+        let kind = self.rrng.next_u64() % 3;
         let index = self.history.len() as u64;
         let c = self.client(id).unwrap();
         let mut out = Vec::new();
@@ -1367,18 +1489,30 @@ impl Bus {
         match &mut c.op {
             Some((op, _, sent)) if real >= *sent + 100_000 => {
                 *sent = real;
-                requests = op.resend();
+                requests = op.tick();
             }
             Some(_) => {}
             None if real >= c.next_op => {
-                let (op, out, kind) = if write {
-                    // Unique across restarts: the operation's index.
-                    let v = id * 1_000_000 + index;
-                    let (op, out) = c.register.write(v);
-                    (op, out, RegisterOp::Write(v))
-                } else {
-                    let (op, out) = c.register.read();
-                    (op, out, RegisterOp::Read(None))
+                // Unique across restarts: the operation's index.
+                let v = id * 1_000_000 + index;
+                let (op, out, kind) = match kind {
+                    0 => {
+                        let (op, out) = c.register.write(v);
+                        (op, out, RegisterOp::Write(v))
+                    }
+                    1 => {
+                        let (op, out) = c.register.read();
+                        (op, out, RegisterOp::Read(None))
+                    }
+                    _ => {
+                        let (op, out) = c.register.compare_and_set(c.last, v);
+                        let cas = RegisterOp::Cas {
+                            expected: c.last,
+                            new: v,
+                            result: CasResult::Found(None),
+                        };
+                        (op, out, cas)
+                    }
                 };
                 requests = out;
                 started = Some((op, kind));
@@ -1525,7 +1659,7 @@ impl Bus {
                 .zip(&self.started)
                 .filter(|&(o, &(at, crashed))| o.ret.is_none() && !crashed && at + 2_000_000 < end)
                 .count();
-            if late > 0 {
+            if late > 0 && self.epoch_live {
                 return Err(format!(
                     "liveness: {late} register operations never completed"
                 ));
@@ -1539,6 +1673,19 @@ impl Bus {
             if late > 0 && self.epoch_live {
                 return Err(format!(
                     "liveness: {late} epoch counter operations never completed"
+                ));
+            }
+        }
+        if self.p.isolate {
+            let late = self
+                .history
+                .iter()
+                .zip(&self.started)
+                .filter(|&(o, &(at, over))| o.ret.is_none() && !over && at + 2_000_000 < end)
+                .count();
+            if late > 0 {
+                return Err(format!(
+                    "liveness: {late} register operations never completed with server 1 cut off"
                 ));
             }
         }

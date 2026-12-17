@@ -432,6 +432,10 @@ pub enum StateMessage {
         /// The register's key.
         #[serde(with = "plain_bytes")]
         key: Vec<u8>,
+        /// The key's replica set as the sender knows it, sorted: a replica
+        /// pinned to another set answers with its own.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        set: Vec<WorkerId>,
         /// The request.
         request: RegisterRequest,
     },
@@ -459,7 +463,28 @@ pub enum StateMessage {
         /// The reply.
         reply: EpochReply,
     },
+    /// `register`: from a worker that lost its state, "which keys of this
+    /// object do you keep with me in their replica set?"
+    RegisterKeys {
+        /// Matches the answer.
+        id: u64,
+    },
+    /// `register`: the answer to [`StateMessage::RegisterKeys`].
+    RegisterKeysAnswer {
+        /// The request's id.
+        id: u64,
+        /// The keys whose pinned replica set holds the asker.
+        keys: Vec<ByteKey>,
+        /// Whether the answerer knows every such key: false while it lost
+        /// its state itself and has not caught up.
+        complete: bool,
+    },
 }
+
+/// A key, as a CBOR byte string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ByteKey(#[serde(with = "plain_bytes")] pub Vec<u8>);
 
 /// An epoch: its number, the worker that made it and that worker's
 /// incarnation (protocol.md, section 7.8).
@@ -632,6 +657,12 @@ pub enum RegisterRequest {
         /// The client's epoch.
         epoch: u64,
     },
+    /// The same, from a replica that lost its state and recovers in the
+    /// incarnation `id.incarnation`: the replica asked records it.
+    Recover {
+        /// The request.
+        id: RegisterId,
+    },
     /// "Promise to store nothing older than `ballot`, and tell me what you
     /// hold": the first phase of a round of Paxos, for a compare-and-set.
     Prepare {
@@ -654,56 +685,84 @@ pub enum RegisterRequest {
         /// never written.
         #[serde(default, with = "opt_bytes")]
         value: Option<Vec<u8>>,
+        /// The value's lineage: its origin, then the origins of the values
+        /// it descends from, newest first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
     },
 }
 
-/// A replica's reply to a [`RegisterRequest`].
+/// What a register replica answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
-pub enum RegisterReply {
+pub enum RegisterAnswer {
     /// The tag and value the replica holds.
     Query {
-        /// The request.
-        id: RegisterId,
         /// Its tag.
         tag: RegisterTag,
         /// Its value, if it was ever written.
         #[serde(default, with = "opt_bytes")]
         value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+        /// The replica took the value from others when it recovered.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
         /// The largest ballot it promised; absent means none.
         #[serde(default, skip_serializing_if = "is_zero_tag")]
         promised: RegisterTag,
     },
     /// The replica promised the ballot; the tag and value it holds.
     Promise {
-        /// The request.
-        id: RegisterId,
         /// Its tag.
         tag: RegisterTag,
         /// Its value, if it was ever written.
         #[serde(default, with = "opt_bytes")]
         value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+        /// The replica took the value from others when it recovered.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
     },
     /// The replica refuses a prepare or a store: it holds or promised
     /// `above`.
     Rejected {
-        /// The request.
-        id: RegisterId,
         /// The larger of its tag and its promise.
         above: RegisterTag,
     },
     /// The replica holds that tag or a newer one.
-    Stored {
-        /// The request.
-        id: RegisterId,
-    },
+    Stored {},
     /// The request's epoch is older than the replica's.
     Fenced {
-        /// The request.
-        id: RegisterId,
         /// The replica's epoch.
         epoch: u64,
     },
+    /// The request names another replica set than the key's: the key's
+    /// replicas are these.
+    Pinned {
+        /// The set, sorted.
+        set: Vec<WorkerId>,
+    },
+    /// It lost its state and has not recovered yet.
+    Recovering {},
+}
+
+/// A register replica's reply to a [`RegisterRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RegisterReply {
+    /// The request.
+    pub id: RegisterId,
+    /// The replica's incarnation.
+    pub incarnation: u64,
+    /// The recoveries it recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered: Vec<Recovered>,
+    /// The answer.
+    pub answer: RegisterAnswer,
 }
 
 fn is_zero_tag(t: &RegisterTag) -> bool {
@@ -1619,6 +1678,7 @@ mod tests {
             name: "config".into(),
             message: StateMessage::RegisterRequest {
                 key: vec![],
+                set: vec![1, 2, 3],
                 request: RegisterRequest::Store {
                     id: RegisterId {
                         incarnation: 0x5eed,
@@ -1634,6 +1694,32 @@ mod tests {
                         op: 1,
                     },
                     value: Some(vec![1, 2]),
+                    lineage: vec![RegisterTag {
+                        epoch: 2,
+                        sequence: 1,
+                        writer: 3,
+                        incarnation: 0x5eed,
+                        op: 1,
+                    }],
+                },
+            },
+        }));
+        round_trip(Frame::State(StateFrame {
+            name: "config".into(),
+            message: StateMessage::RegisterReply {
+                key: vec![],
+                reply: RegisterReply {
+                    id: RegisterId {
+                        incarnation: 0x5eed,
+                        op: 1,
+                        attempt: 0,
+                    },
+                    incarnation: 4,
+                    recovered: vec![Recovered {
+                        worker: 2,
+                        incarnation: 9,
+                    }],
+                    answer: RegisterAnswer::Pinned { set: vec![1, 2, 3] },
                 },
             },
         }));

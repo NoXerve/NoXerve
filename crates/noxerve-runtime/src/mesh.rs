@@ -298,6 +298,19 @@ impl Mesh {
         noxerve_placement::place(&self.salt, &self.view(), domain, key, k)
     }
 
+    /// The `k` of `members` that placement ranks first for `key` in
+    /// `domain`, in rank order.
+    pub(crate) fn place_among(
+        &self,
+        members: impl IntoIterator<Item = WorkerId>,
+        domain: &[u8],
+        key: &[u8],
+        k: usize,
+    ) -> Vec<WorkerId> {
+        let view = noxerve_placement::View::new(0, members);
+        noxerve_placement::place(&self.salt, &view, domain, key, k)
+    }
+
     /// The `k` workers responsible for `key`, as `group.place` answers.
     pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
         self.place_in(self.service.as_bytes(), key, k)
@@ -309,6 +322,11 @@ impl Mesh {
     }
 
     /// How many replicas a piece of state has in the current view.
+    /// The number of replicas the service declares for each key.
+    pub(crate) fn declared_replicas(&self) -> usize {
+        self.replicas.max(1)
+    }
+
     pub(crate) fn replica_count(&self) -> usize {
         self.replicas.min(self.view().members().len()).max(1)
     }

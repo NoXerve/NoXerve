@@ -107,36 +107,128 @@ async fn linearizable_through_crashes_restarts_and_lost_links() {
     assert!(history.events().iter().filter(|e| e.ret.is_some()).count() >= 50);
 }
 
-/// On each side of a partition, a client swaps the value it read; at most
-/// one side may succeed, and every read must see the swap that did.
+/// Compares-and-sets `key` through `worker`'s own register handle, and
+/// records it.
+async fn cas_local(worker: &Worker, history: &History, key: &str, expect: i64, new: i64) -> bool {
+    let call = history.now();
+    let register = worker.register(kv::KV).unwrap();
+    let (expected, value) = (
+        noxerve_runtime::Value::Int(expect),
+        noxerve_runtime::Value::Int(new),
+    );
+    let answer = register
+        .compare_and_set(key.as_bytes(), Some(&expected), Some(&value), vec![])
+        .await
+        .map(|swap| matches!(swap, noxerve_runtime::Swap::Done));
+    let op = Op::Cas {
+        expect: Some(expect),
+        new,
+        swapped: answer.as_ref().ok().copied(),
+    };
+    history.record(key, op, call, answer.is_ok());
+    answer == Ok(true)
+}
+
+/// Writes `value` to `key` through `worker`, and records it.
+async fn put_local(worker: &Worker, history: &History, key: &str, value: i64) {
+    let call = history.now();
+    let ok = worker
+        .register(kv::KV)
+        .unwrap()
+        .put(key.as_bytes(), &noxerve_runtime::Value::Int(value), vec![])
+        .await
+        .is_ok();
+    history.record(key, Op::Write(value), call, ok);
+    assert!(ok, "write {key} = {value}");
+}
+
+/// A worker cut off alone keeps its view, so the replica set it computes
+/// still has all three workers: it cannot swap. The other two, whose views
+/// drop it, swap; every read afterwards sees their swap.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs replica sets agreed rather than read from each worker's view (planned)"]
 async fn a_minority_cannot_swap() {
     let c = Cluster::start(SERVICE, 3, true, |b, _| kv::declare(b)).await;
     let history = Arc::new(History::new());
     let (w0, w1) = (c.worker(0).clone(), c.worker(1).clone());
-    let call = history.now();
-    kv::Client { worker: &w0 }.put("k", 1).await.unwrap();
-    history.record("k", Op::Write(1), call, true);
+    put_local(&w0, &history, "k", 1).await;
 
     c.net.partition(&[&[0], &[1, 2]]);
     c.until_degraded(0).await;
     c.until_views(&[1, 2]).await;
-    for (w, new) in [(&w0, 10), (&w1, 20)] {
-        let call = history.now();
-        let answer = kv::Client { worker: w }.cas("k", Some(1), new).await;
-        let op = Op::Cas {
-            expect: Some(1),
-            new,
-            swapped: answer.as_ref().ok().copied(),
-        };
-        history.record("k", op, call, answer.is_ok());
-    }
+    let (alone, pair) = tokio::join!(
+        cas_local(&w0, &history, "k", 1, 10),
+        cas_local(&w1, &history, "k", 1, 20),
+    );
+    assert!(!alone, "the worker cut off alone swapped");
+    assert!(
+        pair,
+        "the pair, a majority of the key's replicas, did not swap"
+    );
+
+    c.net.heal();
+    c.until_views(&[0, 1, 2]).await;
     for w in [&w0, &w1] {
         let call = history.now();
-        if let Ok(v) = kv::get_local(w, "k").await {
-            history.record("k", Op::Read(v), call, true);
-        }
+        let read = kv::get_local(w, "k").await.unwrap();
+        history.record("k", Op::Read(read), call, true);
+        assert_eq!(read, Some(20));
+    }
+    history.check().unwrap();
+}
+
+/// Five workers, three replicas per key, split 2 | 3. Whatever either
+/// side's view becomes, for each key exactly the side that holds a
+/// majority of the key's replica set, pinned when the key was first
+/// written, swaps: the side of three, a majority of the workers, never
+/// swaps a key whose set has two replicas on the other side, and the side
+/// of two swaps those.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_majority_of_the_agreed_replica_set_swaps() {
+    const KEYS: i64 = 24;
+    let c = Cluster::start(SERVICE, 5, true, |b, _| kv::declare(b)).await;
+    let history = Arc::new(History::new());
+    let keys: Vec<String> = (0..KEYS).map(|k| format!("k{k}")).collect();
+    let (two, three) = (c.worker(0).clone(), c.worker(2).clone());
+    for key in &keys {
+        put_local(&three, &history, key, 1).await;
+    }
+
+    c.net.partition(&[&[0, 1], &[2, 3, 4]]);
+    let tasks: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            let (two, three) = (two.clone(), three.clone());
+            let (history, key) = (history.clone(), key.clone());
+            tokio::spawn(async move {
+                tokio::join!(
+                    cas_local(&two, &history, &key, 1, 2),
+                    cas_local(&three, &history, &key, 1, 3),
+                )
+            })
+        })
+        .collect();
+    let mut swaps = Vec::new();
+    for task in tasks {
+        swaps.push(task.await.unwrap());
+    }
+    for (key, (by_two, by_three)) in keys.iter().zip(&swaps) {
+        assert!(!(*by_two && *by_three), "{key}: both sides swapped");
+        assert!(*by_two || *by_three, "{key}: neither side swapped");
+    }
+    let won_by_two = swaps.iter().filter(|(by_two, _)| *by_two).count();
+    assert!(
+        won_by_two > 0 && won_by_two < keys.len(),
+        "the side of two swapped {won_by_two} of {} keys",
+        keys.len()
+    );
+
+    c.net.heal();
+    c.until_views(&[0, 1, 2, 3, 4]).await;
+    for (key, (by_two, _)) in keys.iter().zip(&swaps) {
+        let call = history.now();
+        let read = kv::get_local(&two, key).await.unwrap();
+        history.record(key, Op::Read(read), call, true);
+        assert_eq!(read, Some(if *by_two { 2 } else { 3 }), "{key}");
     }
     history.check().unwrap();
 }
@@ -144,7 +236,6 @@ async fn a_minority_cannot_swap() {
 /// A replica that missed a write, and one that restarted without its
 /// data, form a majority: a read must still return the write.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a register replica restarted without its data answers before it recovers (planned)"]
 async fn a_replica_restarted_without_data_does_not_bring_back_an_old_value() {
     let mut c = Cluster::start(SERVICE, 3, true, |b, _| kv::declare(b)).await;
     let history = Arc::new(History::new());

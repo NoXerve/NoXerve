@@ -37,6 +37,7 @@ async fn never_more_than_the_limit() {
         total += t.await.unwrap();
     }
     assert!(total <= LIMIT, "admitted {total}");
+    eprintln!("period 1, four workers at once: admitted {total} of {LIMIT}");
     // Chunks lost to contention are never handed out again, so fewer may
     // pass; but one worker alone then takes what is left, to the limit.
     assert!(total > 0);

@@ -12,8 +12,8 @@ use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
     self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldFrame, HoldMessage,
     HoldPeer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldToken, LocalHold,
-    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterId, RegisterReply,
-    RegisterRequest, RegisterTag, StateFrame, StateMessage,
+    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId,
+    RegisterReply, RegisterRequest, RegisterTag, StateFrame, StateMessage,
 };
 use serde_json::{Value as Json, json};
 
@@ -125,11 +125,12 @@ fn frames() -> Vec<(&'static str, Frame)> {
             state("visitors", StateMessage::MapDelta(entries())),
         ),
         (
-            "register-request store with the writer's incarnation in the tag",
+            "register-request store of a compare-and-set, with its replica set and lineage",
             state(
                 "counter",
                 StateMessage::RegisterRequest {
                     key: b"k".to_vec(),
+                    set: vec![10, 20, 30],
                     request: RegisterRequest::Store {
                         id: ID,
                         epoch: 4,
@@ -141,7 +142,34 @@ fn frames() -> Vec<(&'static str, Frame)> {
                             op: 3,
                         },
                         value: Some(vec![1, 2]),
+                        lineage: vec![
+                            RegisterTag {
+                                epoch: 4,
+                                sequence: 2,
+                                writer: 10,
+                                incarnation: 7,
+                                op: 3,
+                            },
+                            RegisterTag {
+                                epoch: 4,
+                                sequence: 1,
+                                writer: 20,
+                                incarnation: 1,
+                                op: 1,
+                            },
+                        ],
                     },
+                },
+            ),
+        ),
+        (
+            "register-request recover",
+            state(
+                "counter",
+                StateMessage::RegisterRequest {
+                    key: b"k".to_vec(),
+                    set: vec![10, 20, 30],
+                    request: RegisterRequest::Recover { id: ID },
                 },
             ),
         ),
@@ -151,7 +179,47 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 "counter",
                 StateMessage::RegisterReply {
                     key: b"k".to_vec(),
-                    reply: RegisterReply::Fenced { id: ID, epoch: 5 },
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        answer: RegisterAnswer::Fenced { epoch: 5 },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply pinned to another set, naming a recovery",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: vec![Recovered {
+                            worker: 30,
+                            incarnation: 9,
+                        }],
+                        answer: RegisterAnswer::Pinned {
+                            set: vec![10, 20, 30],
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply recovering",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 3,
+                        recovered: Vec::new(),
+                        answer: RegisterAnswer::Recovering {},
+                    },
                 },
             ),
         ),
@@ -214,6 +282,21 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         recovered: Vec::new(),
                         answer: EpochAnswer::Recovering {},
                     },
+                },
+            ),
+        ),
+        (
+            "register-keys",
+            state("counter", StateMessage::RegisterKeys { id: 7 }),
+        ),
+        (
+            "register-keys-answer",
+            state(
+                "counter",
+                StateMessage::RegisterKeysAnswer {
+                    id: 7,
+                    keys: vec![wire::ByteKey(b"k".to_vec()), wire::ByteKey(b"n".to_vec())],
+                    complete: true,
                 },
             ),
         ),

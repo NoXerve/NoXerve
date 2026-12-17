@@ -28,6 +28,7 @@ pub mod bus;
 pub mod epoch_model;
 pub mod hold_model;
 pub mod linearizable;
+pub mod register_model;
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{HoldReply, HoldRequest, HoldVoter, Refusal};

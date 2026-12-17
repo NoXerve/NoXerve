@@ -62,8 +62,8 @@ const REGRESSIONS: &[(u64, &str)] = &[
 
 /// Seeds on which the planted missed-grant bug fails liveness mode (a
 /// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. About one seed in seventeen finds it.
-const MISSED_GRANT: &[u64] = &[2, 17, 21];
+/// protocol as it is passes. About one seed in twenty finds it.
+const MISSED_GRANT: &[u64] = &[11, 47, 62];
 
 #[test]
 fn seeds_pass() {
@@ -149,4 +149,20 @@ fn overlapping_holders_are_fenced() {
     }
     assert!(overlap > 0, "no two holders ever overlapped");
     assert!(fenced > 0, "the sink never fenced an effect");
+}
+
+#[test]
+fn a_majority_keeps_working_while_a_server_is_cut_off() {
+    let (mut ops, mut all) = (0, 0);
+    for seed in 0..16 {
+        let p = Params {
+            servers: if seed % 2 == 0 { 3 } else { 5 },
+            ..Params::ISOLATED
+        };
+        let r = bus::run(p, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        ops += r.ops.0;
+        all += r.ops.1;
+    }
+    eprintln!("{ops} of {all} register operations completed with a server cut off");
+    assert!(ops * 10 >= all * 9, "{ops} of {all}");
 }
