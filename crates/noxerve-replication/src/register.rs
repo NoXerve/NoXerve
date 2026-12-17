@@ -539,9 +539,10 @@ impl<V: Clone> RegisterReplica<V> {
             },
             // A store below the promise would let a write complete that
             // the promised compare-and-set did not see. The tag held
-            // already is acknowledged again: it was stored before the
-            // promise.
-            Request::Store { tag, .. } if tag < d.promised && tag != d.tag => {
+            // already is acknowledged again if it was stored here, before
+            // the promise; a copy adopted in a recovery was not, and the
+            // promise may belong to a round that did not see it.
+            Request::Store { tag, .. } if tag < d.promised && (tag != d.tag || d.adopted) => {
                 Answer::Rejected { above: d.promised }
             }
             // A tag names one write, so a store of the tag held already

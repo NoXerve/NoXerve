@@ -845,6 +845,66 @@ fn an_adopted_value_does_not_count_as_held() {
     ));
 }
 
+/// Found by the register model: replica 1 promises a compare-and-set's
+/// ballot, loses its state, and recovers a write's tag from replica 2 and
+/// the promise from replica 3. The write's store must not be acknowledged
+/// by replica 1's adopted copy: the promised round did not see the write,
+/// and a write that completed on that answer would come before a
+/// compare-and-set that found the register empty.
+#[test]
+fn an_adopted_tag_below_the_promise_is_not_stored_again() {
+    let mut rs = replicas(&[true, true, true]);
+    let ballot = tag(1, 20);
+    for i in [0, 2] {
+        let promise = ask(
+            &mut rs[i].1,
+            Request::Prepare {
+                id: RequestId::default(),
+                epoch: 1,
+                ballot,
+            },
+        );
+        assert!(matches!(promise, Answer::Promise { .. }));
+    }
+    store(&mut rs[1].1, tag(1, 10), 11);
+    recover(&mut rs, 1, 2, &[2, 3]);
+    assert_eq!(rs[0].1.value(), Some(&11));
+    assert_eq!(rs[0].1.promised(), ballot);
+    let again = ask(
+        &mut rs[0].1,
+        Request::Store {
+            id: RequestId::default(),
+            epoch: 1,
+            tag: tag(1, 10),
+            value: Some(11),
+            lineage: vec![tag(1, 10)],
+        },
+    );
+    assert_eq!(again, Answer::Rejected { above: ballot });
+    // A copy stored here before the promise is acknowledged again.
+    let mut r = RegisterReplica::new(1);
+    store(&mut r, tag(1, 10), 11);
+    ask(
+        &mut r,
+        Request::Prepare {
+            id: RequestId::default(),
+            epoch: 1,
+            ballot,
+        },
+    );
+    let again = ask(
+        &mut r,
+        Request::Store {
+            id: RequestId::default(),
+            epoch: 1,
+            tag: tag(1, 10),
+            value: Some(11),
+            lineage: vec![tag(1, 10)],
+        },
+    );
+    assert_eq!(again, Answer::Stored);
+}
+
 /// A store acknowledged by replica 1, which then loses its state and
 /// recovers before replica 2 holds the store: the operation must not count
 /// replica 1's lost answer.
