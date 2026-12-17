@@ -2,6 +2,8 @@
 //! health, the `members` request that lists both, and the count of calls
 //! a worker is running, which draining waits on.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -161,42 +163,6 @@ pub(crate) fn members_of(value: Value) -> Result<Vec<PeerInfo>, String> {
     }
 }
 
-/// Puts serving workers first, then degraded ones, then draining ones,
-/// keeping placement's order within each: new keyed work goes to a
-/// draining worker only when no other is left.
-pub(crate) fn by_health(mesh: &Mesh, ranked: Vec<WorkerId>) -> Vec<WorkerId> {
-    let mut ranked: Vec<(Health, WorkerId)> = ranked
-        .into_iter()
-        .map(|id| (info(mesh, id).map_or(Health::Serving, |p| p.health), id))
-        .collect();
-    ranked.sort_by_key(|&(health, _)| health);
-    ranked.into_iter().map(|(_, id)| id).collect()
-}
-
-/// Keeps, among `members` and `local` (this worker, if it may run the
-/// call), only the healthiest: the serving ones if any, else the degraded
-/// ones, else the draining ones.
-pub(crate) fn healthiest(
-    mesh: &Mesh,
-    members: Vec<WorkerId>,
-    local: Option<WorkerId>,
-) -> (Vec<WorkerId>, Option<WorkerId>) {
-    let health = |id| info(mesh, id).map_or(Health::Serving, |p| p.health);
-    let members: Vec<(Health, WorkerId)> = members.into_iter().map(|w| (health(w), w)).collect();
-    let local = local.map(|w| (health(w), w));
-    let Some(best) = members.iter().chain(&local).map(|&(h, _)| h).min() else {
-        return (Vec::new(), None);
-    };
-    (
-        members
-            .into_iter()
-            .filter(|&(h, _)| h == best)
-            .map(|(_, w)| w)
-            .collect(),
-        local.filter(|&(h, _)| h == best).map(|(_, w)| w),
-    )
-}
-
 /// Counts the calls and invocations a worker is running.
 #[derive(Debug)]
 pub(crate) struct InFlight(Arc<watch::Sender<usize>>);
@@ -225,9 +191,13 @@ impl InFlight {
 
     /// Waits until no call runs, and returns 0; or, at `deadline`,
     /// returns how many still run.
-    pub(crate) async fn idle(&self, deadline: tokio::time::Instant) -> usize {
+    pub(crate) async fn idle(
+        &self,
+        driver: &std::sync::Arc<crate::driver::Driver>,
+        deadline: crate::driver::Deadline,
+    ) -> usize {
         let mut rx = self.0.subscribe();
-        match tokio::time::timeout_at(deadline, rx.wait_for(|&n| n == 0)).await {
+        match driver.within(deadline, rx.wait_for(|&n| n == 0)).await {
             Ok(_) => 0,
             Err(_) => *self.0.borrow(),
         }

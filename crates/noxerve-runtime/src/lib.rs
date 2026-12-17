@@ -75,6 +75,7 @@ pub mod blob;
 mod callables;
 pub mod client;
 pub mod credentials;
+mod driver;
 mod effects;
 pub mod hold;
 pub mod host;

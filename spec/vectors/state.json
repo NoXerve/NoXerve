@@ -1,5 +1,5 @@
 {
-  "about": "Frames between workers, and hold frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.5 and 9.5.1). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+  "about": "Frames between workers, and hold frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.5, 9.5.1 and 9.11). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
   "frames": [
     {
       "cbor": "a16568656c6c6fa56776657273696f6e00677365727669636578196f72672e6e6f78657276652e6578616d706c652e68656c6c6f66646967657374784061626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162666c697374656e75717569633a2f2f3132372e302e302e313a343030306b696e6361726e6174696f6e182a",
@@ -196,6 +196,14 @@
     {
       "cbor": "a1706c6f63616c2d686f6c642d7265706c79a26269640566726573756c74a1624f6ba166766f74657273a268696e7374616e63655831000000196f72672e6e6f78657276652e6578616d706c652e68656c6c6f000000066c65616465720000000567726f757000646b6579738358208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c58208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3945820ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
       "name": "local-hold-reply voters"
+    },
+    {
+      "cbor": "a16b6566666563742d77616974a2636b65795820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f65636c61696da366776f726b65721bfedcba98765432106b696e6361726e6174696f6e1b80000000000000016372756e07",
+      "name": "effect-wait for a claim with 64-bit worker and incarnation"
+    },
+    {
+      "cbor": "a16b6566666563742d646f6e65a2636b65795820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f65636c61696da366776f726b65721bfedcba98765432106b696e6361726e6174696f6e1b80000000000000016372756e07",
+      "name": "effect-done for the same claim"
     }
   ],
   "map": {

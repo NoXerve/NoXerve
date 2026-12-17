@@ -8,6 +8,12 @@ disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "count ticks or messages; the driver owns the clock" },
     { path = "std::time::SystemTime::elapsed", reason = "count ticks or messages; the driver owns the clock" },
     { path = "std::thread::sleep", reason = "a state machine never waits; it returns" },
+    { path = "tokio::time::sleep", reason = "wait for the pacer's ticks, or for a deadline of the driver" },
+    { path = "tokio::time::sleep_until", reason = "wait for the pacer's ticks, or for a deadline of the driver" },
+    { path = "tokio::time::timeout", reason = "use the driver's deadlines: Driver::within" },
+    { path = "tokio::time::timeout_at", reason = "use the driver's deadlines: Driver::within" },
+    { path = "tokio::time::interval", reason = "the pacer is the only interval" },
+    { path = "tokio::time::Instant::now", reason = "count ticks; the driver owns the clock" },
     { path = "std::collections::hash_map::RandomState::new", reason = "OS randomness; draw by pedigree" },
 ]
 disallowed-types = [

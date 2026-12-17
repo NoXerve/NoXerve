@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use noxerve_pkg::StateKind;
 use noxerve_placement::WorkerId;
@@ -79,6 +79,7 @@ use noxerve_replication::watch::MapBatch;
 use noxerve_replication::{Incarnation, Stamp};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::driver::Deadline;
 use crate::hold::hex;
 use crate::machines::pins::{self, Object, Pins};
 use crate::mesh::{Link, Mesh};
@@ -945,7 +946,10 @@ impl Replicas {
                     },
                 },
             );
-            let answer = tokio::time::timeout(REMOTE_READ, rx).await;
+            let answer = mesh
+                .driver
+                .within(mesh.driver.deadline(REMOTE_READ), rx)
+                .await;
             self.reads.lock().expect("reads lock").remove(&id);
             if let Ok(Ok(entry)) = answer {
                 if let Some(entry) = entry {
@@ -980,7 +984,7 @@ impl Replicas {
         key: &[u8],
         operation: RegisterOp,
     ) -> Result<Outcome<Vec<u8>>, Failure> {
-        let deadline = Instant::now() + STATE_DEADLINE;
+        let deadline = mesh.driver.deadline(STATE_DEADLINE);
         let k = (name.to_string(), key.to_vec());
         let client = (self.me, self.incarnation);
         let mut set = self.register_set(mesh, name, key);
@@ -1117,7 +1121,7 @@ impl Replicas {
         key: &[u8],
         op: &mut Operation<Vec<u8>>,
         out: Outgoing<Vec<u8>>,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<Outcome<Vec<u8>>, Failure> {
         let op_no = op.id().op;
         let (tx, mut replies) = mpsc::unbounded_channel();
@@ -1179,7 +1183,7 @@ impl Replicas {
                 } else {
                     break Err(Failure::new(FailureKind::Unavailable, "stopped"));
                 },
-                () = tokio::time::sleep_until(deadline.into()) => {
+                () = mesh.driver.until(deadline) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
                         format!("no majority of the replicas of [state.{name}] answered"),
@@ -1610,7 +1614,7 @@ impl Replicas {
         name: &str,
         key: &[u8],
         config: &register::Config,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<u64, Failure> {
         let k = (name.to_string(), key.to_vec());
         let set = config.replicas();
@@ -1649,7 +1653,7 @@ impl Replicas {
         name: &str,
         key: &[u8],
         config: &register::Config,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<Epoch, Failure> {
         let _one = self.increments.lock().await;
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1684,7 +1688,7 @@ impl Replicas {
                 } else {
                     break Err(Failure::new(FailureKind::Unavailable, "stopped"));
                 },
-                () = tokio::time::sleep_until(deadline.into()) => {
+                () = mesh.driver.until(deadline) => {
                     break Err(Failure::new(
                         FailureKind::Timeout,
                         format!("no majority of the replicas of [state.{name}] answered"),

@@ -93,7 +93,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use noxerve_placement::WorkerId;
@@ -104,6 +104,7 @@ use noxerve_replication::blob::{
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
+use crate::driver::Deadline;
 use crate::hold::hex;
 use crate::mesh::{Link, Mesh};
 use crate::wire::{self, BlobFrame, Failure, FailureKind, Frame};
@@ -480,7 +481,9 @@ impl Reading {
 
     /// Waits until something changes, or the wait runs out.
     async fn changed(&mut self) -> Result<(), Failure> {
-        match tokio::time::timeout(self.rt.options.wait, self.changed.changed()).await {
+        let driver = &self.mesh.driver;
+        let wait = driver.deadline(self.rt.options.wait);
+        match driver.within(wait, self.changed.changed()).await {
             Ok(_) => Ok(()),
             Err(_) => Err(Failure::new(
                 FailureKind::Timeout,
@@ -1144,7 +1147,7 @@ impl BlobRt {
         let message = match message {
             wire::BlobMessage::Get { hash, deadline_ms } => {
                 if let Some(hash) = hash32(&hash) {
-                    let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+                    let deadline = mesh.driver.deadline(Duration::from_millis(deadline_ms));
                     tokio::spawn(
                         self.clone()
                             .serve(mesh.clone(), link.clone(), hash, deadline),
@@ -1234,7 +1237,7 @@ impl BlobRt {
         mesh: Arc<Mesh>,
         link: Arc<Link>,
         hash: Hash,
-        deadline: Instant,
+        deadline: Deadline,
     ) {
         let items = self.items.clone();
         let read = tokio::task::spawn_blocking(move || items.read(&hash)).await;

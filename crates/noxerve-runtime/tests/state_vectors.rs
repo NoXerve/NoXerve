@@ -1,5 +1,6 @@
 //! Checks `hello` frames, `map` entries and digests, `register` and `epoch`
-//! frames, and hold frames, between workers and lent to local clients,
+//! frames, hold frames, between workers and lent to local clients, and
+//! the frames of effect records' waits,
 //! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
@@ -15,12 +16,12 @@ use noxerve_runtime::replication::hold::{
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, EpochAnswer, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldBallot,
-    HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage, HoldMoveCertificate,
-    HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof, HoldRefusal, HoldReply,
-    HoldRequest, HoldRound, HoldSeal, HoldToken, HoldVote, LocalHold, LocalHoldAnswer, LocalHoldOp,
-    LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply,
-    RegisterRequest, RegisterTag, StateFrame, StateMessage,
+    self, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochReply, EpochRequest, EpochValue,
+    Frame, Hello, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
+    HoldMoveCertificate, HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof,
+    HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal, HoldToken, HoldVote, LocalHold,
+    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId,
+    RegisterReply, RegisterRequest, RegisterTag, StateFrame, StateMessage,
 };
 use serde_json::{Value as Json, json};
 
@@ -871,6 +872,28 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 }),
             }),
         ),
+        (
+            "effect-wait for a claim with 64-bit worker and incarnation",
+            Frame::EffectWait(EffectWait {
+                key: (0..32).collect(),
+                claim: EffectClaim {
+                    worker: 0xfedc_ba98_7654_3210,
+                    incarnation: 0x8000_0000_0000_0001,
+                    run: 7,
+                },
+            }),
+        ),
+        (
+            "effect-done for the same claim",
+            Frame::EffectDone(EffectDone {
+                key: (0..32).collect(),
+                claim: EffectClaim {
+                    worker: 0xfedc_ba98_7654_3210,
+                    incarnation: 0x8000_0000_0000_0001,
+                    run: 7,
+                },
+            }),
+        ),
     ]
 }
 
@@ -903,7 +926,7 @@ fn digest() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.5 and 9.5.1). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.5, 9.5.1 and 9.11). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))

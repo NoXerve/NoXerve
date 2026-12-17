@@ -1,6 +1,9 @@
 //! Clients on the worker's node, over a Unix socket: the worker learns who
 //! they are from the kernel, admits them by it, and lends them a hold
 //! that follows their connection.
+
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 
 use std::os::unix::fs::MetadataExt;
