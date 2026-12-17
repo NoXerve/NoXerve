@@ -91,7 +91,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -122,7 +122,7 @@ const INLINE_MANIFEST: usize = 256 << 10;
 /// The pace of the store's loop: one tick every 100 ms. It paces only:
 /// the store counts its ticks, and the options' durations become tick
 /// counts at this pace.
-const TICK: Duration = Duration::from_millis(100);
+pub(crate) const TICK: Duration = Duration::from_millis(100);
 
 /// Every this many ticks, and on every view change, a worker pins its
 /// holders' blobs on the members of their replica sets that have not
@@ -862,18 +862,9 @@ impl BlobRt {
         self.run(mesh, None, out);
     }
 
-    /// Runs the timers. Returns when the mesh is gone.
-    pub(crate) async fn drive(self: Arc<Self>, mesh: Weak<Mesh>) {
-        let mut every = tokio::time::interval(TICK);
-        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            every.tick().await;
-            let Some(mesh) = mesh.upgrade() else { break };
-            self.tick(&mesh);
-        }
-    }
-
-    fn tick(&self, mesh: &Arc<Mesh>) {
+    /// One tick of the blob's rounds, every [`TICK`] of the worker's
+    /// pacer.
+    pub(crate) fn tick(&self, mesh: &Arc<Mesh>) {
         // Sources the links could not reach, and sources membership
         // suspects: their requests go elsewhere at once.
         let mut unreachable = std::mem::take(&mut *self.unreachable.lock().expect("blob lock"));

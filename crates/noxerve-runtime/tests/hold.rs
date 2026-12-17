@@ -240,7 +240,11 @@ async fn one_holder_per_epoch(n: usize) {
 
     // The voters refuse another worker while the holder keeps the hold,
     // however long; once it released, the next attempt is granted a newer
-    // epoch at once.
+    // epoch, unless a voter of the release's majority still keeps another
+    // worker's stray grant from the first race (the regression test
+    // `a_release_majority_may_count_a_voter_that_keeps_another_stray_grant`):
+    // then the refused attempt tells that worker, which releases its
+    // stray, and a later attempt is granted.
     assert_eq!(
         try_once(&holds[b]).await,
         Err(HoldError::Refused(Refusal::Held { holder: ids[a] }))
@@ -259,7 +263,24 @@ async fn one_holder_per_epoch(n: usize) {
     );
     // A release returns once a majority took it, however slow their disks.
     assert_eq!(released, Ok(()));
-    let second = try_once(&holds[b]).await.unwrap();
+    let mut refusals = Vec::new();
+    let second = loop {
+        match try_once(&holds[b]).await {
+            Ok(t) => break t,
+            // Refused by a worker that holds nothing: a stray grant, or a
+            // voter that has not taken the release yet.
+            Err(HoldError::Refused(Refusal::Held { holder }))
+                if refusals.len() < 8 && holds[index(holder)].held().is_none() =>
+            {
+                refusals.push(holder);
+            }
+            Err(e) => panic!(
+                "after {:?} released {first:?}, {:?} was refused: {e:?}, after {refusals:?}; \
+                 workers {ids:?}",
+                ids[a], ids[b]
+            ),
+        }
+    };
     assert!(second > first && second.sequence == 0);
     tokens.push(second);
     until("the recorder sees the second tenure", || {

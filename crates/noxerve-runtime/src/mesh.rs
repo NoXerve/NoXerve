@@ -61,6 +61,7 @@ use crate::hold::HoldRt;
 use crate::lend::Lending;
 use crate::machines::pacer::{Every, PACE};
 use crate::machines::view::{self, ViewMachine};
+use crate::machines::{self, links};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
@@ -76,11 +77,6 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long opening a link may take before the attempt fails.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// After a failed attempt, how long the mesh waits before it dials the
-/// same address again. Messages for it are dropped meanwhile; membership
-/// tolerates lost messages.
-const DIAL_BACKOFF: Duration = Duration::from_millis(500);
 
 /// The pace of the membership loop: one round per second. It paces this
 /// worker's own loop only. Every membership rule counts rounds and other
@@ -193,13 +189,17 @@ pub(crate) struct Mesh {
     access: OnceLock<Access>,
     events: Events,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Set once the worker leaves: its holds and blobs take no more rounds.
+    stopping: AtomicBool,
+    /// The ticks of the pacer so far: every wait of the worker counts them.
+    paced: tokio::sync::watch::Sender<u64>,
     replicas: usize,
     started: Instant,
     listen: OnceLock<String>,
     /// The view as the `view` state machine last gave it.
     view: RwLock<View>,
-    /// The `view` state machine, once the worker starts.
-    members: Mutex<Option<ViewMachine>>,
+    /// The core: the state machines built so far.
+    core: Mutex<machines::Core>,
     /// Told once the first view is complete.
     complete: OnceLock<Arc<tokio::sync::watch::Sender<bool>>>,
     /// Woken when this worker's own join completes or it leaves: joins it
@@ -208,7 +208,7 @@ pub(crate) struct Mesh {
     pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
     links: Mutex<HashMap<u64, Arc<Link>>>,
     dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    backoff: Mutex<HashMap<String, Instant>>,
+
     next_link: AtomicU64,
     jobs: Counts,
     functions: OnceLock<Vec<String>>,
@@ -271,17 +271,19 @@ impl Mesh {
             access: OnceLock::new(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
+            stopping: AtomicBool::new(false),
+            paced: tokio::sync::watch::Sender::new(0),
             replicas: config.replicas.max(1),
             started: Instant::now(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
-            members: Mutex::new(None),
+            core: Mutex::new(machines::Core::default()),
             complete: OnceLock::new(),
             in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             dials: Mutex::new(HashMap::new()),
-            backoff: Mutex::new(HashMap::new()),
+
             next_link: AtomicU64::new(0),
             jobs,
             functions: OnceLock::new(),
@@ -569,18 +571,20 @@ impl Mesh {
 
     /// Runs `f` on the membership state machine, once it runs.
     pub(crate) fn with_membership<R>(&self, f: impl FnOnce(&Membership) -> R) -> Option<R> {
-        self.members
+        self.core
             .lock()
-            .expect("view machine lock")
+            .expect("core lock")
+            .view
             .as_ref()
             .map(|v| f(v.membership()))
     }
 
     /// What the group knows about worker `id`.
     pub(crate) fn peer_info(&self, id: WorkerId) -> Option<PeerInfo> {
-        self.members
+        self.core
             .lock()
-            .expect("view machine lock")
+            .expect("core lock")
+            .view
             .as_ref()?
             .peer_info(id)
     }
@@ -613,8 +617,7 @@ impl Mesh {
             MembershipConfig::default(),
             NodeDraws::new(self.draw_key.clone(), self.me, self.incarnation),
         );
-        *self.members.lock().expect("view machine lock") =
-            Some(ViewMachine::new(membership, listed));
+        self.core.lock().expect("core lock").view = Some(ViewMachine::new(membership, listed));
         self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
         for listener in listeners {
@@ -644,31 +647,61 @@ impl Mesh {
         // each tick carries no value, and the state machines count them.
         let mesh = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut every = tokio::time::interval(PACE);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut entropy = Every::pace(crate::replicas::ANTI_ENTROPY);
+            let (mut holds, mut blobs) = match mesh.upgrade() {
+                Some(m) => (
+                    m.holds
+                        .values()
+                        .map(|h| (h.clone(), Every::pace(h.pace())))
+                        .collect::<Vec<_>>(),
+                    m.blobs
+                        .values()
+                        .map(|b| (b.clone(), Every::pace(crate::blob::TICK)))
+                        .collect::<Vec<_>>(),
+                ),
+                None => return,
+            };
+            // The schedule is anchored: a wake that comes late gives the
+            // ticks that fell due meanwhile, up to `CATCH_UP`, so that the
+            // rounds keep their pace on a coarse timer.
+            let mut next = tokio::time::Instant::now();
+            let mut given = 0;
             loop {
-                every.tick().await;
+                if given == 0 {
+                    tokio::time::sleep_until(next).await;
+                    let behind = tokio::time::Instant::now().saturating_duration_since(next);
+                    let fell;
+                    (given, fell) = crate::machines::pacer::due(behind);
+                    next += PACE * u32::try_from(fell).unwrap_or(u32::MAX);
+                }
+                given -= 1;
                 // Frames that arrived before the tick go first: the link
                 // tasks that are ready run before it, so that a process
                 // that was paused hears the answers that waited.
                 tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
-                m.step_view(view::Input::Tick);
+                m.paced.send_modify(|n| *n += 1);
+                m.step_core_then(machines::Input::Tick, || {});
                 if entropy.tick() {
                     m.anti_entropy();
+                }
+                // Holds and blobs take no rounds once the worker leaves.
+                if !m.stopping.load(Ordering::Relaxed) {
+                    for (hold, every) in &mut holds {
+                        if every.tick() {
+                            hold.round(&m);
+                        }
+                    }
+                    for (blob, every) in &mut blobs {
+                        if every.tick() {
+                            blob.tick(&m);
+                        }
+                    }
                 }
             }
         });
         for hold in self.holds.values() {
             let task = tokio::spawn(hold.clone().drive(Arc::downgrade(self)));
-            self.tasks
-                .lock()
-                .expect("tasks lock")
-                .push(task.abort_handle());
-        }
-        for blob in self.blobs.values() {
-            let task = tokio::spawn(blob.clone().drive(Arc::downgrade(self)));
             self.tasks
                 .lock()
                 .expect("tasks lock")
@@ -683,6 +716,46 @@ impl Mesh {
         }
     }
 
+    /// Feeds `input` to the `links` state machine and gives its outputs.
+    pub(crate) fn step_links(&self, input: links::Input) -> Vec<links::Output> {
+        let mut out = Vec::new();
+        self.core
+            .lock()
+            .expect("core lock")
+            .step(machines::Input::Links(input), &mut out);
+        out.into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Links(o) => Some(o),
+                machines::Output::View(_) => None,
+            })
+            .collect()
+    }
+
+    /// Forgets which members a direct link failed to (tests only).
+    #[cfg(test)]
+    pub(crate) fn forget_direct_failures(&self) {
+        let ids: Vec<WorkerId> = self.view().members().to_vec();
+        for id in ids {
+            self.step_links(links::Input::DirectFailed(id, false));
+        }
+    }
+
+    /// The count of the pacer's ticks, to wait on.
+    pub(crate) fn pacer(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.paced.subscribe()
+    }
+
+    /// Waits for `n` ticks of the pacer, or for the worker to stop.
+    pub(crate) async fn ticks(&self, n: u64) {
+        let mut pacer = self.pacer();
+        let until = *pacer.borrow_and_update() + n;
+        while *pacer.borrow_and_update() < until {
+            if pacer.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Feeds `input` to the `view` state machine, if it runs, and carries
     /// out what it gives.
     pub(crate) fn step_view(self: &Arc<Self>, input: view::Input) {
@@ -694,21 +767,36 @@ impl Mesh {
     /// view the machine gives is taken while it is locked, so that the
     /// worker's view follows the machine's steps in order.
     fn step_view_then(self: &Arc<Self>, input: view::Input, then: impl FnOnce()) {
+        self.step_core_then(machines::Input::View(input), then);
+    }
+
+    /// Feeds `input` to the core and carries out what it gives, running
+    /// `then` after the step and before the outputs. The view the core
+    /// gives is taken while it is locked, so that the worker's view follows
+    /// the core's steps in order.
+    fn step_core_then(self: &Arc<Self>, input: machines::Input, then: impl FnOnce()) {
         let mut out = Vec::new();
         {
-            let mut guard = self.members.lock().expect("view machine lock");
-            if let Some(machine) = guard.as_mut() {
-                machine.step(input, &mut out);
-                if let Some(view) = out.iter().rev().find_map(|o| match o {
-                    view::Output::ViewChanged(v) => Some(v),
-                    _ => None,
-                }) {
-                    *self.view.write().expect("view lock") = view.clone();
-                }
+            let mut core = self.core.lock().expect("core lock");
+            core.step(input, &mut out);
+            if let Some(view) = out.iter().rev().find_map(|o| match o {
+                machines::Output::View(view::Output::ViewChanged(v)) => Some(v),
+                _ => None,
+            }) {
+                *self.view.write().expect("view lock") = view.clone();
             }
         }
         then();
-        self.apply_view(out);
+        // What `links` gives answers the input that asked; a tick gives
+        // nothing of it.
+        let view = out
+            .into_iter()
+            .filter_map(|o| match o {
+                machines::Output::View(o) => Some(o),
+                machines::Output::Links(_) => None,
+            })
+            .collect();
+        self.apply_view(view);
     }
 
     /// Leaves the group, tells a few members, stops listening and closes
@@ -719,13 +807,14 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.hand_off(self).await;
         }
+        self.stopping.store(true, Ordering::Relaxed);
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
         for hold in self.holds.values() {
             hold.stop();
         }
-        let running = self.members.lock().expect("view machine lock").is_some();
+        let running = self.core.lock().expect("core lock").view.is_some();
         self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
         if running {
             // Let the announcements go out.
@@ -863,8 +952,7 @@ impl Mesh {
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
-        if let Some(&failed) = self.backoff.lock().expect("backoff lock").get(addr)
-            && failed.elapsed() < DIAL_BACKOFF
+        if let [links::Output::Refuse { .. }] = self.step_links(links::Input::Dial(addr.into()))[..]
         {
             return Err(unavailable(format!("{addr} did not answer just now")));
         }
@@ -875,32 +963,23 @@ impl Mesh {
         let conn = match connected {
             Ok(Ok(conn)) if self.refuses_direct(&conn.peer_id()) => {
                 conn.close().await;
-                self.backoff
-                    .lock()
-                    .expect("backoff lock")
-                    .insert(addr.to_string(), Instant::now());
+                self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: no direct link")));
             }
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
-                self.backoff
-                    .lock()
-                    .expect("backoff lock")
-                    .insert(addr.to_string(), Instant::now());
+                self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: {e}")));
             }
             Err(_) => {
-                self.backoff
-                    .lock()
-                    .expect("backoff lock")
-                    .insert(addr.to_string(), Instant::now());
+                self.step_links(links::Input::Failed(addr.into()));
                 return Err(Failure::new(
                     FailureKind::Timeout,
                     format!("{addr} did not answer"),
                 ));
             }
         };
-        self.backoff.lock().expect("backoff lock").remove(addr);
+        self.step_links(links::Input::Opened(addr.into()));
         let link = self.adopt(conn);
         link.dialed.set(addr.to_string()).ok();
         self.pool
