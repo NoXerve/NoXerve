@@ -95,7 +95,10 @@
 //! history must be linearizable ([`crate::linearizable`]), and the epoch
 //! counter's history must keep the counter's laws
 //! ([`check_epochs`](crate::linearizable::check_epochs)); a recovered epoch
-//! replica must hold every epoch completed before its recovery started.
+//! replica must hold every epoch completed before its recovery started; and
+//! contention between epoch rounds must end: no operation starts more than
+//! [`EPOCH_BIDS`] rounds of its own. Unasked, a holder hands the hold over
+//! only to a client that ranks before it.
 //! The epoch counter and the register draw their choices, faults and
 //! delays from generators of their own, seeded from the same seed, so that
 //! a change to one leaves the others' runs as they were. A run can keep
@@ -269,6 +272,12 @@ impl Params {
         }
     }
 }
+
+/// The most rounds one epoch counter operation may start before the bus
+/// takes its contention for one that does not end. Ranked contention
+/// keeps it under 20 across thousands of seeds, faults included; rounds
+/// that never yield pass each other hundreds of times.
+pub const EPOCH_BIDS: u64 = 64;
 
 /// The sink's id.
 pub const SINK: WorkerId = 0;
@@ -456,6 +465,8 @@ pub struct Report {
     pub ops: (usize, usize),
     /// Epoch counter operations completed, and in the history.
     pub epochs: (usize, usize),
+    /// The most rounds one epoch counter operation started.
+    pub epoch_bids: u64,
     /// Epoch replicas that lost their state and recovered.
     pub recoveries: u64,
     /// Messages sent.
@@ -497,6 +508,11 @@ pub struct Bus {
     /// Certificates acquired, and those handed over.
     certificates: Vec<Certificate>,
     handed: Vec<Certificate>,
+    /// The client whose holder the bus asked to hand the hold over, while
+    /// its outputs are carried out.
+    asked_handover: Option<WorkerId>,
+    /// When each handover began, by successor and the epoch handed.
+    handovers: BTreeMap<(WorkerId, Stamp), u64>,
     /// The newest epoch any client acquired.
     acquired: Option<Stamp>,
     tenures: Vec<Tenure>,
@@ -566,6 +582,8 @@ impl Bus {
             evicted: Vec::new(),
             certificates: Vec::new(),
             handed: Vec::new(),
+            asked_handover: None,
+            handovers: BTreeMap::new(),
             acquired: None,
             tenures: Vec::new(),
             open: BTreeMap::new(),
@@ -903,6 +921,11 @@ impl Bus {
                 self.certificates.push(certificate);
                 let now = self.now;
                 let (floor, asked) = self.client(id).map_or((None, now), |c| (c.floor, c.asked));
+                // A handed epoch was asked for when its handover began.
+                let asked = self
+                    .handovers
+                    .get(&(id, token))
+                    .map_or(asked, |&t| asked.min(t));
                 if let Some(floor) = floor.filter(|&f| token <= f)
                     && self.liar.is_none()
                 {
@@ -933,7 +956,22 @@ impl Bus {
                     self.errors.push(format!("{id} confirmed another token"));
                 }
             }
-            HoldEvent::Stopped { reason, .. } => {
+            HoldEvent::Stopped { reason, token } => {
+                // Unasked, a holder hands the hold over only to a contender
+                // that ranks before it and said it is back.
+                if let StopReason::HandingOver { successor } = reason
+                    && self.asked_handover != Some(id)
+                    && successor.worker >= id
+                {
+                    self.errors.push(format!(
+                        "{id} handed {token:?} over to {successor:?}, which ranks after it, unasked"
+                    ));
+                }
+                if let StopReason::HandingOver { successor } = reason {
+                    self.handovers
+                        .entry((successor.worker, next_token(token)))
+                        .or_insert(self.now);
+                }
                 if let Some(i) = self.open.remove(&id) {
                     self.tenures[i].stopped = Some(self.now);
                     self.tenures[i].reason = Some(reason);
@@ -1588,8 +1626,19 @@ impl Bus {
         let i = *i;
         let out = op.handle(from, r);
         let outcome = op.outcome();
+        let bids = op.bids();
         for (to2, req) in out {
             self.send(to, to2, Msg::Epoch(req));
+        }
+        // Contention ends: a round passed by another either waits for it,
+        // or passes it in turn, and the highest-ranked maker never waits.
+        if bids > self.report.epoch_bids {
+            self.report.epoch_bids = bids;
+            if bids > EPOCH_BIDS {
+                self.errors.push(format!(
+                    "{to}'s epoch operation {i} bid {bids} times: contention did not end"
+                ));
+            }
         }
         let Some(outcome) = outcome else { return };
         let ret = self.step();
@@ -1640,7 +1689,7 @@ impl Bus {
         match &mut c.epoch_op {
             Some((op, _, sent)) if real >= *sent + 100_000 => {
                 *sent = real;
-                requests = op.resend();
+                requests = op.tick();
             }
             Some(_) => {}
             None if real >= c.epoch_next => {
@@ -1725,12 +1774,14 @@ impl Bus {
         let c = self.client(id).unwrap();
         let mut out = Vec::new();
         let mut effect = None;
+        let mut asked = false;
         if let Some(token) = c.candidate.holding()
             && let Some(certificate) = c.candidate.certificate().cloned()
             && real >= c.next_act
         {
             c.next_act = real + think;
             if !healed && chance < 20 && pick != id {
+                asked = true;
                 out.extend(c.candidate.hand_over(successor));
             } else if !healed && chance < 30 {
                 out.extend(c.candidate.release());
@@ -1802,7 +1853,9 @@ impl Bus {
             self.acts.push((real, id, token));
             self.send(id, SINK, Msg::Effect(certificate, eid));
         }
+        self.asked_handover = asked.then_some(id);
         self.outputs(id, out);
+        self.asked_handover = None;
         self.wake_client(id);
     }
 
@@ -1900,7 +1953,8 @@ impl Bus {
             // suspected or left unconfirmed once membership is right. (A
             // grant asked for before may complete after healing under an
             // epoch already superseded, or with a majority that healing
-            // left out; its holder stops, and asks again.)
+            // left out; its holder stops, and asks again. A handed epoch is
+            // asked for when its handover began.)
             if let Some(t) = tenures
                 .iter()
                 .find(|t| t.asked >= healed && !t.planned() && t.end() < end)
