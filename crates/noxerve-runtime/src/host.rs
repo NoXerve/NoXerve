@@ -244,6 +244,17 @@ impl Host {
     }
 }
 
+/// The engine of the driver: wasmtime runs the calls of hosted
+/// components.
+impl crate::driver::Engine for Host {
+    type Component = Component;
+    type Error = HostError;
+
+    fn compile(&self, wasm: &[u8]) -> Result<Component, HostError> {
+        Host::compile(self, wasm)
+    }
+}
+
 impl Drop for Host {
     fn drop(&mut self) {
         self.ticking.store(false, Ordering::Relaxed);
@@ -463,7 +474,7 @@ impl WorkerState {
                 "`{function}` has no other worker to run on; this worker calls its own functions directly"
             ))));
         };
-        let deadline = std::time::Instant::now() + crate::mesh::CALL_DEADLINE;
+        let deadline = self.mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
         let answer = self
             .mesh
             .attempt(
@@ -1530,8 +1541,9 @@ mod tests {
     ) -> Result<Hosted, HostError> {
         let host = Host::new(None).unwrap();
         let component = host.compile(wasm).unwrap();
+        let key = Arc::new(PeerKey::generate().unwrap());
         let (mesh, inbox) = Mesh::new(MeshConfig {
-            key: Arc::new(PeerKey::generate().unwrap()),
+            key: key.clone(),
             service: manifest.service.id.clone(),
             digest: "test".into(),
             seed: b"test".to_vec(),
@@ -1556,6 +1568,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
+            driver: crate::driver::Driver::os(key),
         });
         let config = HostedConfig {
             mesh,

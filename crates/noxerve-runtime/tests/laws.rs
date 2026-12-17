@@ -9,6 +9,9 @@
 //! otherwise, a `once` call still runs once, and a hot key spreads over
 //! the next workers in rank while its first is busy.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

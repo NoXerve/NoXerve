@@ -1,21 +1,41 @@
 //! A seeded simulation bus over the core of many workers.
 //!
 //! One seed decides everything: each worker's pace, the delay, loss and
-//! duplication of every membership message, and which worker crashes when
-//! and restarts in a new incarnation. Nothing reads a clock: the bus keeps
-//! a queue of events in its own time and hands each to a core, which takes
-//! ticks and messages only. Every step of every core is recorded, so two
-//! runs of one seed compare line by line.
+//! duplication of every message, which worker crashes when and restarts in
+//! a new incarnation, the calls the workers make and the failures of the
+//! register their effect records live in. Nothing reads a clock: the bus
+//! keeps a queue of events in its own time and hands each to a core, which
+//! takes ticks, messages and what came of what it asked for only. The bus
+//! is the driver of every worker: it carries the frames, keeps the one
+//! register of effect records (read and compare-and-set, each of which may
+//! fail while faults last), runs the functions, and wakes the attempts
+//! that wait. Every step of every core is recorded, so two runs of one
+//! seed compare line by line.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::{Machine, Recorded};
 use noxerve_membership::{Config, Membership, Message, Meta};
 use noxerve_placement::WorkerId;
 use noxerve_placement::draw::{DrawKey, NodeDraws};
+use noxerve_replication::effect::{self, Claim, Knowledge, Root};
 
+use super::calls::{self, How};
+use super::effects::{self, Attempt, EffectsInput};
 use super::view::{self, ViewMachine};
 use super::{Core, Input, Output, links};
+use crate::pedigree::Known;
+use crate::wire::{Failure, FailureKind, Stored};
+use crate::worker::Health;
+
+/// The effect keys the workers' calls use.
+const KEYS: u8 = 6;
+
+/// The ticks a call may take, on the caller's pacer.
+const CALL_TICKS: u64 = 400;
+
+/// What a call answered: an outcome, or a failure.
+type Answer = Result<Vec<u8>, Failure>;
 
 fn addr(id: WorkerId) -> String {
     format!("quic://10.0.0.{id}:43100")
@@ -52,6 +72,70 @@ enum Event {
     },
     Crash(WorkerId),
     Restart(WorkerId),
+    /// Worker `.0` calls a function with effect key `.1`.
+    Call(WorkerId, u8),
+    /// An attempt of call `call` of start `from` reaches `to`.
+    Request {
+        from: (WorkerId, u64),
+        call: u64,
+        attempt: usize,
+        to: WorkerId,
+        key: u8,
+        /// The ticks left of the call.
+        left: u64,
+    },
+    /// The answer of attempt `attempt` of call `call` reaches its caller.
+    Reply {
+        to: (WorkerId, u64),
+        call: u64,
+        attempt: usize,
+        answer: Answer,
+    },
+    /// The deadline of attempt `attempt` of call `call` came.
+    Deadline {
+        at: (WorkerId, u64),
+        call: u64,
+        attempt: usize,
+    },
+    /// What came of what attempt `attempt` of start `at` asked for, the
+    /// `asked`-th time it asked.
+    Effect {
+        at: (WorkerId, u64),
+        attempt: u64,
+        asked: u64,
+        event: effects::Event,
+    },
+}
+
+/// An attempt that waits: its start, its number, and how many actions it
+/// had asked for.
+type Waiter = ((WorkerId, u64), u64, u64);
+
+/// An effect attempt as the bus drives it.
+struct Running {
+    key: u8,
+    claim: Claim,
+    caller: (WorkerId, u64),
+    call: u64,
+    /// Which attempt of the call it is.
+    try_no: usize,
+    /// The tick of its worker's pacer at which the call's deadline passes.
+    deadline: u64,
+    /// How many actions it asked for: an answer counts only for the last.
+    asked: u64,
+    /// The outcome of its run, once it ran.
+    outcome: Option<Vec<u8>>,
+}
+
+/// A call as its caller's bus driver keeps it.
+struct Calling {
+    key: u8,
+    /// The bus time it began at.
+    began: u64,
+    /// The tick of the caller's pacer at which its deadline passes.
+    deadline: u64,
+    attempts: usize,
+    last: Option<Answer>,
 }
 
 struct Worker {
@@ -60,6 +144,31 @@ struct Worker {
     /// The ticks between two of its pacer's ticks, in bus time.
     pace: u64,
     up: bool,
+    /// Its pacer's ticks in this start.
+    ticks: u64,
+    /// Its runs begun in this start, and those still running.
+    runs: u64,
+    running: BTreeSet<u64>,
+    /// Its effect attempts, by the number its core gave them.
+    attempts: BTreeMap<u64, Running>,
+    /// Its calls, by the number its core gave them.
+    calls: BTreeMap<u64, Calling>,
+}
+
+impl Worker {
+    fn new(id: WorkerId, incarnation: u64, pace: u64) -> Self {
+        Worker {
+            core: Recorded::new(core(id, incarnation)),
+            incarnation,
+            pace,
+            up: true,
+            ticks: 0,
+            runs: 0,
+            running: BTreeSet::new(),
+            attempts: BTreeMap::new(),
+            calls: BTreeMap::new(),
+        }
+    }
 }
 
 fn core(id: WorkerId, incarnation: u64) -> Core {
@@ -70,10 +179,12 @@ fn core(id: WorkerId, incarnation: u64) -> Core {
         Config::default(),
         NodeDraws::new(DrawKey::derive(b"core bus"), id, incarnation),
     );
-    Core {
-        links: links::LinksMachine::default(),
-        view: Some(ViewMachine::new(membership, None)),
-    }
+    let mut core = Core::new(super::calls::Calls::new(
+        DrawKey::derive(b"core bus"),
+        Default::default(),
+    ));
+    core.view = Some(ViewMachine::new(membership, None));
+    core
 }
 
 /// The bus. See the module documentation.
@@ -88,6 +199,25 @@ pub(crate) struct Bus {
     calm: u64,
     /// One line per event, in order, besides each core's own lines.
     log: Vec<String>,
+    /// The register of effect records: one slot per key.
+    register: BTreeMap<u8, Stored>,
+    /// The runs of each key's function: their claims, and the roots of
+    /// the calls that claimed.
+    ran: BTreeMap<u8, Vec<(Claim, Root)>>,
+    /// The last record of each key the register held.
+    records: BTreeMap<u8, effect::Record>,
+    /// What broke the rules of effect records.
+    broken: Vec<String>,
+    /// What each key's calls answered, with the bus time each began.
+    answers: BTreeMap<u8, Vec<(u64, Answer)>>,
+    /// The attempts that wait for the run under a claim.
+    waiting: BTreeMap<Claim, Vec<Waiter>>,
+    /// The calls begun after the faults ended.
+    calm_calls: usize,
+    /// The call being routed, until its number comes.
+    routing: Option<Calling>,
+    /// The effect attempt being begun, until its number comes.
+    beginning: Option<Running>,
 }
 
 impl Bus {
@@ -100,18 +230,19 @@ impl Bus {
             workers: BTreeMap::new(),
             calm,
             log: Vec::new(),
+            register: BTreeMap::new(),
+            ran: BTreeMap::new(),
+            records: BTreeMap::new(),
+            broken: Vec::new(),
+            answers: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            calm_calls: 0,
+            routing: None,
+            beginning: None,
         };
         for id in 1..=n {
             let pace = 1 + bus.rng.below(3);
-            bus.workers.insert(
-                id,
-                Worker {
-                    core: Recorded::new(core(id, 1)),
-                    incarnation: 1,
-                    pace,
-                    up: true,
-                },
-            );
+            bus.workers.insert(id, Worker::new(id, 1, pace));
             let seeds = if id == 1 { vec![] } else { vec![addr(1)] };
             bus.input(id, Input::View(view::Input::Join(seeds)));
             let first = bus.rng.below(pace) + 1;
@@ -134,15 +265,412 @@ impl Bus {
             .core
             .step(input, &mut out);
         for o in out {
-            if let Output::View(view::Output::Send {
-                to,
-                addr: a,
-                via,
-                message,
-            }) = o
-            {
-                self.send(id, to, a, via, message);
+            match o {
+                Output::View(view::Output::Send {
+                    to,
+                    addr: a,
+                    via,
+                    message,
+                }) => self.send(id, to, a, via, message),
+                Output::Calls(o) => self.calls_output(id, o),
+                Output::Effects(attempt, o) => self.effects_output(id, attempt, o),
+                _ => {}
             }
+        }
+    }
+
+    /// The start of worker `id` now.
+    fn start(&self, id: WorkerId) -> (WorkerId, u64) {
+        (id, self.workers[&id].incarnation)
+    }
+
+    /// Whether start `at` is the one up now.
+    fn live(&self, (id, incarnation): (WorkerId, u64)) -> bool {
+        self.workers
+            .get(&id)
+            .is_some_and(|w| w.up && w.incarnation == incarnation)
+    }
+
+    /// Whether a message is lost, and how many copies of it arrive.
+    fn copies(&mut self) -> usize {
+        let faulty = self.now < self.calm;
+        if faulty && self.rng.chance(50) {
+            return 0;
+        }
+        if faulty && self.rng.chance(20) { 2 } else { 1 }
+    }
+
+    /// Whether a read or a compare-and-set of the register fails.
+    fn register_fails(&mut self) -> bool {
+        self.now < self.calm && self.rng.chance(30)
+    }
+
+    /// What worker `id` knows of starts: the latest start of every worker,
+    /// and its own runs.
+    fn known(&self, id: WorkerId) -> Known {
+        let w = &self.workers[&id];
+        Known::sim(
+            (id, w.incarnation),
+            self.workers
+                .iter()
+                .map(|(&id, w)| (id, w.incarnation))
+                .collect(),
+            w.running.clone(),
+            w.runs,
+        )
+    }
+
+    /// Worker `id` begins a call with effect key `key`, to the members of
+    /// its view in an order of the key's.
+    fn call(&mut self, id: WorkerId, key: u8) {
+        let w = &self.workers[&id];
+        let mut ranked: Vec<WorkerId> = w
+            .core
+            .machine
+            .view
+            .as_ref()
+            .expect("a view")
+            .membership()
+            .view()
+            .members()
+            .to_vec();
+        ranked.sort_by_key(|&m| ((m * 7 + u64::from(key) * 13) % 11, m));
+        let repeat = self.rng.chance(500);
+        let now = w.ticks;
+        let input = calls::Input::Route {
+            how: How::Key(ranked.into_iter().map(|m| (m, Health::Serving)).collect()),
+            repeat,
+            deadline: now + CALL_TICKS,
+            now,
+        };
+        // The call's number comes with its first output.
+        self.routing = Some(Calling {
+            key,
+            began: self.now,
+            deadline: now + CALL_TICKS,
+            attempts: 0,
+            last: None,
+        });
+        self.input(id, Input::Calls(input));
+        self.routing = None;
+    }
+
+    fn calls_output(&mut self, id: WorkerId, o: calls::Output) {
+        let at = self.start(id);
+        let calling = |bus: &mut Self, call| {
+            let w = bus.workers.get_mut(&id).expect("a worker");
+            if let Some(c) = bus.routing.take() {
+                w.calls.insert(call, c);
+            }
+            w.calls.remove(&call)
+        };
+        match o {
+            calls::Output::Send {
+                id: call, target, ..
+            } => {
+                let Some(mut c) = calling(self, call) else {
+                    return;
+                };
+                c.attempts += 1;
+                let w = &self.workers[&id];
+                let left = c.deadline.saturating_sub(w.ticks);
+                let pace = w.pace;
+                let (key, attempt) = (c.key, c.attempts);
+                self.workers
+                    .get_mut(&id)
+                    .expect("a worker")
+                    .calls
+                    .insert(call, c);
+                for _ in 0..self.copies() {
+                    let delay = 1 + self.rng.below(30);
+                    self.at(
+                        delay,
+                        Event::Request {
+                            from: at,
+                            call,
+                            attempt,
+                            to: target,
+                            key,
+                            left,
+                        },
+                    );
+                }
+                self.at(left * pace + 1, Event::Deadline { at, call, attempt });
+            }
+            calls::Output::Return(call) => {
+                if let Some(c) = calling(self, call) {
+                    let answer = c
+                        .last
+                        .unwrap_or_else(|| Err(Failure::new(FailureKind::Timeout, "no answer")));
+                    self.answers
+                        .entry(c.key)
+                        .or_default()
+                        .push((c.began, answer));
+                }
+            }
+            calls::Output::Fail(call, f) => {
+                if let Some(c) = calling(self, call) {
+                    self.answers
+                        .entry(c.key)
+                        .or_default()
+                        .push((c.began, Err(f)));
+                }
+            }
+            calls::Output::Order(_) | calls::Output::Chosen(_) => {}
+        }
+    }
+
+    /// An attempt of a call reaches worker `to`: it begins an effect
+    /// attempt, under a new claim.
+    fn request(
+        &mut self,
+        from: (WorkerId, u64),
+        (call, try_no): (u64, usize),
+        to: WorkerId,
+        key: u8,
+        left: u64,
+    ) {
+        let w = self.workers.get_mut(&to).expect("a worker");
+        let claim = Claim {
+            worker: to,
+            incarnation: w.incarnation,
+            run: w.runs,
+        };
+        w.runs += 1;
+        w.running.insert(claim.run);
+        let root = Root {
+            worker: from.0,
+            incarnation: from.1,
+            number: call,
+        };
+        let attempt = Attempt::new(
+            effect::key_hash("f", &[key]),
+            effect::args_hash(&[]),
+            root,
+            claim,
+            w.ticks + left,
+        );
+        let now = w.ticks;
+        self.beginning = Some(Running {
+            key,
+            claim,
+            caller: from,
+            call,
+            try_no,
+            deadline: now + left,
+            asked: 0,
+            outcome: None,
+        });
+        self.input(to, Input::Effects(EffectsInput::Begin(attempt, now)));
+        self.beginning = None;
+    }
+
+    /// Carries out what attempt `attempt` of worker `id` asked for.
+    fn effects_output(&mut self, id: WorkerId, attempt: u64, o: effects::Output) {
+        let at = self.start(id);
+        let pace = self.workers[&id].pace;
+        {
+            let w = self.workers.get_mut(&id).expect("a worker");
+            if let Some(r) = self.beginning.take() {
+                w.attempts.insert(attempt, r);
+            }
+        }
+        let Some(r) = self.workers[&id].attempts.get(&attempt) else {
+            return;
+        };
+        let (key, claim, caller, call, try_no) = (r.key, r.claim, r.caller, r.call, r.try_no);
+        let left = r.deadline.saturating_sub(self.workers[&id].ticks);
+        let act = |bus: &mut Self| {
+            let r = bus
+                .workers
+                .get_mut(&id)
+                .expect("a worker")
+                .attempts
+                .get_mut(&attempt)
+                .expect("an attempt");
+            r.asked += 1;
+            r.asked
+        };
+        match o {
+            effects::Output::Read => {
+                let asked = act(self);
+                let result = if self.register_fails() {
+                    Err(Failure::new(FailureKind::Unavailable, "no quorum"))
+                } else {
+                    let stored = self.register.get(&key).cloned();
+                    crate::effects::slot_in(&stored).map(|slot| (stored, slot))
+                };
+                let known = self.known(id);
+                let delay = 1 + self.rng.below(20);
+                self.at(
+                    delay,
+                    Event::Effect {
+                        at,
+                        attempt,
+                        asked,
+                        event: effects::Event::Read(result, known),
+                    },
+                );
+            }
+            effects::Output::Write { found, next } => {
+                let asked = act(self);
+                let result = if self.register_fails() {
+                    Err(Failure::new(FailureKind::Unavailable, "no quorum"))
+                } else if self.register.get(&key) == found.as_ref() {
+                    self.wrote(key, &found, &next);
+                    match crate::effects::stored_of(&next) {
+                        Some(stored) => self.register.insert(key, stored),
+                        None => self.register.remove(&key),
+                    };
+                    Ok(true)
+                } else {
+                    Ok(false)
+                };
+                let delay = 1 + self.rng.below(20);
+                self.at(
+                    delay,
+                    Event::Effect {
+                        at,
+                        attempt,
+                        asked,
+                        event: effects::Event::Wrote(result),
+                    },
+                );
+            }
+            effects::Output::Run => {
+                let asked = act(self);
+                let root = Root {
+                    worker: caller.0,
+                    incarnation: caller.1,
+                    number: call,
+                };
+                self.ran.entry(key).or_default().push((claim, root));
+                let outcome = format!("{}/{}/{}", claim.worker, claim.incarnation, claim.run);
+                self.workers
+                    .get_mut(&id)
+                    .expect("a worker")
+                    .attempts
+                    .get_mut(&attempt)
+                    .expect("an attempt")
+                    .outcome = Some(outcome.clone().into_bytes());
+                let delay = 1 + self.rng.below(40);
+                self.at(
+                    delay,
+                    Event::Effect {
+                        at,
+                        attempt,
+                        asked,
+                        event: effects::Event::Ran(outcome.into_bytes()),
+                    },
+                );
+            }
+            effects::Output::Wait(other) => {
+                let asked = act(self);
+                // Woken when the run ends, or at the deadline; at once if
+                // it ended already.
+                let after = if self.known(id).stopped(other) {
+                    1
+                } else {
+                    self.waiting
+                        .entry(other)
+                        .or_default()
+                        .push((at, attempt, asked));
+                    left * pace + 1
+                };
+                self.at(
+                    after,
+                    Event::Effect {
+                        at,
+                        attempt,
+                        asked,
+                        event: effects::Event::Woken,
+                    },
+                );
+            }
+            effects::Output::Pause(ticks) => {
+                let asked = act(self);
+                self.at(
+                    ticks * pace,
+                    Event::Effect {
+                        at,
+                        attempt,
+                        asked,
+                        event: effects::Event::Woken,
+                    },
+                );
+            }
+            effects::Output::Answer(answer) => {
+                let outcome = self.workers[&id].attempts[&attempt].outcome.clone();
+                let answer = match answer {
+                    effects::Answer::Replay(o) if o == crate::effects::uncertain_outcome() => {
+                        Err(Failure::new(FailureKind::Failed, "uncertain"))
+                    }
+                    effects::Answer::Replay(o) => Ok(o),
+                    effects::Answer::Ran => Ok(outcome.expect("an outcome")),
+                    effects::Answer::Failed(f) => Err(f),
+                };
+                for _ in 0..self.copies() {
+                    let delay = 1 + self.rng.below(30);
+                    self.at(
+                        delay,
+                        Event::Reply {
+                            to: caller,
+                            call,
+                            attempt: try_no,
+                            answer: answer.clone(),
+                        },
+                    );
+                }
+            }
+            effects::Output::Over { .. } => {
+                let w = self.workers.get_mut(&id).expect("a worker");
+                w.attempts.remove(&attempt);
+                w.running.remove(&claim.run);
+                self.wake(claim);
+            }
+        }
+    }
+
+    /// Checks a write of key `key`'s slot from `found` to `next`: a record
+    /// taken anew may replace one only once every root that used it is
+    /// closed by the floors written with it.
+    fn wrote(&mut self, key: u8, found: &Option<Stored>, next: &effect::Slot) {
+        let hash = effect::key_hash("f", &[key]);
+        let before = crate::effects::slot_in(found).expect("a slot");
+        let Some(record) = next.records.get(&hash) else {
+            return;
+        };
+        if !before.records.contains_key(&hash)
+            && let Some(last) = self.records.get(&key)
+        {
+            for root in &last.users {
+                if !next
+                    .floors
+                    .get(&root.worker)
+                    .is_some_and(|f| f.closes(root))
+                {
+                    self.broken.push(format!(
+                        "key {key}: taken again at {} while root {root:?} is open",
+                        self.now
+                    ));
+                }
+            }
+        }
+        self.records.insert(key, record.clone());
+    }
+
+    /// Wakes the attempts that wait for the run under `claim`.
+    fn wake(&mut self, claim: Claim) {
+        for (at, attempt, asked) in self.waiting.remove(&claim).unwrap_or_default() {
+            self.at(
+                1,
+                Event::Effect {
+                    at,
+                    attempt,
+                    asked,
+                    event: effects::Event::Woken,
+                },
+            );
         }
     }
 
@@ -206,10 +734,18 @@ impl Bus {
         self.log.push(format!("{} {event:?}", self.now));
         match event {
             Event::Tick(id) => {
-                let w = &self.workers[&id];
+                let w = self.workers.get_mut(&id).expect("a worker");
                 let (up, pace) = (w.up, w.pace);
                 if up {
+                    w.ticks += 1;
                     self.input(id, Input::Tick);
+                    // Calls, until a while after the faults end; the keys
+                    // change with time, so that some are new.
+                    if self.now < self.calm + 2_000 && self.rng.chance(3) {
+                        let key =
+                            (self.now / 2_000) as u8 * KEYS + self.rng.below(KEYS.into()) as u8;
+                        self.at(0, Event::Call(id, key));
+                    }
                 }
                 self.at(pace, Event::Tick(id));
                 if self.now < self.calm && up && id != 1 && self.rng.chance(1) {
@@ -238,16 +774,103 @@ impl Bus {
             }
             Event::Restart(id) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
-                w.incarnation += 1;
-                w.up = true;
                 // A new start: a fresh core, its lines kept after the
                 // earlier start's.
                 let lines = std::mem::take(&mut w.core.lines);
-                w.core = Recorded::new(core(id, w.incarnation));
+                *w = Worker::new(id, w.incarnation + 1, w.pace);
                 w.core.lines = lines;
+                // The runs of the earlier starts are over: what waits for
+                // them wakes, as a change of the view wakes it.
+                let over: Vec<Claim> = self
+                    .waiting
+                    .keys()
+                    .copied()
+                    .filter(|c| c.worker == id)
+                    .collect();
+                for claim in over {
+                    self.wake(claim);
+                }
                 self.input(id, Input::View(view::Input::Join(vec![addr(1)])));
             }
+            Event::Call(id, key) => {
+                if self.workers[&id].up {
+                    if self.now >= self.calm {
+                        self.calm_calls += 1;
+                    }
+                    self.call(id, key);
+                }
+            }
+            Event::Request {
+                from,
+                call,
+                attempt,
+                to,
+                key,
+                left,
+            } => {
+                if self.workers[&to].up {
+                    self.request(from, (call, attempt), to, key, left);
+                }
+            }
+            Event::Reply {
+                to,
+                call,
+                attempt,
+                answer,
+            } => self.attempted(to, call, attempt, answer),
+            Event::Deadline { at, call, attempt } => self.attempted(
+                at,
+                call,
+                attempt,
+                Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
+            ),
+            Event::Effect {
+                at,
+                attempt,
+                asked,
+                event,
+            } => {
+                let current = self
+                    .workers
+                    .get(&at.0)
+                    .and_then(|w| w.attempts.get(&attempt))
+                    .is_some_and(|r| r.asked == asked);
+                if self.live(at) && current {
+                    let now = self.workers[&at.0].ticks;
+                    self.input(
+                        at.0,
+                        Input::Effects(EffectsInput::To(attempt, effects::Input { now, event })),
+                    );
+                }
+            }
         }
+    }
+
+    /// What attempt `attempt` of call `call` of start `at` answered, if
+    /// that attempt is the call's latest.
+    fn attempted(&mut self, at: (WorkerId, u64), call: u64, attempt: usize, answer: Answer) {
+        if !self.live(at) {
+            return;
+        }
+        let w = self.workers.get_mut(&at.0).expect("a worker");
+        let Some(c) = w.calls.get_mut(&call) else {
+            return;
+        };
+        if c.attempts != attempt {
+            return;
+        }
+        let failure = answer.as_ref().err().cloned();
+        c.last = Some(answer);
+        let now = w.ticks;
+        self.input(
+            at.0,
+            Input::Calls(calls::Input::Attempted {
+                id: call,
+                failure,
+                now,
+                candidates: None,
+            }),
+        );
     }
 
     /// Runs until bus time `end`.
@@ -310,5 +933,53 @@ fn after_the_faults_every_view_holds_every_worker() {
         for (id, members) in bus.views() {
             assert_eq!(members, [1, 2, 3, 4, 5], "seed {seed}: worker {id}");
         }
+    }
+}
+
+#[test]
+fn an_effect_runs_once_while_its_callers_need_it_and_every_answer_agrees() {
+    for seed in 0..6 {
+        let calm = 20_000;
+        let mut bus = Bus::new(seed, 5, calm);
+        // The calls end 2,000 after the faults; let the last ones finish.
+        bus.run(calm + 6_000);
+        assert_eq!(bus.broken, Vec::<String>::new(), "seed {seed}");
+        let mut answered = 0;
+        let mut ran = 0;
+        for (key, answers) in &bus.answers {
+            let runs = bus.ran.get(key).map_or(&[][..], Vec::as_slice);
+            ran += runs.len();
+            let mut roots: Vec<Root> = runs.iter().map(|&(_, r)| r).collect();
+            roots.sort();
+            roots.dedup();
+            assert_eq!(
+                roots.len(),
+                runs.len(),
+                "seed {seed}: key {key} ran {runs:?}"
+            );
+            let outcomes: Vec<Vec<u8>> = runs
+                .iter()
+                .map(|(c, _)| format!("{}/{}/{}", c.worker, c.incarnation, c.run).into_bytes())
+                .collect();
+            for (began, answer) in answers {
+                match answer {
+                    Ok(o) => assert!(outcomes.contains(o), "seed {seed}: key {key}"),
+                    // Once the faults are over, a call answers with the
+                    // outcome, or with the record of a run that stopped.
+                    Err(f) => assert!(
+                        *began < calm || f.message == "uncertain",
+                        "seed {seed}: key {key} at {began}: {f:?}"
+                    ),
+                }
+                if *began >= calm {
+                    answered += 1;
+                }
+            }
+        }
+        assert!(ran > 10, "seed {seed}: {ran} runs");
+        assert_eq!(
+            answered, bus.calm_calls,
+            "seed {seed}: calls left unanswered"
+        );
     }
 }

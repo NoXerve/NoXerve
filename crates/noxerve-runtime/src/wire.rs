@@ -113,6 +113,11 @@ pub enum Frame {
     RelayCredit(RelayCredit),
     /// Ends a relayed stream.
     RelayClose(RelayClose),
+    /// An attempt waits for the attempt that runs under a claim of the
+    /// receiver's (protocol.md, section 9.11).
+    EffectWait(EffectWait),
+    /// No attempt runs under the claim on the sender any more.
+    EffectDone(EffectDone),
 }
 
 /// Who the sender is.
@@ -369,6 +374,46 @@ pub enum Desc {
         /// Its id there.
         local_id: u64,
     },
+}
+
+/// A claim of an effect record (protocol.md, section 9.11): the worker
+/// that runs an attempt, its incarnation, and the run's number on that
+/// start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EffectClaim {
+    /// The worker that runs the attempt.
+    pub worker: u64,
+    /// Its incarnation.
+    pub incarnation: u64,
+    /// The run's number on that start.
+    pub run: u64,
+}
+
+/// An attempt of a call waits for the attempt that runs its effect key
+/// under `claim`: the receiver, the claim's worker, answers with an
+/// [`EffectDone`] once no attempt runs under the claim there, at once if
+/// none does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EffectWait {
+    /// The effect key's hash.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The claim the record runs under.
+    pub claim: EffectClaim,
+}
+
+/// No attempt runs under `claim` on the sender any more: the record of
+/// `key` holds its outcome, or no longer runs under the claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct EffectDone {
+    /// The effect key's hash.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The claim.
+    pub claim: EffectClaim,
 }
 
 /// Gives back references to an export.

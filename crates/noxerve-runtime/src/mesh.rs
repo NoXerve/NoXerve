@@ -13,13 +13,15 @@
 //! read.
 //!
 //! Membership (`noxerve-membership`) runs over these links: the mesh drives
-//! its timers from a tokio timer, sends its messages as
+//! it with the pacer's ticks, sends its messages as
 //! [`Frame::Membership`], and keeps the live [`View`]. Only admitted workers
 //! of the same service and package form a group: membership frames from any
 //! other peer are ignored. Changes reach the program as [`Event`]s.
 //!
-//! Calls are routed here, by load as this worker sees it
-//! ([`noxerve_placement::balance`]). A call with a key goes to the first
+//! Calls are routed here, by the `calls` state machine
+//! ([`machines::calls`]), by load as this worker sees it
+//! ([`noxerve_placement::balance`]): the mesh sends the attempts the
+//! machine asks for, and gives back what they answered. A call with a key goes to the first
 //! worker in placement's ranking that is not overloaded (bounded loads). A
 //! call from a client without a key goes to the cheapest of two workers
 //! drawn from the view and this one (the power of two choices). Either is
@@ -42,11 +44,9 @@ use bytes::Bytes;
 use noxerve_datatype::Value;
 use noxerve_machine::Machine;
 use noxerve_membership::{Config as MembershipConfig, Membership};
-use noxerve_net::{
-    Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey, QuicLink,
-};
+use noxerve_net::{Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::Law;
-use noxerve_placement::balance::{LoadConfig, Loads, call_pair};
+use noxerve_placement::balance::LoadConfig;
 use noxerve_placement::draw::{self, DrawKey, NodeDraws, Purpose};
 use noxerve_placement::{GroupSalt, View, WorkerId};
 use noxerve_replication::Incarnation;
@@ -56,12 +56,13 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
+use crate::driver::{Deadline, DialError, Driver};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::lend::Lending;
-use crate::machines::pacer::{Every, PACE};
+use crate::machines::pacer::Every;
 use crate::machines::view::{self, ViewMachine};
-use crate::machines::{self, links};
+use crate::machines::{self, calls, links};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
@@ -74,9 +75,6 @@ use crate::worker::{Admit, Decision, Detail, Event, OnEvent, PeerInfo, Presented
 
 /// How long a call waits by default.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
-
-/// How long opening a link may take before the attempt fails.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The pace of the membership loop: one round per second. It paces this
 /// worker's own loop only. Every membership rule counts rounds and other
@@ -158,6 +156,8 @@ pub(crate) struct MeshConfig {
     pub events: Events,
     /// This start's incarnation (protocol.md, section 2.5).
     pub incarnation: Incarnation,
+    /// The driver the worker acts through.
+    pub driver: Arc<Driver>,
 }
 
 /// One worker's networking state. See the module documentation.
@@ -188,14 +188,10 @@ pub(crate) struct Mesh {
     /// Who may call each function.
     access: OnceLock<Access>,
     events: Events,
-    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
-    /// Set once the worker leaves: its holds and blobs take no more rounds.
-    stopping: AtomicBool,
-    /// The ticks of the pacer so far: every wait of the worker counts them.
-    paced: tokio::sync::watch::Sender<u64>,
-    /// Set once the pacer runs: from the first wait for its ticks, or from
-    /// the start, whichever comes first.
-    pacing: AtomicBool,
+    tasks: Mutex<Vec<crate::driver::Task>>,
+    /// The driver: the pacer, and the interfaces through which the worker
+    /// acts on the process.
+    pub(crate) driver: Arc<Driver>,
     replicas: usize,
     started: Instant,
     listen: OnceLock<String>,
@@ -223,10 +219,6 @@ pub(crate) struct Mesh {
     /// Functions that take or return a session, by every name a call may
     /// use: they run on the worker the client is connected to.
     pinned: OnceLock<HashSet<String>>,
-    /// What this worker knows of the load of each worker, from the calls
-    /// it routes.
-    balance: Mutex<Balance>,
-    quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
     pub(crate) holds: BTreeMap<String, Arc<HoldRt>>,
     pub(crate) blobs: BTreeMap<String, Arc<BlobRt>>,
@@ -261,7 +253,7 @@ impl Mesh {
             salt: GroupSalt::derive(&config.seed),
             seed: config.seed,
             entropy: Mutex::new(NodeDraws::new(draw_key.clone(), me, config.incarnation)),
-            draw_key,
+            draw_key: draw_key.clone(),
             roots: Roots::new(me, config.incarnation),
             effects: Effects::default(),
             credential: config.credential,
@@ -274,14 +266,15 @@ impl Mesh {
             access: OnceLock::new(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
-            stopping: AtomicBool::new(false),
-            paced: tokio::sync::watch::Sender::new(0),
-            pacing: AtomicBool::new(false),
+            driver: config.driver.clone(),
             replicas: config.replicas.max(1),
-            started: Instant::now(),
+            started: config.driver.platform().now(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
-            core: Mutex::new(machines::Core::default()),
+            core: Mutex::new(machines::Core::new(calls::Calls::new(
+                draw_key.clone(),
+                config.loads,
+            ))),
             complete: OnceLock::new(),
             in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
@@ -294,10 +287,6 @@ impl Mesh {
             description: OnceLock::new(),
             laws: OnceLock::new(),
             pinned: OnceLock::new(),
-            balance: Mutex::new(Balance {
-                loads: Loads::new(config.loads),
-            }),
-            quic: OnceLock::new(),
             state: Replicas::new(me, config.incarnation, kinds),
             holds: config.holds,
             blobs: config.blobs,
@@ -453,7 +442,10 @@ impl Mesh {
     }
 
     fn now(&self) -> Duration {
-        self.started.elapsed()
+        self.driver
+            .platform()
+            .now()
+            .saturating_duration_since(self.started)
     }
 
     fn hello(&self) -> Hello {
@@ -626,7 +618,7 @@ impl Mesh {
 
         for listener in listeners {
             let mesh = Arc::downgrade(self);
-            let task = tokio::spawn(async move {
+            let task = self.driver.spawn(async move {
                 loop {
                     let accepted = listener.accept().await;
                     let Some(m) = mesh.upgrade() else { break };
@@ -642,93 +634,60 @@ impl Mesh {
                     }
                 }
             });
-            self.tasks
-                .lock()
-                .expect("tasks lock")
-                .push(task.abort_handle());
+            self.tasks.lock().expect("tasks lock").push(task);
         }
         self.pace();
         for hold in self.holds.values() {
-            let task = tokio::spawn(hold.clone().drive(Arc::downgrade(self)));
-            self.tasks
-                .lock()
-                .expect("tasks lock")
-                .push(task.abort_handle());
+            let task = self.driver.spawn(hold.clone().drive(Arc::downgrade(self)));
+            self.tasks.lock().expect("tasks lock").push(task);
         }
         for lending in self.lending.values() {
-            let task = tokio::spawn(lending.clone().drive(Arc::downgrade(self)));
-            self.tasks
-                .lock()
-                .expect("tasks lock")
-                .push(task.abort_handle());
+            let task = self
+                .driver
+                .spawn(lending.clone().drive(Arc::downgrade(self)));
+            self.tasks.lock().expect("tasks lock").push(task);
         }
     }
 
-    /// Runs the pacer, once: one tick per `PACE`. The clock only paces the
-    /// worker; each tick carries no value, and the state machines count
-    /// them. Before the worker starts, the ticks only count: the waits of a
-    /// program that calls from its start end, and nothing takes a round.
+    /// Hands the pacer's ticks to the core and to the parts of the worker
+    /// that still keep rounds of their own. Before the worker starts, the
+    /// ticks only count: the waits of a program that calls from its start
+    /// end, and nothing takes a round.
     fn pace(self: &Arc<Self>) {
-        if self.pacing.swap(true, Ordering::Relaxed) {
-            return;
-        }
         let mesh = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut entropy = Every::pace(crate::replicas::ANTI_ENTROPY);
-            let (mut holds, mut blobs) = match mesh.upgrade() {
-                Some(m) => (
-                    m.holds
-                        .values()
-                        .map(|h| (h.clone(), Every::pace(h.pace())))
-                        .collect::<Vec<_>>(),
-                    m.blobs
-                        .values()
-                        .map(|b| (b.clone(), Every::pace(crate::blob::TICK)))
-                        .collect::<Vec<_>>(),
-                ),
-                None => return,
+        let mut entropy = Every::pace(crate::replicas::ANTI_ENTROPY);
+        let mut holds: Vec<_> = self
+            .holds
+            .values()
+            .map(|h| (h.clone(), Every::pace(h.pace())))
+            .collect();
+        let mut blobs: Vec<_> = self
+            .blobs
+            .values()
+            .map(|b| (b.clone(), Every::pace(crate::blob::TICK)))
+            .collect();
+        self.driver.drive(move || {
+            let Some(m) = mesh.upgrade() else {
+                return false;
             };
-            // The schedule is anchored: a wake that comes late gives the
-            // ticks that fell due meanwhile, up to `CATCH_UP`, so that the
-            // rounds keep their pace on a coarse timer.
-            let mut next = tokio::time::Instant::now();
-            let mut given = 0;
-            loop {
-                if given == 0 {
-                    tokio::time::sleep_until(next).await;
-                    let behind = tokio::time::Instant::now().saturating_duration_since(next);
-                    let fell;
-                    (given, fell) = crate::machines::pacer::due(behind);
-                    next += PACE * u32::try_from(fell).unwrap_or(u32::MAX);
-                }
-                given -= 1;
-                // Frames that arrived before the tick go first: the link
-                // tasks that are ready run before it, so that a process
-                // that was paused hears the answers that waited.
-                tokio::task::yield_now().await;
-                let Some(m) = mesh.upgrade() else { break };
-                m.paced.send_modify(|n| *n += 1);
-                if m.core.lock().expect("core lock").view.is_none() {
-                    continue;
-                }
-                m.step_core_then(machines::Input::Tick, || {});
-                if entropy.tick() {
-                    m.anti_entropy();
-                }
-                // Holds and blobs take no rounds once the worker leaves.
-                if !m.stopping.load(Ordering::Relaxed) {
-                    for (hold, every) in &mut holds {
-                        if every.tick() {
-                            hold.round(&m);
-                        }
+            m.step_core_then(machines::Input::Tick, || {});
+            if entropy.tick() {
+                m.anti_entropy();
+            }
+            // Holds and blobs take no rounds once the worker leaves.
+            if !m.driver.stopped() {
+                for (hold, every) in &mut holds {
+                    if every.tick() {
+                        hold.round(&m);
                     }
-                    for (blob, every) in &mut blobs {
-                        if every.tick() {
-                            blob.tick(&m);
-                        }
+                }
+                for (blob, every) in &mut blobs {
+                    if every.tick() {
+                        blob.tick(&m);
                     }
                 }
             }
+            true
         });
     }
 
@@ -742,7 +701,26 @@ impl Mesh {
         out.into_iter()
             .filter_map(|o| match o {
                 machines::Output::Links(o) => Some(o),
-                machines::Output::View(_) => None,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Feeds `input` to the `effects` state machine, and gives what it
+    /// gives: the outputs of the attempt the input was for.
+    pub(crate) fn step_effects(
+        &self,
+        input: machines::effects::EffectsInput,
+    ) -> Vec<(u64, machines::effects::Output)> {
+        let mut out = Vec::new();
+        self.core
+            .lock()
+            .expect("core lock")
+            .step(machines::Input::Effects(input), &mut out);
+        out.into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Effects(id, o) => Some((id, o)),
+                _ => None,
             })
             .collect()
     }
@@ -758,21 +736,13 @@ impl Mesh {
 
     /// The count of the pacer's ticks, to wait on.
     pub(crate) fn pacer(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.paced.subscribe()
+        self.driver.pacer()
     }
 
     /// Waits for `n` ticks of the pacer: `true`, or `false` as soon as the
     /// worker leaves.
-    pub(crate) async fn ticks(self: &Arc<Self>, n: u64) -> bool {
-        self.pace();
-        let mut pacer = self.pacer();
-        let until = pacer.borrow_and_update().saturating_add(n);
-        while !self.stopping.load(Ordering::Relaxed) && *pacer.borrow_and_update() < until {
-            if pacer.changed().await.is_err() {
-                break;
-            }
-        }
-        !self.stopping.load(Ordering::Relaxed)
+    pub(crate) async fn ticks(&self, n: u64) -> bool {
+        self.driver.ticks(n).await
     }
 
     /// Feeds `input` to the `view` state machine, if it runs, and carries
@@ -812,7 +782,7 @@ impl Mesh {
             .into_iter()
             .filter_map(|o| match o {
                 machines::Output::View(o) => Some(o),
-                machines::Output::Links(_) => None,
+                _ => None,
             })
             .collect();
         self.apply_view(view);
@@ -826,12 +796,10 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.hand_off(self).await;
         }
-        self.stopping.store(true, Ordering::Relaxed);
+        self.driver.stop();
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
         }
-        // What waits for the pacer's ticks wakes, and sees the worker left.
-        self.paced.send_modify(|_| {});
         for hold in self.holds.values() {
             hold.stop();
         }
@@ -839,7 +807,10 @@ impl Mesh {
         self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
         if running {
             // Let the announcements go out.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.driver
+                .platform()
+                .sleep(Duration::from_millis(200))
+                .await;
         }
         let links: Vec<_> = self
             .links
@@ -852,7 +823,8 @@ impl Mesh {
         for link in links {
             closing.spawn(async move { link.conn.close().await });
         }
-        let _ = tokio::time::timeout(Duration::from_secs(3), closing.join_all()).await;
+        let closed = self.driver.deadline(Duration::from_secs(3));
+        let _ = self.driver.within(closed, closing.join_all()).await;
     }
 
     /// Takes in a new connection: hello first, then frames until it closes.
@@ -873,6 +845,7 @@ impl Mesh {
         let id = self.next_link.fetch_add(1, Ordering::Relaxed) + 1;
         let peer = conn.peer_id();
         let link = Arc::new(Link {
+            driver: self.driver.clone(),
             id,
             peer,
             worker: worker_id(&peer),
@@ -919,7 +892,14 @@ impl Mesh {
                 })
             }) as Pressure
         });
-        tokio::spawn(write_loop(conn.clone(), outbox, bulk_box, queues, pressure));
+        tokio::spawn(write_loop(
+            self.driver.clone(),
+            conn.clone(),
+            outbox,
+            bulk_box,
+            queues,
+            pressure,
+        ));
         let mesh = Arc::downgrade(self);
         let reader = link.clone();
         tokio::spawn(async move {
@@ -951,6 +931,11 @@ impl Mesh {
         link.shut();
         link.held.close();
         self.relay_closed(link.id);
+        // A wait for an effect record sent over the link may be lost: the
+        // attempts that wait read their record again, and ask again.
+        if link.is_member() {
+            self.effects.done.notify_waiters();
+        }
         for lending in self.lending.values() {
             lending.closed(self, link.id);
         }
@@ -980,19 +965,18 @@ impl Mesh {
         let parsed: LinkAddr = addr
             .parse()
             .map_err(|e| unavailable(format!("{addr}: {e}")))?;
-        let connected = tokio::time::timeout(DIAL_TIMEOUT, self.connect(&parsed)).await;
-        let conn = match connected {
-            Ok(Ok(conn)) if self.refuses_direct(&conn.peer_id()) => {
+        let conn = match self.driver.dial(&parsed).await {
+            Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
                 conn.close().await;
                 self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: no direct link")));
             }
-            Ok(Ok(conn)) => conn,
-            Ok(Err(e)) => {
+            Ok(conn) => conn,
+            Err(DialError::Link(e)) => {
                 self.step_links(links::Input::Failed(addr.into()));
                 return Err(unavailable(format!("{addr}: {e}")));
             }
-            Err(_) => {
+            Err(DialError::Timeout) => {
                 self.step_links(links::Input::Failed(addr.into()));
                 return Err(Failure::new(
                     FailureKind::Timeout,
@@ -1020,35 +1004,6 @@ impl Mesh {
             .cloned()
     }
 
-    async fn connect(&self, addr: &LinkAddr) -> Result<Box<dyn Connection>, LinkError> {
-        match addr {
-            LinkAddr::Quic { .. } => {
-                let quic = match self.quic.get() {
-                    Some(q) => q.clone(),
-                    None => {
-                        let q = Arc::new(QuicLink::new(&self.key)?);
-                        self.quic.get_or_init(|| q).clone()
-                    }
-                };
-                noxerve_net::Link::connect(&*quic, addr, None).await
-            }
-            #[cfg(unix)]
-            LinkAddr::Unix { .. } => {
-                noxerve_net::Link::connect(
-                    &noxerve_net::UnixLink::new(self.key.clone()),
-                    addr,
-                    None,
-                )
-                .await
-            }
-            #[allow(unreachable_patterns)]
-            other => Err(LinkError::WrongScheme {
-                driver: "this system",
-                addr: other.clone(),
-            }),
-        }
-    }
-
     // ----- membership ------------------------------------------------------
 
     /// Carries out what the `view` state machine gave, in order.
@@ -1061,19 +1016,18 @@ impl Mesh {
                     via,
                     message,
                 } => self.send_membership(to, addr, via, message),
-                view::Output::ViewChanged(view) => {
-                    self.balance
-                        .lock()
-                        .expect("balance lock")
-                        .loads
-                        .retain(|w| view.contains(w));
-                }
+                // The core's wiring gives the new view to `calls`.
+                view::Output::ViewChanged(_) => {}
                 view::Output::Member(event) => {
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
                     }
+                    // A claim's start may be over: the attempts that wait
+                    // read their record again.
+                    self.effects.done.notify_waiters();
                 }
                 view::Output::Gone(id) => {
+                    self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
                         tokio::spawn(async move { link.conn.close().await });
@@ -1288,7 +1242,9 @@ impl Mesh {
                 let mesh = self.clone();
                 let link = link.clone();
                 tokio::spawn(async move {
-                    let deadline = Instant::now() + Duration::from_millis(call.deadline_ms);
+                    let deadline = mesh
+                        .driver
+                        .deadline(Duration::from_millis(call.deadline_ms));
                     let presented = CallCredential { held, caller_peer };
                     let answer = mesh
                         .run_call(
@@ -1326,7 +1282,9 @@ impl Mesh {
                 let mesh = self.clone();
                 let link = link.clone();
                 tokio::spawn(async move {
-                    let deadline = Instant::now() + Duration::from_millis(invoke.deadline_ms);
+                    let deadline = mesh
+                        .driver
+                        .deadline(Duration::from_millis(invoke.deadline_ms));
                     let answer = match target {
                         Err(f) => Err(f),
                         Ok(ExportTarget::Own(local)) => {
@@ -1369,6 +1327,16 @@ impl Mesh {
             Frame::State(StateFrame { name, message }) => {
                 if link.is_member() {
                     self.state.receive(self, link, name, message);
+                }
+            }
+            Frame::EffectWait(wait) => {
+                if link.is_member() {
+                    effects::wait_for(self, link.worker, wait);
+                }
+            }
+            Frame::EffectDone(_) => {
+                if link.is_member() {
+                    self.effects.done.notify_waiters();
                 }
             }
             Frame::Hold(HoldFrame { name, key, message }) => {
@@ -1474,9 +1442,10 @@ impl Mesh {
         }));
         link.admitted.store(false, Ordering::Relaxed);
         let conn = link.conn.clone();
+        let driver = self.driver.clone();
         tokio::spawn(async move {
             // Let the refusal go out first.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            driver.platform().sleep(Duration::from_millis(200)).await;
             conn.close().await;
         });
     }
@@ -1567,7 +1536,7 @@ impl Mesh {
         key: Option<Vec<u8>>,
         any: bool,
         presented: CallCredential,
-        deadline: Instant,
+        deadline: Deadline,
         pedigree: Pedigree,
     ) -> Answer {
         if function == FUNCTIONS {
@@ -1667,42 +1636,12 @@ impl Mesh {
         args: Vec<Value>,
         handles: Vec<Handle>,
         key: Vec<u8>,
-        deadline: Instant,
+        deadline: Deadline,
         from: Origin,
     ) -> Answer {
-        let order = self.key_order(&key, true);
-        let repeat = self.may_repeat(&function);
-        let tries = if repeat { order.len().min(3) } else { 1 };
-        let (pedigree, _root) = match from.pedigree {
-            Some(p) => (p, None),
-            None => self.begin(None, &function, &args),
-        };
-        let from = Origin {
-            pedigree: Some(pedigree),
-            ..from
-        };
-        let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
-        let mut handles = Some(handles);
-        for (i, &target) in order.iter().take(tries).enumerate() {
-            let more = i + 1 < tries;
-            let these = take_handles(&mut handles, more);
-            let answer = self
-                .attempt(
-                    target,
-                    &function,
-                    &args,
-                    these,
-                    from.clone(),
-                    deadline,
-                    repeat,
-                )
-                .await;
-            match answer {
-                Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
-                other => return other,
-            }
-        }
-        Err(last)
+        let how = calls::How::Key(self.ranked(&key, true));
+        self.routed(how, function, args, handles, deadline, from)
+            .await
     }
 
     /// Runs a call without a key on one worker chosen by load: the
@@ -1717,15 +1656,40 @@ impl Mesh {
         function: String,
         args: Vec<Value>,
         handles: Vec<Handle>,
-        deadline: Instant,
+        deadline: Deadline,
         from: Origin,
         here: bool,
     ) -> Answer {
+        let (pedigree, _root) = match from.pedigree {
+            Some(p) => (p, None),
+            None => self.begin(None, &function, &args),
+        };
+        let how = calls::How::Any {
+            here,
+            request: pedigree.request,
+            candidates: self.candidates(),
+        };
+        let from = Origin {
+            pedigree: Some(pedigree),
+            ..from
+        };
+        self.routed(how, function, args, handles, deadline, from)
+            .await
+    }
+
+    /// Drives a call the `calls` state machine routes: each attempt it
+    /// asks for, until it gives the answer.
+    async fn routed(
+        self: &Arc<Self>,
+        how: calls::How,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        deadline: Deadline,
+        from: Origin,
+    ) -> Answer {
         let repeat = self.may_repeat(&function);
-        let tries = if repeat { 3 } else { 1 };
-        let mut tried: Vec<WorkerId> = Vec::new();
-        let mut last = Failure::new(FailureKind::Unavailable, "no other worker in the view");
-        let mut handles = Some(handles);
+        let any = matches!(how, calls::How::Any { .. });
         let (pedigree, _root) = match from.pedigree {
             Some(p) => (p, None),
             None => self.begin(None, &function, &args),
@@ -1734,30 +1698,85 @@ impl Mesh {
             pedigree: Some(pedigree),
             ..from
         };
-        for i in 0..tries {
-            let Some(target) = self.choose_any(here, &tried, &pedigree.request, i) else {
-                return Err(last);
-            };
-            tried.push(target);
-            let more = i + 1 < tries;
-            let these = take_handles(&mut handles, more);
-            let answer = self
-                .attempt(
-                    target,
-                    &function,
-                    &args,
-                    these,
-                    from.clone(),
-                    deadline,
-                    repeat,
-                )
-                .await;
-            match answer {
-                Err(f) if f.is_retryable() && more && Instant::now() < deadline => last = f,
-                other => return other,
+        let mut out = self.step_calls(calls::Input::Route {
+            how,
+            repeat,
+            deadline: deadline.tick(),
+            now: self.driver.now(),
+        });
+        let mut handles = Some(handles);
+        let mut answer = None;
+        loop {
+            match out.pop() {
+                Some(calls::Output::Send { id, target, more }) => {
+                    let these = take_handles(&mut handles, more);
+                    let got = self
+                        .attempt(
+                            target,
+                            &function,
+                            &args,
+                            these,
+                            from.clone(),
+                            deadline,
+                            repeat,
+                        )
+                        .await;
+                    let failure = got.as_ref().err().cloned();
+                    answer = Some(got);
+                    out = self.step_calls(calls::Input::Attempted {
+                        id,
+                        failure,
+                        now: self.driver.now(),
+                        candidates: any.then(|| self.candidates()),
+                    });
+                }
+                Some(calls::Output::Return(_)) => {
+                    return answer.unwrap_or_else(|| {
+                        Err(Failure::new(
+                            FailureKind::Unavailable,
+                            "no attempt was sent",
+                        ))
+                    });
+                }
+                Some(calls::Output::Fail(_, f)) => return Err(f),
+                _ => {
+                    return Err(Failure::new(
+                        FailureKind::Unavailable,
+                        "the call was not routed",
+                    ));
+                }
             }
         }
-        Err(last)
+    }
+
+    /// The health a worker announces, serving if it announced none.
+    fn health_of(&self, id: WorkerId) -> crate::worker::Health {
+        crate::nodes::info(self, id).map_or(crate::worker::Health::Serving, |p| p.health)
+    }
+
+    /// Placement's full ranking for `key` over the view (without this
+    /// worker unless `here`), with each worker's health.
+    fn ranked(&self, key: &[u8], here: bool) -> Vec<(WorkerId, crate::worker::Health)> {
+        let view = self.view();
+        let mut ranked = self.place(key, view.members().len());
+        if !here {
+            ranked.retain(|&w| w != self.me);
+        }
+        ranked.into_iter().map(|w| (w, self.health_of(w))).collect()
+    }
+
+    /// The workers a call without a key may go to, as they stand now.
+    fn candidates(&self) -> calls::Candidates {
+        calls::Candidates {
+            members: self
+                .view()
+                .members()
+                .iter()
+                .map(|&w| (w, self.health_of(w)))
+                .collect(),
+            me: (self.me, self.health_of(self.me)),
+            clock: self.now(),
+        }
     }
 
     /// Where a call with `key` goes, and its retries: placement's full
@@ -1765,18 +1784,11 @@ impl Mesh {
     /// first worker within the load bound first, then the rest in rank
     /// order.
     pub(crate) fn key_order(&self, key: &[u8], here: bool) -> Vec<WorkerId> {
-        let view = self.view();
-        let mut ranked = self.place(key, view.members().len());
-        if !here {
-            ranked.retain(|&w| w != self.me);
+        let ranked = self.ranked(key, here);
+        match self.step_calls(calls::Input::Order(ranked))[..] {
+            [calls::Output::Order(ref order)] => order.clone(),
+            _ => Vec::new(),
         }
-        let order = self
-            .balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .bounded_order(&ranked);
-        crate::nodes::by_health(self, order)
     }
 
     /// Where attempt `attempt` of the call `request` goes, without a key:
@@ -1792,19 +1804,32 @@ impl Mesh {
         request: &RequestId,
         attempt: u32,
     ) -> Option<WorkerId> {
-        let members: Vec<WorkerId> = self
-            .view()
-            .members()
-            .iter()
-            .copied()
-            .filter(|w| !tried.contains(w) && (here || *w != self.me))
-            .collect();
-        let local = (here && !tried.contains(&self.me)).then_some(self.me);
-        let (members, local) = crate::nodes::healthiest(self, members, local);
-        let now = self.now();
-        let pair = call_pair(&self.draw_key, request, attempt);
-        let guard = self.balance.lock().expect("balance lock");
-        guard.loads.choose(&members, local, now, pair)
+        match self.step_calls(calls::Input::Choose {
+            here,
+            tried: tried.to_vec(),
+            request: *request,
+            attempt,
+            candidates: self.candidates(),
+        })[..]
+        {
+            [calls::Output::Chosen(chosen)] => chosen,
+            _ => None,
+        }
+    }
+
+    /// Feeds `input` to the `calls` state machine, and gives its outputs.
+    pub(crate) fn step_calls(&self, input: calls::Input) -> Vec<calls::Output> {
+        let mut out = Vec::new();
+        self.core
+            .lock()
+            .expect("core lock")
+            .step(machines::Input::Calls(input), &mut out);
+        out.into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Calls(o) => Some(o),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The key of this worker's draws.
@@ -1822,15 +1847,11 @@ impl Mesh {
         args: &[Value],
         handles: Vec<Handle>,
         from: Origin,
-        deadline: Instant,
+        deadline: Deadline,
         repeat: bool,
     ) -> Answer {
-        self.balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .begin(target);
-        let started = Instant::now();
+        self.step_calls(calls::Input::Began(target));
+        let started = self.driver.platform().now();
         let answer = if target == self.me {
             self.call_local(function.to_string(), args.to_vec(), handles, from, deadline)
                 .await
@@ -1849,12 +1870,17 @@ impl Mesh {
             .await
         };
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let now = self.now();
-        self.balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .end(target, now, started.elapsed(), ok);
+        let took = self
+            .driver
+            .platform()
+            .now()
+            .saturating_duration_since(started);
+        self.step_calls(calls::Input::Ended {
+            worker: target,
+            clock: self.now(),
+            took,
+            ok,
+        });
         answer
     }
 
@@ -1867,7 +1893,7 @@ impl Mesh {
         args: Vec<Value>,
         handles: Vec<Handle>,
         from: Origin,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Answer {
         let _running = self.in_flight.enter();
         let (pedigree, _root) = match from.pedigree {
@@ -1899,7 +1925,7 @@ impl Mesh {
         args: Vec<Value>,
         handles: Vec<Handle>,
         from: Origin,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Answer {
         let (reply, answer) = oneshot::channel();
         self.jobs
@@ -1914,7 +1940,7 @@ impl Mesh {
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
-        wait(answer, deadline).await
+        wait(&self.driver, answer, deadline).await
     }
 
     /// Hands an invocation of one of its callables to this worker.
@@ -1923,7 +1949,7 @@ impl Mesh {
         local_id: u64,
         args: Value,
         handles: Vec<Handle>,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Answer {
         let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
@@ -1935,7 +1961,7 @@ impl Mesh {
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
-        wait(answer, deadline).await
+        wait(&self.driver, answer, deadline).await
     }
 
     /// `peer.call`: calls `function` on worker `target` of this service,
@@ -1956,13 +1982,9 @@ impl Mesh {
                 format!("no worker {target}"),
             ));
         }
-        let deadline = Instant::now() + CALL_DEADLINE;
-        self.balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .begin(target);
-        let started = Instant::now();
+        let deadline = self.driver.deadline(CALL_DEADLINE);
+        self.step_calls(calls::Input::Began(target));
+        let started = self.driver.platform().now();
         let repeat = self.may_repeat(function);
         let presenting = caller.map(Caller::presenting);
         let answer = self
@@ -1978,12 +2000,17 @@ impl Mesh {
             )
             .await;
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
-        let now = self.now();
-        self.balance
-            .lock()
-            .expect("balance lock")
-            .loads
-            .end(target, now, started.elapsed(), ok);
+        let took = self
+            .driver
+            .platform()
+            .now()
+            .saturating_duration_since(started);
+        self.step_calls(calls::Input::Ended {
+            worker: target,
+            clock: self.now(),
+            took,
+            ok,
+        });
         answer
     }
 
@@ -2049,7 +2076,7 @@ impl Mesh {
         args: Value,
         handles: Vec<Handle>,
     ) -> Answer {
-        let deadline = Instant::now() + CALL_DEADLINE;
+        let deadline = self.driver.deadline(CALL_DEADLINE);
         match &handle.route {
             Route::Import(import) => {
                 import
@@ -2085,6 +2112,16 @@ impl Mesh {
         tokio::spawn(async move {
             if let Ok(link) = mesh.member_link(to).await {
                 let _ = link.post(&Frame::State(frame));
+            }
+        });
+    }
+
+    /// Sends `frame` to worker `to` of this service, if a link takes it.
+    pub(crate) fn send_frame(self: &Arc<Self>, to: WorkerId, frame: Frame) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            if let Ok(link) = mesh.member_link(to).await {
+                let _ = link.post(&frame);
             }
         });
     }
@@ -2211,11 +2248,6 @@ impl Mesh {
     }
 }
 
-/// What a worker knows of load.
-struct Balance {
-    loads: Loads,
-}
-
 /// The handles for one attempt of a call: copies when more attempts may
 /// follow, the originals for the last one. Callables in the arguments go to
 /// the first worker tried; a retry passes copies.
@@ -2251,8 +2283,12 @@ pub(crate) struct CallCredential {
     caller_peer: Option<PeerId>,
 }
 
-async fn wait(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Answer {
-    match tokio::time::timeout_at(deadline.into(), answer).await {
+async fn wait(
+    driver: &Arc<Driver>,
+    answer: oneshot::Receiver<Answer>,
+    deadline: Deadline,
+) -> Answer {
+    match driver.within(deadline, answer).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(_)) => Err(Failure::new(FailureKind::Unavailable, "the worker stopped")),
         Err(_) => Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
@@ -2261,6 +2297,9 @@ async fn wait(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Answer {
 
 /// One connection, to a worker or a client, with its callable tables.
 pub(crate) struct Link {
+    /// The driver of the worker the link belongs to: its waits count the
+    /// pacer's ticks.
+    pub(crate) driver: Arc<Driver>,
     pub(crate) id: u64,
     peer: PeerId,
     pub(crate) worker: WorkerId,
@@ -2383,7 +2422,7 @@ impl Link {
     /// item does not hold up calls on the link. They are dropped, unsent,
     /// if the first cannot go out by `start_by`. Fails if a frame is too
     /// large, the bulk queue is full or the link is closed.
-    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Instant) -> Result<(), Failure> {
+    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Deadline) -> Result<(), Failure> {
         let mut pieces = VecDeque::with_capacity(frames.len());
         let mut bytes = 0;
         for frame in frames {
@@ -2474,7 +2513,7 @@ impl Link {
         &self,
         frame: impl FnOnce(u64) -> Frame,
         presenting: Option<&Presenting>,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Answer {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
@@ -2487,7 +2526,7 @@ impl Link {
             self.pending.lock().expect("pending lock").remove(&id);
             return Err(f);
         }
-        let answer = tokio::time::timeout_at(deadline.into(), rx).await;
+        let answer = self.driver.within(deadline, rx).await;
         self.pending.lock().expect("pending lock").remove(&id);
         match answer {
             Ok(Ok(answer)) => answer,
@@ -2555,12 +2594,12 @@ impl Link {
         handles: Vec<Handle>,
         key: Option<Vec<u8>>,
         presenting: Option<&Presenting>,
-        deadline: Instant,
+        deadline: Deadline,
         idempotent: bool,
         pedigree: Option<&Pedigree>,
     ) -> Answer {
         let callables = self.export_all(handles);
-        let deadline_ms = remaining_ms(deadline);
+        let deadline_ms = remaining_ms(&self.driver, deadline);
         let (request, root, mark) = self.pedigree_fields(pedigree);
         self.request(
             |id| {
@@ -2597,11 +2636,11 @@ impl Link {
         args: Vec<Value>,
         handles: Vec<Handle>,
         presenting: Option<&Presenting>,
-        deadline: Instant,
+        deadline: Deadline,
         pedigree: Option<&Pedigree>,
     ) -> Answer {
         let callables = self.export_all(handles);
-        let deadline_ms = remaining_ms(deadline);
+        let deadline_ms = remaining_ms(&self.driver, deadline);
         let (request, root, mark) = self.pedigree_fields(pedigree);
         self.request(
             |id| {
@@ -2634,10 +2673,10 @@ impl Link {
         target: Target,
         args: Value,
         handles: Vec<Handle>,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Answer {
         let callables = self.export_all(handles);
-        let deadline_ms = remaining_ms(deadline);
+        let deadline_ms = remaining_ms(&self.driver, deadline);
         self.request(
             |id| {
                 Frame::Invoke(Invoke {
@@ -2692,7 +2731,7 @@ pub(crate) struct Queues {
 pub(crate) struct Bulk {
     pieces: VecDeque<Bytes>,
     /// Dropped if its first frame cannot go out by then.
-    start_by: Instant,
+    start_by: Deadline,
     bytes: usize,
 }
 
@@ -2721,6 +2760,7 @@ impl From<Bytes> for Outgoing {
 /// and between them the frames of one bulk item after another, one frame
 /// at a time. A frame of the main queue waits for at most one bulk frame.
 async fn write_loop(
+    driver: Arc<Driver>,
     conn: Arc<dyn Connection>,
     mut main: mpsc::UnboundedReceiver<Outgoing>,
     mut bulk: mpsc::UnboundedReceiver<Bulk>,
@@ -2746,7 +2786,7 @@ async fn write_loop(
                     },
                     item = bulk.recv() => {
                         let Some(item) = item else { break };
-                        if Instant::now() > item.start_by {
+                        if driver.passed(item.start_by) {
                             queues.bulk.fetch_sub(item.bytes, Ordering::Relaxed);
                         } else {
                             current = item.pieces;
@@ -2762,7 +2802,7 @@ async fn write_loop(
                         Some(frame) => take(frame),
                         None => break,
                     },
-                    () = tokio::time::sleep(Duration::from_millis(2)) => continue,
+                    () = driver.platform().sleep(Duration::from_millis(2)) => continue,
                 }
             }
             Err(TryRecvError::Empty) => {
@@ -2780,9 +2820,9 @@ async fn write_loop(
     }
 }
 
-fn remaining_ms(deadline: Instant) -> u64 {
-    deadline
-        .saturating_duration_since(Instant::now())
+fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {
+    driver
+        .left(deadline)
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
@@ -2828,18 +2868,20 @@ mod tests {
         let (bulk, bulk_box) = mpsc::unbounded_channel();
         let queues = Arc::new(Queues::default());
         let piece = Bytes::from_static(b"piece");
-        let item = |n: usize, start_by: Instant| Bulk {
+        let driver = Driver::os(Arc::new(PeerKey::generate().unwrap()));
+        let item = |n: usize, start_by: Deadline| Bulk {
             pieces: std::iter::repeat_n(piece.clone(), n).collect(),
             start_by,
             bytes: n * piece.len(),
         };
-        let soon = Instant::now() + Duration::from_secs(5);
+        let soon = driver.deadline(Duration::from_secs(5));
         // One item that is too late to start, then one of 40 pieces.
-        bulk.send(item(10, Instant::now() - Duration::from_millis(1)))
+        bulk.send(item(10, driver.deadline(Duration::ZERO)))
             .unwrap();
         bulk.send(item(40, soon)).unwrap();
         queues.bulk.store(50 * piece.len(), Ordering::Relaxed);
         let writer = tokio::spawn(write_loop(
+            driver.clone(),
             conn.clone(),
             main,
             bulk_box,
@@ -2944,9 +2986,28 @@ mod tests {
     }
 
     /// A mesh of the service `org.example.starts` that runs alone.
+    /// A program may dial from its start, before the worker starts: the
+    /// driver bounds the dial by its ticks, which count from the first
+    /// wait, so an address that never answers fails in time.
+    #[tokio::test]
+    async fn a_dial_before_the_start_fails_in_time() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        // A documentation address (RFC 5737): nothing answers there.
+        let dialed = mesh.dial("quic://192.0.2.1:9").await;
+        let failure = dialed.expect_err("nothing answers there");
+        assert!(
+            matches!(
+                failure.kind,
+                FailureKind::Timeout | FailureKind::Unavailable
+            ),
+            "{failure:?}"
+        );
+        assert!(mesh.driver.now() <= crate::driver::DIAL_TICKS + crate::machines::pacer::CATCH_UP);
+    }
+
     fn alone(key: Arc<PeerKey>) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
-            key,
+            key: key.clone(),
             service: "org.example.starts".into(),
             digest: String::new(),
             seed: b"test".to_vec(),
@@ -2967,6 +3028,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
+            driver: crate::driver::Driver::os(key.clone()),
         })
     }
 
@@ -3093,6 +3155,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
+            driver: crate::driver::Driver::os(key.clone()),
         });
         mesh.set_functions(vec!["notes.get".into()], vec![], vec![]);
         let listener = crate::serve::listen(key, &"quic://127.0.0.1:0".parse().unwrap())
@@ -3186,7 +3249,7 @@ mod tests {
             a.table_sizes().1 == 0 && b.table_sizes().1 == 0 && b.table_sizes().2 == 0
         })
         .await;
-        let deadline = Instant::now() + CALL_DEADLINE;
+        let deadline = a.driver.deadline(CALL_DEADLINE);
         let freed = a
             .invoke_local(lent.name.local_id, Value::Null, vec![], deadline)
             .await;

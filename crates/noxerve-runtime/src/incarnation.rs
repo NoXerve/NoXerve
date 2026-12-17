@@ -42,11 +42,9 @@ pub(crate) fn take(data_dir: Option<&Path>) -> std::io::Result<Incarnation> {
 
 /// A random incarnation, from the operating system's secure generator.
 fn random() -> std::io::Result<Incarnation> {
-    use ring::rand::{SecureRandom, SystemRandom};
+    use crate::driver::Platform;
     let mut bytes = [0; 8];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| Error::other("the operating system gave no random bytes"))?;
+    crate::driver::OsPlatform.random(&mut bytes)?;
     Ok(u64::from_be_bytes(bytes))
 }
 

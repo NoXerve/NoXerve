@@ -5,6 +5,9 @@
 //! stops in the middle of a run and starts again; the function runs once
 //! per key all the same, and every copy answers with that run's outcome.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -128,6 +131,56 @@ async fn a_key_runs_once_across_workers_and_every_copy_replays() {
         .await
         .unwrap();
     assert_eq!(ledger.runs("o-2"), 1);
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+/// A copy of a call on another worker waits for the run without reading
+/// its record on a timer: the run's end wakes it, through an
+/// `effect-done`, long before the call's deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_on_another_worker_is_woken_by_the_end_of_the_run() {
+    let ledger = Arc::new(Ledger::default());
+    let workers = group(&ledger, None).await;
+    let (a, b) = (workers[0].clone(), workers[1].clone());
+    ledger.held.lock().unwrap().push("o-held".into());
+    let first = {
+        let a = a.clone();
+        tokio::spawn(async move {
+            a.call(a.id(), "pay.charge", args("o-held", 5), vec![])
+                .await
+        })
+    };
+    for _ in 0..200 {
+        if ledger.runs("o-held") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(ledger.runs("o-held"), 1);
+    let copy = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            b.call(b.id(), "pay.charge", args("o-held", 5), vec![])
+                .await
+        })
+    };
+    // The copy reads the record, finds the run on A, and waits.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!copy.is_finished());
+    let released = std::time::Instant::now();
+    ledger.held.lock().unwrap().clear();
+    ledger.wake.notify_waiters();
+    let first = first.await.unwrap().unwrap();
+    let copy = copy.await.unwrap().unwrap();
+    assert_eq!(copy.value, first.value);
+    assert_eq!(ledger.runs("o-held"), 1);
+    assert!(
+        released.elapsed() < Duration::from_secs(3),
+        "the copy waited {:?}",
+        released.elapsed()
+    );
     for w in workers {
         w.shutdown().await;
     }

@@ -1,6 +1,9 @@
 //! Declared state as a program sees it: listing a map's keys, and a
 //! register's compare-and-set and durability.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use noxerve_runtime::{FailureKind, Reply, Swap, Value, Worker};

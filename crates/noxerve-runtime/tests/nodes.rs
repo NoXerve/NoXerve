@@ -2,6 +2,9 @@
 //! a client finding the worker on its own node, and a worker draining
 //! before it leaves.
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use noxerve_runtime::client::{Client, Connect, Options};
