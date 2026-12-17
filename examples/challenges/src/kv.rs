@@ -10,9 +10,12 @@
 //! one value never both succeed.
 //!
 //! **Solution.** A declared `register`, behind three functions with their
-//! laws: `kv.get` is read-only, `kv.put` idempotent, and `kv.cas` once, so
-//! the runtime library may retry the first two on another worker and never
-//! the third. A client calls any worker; the runtime library picks it.
+//! laws: `kv.get` is read-only; `kv.put` is once, with the write's id as its
+//! effect key; and `kv.cas` is once. The runtime library may retry the
+//! first two on another worker: a read changes nothing, and the callee's
+//! runtime library takes each write id once across its workers, so a copy
+//! of a write never runs after a later write. It never retries the third.
+//! A client calls any worker; the runtime library picks it.
 
 use noxerve_runtime::{
     Failure, FailureKind, Functions, Law, Reply, Swap, Value, Worker, WorkerBuilder,
@@ -36,9 +39,10 @@ fn functions() -> Functions {
             Ok(value.unwrap_or_else(|| Reply::new(Value::Null)))
         })
         // A write is not idempotent: a copy that runs after another write
-        // brings its value back. So it runs once, and a write whose reply is
-        // lost may or may not have taken effect.
-        .add_with("kv.put", Law::Once, |req| async move {
+        // would bring its value back. So it is once, keyed by the write's
+        // id (parameter 2): every copy of one write takes the same id, and
+        // only the first copy to claim it runs.
+        .add_keyed("kv.put", 2, |req| async move {
             let (key, value) = (req.text(0)?, req.arg(1)?);
             req.worker
                 .register(KV)?
@@ -80,12 +84,17 @@ impl Client<'_> {
         }
     }
 
-    /// Writes `value` to `key`.
-    pub async fn put(&self, key: &str, value: i64) -> Result<(), Failure> {
+    /// Writes `value` to `key`, as the write `write`: an id the client
+    /// gives no other write.
+    pub async fn put(&self, key: &str, value: i64, write: &str) -> Result<(), Failure> {
         self.worker
             .call_any(
                 "kv.put",
-                vec![Value::Text(key.into()), Value::Int(value)],
+                vec![
+                    Value::Text(key.into()),
+                    Value::Int(value),
+                    Value::Text(write.into()),
+                ],
                 vec![],
             )
             .await

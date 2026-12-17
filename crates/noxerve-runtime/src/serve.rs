@@ -198,6 +198,9 @@ pub(crate) enum Job {
         local: Option<noxerve_net::LocalPeer>,
         /// Who made the call, as its credential says.
         caller: Option<std::sync::Arc<crate::credentials::Caller>>,
+        /// Its request id, root and mark: the calls it makes are its
+        /// children.
+        pedigree: Option<crate::pedigree::Pedigree>,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },
@@ -229,6 +232,13 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// A number no earlier call in this process gave: with the process id,
+/// it names a temporary file apart from every other.
+pub(crate) fn next_temp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

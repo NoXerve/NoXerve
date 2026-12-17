@@ -261,6 +261,31 @@ pub struct Call {
     /// group. The receiver ignores it from any other peer.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
     pub caller_peer: Option<Vec<u8>>,
+    /// The call's request id, 16 bytes: the same for every attempt of the
+    /// call (protocol.md, section 9.3). The draws that route it are taken
+    /// at it.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub request: Option<Vec<u8>>,
+    /// Between workers of one group: where the call's tree began. The
+    /// receiver ignores it from any other peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<Root>,
+    /// With [`Call::root`]: the mark of the root's start as the sender
+    /// knows it. Every root of that start with a smaller number is closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<u64>,
+}
+
+/// Where a call tree began: one root call of one start of a worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Root {
+    /// The worker where the tree began.
+    pub worker: WorkerId,
+    /// That worker's incarnation.
+    pub incarnation: u64,
+    /// The root's number among that start's roots.
+    pub number: u64,
 }
 
 /// An invocation of a callable.
@@ -1592,6 +1617,13 @@ mod tests {
             credential: Some(b"token".to_vec()),
             credential_ref: Some(2),
             caller_peer: Some(vec![7; 32]),
+            request: Some(vec![5; 16]),
+            root: Some(Root {
+                worker: 7,
+                incarnation: 2,
+                number: 40,
+            }),
+            mark: Some(38),
         }));
         round_trip(Frame::Call(Call {
             id: 4,
@@ -1605,6 +1637,9 @@ mod tests {
             credential: None,
             credential_ref: Some(2),
             caller_peer: None,
+            request: None,
+            root: None,
+            mark: None,
         }));
         round_trip(Frame::Reply(Reply {
             id: 3,

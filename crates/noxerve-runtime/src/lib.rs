@@ -64,11 +64,15 @@
 //! See [`worker`] and [`client`] for more.
 
 #![forbid(unsafe_code)]
+// The drivers own the clock and pace their loops; the decision modules
+// (`pedigree`) deny clocks and OS randomness again (clippy.toml).
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod blob;
 mod callables;
 pub mod client;
 pub mod credentials;
+mod effects;
 pub mod hold;
 pub mod host;
 mod incarnation;
@@ -78,6 +82,7 @@ pub mod manage;
 mod mesh;
 mod nodes;
 pub mod packages;
+mod pedigree;
 mod replicas;
 mod serve;
 mod settle;

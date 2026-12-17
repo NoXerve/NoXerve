@@ -38,7 +38,9 @@ use crate::credentials::Presenting;
 use crate::kernel::{Kernel, ServiceEntry, Source};
 use crate::manage as contract;
 use crate::mesh::{Answer, Link, Mesh};
+use crate::pedigree::Pedigree;
 use crate::wire::{DESCRIBE, DROP_SESSION, Failure, FailureKind};
+use noxerve_placement::draw::{self, Purpose};
 
 /// The most times one call is sent, each time to another worker: as for
 /// calls between the workers of a group (protocol.md, section 9.3).
@@ -113,7 +115,7 @@ impl Drop for SessionRef {
             rt.spawn(async move {
                 let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
                 let _ = link
-                    .call_any(DROP_SESSION, args, Vec::new(), None, deadline)
+                    .call_any(DROP_SESSION, args, Vec::new(), None, deadline, None)
                     .await;
             });
         }
@@ -145,11 +147,14 @@ async fn send(
     presenting: Option<&Presenting>,
     law: Law,
     deadline: Instant,
+    pedigree: &Pedigree,
 ) -> (Answer, Option<Arc<Link>>, usize) {
     let mut order: Vec<&String> = addrs.iter().collect();
-    // Spread callers over the workers: start at a random one.
+    // Spread callers over the workers: start at one drawn at the call's
+    // request id, so that every attempt of the call keeps its order.
     if !order.is_empty() {
-        let start = (crate::mesh::random_u64() % order.len() as u64) as usize;
+        let x = draw::draw(mesh.draw_key(), &pedigree.request, Purpose::RetryOrder, 0);
+        let start = draw::index(x, order.len());
         order.rotate_left(start);
     }
     let mut sent = 0;
@@ -183,7 +188,14 @@ async fn send(
         }
         .unwrap_or_default();
         let answer = link
-            .call_any(function, args.clone(), these, presenting, deadline)
+            .call_any(
+                function,
+                args.clone(),
+                these,
+                presenting,
+                deadline,
+                Some(pedigree),
+            )
             .await;
         sent += 1;
         match answer {
@@ -408,6 +420,7 @@ impl WorkerState {
             None => {
                 let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
                 let mesh = self.mesh.clone();
+                let (pedigree, _root, _) = self.begin(DESCRIBE, &[]);
                 let (answer, _, _) = send(
                     &mesh,
                     &entry.addrs,
@@ -417,6 +430,7 @@ impl WorkerState {
                     None,
                     Law::ReadOnly,
                     deadline,
+                    &pedigree,
                 )
                 .await;
                 let (value, _) = answer.map_err(WitError::from)?;
@@ -467,6 +481,7 @@ impl WorkerState {
         let mesh = self.mesh.clone();
         let mut handles = Some(handles);
         let presenting = self.on_behalf(Some(service));
+        let (pedigree, _root, _) = self.begin(function, &args);
         let (mut answer, mut link, sent) = send(
             &mesh,
             &entry.addrs,
@@ -476,6 +491,7 @@ impl WorkerState {
             presenting.as_ref(),
             law,
             deadline,
+            &pedigree,
         )
         .await;
         // No listed worker could be reached, and nothing was sent: the
@@ -492,6 +508,7 @@ impl WorkerState {
                 presenting.as_ref(),
                 law,
                 deadline,
+                &pedigree,
             )
             .await;
         }
@@ -598,6 +615,7 @@ impl WorkerState {
         let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
         let mesh = self.mesh.clone();
         let presenting = self.on_behalf(None);
+        let (pedigree, _root, _) = self.begin(function, &args);
         let (answer, _, _) = send(
             &mesh,
             &addrs,
@@ -607,6 +625,7 @@ impl WorkerState {
             presenting.as_ref(),
             law,
             deadline,
+            &pedigree,
         )
         .await;
         answer.map(|(v, _)| v).map_err(WitError::from)
@@ -778,8 +797,16 @@ impl dynamic::HostSession for WorkerState {
         // The session lives on that worker only: one send, whatever the law.
         let deadline = Instant::now() + crate::mesh::CALL_DEADLINE;
         let presenting = self.on_behalf(Some(&service));
+        let (pedigree, _root, _) = self.begin(&function, &all);
         let answer = link
-            .call_any(&function, all, handles, presenting.as_ref(), deadline)
+            .call_any(
+                &function,
+                all,
+                handles,
+                presenting.as_ref(),
+                deadline,
+                Some(&pedigree),
+            )
             .await;
         Ok(match answer {
             Ok((value, handles)) => self
@@ -1174,7 +1201,7 @@ mod tests {
         let at = || vec![Value::Text(format!("{SESSION}{number}"))];
         let deadline = || Instant::now() + crate::mesh::CALL_DEADLINE;
         assert!(
-            link.call_any(count, at(), vec![], None, deadline())
+            link.call_any(count, at(), vec![], None, deadline(), None)
                 .await
                 .is_ok()
         );
@@ -1182,7 +1209,7 @@ mod tests {
         let mut closed = false;
         for _ in 0..400 {
             if link
-                .call_any(count, at(), vec![], None, deadline())
+                .call_any(count, at(), vec![], None, deadline(), None)
                 .await
                 .is_err()
             {
@@ -1193,7 +1220,7 @@ mod tests {
         }
         assert!(closed, "the session stayed open");
         let again = link
-            .call_any(DROP_SESSION, at(), vec![], None, deadline())
+            .call_any(DROP_SESSION, at(), vec![], None, deadline(), None)
             .await;
         assert_eq!(again.unwrap_err().kind, FailureKind::NotFound);
     }

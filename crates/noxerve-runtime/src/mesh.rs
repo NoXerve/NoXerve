@@ -45,16 +45,20 @@ use noxerve_net::{
     Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId, PeerKey, QuicLink,
 };
 use noxerve_pkg::Law;
-use noxerve_placement::balance::{LoadConfig, Loads, Rng};
+use noxerve_placement::balance::{LoadConfig, Loads, call_pair};
+use noxerve_placement::draw::{self, DrawKey, NodeDraws, Purpose};
 use noxerve_placement::{GroupSalt, View, WorkerId};
 use noxerve_replication::Incarnation;
+use noxerve_replication::effect::RequestId;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
+use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::lend::Lending;
+use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
@@ -80,6 +84,10 @@ const DIAL_BACKOFF: Duration = Duration::from_millis(500);
 /// members' heartbeats, so a worker whose loop runs late or stalls delays
 /// its own probes and accuses nobody for it.
 pub(crate) const ROUND: Duration = Duration::from_secs(1);
+
+/// Membership rounds between two collections of the effect records a
+/// worker wrote.
+const SWEEP_ROUNDS: u64 = 10;
 
 /// The largest frame the mesh sends.
 const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
@@ -166,6 +174,16 @@ pub(crate) struct Mesh {
     digest: String,
     seed: Vec<u8>,
     salt: GroupSalt,
+    /// The key of every draw this worker takes: from the group's seed.
+    draw_key: DrawKey,
+    /// The draws of this worker's own anti-entropy rounds.
+    entropy: Mutex<NodeDraws>,
+    /// This start's roots and marks, and what it knows of other starts.
+    pub(crate) roots: Arc<Roots>,
+    /// The effect records this worker wrote.
+    pub(crate) effects: Effects,
+    /// Membership rounds run, for the rounds that come every few.
+    rounds: AtomicU64,
     credential: Vec<u8>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
@@ -195,13 +213,14 @@ pub(crate) struct Mesh {
     functions: OnceLock<Vec<String>>,
     /// The service's description, for [`DESCRIBE`] requests.
     description: OnceLock<Value>,
-    /// The law of each function, by every name a call may use.
-    laws: OnceLock<HashMap<String, Law>>,
+    /// The law of each function, and its effect key if it names one, by
+    /// every name a call may use.
+    laws: OnceLock<HashMap<String, (Law, Option<EffectKey>)>>,
     /// Functions that take or return a session, by every name a call may
     /// use: they run on the worker the client is connected to.
     pinned: OnceLock<HashSet<String>>,
     /// What this worker knows of the load of each worker, from the calls
-    /// it routes, and the draws of the power of two choices.
+    /// it routes.
     balance: Mutex<Balance>,
     quic: OnceLock<Arc<QuicLink>>,
     pub(crate) state: Replicas,
@@ -229,6 +248,9 @@ impl Mesh {
     pub(crate) fn new(config: MeshConfig) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         let me = worker_id(&config.key.peer_id());
         let (jobs, inbox) = mpsc::unbounded_channel();
+        let draw_key = DrawKey::derive(&config.seed);
+        let mut kinds = config.state;
+        kinds.insert(EFFECTS.to_string(), noxerve_pkg::StateKind::Register);
         let mesh = Arc::new(Mesh {
             me,
             incarnation: config.incarnation,
@@ -237,6 +259,11 @@ impl Mesh {
             digest: config.digest,
             salt: GroupSalt::derive(&config.seed),
             seed: config.seed,
+            entropy: Mutex::new(NodeDraws::new(draw_key.clone(), me, config.incarnation)),
+            draw_key,
+            roots: Roots::new(me, config.incarnation),
+            effects: Effects::default(),
+            rounds: AtomicU64::new(0),
             credential: config.credential,
             detail: Mutex::new(config.detail),
             announced: Mutex::new(config.announced),
@@ -265,10 +292,9 @@ impl Mesh {
             pinned: OnceLock::new(),
             balance: Mutex::new(Balance {
                 loads: Loads::new(config.loads),
-                rng: Rng::new(random_u64()),
             }),
             quic: OnceLock::new(),
-            state: Replicas::new(me, config.incarnation, config.state),
+            state: Replicas::new(me, config.incarnation, kinds),
             holds: config.holds,
             blobs: config.blobs,
             lending: config.lending,
@@ -342,11 +368,15 @@ impl Mesh {
     pub fn set_functions(
         &self,
         functions: Vec<String>,
-        laws: Vec<(String, Law)>,
+        laws: Vec<(String, Law, Option<EffectKey>)>,
         pinned: Vec<String>,
     ) {
         let _ = self.functions.set(functions);
-        let _ = self.laws.set(laws.into_iter().collect());
+        let _ = self.laws.set(
+            laws.into_iter()
+                .map(|(name, law, key)| (name, (law, key)))
+                .collect(),
+        );
         let _ = self.pinned.set(pinned.into_iter().collect());
     }
 
@@ -377,8 +407,41 @@ impl Mesh {
     pub(crate) fn law(&self, function: &str) -> Law {
         self.laws
             .get()
-            .and_then(|laws| laws.get(function).copied())
+            .and_then(|laws| laws.get(function).map(|(law, _)| *law))
             .unwrap_or(Law::Once)
+    }
+
+    /// The effect key of `function`, if its service declares one.
+    pub(crate) fn effect_key(&self, function: &str) -> Option<EffectKey> {
+        self.laws
+            .get()
+            .and_then(|laws| laws.get(function))
+            .and_then(|(_, key)| key.clone())
+    }
+
+    /// Whether a call of `function` may be sent more than once: by its
+    /// law (`read-only` or `idempotent`), or because it names an effect
+    /// key, so that the callee takes each key once.
+    pub(crate) fn may_repeat(&self, function: &str) -> bool {
+        self.law(function).may_repeat() || self.effect_key(function).is_some()
+    }
+
+    /// The pedigree of a call of `function` with `args` that this worker
+    /// makes: a child of the call it runs in this task, or else a new
+    /// root, which stays open while the guard lives.
+    pub(crate) fn begin(
+        &self,
+        parent: Option<Pedigree>,
+        function: &str,
+        args: &[Value],
+    ) -> (Pedigree, Option<RootGuard>) {
+        match parent.or_else(crate::pedigree::current) {
+            Some(p) => (self.roots.refresh(p.child(function, args)), None),
+            None => {
+                let (p, guard) = self.roots.open(None);
+                (p, Some(guard))
+            }
+        }
     }
 
     fn now(&self) -> Duration {
@@ -552,7 +615,7 @@ impl Mesh {
             addr,
             self.meta(),
             MembershipConfig::default(),
-            random_u64(),
+            NodeDraws::new(self.draw_key.clone(), self.me, self.incarnation),
         );
         let out = membership.join(join);
         *self.view.write().expect("view lock") = membership.view();
@@ -643,6 +706,10 @@ impl Mesh {
         };
         self.handle_output(out, None);
         self.refresh_via();
+        // Every few rounds, collect the effect records this worker wrote.
+        if self.rounds.fetch_add(1, Ordering::Relaxed) % SWEEP_ROUNDS == SWEEP_ROUNDS - 1 {
+            effects::sweep(self);
+        }
     }
 
     /// Leaves the group, tells a few members, stops listening and closes
@@ -720,6 +787,7 @@ impl Mesh {
             sent: Mutex::default(),
             closed: AtomicBool::new(false),
             counts: self.jobs.clone(),
+            held: KeptRoots::new(self.roots.clone()),
         });
         self.links
             .lock()
@@ -771,6 +839,7 @@ impl Mesh {
             }
         }
         link.shut();
+        link.held.close();
         self.relay_closed(link.id);
         for lending in self.lending.values() {
             lending.closed(self, link.id);
@@ -1061,6 +1130,7 @@ impl Mesh {
                     for hold in self.holds.values() {
                         hold.lifetime(link.worker, incarnation);
                     }
+                    self.roots.lifetime(link.worker, incarnation);
                 }
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
@@ -1148,6 +1218,7 @@ impl Mesh {
                     .take()
                     .and_then(|p| <[u8; 32]>::try_from(p).ok())
                     .map(PeerId);
+                let (pedigree, root) = self.pedigree_of(link, &call);
                 let mesh = self.clone();
                 let link = link.clone();
                 tokio::spawn(async move {
@@ -1163,8 +1234,10 @@ impl Mesh {
                             call.any,
                             presented,
                             deadline,
+                            pedigree,
                         )
                         .await;
+                    drop(root);
                     link.reply(call.id, answer);
                 });
             }
@@ -1290,6 +1363,40 @@ impl Mesh {
     }
 
     /// Refuses the peer on `link`: tells it why, then closes the link.
+    /// The pedigree of a call that arrived on `link`. A call from another
+    /// member of the group carries its own, and the mark in it is taken
+    /// in; a call from anyone else is a new root of this worker, which its
+    /// connection keeps open a while after the call ends, and keeps the
+    /// request id it came with.
+    fn pedigree_of(&self, link: &Arc<Link>, call: &Call) -> (Pedigree, Option<RootGuard>) {
+        let request: Option<RequestId> = call
+            .request
+            .as_deref()
+            .and_then(|r| <[u8; 16]>::try_from(r).ok());
+        if link.is_member()
+            && let (Some(request), Some(root), Some(mark)) = (request, call.root, call.mark)
+        {
+            let p = Pedigree {
+                request,
+                root: noxerve_replication::effect::Root {
+                    worker: root.worker,
+                    incarnation: root.incarnation,
+                    number: root.number,
+                },
+                mark,
+            };
+            self.roots.learn(&p);
+            return (self.roots.refresh(p), None);
+        }
+        let (p, guard) = self.roots.open(request);
+        let guard = if link.is_member() {
+            guard
+        } else {
+            guard.hold_in(link.held.clone())
+        };
+        (p, Some(guard))
+    }
+
     fn refuse(&self, link: &Arc<Link>, id: u64, reason: RefusedReason, message: String) {
         let _ = link.post(&Frame::Refused(Refused {
             id,
@@ -1395,6 +1502,7 @@ impl Mesh {
         any: bool,
         presented: CallCredential,
         deadline: Instant,
+        pedigree: Pedigree,
     ) -> Answer {
         if function == FUNCTIONS {
             let names = self.functions.get().cloned().unwrap_or_default();
@@ -1421,6 +1529,7 @@ impl Mesh {
             sessions: (!link.is_member()).then_some(link.id),
             local: link.local.filter(|_| !link.is_member()),
             caller: None,
+            pedigree: Some(pedigree),
         };
         if function != DROP_SESSION {
             // Who called, and whether the function may run for it: checked
@@ -1496,8 +1605,16 @@ impl Mesh {
         from: Origin,
     ) -> Answer {
         let order = self.key_order(&key, true);
-        let repeat = self.law(&function).may_repeat();
+        let repeat = self.may_repeat(&function);
         let tries = if repeat { order.len().min(3) } else { 1 };
+        let (pedigree, _root) = match from.pedigree {
+            Some(p) => (p, None),
+            None => self.begin(None, &function, &args),
+        };
+        let from = Origin {
+            pedigree: Some(pedigree),
+            ..from
+        };
         let mut last = Failure::new(FailureKind::Unavailable, "no worker in the view");
         let mut handles = Some(handles);
         for (i, &target) in order.iter().take(tries).enumerate() {
@@ -1538,13 +1655,21 @@ impl Mesh {
         from: Origin,
         here: bool,
     ) -> Answer {
-        let repeat = self.law(&function).may_repeat();
+        let repeat = self.may_repeat(&function);
         let tries = if repeat { 3 } else { 1 };
         let mut tried: Vec<WorkerId> = Vec::new();
         let mut last = Failure::new(FailureKind::Unavailable, "no other worker in the view");
         let mut handles = Some(handles);
+        let (pedigree, _root) = match from.pedigree {
+            Some(p) => (p, None),
+            None => self.begin(None, &function, &args),
+        };
+        let from = Origin {
+            pedigree: Some(pedigree),
+            ..from
+        };
         for i in 0..tries {
-            let Some(target) = self.choose_any(here, &tried) else {
+            let Some(target) = self.choose_any(here, &tried, &pedigree.request, i) else {
                 return Err(last);
             };
             tried.push(target);
@@ -1588,10 +1713,19 @@ impl Mesh {
         crate::nodes::by_health(self, order)
     }
 
-    /// Where a call without a key goes: the power of two choices over the
-    /// view's workers not in `tried`, with this worker as a third
-    /// candidate when `here` is true; this worker is left out otherwise.
-    pub(crate) fn choose_any(&self, here: bool, tried: &[WorkerId]) -> Option<WorkerId> {
+    /// Where attempt `attempt` of the call `request` goes, without a key:
+    /// the power of two choices over the view's workers not in `tried`,
+    /// with this worker as a third candidate when `here` is true; this
+    /// worker is left out otherwise. The two are drawn at the call's
+    /// request id and the attempt (protocol.md, section 6.10), so an
+    /// attempt draws the same whatever other calls drew before it.
+    pub(crate) fn choose_any(
+        &self,
+        here: bool,
+        tried: &[WorkerId],
+        request: &RequestId,
+        attempt: u32,
+    ) -> Option<WorkerId> {
         let members: Vec<WorkerId> = self
             .view()
             .members()
@@ -1602,9 +1736,14 @@ impl Mesh {
         let local = (here && !tried.contains(&self.me)).then_some(self.me);
         let (members, local) = crate::nodes::healthiest(self, members, local);
         let now = self.now();
-        let mut guard = self.balance.lock().expect("balance lock");
-        let Balance { loads, rng } = &mut *guard;
-        loads.choose(&members, local, now, rng)
+        let pair = call_pair(&self.draw_key, request, attempt);
+        let guard = self.balance.lock().expect("balance lock");
+        guard.loads.choose(&members, local, now, pair)
+    }
+
+    /// The key of this worker's draws.
+    pub(crate) fn draw_key(&self) -> &DrawKey {
+        &self.draw_key
     }
 
     /// One attempt of a routed call on `target`, this worker or another,
@@ -1639,6 +1778,7 @@ impl Mesh {
                 presenting.as_ref(),
                 deadline,
                 repeat,
+                from.pedigree.as_ref(),
             )
             .await
         };
@@ -1652,9 +1792,11 @@ impl Mesh {
         answer
     }
 
-    /// Hands a call to this worker.
+    /// Hands a call to this worker. A call of a function that names an
+    /// effect key runs through the key's records: at most once for the
+    /// key, whichever worker of the group it reaches.
     pub(crate) async fn call_local(
-        &self,
+        self: &Arc<Self>,
         function: String,
         args: Vec<Value>,
         handles: Vec<Handle>,
@@ -1662,6 +1804,37 @@ impl Mesh {
         deadline: Instant,
     ) -> Answer {
         let _running = self.in_flight.enter();
+        let (pedigree, _root) = match from.pedigree {
+            Some(p) => (p, None),
+            None => self.begin(None, &function, &args),
+        };
+        let from = Origin {
+            pedigree: Some(pedigree),
+            ..from
+        };
+        let Some(key) = self.effect_key(&function) else {
+            return self.send_job(function, args, handles, from, deadline).await;
+        };
+        let Some(value) = args.get(key.param).cloned() else {
+            return Err(Failure::new(
+                FailureKind::Invalid,
+                format!("expected at least {} argument(s)", key.param + 1),
+            ));
+        };
+        let all = args.clone();
+        let body = self.send_job(function, args, handles, from, deadline);
+        effects::run(self, &key.function, &value, &all, pedigree, deadline, body).await
+    }
+
+    /// Gives a call to this worker's functions, and waits for its answer.
+    async fn send_job(
+        &self,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        from: Origin,
+        deadline: Instant,
+    ) -> Answer {
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Call {
@@ -1671,6 +1844,7 @@ impl Mesh {
                 sessions: from.sessions,
                 local: from.local,
                 caller: from.caller,
+                pedigree: from.pedigree,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
@@ -1699,7 +1873,8 @@ impl Mesh {
     }
 
     /// `peer.call`: calls `function` on worker `target` of this service,
-    /// on behalf of `caller` if the call is made for one.
+    /// on behalf of `caller` if the call is made for one, as the call
+    /// `pedigree` names.
     pub(crate) async fn peer_call(
         self: &Arc<Self>,
         target: WorkerId,
@@ -1707,6 +1882,7 @@ impl Mesh {
         args: Vec<Value>,
         handles: Vec<Handle>,
         caller: Option<&Caller>,
+        pedigree: Pedigree,
     ) -> Answer {
         if !self.view().contains(target) {
             return Err(Failure::new(
@@ -1721,7 +1897,7 @@ impl Mesh {
             .loads
             .begin(target);
         let started = Instant::now();
-        let repeat = self.law(function).may_repeat();
+        let repeat = self.may_repeat(function);
         let presenting = caller.map(Caller::presenting);
         let answer = self
             .call_member(
@@ -1732,6 +1908,7 @@ impl Mesh {
                 presenting.as_ref(),
                 deadline,
                 repeat,
+                Some(&pedigree),
             )
             .await;
         let ok = !matches!(&answer, Err(f) if f.is_retryable());
@@ -1745,13 +1922,15 @@ impl Mesh {
     }
 
     /// Calls `function` on every other worker in the view, all at once, on
-    /// behalf of `caller` if the call is made for one.
+    /// behalf of `caller` if the call is made for one. Every copy carries
+    /// the call's `pedigree`.
     pub(crate) async fn broadcast(
         self: &Arc<Self>,
         function: &str,
         args: Vec<Value>,
         handles: Vec<Handle>,
         caller: Option<Arc<Caller>>,
+        pedigree: Pedigree,
     ) -> Vec<(WorkerId, Answer)> {
         let others: Vec<WorkerId> = self
             .view()
@@ -1769,7 +1948,7 @@ impl Mesh {
             let caller = caller.clone();
             calls.spawn(async move {
                 let answer = mesh
-                    .peer_call(w, &function, args, handles, caller.as_deref())
+                    .peer_call(w, &function, args, handles, caller.as_deref(), pedigree)
                     .await;
                 (i, answer)
             });
@@ -1932,7 +2111,14 @@ impl Mesh {
         if others.is_empty() {
             return;
         }
-        let peer = others[(random_u64() % others.len() as u64) as usize];
+        // A draw of this worker's own anti-entropy rounds, one per round.
+        let x = {
+            let mut draws = self.entropy.lock().expect("entropy lock");
+            let round = draws.round() + 1;
+            draws.set_round(round);
+            draws.seed(Purpose::AntiEntropy)
+        };
+        let peer = others[draw::index(x, others.len())];
         for frame in self.state.digests() {
             self.send_state(peer, frame);
         }
@@ -1959,10 +2145,9 @@ impl Mesh {
     }
 }
 
-/// What a worker knows of load, and its source of random draws.
+/// What a worker knows of load.
 struct Balance {
     loads: Loads,
-    rng: Rng,
 }
 
 /// The handles for one attempt of a call: copies when more attempts may
@@ -1989,6 +2174,8 @@ pub(crate) struct Origin {
     pub local: Option<LocalPeer>,
     /// Who made the call, as its credential says.
     pub caller: Option<Arc<Caller>>,
+    /// Its request id, root and mark.
+    pub pedigree: Option<Pedigree>,
 }
 
 /// The credential a call frame presented, and the caller another worker
@@ -2004,14 +2191,6 @@ async fn wait(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Answer {
         Ok(Err(_)) => Err(Failure::new(FailureKind::Unavailable, "the worker stopped")),
         Err(_) => Err(Failure::new(FailureKind::Timeout, "the deadline passed")),
     }
-}
-
-/// A random number from the operating system's hash seeds.
-pub(crate) fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(Instant::now().elapsed().as_nanos());
-    h.finish()
 }
 
 /// One connection, to a worker or a client, with its callable tables.
@@ -2049,6 +2228,8 @@ pub(crate) struct Link {
     sent: Mutex<Sent>,
     closed: AtomicBool,
     counts: Counts,
+    /// The roots of a client's calls that this connection keeps open.
+    held: Arc<KeptRoots>,
 }
 
 impl std::fmt::Debug for Link {
@@ -2275,6 +2456,24 @@ impl Link {
         posted
     }
 
+    /// The request id, root and mark fields of a call frame for
+    /// `pedigree`: the root and mark only to another member of the group.
+    fn pedigree_fields(
+        &self,
+        pedigree: Option<&Pedigree>,
+    ) -> (Option<Vec<u8>>, Option<wire::Root>, Option<u64>) {
+        let Some(p) = pedigree else {
+            return (None, None, None);
+        };
+        let member = self.is_member();
+        let root = member.then_some(wire::Root {
+            worker: p.root.worker,
+            incarnation: p.root.incarnation,
+            number: p.root.number,
+        });
+        (Some(p.request.to_vec()), root, member.then_some(p.mark))
+    }
+
     /// Calls `function` on the peer. `idempotent` is only the frame's hint
     /// (protocol section 9.3): the peer decides by the function's law.
     #[allow(clippy::too_many_arguments)]
@@ -2287,9 +2486,11 @@ impl Link {
         presenting: Option<&Presenting>,
         deadline: Instant,
         idempotent: bool,
+        pedigree: Option<&Pedigree>,
     ) -> Answer {
         let callables = self.export_all(handles);
         let deadline_ms = remaining_ms(deadline);
+        let (request, root, mark) = self.pedigree_fields(pedigree);
         self.request(
             |id| {
                 Frame::Call(Call {
@@ -2304,6 +2505,9 @@ impl Link {
                     credential: None,
                     credential_ref: None,
                     caller_peer: None,
+                    request,
+                    root,
+                    mark,
                 })
             },
             presenting,
@@ -2323,9 +2527,11 @@ impl Link {
         handles: Vec<Handle>,
         presenting: Option<&Presenting>,
         deadline: Instant,
+        pedigree: Option<&Pedigree>,
     ) -> Answer {
         let callables = self.export_all(handles);
         let deadline_ms = remaining_ms(deadline);
+        let (request, root, mark) = self.pedigree_fields(pedigree);
         self.request(
             |id| {
                 Frame::Call(Call {
@@ -2340,6 +2546,9 @@ impl Link {
                     credential: None,
                     credential_ref: None,
                     caller_peer: None,
+                    request,
+                    root,
+                    mark,
                 })
             },
             presenting,
