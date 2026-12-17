@@ -620,11 +620,12 @@ impl Hold {
 
     /// Stops contending, and if this worker has the hold, stops acting
     /// under it and releases it, so that another contender can be granted
-    /// it at once. Returns once a majority of the voters took the release;
-    /// [`HoldError::NoMajority`] if none did within the round, in which
-    /// case this worker releases it again whenever a contender reports a
-    /// voter that still names it; [`HoldError::NotHeld`] if this worker
-    /// did not hold it; [`HoldError::Assigned`] for an assigned hold.
+    /// it at once. Returns once a majority of the voters took the release,
+    /// however long that takes: the release is asked again of the voters
+    /// that have not taken it. Fails with [`HoldError::NotHeld`] if this
+    /// worker did not hold it, [`HoldError::NoMajority`] if it was handed
+    /// the hold again before the release completed, and
+    /// [`HoldError::Assigned`] for an assigned hold.
     pub async fn release(&self) -> Result<(), HoldError> {
         self.give_up(None).await
     }
@@ -851,6 +852,8 @@ impl Drop for Busy<'_> {
             && self.rt.options.assign == Assign::Contend
         {
             st.contend = false;
+            // Between rounds, it releases an epoch it kept for a handover.
+            self.rt.wake.notify_one();
         }
         if st.trying == 0 {
             st.keep = false;
@@ -1114,7 +1117,9 @@ impl HoldRt {
     }
 
     /// Hands the hold on before the worker leaves: an assigned hold to the
-    /// next candidate, any other released. Returns once the round ends.
+    /// next candidate, any other released. Returns once a handover round
+    /// ends; a release is not waited for, as the worker's departure ends
+    /// its lifetime at every voter, and with it the voter's grant.
     pub(crate) async fn hand_off(&self, mesh: &Arc<Mesh>) {
         {
             let mut st = self.lock();
@@ -1139,7 +1144,7 @@ impl HoldRt {
             changed.as_mut().enable();
             {
                 let st = self.lock();
-                if st.stopped || st.candidate.as_ref().is_none_or(|c| !c.is_releasing()) {
+                if st.stopped || st.candidate.as_ref().is_none_or(|c| !c.is_handing_over()) {
                     return;
                 }
             }
@@ -1195,7 +1200,14 @@ impl HoldRt {
                     let out = c.tick();
                     self.run(mesh, &mut st, out);
                 }
-                _ => self.after(&mut st),
+                // A member that no longer contends releases the epoch it
+                // kept after a failed attempt.
+                Some(c) => {
+                    let out = c.release_kept();
+                    self.run(mesh, &mut st, out);
+                    self.after(&mut st);
+                }
+                None => self.after(&mut st),
             }
             self.probe(mesh, &mut st);
         }
@@ -1211,6 +1223,12 @@ impl HoldRt {
         }
         self.refresh(mesh, &mut st);
         self.kick(mesh, &mut st);
+        if !st.contend
+            && let Some(c) = st.candidate.as_mut()
+        {
+            let out = c.release_kept();
+            self.run(mesh, &mut st, out);
+        }
         self.after(&mut st);
     }
 
@@ -1325,6 +1343,8 @@ impl HoldRt {
     /// events.
     fn run(&self, mesh: &Arc<Mesh>, st: &mut RtState, out: Vec<Output>) {
         let mut queue: VecDeque<Output> = out.into();
+        // Ranks in this worker's view, for the backs it sends.
+        let mut order: Option<Vec<WorkerId>> = None;
         while let Some(o) = queue.pop_front() {
             match o {
                 Output::Request(to, request) => {
@@ -1345,8 +1365,27 @@ impl HoldRt {
                 // A worker that no longer contends does not claim the
                 // hold from a holder that ranks later, though an attempt
                 // of its own may still be under way.
-                Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {}
+                Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {
+                    if let Some(c) = st.candidate.as_mut() {
+                        queue.extend(c.release_kept());
+                    }
+                }
                 Output::Peer(to, message) => {
+                    // A holder that ranks before this worker does not hand
+                    // it the hold: the epoch its attempt asked for is
+                    // released at once, not kept for a handover. The back
+                    // still goes, for a worker that no longer holds.
+                    if matches!(message, PeerMessage::Back { .. }) {
+                        let order = order.get_or_insert_with(|| {
+                            succession(mesh.salt(), &self.scoped(mesh), self.name.as_bytes())
+                        });
+                        let place = |w| order.iter().position(|&o| o == w);
+                        if place(to).is_some_and(|h| place(self.me).is_none_or(|me| h < me))
+                            && let Some(c) = st.candidate.as_mut()
+                        {
+                            queue.extend(c.release_kept());
+                        }
+                    }
                     if to == self.me {
                         if let Some(c) = st.candidate.as_mut() {
                             queue.extend(c.handle_peer(self.me, message));
@@ -1749,9 +1788,11 @@ impl HoldRt {
                 let lent_away = st.lent
                     && matches!(message, PeerMessage::Back { .. })
                     && Self::holding(&st).is_some();
+                let contend = st.contend;
                 if let Some(c) = st.candidate.as_mut()
                     && !lent_away
                 {
+                    c.set_contending(contend);
                     let out = c.handle_peer(from, message);
                     self.run(mesh, &mut st, out);
                 }

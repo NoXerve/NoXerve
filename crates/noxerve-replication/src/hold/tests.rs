@@ -766,6 +766,183 @@ fn a_handover_without_a_quorum_becomes_a_release_and_the_successor_asks() {
 }
 
 #[test]
+fn a_contender_keeps_its_epoch_for_the_handover_it_asks_for() {
+    // 10 holds epoch 1; 30, ranked first, came back.
+    let mut w = World::new(&[(10, 1)]);
+    w.rounds(5);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    w.cands.insert(30, HoldCandidate::new(30, 1, config(), 0));
+    // Two voters answered its pre-vote before they heard 10 was back, and
+    // it asks for epoch 2: the one 10 would hand over.
+    let out = w.cands.get_mut(&30).unwrap().tick();
+    let mut grants = Vec::new();
+    for o in out {
+        if let Output::Request(v, HoldRequest::PreVote { round, .. }) = o
+            && v != 3
+        {
+            let reply = HoldReply::PreVote {
+                round,
+                refusal: None,
+                highest: token(1),
+            };
+            grants.extend(w.cands.get_mut(&30).unwrap().handle(v, sign(v, 30, reply)));
+        }
+    }
+    assert!(
+        grants
+            .iter()
+            .any(|o| matches!(o, Output::Request(_, HoldRequest::Grant { token: t, .. }) if *t == token(2))),
+        "{grants:?}"
+    );
+    // The voters refuse the grant, held by 10; 30 tells 10 it is back, and
+    // 10 hands it the next epoch, which 30 does not release under it.
+    w.take_events();
+    w.run(30, grants);
+    for _ in 0..config().attempt {
+        w.tick(30);
+        w.tick(10);
+    }
+    assert_eq!(w.holders(), vec![(30, token(2))]);
+    assert!(
+        !w.stopped().iter().any(|(id, _)| *id == 30),
+        "30 keeps the hold"
+    );
+}
+
+#[test]
+fn a_contender_that_gives_up_releases_the_epoch_it_kept() {
+    // 10, ranked first, holds epoch 1, and will not hand it to 30.
+    let mut w = World::new(&[(10, 0)]);
+    w.rounds(5);
+    w.cands.insert(30, HoldCandidate::new(30, 1, config(), 5));
+    let out = loop {
+        let out = w.cands.get_mut(&30).unwrap().tick();
+        if !out.is_empty() {
+            break out;
+        }
+    };
+    let mut grants = Vec::new();
+    for o in out {
+        if let Output::Request(v, HoldRequest::PreVote { round, .. }) = o
+            && v != 3
+        {
+            let reply = HoldReply::PreVote {
+                round,
+                refusal: None,
+                highest: token(1),
+            };
+            grants.extend(w.cands.get_mut(&30).unwrap().handle(v, sign(v, 30, reply)));
+        }
+    }
+    w.run(30, grants);
+    assert_eq!(w.holders(), vec![(10, token(1))]);
+    assert!(w.cands[&30].is_idle());
+    // No longer wanting the hold, it releases the epoch it asked for.
+    let out = w.cands.get_mut(&30).unwrap().abandon();
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Request(_, HoldRequest::Release { token: t, successor: None, .. }) if *t == token(2)
+        )),
+        "{out:?}"
+    );
+    w.run(30, out);
+    assert!(w.cands[&30].is_idle());
+    assert!(w.cands.get_mut(&30).unwrap().abandon().is_empty());
+}
+
+#[test]
+fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
+    let mut w = World::new(&[(10, 1)]);
+    w.rounds(5);
+    let (_, old) = w.holders()[0];
+    // 10 hands the hold to 30, whose take-over is late.
+    w.take_events();
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    let certificate = w
+        .take_events()
+        .into_iter()
+        .find_map(|(_, e)| match e {
+            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
+            _ => None,
+        })
+        .expect("handed over");
+    let next = next_token(old);
+    // A contender refused for 30 tells it so first. 30 wants the hold: it
+    // asks for it, rather than releasing what the voters keep for it.
+    let mut c = HoldCandidate::new(30, 1, config(), 0);
+    let out = c.handle_peer(
+        20,
+        PeerMessage::Back {
+            rank: 2,
+            version: 0,
+            incarnation: 1,
+            token: next,
+        },
+    );
+    assert!(c.is_attempting());
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Request(_, HoldRequest::Release { .. })))
+    );
+    // The take-over then arrives, and 30 holds the handed epoch.
+    c.handle_peer(
+        10,
+        PeerMessage::TakeOver {
+            token: next,
+            certificate: Some(certificate),
+            version: 0,
+        },
+    );
+    assert_eq!(c.holding(), Some(next));
+}
+
+#[test]
+fn a_candidate_releasing_an_older_epoch_takes_a_newer_handover() {
+    let mut w = World::new(&[(10, 1)]);
+    w.rounds(5);
+    let (_, old) = w.holders()[0];
+    w.take_events();
+    let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(30));
+    w.run(10, out);
+    let certificate = w
+        .take_events()
+        .into_iter()
+        .find_map(|(_, e)| match e {
+            HoldEvent::HandedOver { certificate, .. } => Some(certificate),
+            _ => None,
+        })
+        .expect("handed over");
+    let next = next_token(old);
+    // 30, not wanting the hold when a contender named it, releases the
+    // epoch it knew of, which is older than the handed one; then it wants
+    // the hold, and the take-over arrives.
+    let mut c = HoldCandidate::new(30, 1, config(), 0);
+    c.set_contending(false);
+    c.handle_peer(
+        20,
+        PeerMessage::Back {
+            rank: 2,
+            version: 0,
+            incarnation: 1,
+            token: old,
+        },
+    );
+    assert!(c.is_releasing());
+    c.set_contending(true);
+    c.handle_peer(
+        10,
+        PeerMessage::TakeOver {
+            token: next,
+            certificate: Some(certificate),
+            version: 0,
+        },
+    );
+    assert_eq!(c.holding(), Some(next));
+}
+
+#[test]
 fn a_successor_away_from_its_handover_clears_it_on_back() {
     // The take-over sent to 30 is lost, and 30, ranked far back, does not
     // ask: voters keep the next epoch for it.
@@ -1190,7 +1367,7 @@ fn an_abandoned_attempt_leaves_no_grant_behind() {
 #[test]
 fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
     // 20's grant round reached voters 2 and 3 but no reply came back; it
-    // gave the round up, and its releases were lost too.
+    // gave the round up, and its first releases were lost too.
     let mut w = World::new(&[(10, 0)]);
     let mut c20 = HoldCandidate::new(20, 1, config(), 1);
     let out = c20.handle_peer(
@@ -1213,12 +1390,12 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
             }
         }
     }
-    while c20.is_attempting() || c20.is_releasing() {
+    while c20.is_attempting() {
         c20.tick();
     }
     w.cands.insert(20, c20);
     // 10 asks, is held up by 20 at two voters, and tells 20 it is back;
-    // 20 releases, and 10 holds.
+    // 20's release, asked again, reaches them, and 10 holds.
     w.rounds(20);
     assert_eq!(w.holders().len(), 1);
     assert_eq!(w.holders()[0].0, 10);
@@ -1727,9 +1904,10 @@ fn a_former_holder_never_releases_its_successors_epoch() {
     let next = next_token(old);
     assert_eq!(w.holders(), vec![(30, next)]);
     w.down.clear();
-    // A contender tells the former holder it is back, naming the
-    // successor's epoch: the former holder releases its own epoch, not
-    // the successor's.
+    // A contender tells the former holder, which no longer wants the hold,
+    // that it is back, naming the successor's epoch: the former holder
+    // releases its own epoch, not the successor's.
+    w.cands.get_mut(&10).unwrap().set_contending(false);
     let out = w.cands.get_mut(&10).unwrap().handle_peer(
         20,
         PeerMessage::Back {

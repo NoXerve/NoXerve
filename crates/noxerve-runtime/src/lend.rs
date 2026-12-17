@@ -343,9 +343,8 @@ impl Lending {
             Ok(()) => Ok(LocalHoldAnswer::Done),
             // Lost already; the client is no longer the holder.
             Err(HoldError::NotHeld) => Ok(LocalHoldAnswer::NotHeld),
-            // It stopped acting either way; a release that no majority
-            // took is repeated whenever a contender reports a voter that
-            // still names this worker.
+            // It stopped acting either way, and the release goes on until
+            // a majority took it.
             Err(_) if to.is_none() => Ok(LocalHoldAnswer::Done),
             Err(e) => Err(Failure::new(FailureKind::Unavailable, e.to_string())),
         }

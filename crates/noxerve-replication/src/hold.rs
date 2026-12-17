@@ -1004,6 +1004,9 @@ pub struct HoldCandidate {
     /// A voter may keep a token for this member, up to this one, that it
     /// does not hold: once idle, it releases it.
     stray: Option<Stamp>,
+    /// The member wants the hold: a voter that names it asks it to
+    /// claim the hold, not to release it.
+    contends: bool,
     /// The newest token it released or gave up: a handover of this token
     /// or an older one, arriving late, is not taken.
     let_go: Option<Stamp>,
@@ -1034,6 +1037,7 @@ impl HoldCandidate {
             highest: Stamp::default(),
             last: None,
             stray: None,
+            contends: true,
             let_go: None,
             handed: None,
             keys: BTreeMap::new(),
@@ -1103,6 +1107,7 @@ impl HoldCandidate {
         self.highest = self.highest.max(earlier.highest);
         self.last = self.last.max(earlier.last);
         self.stray = self.stray.max(earlier.stray);
+        self.contends = earlier.contends;
         self.let_go = self.let_go.max(earlier.let_go);
         self.handed = self.handed.max(earlier.handed);
         self.version = self.version.max(earlier.version);
@@ -1110,6 +1115,13 @@ impl HoldCandidate {
             self.keys.entry(w).or_insert(k);
         }
         self.evicted.extend(earlier.evicted.iter().copied());
+    }
+
+    /// Says whether the member wants the hold. One that does not releases
+    /// what a voter keeps for it when a contender says so; one that does
+    /// asks for the hold instead.
+    pub fn set_contending(&mut self, contends: bool) {
+        self.contends = contends;
     }
 
     /// The token under which this member may act, if it has the hold.
@@ -1143,6 +1155,18 @@ impl HoldCandidate {
     /// Whether a release or handover is under way.
     pub fn is_releasing(&self) -> bool {
         matches!(self.state, State::Releasing { .. })
+    }
+
+    /// Whether a handover is under way: a round that ends, voted or not,
+    /// unlike a release, which runs until a quorum took it.
+    pub fn is_handing_over(&self) -> bool {
+        matches!(
+            self.state,
+            State::Releasing {
+                successor: Some(_),
+                ..
+            }
+        )
     }
 
     /// Whether a confirm round is under way.
@@ -1329,10 +1353,22 @@ impl HoldCandidate {
             incarnation: self.incarnation,
             token: self.last_token(self.highest),
         };
+        let mut backed = false;
         for &h in round.held_by.iter().filter(|&&h| h != self.id) {
             out.push(Output::Peer(h, back.clone()));
+            backed = true;
         }
         match (token, self.stray) {
+            // A holder that takes the back hands over the epoch after its
+            // own, which is the one asked for here as a rule: released now,
+            // it would void the handover at every voter it reaches. It is
+            // kept instead, and released when an attempt fails again or the
+            // member no longer wants the hold; a take-over of it, or of a
+            // newer epoch, makes it this member's own. One kept before is
+            // released now, with this one.
+            (Some(token), None) if backed => {
+                self.stray = Some(self.release_token(token));
+            }
             (Some(token), _) => {
                 let last = self.release_token(token);
                 out.extend(self.start_release(last, None, then));
@@ -1386,11 +1422,22 @@ impl HoldCandidate {
                 }
                 self.resend_due(resend)
             }
-            State::Releasing { round, .. } => {
+            // A handover not voted within the round becomes a release. A
+            // release has no deadline: it is resent to the voters that
+            // have not taken it until a quorum has.
+            State::Releasing {
+                round,
+                successor: Some(_),
+                ..
+            } => {
                 round.age += 1;
                 if round.age >= attempt {
                     return self.release_failed();
                 }
+                self.resend_due(resend)
+            }
+            State::Releasing { round, .. } => {
+                round.age += 1;
                 self.resend_due(resend)
             }
             State::Holding {
@@ -1563,11 +1610,17 @@ impl HoldCandidate {
                     ..
                 },
             ) => t == token && *h == me,
+            // A voter that refuses a release as superseded keeps no grant
+            // of the epoch for this member: it has taken the release too.
             (
                 State::Releasing {
                     successor: None, ..
                 },
-                HoldReply::Released { .. },
+                HoldReply::Released { .. }
+                | HoldReply::Refused {
+                    refusal: Refusal::Superseded,
+                    ..
+                },
             ) => true,
             (
                 State::Releasing {
@@ -1583,10 +1636,25 @@ impl HoldCandidate {
             ) => *t == next_token(*token) && h == s,
             _ => false,
         };
+        // A voter that lost its state may yet recover one that keeps a
+        // grant for this member: a release asks it again.
+        let unanswered = matches!(
+            (&self.state, &reply),
+            (
+                State::Releasing {
+                    successor: None,
+                    ..
+                },
+                HoldReply::Refused {
+                    refusal: Refusal::Recovering,
+                    ..
+                },
+            )
+        );
         let Some(round) = self.round_mut() else {
             return Vec::new();
         };
-        if round.id != reply.round() || round.answered(from) {
+        if round.id != reply.round() || round.answered(from) || unanswered {
             return Vec::new();
         }
         if let HoldReply::PreVote {
@@ -1779,8 +1847,16 @@ impl HoldCandidate {
                             incarnation,
                         }),
                     State::Holding { .. } => Vec::new(),
-                    // A voter still names this member as holder, of a token
-                    // it no longer holds: release up to the newest token the
+                    // A voter names this member as holder while it does not
+                    // hold, as when a take-over to it is late or lost. If it
+                    // wants the hold it asks at once: those voters grant it,
+                    // a late take-over finds it attempting and is taken, and
+                    // an attempt it loses releases what the voters keep.
+                    State::Idle { .. } if self.contends => {
+                        self.stray = self.stray.max(Some(mine));
+                        self.start_attempt()
+                    }
+                    // Otherwise it releases up to the newest token the
                     // sender knows, which that voter takes over whatever
                     // older token it keeps for this member; now if idle,
                     // else once idle.
@@ -1818,6 +1894,15 @@ impl HoldCandidate {
                         && match &self.state {
                             State::Idle { .. } | State::PreVote { .. } => true,
                             State::Grant { token: t, .. } => *t == token,
+                            // It releases an older epoch of its own: the
+                            // voters that took that release keep only the
+                            // older epoch, and take the newer one's confirm
+                            // as its grant.
+                            State::Releasing {
+                                token: t,
+                                successor: None,
+                                ..
+                            } => *t < token,
                             _ => false,
                         };
                     if takes {
@@ -1920,11 +2005,26 @@ impl HoldCandidate {
         self.give_up(Some(successor))
     }
 
+    /// Releases the token an idle member kept after an attempt that ended
+    /// in a `back`, for a member that knows the holder will not hand it
+    /// the hold: one that ranks before it. Does nothing unless idle with
+    /// such a token.
+    pub fn release_kept(&mut self) -> Vec<Output> {
+        match (&self.state, self.stray) {
+            (&State::Idle { wait }, Some(stray)) => self.start_release(stray, None, wait),
+            _ => Vec::new(),
+        }
+    }
+
     /// Gives up an attempt under way, for a member that no longer wants
     /// the hold: after a grant was asked for, it releases the token, so
     /// that no voter keeps a grant of it and a late grant finds it used.
+    /// An idle member releases the token it kept after a failed attempt.
     /// Does nothing while holding or releasing.
     pub fn abandon(&mut self) -> Vec<Output> {
+        if self.is_idle() {
+            return self.release_kept();
+        }
         let then = self.after_failure();
         let token = match std::mem::replace(&mut self.state, State::Idle { wait: then }) {
             State::PreVote { .. } => None,

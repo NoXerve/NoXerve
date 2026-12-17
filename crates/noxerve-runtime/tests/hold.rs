@@ -257,14 +257,9 @@ async fn one_holder_per_epoch(n: usize) {
         .await,
         (first, LostReason::Released)
     );
-    // A release that too few voters stored within its round (a slow disk)
-    // leaves the token at some of them; the next contender's `back` makes
-    // the former holder release it again.
-    let second = match released {
-        Ok(()) => try_once(&holds[b]).await.unwrap(),
-        Err(HoldError::NoMajority) => holds[b].acquire().await.unwrap(),
-        Err(e) => panic!("release: {e:?}"),
-    };
+    // A release returns once a majority took it, however slow their disks.
+    assert_eq!(released, Ok(()));
+    let second = try_once(&holds[b]).await.unwrap();
     assert!(second > first && second.sequence == 0);
     tokens.push(second);
     until("the recorder sees the second tenure", || {
