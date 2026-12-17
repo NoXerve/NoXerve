@@ -195,9 +195,9 @@ pub mod map {
         let (map, delta) = with_delta(entries);
         let mut newer = map.clone();
         let mut sparse = Delta::default();
-        for (i, (k, e)) in delta.entries().enumerate() {
+        for (i, (k, c, e)) in delta.with_premises().enumerate() {
             if i % 20 == 0 {
-                sparse.insert(k.to_vec(), e.clone());
+                sparse.insert_with(k.to_vec(), c, e.clone());
             }
         }
         newer.merge(&sparse);

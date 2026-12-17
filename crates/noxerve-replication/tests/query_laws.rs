@@ -5,7 +5,8 @@
 //! with the law stated in its doc comment.
 //!
 //! Maps are generated with one write per tag, as the tag order guarantees
-//! (R3): a tag fixes the key it was written to and the value it wrote.
+//! (R3): a tag fixes the key it was written to, the premise it named and
+//! the value it wrote.
 
 use std::num::NonZeroUsize;
 
@@ -28,13 +29,21 @@ const CASES: u32 = 256;
 // Generators
 // ---------------------------------------------------------------------------
 
-/// The one write a tag names: its key and its value (or a removal) are
-/// functions of the tag.
-fn write((counter, writer, incarnation): (u64, u64, u64)) -> (Vec<u8>, map::Entry) {
+/// The one write a tag names: its key, its premise and its value (or a
+/// removal) are functions of the tag.
+fn write((counter, writer, incarnation): (u64, u64, u64)) -> (Vec<u8>, map::Premise, map::Entry) {
     let h = counter * 31 + writer * 7 + incarnation * 3;
     let value = (h % 4 != 0).then(|| vec![(h % 11) as u8]);
+    let premise = map::Premise {
+        stamp: Stamp {
+            epoch: 0,
+            sequence: h % 3,
+        },
+        ..map::Premise::default()
+    };
     (
         vec![(h % 5) as u8],
+        premise,
         map::Entry {
             tag: map::Tag {
                 counter,
@@ -50,8 +59,8 @@ fn a_map() -> impl Strategy<Value = Map> {
     prop::collection::vec((0u64..8, 1u64..4, 0u64..2), 0..8).prop_map(|tags| {
         let mut d = Delta::default();
         for t in tags {
-            let (k, e) = write(t);
-            d.insert(k, e);
+            let (k, c, e) = write(t);
+            d.insert_with(k, c, e);
         }
         Map::from(d)
     })
