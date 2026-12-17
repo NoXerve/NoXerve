@@ -59,9 +59,9 @@ use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Present
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::lend::Lending;
-use crate::machines::links;
 use crate::machines::pacer::{Every, PACE};
 use crate::machines::view::{self, ViewMachine};
+use crate::machines::{self, links};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
 use crate::serve::{Job, worker_id};
@@ -198,8 +198,8 @@ pub(crate) struct Mesh {
     listen: OnceLock<String>,
     /// The view as the `view` state machine last gave it.
     view: RwLock<View>,
-    /// The `view` state machine, once the worker starts.
-    members: Mutex<Option<ViewMachine>>,
+    /// The core: the state machines built so far.
+    core: Mutex<machines::Core>,
     /// Told once the first view is complete.
     complete: OnceLock<Arc<tokio::sync::watch::Sender<bool>>>,
     /// Woken when this worker's own join completes or it leaves: joins it
@@ -208,8 +208,7 @@ pub(crate) struct Mesh {
     pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
     links: Mutex<HashMap<u64, Arc<Link>>>,
     dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The `links` state machine: the dial gate, for now.
-    gate: Mutex<links::LinksMachine>,
+
     next_link: AtomicU64,
     jobs: Counts,
     functions: OnceLock<Vec<String>>,
@@ -278,13 +277,13 @@ impl Mesh {
             started: Instant::now(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
-            members: Mutex::new(None),
+            core: Mutex::new(machines::Core::default()),
             complete: OnceLock::new(),
             in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
             dials: Mutex::new(HashMap::new()),
-            gate: Mutex::new(links::LinksMachine::default()),
+
             next_link: AtomicU64::new(0),
             jobs,
             functions: OnceLock::new(),
@@ -572,18 +571,20 @@ impl Mesh {
 
     /// Runs `f` on the membership state machine, once it runs.
     pub(crate) fn with_membership<R>(&self, f: impl FnOnce(&Membership) -> R) -> Option<R> {
-        self.members
+        self.core
             .lock()
-            .expect("view machine lock")
+            .expect("core lock")
+            .view
             .as_ref()
             .map(|v| f(v.membership()))
     }
 
     /// What the group knows about worker `id`.
     pub(crate) fn peer_info(&self, id: WorkerId) -> Option<PeerInfo> {
-        self.members
+        self.core
             .lock()
-            .expect("view machine lock")
+            .expect("core lock")
+            .view
             .as_ref()?
             .peer_info(id)
     }
@@ -616,8 +617,7 @@ impl Mesh {
             MembershipConfig::default(),
             NodeDraws::new(self.draw_key.clone(), self.me, self.incarnation),
         );
-        *self.members.lock().expect("view machine lock") =
-            Some(ViewMachine::new(membership, listed));
+        self.core.lock().expect("core lock").view = Some(ViewMachine::new(membership, listed));
         self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
         for listener in listeners {
@@ -681,8 +681,7 @@ impl Mesh {
                 tokio::task::yield_now().await;
                 let Some(m) = mesh.upgrade() else { break };
                 m.paced.send_modify(|n| *n += 1);
-                m.step_links(links::Input::Tick);
-                m.step_view(view::Input::Tick);
+                m.step_core_then(machines::Input::Tick, || {});
                 if entropy.tick() {
                     m.anti_entropy();
                 }
@@ -720,8 +719,16 @@ impl Mesh {
     /// Feeds `input` to the `links` state machine and gives its outputs.
     pub(crate) fn step_links(&self, input: links::Input) -> Vec<links::Output> {
         let mut out = Vec::new();
-        self.gate.lock().expect("gate lock").step(input, &mut out);
-        out
+        self.core
+            .lock()
+            .expect("core lock")
+            .step(machines::Input::Links(input), &mut out);
+        out.into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Links(o) => Some(o),
+                machines::Output::View(_) => None,
+            })
+            .collect()
     }
 
     /// Forgets which members a direct link failed to (tests only).
@@ -760,21 +767,36 @@ impl Mesh {
     /// view the machine gives is taken while it is locked, so that the
     /// worker's view follows the machine's steps in order.
     fn step_view_then(self: &Arc<Self>, input: view::Input, then: impl FnOnce()) {
+        self.step_core_then(machines::Input::View(input), then);
+    }
+
+    /// Feeds `input` to the core and carries out what it gives, running
+    /// `then` after the step and before the outputs. The view the core
+    /// gives is taken while it is locked, so that the worker's view follows
+    /// the core's steps in order.
+    fn step_core_then(self: &Arc<Self>, input: machines::Input, then: impl FnOnce()) {
         let mut out = Vec::new();
         {
-            let mut guard = self.members.lock().expect("view machine lock");
-            if let Some(machine) = guard.as_mut() {
-                machine.step(input, &mut out);
-                if let Some(view) = out.iter().rev().find_map(|o| match o {
-                    view::Output::ViewChanged(v) => Some(v),
-                    _ => None,
-                }) {
-                    *self.view.write().expect("view lock") = view.clone();
-                }
+            let mut core = self.core.lock().expect("core lock");
+            core.step(input, &mut out);
+            if let Some(view) = out.iter().rev().find_map(|o| match o {
+                machines::Output::View(view::Output::ViewChanged(v)) => Some(v),
+                _ => None,
+            }) {
+                *self.view.write().expect("view lock") = view.clone();
             }
         }
         then();
-        self.apply_view(out);
+        // What `links` gives answers the input that asked; a tick gives
+        // nothing of it.
+        let view = out
+            .into_iter()
+            .filter_map(|o| match o {
+                machines::Output::View(o) => Some(o),
+                machines::Output::Links(_) => None,
+            })
+            .collect();
+        self.apply_view(view);
     }
 
     /// Leaves the group, tells a few members, stops listening and closes
@@ -792,7 +814,7 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.stop();
         }
-        let running = self.members.lock().expect("view machine lock").is_some();
+        let running = self.core.lock().expect("core lock").view.is_some();
         self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
         if running {
             // Let the announcements go out.
