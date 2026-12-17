@@ -77,6 +77,7 @@ A **peer** of a process is the process at the other end of one of its links. Eve
 - **Incarnation.** For a worker id w, inc_w maps the starts of w's process, ordered in real time, into ℕ. With a data directory it is a counter (one more than the last start's); without one it is only injective, with overwhelming probability (64 random bits). Tests: `each_start_takes_one_more_than_the_last`, `without_a_directory_starts_differ` (unit tests in the runtime library).
 - **Epoch.** An element of a chain E, issued by a counter and read only through its order. An **epoch counter** ([R10](#r10-epoch-counter)) is a counter for the real-time order of its increments, held by a quorum; a worker's view epoch (section 6) is a counter of its own view changes; a trust set's revocation epoch and a revocation list's epoch are counters of their issuers' lists.
 - **Tag.** An element of a lexicographic product of chains that names one write, so a total order in which two writes never share a tag. A register tag is (epoch, sequence, writer, incarnation, operation); a `map` tag is (counter, writer, incarnation); a `log` key is (counter, writer, sequence). A **stamp** is the prefix (epoch, sequence), `Stamp` in code. Tests: `stamp_order_is_a_strict_total_order`, `register_tags_order_by_stamp_then_writer_incarnation_and_op`, `map_tags_are_unique_per_writer_and_incarnation`.
+- **Premise.** The register tag of the value a `map` write was made from, or the zero tag, the tag of a register never written, for a write made from none. A `map` entry is ordered by (premise, tag): a lexicographic product of chains again, in which a register's order comes before the map's ([mixing rungs](#mixing-rungs)). Tests: `map_writes_from_newer_register_reads_win`, `map_writes_are_written_in_order_or_superseded`.
 - **Version vector.** A product of chains, one per writer, ordered and joined pointwise: a join-semilattice (section 9). `log` digests and watch cursors are version vectors.
 
 ### 6. Membership and views
@@ -141,7 +142,7 @@ A **key** is a byte string; a **domain** separates unrelated uses of keys (a ser
 
 **Unfolding.** Merge is associative, commutative and idempotent, with ⊥ as its identity, so the colimit of a set of updates does not depend on their order, grouping or repetition: replicas that received the same updates hold the same state. Convergence is the existence and uniqueness of that colimit. Every local update is inflationary, s ≤ u(s). Each kind is a semilattice:
 
-- `map`: per key, the tagged values (tag, value or tombstone) form a chain by tag, whose join is the maximum; the map is the product of these chains over all keys.
+- `map`: per key, the entries (premise, tag, value or tombstone) form a chain by premise, then tag, whose join is the maximum; the map is the product of these chains over all keys.
 - `log`: sets of entries under union.
 - `blob`: sets of chunks, addressed by their hash, under union.
 
@@ -403,6 +404,50 @@ Linearizable keyed state sits on rung 3, not rung 2, because confluence says not
 
 **A weaker interface moves an operation down the ladder.** When operations commute in the interface, an implementation exists in which they do not conflict (Clements et al.). So the interface should promise only what callers need: "some unique id" is coordination-free, while "the next id" exists only as a `queue` operation on rung 4. A function whose result is a set should say so in its type: an ordered list makes every caller's combination depend on the order.
 
+### Mixing rungs
+
+**Definition.** A value read from state carries a **label**: the rung it was read at, in the chain merge < quorum < consensus (rungs 2, 3 and 4). A value computed from several takes the least of their labels, as a computed answer is only as agreed as its inputs ([ontology, section 12](#12-agreement)). A **sink** is where a value goes: a write, a fenced effect, a decision. A **mix** is a flow from a read at one rung into a sink at another.
+
+**Unfolding.** Labels form a chain, so the least of several always exists, and a mix goes either down the chain or up it. Down is free of coordination but not of order: the weaker state must still place the write where the stronger read placed its value. Up needs a way up, since a weak value says nothing about the strong state. Nine rules govern mixes:
+
+| Rule | Statement | Enforced by | Tier | Status |
+|---|---|---|---|---|
+| M1 | Every read returns its value with its label; a function of the value keeps the label, and a pair of values takes the weaker | types, with a constructor private to the runtime library | service | planned |
+| M2 | A sink at rung s accepts only values labelled s or above, and a branch on a weaker value reaches no stronger sink | types | service | planned |
+| M3 | Down the chain needs no coordination, and the write carries the order of its read: a `map` write made from a `register` value names that value's tag as its **premise**, and a `map` orders a key's writes by premise first (below) | the `map` order | service and runtime | built in the replication crate; the runtime library's calls planned |
+| M4 | A value stored in state at rung r, a fence token included, reads back labelled with the weaker of r and its own label | types | service | planned |
+| M5 | There are three ways up: a read again at the stronger rung, a fence token presented to a fenced sink ([section 10](#10-holds-and-fences)), and an endorsement with a stated reason, which a report lists | types and a report | service | planned |
+| M6 | A gather yields an unordered bag: a fold of it needs a commutative combiner, and an idempotent one under at-least-once delivery, and its result is labelled per element | trait bounds | service | planned |
+| M7 | Acting once on a weak trigger needs a predicate that stays true under merge, an effect key derived from the triggering fact, and an effect that is idempotent under that key ([R8](#r8-effect-keys)) | effect keys, and a marker backed by a law test | service and runtime | effect keys built; the marker planned |
+| M8 | A quorum or consensus write whose inputs include merge reads carries the writes those reads saw, and is not exposed before they are merged | the runtime protocol | runtime | planned |
+| M9 | A replicated name has one kind, so one rung, and opening it as another kind is an error | the runtime library's check on open | runtime | built |
+
+M3 and M8 are duals: each carries the order of the read across the mix, M3 from a register into a map, M8 from a map into a quorum write.
+
+**M3, the object.** For one key of a `map`, an entry is a triple (p, t, v) of a premise p, a register tag or the zero tag ⊥; a `map` tag t ([R3](#r3-tag-order)); and a value or tombstone v. Entries are ordered lexicographically, so each key's entries form a chain, and the map, the product of these chains over its keys, is a join-semilattice: [R1](#r1-merge) holds as it did. A register's tags follow its linearization ([R4](#r4-quorum-system)), so premises order a key's writes as the register ordered the values they were made from.
+
+**M3, the write.** On a replica that holds (q, t, v) for the key, or q = ⊥ when it holds nothing:
+
+- a write that names premise p < q is **superseded**: the state stays as it was, nothing is sent, and the caller is told q;
+- a write that names p ≥ q writes (p, t′, v′), with t′ above every tag the replica issued or merged;
+- a write that names no premise writes (q, t′, v′).
+
+Every write is therefore an inflation that ranks above the entry its replica held, or the identity with a report. None is a decrease, and none is dropped without its caller learning of it because its writer had merged less of the map.
+
+**M3, the laws.**
+
+- **Lattice.** The laws of R1, over entries with premises.
+- **The register order comes first.** Of two writes of a key that name p < p′, every replica that merges both keeps the one of p′, whatever each writer had merged of the map, and whatever the order of delivery.
+- **Written in order or superseded.** A write that names p is superseded exactly when its replica holds a larger premise for the key; otherwise it takes p. A write that names none takes the premise held.
+- **Causally later writes win, after the register order.** A write made after its replica merged a write of the same key has at least its premise and a larger tag.
+- **One register per key.** The premises named for one key are tags of one register. Tags of two registers are each ordered, but not against each other, so ranking a key's writes by premises from two registers orders nothing that the service meant.
+
+**M3, the licenses.** A service that reads a register and writes news of the value under one `map` key keeps one key: the news of the newest value wins on every replica, and every replica it changes passes it on to watches, so a watcher of the key learns of every newest value. No coordination is added on the map side, and no clock decides anything.
+
+**M3, not licensed.** A write made from a register value that names no premise: it is ordered by what its writer merged of the map, and loses to news of an older value that its writer had not merged, with no error and no watch event. Two writes that name the same premise and different values are concurrent, and one of them is kept, as of any two concurrent `map` writes.
+
+**M3, tests.** The law tests `map_writes_from_newer_register_reads_win`, `map_writes_are_written_in_order_or_superseded` and `map_causally_later_writes_win`, and the R1 laws over entries with premises, in [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs); [`replication/tests/mixing.rs`](../crates/noxerve-replication/tests/mixing.rs), which runs a configuration change against real register replicas: a worker cut off from the map while five changes were made writes the news of the next one with a counter far below theirs, and every replica ends with it; `spec/vectors/map.json`.
+
 ## Runtime primitives
 
 Each runtime primitive is an object of the ontology, or built from them, with its laws.
@@ -411,7 +456,7 @@ Each runtime primitive is an object of the ontology, or built from them, with it
 |---|---|---|---|---|
 | R1 | [Merge](#r1-merge) | join-semilattice: join as coproduct, convergence as colimit | gossip in any order, batching and repetition; skipping coordination | built |
 | R2 | [Reduction](#r2-reduction-planned) | the monoid homomorphism out of a free monoid; scan | split anywhere, combine in a tree, in arrival order with commutativity | planned |
-| R3 | [Tag order](#r3-tag-order) | chains and their lexicographic products | a winner without messages; fencing | built |
+| R3 | [Tag order](#r3-tag-order) | chains and their lexicographic products | a winner without messages; fencing; a register's order carried into a `map` ([M3](#mixing-rungs)) | built |
 | R4 | [Quorum system](#r4-quorum-system) | subobjects whose pairwise pullbacks are not initial | linearizable keyed state; one holder per epoch | built |
 | R5 | [Placement](#r5-placement) | a ranking natural in the set of workers, and its cuts by a count at a scope (select); with load, a function of the caller's observations | agreement without messages; routing; balancing without a balancer; replica sets; shares | built; select built in the placement crate, not yet used by the runtime library |
 | R6 | [Fan-out tree](#r6-fan-out-tree) | a tree order computed per message from a ranking | broadcast with no root and no negotiation | built as a state machine |
@@ -454,15 +499,15 @@ Each runtime primitive gets one property test per law. The service primitives ea
 
 **In NoXerve.**
 
-- `map`: per key, the entry with the larger tag (Lamport counter, then writer id, then incarnation) wins, and equal tags are broken by the larger value. Taking the maximum over a chain is its join, so the map, a product of chains, is a semilattice. This holds only because the tag order does not depend on arrival; [R3](#r3-tag-order) underpins R1.
+- `map`: per key, the entry with the larger premise wins, then the one with the larger tag (Lamport counter, then writer id, then incarnation), and equal tags are broken by the larger value. Taking the maximum over a chain is its join, so the map, a product of chains, is a semilattice. This holds only because the order of premises and tags does not depend on arrival; [R3](#r3-tag-order) underpins R1.
 - `log`: the state is a set of entries, merged by union. Readers fold it in (counter, writer, sequence) order, which depends only on which entries are held.
 - `blob`: the state is a set of chunks addressed by their hash, merged by union.
 
 Code: [`map.rs`](../crates/noxerve-replication/src/map.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs), [`blob.rs`](../crates/noxerve-replication/src/blob.rs).
 
-**Tests today.** Watches: `a_map_watcher_ends_with_the_projection` and `a_log_watcher_ends_with_the_state` (proptest, a watcher that moves between replicas under loss, duplication, reordering and compaction) in [`replication/tests/watch.rs`](../crates/noxerve-replication/tests/watch.rs). `map`: `merge_is_commutative`, `merge_is_associative`, `merge_is_idempotent`, the delta law, and `replicas_converge_under_loss_and_reordering` (proptest). `log`: `replicas_converge_to_one_fold` (proptest). `blob`: a property test against a model and a deterministic simulation (see [replication.md](replication.md#blob-coordination-free)).
+**Tests today.** Watches: `a_map_watcher_ends_with_the_projection` and `a_log_watcher_ends_with_the_state` (proptest, a watcher that moves between replicas under loss, duplication, reordering and compaction) in [`replication/tests/watch.rs`](../crates/noxerve-replication/tests/watch.rs). `map`: `merge_is_commutative`, `merge_is_associative`, `merge_is_idempotent`, the delta law, and `replicas_converge_under_loss_and_reordering` (proptest, over entries with and without premises). `log`: `replicas_converge_to_one_fold` (proptest). `blob`: a property test against a model and a deterministic simulation (see [replication.md](replication.md#blob-coordination-free)).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): for `map`, `log` and `blob`, merge is associative, commutative and idempotent, the empty state is its identity, it is the least upper bound, and updates are inflationary; a `map` or `log` delta for a peer's digest is that peer's full state; for `map` and `log`, the optimal delta laws above (`map_optimal_delta_joined_with_its_base_is_the_join`, `map_optimal_delta_is_minimal`, `map_merge_reports_exactly_the_inflated_entries`, `map_delta_needs_no_base`, and the same for `log`, with `log_delta_is_folded_only_on_its_base`); the `log` fold does not depend on insertion order; a `blob` store does not depend on the order chunks arrived in, and a blob's id is determined by its bytes alone. [`membership/tests/laws.rs`](../crates/noxerve-membership/tests/laws.rs): membership does not depend on the order of updates (`member_list_is_independent_of_update_order`).
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): for `map`, `log` and `blob`, merge is associative, commutative and idempotent, the empty state is its identity, it is the least upper bound, and updates are inflationary (for `map`, over entries with premises, and with writes that name one, a superseded write leaving the state as it was); a `map` or `log` delta for a peer's digest is that peer's full state; for `map` and `log`, the optimal delta laws above (`map_optimal_delta_joined_with_its_base_is_the_join`, `map_optimal_delta_is_minimal`, `map_merge_reports_exactly_the_inflated_entries`, `map_delta_needs_no_base`, and the same for `log`, with `log_delta_is_folded_only_on_its_base`); the `log` fold does not depend on insertion order; a `blob` store does not depend on the order chunks arrived in, and a blob's id is determined by its bytes alone. [`membership/tests/laws.rs`](../crates/noxerve-membership/tests/laws.rs): membership does not depend on the order of updates (`member_list_is_independent_of_update_order`).
 
 ### R2. Reduction (planned)
 
@@ -489,13 +534,16 @@ Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ i
 
 - a stamp (epoch, sequence), ordered by epoch, then sequence;
 - a register tag (stamp, writer, incarnation, operation): the writer's incarnation names one start of its process ([protocol.md, section 2.5](protocol.md#25-incarnation)), and its operations are numbered within it;
-- a `map` tag (counter, writer, incarnation), and a `log` entry's key (counter, writer, sequence), where the counter is the writer's Lamport counter: it rises by one at each write and takes in the largest counter the writer merged. No clock enters any of them.
+- a `map` tag (counter, writer, incarnation), and a `log` entry's key (counter, writer, sequence), where the counter is the writer's Lamport counter: it rises by one at each write and takes in the largest counter the writer merged. No clock enters any of them;
+- a `map` entry's rank (premise, tag), where the premise is a register tag ([mixing rungs](#mixing-rungs)).
 
 **Laws.**
 
 - Each order is total, and does not depend on when or where a stamp or tag was seen.
 - **Growth per issuer.** Each tag a worker issues is larger than every tag it issued or merged before.
-- **Causally later writes win.** A `map` write made after its writer merged another write of the same key has a larger tag, so every replica keeps it, whatever the order of delivery.
+- **Causally later writes win, after the register order.** A `map` write made after its writer merged another write of the same key has at least its premise and a larger tag, so every replica keeps it, whatever the order of delivery. A write made after another only through writes of other keys has a larger tag, and wins unless the other names a larger premise.
+- **The register order comes first.** Of two `map` writes of one key that name premises p < p′, every replica that merges both keeps the one of p′, whatever each writer had merged of the map.
+- **Written in order or superseded.** A `map` write that names a premise below the one its replica holds for the key is superseded: it leaves the state as it was, and its caller is told the premise held. Every other write takes the premise it names, or, naming none, the premise held, and ranks above the entry held.
 - **One write per tag.** Two register writes never share a tag, even with equal stamps: from two writers, the writer differs; from one writer, the incarnation or the operation does, also after a restart without stable storage. Two `map` writes never share a tag either: within one incarnation the counter grows, and incarnations differ. So the largest tag picks one value, whatever order the replies come in.
 - **Fencing.** A sink accepts an epoch t only if t ≥ m, where m is the largest epoch it has accepted: the epochs it accepts, in the order it accepts them, form a functor into the chain of epochs.
 - **Maximum is a merge.** The maximum of a chain is its join, associative, commutative and idempotent: a semilattice, which [R1](#r1-merge) uses.
@@ -505,9 +553,9 @@ Every such h is a map followed by a reduction: h = reduce⊕ ∘ map f. If ⊕ i
 
 Code: [`lib.rs`](../crates/noxerve-replication/src/lib.rs) (`Stamp`, `freshest`), [`lamport.rs`](../crates/noxerve-replication/src/lamport.rs), [`map.rs`](../crates/noxerve-replication/src/map.rs), [`log.rs`](../crates/noxerve-replication/src/log.rs).
 
-**Tests today.** `ticks_after_observing_are_larger`, `old_owner_is_fenced_by_epoch`, `read_picks_latest_stamp`, `a_write_after_a_merge_wins_whatever_the_counts`, `a_restarted_writer_never_reuses_a_tag` (unit tests).
+**Tests today.** `ticks_after_observing_are_larger`, `old_owner_is_fenced_by_epoch`, `read_picks_latest_stamp`, `a_write_after_a_merge_wins_whatever_the_counts`, `a_restarted_writer_never_reuses_a_tag`, `a_write_after_a_newer_register_read_wins_though_its_writer_merged_less`, `a_write_after_an_older_register_read_is_superseded`, `a_write_that_names_no_premise_takes_the_premise_held` (unit tests).
 
-**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): stamp order is a strict total order, consistent with epochs (`stamp_order_is_a_strict_total_order`, `stamp_order_is_consistent_with_epochs`); `register_tags_order_by_stamp_then_writer_incarnation_and_op`; a Lamport counter is monotone (`lamport_counters_grow_strictly`); under runs of writes, deliveries and restarts that forget everything, `map` tags are unique per writer and incarnation (`map_tags_are_unique_per_writer_and_incarnation`) and causally later writes win (`map_causally_later_writes_win`); `freshest` picks the largest stamp and does not depend on the order of its replies (`freshest_picks_the_largest_stamp`, `freshest_is_permutation_invariant`; ties are broken by stamp, then writer, then value).
+**Law tests.** [`replication/tests/laws.rs`](../crates/noxerve-replication/tests/laws.rs): stamp order is a strict total order, consistent with epochs (`stamp_order_is_a_strict_total_order`, `stamp_order_is_consistent_with_epochs`); `register_tags_order_by_stamp_then_writer_incarnation_and_op`; a Lamport counter is monotone (`lamport_counters_grow_strictly`); under runs of writes that name premises or none, deliveries and restarts that forget everything, `map` tags are unique per writer and incarnation (`map_tags_are_unique_per_writer_and_incarnation`), causally later writes win after the register order (`map_causally_later_writes_win`), the register order comes first (`map_writes_from_newer_register_reads_win`), and every write is written in order or superseded (`map_writes_are_written_in_order_or_superseded`); `freshest` picks the largest stamp and does not depend on the order of its replies (`freshest_picks_the_largest_stamp`, `freshest_is_permutation_invariant`; ties are broken by stamp, then writer, then value).
 
 ### R4. Quorum system
 
