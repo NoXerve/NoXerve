@@ -68,6 +68,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
       - run: cargo fmt --all --check --manifest-path examples/hello/Cargo.toml
+      - run: cargo fmt --all --check --manifest-path examples/files/Cargo.toml
       - run: cargo fmt --all --check --manifest-path crates/noxerve-sdk/Cargo.toml
 
   check:
@@ -260,6 +261,7 @@ jobs:
           workspaces: |
             . -> target
             examples/hello -> target
+            examples/files -> target
             crates/noxerve-sdk -> target
           save-if: ${{ github.event_name != 'pull_request' }}
       # The SDK is its own workspace (guest side): lint it for wasm32-wasip2,
@@ -278,6 +280,11 @@ jobs:
       # Builds the component, then packs and inspects it with `cargo noxerve`,
       # which checks the component against its manifest.
       - run: make example
+      # The component the runtime's storage tests run: it must build, pack,
+      # and match the copy checked in under testdata.
+      - run: cargo clippy --locked --release --target wasm32-wasip2 --manifest-path examples/files/Cargo.toml -- -D warnings
+      - run: make files
+      - run: cmp examples/files/manifest.toml crates/noxerve-runtime/testdata/files.toml
       - uses: actions/upload-artifact@v4
         with:
           name: hello-package

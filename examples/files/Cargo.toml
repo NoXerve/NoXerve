@@ -1,0 +1,19 @@
+[package]
+name = "noxerve-example-files"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# A service that uses its storage spaces, for the runtime library's tests:
+# `make testdata` builds it for wasm32-wasip2 and copies the component to
+# crates/noxerve-runtime/testdata/files.wasm.
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+noxerve-sdk = { path = "../../crates/noxerve-sdk" }
+wasip2 = "2"
+
+[workspace]

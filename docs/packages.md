@@ -97,7 +97,7 @@ A manifest never names a node. `[needs]` is matched against each node's profile 
 
 ### Storage: fixed places, not arbitrary paths
 
-A service never names a path on the node. Its host mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size (planned: today the size is read but not enforced); the rest of the node's filesystem does not exist for the service.
+A service never names a path on the node. Its host mounts each declared space at a fixed path inside the sandbox, as a WASI preopen, and enforces its size; the rest of the node's filesystem does not exist for the service.
 
 | Path | Declared by | Lifetime | Use |
 |---|---|---|---|
@@ -105,7 +105,22 @@ A service never names a path on the node. Its host mounts each declared space at
 | `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
 | `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
 
-On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with the runtime library's `worker_home`), never where a service asks.
+On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with the runtime library's `worker_home`), never where a service asks. Each directory is private to the host's account: mode `0700` on Unix, an access list for that account alone on Windows.
+
+#### What a space's size counts
+
+`size-mb` is a hard limit, the same on every operating system and file system:
+
+- **Each entry costs 4 KiB.** A file, a directory or a symbolic link counts 4 KiB for its name, besides its contents; the space's own top directory is free. A service cannot fill a node with empty files.
+- **A file counts its length.** Its length, not the blocks the disk happens to use: a hole in a sparse file counts as written, so compression or sparse files never let a space hold more than its size.
+- **Hard links are refused** (`not-permitted`), so no file is ever counted twice or in two spaces.
+- **A removed file that is still open** counts until the last handle to it closes, because its bytes stay on the disk until then.
+- **Renaming into another space** moves the whole entry, with everything under it, and must fit there.
+- **What does not fit is refused, and changes nothing.** A write, an append, a size change or a rename past the size fails with `insufficient-space`; a truncation or a removal frees what it took. A space that is over its size, because its manifest shrank it, refuses growth and allows removal.
+- **Restarts.** The host counts each space from its files when the worker starts, so a crash or an upgrade never loses track of what a space holds.
+- **`/assets` is read-only:** every change fails with `read-only`.
+
+Paths never lead out of a space: `..` past its top, an absolute path or an absolute symbolic link fails with `not-permitted`, and a relative symbolic link that leads outside it does too. The host resolves every path itself, one component at a time, under the space's directory. Nothing in these checks reads a clock.
 
 Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`, or in a replicated file space (planned): a declared space whose files every worker of the service shares, kept as a tree in a `log` with contents as `blob`s. Uninstalling a service deletes its spaces.
 

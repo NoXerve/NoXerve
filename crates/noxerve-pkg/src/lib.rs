@@ -451,6 +451,13 @@ pub struct Space {
     pub size_mb: u32,
 }
 
+impl Space {
+    /// The most it may hold, in bytes: what the host enforces.
+    pub fn size_bytes(&self) -> u64 {
+        u64::from(self.size_mb) << 20
+    }
+}
+
 impl Storage {
     /// The fixed path of the private persistent space.
     pub const DATA: &'static str = "/data";
