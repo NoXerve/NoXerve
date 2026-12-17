@@ -14,6 +14,12 @@
 //!   heals the faults and requires progress. The same seed always gives the
 //!   same event log.
 //!
+//! - [`calls`]: a seeded simulation bus of calls with effect keys, over
+//!   the real register, effect records and draws by pedigree. Copies of
+//!   one call run side by side, arrive after it ended, and outlive crashes;
+//!   an effect key still runs once while its record is kept, and a retried
+//!   call draws the same workers for the same attempt.
+//!
 //! - [`epoch_model`]: a Stateright model of the epoch counter. It explores
 //!   every interleaving of three replicas and two clients over a network
 //!   that loses, duplicates and reorders messages, with restarts that keep
@@ -25,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bus;
+pub mod calls;
 pub mod epoch_model;
 pub mod hold_model;
 pub mod linearizable;
