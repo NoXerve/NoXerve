@@ -1648,10 +1648,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noxerve-machine"
+version = "0.1.0-dev"
+
+[[package]]
 name = "noxerve-membership"
 version = "0.1.0-dev"
 dependencies = [
  "ciborium",
+ "noxerve-machine",
  "noxerve-placement",
  "serde",
  "thiserror 2.0.21",
@@ -1709,6 +1714,7 @@ version = "0.1.0-dev"
 dependencies = [
  "blake3",
  "ed25519-dalek",
+ "noxerve-machine",
  "noxerve-placement",
  "thiserror 2.0.21",
 ]
