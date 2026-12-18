@@ -66,7 +66,10 @@ type Loaded = (
 #[bench::n_1000(args = (1000), setup = placement::loaded)]
 #[bench::n_3000(args = (3000), setup = placement::loaded)]
 fn keyed_call(input: Loaded) -> Vec<u64> {
-    black_box(placement::keyed_call(black_box(&input)))
+    let chosen = black_box(placement::keyed_call(black_box(&input)));
+    // Only the call is counted, not freeing what it read.
+    std::mem::forget(input);
+    chosen
 }
 
 #[library_benchmark]
@@ -75,7 +78,10 @@ fn keyed_call(input: Loaded) -> Vec<u64> {
 #[bench::n_1000(args = (1000), setup = placement::loaded)]
 #[bench::n_3000(args = (3000), setup = placement::loaded)]
 fn any_call(input: Loaded) -> Option<u64> {
-    black_box(placement::any_call(black_box(&input)))
+    let chosen = black_box(placement::any_call(black_box(&input)));
+    // Only the call is counted, not freeing what it read.
+    std::mem::forget(input);
+    chosen
 }
 
 #[library_benchmark]
