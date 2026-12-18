@@ -325,3 +325,29 @@ fn a_recovery_counts_only_replicas_that_know_their_state() {
         }
     }
 }
+
+/// A record that a recovery reads holds one value: a replica that sealed a
+/// growth shows the sealed one, not what it held before. Worker 1 missed a
+/// write and sealed it; worker 3 comes back from that record and 2's, and
+/// the key keeps the write.
+#[test]
+fn a_record_holds_one_value() {
+    let mut l = Losses::new(&S, &[4, 5]);
+    assert!(written(l.go(2, &S, &S, Some(6), &S)));
+    assert!(written(l.go(2, &S, &S, Some(7), &[2, 3])));
+    l.decided(&[1, 2]);
+    assert_eq!(l.g.ws[&1].value(), Some(&6));
+    let id = RequestId {
+        incarnation: 2,
+        op: 1,
+        attempt: 0,
+    };
+    let reply = l.serve(3, &S, 1, Request::Recover { id });
+    let Answer::Record { state, .. } = reply.answer else {
+        panic!("{reply:?}");
+    };
+    assert_eq!((state.tag, state.value), (Tag::default(), None));
+    assert_eq!(state.sealed.unwrap().value, Some(7));
+    assert!(l.lose_and_heal(3, &[1, 2], &T));
+    assert_eq!(read(l.go(4, &S, &T, None, &[1, 3, 4, 5])), Some(Some(7)));
+}

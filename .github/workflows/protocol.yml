@@ -1,5 +1,5 @@
-# The protocol checks, each night and on demand: the hold, epoch counter
-# and register models with a larger fault budget, every order in which
+# The protocol checks, each night and on demand: the hold, hold move, epoch
+# counter and register models with a larger fault budget, every order in which
 # three workers pin a first set while one may go down, the joins of workers
 # that start together with a cut link or a crash, and a sweep of the
 # simulation bus over fresh seeds, in shards. Every change already runs the
@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, register growth, first set, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, move model, epoch model, register model, register growth, first set, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,6 +48,11 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "4"
         run: cargo test --release --locked -p noxerve-check --test hold_model -- --nocapture
+      - name: Moves of a hold, one fault
+        if: ${{ matrix.check == 'move model' }}
+        env:
+          NOXERVE_MODEL_FAULTS: "1"
+        run: cargo test --release --locked -p noxerve-check --test move_model -- --nocapture --test-threads 1
       - name: Epoch counter model, one fault, 300 million states of random walks
         if: ${{ matrix.check == 'epoch model' }}
         env:

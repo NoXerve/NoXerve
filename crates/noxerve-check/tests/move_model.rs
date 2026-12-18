@@ -5,22 +5,24 @@
 //! another contends, two movers to sets of three, and a run of rounds
 //! enough for both to move and the hold to change holders on the new set;
 //! and the same for a hold used by three voters, which moves to five.
-//! The fault budget is 1 here; `NOXERVE_MOVE_FAULTS` changes it.
+//! The fault budget is 1, and none in the two largest runs;
+//! `NOXERVE_MODEL_FAULTS` sets it for all (1 in the nightly run).
 
 use std::time::Instant;
 
 use noxerve_check::Mutant;
 use noxerve_check::move_model::{Action, MoveModel, Msg, World};
 use noxerve_replication::hold::MoveRequest;
-use stateright::{Checker, Model, Path};
+use stateright::{Checker, HasDiscoveries, Model, Path};
 
 const HORIZON: u64 = 9;
 
-fn faults() -> u8 {
-    std::env::var("NOXERVE_MOVE_FAULTS")
+/// The fault budget: `usual`, unless the nightly run asks for more.
+fn faults(usual: u8) -> u8 {
+    std::env::var("NOXERVE_MODEL_FAULTS")
         .ok()
-        .map(|v| v.parse().expect("NOXERVE_MOVE_FAULTS is a number"))
-        .unwrap_or(1)
+        .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
+        .unwrap_or(usual)
 }
 
 fn threads() -> usize {
@@ -47,6 +49,17 @@ const SAFETY: [&str; 7] = [
     "the sink takes one holder per epoch",
     "the sink takes a new set's certificate only after the moves",
 ];
+
+/// Searches `m` until it finds a counterexample.
+fn finding(m: &MoveModel) -> impl Checker<MoveModel> {
+    let start = Instant::now();
+    let any = HasDiscoveries::AnyOf(SAFETY.into());
+    let search = m.clone().checker().threads(threads()).finish_when(any);
+    let c = search.spawn_dfs().join();
+    let (states, took) = (c.state_count(), start.elapsed());
+    eprintln!("{:?}: {states} states, {took:.1?}", m.mutant);
+    c
+}
 
 fn check(m: &MoveModel, reached: &[&'static str]) {
     let start = Instant::now();
@@ -84,7 +97,7 @@ fn check(m: &MoveModel, reached: &[&'static str]) {
 /// of the new set until it took the moves.
 #[test]
 fn a_hold_moves_from_one_voter_to_three_with_one_holder_per_epoch() {
-    let m = MoveModel::new(&[1, 2, 3], HORIZON, faults());
+    let m = MoveModel::new(&[1, 2, 3], HORIZON, faults(1));
     check(
         &m,
         &[
@@ -104,7 +117,7 @@ fn a_hold_moves_from_one_voter_to_three_with_one_holder_per_epoch() {
 /// and no epoch is held twice.
 #[test]
 fn two_movers_with_different_sets_move_the_hold_to_one() {
-    let m = MoveModel::new(&[1, 2, 4], HORIZON, faults());
+    let m = MoveModel::new(&[1, 2, 4], HORIZON, faults(1));
     check(&m, &["the hold moved", "a mover is outbid"]);
 }
 
@@ -114,17 +127,17 @@ fn two_movers_with_different_sets_move_the_hold_to_one() {
 /// epoch is held twice.
 #[test]
 fn a_hold_moves_from_three_voters_to_one_set_of_more() {
-    let m = MoveModel::of_three(&[1, 2, 3, 4], HORIZON, faults());
-    check(
-        &m,
-        &[
-            "the hold moved",
-            "a voter frozen on the old set is installed on the new one",
-            "a mover is outbid",
-            "the holder confirms on the new set",
-            "a new epoch on the new set",
-        ],
-    );
+    let m = MoveModel::of_three(&[1, 2, 3, 4], HORIZON, faults(0));
+    let mut reached = vec![
+        "the hold moved",
+        "a voter frozen on the old set is installed on the new one",
+        "the holder confirms on the new set",
+        "a new epoch on the new set",
+    ];
+    if m.faults > 0 {
+        reached.push("a mover is outbid");
+    }
+    check(&m, &reached);
 }
 
 /// With two faults a move of three voters stands still between its freeze
@@ -144,7 +157,7 @@ fn a_confirm_is_refused_while_a_set_of_three_moves() {
 fn a_hold_moves_to_voters_that_lost_their_state() {
     let m = MoveModel {
         joiners_lost: true,
-        ..MoveModel::new(&[1, 2, 3], HORIZON, faults())
+        ..MoveModel::new(&[1, 2, 3], HORIZON, faults(0))
     };
     let reached = [
         "the hold moved",
@@ -183,7 +196,7 @@ fn a_move_to_voters_that_cannot_vote_is_found() {
         joiners_lost: true,
         ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
     };
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let c = finding(&m);
     let path = c
         .discovery("a set freezes for one that can vote")
         .expect("a freeze for a set that cannot vote is found");
@@ -267,7 +280,7 @@ fn a_frozen_voter_that_votes_is_found() {
         mutant: Mutant::FrozenVoter,
         ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
     };
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let c = finding(&m);
     let path = c
         .discovery("a frozen voter votes on nothing")
         .expect("the frozen voter's vote is found");
@@ -283,7 +296,7 @@ fn a_move_without_its_floor_is_found() {
         mutant: Mutant::MoveWithoutFloor,
         ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
     };
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let c = finding(&m);
     let path = c
         .discovery("each epoch has one holder")
         .expect("an epoch held twice is found");
