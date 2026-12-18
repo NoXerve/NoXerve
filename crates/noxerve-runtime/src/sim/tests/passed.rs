@@ -2,6 +2,8 @@
 //! none: it recovers before it answers, so no read is older than a write
 //! that was told done.
 
+use std::path::Path;
+
 use super::*;
 use crate::Event;
 
@@ -28,7 +30,24 @@ fn aside(files: &BTreeMap<std::path::PathBuf, Vec<u8>>) -> usize {
         .count()
 }
 
+/// The incarnation that the last start on this machine took.
+fn last_start(world: &World, machine: u64) -> u64 {
+    let files = world.files(machine);
+    let text = String::from_utf8(files[Path::new("data/incarnation")].clone()).unwrap();
+    text.trim().parse().expect("a number, and no mark")
+}
+
 impl Group {
+    /// Nobody yet, in the world of `seed`.
+    fn new(seed: u64) -> Self {
+        Group {
+            seed,
+            world: World::new(seed),
+            up: Arc::default(),
+            ledger: Arc::default(),
+        }
+    }
+
     /// Starts worker 3 on `machine`, where it joins through the others.
     async fn start_third(&self, machine: u64) -> Worker {
         let key = World::key(3);
@@ -165,14 +184,70 @@ fn a_worker_without_the_last_state_it_had_recovers_before_it_answers() {
             Back::EmptyAfterCrash,
             Back::EmptyAfterLeaving,
         ] {
-            let world = World::new(seed);
-            let group = Group {
-                seed,
-                world: world.clone(),
-                up: Arc::default(),
-                ledger: Arc::default(),
-            };
-            world.run(group.comes_back(back));
+            let group = Group::new(seed);
+            group.world.clone().run(group.comes_back(back));
         }
+    }
+}
+
+/// Worker 3 starts with an empty directory, and worker 2 waits for it to be
+/// admitted. Only then does worker 1, which knew worker 3, say that this
+/// start is not its last: worker 3 goes on as a later one, and admits worker
+/// 2 as that.
+#[test]
+fn a_worker_that_is_passed_while_it_joins_admits_those_that_wait_for_it() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let group = Group::new(seed);
+        let world = group.world.clone();
+        world.run(async move {
+            let world = &group.world;
+            let start = |machine: u64, through: Option<u64>| {
+                let key = World::key(machine);
+                let home = world.home(machine, &key);
+                let mut builder = Worker::builder(SERVICE)
+                    .key(key)
+                    .admit_any()
+                    .listen(format!("quic://127.0.0.1:{machine}"))
+                    .founding(crate::Founding::Wait)
+                    .data_dir("data")
+                    .register("marks")
+                    .driver(home.driver());
+                if let Some(through) = through {
+                    builder = builder.join(format!("quic://127.0.0.1:{through}"));
+                }
+                let group = group.clone();
+                home.driver().spawn(async move {
+                    let worker = builder.start().await.expect("a start");
+                    group.up.lock().unwrap().insert(machine, (home, worker));
+                    std::future::pending::<()>().await;
+                });
+            };
+            start(1, None);
+            group
+                .until("worker 1 is up", || group.worker(1).is_some())
+                .await;
+            start(3, Some(1));
+            group
+                .until("worker 3 is up", || group.worker(3).is_some())
+                .await;
+            group.see(&[1, 3], 2).await;
+            let before = last_start(world, 3);
+            group.stop(3).await;
+            world.set_files(3, BTreeMap::new());
+            world.cut(1, 3);
+            start(3, Some(1));
+            start(2, Some(3));
+            world.sleep(millis(5_000)).await;
+            assert!(group.worker(2).is_none() && group.worker(3).is_none());
+            world.heal(1, 3);
+            group.see(&[1, 2, 3], 3).await;
+            let three = group.worker(3).unwrap();
+            let now = last_start(world, 3);
+            assert!(crate::incarnation::passes(now, before), "seed {seed}");
+            group
+                .until("worker 3 has caught up", || !three.is_catching_up())
+                .await;
+        });
     }
 }

@@ -29,7 +29,7 @@ from .keys import PeerKey, worker_id
 from .link import UnixLink
 
 #: The envelope version this library speaks (section 9.1).
-VERSION = 2
+VERSION = 3
 #: How long a call waits for its result by default, in seconds.
 CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.

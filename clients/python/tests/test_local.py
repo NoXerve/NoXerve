@@ -226,6 +226,8 @@ def contend(group, sockets: list[str]) -> None:
     finally:
         for p in procs.values():
             p.kill()
+        # What the workers said, for a failure's report: why a hold was lost.
+        group["lines"].drain()
 
 
 def test_two_processes_contend_through_two_workers(group):

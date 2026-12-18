@@ -84,7 +84,7 @@ Of two starts of one worker, the one with the larger count **passes** the other.
 
 **The group remembers.** Every worker keeps, for each other worker, the last incarnation it has taken in and the one before that, from a hello (section 9.1), in membership metadata (`start`, section 9.2) or in a recovery that a replica of its recorded (sections 7.8 and 9.5). With a data directory it stores them (the file `starts`). A worker that gets a hello of its group with an incarnation that the one it keeps passes refuses it with the reason `superseded` and the one it keeps, `k`; it keeps `k`:
 
-- A newcomer that joins (section 9.7) takes the next incarnation after `k`, and asks the same worker again. Its **line of starts was passed**.
+- A newcomer that joins takes the next incarnation after `k`, and goes on with its join as that start (section 9.7). Its **line of starts was passed**.
 - A worker that runs ends, and answers nothing more; its line of starts was passed. Before it says so to its program, it marks its data directory so: the file `incarnation` then holds `k` and the word `passed`. It takes this only from a worker of its group.
 
 **A line of starts that was passed.** The state in such a directory is of a start that was not the last: a copy of the directory made earlier, or the directory of a process that went on while the same worker was started elsewhere. It lacks what the worker promised since, so no start may answer with it. The newcomer that finds this out as it joins, and the next start that finds the mark, do the same: they move the state (`registers`, `holds`, `leases`, `blobs`) to `passed/k` in the data directory, take the next incarnation after `k`, and go on as a worker that lost its state (section 9.5). The mark stays until the directory says by itself that the worker lost its state, so a start that stops in between is followed by one that does it again. What was set aside is for people to look at, or to delete; no start reads it.
@@ -95,9 +95,7 @@ Two starts take the same incarnation only if they have the same count and the sa
 
 Incarnations keep the tags, request ids and hold rounds of one start apart from those of every other start (sections 7.5, 7.6, 7.8, 9.5), with no clock. They are not membership incarnations (section 9.2), which a worker raises to refute a suspicion.
 
-At most one start of a worker acts at a time. A worker that leaves its group sends its goodbye (section 9.2), then closes every link; from then on that start MUST NOT open or accept a link, act on a frame or answer one. It MUST NOT write to its data directory once it reports that it has stopped, and it reports so only when the writes under way are done. Only then may the next start with the same peer key begin, in the same process or another. The reason is the rule that the newest link to a worker wins (section 9): a link from a start that has left would take the place of the next start's, and the state of replicas and voters that it kept would count in quorums that the next start's newer state belongs in.
-
-At most one start of a worker acts at a time. A worker that leaves its group sends its goodbye (section 9.2), then closes every link; from then on that start MUST NOT open or accept a link, act on a frame or answer one. It MUST NOT write to its data directory once it reports that it has stopped, and it reports so only when the writes under way are done. Only then may the next start with the same peer key begin, in the same process or another. The reason is the rule that the newest link to a worker wins (section 9): a link from a start that has left would take the place of the next start's, and the state of replicas and voters that it kept would count in quorums that the next start's newer state belongs in. The reference implementation refuses to start a worker in a process where an earlier start with the same peer key still runs. Between processes it checks nothing: whoever starts the workers MUST NOT run two processes with one peer key or one data directory.
+At most one start of a worker acts at a time. A worker that leaves its group sends its goodbye (section 9.2), then closes every link; from then on that start MUST NOT open or accept a link, act on a frame or answer one. It MUST NOT write to its data directory once it reports that it has stopped, and it reports so only when the writes under way are done. Only then may the next start with the same peer key begin, in the same process or another. The reason is the rule that the newest link to a worker wins (section 9): a link from a start that has left would take the place of the next start's, and the state of replicas and voters that it kept would count in quorums that the next start's newer state belongs in. The reference implementation refuses to start a worker in a process where an earlier start with the same peer key still runs. Between processes it checks nothing before the start: whoever starts the workers MUST NOT run two processes with one peer key or one data directory. If two run all the same, each with a directory of its own, the group ends the earlier one as soon as a worker that has heard of both meets it, as above.
 
 ## 3. Frames
 
@@ -1305,6 +1303,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 |---|---|---|
 | `hello` | `version`, `service`, `digest`, `listen`, `credential`, `detail`, `incarnation` | each side, as its first frame |
 | `join` | `id` (section 9.7) | a newcomer, to the worker it contacts |
+| `joining` | `id`, `reports` (section 9.7) | a worker that is joining itself, to one that asks it |
 | `admitted` | `id`, `worker`, `epoch`, `members`, `seed`, `earlier` (section 9.7) | the worker, admitting the newcomer |
 | `refused` | `id`, `reason`, `message`, `incarnation` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
 | `membership` | one membership message (section 9.2) | workers of the same group |
@@ -1326,11 +1325,11 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `effect-wait` | `key`, `claim` (section 9.11) | a worker whose attempt waits for an attempt of another worker |
 | `effect-done` | `key`, `claim` (section 9.11) | the claim's worker, once no attempt runs under the claim there |
 
-**Hello.** Each side sends a hello as its first frame, without waiting for the other's.
+**Hello.** Each side sends a hello as its first frame, without waiting for the other's. A worker that is still joining is the exception: it sends its hello to a peer that asks to join (section 9.7), before its answer, and on any other link once it runs, so that until then such a link does not open, and it sends another if it goes on as a later start meanwhile. Any other receiver ignores a later hello on the link.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 2. It is not the version of this document |
+| `version` | unsigned integer | the envelope version: 3. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -1368,7 +1367,7 @@ Sending:
 - A message addressed to a worker goes over the pooled link to that worker, opened to the worker's address if there is none, or relayed (section 9.8) if no direct link can be opened. A worker keeps at most one pooled link per peer worker; a link opened by either side serves both. The newest link a worker of the group opens replaces the pooled one. If the two links' hellos name different incarnations (section 2.5), the older link leads to an earlier start of that worker, which is gone: the worker closes it at once. If they name the same incarnation, both lead to the same process, and the replaced link stays open until either side closes it. Two relayed links between the same pair are the exception: both ends keep the one opened by the smaller peer ID (section 9.8).
 - A membership join request, which names an address but no worker, goes over a new link to that address: the address of the worker that admitted the newcomer (section 9.7).
 - A message that answers a worker not yet in the membership (the `Sync` that answers a `Join`) goes back over the link the request came in on.
-- If a link does not open within a count of the worker's own ticks (300 in the reference implementation, whose ticks come every 10 ms), the message is dropped, and the worker does not dial that address again for 50 more ticks. Membership tolerates lost messages. A join request that cannot be sent makes the newcomer try its next address at once (section 9.7).
+- If a link does not open within a count of the worker's own ticks (300 in the reference implementation, whose ticks come every 10 ms), the message is dropped, and the worker does not dial that address again for 50 more ticks. Membership tolerates lost messages. A membership join request that cannot be sent is sent again in a later round.
 
 The worker runs membership in **rounds**: it calls the state machine's `tick`, which carries no value, once per round of its own loop, by default every second. Before each tick it hands the state machine every membership message that has arrived. The pace decides no outcome: every wait in membership counts the worker's own rounds or fresh heartbeats of other workers, so a worker that runs slower or stalls delays its own verdicts and never hastens one. The **view** that placement and the platform interface use (`group.peers`, `group.place`) is the state machine's view: every worker that is alive or suspected. Its epoch is local to each worker (section 6.1). When a worker is declared dead or leaves, the worker closes its pooled link to it.
 
@@ -1785,31 +1784,63 @@ and the receiver closes the link after it; a peer that receives `refused` closes
 
 **Local identity.** On a Unix-socket link (section 4.3), the side that accepted the connection asks the operating system who the process at the other end is, when the connection is set up: its effective user id, its effective group id and, where the system reports it, its process id. Linux answers with `SO_PEERCRED`; macOS with `getpeereid` for the user and group and `LOCAL_PEEREPID` for the process. The admission decision sees this identity next to the credential and the detail, and a worker MUST take a local client's identity only from there, never from anything the client sends. A call from that connection carries the identity to the worker's program when the worker runs it itself; a call the worker forwards to another worker does not carry it, since only the operating system of the node can vouch for it. A process id names a process only while it runs, so a worker ties what it grants a local client to the connection, not to the process id. Links of other kinds have no local identity. The reference implementation offers local identity on Linux, macOS and the other systems with Unix sockets; on Windows, which would need named pipes, it has none, and a worker there cannot lend a hold (section 9.5.1).
 
-**Joining.** A newcomer listens first, so that its hello can carry its `listen` address. Then it tries the worker addresses it was given, in a random order, so that newcomers spread over the workers. On each it opens a link, sends its hello and
+**Joining.** A newcomer listens first, so that its hello can carry its `listen` address, and answers those that ask it from then on. It asks the workers at the addresses it was given, at most 64, several at once (up to 8 that have not answered yet, in the reference implementation) and in a random order, so that newcomers spread over the workers. The first admission wins. To ask, it opens a link, sends its hello and
 
 ```text
 {"join": {"id": <id>}}
 ```
 
-and waits for the answer, 5 seconds at most in the reference implementation. An address that cannot be reached or does not answer in time is skipped. The worker answers with one of:
+and waits for the first answer for a count of its own ticks (section 9.2), 500 in the reference implementation, the opening of the link included. The worker answers with one of:
 
 | Answer | Fields | Meaning |
 |---|---|---|
 | `admitted` | `id`; `worker`: the newcomer's worker id; `epoch` and `members`: the worker's view; `seed`: the group's placement seed, a byte string (section 6.2); `earlier`: if the worker knew the newcomer's worker id before this start, the last earlier incarnation it has taken in (section 2.5), 0 if it only saw the worker id in a view or a replica set; left out otherwise | the newcomer may join |
-| `refused` | `id`; `reason`; `message`: text for people; `incarnation`: with the reason `superseded`, the newest incarnation of the newcomer that the sender knows, absent otherwise | the newcomer may not join through this worker; on `denied` it does not try other addresses, on any other reason it tries the next one |
+| `joining` | `id`; `reports`: an array of reports, below | the worker is joining itself: it will send `admitted` or close the link once its own join has ended, and another `joining` whenever the reports change |
+| `refused` | `id`; `reason`; `message`: text for people; `incarnation`: with the reason `superseded`, the newest incarnation of the newcomer that the sender knows, absent otherwise | the newcomer may not join through this worker; `denied` ends its join, `superseded` has it start over as a later start, below, and any other reason settles this address |
 
 The reasons:
 
 | `reason` | When |
 |---|---|
 | `denied` | the worker's admission decision refused the newcomer, or the newcomer runs another service or package |
-| `not-announced` | the worker cannot tell the group: it has left its group. A worker that is still joining a group itself holds the `join` and answers once its own join has completed (its list of workers arrived), so that workers started together find each other in any order |
-| `superseded` | the worker has heard of a later start of the newcomer's worker id (section 2.5): the newcomer takes a later incarnation and asks the same worker again. A worker refuses the hello of a worker that runs for the same reason |
+| `not-announced` | the worker cannot tell the group: it has left its group |
+| `superseded` | the worker has heard of a later start of the newcomer's worker id (section 2.5). A worker refuses the hello of a worker that runs for the same reason |
 | `unknown` | any other reason |
 
-A reader MUST treat a reason it does not know as `unknown`. A refusal other than `denied` is about that worker, not about the newcomer, and so is a worker that holds the `join` longer than the newcomer waits. So the newcomer goes on to its next address. An address that refused is not asked again; one that gave no answer is asked again once every other address was, up to a count of attempts. The reference implementation makes 3 attempts at an address, waits 500 of its own ticks (section 9.2) for each answer, the opening of the link included, and 50 ticks before it starts over the addresses. Joining fails only when every address refused or had its attempts, with the last refusal, or, if none refused, with every address's failure. A `denied` refusal ends the join, since every worker of the group runs the same service and package and the same decision applies.
+A reader MUST treat a reason it does not know as `unknown`. A `denied` refusal ends the join, since every worker of the group runs the same service and package and the same decision applies. Any other refusal is about that worker, not about the newcomer.
 
-**A new start replaces the earlier one.** A worker joins once, when it starts, so a `join` comes from a start that is starting now. Before it admits the newcomer, the worker that answers closes every other link it holds from a worker of its group with the same worker id whose hello names another incarnation (section 2.5): those lead to an earlier start of the same worker, which is gone. Links whose hello names the same incarnation lead to the newcomer itself and stay open. No answer is waited for, and nothing is refused: two live processes that hold the same peer key are outside the fault model (a peer key identifies one process), and of two such processes, the one that joins last takes the other's place.
+An address is **settled** once its worker refused, or once a count of attempts in a row got no answer (3 in the reference implementation). A link that closes before `admitted` or `refused` came is an attempt without an answer. A link that carried `joining` counts no attempt while it is open, however long that is, and its address is not settled. As long as the join lasts, the newcomer asks every address again that did not admit it, settled or not, after a pause (50 ticks in the reference implementation), those that are not settled first. Any answer but a refusal makes a settled address open again.
+
+**Reports.** A worker that is joining tells those that ask it what its own join depends on, so that each can tell when nobody can admit it ([foundations.md, section 13](foundations.md#13-links-admission-and-permissions)). A report is a map:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `of` | start | the start the report is of |
+| `number` | unsigned integer | grows with each change of the report; of two reports of one start, the one with the larger number holds |
+| `founds` | boolean, optional | whether the worker starts a group when nobody can admit it; absent means false |
+| `on` | array of starts, optional | the starts behind its addresses that are not settled; absent while one of those addresses has not answered `joining` |
+
+A start is a map of `worker` (a worker id) and `incarnation` (section 2.5), which a worker takes for the sender of a frame from the link's peer ID and the hello. The first `joining` on a link holds the sender's own report and those of the starts it depends on, followed through their reports, as far as it knows them; each later one holds the reports with a larger number than the link has carried, and is sent only if there are some. After each frame, both ends forget the reports, of those the link carried, that the sender's own does not lead to. A worker merges the reports of all its open links, and drops those of a link that closes.
+
+A frame MUST NOT carry more than 256 reports, a report MUST NOT name more than 64 starts, and no more than 256 reports may be left on a link after a frame. The receiver closes a link that breaks these bounds, or that does not carry the sender's own report, and takes the attempt for one without an answer, but does not settle the address by it alone. A sender that depends on more starts than that leaves `on` out of its own report: whoever depends on it then takes it for one that anybody may still admit, and does not found.
+
+A worker believes a report only once it has admitted the sender's hello, as a worker of its own service and package; `joining` from any other is no answer.
+
+**A start that was passed.** A newcomer that is refused with `superseded` takes a later incarnation (section 2.5), and from then on it is that start: it closes its requests that are under way, since an admission of the start before counts for nothing, and asks their addresses again with a new hello, that of the worker that refused first. To each newcomer that waits for it, it sends a new `hello` on the same link, and then a `joining` with the report of its new start. A worker that gets a second hello while it waits takes the reports that follow for those of the new start, and keeps none that the link carried before. Only a worker that is joining sends a second hello on a link.
+
+**When nobody can admit a worker.** Once every address of a worker is settled or answered `joining`, and the same holds for every start it depends on, followed all the way through, no admission can reach any of them. What the worker does then is its program's setting:
+
+| Setting | The worker |
+|---|---|
+| `fail` (the default) | fails, with the last refusal, or, if none refused, with every address's failure; it waits instead while one of the starts it depends on may found |
+| `wait` | keeps asking until it is admitted or denied, or the program drops the start |
+| `found` | starts a group, with the listeners it has, and answers `admitted` to those that wait for it; of several such workers that depend on each other, only the one with the smallest start (worker id, then incarnation) does, and one that depends on another that does not depend on it waits for that one |
+
+At most one worker of a group SHOULD be set to `found`. With two, one group starts as long as one of them depends on the other; if neither does, since neither's addresses lead to the other, each starts a group of its own, and the groups do not merge. A crash of a worker between the two can have the same effect: one of them finds its address silent, while the other still goes by the reports from before. A worker set to `wait` or `fail` is admitted only by workers its own addresses lead to: it learns no address from those that ask it. A worker given no address starts a group. These rules decide which group a worker is in, and nothing about the first set of a key or a hold, which follows from the views of the workers that use it first (section 13, item 26).
+
+A worker that was admitted, but has not received its group's list of workers yet, answers `joining` with a report of its own that has no `on`, and `admitted` once the list has come. A start that fails closes its links and releases the addresses it listens on before it reports the failure.
+
+**A new start replaces the earlier one.** A worker joins once, when it starts, so a `join` comes from a start that is starting now. Before it admits the newcomer, the worker that answers closes every other link it holds from a worker of its group with the same worker id whose hello names another incarnation (section 2.5): those lead to an earlier start of the same worker, which is gone. Links whose hello names the same incarnation lead to the newcomer itself and stay open. No answer is waited for. If that process still runs, it learns that it was passed, and ends (section 2.5).
 
 An admitted newcomer derives the salt from `seed`, closes the link, and joins the group's gossip membership (section 9.2) through the worker that admitted it. The other workers learn about it from gossip, and each runs its own admission when the newcomer first opens a link to it. The newcomer's view fills in from membership; the `members` of the answer are informational.
 
@@ -2017,7 +2048,7 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 1 in the hello | the frames of section 9 |
+| Envelope | `version` 3 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:

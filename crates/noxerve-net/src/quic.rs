@@ -36,19 +36,24 @@
 //! [`Admission`]: crate::Admission
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ConnectionError, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use quinn::{
+    AsyncUdpSocket, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream,
+    TransportConfig, UdpPoller, VarInt,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use x509_parser::oid_registry::OID_SIG_ED25519;
 
@@ -254,7 +259,19 @@ impl Link for QuicLink {
 
     async fn listen(&self, addr: &LinkAddr) -> Result<Box<dyn Listener>, LinkError> {
         let bind = self.resolve(addr).await?;
-        let endpoint = Endpoint::server(self.server_config()?, bind)?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| LinkError::Handshake("no async runtime found".into()))?;
+        let (held, freed) = oneshot::channel();
+        let socket = Socket {
+            inner: runtime.wrap_udp_socket(std::net::UdpSocket::bind(bind)?)?,
+            _held: held,
+        };
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(self.server_config()?),
+            Arc::new(socket),
+            runtime,
+        )?;
         let local = endpoint.local_addr()?;
         let (tx, rx) = mpsc::channel(16);
         let task = tokio::spawn(accept_loop(
@@ -268,6 +285,7 @@ impl Link for QuicLink {
             local,
             incoming: tokio::sync::Mutex::new(rx),
             task,
+            freed: Some(freed),
         }))
     }
 
@@ -372,6 +390,68 @@ struct QuicListener {
     local: SocketAddr,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Box<dyn Connection>>>,
     task: JoinHandle<()>,
+    /// Ends once the socket is closed.
+    freed: Option<oneshot::Receiver<()>>,
+}
+
+/// The UDP socket of a listener, which tells when it is closed: once the
+/// endpoint and every connection on it are gone.
+#[derive(Debug)]
+struct Socket {
+    /// Dropped before `_held`, so that the socket is closed by then.
+    inner: Arc<dyn AsyncUdpSocket>,
+    _held: oneshot::Sender<()>,
+}
+
+/// A poller of a [`Socket`], which keeps it open.
+#[derive(Debug)]
+struct Poller {
+    inner: Pin<Box<dyn UdpPoller>>,
+    _socket: Arc<Socket>,
+}
+
+impl AsyncUdpSocket for Socket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(Poller {
+            inner: self.inner.clone().create_io_poller(),
+            _socket: self,
+        })
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+impl UdpPoller for Poller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.inner.as_mut().poll_writable(cx)
+    }
 }
 
 #[async_trait]
@@ -387,6 +467,19 @@ impl Listener for QuicListener {
             .recv()
             .await
             .ok_or(LinkError::Closed)
+    }
+
+    /// Each connection ends as RFC 9000, section 10.2, has it: this side
+    /// sends its close, and keeps the connection for three probe timeouts
+    /// to answer late packets with it. The transport takes them from the
+    /// round trip it measured, so a peer that is silent ends them too.
+    async fn release(mut self: Box<Self>) {
+        let freed = self.freed.take();
+        self.endpoint.close(VarInt::from_u32(CLOSE_NORMAL), b"");
+        drop(self);
+        if let Some(freed) = freed {
+            let _ = freed.await;
+        }
     }
 }
 

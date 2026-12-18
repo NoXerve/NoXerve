@@ -13,6 +13,7 @@
 //! |---|---|
 //! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential and detail |
 //! | [`Frame::Join`] | a newcomer asks the member it contacted to let it into the group |
+//! | [`Frame::Joining`] | the answer of a worker that is joining itself: wait on this link; what it and the workers it waits for depend on |
 //! | [`Frame::Admitted`] | the member's yes to a [`Frame::Join`]: what the newcomer needs to start |
 //! | [`Frame::Refused`] | the member's no to a hello or a join, with the reason; the link closes |
 //! | [`Frame::Membership`] | one membership message (`noxerve-membership`), between workers of one service |
@@ -49,7 +50,7 @@ use serde::{Deserialize, Serialize};
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -74,6 +75,10 @@ pub enum Frame {
     Hello(Hello),
     /// A newcomer asks to join the sender's group.
     Join(Join),
+    /// The answer to a [`Join`] from a worker that is joining itself: the
+    /// newcomer's answer follows on this link once the sender's own join
+    /// ends. Sent again as the reports in it change.
+    Joining(Joining),
     /// The answer to a [`Join`] that lets the newcomer in.
     Admitted(Admitted),
     /// The receiver refused the sender's hello or join. The sender closes
@@ -154,12 +159,61 @@ pub struct Hello {
 
 /// A newcomer's request to join the receiver's group. The receiver has
 /// already admitted the newcomer's [`Hello`]; it answers with
-/// [`Frame::Admitted`] or [`Frame::Refused`].
+/// [`Frame::Admitted`] or [`Frame::Refused`], or first with
+/// [`Frame::Joining`] if it is joining a group itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Join {
     /// Matches the answer.
     pub id: u64,
+}
+
+/// The most addresses a worker may join through, and so the most starts a
+/// [`Report`] names (protocol.md, section 9.7).
+pub const MAX_JOIN_ADDRESSES: usize = 64;
+
+/// The most reports a [`Joining`] frame carries, and the most a newcomer
+/// keeps from one link (protocol.md, section 9.7).
+pub const MAX_REPORTS: usize = 256;
+
+/// One start of a worker: its id and the incarnation of that start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Start {
+    /// The worker.
+    pub worker: WorkerId,
+    /// Its incarnation.
+    pub incarnation: u64,
+}
+
+/// What one start of a worker that is joining says of its join: which
+/// starts it waits for. Of two reports of one start, the one with the
+/// larger number holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Report {
+    /// The start the report is of.
+    pub of: Start,
+    /// Grows with every change of the report.
+    pub number: u64,
+    /// Whether it starts a group when no admission can reach it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub founds: bool,
+    /// The starts that can still admit it, all of them joining themselves;
+    /// `None` while anyone else can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<Vec<Start>>,
+}
+
+/// The answer to a [`Join`] of a worker that is joining itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Joining {
+    /// The request's id.
+    pub id: u64,
+    /// The sender's own report and those of the starts it depends on, as
+    /// far as they changed since it last sent them on this link.
+    pub reports: Vec<Report>,
 }
 
 /// What a newcomer needs to start: the answer to a [`Join`].
@@ -1805,6 +1859,27 @@ mod tests {
             detail: BTreeMap::new(),
         }));
         round_trip(Frame::Join(Join { id: 1 }));
+        let start = |worker| Start {
+            worker,
+            incarnation: 2,
+        };
+        round_trip(Frame::Joining(Joining {
+            id: 1,
+            reports: vec![
+                Report {
+                    of: start(1),
+                    number: 3,
+                    founds: true,
+                    on: Some(vec![start(4)]),
+                },
+                Report {
+                    of: start(4),
+                    number: 1,
+                    founds: false,
+                    on: None,
+                },
+            ],
+        }));
         round_trip(Frame::Admitted(Admitted {
             id: 1,
             worker: 7,

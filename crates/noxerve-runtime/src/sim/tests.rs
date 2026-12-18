@@ -11,6 +11,7 @@ use crate::{BlobId, FailureKind, Reply, Value, Worker, WorkerId};
 
 mod gone;
 mod passed;
+mod starts;
 
 const SERVICE: &str = "org.example.world";
 

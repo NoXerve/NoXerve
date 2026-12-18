@@ -62,6 +62,7 @@ use crate::driver::{DIAL_TICKS, Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::incarnation::KnownStarts;
+use crate::joining;
 use crate::lend::Lending;
 use crate::machines::pacer::Every;
 use crate::machines::view::{self, ViewMachine};
@@ -74,7 +75,7 @@ use crate::wire::{
     Frame, Hello, HoldFrame, Invoke, LocalHold, LocalHoldAnswer, LocalHoldReply, MEMBERS, Refused,
     RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
-use crate::worker::{Admit, Decision, Detail, Event, OnEvent, PeerInfo, Presented, Role};
+use crate::worker::{Admit, Decision, Detail, Event, OnEvent, PeerInfo};
 
 /// How long a call waits by default.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
@@ -870,7 +871,7 @@ impl Mesh {
     }
 
     /// Takes in a new connection: hello first, then frames until it closes.
-    fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
+    pub(crate) fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
         self.adopt_with(conn, None)
     }
 
@@ -1202,51 +1203,19 @@ impl Mesh {
                 if link.hello.get().is_some() {
                     return;
                 }
-                if hello.version != wire::VERSION {
-                    let message = format!(
-                        "this worker speaks envelope version {}, not {}",
-                        wire::VERSION,
-                        hello.version
-                    );
+                if let Some(message) = joining::other_version(&hello) {
                     self.refuse(link, 0, RefusedReason::Unknown, message);
                     return;
                 }
-                let member = link.named
-                    && hello.service.as_deref() == Some(self.service.as_str())
-                    && hello.digest.as_deref() == Some(self.digest.as_str())
-                    && hello.listen.is_some()
-                    && link.worker != self.me;
-                let role = match (&hello.service, &hello.listen) {
-                    (Some(service), Some(_)) => Role::Worker {
-                        service: service.clone(),
-                        same_group: member,
-                    },
-                    _ => Role::Client,
+                let gate = joining::Gate {
+                    me: self.me,
+                    service: &self.service,
+                    digest: &self.digest,
+                    admit: &self.admit,
+                    credentials: self.credentials.as_ref(),
+                    named: link.named,
                 };
-                // The hello's credential, checked as an admission
-                // credential: for the peer's service, or for a client this
-                // worker's, from the peer ID the link proved.
-                let admission = match &self.credentials {
-                    Some(c) if !hello.credential.is_empty() => {
-                        let service = match &role {
-                            Role::Worker { service, .. } => service.as_str(),
-                            Role::Client => self.service.as_str(),
-                        };
-                        let request =
-                            noxerve_credential::Request::admit(service).with_peer(link.peer.0);
-                        Some(c.check(&hello.credential, &request))
-                    }
-                    _ => None,
-                };
-                let decision = (self.admit)(&Presented {
-                    peer: link.peer,
-                    worker: link.worker,
-                    role: &role,
-                    credential: &hello.credential,
-                    admission: admission.as_ref(),
-                    detail: &hello.detail,
-                    local: link.local,
-                });
+                let (member, decision) = gate.decide(link.peer, link.local, &hello);
                 let incarnation = hello.incarnation.filter(|_| member);
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
@@ -1293,7 +1262,7 @@ impl Mesh {
                 let mesh = self.clone();
                 let link = link.clone();
                 self.driver.spawn(async move {
-                    let frame = match mesh.answer_join(&link).await {
+                    let frame = match mesh.answer_join(&link, join.id).await {
                         Ok(mut admitted) => {
                             admitted.id = join.id;
                             Frame::Admitted(admitted)
@@ -1308,7 +1277,7 @@ impl Mesh {
                     let _ = link.post(&frame);
                 });
             }
-            Frame::Admitted(_) => {}
+            Frame::Admitted(_) | Frame::Joining(_) => {}
             Frame::Membership(message) => {
                 if !link.is_member() {
                     return;
@@ -1582,7 +1551,11 @@ impl Mesh {
     }
 
     /// Whether the newcomer on `link` may join, and if so what it needs.
-    async fn answer_join(&self, link: &Arc<Link>) -> Result<Admitted, (RefusedReason, String)> {
+    async fn answer_join(
+        &self,
+        link: &Arc<Link>,
+        id: u64,
+    ) -> Result<Admitted, (RefusedReason, String)> {
         if !link.is_member() {
             return Err((
                 RefusedReason::Denied,
@@ -1592,10 +1565,11 @@ impl Mesh {
                 ),
             ));
         }
-        // A worker that is joining itself answers once its own join
-        // completes, so that workers started together find each other
-        // whatever the order; the newcomer gives up on it, and tries its
-        // next address, if that takes too long.
+        // Between a worker's own admission and its group's list of workers,
+        // it says that it is joining, and that a member may admit it, so
+        // that the newcomer waits on this link. It is the last report of
+        // this start.
+        let mut told = false;
         loop {
             let woken = self.in_group.notified();
             tokio::pin!(woken);
@@ -1608,6 +1582,21 @@ impl Mesh {
                         RefusedReason::NotAnnounced,
                         "this worker has left its group".into(),
                     ));
+                }
+                _ if !told => {
+                    told = true;
+                    let _ = link.post(&Frame::Joining(wire::Joining {
+                        id,
+                        reports: vec![wire::Report {
+                            of: wire::Start {
+                                worker: self.me,
+                                incarnation: self.incarnation,
+                            },
+                            number: u64::MAX,
+                            founds: false,
+                            on: None,
+                        }],
+                    }));
                 }
                 _ => {}
             }
