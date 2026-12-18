@@ -713,3 +713,39 @@ fn a_worker_alone_catches_up_at_once() {
         ]
     );
 }
+
+/// A worker that was down all the while another caught up is asked as it
+/// comes back, and for every pin: what it leaves out as known to all may be
+/// known to nobody who answered.
+#[test]
+fn a_worker_that_comes_back_is_asked_for_all_it_knows() {
+    let seen = [1, 3];
+    let mut m = Pins::new(1, 7);
+    m.restore([2, 3], true);
+    let mut out = Vec::new();
+    m.step(catch_up(vec![3], true), &mut out);
+    m.step(Input::View(vec![1, 3]), &mut out);
+    m.step(Input::Complete, &mut out);
+    m.step(answer(3, &seen, true), &mut out);
+    m.step(workers(3, &seen), &mut out);
+    assert!(
+        out.iter().any(|o| matches!(o, Output::Learned(_))),
+        "{out:?}"
+    );
+    out.clear();
+    m.step(Input::Stored, &mut out);
+    assert_eq!(m.unheard(), [2]);
+    out.clear();
+    m.step(Input::View(vec![1, 2, 3]), &mut out);
+    let asked = |o: &Output| {
+        matches!(
+            o,
+            Output::Ask {
+                to: 2,
+                all: true,
+                ..
+            }
+        )
+    };
+    assert!(matches!(&out[..], [o] if asked(o)), "{out:?}");
+}
