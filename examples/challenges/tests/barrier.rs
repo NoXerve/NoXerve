@@ -31,9 +31,12 @@ fn wait(w: &Worker, round: u64, clock: &Arc<Clock>) -> tokio::task::JoinHandle<u
     })
 }
 
+/// Worker `w` arrives at `round`; returns when it began to. Another worker
+/// may hear of the arrival, and pass, before this returns.
 async fn arrive(w: &Worker, round: u64, clock: &Clock) -> u64 {
+    let began = clock.now();
     barrier::arrive(w, round).await.unwrap();
-    clock.now()
+    began
 }
 
 /// Whether worker `w`'s copy holds `n` arrivals at `round`.
