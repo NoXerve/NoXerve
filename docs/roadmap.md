@@ -184,7 +184,7 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] Stored `blob` items read back and checked in bounded steps, so that a damaged copy is found and fetched again before it is needed
 - [x] The driver's interfaces: every task, listener, link, wait and stored file of a worker goes through them, denied elsewhere by lint, and a seeded world runs groups of whole workers in one thread
 - [ ] The deterministic core finished: `replicas`, `holds` and the rest of `links` and `calls` as state machines under the driver's single loop
-- [ ] Protocol version 1 on the wire: a negotiated frame size, strict canonical decoding of NoxDataType, an envelope with versions that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)
+- [ ] Protocol version 1, the first stable wire format (not the envelope version in the hello, which only keeps builds that differ apart): a negotiated frame size, strict canonical decoding of NoxDataType, an envelope whose version is negotiated and that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)
 - [ ] The whole peer ID checked on relayed links, not 63 bits of it (item 30)
 - [ ] `quic://` link addresses without DNS names (item 16)
 - [ ] Bounds on the evaluation of credentials fixed by the protocol (item 24)

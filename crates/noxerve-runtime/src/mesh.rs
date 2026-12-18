@@ -3090,6 +3090,16 @@ mod tests {
         peer: PeerId,
         incarnation: u64,
     ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+        link_of_version(mesh, peer, incarnation, wire::VERSION)
+    }
+
+    /// The same, with a hello of envelope version `version`.
+    fn link_of_version(
+        mesh: &Arc<Mesh>,
+        peer: PeerId,
+        incarnation: u64,
+        version: u32,
+    ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let fed = Arc::new(Fed {
             peer,
@@ -3115,7 +3125,7 @@ mod tests {
             }
         }
         mesh.adopt(Box::new(Shared(fed.clone())));
-        let hello = Mesh::hello_from(
+        let mut hello = Mesh::hello_from(
             "org.example.starts",
             "",
             "quic://127.0.0.1:9",
@@ -3123,6 +3133,7 @@ mod tests {
             &[],
             &Detail::default(),
         );
+        hello.version = version;
         tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
             .unwrap();
         (fed, tx)
@@ -3176,6 +3187,41 @@ mod tests {
         })
         .await;
         assert!(!third.closed.load(Ordering::Relaxed));
+        mesh.leave().await;
+    }
+
+    /// A worker of another envelope version, older or newer, is refused at
+    /// its hello: its join is not answered, and it never becomes a member,
+    /// so no answer of its replicas is ever read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_of_another_version_is_refused() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        let listener = crate::serve::listen(
+            Arc::new(PeerKey::generate().unwrap()),
+            &"quic://127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let at = listener.local_addr().to_string();
+        mesh.start(vec![listener], at, vec![], None, Default::default());
+        for version in [wire::VERSION - 1, wire::VERSION + 1] {
+            let peer = PeerKey::generate().unwrap().peer_id();
+            let (link, tx) = link_of_version(&mesh, peer, 7, version);
+            tx.send(wire::encode(&Frame::Join(wire::Join { id: 5 })).unwrap())
+                .unwrap();
+            until("the link closes", || link.closed.load(Ordering::Relaxed)).await;
+            let sent = link.sent.lock().unwrap();
+            assert!(
+                sent.iter()
+                    .any(|f| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Unknown)),
+                "{sent:?}"
+            );
+            assert!(
+                !sent.iter().any(|f| matches!(f, Frame::Admitted(_))),
+                "{sent:?}"
+            );
+            assert!(!mesh.pool.lock().unwrap().contains_key(&worker_id(&peer)));
+        }
         mesh.leave().await;
     }
 

@@ -1,6 +1,6 @@
 # NoXerve protocol, version 0 (draft)
 
-Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, and section 14, caller credentials, are version 0 and provisional: they describe the reference implementation and will change. Sections marked "to be specified" are reserved.
+Status: draft. This document specifies what the code defines today. Section 9, the frames that workers and clients exchange on a link, and section 14, caller credentials, are version 0 and provisional: they describe the reference implementation and will change. Version 0 is the version of this document, the protocol as specified; the **envelope version** in a hello (section 9.1) is a separate number, which rises with every change that two builds of section 9 must not mix, also while the document stays at version 0. Sections marked "to be specified" are reserved.
 
 ## 1. Introduction
 
@@ -1312,7 +1312,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 0 |
+| `version` | unsigned integer | the envelope version: 1. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -1320,7 +1320,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `detail` | map of text to text, optional | facts about the sender, such as a name; absent means empty |
 | `incarnation` | unsigned integer, optional | the sending worker's incarnation (section 2.5); absent for a client |
 
-On receiving a hello, the receiver first decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hello has the receiver's `version`, the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
+On receiving a hello with another `version` than its own, the receiver MUST answer with a `refused` frame of reason `unknown`, close the link, and take nothing else from that peer: an answer's fields and what they allow, such as which pin an `unpin` ends (section 9.5), hold only between peers of one version. Otherwise it decides admission (section 9.7). A refused peer gets a `refused` frame and the link closes; the receiver reads nothing else from it. An admitted peer is treated as a **worker** of the receiver's group if and only if the hello has the same `service` and `digest` as the receiver, and a `listen` address, and the peer is not the receiver itself. Only workers of the same service and the same package therefore form a group. A worker MUST ignore `membership`, `state`, `hold` and `blob` frames from a peer that is not a worker, and MUST refuse invocations by name and relayed streams from it (sections 9.4 and 9.8). Calls and invocations of exported callables are accepted from any admitted peer.
 
 **Requests and replies.** `call` and `invoke` are requests. The sender chooses `id`, unique among its requests still open on this connection; the receiver answers each with one `reply` that carries the same `id`. Replies may come in any order. `result` is a map with one entry: `{"Ok": returned}` or `{"Err": failure}`.
 
@@ -1994,14 +1994,14 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 0 in the hello | the frames of section 9 |
+| Envelope | `version` 1 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:
 
 1. A change to the bytes of a link's handshake, header or framing MUST come with a new ALPN ID or header, and for the Unix link new labels. A side MUST refuse an ALPN ID or header it does not know; it MUST NOT guess.
 2. A link MAY offer several ALPN IDs to let peers of different versions meet; the connection then follows the version TLS negotiated.
-3. A frame names its kind by the single key of its CBOR map (section 9.1). In version 0, a frame that does not decode ends the connection; a worker that receives a hello with another version takes no part in membership or state with that peer.
+3. A frame names its kind by the single key of its CBOR map (section 9.1). A frame that does not decode ends the connection, and so does a hello with another version. A change to a frame's fields, or to what an answer lets its receiver do, MUST raise the envelope version.
 4. Any change to the salt or score functions of section 6 changes almost every placement, so it MUST come with a new salt context string, and all workers that place work together MUST use the same one.
 5. NoxDataType receivers refuse unknown kind names (section 5.4), so a new kind MUST NOT be sent to a peer that has not shown it understands it. Peers will show it with a higher envelope version in their hello (section 9.1).
 6. Manifest readers refuse unknown keys (section 8.4), so a manifest that uses a new key is readable only by implementations that know it. New keys MUST be optional, with defaults that behave as a runtime that does not know the key.
@@ -2070,7 +2070,7 @@ The points below describe what the code does today where its behaviour looks acc
 14. **Manifest versions.** The manifest has no format version. `service.version` is checked as a semantic version only when a package is checked against its previous version (section 8.11), and an interface's version only by the WIT reader.
 15. **Version numbers.** This document is version 0, while the wire identifiers say 1 (section 10), and payloads carry no version marker.
 16. **DNS in QUIC addresses.** `quic://` accepts DNS names and resolves them with the operating system's resolver, while services themselves are found without DNS.
-17. **Envelope.** The frames of section 9 are version 0: one version number in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
+17. **Envelope.** The frames of section 9 have one version number, in the hello, no negotiation, and no way to skip an unknown frame kind or field. A membership message is the serde form of the reference crate's own types (section 9.2) rather than a form this document defines field by field.
 18. **Local admission.** Each worker decides admission on its own (section 9.7). Workers whose decisions differ about one peer cannot all reach it: a worker that refuses it suspects it, and the others may see it suspected and refuted in turn. Nothing checks that the workers of a group decide alike.
 19. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
 20. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
