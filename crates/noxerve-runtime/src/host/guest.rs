@@ -271,8 +271,9 @@ impl peer::Host for WorkerState {
         args: WitPayload,
     ) -> wasmtime::Result<Result<WitPayload, WitError>> {
         let choose = |mesh: &Mesh, _: &Pedigree, _: u32| {
-            let order = mesh.key_order(&key, false);
-            (!order.is_empty()).then(|| order[attempt as usize % order.len()])
+            let others = mesh.view().members().len().saturating_sub(1);
+            let at = (attempt as usize).checked_rem(others)?;
+            mesh.key_order(&key, false, at + 1).get(at).copied()
         };
         self.call_chosen(choose, function, args).await
     }

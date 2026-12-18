@@ -35,6 +35,7 @@
 
 mod gossip;
 pub(crate) mod leave;
+mod ranking;
 pub(crate) mod relay;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -202,6 +203,9 @@ pub(crate) struct Mesh {
     listen: OnceLock<String>,
     /// The view as the `view` state machine last gave it.
     view: RwLock<View>,
+    /// What [`Mesh::changes`] counts.
+    changes: AtomicU64,
+    rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
     /// Told once the first view is complete.
@@ -285,6 +289,8 @@ impl Mesh {
             started: config.driver.moment(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
+            changes: AtomicU64::new(0),
+            rankings: ranking::Rankings::default(),
             core: Mutex::new(machines::Core::new(
                 calls::Calls::new(draw_key.clone(), config.loads),
                 blob_machines,
@@ -329,29 +335,6 @@ impl Mesh {
     /// The current view of the service's workers.
     pub fn view(&self) -> View {
         self.view.read().expect("view lock").clone()
-    }
-
-    /// The `k` workers placement ranks first for `key` in `domain`.
-    pub fn place_in(&self, domain: &[u8], key: &[u8], k: usize) -> Vec<WorkerId> {
-        noxerve_placement::place(&self.salt, &self.view(), domain, key, k)
-    }
-
-    /// The `k` of `members` that placement ranks first for `key` in
-    /// `domain`, in rank order.
-    pub(crate) fn place_among(
-        &self,
-        members: impl IntoIterator<Item = WorkerId>,
-        domain: &[u8],
-        key: &[u8],
-        k: usize,
-    ) -> Vec<WorkerId> {
-        let view = noxerve_placement::View::new(0, members);
-        noxerve_placement::place(&self.salt, &view, domain, key, k)
-    }
-
-    /// The `k` workers responsible for `key`, as `group.place` answers.
-    pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
-        self.place_in(self.service.as_bytes(), key, k)
     }
 
     /// The placement salt.
@@ -528,6 +511,7 @@ impl Mesh {
                 Some(v) => announced.insert(key.to_string(), v),
                 None => announced.remove(key),
             };
+            self.changes.fetch_add(1, Ordering::Release);
         }
         self.publish_meta();
     }
@@ -813,6 +797,7 @@ impl Mesh {
                 _ => None,
             }) {
                 *self.view.write().expect("view lock") = view.clone();
+                self.changes.fetch_add(1, Ordering::Release);
             }
         }
         then();
@@ -1680,7 +1665,7 @@ impl Mesh {
         deadline: Deadline,
         from: Origin,
     ) -> Answer {
-        let how = calls::How::Key(self.ranked(&key, true));
+        let how = calls::How::Key(self.key_order(&key, true, calls::TRIES));
         self.routed(how, function, args, handles, deadline, from)
             .await
     }
@@ -1708,7 +1693,7 @@ impl Mesh {
         let how = calls::How::Any {
             here,
             request: pedigree.request,
-            candidates: self.candidates(),
+            own: self.own(),
         };
         let from = Origin {
             pedigree: Some(pedigree),
@@ -1768,7 +1753,7 @@ impl Mesh {
                         id,
                         failure,
                         now: self.driver.now(),
-                        candidates: any.then(|| self.candidates()),
+                        own: any.then(|| self.own()),
                     });
                 }
                 Some(calls::Output::Return(_)) => {
@@ -1787,74 +1772,6 @@ impl Mesh {
                     ));
                 }
             }
-        }
-    }
-
-    /// The health a worker announces, serving if it announced none.
-    fn health_of(&self, id: WorkerId) -> crate::worker::Health {
-        crate::nodes::info(self, id).map_or(crate::worker::Health::Serving, |p| p.health)
-    }
-
-    /// Placement's full ranking for `key` over the view (without this
-    /// worker unless `here`), with each worker's health.
-    fn ranked(&self, key: &[u8], here: bool) -> Vec<(WorkerId, crate::worker::Health)> {
-        let view = self.view();
-        let mut ranked = self.place(key, view.members().len());
-        if !here {
-            ranked.retain(|&w| w != self.me);
-        }
-        ranked.into_iter().map(|w| (w, self.health_of(w))).collect()
-    }
-
-    /// The workers a call without a key may go to, as they stand now.
-    fn candidates(&self) -> calls::Candidates {
-        calls::Candidates {
-            members: self
-                .view()
-                .members()
-                .iter()
-                .map(|&w| (w, self.health_of(w)))
-                .collect(),
-            me: (self.me, self.health_of(self.me)),
-            clock: self.now(),
-        }
-    }
-
-    /// Where a call with `key` goes, and its retries: placement's full
-    /// ranking over the view (without this worker unless `here`), the
-    /// first worker within the load bound first, then the rest in rank
-    /// order.
-    pub(crate) fn key_order(&self, key: &[u8], here: bool) -> Vec<WorkerId> {
-        let ranked = self.ranked(key, here);
-        match self.step_calls(calls::Input::Order(ranked))[..] {
-            [calls::Output::Order(ref order)] => order.clone(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Where attempt `attempt` of the call `request` goes, without a key:
-    /// the power of two choices over the view's workers not in `tried`,
-    /// with this worker as a third candidate when `here` is true; this
-    /// worker is left out otherwise. The two are drawn at the call's
-    /// request id and the attempt (protocol.md, section 6.10), so an
-    /// attempt draws the same whatever other calls drew before it.
-    pub(crate) fn choose_any(
-        &self,
-        here: bool,
-        tried: &[WorkerId],
-        request: &RequestId,
-        attempt: u32,
-    ) -> Option<WorkerId> {
-        match self.step_calls(calls::Input::Choose {
-            here,
-            tried: tried.to_vec(),
-            request: *request,
-            attempt,
-            candidates: self.candidates(),
-        })[..]
-        {
-            [calls::Output::Chosen(chosen)] => chosen,
-            _ => None,
         }
     }
 
