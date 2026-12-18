@@ -21,7 +21,8 @@ fn worker(key: &Path, dir: &Path) -> WorkerBuilder {
 /// The incarnation that the last start with this data directory took.
 fn incarnation(dir: &Path) -> u64 {
     let text = std::fs::read_to_string(dir.join("incarnation")).unwrap();
-    text.trim().parse().unwrap()
+    let number = text.split_whitespace().next();
+    number.unwrap().parse().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -78,33 +79,39 @@ async fn an_earlier_start_that_still_runs_ends() {
     assert_eq!(ended.expect("the first start ends"), later);
     first.shutdown().await;
 
+    // What the first start stored is of a line that the second passed.
+    assert!(one.join("registers").exists());
     let first = start(one).await.unwrap();
-    assert_eq!(incarnation(one), later + 1);
+    assert!(incarnation(one) > later);
+    let aside = one.join("passed").join(later.to_string());
+    assert!(aside.join("registers").exists());
     for w in [first, second, founder] {
         w.shutdown().await;
     }
 }
 
-/// A directory that is an old copy is refused: what its worker promised
+/// A directory that is an old copy is set aside: what its worker promised
 /// since is not in it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_old_copy_of_a_directory_is_refused() {
+async fn an_old_copy_of_a_directory_is_set_aside() {
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let founder = worker(&dirs[0].path().join("key"), dirs[0].path());
     let founder = founder.start().await.unwrap();
     let at = founder.addrs()[0].clone();
     let key = dirs[0].path().join("other");
-    let start = || worker(&key, dirs[1].path()).join(at.clone()).start();
+    let dir = dirs[1].path();
+    let start = || worker(&key, dir).join(at.clone()).start();
     start().await.unwrap().shutdown().await;
-    let copy = std::fs::read(dirs[1].path().join("incarnation")).unwrap();
-    for _ in 0..2 {
-        start().await.unwrap().shutdown().await;
-    }
-    std::fs::write(dirs[1].path().join("incarnation"), copy).unwrap();
-    let Err(refused) = start().await else {
-        panic!("an old copy started");
-    };
-    let refused = refused.to_string();
-    assert!(refused.contains("old copy"), "{refused}");
+    let copy = std::fs::read(dir.join("incarnation")).unwrap();
+    // The copy counts as many starts as the last one did.
+    start().await.unwrap().shutdown().await;
+    let last = incarnation(dir);
+    assert!(!dir.join("passed").exists());
+    std::fs::write(dir.join("incarnation"), copy).unwrap();
+    let again = start().await.unwrap();
+    assert!(incarnation(dir) > last);
+    let aside = dir.join("passed").join(last.to_string());
+    assert!(aside.join("registers").exists());
+    again.shutdown().await;
     founder.shutdown().await;
 }

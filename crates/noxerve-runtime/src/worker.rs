@@ -92,7 +92,7 @@ use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
-use crate::storage::StoragePath;
+use crate::storage::{OfStart, StoragePath};
 use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, Frame, Join, RefusedReason, Stored};
 
@@ -211,7 +211,10 @@ pub enum Gone {
 }
 
 /// Something that changed in the group, as this worker sees it.
+///
+/// More events may come: a match on it needs an arm for the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// A worker entered the view.
     Joined(PeerInfo),
@@ -235,8 +238,10 @@ pub enum Event {
     /// call's caller got an error; the worker keeps serving.
     Fault(String),
     /// Another worker knows a later start of this worker id. This start has
-    /// stopped: shut it down, and start the worker again. With the same
-    /// data directory, the next start takes a later incarnation.
+    /// stopped: shut it down, and start the worker again. Its state is of a
+    /// line of starts that was passed, such as one restored from a backup.
+    /// The next start moves it to `passed/` in the data directory, takes a
+    /// later incarnation, and recovers as a worker that lost its state.
     Superseded {
         /// The incarnation of the later start.
         incarnation: noxerve_replication::Incarnation,
@@ -1094,10 +1099,10 @@ impl WorkerBuilder {
             .driver
             .take()
             .unwrap_or_else(|| crate::driver::Driver::os(key.clone()));
-        let data_dir = self
-            .data_dir
-            .take()
-            .map(|d| StoragePath::new(driver.platform().storage(), d));
+        let data_dir = self.data_dir.take().map(|d| {
+            let files = OfStart::new(driver.platform().storage());
+            StoragePath::new(Arc::new(files), d)
+        });
         let mut taken = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
         let starts = Arc::new(Starts::open(data_dir.as_ref())?);
 
@@ -1221,17 +1226,26 @@ impl WorkerBuilder {
             starts: starts.clone(),
             driver,
         });
-        // A member before this start whose register state is gone (no data
-        // directory, or one that holds none) has lost its state.
+        // A worker that the group knows from before this start, and whose
+        // register state is gone (no data directory, or one that holds
+        // none), has lost its state. It need not be a member still: it may
+        // have left, or have been declared dead.
         let fresh = match &data_dir {
             Some(dir) => mesh.state.open_dir(dir)?,
             None => true,
         };
-        if fresh && listed.contains(&me) {
+        let known = |a: &Admitted| a.earlier.is_some() || a.members.contains(&me);
+        if taken.is_passed() || (fresh && admitted.as_ref().is_some_and(known)) {
             mesh.state.lost_state()?;
         }
+        taken.settle()?;
         if mesh.state.is_amnesic() {
-            crate::replicas::Replicas::catch_up(&mesh, &listed);
+            // One that joins nobody asks every worker it has heard of.
+            let others = match &admitted {
+                Some(_) => listed,
+                None => starts.workers(),
+            };
+            crate::replicas::Replicas::catch_up(&mesh, &others);
         }
         // A start whose recovery a replica here recorded is known, also if
         // the list of starts missed it.
@@ -1426,7 +1440,7 @@ async fn handshake(
                     else {
                         break answer;
                     };
-                    if known < taken.get() {
+                    if !crate::incarnation::passes(known, taken.get()) {
                         break answer;
                     }
                     taken.raise(driver.platform(), known)?;
@@ -1937,7 +1951,10 @@ impl Worker {
     }
 
     /// Leaves the group, tells the others, closes every link and stops
-    /// serving. A hosted component's `lifecycle.stop` runs.
+    /// serving. A hosted component's `lifecycle.stop` runs. Once it
+    /// returns, this start sends, answers and stores nothing more, whoever
+    /// still has a handle on it: the program may start the worker again
+    /// with the same key and data directory.
     pub async fn shutdown(self) {
         self.mesh().leave().await;
         let stop = self.inner.stop.lock().expect("stop lock").take();

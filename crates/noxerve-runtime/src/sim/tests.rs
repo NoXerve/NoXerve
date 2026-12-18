@@ -9,6 +9,9 @@ use super::*;
 use crate::worker::{Functions, Swap};
 use crate::{BlobId, FailureKind, Reply, Value, Worker, WorkerId};
 
+mod gone;
+mod passed;
+
 const SERVICE: &str = "org.example.world";
 
 /// The machines of a group.
@@ -84,6 +87,7 @@ impl Group {
             .register("marks")
             .map("notes")
             .blob("files")
+            .hold("lead")
             .functions(functions)
             .driver(home.driver());
         if machine != 1 || self.up.lock().unwrap().len() > 1 {
@@ -250,7 +254,9 @@ impl Group {
     async fn note(&self, worker: &Worker, key: String) {
         let notes = worker.map("notes").unwrap();
         let value = Value::Text(key.clone());
-        if notes.put(key.as_bytes(), &value, vec![]).await.is_ok() {
+        // Only the worker itself has a write it took once it had left.
+        let put = notes.put(key.as_bytes(), &value, vec![]).await;
+        if put.is_ok() && !worker.mesh().is_over() {
             self.ledger.lock().unwrap().written.insert(key.into_bytes());
         }
     }
@@ -285,7 +291,9 @@ impl Group {
         let mut bytes = vec![0; 1 + self.world.draw(3_000) as usize];
         bytes[0] = self.world.draw(250) as u8;
         let files = worker.blob("files").unwrap();
-        if let Ok(id) = files.put(&bytes).await {
+        if let Ok(id) = files.put(&bytes).await
+            && !worker.mesh().is_over()
+        {
             self.ledger.lock().unwrap().blobs.insert(id, bytes);
         }
     }
@@ -515,30 +523,6 @@ fn a_group_keeps_its_promises_through_cuts_and_crashes() {
     assert!(blobs > 50, "{blobs} blobs");
     assert!(once > 50, "{once} keys");
     assert!(read > 50, "{read} marks read");
-}
-
-/// A worker that was shut down does nothing more, though its process goes
-/// on and a program keeps using its handle, and its machine's next worker
-/// is heard in its place.
-#[test]
-#[ignore = "a handle kept after `shutdown` still opens links: the change that pins one first set ends that"]
-fn a_worker_that_was_shut_down_is_silent() {
-    let mut stopped = 0;
-    let (seeds, usual) = seeds();
-    for seed in seeds {
-        let Ended {
-            ledger, sum, noise, ..
-        } = run(seed, Plan { stops: true });
-        let some = &noise[..noise.len().min(5)];
-        assert!(
-            noise.is_empty(),
-            "seed {seed}: {} times: {some:#?}",
-            noise.len()
-        );
-        check(seed, &ledger, sum);
-        stopped += ledger.stopped;
-    }
-    assert!(!usual || stopped > 5, "{stopped} workers were shut down");
 }
 
 /// A call over a link that has just opened carries its root. The worker

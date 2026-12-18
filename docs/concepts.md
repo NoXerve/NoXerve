@@ -91,7 +91,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Lamport counter.** A worker's counter for its writes, one more at each write and never below the largest it has merged, so a write made after seeing another always wins over it ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 
-**Incarnation.** The number that names one start of a worker's process, kept in its data directory or drawn at random without one, so nothing sent before a restart is taken for something sent after it ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
+**Incarnation.** The number that names one start of a worker's process, a count of its starts and a random draw, so nothing sent before a restart is taken for something sent after it ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 
 **Epoch.** A value of a counter that orders authority, so that whoever holds a larger epoch supersedes whoever holds a smaller one ([definition](foundations.md#5-counters-epochs-incarnations-and-tags)).
 

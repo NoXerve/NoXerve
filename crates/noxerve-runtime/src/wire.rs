@@ -178,6 +178,11 @@ pub struct Admitted {
     /// same placement salt.
     #[serde(with = "plain_bytes")]
     pub seed: Vec<u8>,
+    /// If the member has heard of the newcomer's worker id before this
+    /// start, the newest start it knows of; 0 if it knows none. A newcomer
+    /// without state then lost what it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<noxerve_replication::Incarnation>,
 }
 
 /// A refusal, and why.
@@ -1806,6 +1811,7 @@ mod tests {
             epoch: 3,
             members: vec![1, 7],
             seed: b"lab".to_vec(),
+            earlier: Some(6),
         }));
         round_trip(Frame::Refused(Refused {
             id: 0,

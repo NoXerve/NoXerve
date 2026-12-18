@@ -119,7 +119,7 @@ let worker = Worker::builder("org.example.greeter")
 | `drain(grace)` | announces draining, waits for the group to hear it and for the calls it runs to finish (at most `grace`), then leaves |
 | `view_complete()` | waits until the first view is complete (below) |
 | `update(addrs, detail)` | announces new addresses or detail |
-| `shutdown()` | leaves the group, tells the others and stops |
+| `shutdown()` | leaves the group, tells the others and stops. Once it returns, this start sends, answers and stores nothing more, also through handles the program kept, so the worker may start again with the same key and data directory ([protocol.md, section 2.5](protocol.md#25-incarnation)) |
 
 The client side is in the same library: `noxerve_runtime::client::Client::connect` connects to any worker of a service over a link, presents a credential, calls functions, holds the callables and sessions it gets back, and invokes callables. A shell and a service manager's command are built on it.
 
@@ -409,7 +409,7 @@ flowchart LR
 
 **The pacer.** The driver has one timer, the pacer, which ticks every `PACE` (10 ms); a tick is an input that carries no value. Every machine counts ticks, and none has a timer of its own: membership runs a round every 100 ticks (one second), a hold's candidate every `HoldOptions::pace` rounded up to whole ticks, blob replicas every 10 ticks, register operations send again after 30, maps compare digests every 200 and watches resync every 100. The time left that a call or an invocation carries on the wire becomes a count of ticks when its frame arrives, and that count is all the core knows of it. Every deadline is a tick of the pacer: a call's, a quorum operation's, a dial's (300 ticks), a join attempt's (500); a wait ends when the pacer reaches it, and the time left becomes a duration again only when a frame carries it. The pacer keeps an anchored schedule: a wake that comes late gives every tick that fell due meanwhile, up to `CATCH_UP` (10 ticks), so that a coarse system timer (about 15.6 ms on Windows) or a busy executor does not stretch the rounds. Ticks missed in a longer pause are not made up: the driver gives the frames that waited first, then at most `CATCH_UP` ticks. The schedule is the driver's alone; the state machines see only the ticks, never a duration. A wait that ends on an event takes no tick at all: a call waiting for an effect record's outcome is woken by the write of the outcome, not by reading the record again.
 
-**Randomness.** Every choice the core makes that looks random is a draw by pedigree ([foundations.md, R5](foundations.md#r5-placement)), a function of the group's draw key and the computation that chooses. The operating system's randomness is used only by the driver, before the core starts: for a peer key a worker does not have yet, and for an incarnation without a data directory.
+**Randomness.** Every choice the core makes that looks random is a draw by pedigree ([foundations.md, R5](foundations.md#r5-placement)), a function of the group's draw key and the computation that chooses. The operating system's randomness is used only by the driver, before the core starts: for a peer key a worker does not have yet, and for the draw in its incarnation.
 
 **The driver's interfaces.** The driver acts only through four interfaces, so the same core runs on an operating system and in a simulation:
 

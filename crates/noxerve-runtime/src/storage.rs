@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Files by path. See the module documentation.
 pub(crate) trait Storage: Send + Sync + 'static {
@@ -22,12 +22,67 @@ pub(crate) trait Storage: Send + Sync + 'static {
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     /// Removes the file at `path`, if there is one.
     fn remove(&self, path: &Path) -> Result<()>;
-    /// Moves the file at `from` to `to`, with the directories above it.
+    /// Moves the file or directory at `from` to `to`, with the directories
+    /// above it. Once this returns, the move outlives a crash.
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
     /// The names in the directory `path`, in ascending order; none if there
     /// is no such directory. A write that a crash cut off may have left a
     /// file whose name ends in `.tmp`.
     fn list(&self, path: &Path) -> Result<Vec<String>>;
+    /// Waits for the changes under way, and lets no other begin.
+    fn close(&self) {}
+}
+
+/// The storage of one start of a worker: once the worker has left its
+/// group, it changes no file any more ([`Storage::close`]), so that a later
+/// start loads what this one wrote last.
+pub(crate) struct OfStart {
+    files: Arc<dyn Storage>,
+    over: RwLock<bool>,
+}
+
+impl OfStart {
+    pub(crate) fn new(files: Arc<dyn Storage>) -> Self {
+        Self {
+            files,
+            over: RwLock::new(false),
+        }
+    }
+
+    /// Makes a change, unless the start is over.
+    fn change(&self, change: impl FnOnce(&dyn Storage) -> Result<()>) -> Result<()> {
+        let over = self.over.read().expect("storage lock");
+        if *over {
+            return Err(std::io::Error::other("this worker has left its group"));
+        }
+        change(&*self.files)
+    }
+}
+
+impl Storage for OfStart {
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.files.read(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.change(|files| files.write(path, bytes))
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        self.change(|files| files.remove(path))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.change(|files| files.rename(from, to))
+    }
+
+    fn list(&self, path: &Path) -> Result<Vec<String>> {
+        self.files.list(path)
+    }
+
+    fn close(&self) {
+        *self.over.write().expect("storage lock") = true;
+    }
 }
 
 /// A path in a storage: a worker's data directory, or a file or directory
@@ -79,6 +134,11 @@ impl StoragePath {
     pub(crate) fn list(&self) -> Result<Vec<String>> {
         self.storage.list(&self.path)
     }
+
+    /// [`Storage::close`], for the whole storage the path is in.
+    pub(crate) fn close(&self) {
+        self.storage.close();
+    }
 }
 
 /// The files of this operating system.
@@ -102,7 +162,7 @@ impl Storage for Files {
     /// writes of the same file do not meet.
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let dir = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
+        make_dir(dir)?;
         let tmp = dir.join(format!(
             ".{}.{}-{}.tmp",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("item"),
@@ -128,9 +188,14 @@ impl Storage for Files {
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         let dir = to.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
+        make_dir(dir)?;
         std::fs::rename(from, to)?;
-        sync_dir(dir)
+        sync_dir(dir)?;
+        // Else a crash might leave the file in both places.
+        match from.parent() {
+            Some(old) if old != dir => sync_dir(old),
+            _ => Ok(()),
+        }
     }
 
     fn list(&self, path: &Path) -> Result<Vec<String>> {
@@ -148,9 +213,28 @@ impl Storage for Files {
     }
 }
 
-/// Makes a rename in `dir` durable.
+/// Makes the directory `dir` with those above it, each durable: a synced
+/// file in a directory that a crash takes back is gone with it.
+fn make_dir(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let above = dir.parent().unwrap_or(Path::new("."));
+    make_dir(above)?;
+    match std::fs::create_dir(dir) {
+        // Another thread made it, and may not have synced it yet.
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+        _ => sync_dir(above),
+    }
+}
+
+/// Makes what was made or renamed in `dir` durable.
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
+    let dir = match dir.as_os_str().is_empty() {
+        true => Path::new("."),
+        false => dir,
+    };
     std::fs::File::open(dir)?.sync_all()
 }
 

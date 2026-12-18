@@ -112,6 +112,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 say!("event: view complete, {} worker(s)", view.members().len());
             }
             Event::Fault(e) => say!("event: fault {e}"),
+            Event::Superseded { incarnation } => {
+                say!("event: superseded by start {incarnation}");
+            }
+            other => say!("event: {other:?}"),
         })
         .wasm(wasm);
     if let Some(addr) = &args.join {

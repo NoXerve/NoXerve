@@ -42,6 +42,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 | `JoinError::Refused` with reason `denied` | The admission decision refused the newcomer, or it runs another service or package. The newcomer tries no other address | Check its credential, its detail, its service id and its package digest against the group's |
 | `JoinError::Refused` with `not-announced` or `unknown`, last of all | Every address refused for a reason of its own: a worker that has left, or another reason | Give addresses of workers that are in the group |
 | `JoinError::Unreachable`, listing each address and its error | No address answered | Check the addresses, the advertised address of the workers dialed, and the links between them |
+| `Event::Superseded { incarnation }` | A later start of this worker runs or ran elsewhere: two processes with one peer key, or one whose directory was copied. This one has stopped | Find the other process. Keep one of the two; if it is this one, start it again: it goes on without the state it had, and recovers it from the others |
 | no `ViewComplete` for long after joining | A worker listed in the join answer is neither seen nor known gone yet | Wait: gossip, or a full-list exchange, completes it |
 
 ## A worker lost
@@ -56,7 +57,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 **Slow is not lost.** A worker that is paused, overloaded or slowed, up to eight times slower than the others in simulation, is not declared dead: its probes end inconclusive, so it accuses nobody, and it refutes a suspicion of itself with a higher incarnation. A worker that is wrongly declared dead refutes the verdict when it next hears it, and comes back into every view.
 
-**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. Use the directory as the last start left it, never an older copy such as a restored backup: the worker refuses to start on one that the group knows is old, since what it promised since is not in it. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
+**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. Use the directory as the last start left it, not an older copy such as a restored backup: what the worker promised since is not in it. If the group knows a later start than the directory does, the worker moves the old state to `passed/` there and starts as a worker that lost its state, which recovers from the others; delete `passed/` once you have no use for it. If only workers that are down know the later start, nobody can tell that the copy is old. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
 
 ```mermaid
 flowchart TD

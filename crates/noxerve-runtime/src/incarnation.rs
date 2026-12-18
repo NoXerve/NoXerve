@@ -2,14 +2,24 @@
 //! (protocol.md, section 2.5), and the newest one known of every other
 //! worker.
 //!
-//! With the state of an earlier start, the incarnation is one greater than
-//! the last one stored there. A start without it draws one, at least 1 and
-//! at most 2³², and jumps above every earlier one that the group knows: a
-//! worker that hears of a start older than one it knows refuses it, and
-//! says which it knows ([`RefusedReason::Superseded`](crate::RefusedReason)).
-//! The jump is random, so a start that nobody heard remembers is passed or
-//! missed, but not met. Either way it is stored, synced, before the worker
-//! uses it.
+//! Its upper 32 bits count the starts of the worker, as far as it knows: one
+//! more than the last start that its data directory or a worker it joins
+//! through names. The lower 32 are drawn, so that two starts with the same
+//! count, each begun without knowing of the other, are still two. Of two
+//! starts, the one with the larger count **passes** the other, and of two
+//! with the same count each passes the other ([`passes`]): both cannot go on
+//! from the state of the start before them. A worker that hears of a start
+//! that one it knows passes refuses it, and says which it knows
+//! ([`RefusedReason::Superseded`](crate::RefusedReason)). An incarnation is
+//! stored, synced, before the worker uses it.
+//!
+//! **A start that was passed.** A worker that hears of a later start of its
+//! own, as it joins or while it runs, holds the state of a line of starts
+//! that another passed: what the worker promised since is not in it. So the
+//! state is set aside, under `passed/` in the data directory, and the
+//! worker goes on as one that lost its state, past the start it heard of.
+//! One that joins does so at once. One that runs marks its directory, so
+//! that the next start does it, and ends.
 
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
@@ -27,12 +37,23 @@ const FILE: &str = "incarnation";
 /// The file under the data directory that holds [`Starts`].
 const STARTS: &str = "starts";
 
+/// What follows the incarnation in its file while the directory may hold
+/// the state of a line of starts that was passed.
+const PASSED: &str = " passed";
+
+/// The directory under the data directory that such state is moved to.
+const ASIDE: &str = "passed";
+
+/// The directories under the data directory that hold a start's state.
+const STATE: [&str; 4] = ["registers", "holds", "leases", "blobs"];
+
 /// The incarnation this start takes.
 pub(crate) struct Taken {
     incarnation: Incarnation,
-    /// The incarnation of the start whose state the data directory holds.
-    earlier: Option<Incarnation>,
-    file: Option<StoragePath>,
+    /// Another start of this worker passed the one before, whose state, if
+    /// there was any, was set aside.
+    passed: bool,
+    dir: Option<StoragePath>,
 }
 
 /// Takes this start's incarnation, as far as its data directory knows.
@@ -40,21 +61,23 @@ pub(crate) fn take(
     platform: &dyn Platform,
     data_dir: Option<&StoragePath>,
 ) -> std::io::Result<Taken> {
-    let file = data_dir.map(|d| d.join(FILE));
-    let earlier = match &file {
-        Some(file) => last(file)?,
+    let last = match data_dir {
+        Some(dir) => last(&dir.join(FILE))?,
         None => None,
     };
     let mut taken = Taken {
         incarnation: 0,
-        earlier,
-        file,
+        passed: false,
+        dir: data_dir.cloned(),
     };
-    let jump = match earlier {
-        Some(_) => 1,
-        None => jump(platform)?,
-    };
-    taken.store(earlier.unwrap_or(0), jump)?;
+    match last {
+        Some(Last {
+            incarnation,
+            passed: true,
+        }) => taken.pass(platform, incarnation)?,
+        Some(Last { incarnation, .. }) => taken.next(platform, incarnation)?,
+        None => taken.next(platform, 0)?,
+    }
     Ok(taken)
 }
 
@@ -64,48 +87,103 @@ impl Taken {
         self.incarnation
     }
 
-    /// Takes one above `known`, an incarnation of this worker that another
-    /// worker knows. Fails if this start has the state of an earlier one:
-    /// that start was not the last, so the state is an old copy, and what
-    /// the worker promised since is not in it.
+    /// Whether the worker lost the state it had, if any: another start of it
+    /// passed the one before.
+    pub(crate) fn is_passed(&self) -> bool {
+        self.passed
+    }
+
+    /// Takes the next incarnation after `known`, a start of this worker that
+    /// another worker knows, if that passes this one. Whatever state the
+    /// directory holds is set aside: what the worker promised since is not
+    /// in it.
     pub(crate) fn raise(
         &mut self,
         platform: &dyn Platform,
         known: Incarnation,
     ) -> std::io::Result<()> {
-        if known < self.incarnation {
-            return Ok(());
+        match passes(known, self.incarnation) {
+            true => self.pass(platform, known),
+            false => Ok(()),
         }
-        if let Some(earlier) = self.earlier {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "the data directory holds the state of start {earlier} of this worker, \
-                     and the group knows start {known}: the directory is an old copy. Start \
-                     the worker with an empty one, as a worker that lost its state"
-                ),
-            ));
-        }
-        self.store(known, jump(platform)?)
     }
 
-    fn store(&mut self, above: Incarnation, jump: u64) -> std::io::Result<()> {
-        let next = above.checked_add(jump).ok_or_else(|| {
+    /// Goes on past `known` without the state in the directory, as a worker
+    /// that lost it. The directory stays marked until
+    /// [`settle`](Self::settle).
+    fn pass(&mut self, platform: &dyn Platform, known: Incarnation) -> std::io::Result<()> {
+        self.passed = true;
+        if let Some(dir) = &self.dir {
+            write(dir, known, true)?;
+            set_aside(dir, known)?;
+        }
+        self.next(platform, known)
+    }
+
+    /// Ends the mark of a line of starts that was passed, once the directory
+    /// says otherwise that the worker lost its state. A start that stops
+    /// before this leaves the mark, and the next one sets aside whatever is
+    /// there again.
+    pub(crate) fn settle(&self) -> std::io::Result<()> {
+        match &self.dir {
+            Some(dir) if self.passed => write(dir, self.incarnation, false),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes the next incarnation after `last`, 0 for none.
+    fn next(&mut self, platform: &dyn Platform, last: Incarnation) -> std::io::Result<()> {
+        let count = u32::try_from(count(last) + 1).map_err(|_| {
             Error::new(
                 ErrorKind::InvalidData,
-                format!("no incarnation is left above {above}"),
+                format!("no incarnation is left after {last}"),
             )
         })?;
-        if let Some(file) = &self.file {
-            write(file, next)?;
+        let mut drawn = [0; 4];
+        platform.random(&mut drawn)?;
+        let next = (u64::from(count) << 32) | u64::from(u32::from_be_bytes(drawn));
+        if let Some(dir) = &self.dir {
+            write(dir, next, self.passed)?;
         }
         self.incarnation = next;
         Ok(())
     }
 }
 
-fn write(file: &StoragePath, incarnation: Incarnation) -> std::io::Result<()> {
-    file.write(format!("{incarnation}\n").as_bytes())
+/// How many starts the incarnation counts, itself included.
+fn count(incarnation: Incarnation) -> u64 {
+    incarnation >> 32
+}
+
+/// Whether the start `known` passes `other`, a start of the same worker: it
+/// is another one, and began as late or later, so `other` cannot have the
+/// last state of the worker, or not alone.
+pub(crate) fn passes(known: Incarnation, other: Incarnation) -> bool {
+    known != other && count(known) >= count(other)
+}
+
+/// Moves the state in `dir` away, under the name of the start `known` that
+/// passed it, or the next name that is free.
+fn set_aside(dir: &StoragePath, known: Incarnation) -> std::io::Result<()> {
+    let names = |at: &StoragePath| at.list();
+    let mut aside = dir.join(ASIDE).join(known.to_string());
+    let mut more = 1;
+    while !names(&aside)?.is_empty() {
+        more += 1;
+        aside = dir.join(ASIDE).join(format!("{known}.{more}"));
+    }
+    for name in STATE {
+        if !names(&dir.join(name))?.is_empty() {
+            dir.join(name).rename(&aside.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn write(dir: &StoragePath, incarnation: Incarnation, passed: bool) -> std::io::Result<()> {
+    let passed = if passed { PASSED } else { "" };
+    let text = format!("{incarnation}{passed}\n");
+    dir.join(FILE).write(text.as_bytes())
 }
 
 fn invalid(file: &StoragePath, what: &str) -> Error {
@@ -113,36 +191,49 @@ fn invalid(file: &StoragePath, what: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("{path}: {what}"))
 }
 
+/// What a data directory says of the starts before.
+struct Last {
+    /// The last incarnation taken, or heard of.
+    incarnation: Incarnation,
+    /// The state in the directory is of a line of starts that was passed.
+    passed: bool,
+}
+
 /// The last incarnation stored in `file`.
-fn last(file: &StoragePath) -> std::io::Result<Option<Incarnation>> {
+fn last(file: &StoragePath) -> std::io::Result<Option<Last>> {
     let Some(text) = file.read()? else {
         return Ok(None);
     };
-    let last = std::str::from_utf8(&text)
-        .ok()
-        .and_then(|t| t.trim().parse().ok())
-        .ok_or_else(|| invalid(file, "not an incarnation"))?;
-    Ok(Some(last))
+    let last = std::str::from_utf8(&text).ok().and_then(|t| {
+        let t = t.trim();
+        let number = t.strip_suffix(PASSED);
+        Some(Last {
+            incarnation: number.unwrap_or(t).parse().ok()?,
+            passed: number.is_some(),
+        })
+    });
+    last.map(Some)
+        .ok_or_else(|| invalid(file, "not an incarnation"))
 }
 
-/// How far above what it knows a start without state begins: 1 to 2³², from
-/// the operating system's secure generator.
-fn jump(platform: &dyn Platform) -> std::io::Result<u64> {
-    let mut bytes = [0; 4];
-    platform.random(&mut bytes)?;
-    Ok(u64::from(u32::from_be_bytes(bytes)) + 1)
+/// What is known of another worker's starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Known {
+    /// The newest start heard of.
+    newest: Incarnation,
+    /// The newest one heard of before that; 0 for none.
+    before: Incarnation,
 }
 
 /// The newest incarnation known of every other worker. It only grows, and
 /// outlives a restart with a data directory.
 #[derive(Default)]
 pub(crate) struct Starts {
-    known: Mutex<BTreeMap<WorkerId, Incarnation>>,
+    known: Mutex<BTreeMap<WorkerId, Known>>,
     /// Held while the file is written, so that an older map is never
     /// written over a newer one.
     file: Option<Mutex<StoragePath>>,
-    /// The file of this worker's own incarnation.
-    own: Option<StoragePath>,
+    dir: Option<StoragePath>,
 }
 
 impl Starts {
@@ -157,8 +248,10 @@ impl Starts {
                 .ok()
                 .and_then(|t| {
                     let line = |l: &str| {
-                        let (w, i) = l.split_once(' ')?;
-                        Some((w.parse().ok()?, i.parse().ok()?))
+                        let mut numbers = l.split(' ').map(|n| n.parse().ok());
+                        let mut next = || numbers.next()?;
+                        let (worker, newest, before) = (next()?, next()?, next()?);
+                        Some((worker, Known { newest, before }))
                     };
                     t.lines().map(line).collect()
                 })
@@ -168,26 +261,48 @@ impl Starts {
         Ok(Self {
             known: Mutex::new(known),
             file: Some(Mutex::new(file)),
-            own: Some(dir.join(FILE)),
+            dir: Some(dir.clone()),
         })
     }
 
     /// Takes in that `worker` started as `incarnation`, and returns whether
     /// that is news, which [`store`](Self::store) then stores. Fails with
-    /// the newest one known if that is a later one.
+    /// the newest one known if that passes it.
     pub(crate) fn hear(
         &self,
         worker: WorkerId,
         incarnation: Incarnation,
     ) -> Result<bool, Incarnation> {
         let mut known = self.known.lock().expect("starts lock");
-        let newest = known.entry(worker).or_insert(0);
-        if *newest > incarnation {
-            return Err(*newest);
+        let of = known.entry(worker).or_default();
+        if of.newest > 0 && passes(of.newest, incarnation) {
+            return Err(of.newest);
         }
-        let news = *newest < incarnation;
-        *newest = incarnation;
+        let news = of.newest != incarnation;
+        if news {
+            *of = Known {
+                newest: incarnation,
+                before: of.newest,
+            };
+        }
         Ok(news)
+    }
+
+    /// The newest start known of `worker` before its start `incarnation`.
+    pub(crate) fn before(&self, worker: WorkerId, incarnation: Incarnation) -> Option<Incarnation> {
+        let known = self.known.lock().expect("starts lock");
+        let of = known.get(&worker)?;
+        let before = match of.newest == incarnation {
+            true => of.before,
+            false => of.newest,
+        };
+        Some(before).filter(|&b| b > 0)
+    }
+
+    /// The workers it has heard a start of, sorted.
+    pub(crate) fn workers(&self) -> Vec<WorkerId> {
+        let known = self.known.lock().expect("starts lock");
+        known.keys().copied().collect()
     }
 
     /// Writes what is known now to the data directory, if there is one. It
@@ -199,22 +314,19 @@ impl Starts {
         let file = file.lock().expect("starts file lock");
         let text: String = {
             let known = self.known.lock().expect("starts lock");
-            known.iter().map(|(w, i)| format!("{w} {i}\n")).collect()
+            let line = |(w, k): (&WorkerId, &Known)| format!("{w} {} {}\n", k.newest, k.before);
+            known.iter().map(line).collect()
         };
         file.write(text.as_bytes())
     }
 
-    /// Stores that another worker knows the start `known` of this worker,
-    /// for the next start to take a greater incarnation. It blocks its
-    /// thread.
+    /// Marks the data directory as one whose state is of a line of starts
+    /// that the start `known` of this worker passed. It blocks its thread.
     pub(crate) fn passed(&self, known: Incarnation) -> std::io::Result<()> {
-        let Some(file) = &self.own else {
-            return Ok(());
-        };
-        if last(file)?.is_none_or(|l| l < known) {
-            write(file, known)?;
+        match &self.dir {
+            Some(dir) => write(dir, known, true),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -227,51 +339,103 @@ mod tests {
         take(&OsPlatform, Some(&StoragePath::files(dir)))
     }
 
-    #[test]
-    fn each_start_takes_one_more_than_the_last() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = start(dir.path()).unwrap().get();
-        assert!((1..=1 << 32).contains(&first));
-        assert_eq!(start(dir.path()).unwrap().get(), first + 1);
-        assert_eq!(start(dir.path()).unwrap().get(), first + 2);
-        let stored = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
-        assert_eq!(stored.trim(), (first + 2).to_string());
+    /// The incarnation of a start with this count, which drew `x`.
+    fn at(count: u64, x: u64) -> Incarnation {
+        count << 32 | x
     }
 
-    /// A start without state takes one above what the group knows, stored
-    /// before it is used.
+    #[test]
+    fn each_start_counts_one_more_than_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 1..=3 {
+            let taken = start(dir.path()).unwrap().get();
+            assert_eq!(count(taken), n);
+            let stored = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+            assert_eq!(stored.trim(), taken.to_string());
+        }
+    }
+
+    /// Two starts from one state both count one more than it: each passes
+    /// the other, so neither goes on from it once they know.
+    #[test]
+    fn two_starts_from_one_state_pass_each_other() {
+        assert!(passes(at(3, 1), at(2, 9)) && !passes(at(2, 9), at(3, 1)));
+        assert!(passes(at(3, 1), at(3, 9)) && passes(at(3, 9), at(3, 1)));
+        assert!(!passes(at(3, 1), at(3, 1)));
+    }
+
+    /// A start without state passes what the group knows, and stores its
+    /// incarnation before it is used.
     #[test]
     fn a_start_without_state_passes_the_starts_the_group_knows() {
         let dir = tempfile::tempdir().unwrap();
         let mut taken = start(dir.path()).unwrap();
-        let known = taken.get() + 700;
+        let known = at(700, 5);
         taken.raise(&OsPlatform, known).unwrap();
-        assert!(taken.get() > known);
+        let now = taken.get();
+        assert!(taken.is_passed() && passes(now, known));
         taken.raise(&OsPlatform, known).unwrap();
-        assert_eq!(start(dir.path()).unwrap().get(), taken.get() + 1);
+        assert_eq!(taken.get(), now);
+        assert!(passes(start(dir.path()).unwrap().get(), now));
 
         let mut nowhere = take(&OsPlatform, None).unwrap();
-        nowhere.raise(&OsPlatform, 1 << 40).unwrap();
-        assert!(nowhere.get() > 1 << 40);
+        nowhere.raise(&OsPlatform, known).unwrap();
+        assert!(passes(nowhere.get(), known));
         assert!(nowhere.raise(&OsPlatform, u64::MAX).is_err());
     }
 
-    /// State of a start that the group knows was not the last is refused.
+    /// State of a start that the group knows was not the last is set aside,
+    /// found out while joining or while running, and the worker goes on as
+    /// one that lost its state, past the start that passed it.
     #[test]
-    fn an_old_copy_of_the_state_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        start(dir.path()).unwrap();
-        let mut copy = start(dir.path()).unwrap();
-        let known = copy.get() - 1;
-        copy.raise(&OsPlatform, known).unwrap();
-        let known = copy.get() + 3;
-        assert!(copy.raise(&OsPlatform, known).is_err());
+    fn state_that_was_passed_is_set_aside() {
+        for joining in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = |at: &std::path::Path| at.join("registers").join("universe");
+            let fill = |text: &str| {
+                std::fs::create_dir_all(dir.path().join("registers")).unwrap();
+                std::fs::write(state(dir.path()), text).unwrap();
+            };
+            start(dir.path()).unwrap();
+            fill("old");
+            let mut copy = start(dir.path()).unwrap();
+            copy.raise(&OsPlatform, at(1, 3)).unwrap();
+            assert!(!copy.is_passed() && state(dir.path()).exists());
 
-        // One that stored that it was passed starts above it.
-        let starts = Starts::open(Some(&StoragePath::files(dir.path()))).unwrap();
-        starts.passed(known).unwrap();
-        starts.passed(1).unwrap();
-        assert_eq!(start(dir.path()).unwrap().get(), known + 1);
+            // Another start from the same state, or a later one.
+            let known = match joining {
+                true => copy.get() ^ 1,
+                false => at(5, 3),
+            };
+            let taken = match joining {
+                true => {
+                    copy.raise(&OsPlatform, known).unwrap();
+                    copy
+                }
+                false => {
+                    let starts = Starts::open(Some(&StoragePath::files(dir.path()))).unwrap();
+                    starts.passed(known).unwrap();
+                    start(dir.path()).unwrap()
+                }
+            };
+            assert!(taken.is_passed() && passes(taken.get(), known));
+            assert!(!state(dir.path()).exists());
+            let aside = dir.path().join(ASIDE).join(known.to_string());
+            assert_eq!(std::fs::read_to_string(state(&aside)).unwrap(), "old");
+
+            // One that stops before it is settled is passed again, by the
+            // incarnation it took; one that is settled goes on.
+            fill("half");
+            let again = start(dir.path()).unwrap();
+            assert!(again.is_passed() && passes(again.get(), taken.get()));
+            let aside = dir.path().join(ASIDE).join(taken.get().to_string());
+            assert_eq!(std::fs::read_to_string(state(&aside)).unwrap(), "half");
+            fill("new");
+            again.settle().unwrap();
+            let next = start(dir.path()).unwrap();
+            assert!(!next.is_passed() && count(next.get()) == count(again.get()) + 1);
+            assert!(state(dir.path()).exists());
+        }
     }
 
     #[test]
@@ -297,13 +461,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let open = || Starts::open(Some(&StoragePath::files(dir.path()))).unwrap();
         let starts = open();
-        assert_eq!(starts.hear(1, 5), Ok(true));
-        assert_eq!(starts.hear(1, 5), Ok(false));
-        assert_eq!(starts.hear(1, 4), Err(5));
-        assert_eq!(starts.hear(2, 9), Ok(true));
+        let (five, eight, nine) = (at(5, 7), at(8, 1), at(9, 2));
+        assert_eq!(starts.hear(1, five), Ok(true));
+        assert_eq!(starts.hear(1, five), Ok(false));
+        assert_eq!(starts.hear(1, at(4, 9)), Err(five));
+        assert_eq!(starts.hear(1, at(5, 8)), Err(five));
+        assert_eq!(starts.hear(2, nine), Ok(true));
+        assert_eq!(starts.before(1, five), None);
+        assert_eq!(starts.before(1, eight), Some(five));
+        assert_eq!(starts.hear(1, eight), Ok(true));
+        // Asked again by the same start, it still knows the one before.
+        assert_eq!(starts.before(1, eight), Some(five));
+        assert_eq!(starts.before(3, at(1, 1)), None);
         starts.store().unwrap();
         let again = open();
-        assert_eq!(again.hear(1, 4), Err(5));
-        assert_eq!(again.hear(2, 9), Ok(false));
+        assert_eq!(again.before(1, eight), Some(five));
+        assert_eq!(again.workers(), [1, 2]);
+        assert_eq!(again.hear(1, five), Err(eight));
+        assert_eq!(again.hear(2, nine), Ok(false));
     }
 }
