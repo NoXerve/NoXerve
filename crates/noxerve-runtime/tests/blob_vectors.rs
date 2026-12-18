@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use noxerve_runtime::blob::PIECE;
 use noxerve_runtime::replication::blob::{CHUNK_SIZE, Manifest, chunk_hash};
-use noxerve_runtime::wire::{self, BlobFrame, BlobMessage, Frame};
+use noxerve_runtime::wire::{self, BlobFrame, BlobMessage, Frame, PinNumber};
 use serde_json::{Value as Json, json};
 
 fn vectors_path() -> PathBuf {
@@ -61,6 +61,10 @@ fn refused() -> Vec<(&'static str, Vec<u8>)> {
 
 fn frames() -> Vec<(&'static str, Frame)> {
     let id = vec![0xb1; 32];
+    let number = PinNumber {
+        incarnation: 1_700_000_000_000,
+        count: 3,
+    };
     let blob = |message| {
         Frame::Blob(BlobFrame {
             name: "files".into(),
@@ -74,6 +78,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 blob: id.clone(),
                 manifest: Some(Manifest::split(&data(5, 1), CHUNK_SIZE).unwrap().0.encode()),
                 holder: b"worker 7".to_vec(),
+                number,
                 sources: vec![7, 9, 12],
             }),
         ),
@@ -83,6 +88,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 blob: id.clone(),
                 manifest: None,
                 holder: b"record 1".to_vec(),
+                number,
                 sources: vec![9],
             }),
         ),
@@ -91,6 +97,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             blob(BlobMessage::Unpin {
                 blob: id.clone(),
                 holder: b"worker 7".to_vec(),
+                number,
             }),
         ),
         (
@@ -98,6 +105,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             blob(BlobMessage::Pinned {
                 blob: id.clone(),
                 holder: b"worker 7".to_vec(),
+                number,
             }),
         ),
         (
@@ -105,6 +113,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             blob(BlobMessage::Unpinned {
                 blob: id.clone(),
                 holder: b"worker 7".to_vec(),
+                number,
             }),
         ),
         (

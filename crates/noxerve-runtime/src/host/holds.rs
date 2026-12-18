@@ -15,6 +15,7 @@ use wasmtime::component::Resource;
 
 use super::bindings::noxerve::platform::hold;
 use super::{HostError, WitError, WorkerState};
+use crate::driver::Driver;
 use crate::hold::{Assign, Certificate, Hold, HoldError, HoldEvent, HoldRt, Token};
 use crate::mesh::Mesh;
 use crate::replication::hold::Refusal;
@@ -244,12 +245,18 @@ pub(super) fn assigned(mesh: &Mesh) -> Vec<(String, Arc<HoldRt>)> {
 
 /// Forwards the events of the assigned hold `rt` to the worker, until the
 /// worker stops listening.
-pub(super) fn forward(name: String, rt: Arc<HoldRt>, tx: mpsc::UnboundedSender<HoldNews>) {
+pub(super) fn forward(
+    driver: &Driver,
+    name: String,
+    rt: Arc<HoldRt>,
+    tx: mpsc::UnboundedSender<HoldNews>,
+) {
     let mut events = rt.subscribe();
-    tokio::spawn(async move {
+    driver.spawn(async move {
         let mut last: Option<TokenRef> = None;
         loop {
             let event = tokio::select! {
+                biased;
                 _ = tx.closed() => return,
                 e = events.recv() => e,
             };

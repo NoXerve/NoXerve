@@ -44,7 +44,6 @@ use crate::pedigree::Pedigree;
 use crate::serve::Job;
 use crate::wire::{DROP_SESSION, Failure, FailureKind, Stored};
 use noxerve_replication::effect::RequestId;
-use std::collections::HashMap;
 
 pub use crate::callables::CallableRef;
 
@@ -296,7 +295,7 @@ pub(crate) struct WorkerState {
     pedigree: Option<Pedigree>,
     /// How many times the component sent each of its calls while running
     /// this one: a call sent again is its next attempt.
-    attempts: HashMap<RequestId, u32>,
+    attempts: BTreeMap<RequestId, u32>,
 }
 
 impl WasiView for WorkerState {
@@ -772,7 +771,7 @@ impl Hosted {
             kernel: config.kernel.map(kernel::KernelState::new),
             caller: None,
             pedigree: None,
-            attempts: HashMap::new(),
+            attempts: BTreeMap::new(),
         };
         let mut store = Store::new(&host.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -783,6 +782,7 @@ impl Hosted {
         let bindings = bindings::KernelWorker::new(&mut store, &instance)?;
         // A worker with assigned holds hears of them through its `holds`
         // export, which it must have.
+        let driver = config.mesh.driver.clone();
         let assigned = holds::assigned(&config.mesh);
         let (news, hold_news) = mpsc::unbounded_channel();
         if !assigned.is_empty() {
@@ -802,7 +802,7 @@ impl Hosted {
                 )));
             }
             for (name, rt) in assigned {
-                holds::forward(name, rt, news.clone());
+                holds::forward(&driver, name, rt, news.clone());
             }
         }
         Ok(Self {
@@ -857,9 +857,11 @@ impl Hosted {
         if let Some(job) = self.backlog.pop_front() {
             return Some(Work::Job(job));
         }
+        // News is rare, jobs may be many: the news goes first.
         tokio::select! {
-            job = self.inbox.recv() => job.map(Work::Job),
+            biased;
             Some(news) = self.hold_news.recv() => Some(Work::Hold(news)),
+            job = self.inbox.recv() => job.map(Work::Job),
         }
     }
 

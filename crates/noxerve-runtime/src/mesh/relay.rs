@@ -50,7 +50,7 @@
 //! waits for credit instead of filling the relay's memory. Every stream has
 //! windows of its own, so one stream never waits for another's.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
 
@@ -72,6 +72,10 @@ pub(crate) const RELAY_TRIES: usize = 3;
 
 /// How long opening a relayed stream may take, end to end.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The ticks of the pacer that the handshake of a relayed session may take
+/// (10 s at the pace).
+const HANDSHAKE_TICKS: u64 = 1_000;
 
 /// How many members a worker lists in its `via` metadata.
 pub(crate) const VIA_COUNT: usize = 3;
@@ -215,16 +219,16 @@ impl Flow {
 }
 
 struct Streams {
-    entries: HashMap<Key, Entry>,
+    entries: BTreeMap<Key, Entry>,
     /// The flows of the streams this worker passes on, by stream.
-    flows: HashMap<Key, Flow>,
+    flows: BTreeMap<Key, Flow>,
     /// Streams this worker opened and waits to hear about, and the credit
     /// the answer grants.
-    opening: HashMap<Key, oneshot::Sender<Result<usize, Refusal>>>,
+    opening: BTreeMap<Key, oneshot::Sender<Result<usize, Refusal>>>,
     /// Streams passed on, and reserved for opens in progress.
     bridges: usize,
     /// The same, by the link the stream came in on.
-    per_link: HashMap<u64, usize>,
+    per_link: BTreeMap<u64, usize>,
     /// The bytes reserved for the windows of those streams.
     reserved: usize,
     limits: RelayLimits,
@@ -237,11 +241,11 @@ struct Streams {
 impl Streams {
     fn new(limits: RelayLimits) -> Self {
         Streams {
-            entries: HashMap::new(),
-            flows: HashMap::new(),
-            opening: HashMap::new(),
+            entries: BTreeMap::new(),
+            flows: BTreeMap::new(),
+            opening: BTreeMap::new(),
             bridges: 0,
-            per_link: HashMap::new(),
+            per_link: BTreeMap::new(),
             reserved: 0,
             limits,
             #[cfg(test)]
@@ -327,7 +331,7 @@ pub(crate) struct Relays {
     streams: Mutex<Streams>,
     limits: RelayLimits,
     /// One relayed open at a time per destination.
-    gates: Mutex<HashMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
+    gates: Mutex<BTreeMap<WorkerId, Arc<tokio::sync::Mutex<()>>>>,
     /// When a direct link to a member last failed.
     /// The `via` list last announced, and when.
     via: Mutex<(String, Option<u64>)>,
@@ -349,7 +353,7 @@ impl Relays {
             next_stream: AtomicU64::new(0),
             streams: Mutex::new(Streams::new(limits)),
             limits,
-            gates: Mutex::new(HashMap::new()),
+            gates: Mutex::new(BTreeMap::new()),
             via: Mutex::new((String::new(), None)),
             session: OnceLock::new(),
             hop_limit: AtomicU8::new(HOP_LIMIT),
@@ -671,7 +675,8 @@ impl Mesh {
                 opener: key.2,
                 bytes: self.relays.limits.window as u64,
             }));
-            match session.connect(Box::new(carrier), peer).await {
+            let handshake = session.connect(Box::new(carrier), peer);
+            match self.shake(handshake).await {
                 Ok(conn) => {
                     let hop = Hop {
                         via: relay,
@@ -690,6 +695,19 @@ impl Mesh {
             }
         }
         Err(answered.unwrap_or(last))
+    }
+
+    /// Runs a session's handshake, for at most [`HANDSHAKE_TICKS`]: ended
+    /// before it is over, it ends the stream.
+    async fn shake(
+        &self,
+        handshake: impl Future<Output = Result<Box<dyn Connection>, LinkError>>,
+    ) -> Result<Box<dyn Connection>, LinkError> {
+        let deadline = self.driver.after(HANDSHAKE_TICKS);
+        match self.driver.within(deadline, handshake).await {
+            Ok(result) => result,
+            Err(_) => Err(LinkError::Handshake("no answer in time".into())),
+        }
     }
 
     /// Pools `link` as the link to its member. Of two relayed links
@@ -717,7 +735,7 @@ impl Mesh {
             if let Some(old) = old.filter(|o| {
                 !Arc::ptr_eq(o, link) && !o.is_closed() && o.incarnation() != link.incarnation()
             }) {
-                tokio::spawn(async move { old.conn.close().await });
+                self.driver.spawn(async move { old.conn.close().await });
             }
         }
     }
@@ -822,7 +840,8 @@ impl Mesh {
             Frame::RelayOpen(open) => {
                 let mesh = self.clone();
                 let link = link.clone();
-                tokio::spawn(async move { mesh.relay_open(link, open).await });
+                self.driver
+                    .spawn(async move { mesh.relay_open(link, open).await });
             }
             Frame::RelayOpened(RelayOpened { stream, credit }) => {
                 let credit = usize::try_from(credit).unwrap_or(usize::MAX);
@@ -1098,7 +1117,8 @@ impl Mesh {
                 stream,
                 credit: self.relays.limits.window as u64,
             }));
-            if let Ok(conn) = session.accept(Box::new(carrier), Some(from)).await {
+            let handshake = session.accept(Box::new(carrier), Some(from));
+            if let Ok(conn) = self.shake(handshake).await {
                 let hop = Hop {
                     via: link.worker,
                     opened: false,
@@ -1459,6 +1479,8 @@ impl Drop for StreamEnd {
 }
 
 #[cfg(test)]
+// The tests act as programs do: they start tasks and wait on the clock.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use std::sync::atomic::AtomicI64;
 

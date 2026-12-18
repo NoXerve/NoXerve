@@ -25,8 +25,6 @@
 //! Each lending is a grant of its own: a client never gets the token of the
 //! client before it. The rules and frames are in protocol.md, section 9.5.1.
 
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -233,6 +231,7 @@ impl Lending {
                 }
             }
             tokio::select! {
+                biased;
                 () = changed => {}
                 () = link.gone() => {
                     self.lock().queue.retain(|&l| l != link.id);
@@ -262,6 +261,7 @@ impl Lending {
             }
         };
         let result = tokio::select! {
+            biased;
             r = attempt => r,
             () = link.gone() => Err(HoldError::Stopped),
             () = cancelled => Err(HoldError::NotHeld),
@@ -363,7 +363,7 @@ impl Lending {
         self.rt.set_lent(false);
         let hold = self.hold(mesh);
         let this = self.clone();
-        tokio::spawn(async move {
+        mesh.driver.spawn(async move {
             let _ = hold.release().await;
             this.end();
         });
@@ -402,6 +402,7 @@ impl Lending {
         let mut events = self.rt.subscribe();
         loop {
             tokio::select! {
+                biased;
                 event = events.recv() => match event {
                     Ok(event) => self.forward(event),
                     Err(broadcast::error::RecvError::Lagged(_)) => {}

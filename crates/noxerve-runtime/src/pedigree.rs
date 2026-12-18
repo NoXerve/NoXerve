@@ -19,8 +19,6 @@
 //! seen for each start: what [`effect`](noxerve_replication::effect)
 //! records are collected by.
 
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 

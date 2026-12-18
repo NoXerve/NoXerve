@@ -1,7 +1,8 @@
-# The zero-time rule for the runtime library's decision modules: time never
-# decides anything there, and randomness comes from draws by pedigree. The
-# drivers own the clock and pace their own loops, so the crate allows these
-# items (src/lib.rs) and each decision module denies them again.
+# The zero-time rule for the runtime library: time never decides anything,
+# randomness comes from draws by pedigree, and tasks run on the driver's
+# executor, so that one seed gives one run of a whole worker in a
+# simulation. The whole crate denies these items; src/lib.rs names the few
+# modules that act on the process themselves.
 disallowed-methods = [
     { path = "std::time::Instant::now", reason = "count ticks or messages; the driver owns the clock" },
     { path = "std::time::Instant::elapsed", reason = "count ticks or messages; the driver owns the clock" },
@@ -15,6 +16,9 @@ disallowed-methods = [
     { path = "tokio::time::interval", reason = "the pacer is the only interval" },
     { path = "tokio::time::Instant::now", reason = "count ticks; the driver owns the clock" },
     { path = "std::collections::hash_map::RandomState::new", reason = "OS randomness; draw by pedigree" },
+    { path = "std::thread::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::block" },
+    { path = "tokio::spawn", reason = "run it on the driver's executor: Driver::spawn, or Driver::run for its result" },
+    { path = "tokio::task::spawn_blocking", reason = "run it on the driver's executor: Driver::block" },
 ]
 disallowed-types = [
     { path = "std::time::Instant", reason = "count ticks or messages; the driver owns the clock" },
@@ -22,4 +26,5 @@ disallowed-types = [
     { path = "std::collections::HashMap", reason = "iteration order comes from OS randomness; use BTreeMap" },
     { path = "std::collections::HashSet", reason = "iteration order comes from OS randomness; use BTreeSet" },
     { path = "std::collections::hash_map::RandomState", reason = "OS randomness; draw by pedigree" },
+    { path = "tokio::task::JoinSet", reason = "run the tasks on the driver's executor: Driver::run" },
 ]
