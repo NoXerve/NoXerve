@@ -583,7 +583,7 @@ impl Task {
         match (&l.stage, frame) {
             (Stage::Hello, Frame::Hello(hello)) => {
                 if let Some(message) = other_version(&hello) {
-                    self.refuse(link, 0, RefusedReason::Unknown, message);
+                    self.refuse(link, 0, RefusedReason::Denied, message);
                     return;
                 }
                 let (peer, local) = (l.conn.peer_id(), l.conn.local_peer());
