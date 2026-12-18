@@ -464,9 +464,18 @@ impl Blobs {
                     holder,
                     number,
                 }) => {
-                    // For a pin that ended, a `pin` that came late: it is
-                    // ended there too.
-                    let m = self.mine.entry((blob, holder)).or_default();
+                    let Some(m) = self.mine.get_mut(&(blob, holder.clone())) else {
+                        // A pin that ended, kept since its `pin` came late:
+                        // it ends there too. Nothing is kept about it here,
+                        // so that nobody fills this worker by naming pins.
+                        let ended = BlobMessage::Unpin {
+                            blob,
+                            holder,
+                            number,
+                        };
+                        acts.rest.push(Output::Send(by, ended));
+                        continue;
+                    };
                     if m.sent.insert(by, number) != Some(number) {
                         acts.persist.insert(blob);
                     }
@@ -1098,8 +1107,10 @@ mod tests {
         step(&mut m, unpinned(2));
         assert_eq!(repair(&mut m), []);
         // A pin that came late: the replica keeps what nobody wants.
-        step(&mut m, pinned(2));
-        assert_eq!(repair(&mut m), [(false, 2)]);
+        // It is told once, and this worker keeps nothing about it.
+        assert_eq!(sent(&step(&mut m, pinned(2))), [(false, 2)]);
+        assert!(m.mine.is_empty());
+        assert_eq!(repair(&mut m), []);
     }
 
     #[test]
