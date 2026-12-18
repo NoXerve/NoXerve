@@ -765,20 +765,53 @@ fn joiners_that_do_not_hear_of_each_other_are_found() {
 
 /// Workers that join learn a set from a worker outside it, if the only one
 /// in it is down: that one names it, since its answer gives nobody who
-/// does. A planted bug: it leaves the set out all the same.
+/// does. Runs with the nightly protocol checks.
 #[test]
+#[ignore = "millions of states"]
 fn a_set_whose_workers_are_down_is_named_by_another() {
-    let of = |leave_out| {
+    let found = search_from(World::pinner_down(), &[2, 3, 4, 1], Rules::default());
+    eprintln!("{} states", found.states);
+    assert!(found.split.is_none(), "{:#?}", found.split);
+}
+
+/// One order of the same: worker 3 joins through 2, and 4 through 3, and
+/// then both use the object, with each other's grants alone. A planted bug:
+/// worker 2 leaves the set out all the same. With three workers one of any
+/// two knows of the set, so it takes four to show.
+#[test]
+fn a_worker_that_leaves_out_what_nobody_else_names_splits_a_set() {
+    let run = |leave_out| {
         let rules = Rules {
             leave_out,
             ..Rules::default()
         };
-        search_from(World::pinner_down(), &[2, 3, 4, 1], rules)
+        let mut w = World::pinner_down();
+        let turn = |step: &Step| match step {
+            Step::Leave { .. } => Some(0),
+            Step::Join { id: 3, by: 2 } => Some(1),
+            Step::Ask { .. } | Step::AskWorkers { .. } | Step::Deliver(..) => Some(2),
+            Step::Enter { .. } | Step::Complete(_) => Some(3),
+            Step::Join { id: 4, by: 3 } => Some(4),
+            Step::Pick(3 | 4) | Step::Grant { member: 3 | 4, .. } => Some(5),
+            _ => None,
+        };
+        for _ in 0..100 {
+            let next = (w.steps(rules).into_iter())
+                .filter_map(|s| turn(&s).map(|t| (t, s)))
+                .min_by_key(|(t, _)| *t);
+            let Some((_, step)) = next else {
+                return w;
+            };
+            w = w.take(step, &[2, 3, 4, 1], rules);
+        }
+        panic!("it does not end: {w:#?}");
     };
-    let found = of(false);
-    assert!(found.split.is_none(), "{:#?}", found.split);
-    assert!(found.states > 1_000, "{}", found.states);
-    assert!(of(true).split.is_some());
+    let right = run(false);
+    for id in [3, 4] {
+        assert_eq!(right.up[&id].pinned, Some(vec![1]), "worker {id}");
+    }
+    assert!(!right.split());
+    assert!(run(true).split());
 }
 
 /// What stays open (protocol.md, section 13, item 26): a worker uses the
