@@ -172,3 +172,56 @@ impl Mesh {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept is what placement gives, whatever was asked before:
+    /// other domains and keys, more keys than are kept, long keys, smaller
+    /// and larger `k`, and views that change in size or only in members.
+    #[test]
+    fn a_kept_ranking_is_the_one_of_the_view() {
+        let salt = GroupSalt::derive(b"rankings");
+        let rankings = Rankings::default();
+        let same = |view: &View, domain: &[u8], key: &[u8], k: usize| {
+            assert_eq!(
+                rankings.place(&salt, view, domain, key, k),
+                place(&salt, view, domain, key, k),
+                "epoch {}, {} members, {k} for {key:?}",
+                view.epoch(),
+                view.members().len()
+            );
+        };
+        let views = [
+            View::new(1, 0..3),
+            View::new(2, 0..KEPT_FROM as u64),
+            View::new(3, 1..=KEPT_FROM as u64),
+            View::new(4, 0..200),
+            View::new(4, 1..200),
+            View::new(5, (0..200).map(|w| w * 3)),
+        ];
+        for view in &views {
+            // Twice, so that the second time is from what is kept.
+            for _ in 0..2 {
+                for key in 0..40u64 {
+                    let key = key.to_be_bytes();
+                    for k in [0, 1, 3, KEPT, KEPT + 1, usize::MAX] {
+                        same(view, b"a", &key, k);
+                        same(view, b"b", &key, k);
+                    }
+                }
+                // A domain and a key that join to the same bytes.
+                same(view, b"ab", b"c", 3);
+                same(view, b"a", b"bc", 3);
+                same(view, b"a", &[7; LONGEST_KEY + 1], 3);
+            }
+        }
+        for key in 0..2 * MOST_KEPT as u64 {
+            rankings.place(&salt, &views[3], b"a", &key.to_be_bytes(), 3);
+            let kept = rankings.0.lock().unwrap();
+            assert!(kept.as_ref().unwrap().first.len() <= MOST_KEPT);
+        }
+        same(&views[3], b"a", &0u64.to_be_bytes(), 3);
+    }
+}
