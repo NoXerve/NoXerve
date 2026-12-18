@@ -93,6 +93,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use crate::hierarchy::{Ball, Cost, Hierarchy, NodeId};
+use crate::rank::{Scorer, first};
 use crate::{GroupSalt, WorkerId, neg_log2_fixed, score_h, weighted_score};
 
 /// One million: shares are counted in parts per million.
@@ -275,18 +276,13 @@ pub struct Ranking<'a> {
 /// key's home.
 const HOME: &[u8] = b"/home";
 
-/// The sort key of `≺_k`, in ascending order: larger `(W, S, id)` first.
-type GlobalKey = Reverse<(u128, [u8; 32], WorkerId)>;
+/// The sort key of `≺_k`: the larger `(W, S, id)` comes first.
+type GlobalKey = (u128, [u8; 32], WorkerId);
 
 impl<'a> Ranking<'a> {
     /// The ranking for `key` under `domain`, in the group of `salt`.
     pub fn new(salt: &'a GroupSalt, domain: &'a [u8], key: &'a [u8]) -> Self {
         Self { salt, domain, key }
-    }
-
-    fn global_key(&self, c: &Candidate) -> GlobalKey {
-        let s = self.salt.score(self.domain, self.key, c.id);
-        Reverse((weighted_score(&s, u64::from(c.weight)), s, c.id))
     }
 
     /// `rank_k(C)`: the candidates of positive weight, best first, in the
@@ -297,7 +293,7 @@ impl<'a> Ranking<'a> {
         order: Order,
         hierarchy: &Hierarchy,
     ) -> Vec<WorkerId> {
-        self.ranked(candidates.members.iter(), order, hierarchy)
+        self.ranked(candidates.members.iter(), order, hierarchy, usize::MAX)
     }
 
     fn ranked<'c>(
@@ -305,24 +301,24 @@ impl<'a> Ranking<'a> {
         candidates: impl Iterator<Item = &'c Candidate>,
         order: Order,
         hierarchy: &Hierarchy,
+        most: usize,
     ) -> Vec<WorkerId> {
+        let mut scorer = Scorer::new(self.salt, self.domain, self.key);
+        let mut global_key = |c: &Candidate| -> GlobalKey {
+            let s = scorer.score(c.id);
+            (weighted_score(&s, u64::from(c.weight)), s, c.id)
+        };
         let eligible = candidates.filter(|c| c.weight > 0);
         match order {
             Order::Global => {
-                let mut keyed: Vec<GlobalKey> = eligible.map(|c| self.global_key(c)).collect();
-                keyed.sort_unstable();
-                keyed.into_iter().map(|Reverse((_, _, id))| id).collect()
+                let keyed = first(eligible.map(global_key), most);
+                keyed.into_iter().map(|(_, _, id)| id).collect()
             }
             Order::Local(from) => {
                 let around = hierarchy.around(from);
-                let mut keyed: Vec<(Cost, GlobalKey)> = eligible
-                    .map(|c| (around.distance(c.node), self.global_key(c)))
-                    .collect();
-                keyed.sort_unstable();
-                keyed
-                    .into_iter()
-                    .map(|(_, Reverse((_, _, id)))| id)
-                    .collect()
+                let keyed = eligible.map(|c| (Reverse(around.distance(c.node)), global_key(c)));
+                let keyed = first(keyed, most);
+                keyed.into_iter().map(|(_, (_, _, id))| id).collect()
             }
         }
     }
@@ -424,18 +420,15 @@ impl<'a> Ranking<'a> {
                 in_scope().filter(|c| self.sampled(c, per_million)),
                 order,
                 hierarchy,
+                usize::MAX,
             ),
-            Count::N(n) => {
-                let mut ranked = self.ranked(in_scope(), order, hierarchy);
-                ranked.truncate(n as usize);
-                ranked
-            }
+            Count::N(n) => self.ranked(in_scope(), order, hierarchy, n as usize),
             Count::Exact {
                 per_million,
                 min,
                 max,
             } => {
-                let mut ranked = self.ranked(in_scope(), order, hierarchy);
+                let mut ranked = self.ranked(in_scope(), order, hierarchy, usize::MAX);
                 ranked.truncate(exact_size(per_million, min, max, ranked.len()));
                 ranked
             }
