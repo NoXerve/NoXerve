@@ -345,6 +345,11 @@ impl Driver {
         )
     }
 
+    /// The deadline `ticks` ticks of the pacer from now.
+    pub(crate) fn after(&self, ticks: u64) -> Deadline {
+        Deadline(self.now().saturating_add(ticks))
+    }
+
     /// Whether `deadline` passed.
     pub(crate) fn passed(&self, deadline: Deadline) -> bool {
         self.now() >= deadline.0
@@ -383,7 +388,7 @@ impl Driver {
         self: &Arc<Self>,
         addr: &LinkAddr,
     ) -> Result<Box<dyn Connection>, DialError> {
-        let deadline = Deadline(self.now().saturating_add(DIAL_TICKS));
+        let deadline = self.after(DIAL_TICKS);
         match self.within(deadline, self.links.connect(addr)).await {
             Ok(Ok(conn)) => Ok(conn),
             Ok(Err(e)) => Err(DialError::Link(e)),

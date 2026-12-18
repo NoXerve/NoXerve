@@ -71,6 +71,7 @@ use std::time::Duration;
 
 use noxerve_credential::{Allowed, Refusal};
 use noxerve_datatype::{CallableIndex, Value};
+use noxerve_machine::Machine;
 use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::{Law, Manifest, StateKind, Who};
 use noxerve_placement::balance::LoadConfig;
@@ -86,6 +87,7 @@ use crate::effects::EffectKey;
 use crate::hold::{Hold, HoldOptions, HoldRt};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
 use crate::lend::Lending;
+use crate::machines::join;
 use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
@@ -1329,51 +1331,75 @@ fn member_address(bound: &LinkAddr, advertise: Option<&str>) -> Result<String, W
     }
 }
 
-/// How long a member may take to answer a join.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Asks the members at `addrs`, in random order, to let this worker join,
 /// until one admits it. Returns the address that admitted it, and its
-/// answer. A refusal that every member would give (`denied`: the
-/// admission decision, or another service or package) ends the join; any
-/// other refusal, such as `not-announced` from a member that has left,
-/// leaves the next address to try, as does a member that does not answer
-/// in time (one that is joining itself answers once it is in the group). When none admits it,
-/// the last refusal, or else every address's failure, is the error.
+/// answer. The [`join`] state machine decides: a refusal that every member
+/// would give (`denied`: the admission decision, or another service or
+/// package) ends the join; any other refusal, such as `not-announced` from
+/// a member that has left, leaves the other addresses to try; an address
+/// that does not answer (a member that is joining itself answers once it is
+/// in the group) is asked again, [`join::ATTEMPTS`] times in all. When none
+/// admits it, the last refusal, or else every address's failure, is the
+/// error.
 async fn handshake(
     driver: &Arc<crate::driver::Driver>,
     addrs: &[String],
     hello: wire::Hello,
     draw: u64,
 ) -> Result<(String, Admitted), JoinError> {
-    let mut order: Vec<&String> = addrs.iter().collect();
+    let mut order: Vec<usize> = (0..addrs.len()).collect();
     // Spread newcomers over the members, in the order `draw` gives.
     let mut rng = noxerve_placement::balance::Rng::new(draw);
     for i in (1..order.len()).rev() {
         order.swap(i, rng.index(i + 1));
     }
-    let mut tried = Vec::new();
+    let mut machine = join::Join::new(order);
     let mut refused = None;
-    for addr in order {
-        let deadline = driver.deadline(JOIN_TIMEOUT);
-        match driver.within(deadline, ask(driver, addr, &hello)).await {
-            Ok(Ok(Ok(admitted))) => return Ok((addr.clone(), admitted)),
-            Ok(Ok(Err((reason, message)))) => {
-                let refusal = JoinError::Refused {
-                    addr: addr.clone(),
-                    reason,
-                    message,
-                };
-                if reason == RefusedReason::Denied {
-                    return Err(refusal);
+    let mut admitted = None;
+    let mut input = join::Input::Start;
+    loop {
+        let mut out = Vec::new();
+        machine.step(input, &mut out);
+        input = match out.pop() {
+            Some(join::Output::Ask(i)) => {
+                let addr = &addrs[i];
+                let deadline = driver.after(join::ASK_TICKS);
+                match driver.within(deadline, ask(driver, addr, &hello)).await {
+                    Ok(Ok(Ok(answer))) => {
+                        admitted = Some((addr.clone(), answer));
+                        join::Input::Admitted
+                    }
+                    Ok(Ok(Err((reason, message)))) => {
+                        refused = Some(JoinError::Refused {
+                            addr: addr.clone(),
+                            reason,
+                            message,
+                        });
+                        join::Input::Refused {
+                            denied: reason == RefusedReason::Denied,
+                        }
+                    }
+                    Ok(Err(e)) => join::Input::Unanswered(e),
+                    Err(_) => join::Input::Unanswered("no answer".into()),
                 }
-                refused = Some(refusal);
             }
-            Ok(Err(e)) => tried.push((addr.clone(), e)),
-            Err(_) => tried.push((addr.clone(), "no answer in time".into())),
-        }
+            Some(join::Output::Pause) => {
+                driver.until(driver.after(join::PAUSE_TICKS)).await;
+                join::Input::Paused
+            }
+            Some(join::Output::Joined) => return Ok(admitted.expect("the answer")),
+            Some(join::Output::Refused) => return Err(refused.expect("the refusal")),
+            Some(join::Output::Unreachable(tried)) => {
+                return Err(JoinError::Unreachable {
+                    tried: tried
+                        .into_iter()
+                        .map(|(i, why)| (addrs[i].clone(), why))
+                        .collect(),
+                });
+            }
+            None => unreachable!("a join gives one output per input until it is over"),
+        };
     }
-    Err(refused.unwrap_or(JoinError::Unreachable { tried }))
 }
 
 type JoinAnswer = Result<Admitted, (RefusedReason, String)>;
@@ -1388,7 +1414,7 @@ async fn ask(
     let conn = match driver.dial(&parsed).await {
         Ok(conn) => conn,
         Err(crate::driver::DialError::Link(e)) => return Err(e.to_string()),
-        Err(crate::driver::DialError::Timeout) => return Err("no answer in time".into()),
+        Err(crate::driver::DialError::Timeout) => return Err("the link did not open".into()),
     };
     let send = |frame: &Frame| wire::encode(frame).map_err(|f| f.message);
     let result = async {
