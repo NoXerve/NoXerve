@@ -2819,9 +2819,11 @@ mod tests {
                 Files.read(path)
             }
             fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-                self.0
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                    .map_err(|_| std::io::Error::other("crashed"))?;
+                let left = self.0.load(Ordering::Relaxed);
+                if left == 0 {
+                    return Err(std::io::Error::other("crashed"));
+                }
+                self.0.store(left - 1, Ordering::Relaxed);
                 Files.write(path, bytes)
             }
             fn remove(&self, path: &Path) -> std::io::Result<()> {
