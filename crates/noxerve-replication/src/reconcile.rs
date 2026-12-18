@@ -1,0 +1,193 @@
+//! Reconciliation: two copies of a replicated content find where they
+//! differ and send only that, in pieces that each fit a frame.
+//!
+//! # The object
+//!
+//! Names form a chain ([`Name`]). A **content** gives finitely many names
+//! an [`Item`], an element of a join-semilattice, so contents form the
+//! product semilattice, joined name by name ([`Content`]). For a half-open
+//! [`Range`] `R` of names, `x|R` is the content `x` restricted to `R`. Its
+//! [`Digest`] `D(x|R)` is the number of its items, their encoded length,
+//! and the XOR of a 128-bit hash of each.
+//!
+//! # The laws
+//!
+//! Each has a property test in `tests/laws/reconcile.rs`.
+//!
+//! - **A digest adds.** `D(x|R ∪ S) = D(x|R) + D(x|S)` for disjoint `R` and
+//!   `S`: a homomorphism from finite sets of items under disjoint union. So
+//!   it does not matter how a range was cut.
+//! - **Equal digests.** `D(x|R) = D(y|R)` means `x|R = y|R`, except with a
+//!   chance of 2⁻¹²⁸ for each comparison. This holds against chance, not
+//!   against someone who chooses both the items and which copy misses them.
+//! - **Pieces merge.** The pieces `x|R` of any cover of all names join to
+//!   `x`, in any order and any number of times.
+//! - **Covered.** A copy covers `R` once it took `x|R` from a copy that
+//!   covers `R`; covered ranges join by union ([`Ranges`]), and the copy is
+//!   **whole** once they are all names. The copy of the worker that founded
+//!   the group is whole.
+//! - **Both get the join.** A comparison of the copies `x` and `y`, while
+//!   nobody writes to either, ends with `x ⊔ y` in both.
+//! - **Bounded.** A message weighs at most [`Limits::piece`], unless it
+//!   carries one item, or the names of one range, that weighs more. One
+//!   difference among `k` items is settled within `⌈log k⌉ + 1` questions,
+//!   to the base [`Limits::parts`].
+//!
+//! An item may stay out of the digests ([`Item::counts`]): one that each
+//! copy forgets when it likes. It still travels with a range that differs.
+//!
+//! # The exchange
+//!
+//! [`Reconciler`] is the state machine of one copy. It asks about ranges,
+//! each with the digest of what it holds there, or with the items
+//! themselves if they are few. The other copy answers with the items that
+//! are lacking, or with the digests of the parts it cut the range into. An
+//! **answer is a fact** about the copy that gave it, true whatever was
+//! asked: one that comes late, twice or unasked does no harm.
+//!
+//! A worker that joins holds nothing, and takes the content from several
+//! **sources**, members that were listed as it was admitted. A source that
+//! does not cover a range itself yet keeps the question, says so, and
+//! answers once it does. A worker waits for listed members only: of two
+//! workers, the one listed for the other was admitted before it, so they
+//! never wait in a circle. If none of the listed members is left, it takes
+//! what every member of its view holds, and says that it **may lack**
+//! something ([`Cover::MayLack`]): to its program, and to every copy that
+//! takes those names from it.
+
+mod content;
+mod machine;
+mod range;
+
+#[cfg(test)]
+mod tests;
+
+use std::fmt::Debug;
+
+pub use content::Content;
+pub use machine::{Ask, Body, Cause, Claim, Cover, Input, Message, Output, Reconciler, Reply};
+pub use range::{Range, Ranges};
+
+/// A name in a content: an element of a chain, with the next one after it.
+pub trait Name: Clone + Debug + Ord {
+    /// The least name greater than this one; `None` if there is none.
+    fn successor(&self) -> Option<Self>;
+
+    /// About the bytes it takes in a message.
+    fn weight(&self) -> u64;
+}
+
+impl Name for Vec<u8> {
+    fn successor(&self) -> Option<Self> {
+        Some([self.as_slice(), &[0]].concat())
+    }
+
+    fn weight(&self) -> u64 {
+        self.len() as u64 + 5
+    }
+}
+
+impl Name for u64 {
+    fn successor(&self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    fn weight(&self) -> u64 {
+        9
+    }
+}
+
+/// What a content holds under a name: an element of a join-semilattice.
+pub trait Item<N>: Clone + Debug + PartialEq {
+    /// `self ⊔= other`. Returns whether `self` changed.
+    fn join(&mut self, other: &Self) -> bool;
+
+    /// A 128-bit hash of the name and of everything in which two items
+    /// under it can differ: what it leaves out, no digest finds.
+    fn hash128(&self, name: &N) -> u128;
+
+    /// The bytes it takes in a message, its name included.
+    fn weight(&self, name: &N) -> u64;
+
+    /// Whether digests count it. An item that copies forget, each by its
+    /// own count, stays out of them: else one that forgot it and one that
+    /// did not would differ for ever.
+    fn counts(&self) -> bool {
+        true
+    }
+}
+
+/// The digest of a range of a content: see the module documentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Digest {
+    /// How many items it counts.
+    pub count: u64,
+    /// The bytes they take in messages.
+    pub length: u64,
+    /// The XOR of their hashes.
+    pub hash: u128,
+}
+
+impl Digest {
+    /// About the bytes a digest takes in a message.
+    pub const WEIGHT: u64 = 24;
+
+    /// The digest of one item.
+    pub fn of<N, I: Item<N>>(name: &N, item: &I) -> Self {
+        Self {
+            count: 1,
+            length: item.weight(name),
+            hash: item.hash128(name),
+        }
+    }
+
+    /// The digest of the union of two disjoint ranges.
+    #[must_use]
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            count: self.count.wrapping_add(other.count),
+            length: self.length.wrapping_add(other.length),
+            hash: self.hash ^ other.hash,
+        }
+    }
+
+    /// The digest of a range without a part of it, whose digest `other` is.
+    #[must_use]
+    pub fn minus(self, other: Self) -> Self {
+        Self {
+            count: self.count.wrapping_sub(other.count),
+            length: self.length.wrapping_sub(other.length),
+            hash: self.hash ^ other.hash,
+        }
+    }
+}
+
+/// The sizes of an exchange. All copies of a content may use their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Limits {
+    /// Into how many parts a range is cut at most, and how many ranges a
+    /// question names; at least 2.
+    pub parts: usize,
+    /// Up to this weight, items go out in place of their digest.
+    pub eager: u64,
+    /// What a message weighs at most.
+    pub piece: u64,
+    /// How many sources a joining worker asks at a time.
+    pub sources: usize,
+    /// How many ranges a copy keeps for one asker, to answer once it covers
+    /// them. Above that it keeps one range that spans them all: the asker
+    /// then hears more than it asked for, and misses nothing.
+    pub kept: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            parts: 32,
+            eager: 2 * 1024,
+            piece: 64 * 1024,
+            sources: 8,
+            kept: 32,
+        }
+    }
+}

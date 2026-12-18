@@ -16,6 +16,8 @@
 //!   unique and ordered in real time: the epochs that fence registers.
 //! - [`hold`]: leaderless quorum. A hold held by a majority of voters,
 //!   fenced by epochs, succession by placement and planned handover.
+//! - [`reconcile`]: coordination-free. Two copies of any content kept by
+//!   name find where they differ, and send only that, in pieces.
 //! - [`watch`]: read-only replicas of a projection of `map` or `log`
 //!   state, fed by optimal deltas from any replica, with portable cursors.
 //!
@@ -54,6 +56,7 @@ pub mod machine;
 pub mod map;
 pub mod partition;
 pub mod query;
+pub mod reconcile;
 pub mod register;
 pub mod watch;
 pub mod zset;

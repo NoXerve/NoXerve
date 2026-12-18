@@ -1,5 +1,5 @@
-# The protocol checks, each night and on demand: the hold, epoch counter
-# and register models with a larger fault budget, the joins of workers that
+# The protocol checks, each night and on demand: the hold, epoch counter,
+# register and reconciliation models with a larger fault budget, the joins of workers that
 # start together with a cut link or a crash, and a sweep of the
 # simulation bus over fresh seeds, in shards. Every change already runs the
 # models at a smaller budget and a fixed set of seeds in the tests of ci.yml; these
@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, epoch model, register model, reconcile model, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -65,6 +65,15 @@ jobs:
           NOXERVE_MODEL_FAULTS: "2"
           NOXERVE_MODEL_STATES: "60000000"
         run: cargo test --release --locked -p noxerve-check --test register_model -- --nocapture --test-threads 1
+      - name: Reconciliation model, one more fault or write
+        if: ${{ matrix.check == 'reconcile model' }}
+        env:
+          NOXERVE_MODEL_FAULTS: "1"
+        # With the peak memory: a search that outgrows the runner ends it
+        # without a message.
+        run: |
+          cargo test --release --locked -p noxerve-check --test reconcile_model --no-run
+          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test reconcile_model -- --nocapture --test-threads 1
       - name: Joins, every order of events with a cut link or a crash, and a million random orders
         if: ${{ matrix.check == 'joins' }}
         env:

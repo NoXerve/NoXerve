@@ -11,6 +11,7 @@
 //! | [`placement`] | `place` of 3 replicas, the full ranking, `place_on` with weights and needs, bounded loads over a ranking, one broadcast tree |
 //! | [`datatype`] | NoxDataType encode and decode of a typical value |
 //! | [`map`] | `map` merge of a delta, and the delta between two replicas |
+//! | [`reconcile`] | a write into a content with digests, the digest of a range, and a cut into 32 parts, at two sizes |
 //! | [`register`] | a `register` write and a read, run to completion against three replicas in memory |
 //! | [`frame`] | encode and decode of the frames of a call and its reply |
 
@@ -145,6 +146,82 @@ pub mod datatype {
     /// Decodes a payload.
     pub fn decode(payload: &Payload<u32>) -> Value {
         payload.decode().expect("decodes")
+    }
+}
+
+/// `reconcile`: the ordered tree that sums the digests of a content.
+pub mod reconcile {
+    use noxerve_replication::reconcile::{Content, Digest, Item, Name, Range};
+
+    /// A value with the counter of its write, hashed as a map's entry is.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Entry {
+        counter: u64,
+        value: [u8; 32],
+    }
+
+    impl Item<Vec<u8>> for Entry {
+        fn join(&mut self, other: &Self) -> bool {
+            let newer = other.counter > self.counter;
+            if newer {
+                *self = other.clone();
+            }
+            newer
+        }
+
+        fn hash128(&self, name: &Vec<u8>) -> u128 {
+            let mut h = blake3::Hasher::new_derive_key("noxerve 2026 bench entry");
+            h.update(&(name.len() as u64).to_be_bytes());
+            h.update(name);
+            h.update(&self.counter.to_be_bytes());
+            h.update(&self.value);
+            let hash = h.finalize();
+            u128::from_be_bytes(hash.as_bytes()[..16].try_into().expect("16 bytes"))
+        }
+
+        fn weight(&self, name: &Vec<u8>) -> u64 {
+            name.weight() + 40
+        }
+    }
+
+    /// A content, the name of one item in its middle and a newer item for
+    /// it, and a range that starts and ends within leaves.
+    pub type Input = (Content<Vec<u8>, Entry>, Vec<u8>, Entry, Range<Vec<u8>>);
+
+    fn name(k: u32) -> Vec<u8> {
+        format!("key-{k:06}").into_bytes()
+    }
+
+    /// A content of `entries` entries, in the order in which a program that
+    /// draws its keys would write them.
+    pub fn content(entries: u32) -> Input {
+        let entry = |counter| Entry {
+            counter,
+            value: [7; 32],
+        };
+        let mut content = Content::new();
+        for k in 0..entries {
+            // 7,919 is prime, and divides neither size.
+            let k = (u64::from(k) * 7919 % u64::from(entries)) as u32;
+            content.join(&name(k), &entry(1));
+        }
+        let range = Range::new(Some(name(entries / 5)), Some(name(entries / 5 * 4)));
+        (content, name(entries / 2), entry(2), range)
+    }
+
+    /// Overwrites the item.
+    pub fn write(input: &mut Input) -> bool {
+        input.0.join(&input.1, &input.2)
+    }
+
+    /// The digest of the range.
+    pub fn digest(input: &Input) -> Digest {
+        input.0.digest(&input.3)
+    }
+
+    /// The whole content cut into 32 parts, with their digests.
+    pub fn cut(input: &Input) -> usize {
+        input.0.cut(&Range::all(), 32).len()
     }
 }
 

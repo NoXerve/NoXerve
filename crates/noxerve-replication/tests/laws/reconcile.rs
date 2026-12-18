@@ -1,0 +1,341 @@
+//! The laws of `reconcile`, one property test for each, over the real
+//! trees and state machines, with few names and small pieces so that cuts,
+//! ties and full messages are frequent.
+
+use std::collections::BTreeMap;
+
+use noxerve_machine::law;
+use noxerve_placement::balance::Rng;
+use noxerve_replication::reconcile::{
+    Ask, Body, Claim, Content, Cover, Digest, Input, Limits, Message, Output, Range, Ranges, Reply,
+};
+use proptest::prelude::*;
+
+use crate::reconcile_net::{Copy, Net, Write};
+
+const NAMES: u64 = 60;
+
+type Items = BTreeMap<u64, Write>;
+
+fn write() -> impl Strategy<Value = Write> {
+    (0u64..4, 1u64..12).prop_map(|(version, weight)| Write { version, weight })
+}
+
+fn items(most: usize) -> impl Strategy<Value = Items> {
+    prop::collection::btree_map(0..NAMES, write(), 0..most)
+}
+
+/// Two contents that share most items.
+fn pair() -> impl Strategy<Value = (Items, Items)> {
+    (items(50), items(8), items(8)).prop_map(|(base, a, b)| {
+        let with = |x: Items| base.clone().into_iter().chain(x).collect();
+        (with(a), with(b))
+    })
+}
+
+fn limits() -> impl Strategy<Value = Limits> {
+    (2usize..5, 0u64..30, 60u64..200, 1usize..4).prop_map(|(parts, eager, piece, sources)| Limits {
+        parts,
+        eager,
+        piece,
+        sources,
+        kept: 2,
+    })
+}
+
+fn content(items: &Items) -> Content<u64, Write> {
+    items.iter().map(|(n, i)| (*n, i.clone())).collect()
+}
+
+fn join(a: &Items, b: &Items) -> Items {
+    let mut j = content(a);
+    j.extend(b.clone());
+    let all = j.iter(&Range::all()).map(|(n, i)| (*n, i.clone()));
+    all.collect()
+}
+
+/// The ranges between these names: a partition of all names.
+fn partition(mut cuts: Vec<u64>) -> Vec<Range<u64>> {
+    cuts.sort_unstable();
+    cuts.dedup();
+    let from = std::iter::once(None).chain(cuts.iter().copied().map(Some));
+    let to = cuts.iter().copied().map(Some).chain([None]);
+    from.zip(to).map(|(a, b)| Range::new(a, b)).collect()
+}
+
+fn shuffle<T>(rng: &mut Rng, x: &mut [T]) {
+    for i in (1..x.len()).rev() {
+        x.swap(i, rng.index(i + 1));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(crate::CASES))]
+
+    /// A digest adds: over any partition, the digests of the parts sum to
+    /// the digest of the whole, and the empty range has the identity.
+    #[test]
+    fn digests_add_over_disjoint_ranges(
+        x in items(60),
+        cuts in prop::collection::vec(0..NAMES, 0..6),
+    ) {
+        let x = content(&x);
+        let sum = partition(cuts)
+            .iter()
+            .fold(Digest::default(), |d, r| d.plus(x.digest(r)));
+        prop_assert_eq!(sum, x.digest(&Range::all()));
+        prop_assert_eq!(x.digest(&Range::new(Some(7), Some(7))), Digest::default());
+    }
+
+    /// Equal digests mean equal items: over every range, two contents have
+    /// one digest exactly when they hold the same there, whatever the order
+    /// the items came in.
+    #[test]
+    fn equal_digests_mean_equal_items((x, y) in pair(), a in 0..NAMES, b in 0..NAMES, seed: u64) {
+        let mut late: Vec<_> = y.clone().into_iter().collect();
+        shuffle(&mut Rng::new(seed), &mut late);
+        let (cx, cy) = (content(&x), late.into_iter().collect::<Content<_, _>>());
+        for r in [Range::new(Some(a), Some(b)), Range::new(None, Some(a)), Range::all()] {
+            let same = cx.iter(&r).eq(cy.iter(&r));
+            prop_assert_eq!(cx.digest(&r) == cy.digest(&r), same);
+        }
+    }
+
+    /// Pieces merge: those of any cover of all names join to the content,
+    /// in any order and any number of times.
+    #[test]
+    fn pieces_join_in_any_order_and_number(
+        x in items(60),
+        cuts in prop::collection::vec(0..NAMES, 0..6),
+        more in prop::collection::vec((0..NAMES, 0..NAMES), 0..4),
+        seed: u64,
+    ) {
+        let whole = content(&x);
+        let mut pieces = partition(cuts);
+        pieces.extend(pieces.clone());
+        pieces.extend(more.into_iter().map(|(a, b)| Range::new(Some(a), Some(b))));
+        shuffle(&mut Rng::new(seed), &mut pieces);
+        let mut joined = Content::new();
+        for r in &pieces {
+            joined.extend(whole.iter(r).map(|(n, i)| (*n, i.clone())));
+        }
+        prop_assert!(joined == whole);
+    }
+
+}
+
+proptest! {
+    // Each case runs whole exchanges.
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Covered: at every step of a catch-up from several sources, one of
+    /// which crashes and one of whose links closes, a worker holds at least
+    /// what the group held in each range it covers; it ends whole, having
+    /// lacked nothing.
+    #[test]
+    fn a_covered_range_lacks_nothing(
+        x in items(60),
+        limits in limits(),
+        late in items(6),
+        seed: u64,
+    ) {
+        let mut rng = Rng::new(seed);
+        let mut net = Net::default();
+        for id in [1, 2, 3] {
+            net.found(id, limits, &x);
+        }
+        // Worker 5 was admitted after 4 and names it as a source, which
+        // answers it as far as it covers the names itself.
+        net.add(4, Copy::joining(limits));
+        net.add(5, Copy::joining(limits));
+        net.step(5, Input::CatchUp(vec![4, 2, 1]));
+        net.step(4, Input::CatchUp(vec![2, 3, 1]));
+        let (crash, close) = (rng.index(12), rng.index(12));
+        let mut late = late.into_iter();
+        for at in 0.. {
+            if at == crash {
+                net.crash(2);
+            }
+            if at == close {
+                net.close(5, 1);
+                net.step(5, Input::Round);
+                net.step(1, Input::Round);
+            }
+            // The sources are written to meanwhile.
+            if let Some((n, i)) = late.next() {
+                net.step(3, Input::Join(n, i));
+            }
+            let more = net.deliver(&mut rng);
+            for id in [4, 5] {
+                let held = content(&net.items(id));
+                for r in net.copies[&id].covered().iter() {
+                    for (n, i) in x.iter().filter(|(n, _)| r.contains(n)) {
+                        let has = held.get(n).is_some_and(|h| h.version >= i.version);
+                        prop_assert!(has, "worker {id} covers {n} and lacks {i:?}");
+                    }
+                }
+            }
+            if !more && at > crash.max(close) {
+                break;
+            }
+        }
+        for id in [4, 5] {
+            prop_assert!(net.copies[&id].is_whole(), "worker {id}: {:?}", net.copies[&id]);
+            prop_assert_eq!(net.copies[&id].covered(), &Ranges::all());
+            let told: Vec<_> = net.told.iter().filter(|(w, _)| *w == id).collect();
+            prop_assert_eq!(told.iter().filter(|(_, o)| *o == Output::Whole).count(), 1);
+            let lacks = told.iter().any(|(_, o)| matches!(o, Output::MayLack(_)));
+            prop_assert!(!lacks);
+        }
+    }
+
+    /// Both get the join: whoever compares, and also when both do at once.
+    #[test]
+    fn a_comparison_ends_with_the_join_in_both(
+        (x, y) in pair(),
+        limits in limits(),
+        both: bool,
+        differs: bool,
+        seed: u64,
+    ) {
+        let mut net = Net::default();
+        net.found(1, limits, &x);
+        net.found(2, limits, &y);
+        net.compare(1, 2, differs);
+        if both {
+            net.compare(2, 1, differs);
+        }
+        net.run(&mut Rng::new(seed));
+        let j = join(&x, &y);
+        prop_assert_eq!(net.items(1), j.clone());
+        prop_assert_eq!(net.items(2), j);
+        prop_assert!(net.copies.values().all(Copy::is_idle));
+    }
+
+    /// Bounded: no message weighs more than a piece, and one difference is
+    /// settled within ⌈log k⌉ + 1 questions, to the base of the parts. No
+    /// item or range here weighs more than a piece by itself.
+    #[test]
+    fn messages_and_questions_are_bounded(
+        k in 1u64..1000,
+        at: prop::sample::Index,
+        mine: bool,
+        parts in 2usize..33,
+        seed: u64,
+    ) {
+        let limits = Limits { parts, eager: 40, piece: 1400, ..Limits::default() };
+        let x: Items = (0..k).map(|n| (3 * n, Write { version: 1, weight: 20 })).collect();
+        let mut y = x.clone();
+        y.remove(&(3 * at.index(k as usize) as u64));
+        let mut net = Net::default();
+        net.found(1, limits, if mine { &x } else { &y });
+        net.found(2, limits, if mine { &y } else { &x });
+        net.compare(1, 2, false);
+        net.run(&mut Rng::new(seed));
+        prop_assert_eq!(net.items(1), x.clone());
+        prop_assert_eq!(net.items(2), x.clone());
+        prop_assert!(net.sent.heaviest <= limits.piece, "{}", net.sent.heaviest);
+        let mut levels = 0;
+        let mut left = k;
+        while left > 1 {
+            left = left.div_ceil(parts as u64);
+            levels += 1;
+        }
+        prop_assert!(net.sent.questions <= levels + 1, "{} for {k}", net.sent.questions);
+
+        // A newcomer, who lacks everything.
+        net.sent.heaviest = 0;
+        net.add(3, Copy::joining(limits));
+        net.step(3, Input::CatchUp(vec![2, 1]));
+        net.run(&mut Rng::new(seed));
+        prop_assert_eq!(net.items(3), x);
+        prop_assert!(net.sent.heaviest <= limits.piece, "{}", net.sent.heaviest);
+    }
+}
+
+fn range() -> impl Strategy<Value = Range<u64>> {
+    let bound = || prop::option::of(0u64..12);
+    (bound(), bound()).prop_map(|(a, b)| Range::new(a, b))
+}
+
+fn digest() -> impl Strategy<Value = Digest> {
+    (0u64..3, 0u64..40, 0u128..3).prop_map(|(count, length, hash)| Digest {
+        count,
+        length,
+        hash,
+    })
+}
+
+fn held() -> impl Strategy<Value = Vec<(u64, Write)>> {
+    prop::collection::vec((0u64..12, write()), 0..4)
+}
+
+fn message() -> impl Strategy<Value = Message<u64, Write>> {
+    let claim = prop_oneof![
+        digest().prop_map(Claim::Digest),
+        held().prop_map(Claim::Items)
+    ];
+    let ask = (range(), claim, any::<bool>()).prop_map(|(range, claim, cover)| Ask {
+        range,
+        claim,
+        cover,
+    });
+    let parts = prop::collection::vec((prop::option::of(0u64..12), digest()), 0..4);
+    let body = prop_oneof![
+        Just(Body::Equal),
+        Just(Body::Later),
+        held().prop_map(Body::Items),
+        held().prop_map(Body::Lacks),
+        parts.prop_map(Body::Parts),
+    ];
+    let covers = prop::sample::select(vec![Cover::No, Cover::MayLack, Cover::Yes]);
+    let reply = (range(), body, covers).prop_map(|(range, body, covers)| Reply {
+        range,
+        body,
+        covers,
+    });
+    prop_oneof![
+        (range(), digest()).prop_map(|(r, d)| Message::Compare(r, d)),
+        prop::collection::vec(ask, 0..3).prop_map(Message::Question),
+        prop::collection::vec(reply, 0..3).prop_map(Message::Answer),
+        (held(), prop::option::of(range())).prop_map(|(i, r)| Message::Give(i, r)),
+    ]
+}
+
+fn input() -> impl Strategy<Value = Input<u64, Write>> {
+    let w = || 1u64..5;
+    prop_oneof![
+        4 => (w(), message()).prop_map(|(w, m)| Input::Received(w, m)),
+        2 => (0u64..12, write()).prop_map(|(n, i)| Input::Join(n, i)),
+        1 => prop::collection::vec(w(), 0..3).prop_map(Input::CatchUp),
+        1 => w().prop_map(Input::Entered),
+        1 => w().prop_map(Input::Left),
+        1 => w().prop_map(Input::Closed),
+        1 => Just(Input::Round),
+        1 => (w(), range(), any::<bool>()).prop_map(|(with, range, differs)| Input::Compare {
+            with,
+            range,
+            differs,
+        }),
+        1 => (0u64..9, range()).prop_map(|(id, r)| Input::Need(id, r)),
+        1 => any::<bool>().prop_map(Input::Degraded),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(crate::CASES))]
+
+    /// The laws of every state machine, under any messages at all, also
+    /// ones no copy sends: none makes a copy panic, two copies given the
+    /// same inputs give the same outputs, and the state is the whole state.
+    #[test]
+    fn a_reconciler_is_a_state_machine(
+        inputs in prop::collection::vec(input(), 0..40),
+        limits in limits(),
+        founded: bool,
+    ) {
+        let build = || if founded { Copy::founded(limits) } else { Copy::joining(limits) };
+        prop_assert_eq!(law::determinism(build, &inputs), Ok(()));
+        prop_assert_eq!(law::whole_state(build(), &inputs), Ok(()));
+    }
+}
