@@ -77,9 +77,11 @@
 //! - Every worker advertises the set it is pinned to in its membership
 //!   metadata.
 //!
-//! A pinned set does not grow: a hold first chosen with one worker alone
-//! keeps one voter. Declare [`HoldOptions::voters`] for a hold that must
-//! outlive its first worker.
+//! A set with fewer voters than placement gives moves to a larger one by an
+//! agreed step on the old set, with its holder holding on across it
+//! (`noxerve_replication::hold`): a hold first chosen with one
+//! worker alone gets `k` voters once `k` workers have been seen, and
+//! outlives its first worker from then on.
 //!
 //! A voter that leaves the group, or fails, still counts: the hold stays
 //! available while a majority of the pinned voters is up.
@@ -285,9 +287,9 @@ impl HoldOptions {
 
     /// The number of voters, odd. By default `min(5, n)`, made odd, for the
     /// `n` workers the worker that chooses the voter set has seen. When set,
-    /// the voter set is chosen only once that many workers have been seen:
-    /// a pinned set does not grow, so a hold that must outlive the first
-    /// worker of its group declares it.
+    /// the voter set is chosen only once that many workers have been seen. A
+    /// set chosen before that, by default, grows as more are: until then
+    /// the hold does not outlive the first worker of its group.
     pub fn voters(mut self, voters: usize) -> Self {
         self.voters = Some(voters);
         self
@@ -803,7 +805,7 @@ pub(crate) struct HoldRt {
     ticked: Notify,
     changed: Notify,
     /// Held for reading from the check of the voter's first set until it is
-    /// stored; an answer to a `pin-query` waits for one under way.
+    /// stored; an answer to a worker that catches up waits for one under way.
     firsts: tokio::sync::RwLock<()>,
     wake: Notify,
     events: broadcast::Sender<HoldEvent>,

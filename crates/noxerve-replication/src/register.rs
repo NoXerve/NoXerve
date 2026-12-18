@@ -67,7 +67,7 @@
 //! that belongs to the old one: the seal, the freeze and the promise.
 //! Whatever of `S` arrives later finds a replica of `T` and changes nothing;
 //! its answer, which names `T` as the set a growth reached
-//! ([`Reply::grown`]), tells a growth of `S` that the move is done. A seal
+//! ([`Reply::from`]), tells a growth of `S` that the move is done. A seal
 //! alone moves nothing: the growth it belongs to may never be decided.
 //!
 //! If a promise in the freeze quorum reports a seal record, the step adopts
@@ -96,7 +96,7 @@
 //!
 //! A replica of a worker that was catching up when a growth added it holds
 //! nothing and learns of the growth only from the pins it caught up on:
-//! it **awaits** the install ([`RegisterReplica::awaiting`]). It answers
+//! it **awaits** the install ([`RegisterDurable::awaiting`]). It answers
 //! [`Answer::Awaiting`] to all but an install and a recovery, and an
 //! operation counts that as a replica that missed the install. To a
 //! recovery it answers the same, and so does a replica still pinned to a
