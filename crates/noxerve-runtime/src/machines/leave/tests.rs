@@ -248,3 +248,24 @@ fn the_leave_machine_obeys_the_laws_of_state_machines() {
     law::determinism(Leave::default, &inputs).unwrap();
     law::whole_state(Leave::default(), &inputs[..60]).unwrap();
 }
+
+/// A start that a later one passed asks nobody, whether it learns of that
+/// before it leaves or while another worker is about to take its maps.
+#[test]
+fn a_start_that_was_passed_hands_nothing_over() {
+    let (mut m, out) = start(&["a"], &[2], 1);
+    let (_, [question]) = asked(&out, 2);
+    assert_eq!(step(&mut m, Input::Passed), [Output::Over(None)]);
+    assert_eq!(step(&mut m, answer(2, question, true)), []);
+    assert_eq!(step(&mut m, Input::Joined(3)), []);
+
+    let mut m = Leave::default();
+    assert_eq!(step(&mut m, Input::Joining(2)), []);
+    assert_eq!(step(&mut m, Input::Passed), []);
+    let input = Input::Start {
+        maps: BTreeSet::from(["a".to_string()]),
+        workers: vec![2, 3],
+        width: 2,
+    };
+    assert_eq!(step(&mut m, input), [Output::Over(None)]);
+}

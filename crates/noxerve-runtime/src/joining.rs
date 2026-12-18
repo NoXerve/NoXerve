@@ -14,6 +14,11 @@
 //! Once the worker runs, the mesh takes over the listeners and the links,
 //! with the frames they have carried, so that it answers those that wait. A
 //! start that fails closes them all and frees its addresses.
+//!
+//! A member that knows a later start of the worker refuses it. The worker
+//! then takes a later incarnation ([`Taken::raise`](incarnation::Taken::raise))
+//! and goes on with its join: it greets those that asked it again, as that
+//! start, before it tells them more.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -26,6 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::credentials::Credentials;
 use crate::driver::{DialError, Driver, Running};
+use crate::incarnation::{self, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
@@ -109,12 +115,12 @@ pub(crate) fn other_version(hello: &Hello) -> Option<String> {
 }
 
 /// How a worker joins, and whom it lets in meanwhile.
+#[derive(Clone)]
 pub(crate) struct Config {
     pub(crate) driver: Arc<Driver>,
     /// The worker's own hello: its service, digest, address and start.
     pub(crate) hello: Hello,
     pub(crate) peer: PeerId,
-    pub(crate) incarnation: u64,
     pub(crate) admit: Admit,
     pub(crate) credentials: Option<Credentials>,
     pub(crate) founding: Founding,
@@ -137,9 +143,17 @@ impl Config {
     }
 }
 
-/// How a join ended: the address that admitted the worker and its answer,
-/// `None` if the worker starts a group, or why it does neither.
-type Outcome = Result<Option<(String, Admitted)>, JoinError>;
+/// A join that ended well.
+pub(crate) struct Joined {
+    /// The start the worker is now.
+    pub(crate) taken: incarnation::Taken,
+    /// The address that admitted the worker and its answer, `None` if the
+    /// worker starts a group.
+    pub(crate) through: Option<(String, Admitted)>,
+}
+
+/// How a join ended, or why it did not end well.
+type Outcome = Result<Joined, WorkerError>;
 
 /// What the door hands on: the listeners, and the links taken in.
 type Kept = (Vec<Box<dyn Listener>>, Vec<Box<dyn Connection>>);
@@ -154,12 +168,16 @@ pub(crate) struct Door {
 }
 
 impl Door {
-    /// Serves `listeners`, and joins as `config` says.
-    pub(crate) fn open(config: Config, listeners: Vec<Box<dyn Listener>>) -> Self {
+    /// Serves `listeners`, and joins as `config` says, as the start `taken`.
+    pub(crate) fn open(
+        config: Config,
+        taken: incarnation::Taken,
+        listeners: Vec<Box<dyn Listener>>,
+    ) -> Self {
         let (stop, stopped) = oneshot::channel();
         let (outcome, ended) = oneshot::channel();
         let driver = config.driver.clone();
-        let task = driver.run(Task::new(config, outcome).run(listeners, stopped));
+        let task = driver.run(Task::new(config, taken, outcome).run(listeners, stopped));
         Self {
             driver,
             stop: Some(stop),
@@ -229,7 +247,7 @@ enum Answer {
     /// It is joining itself: its start, and the reports it sent.
     Joining(Start, Vec<Report>),
     Admitted(Admitted),
-    Refused(RefusedReason, String),
+    Refused(wire::Refused),
     /// Nothing, or the link closed.
     None(String),
 }
@@ -274,6 +292,8 @@ struct Taken {
 /// The task behind a [`Door`].
 struct Task {
     config: Arc<Config>,
+    /// The start this worker is, until the join has ended.
+    taken: Option<incarnation::Taken>,
     join: Join,
     events: mpsc::UnboundedSender<Event>,
     happened: mpsc::UnboundedReceiver<Event>,
@@ -285,12 +305,17 @@ struct Task {
     /// The number of the next request or link.
     next: u64,
     admitted: Option<Admitted>,
-    refusals: BTreeMap<usize, (RefusedReason, String)>,
+    refusals: BTreeMap<usize, wire::Refused>,
     outcome: Option<oneshot::Sender<Outcome>>,
 }
 
 impl Task {
-    fn new(config: Config, outcome: oneshot::Sender<Outcome>) -> Self {
+    fn new(
+        mut config: Config,
+        taken: incarnation::Taken,
+        outcome: oneshot::Sender<Outcome>,
+    ) -> Self {
+        config.hello.incarnation = Some(taken.get());
         let mut order: Vec<usize> = (0..config.addrs.len()).collect();
         // Spread newcomers over the members, in the order the draw gives.
         let mut rng = noxerve_placement::balance::Rng::new(config.draw);
@@ -301,7 +326,7 @@ impl Task {
             join::Config {
                 me: Start {
                     worker: worker_id(&config.peer),
-                    incarnation: config.incarnation,
+                    incarnation: taken.get(),
                 },
                 founding: config.founding,
                 attempts: ATTEMPTS,
@@ -313,6 +338,7 @@ impl Task {
         let (events, happened) = mpsc::unbounded_channel();
         Self {
             config: Arc::new(config),
+            taken: Some(taken),
             join,
             events,
             happened,
@@ -401,13 +427,18 @@ impl Task {
                         self.admitted = Some(admitted);
                         join::Input::Admitted(at)
                     }
-                    Answer::Refused(reason, message) => {
-                        self.refusals.insert(at, (reason, message));
-                        join::Input::Refused {
-                            at,
-                            denied: reason == RefusedReason::Denied,
+                    Answer::Refused(refused) => match self.raise(&refused) {
+                        Ok(Some(incarnation)) => join::Input::Raised { at, incarnation },
+                        Ok(None) => {
+                            let denied = refused.reason == RefusedReason::Denied;
+                            self.refusals.insert(at, refused);
+                            join::Input::Refused { at, denied }
                         }
-                    }
+                        Err(e) => {
+                            self.end(Err(e.into()));
+                            join::Input::Stopped
+                        }
+                    },
                     Answer::None(why) => join::Input::Unanswered(at, why),
                 };
                 self.step(input);
@@ -419,6 +450,28 @@ impl Task {
             Event::Frame(link, bytes) => self.frame(link, bytes),
             Event::Closed(link) => self.hang_up(link),
         }
+    }
+
+    /// Takes a later incarnation, if the member that refused this start knows
+    /// a later one, and greets those that asked as that start.
+    fn raise(&mut self, refused: &wire::Refused) -> std::io::Result<Option<u64>> {
+        let (Some(known), Some(taken)) = (refused.incarnation, &mut self.taken) else {
+            return Ok(None);
+        };
+        if refused.reason != RefusedReason::Superseded || !passes(known, taken.get()) {
+            return Ok(None);
+        }
+        // It blocks, as taking the first one did: until it is stored, this
+        // worker has nothing to say.
+        taken.raise(self.config.driver.platform(), known)?;
+        let incarnation = taken.get();
+        Arc::make_mut(&mut self.config).hello.incarnation = Some(incarnation);
+        let asked = |l: &Taken| matches!(l.stage, Stage::Asked(_));
+        let links = self.links.iter().filter(|(_, l)| asked(l));
+        for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
+            self.post(link, &Frame::Hello(self.config.hello.clone()));
+        }
+        Ok(Some(incarnation))
     }
 
     /// Feeds the join, and carries out what it gives.
@@ -458,26 +511,32 @@ impl Task {
                 }
                 join::Output::Joined(at) => {
                     let admitted = self.admitted.take().expect("the answer");
-                    self.end(Ok(Some((self.config.addrs[at].clone(), admitted))));
+                    self.ended(Some((self.config.addrs[at].clone(), admitted)));
                 }
-                join::Output::Found => self.end(Ok(None)),
+                join::Output::Found => self.ended(None),
                 join::Output::Refused(at) => {
-                    let (reason, message) = self.refusals.remove(&at).expect("the refusal");
-                    self.end(Err(JoinError::Refused {
+                    let refused = self.refusals.remove(&at).expect("the refusal");
+                    self.end(Err(WorkerError::Join(JoinError::Refused {
                         addr: self.config.addrs[at].clone(),
-                        reason,
-                        message,
-                    }));
+                        reason: refused.reason,
+                        message: refused.message,
+                    })));
                 }
                 join::Output::Unreachable(tried) => {
                     let tried = tried
                         .into_iter()
                         .map(|(at, why)| (self.config.addrs[at].clone(), why))
                         .collect();
-                    self.end(Err(JoinError::Unreachable { tried }));
+                    self.end(Err(JoinError::Unreachable { tried }.into()));
                 }
             }
         }
+    }
+
+    /// The worker is in a group, through this address or as its founder.
+    fn ended(&mut self, through: Option<(String, Admitted)>) {
+        let taken = self.taken.take().expect("a join ends once");
+        self.end(Ok(Joined { taken, through }));
     }
 
     /// The join is over: nothing is asked any more.
@@ -560,6 +619,7 @@ impl Task {
             id,
             reason,
             message,
+            incarnation: None,
         });
         if let Ok(bytes) = wire::encode(&refused) {
             let _ = l.out.try_send(bytes);
@@ -656,7 +716,12 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
             DialError::Timeout => "the link did not open".into(),
         })?;
         if conn.peer_id() == config.peer {
-            let own = Answer::Refused(RefusedReason::Unknown, "this is its own address".into());
+            let own = Answer::Refused(wire::Refused {
+                id: 1,
+                reason: RefusedReason::Unknown,
+                message: "this is its own address".into(),
+                incarnation: None,
+            });
             return Ok((conn, None, own));
         }
         for frame in [
@@ -688,7 +753,8 @@ async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
 
 /// The next answer on a link this worker asked on. `from` is the start at
 /// its other end, once its hello was admitted: a report counts only from a
-/// worker of this group that this worker admits.
+/// worker of this group that this worker admits. A later hello says that
+/// the worker goes on as another start.
 async fn next_answer(
     config: &Config,
     conn: &dyn Connection,
@@ -699,7 +765,7 @@ async fn next_answer(
             return Err("the worker closed the link".into());
         };
         match wire::decode(&bytes).map_err(|f| f.message)? {
-            Frame::Hello(hello) if from.is_none() && other_version(&hello).is_none() => {
+            Frame::Hello(hello) if other_version(&hello).is_none() => {
                 let decided = config
                     .gate()
                     .decide(conn.peer_id(), conn.local_peer(), &hello);
@@ -725,9 +791,7 @@ async fn next_answer(
                 return Ok(Answer::Joining(from, joining.reports));
             }
             Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted)),
-            Frame::Refused(refused) => {
-                return Ok(Answer::Refused(refused.reason, refused.message));
-            }
+            Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
             _ => {}
         }
     }

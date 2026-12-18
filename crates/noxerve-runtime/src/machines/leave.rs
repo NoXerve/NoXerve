@@ -27,6 +27,12 @@
 //! try to reach each of them failed. A worker whose join is still under way
 //! has no one in its view yet: it waits for the join, for [`TRIES`] requests
 //! to each address. No duration decides it.
+//!
+//! A start that a later start of the same worker **passed** asks nobody: the
+//! others refuse its links. Its leave is over at once, with no worker that
+//! holds the maps, also when it learns of the later start in the middle.
+//! Another worker that leaves and asked it loses that link, and asks the
+//! worker again over a link to the later start.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -83,6 +89,9 @@ pub(crate) enum Input {
     AsksToJoin,
     /// The join is done: the members are in the view.
     InGroup,
+    /// A later start of this worker passed this one. Nobody takes anything
+    /// from it any more.
+    Passed,
 }
 
 /// One output of the `leave` state machine.
@@ -141,6 +150,8 @@ pub(crate) struct Leave {
     /// While the worker joins a group: how many requests a leave still
     /// waits for.
     joining: Option<usize>,
+    /// Passed by a later start.
+    passed: bool,
 }
 
 impl Leave {
@@ -213,15 +224,20 @@ impl Machine for Leave {
                 width: width.max(1),
                 next: workers.into(),
                 joining: self.joining,
+                passed: self.passed,
                 last: self.last,
                 ..Self::default()
             };
-            self.ask(out);
+            match self.passed {
+                true => self.over(None, out),
+                false => self.ask(out),
+            }
             return;
         }
         match input {
             Input::Joining(addrs) => self.joining = Some(addrs * TRIES as usize),
             Input::InGroup => self.joining = None,
+            Input::Passed => self.passed = true,
             _ => {}
         }
         if !self.running {
@@ -230,6 +246,7 @@ impl Machine for Leave {
         match input {
             Input::Start { .. } | Input::Joining(_) => {}
             Input::InGroup => self.ask(out),
+            Input::Passed => self.over(None, out),
             Input::AsksToJoin => {
                 self.joining = self.joining.and_then(|left| left.checked_sub(1));
                 self.ask(out);

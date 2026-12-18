@@ -392,6 +392,16 @@ impl World {
         self.break_pipes(|p| p.homes.0 == home.id || p.homes.1 == home.id);
     }
 
+    /// The files that `machine` holds.
+    pub(crate) fn files(&self, machine: u64) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.lock().files.get(&machine).cloned().unwrap_or_default()
+    }
+
+    /// Gives `machine` other files, such as none, or a copy it had.
+    pub(crate) fn set_files(&self, machine: u64, files: BTreeMap<PathBuf, Vec<u8>>) {
+        self.lock().files.insert(machine, files);
+    }
+
     /// From now on, work on a machine's disk takes up to `most`.
     pub(crate) fn slow_disks(&self, most: Duration) {
         self.lock().disk = most;
@@ -578,8 +588,23 @@ impl Storage for Home {
         let mut s = self.world.lock();
         s.heard(self.id, &format!("renamed {}", from.display()));
         let files = s.files.entry(self.machine).or_default();
-        let bytes = files.remove(from).ok_or(std::io::ErrorKind::NotFound)?;
-        files.insert(to.to_path_buf(), bytes);
+        // A directory is the files below it.
+        let below = |f: &PathBuf| f.starts_with(from);
+        let moved: Vec<PathBuf> = files.keys().filter(|f| below(f)).cloned().collect();
+        if moved.is_empty() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        for file in moved {
+            let Some(bytes) = files.remove(&file) else {
+                continue;
+            };
+            let below = file.strip_prefix(from).expect("a file below");
+            let to = match below.as_os_str().is_empty() {
+                true => to.to_path_buf(),
+                false => to.join(below),
+            };
+            files.insert(to, bytes);
+        }
         Ok(())
     }
 

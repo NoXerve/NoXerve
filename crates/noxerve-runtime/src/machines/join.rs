@@ -19,6 +19,12 @@
 //! will. What the worker then does is its [`Founding`]. If a member of a
 //! group can still admit any worker of the set, some report in it names no
 //! starts, and nobody founds.
+//!
+//! A member that knows a later start of the worker refuses it
+//! (protocol.md, section 2.5). The worker then goes on as a start after
+//! that one, which it is from that step on: it asks every address again
+//! under the new start, that member's at once, and tells those that asked
+//! it its reports anew, so that none of them goes by the start it was.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -63,6 +69,14 @@ pub(crate) enum Input {
         /// Whether the reason is `denied`.
         denied: bool,
     },
+    /// The worker at this address knows a later start of this worker, which
+    /// goes on as a start after that.
+    Raised {
+        /// The address.
+        at: usize,
+        /// The incarnation of the new start.
+        incarnation: u64,
+    },
     /// The worker at this address is joining itself.
     Joining {
         /// The address.
@@ -78,6 +92,8 @@ pub(crate) enum Input {
     Asked(u64),
     /// The link of a worker that asked closed.
     Gone(u64),
+    /// The worker cannot go on with its start.
+    Stopped,
 }
 
 /// One output of the `join` state machine.
@@ -85,12 +101,14 @@ pub(crate) enum Input {
 pub(crate) enum Output {
     /// Ask the worker at this address, on a new link.
     Ask(usize),
-    /// Close the link to this address: what it sent breaks the protocol.
+    /// Close the link to this address: what it sent breaks the protocol, or
+    /// it was asked by the start this worker no longer is.
     Drop(usize),
     /// Wait [`PAUSE_TICKS`], then give [`Input::Paused`].
     Pause(usize),
     /// Tell the worker that asked on this link that this one is joining,
-    /// with the reports that changed.
+    /// with the reports that changed: all, and the start they are of, after
+    /// [`Input::Raised`].
     Answer(u64, Vec<Report>),
     /// The join is over: the worker at this address admitted this one.
     Joined(usize),
@@ -291,6 +309,38 @@ impl Join {
         out.push(Output::Pause(i));
     }
 
+    /// Goes on as the start `incarnation`, which the worker at this address
+    /// admits. Nothing said to the start before counts for this one, and as
+    /// it depends on no start yet, neither end of a link keeps a report of
+    /// the one before.
+    fn raise(&mut self, at: usize, incarnation: u64, out: &mut Vec<Output>) {
+        let me = Start {
+            incarnation,
+            ..self.config.me
+        };
+        self.config.me = me;
+        self.report = Report {
+            of: me,
+            number: 1,
+            founds: self.report.founds,
+            on: None,
+        };
+        let asked = true;
+        #[cfg(test)]
+        let asked = asked && self.config.rule != model::Rule::Unasked;
+        // That one asked to be asked again, and is a member.
+        let a = &mut self.addresses[at];
+        (a.at, a.failed, a.refused) = (At::Ready, 0, false);
+        self.queue.push_front(at);
+        for i in 0..self.addresses.len() {
+            if asked && self.awaits(i) {
+                self.addresses[i].at = At::Ready;
+                self.queue.push_back(i);
+                out.push(Output::Drop(i));
+            }
+        }
+    }
+
     /// Asks the addresses that are next, those that are not settled first.
     fn ask(&mut self, out: &mut Vec<Output>) {
         let mut asked = self.addresses.iter().filter(|a| a.at == At::Asked).count();
@@ -425,6 +475,10 @@ impl Machine for Join {
                 self.addresses[at].why = "refused".into();
                 self.pause(at, out);
             }
+            Input::Raised { at, incarnation } if self.awaits(at) => {
+                self.raise(at, incarnation, out);
+            }
+            Input::Stopped => self.end = Some(End::Failed),
             Input::Joining { at, from, reports } if self.awaits(at) => {
                 let a = &mut self.addresses[at];
                 let mut known = match std::mem::replace(&mut a.at, At::Asked) {
@@ -454,6 +508,7 @@ impl Machine for Join {
             }
             Input::Admitted(_)
             | Input::Refused { .. }
+            | Input::Raised { .. }
             | Input::Joining { .. }
             | Input::Unanswered(..) => {}
         }

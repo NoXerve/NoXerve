@@ -6,6 +6,9 @@
 //! From then on the start is over: it takes no link and no frame, and
 //! writes nothing to its data directory, so that a later start of the
 //! worker is the only one that acts.
+//!
+//! A start that a later one passed ([`starts`]) ends like one that crashes:
+//! it takes no more writes either, and hands nothing over.
 
 use noxerve_replication::map::{Delta, Digest};
 
@@ -113,6 +116,23 @@ impl Mesh {
                     .into(),
             );
         }
+        self.halt();
+        // The group hears no goodbye from a start that a later one passed:
+        // the worker did not leave.
+        if !self.is_passed() {
+            self.leaving.say_goodbye();
+            self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
+            // Every frame queued goes out before its link closes. No state
+            // depends on it any more: a link that takes none is given up.
+            let closed = self.driver.deadline(Duration::from_secs(3));
+            let _ = self.driver.within(closed, self.leaving.farewells()).await;
+        }
+        self.end().await;
+        handover
+    }
+
+    /// Stops every round, listener and hold, without a word to the group.
+    pub(super) fn halt(&self) {
         self.driver.stop();
         for task in self.tasks.lock().expect("tasks lock").drain(..) {
             task.abort();
@@ -120,12 +140,10 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.stop();
         }
-        self.leaving.say_goodbye();
-        self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
-        // Every frame queued goes out before its link closes. No state
-        // depends on it any more: a link that takes none is given up.
-        let closed = self.driver.deadline(Duration::from_secs(3));
-        let _ = self.driver.within(closed, self.leaving.farewells()).await;
+    }
+
+    /// Closes every link, and ends this start.
+    pub(super) async fn end(self: &Arc<Self>) {
         // From here on this start takes no link: each is among these, or
         // refused.
         let links: Vec<_> = {
@@ -133,6 +151,7 @@ impl Mesh {
             self.over.store(true, Ordering::Relaxed);
             links.values().cloned().collect()
         };
+        let closed = self.driver.deadline(Duration::from_secs(3));
         let closing: Vec<_> = (links.iter().cloned())
             .map(|link| {
                 self.driver.run(async move {
@@ -151,10 +170,11 @@ impl Mesh {
             link.shut();
         }
         // Nor does it write to its data directory, once the writes under
-        // way are done: a later start loads what this one wrote last.
+        // way are done, the mark of a start that was passed among them: a
+        // later start loads what this one wrote last.
+        let _marked = self.marking.lock().await;
         let mesh = self.clone();
         let _ = self.driver.block(move || mesh.state.close()).await;
-        handover
     }
 
     /// Whether this worker has left, and takes no link or frame.
@@ -315,7 +335,14 @@ fn tell(link: &Link, map: &str, lacks: &Delta, next: u64) -> Result<(), Failure>
 
 /// The worker at the other end of `link` answers question `id`: it stays,
 /// and holds a copy of `map` with this digest.
-pub(crate) fn held(mesh: &Arc<Mesh>, link: &Link, map: &str, id: u64, digest: &Digest) {
+pub(crate) fn held(mesh: &Arc<Mesh>, link: &Arc<Link>, map: &str, id: u64, digest: &Digest) {
+    // A start that a later one passed keeps nothing for the group. It is
+    // refused as at its hello; the link closes, and the worker is asked
+    // again, over a link to its later start.
+    if let Some(newest) = mesh.passed_by(link) {
+        mesh.refuse_older(link, newest);
+        return;
+    }
     let equal = {
         let mut asked = mesh.leaving.asked.lock().expect("leave lock");
         let mut here = asked.values_mut().filter(|a| a.link.id == link.id);

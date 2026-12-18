@@ -8,8 +8,9 @@
 //! founder's closed set, nobody founds; and, where no event is left, that
 //! nobody who can reach a group waits outside it. Frames that wait on one
 //! link are delivered as one, as their union is what the receiver keeps.
-//! [`random_runs`] keeps the frames apart, with more workers, several
-//! crashes, and workers that are admitted but not in the group yet.
+//! [`random`] keeps the frames apart, with more workers, several crashes,
+//! and workers that are admitted but not in the group yet; [`raised`] has
+//! members refuse a worker as an earlier start of itself.
 //!
 //! A crash is checked with one founder alone: when a worker between two of
 //! them stops, one may found by what it settled meanwhile, and the other by
@@ -37,13 +38,16 @@ pub(crate) enum Rule {
     /// Planted: so are those of each worker it waits for itself, and no
     /// further.
     Waiting,
+    /// Planted: a worker that goes on as a later start leaves what it asked
+    /// as the start before.
+    Unasked,
 }
 
 impl Rule {
     pub(crate) fn closed(self, closed: bool, me: Start, known: &Reports) -> bool {
         let on = |s: Start| known.get(&s).and_then(|r| r.on.clone());
         match self {
-            Rule::Closed => closed,
+            Rule::Closed | Rule::Unasked => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -100,6 +104,9 @@ struct Setting {
     attempts: u32,
     /// The crashes of joining workers, each followed by a restart.
     crashes: u32,
+    /// The members that turn out to know a later start of a worker that
+    /// asks them.
+    raises: u32,
     /// Whether an admitted worker is in the group only after a while.
     limbo: bool,
     /// Whether the frames that wait on a link are delivered one by one.
@@ -126,8 +133,9 @@ enum Worker {
 enum Link {
     /// The request is on its way.
     Asked,
-    /// The worker asked is joining, or was; the frames on their way.
-    Open(VecDeque<Vec<Report>>),
+    /// The worker asked is joining, or was; the frames on their way, each
+    /// with the incarnation that sent it.
+    Open(VecDeque<(u64, Vec<Report>)>),
     /// Its worker is gone.
     Closed,
 }
@@ -138,16 +146,21 @@ struct World {
     incarnations: Vec<u64>,
     /// By the worker that asks, then the one asked.
     links: BTreeMap<(usize, usize), Link>,
+    /// The incarnation that asked on each link.
+    askers: BTreeMap<(usize, usize), u64>,
     /// The addresses to be asked again after a pause.
     paused: BTreeSet<(usize, usize)>,
     crashes: u32,
+    raises: u32,
     /// The workers an address answered after they had settled it, and told
     /// the others so, and those they admitted: only a crash brings that
     /// about.
     revived: BTreeSet<usize>,
-    /// The inputs the first start of worker 0 took, if frames are kept
+    /// The inputs the first join of worker 0 took, if frames are kept
     /// apart.
     taken: Vec<Input>,
+    /// Whether worker 0 crashed, which ended that join.
+    restarted: bool,
 }
 
 /// One event of the composite.
@@ -160,6 +173,9 @@ enum Event {
     Enters(usize),
     Crash(usize),
     Restart(usize),
+    /// The second worker, a member, refuses the first, of which it knows a
+    /// later start.
+    Raise(usize, usize),
 }
 
 impl Setting {
@@ -196,10 +212,13 @@ impl Setting {
                 .collect(),
             incarnations: vec![1; n],
             links: BTreeMap::new(),
+            askers: BTreeMap::new(),
             paused: BTreeSet::new(),
             crashes: self.crashes,
+            raises: self.raises,
             revived: BTreeSet::new(),
             taken: Vec::new(),
+            restarted: false,
         };
         for i in 0..n {
             if self.founding[i].is_some() {
@@ -286,7 +305,7 @@ impl World {
         let (Worker::Joining(join) | Worker::Admitted(join)) = &mut self.workers[i] else {
             return Ok(());
         };
-        if s.frames && i == 0 && self.incarnations[0] == 1 {
+        if s.frames && i == 0 && !self.restarted {
             self.taken.push(input.clone());
         }
         let mut out = Vec::new();
@@ -296,6 +315,7 @@ impl World {
             match o {
                 Output::Ask(place) => {
                     self.links.insert((i, to(place)), Link::Asked);
+                    self.askers.insert((i, to(place)), self.incarnations[i]);
                 }
                 Output::Drop(place) => {
                     self.hang_up(i, to(place));
@@ -305,14 +325,17 @@ impl World {
                 }
                 Output::Answer(link, reports) => {
                     let link = self.links.get_mut(&(link as usize, i)).expect("a link");
+                    let of = self.incarnations[i];
                     match link {
-                        Link::Open(frames) if s.frames => frames.push_back(reports),
-                        Link::Open(frames) => {
-                            let mut union = Reports::new();
-                            merge(&mut union, frames.iter().flatten().chain(&reports));
-                            *frames = VecDeque::from([union.into_values().collect()]);
-                        }
-                        link => *link = Link::Open(VecDeque::from([reports])),
+                        Link::Open(frames) => match frames.back_mut() {
+                            Some((from, last)) if !s.frames && *from == of => {
+                                let mut union = Reports::new();
+                                merge(&mut union, last.iter().chain(&reports));
+                                *last = union.into_values().collect();
+                            }
+                            _ => frames.push_back((of, reports)),
+                        },
+                        link => *link = Link::Open(VecDeque::from([(of, reports)])),
                     }
                 }
                 Output::Joined(_) | Output::Found => {
@@ -382,6 +405,17 @@ impl World {
             if moves {
                 events.push(Event::Link(i, j));
             }
+            if self.raises > 0
+                && self.workers[j] == Worker::Member
+                && s.can_reach(i, j)
+                && match link {
+                    Link::Asked => true,
+                    Link::Open(frames) => frames.is_empty(),
+                    Link::Closed => false,
+                }
+            {
+                events.push(Event::Raise(i, j));
+            }
         }
         for &(i, j) in &self.paused {
             // Asking a settled address that still does not answer changes
@@ -416,6 +450,7 @@ impl World {
                 Ok(())
             }
             Event::Crash(i) => {
+                self.restarted |= i == 0;
                 self.crashes -= 1;
                 self.workers[i] = Worker::Down;
                 self.close(i);
@@ -427,6 +462,15 @@ impl World {
                 self.workers[i] = Worker::Joining(s.join(i, self.incarnations[i]));
                 self.input(s, i, Input::Start)
             }
+            Event::Raise(i, j) => {
+                let at = s.place(i, j);
+                self.raises -= 1;
+                self.links.remove(&(i, j));
+                self.answered(i, at);
+                self.incarnations[i] += 1;
+                let incarnation = self.incarnations[i];
+                self.input(s, i, Input::Raised { at, incarnation })
+            }
             Event::Link(i, j) => {
                 let at = s.place(i, j);
                 let up = s.can_reach(i, j) && self.is_up(j);
@@ -436,8 +480,8 @@ impl World {
                         return self.input(s, j, Input::Asked(i as u64));
                     }
                     Link::Open(frames) if !frames.is_empty() => {
-                        let reports = frames.pop_front().expect("a frame");
-                        let from = start(j as u64, self.incarnations[j]);
+                        let (from, reports) = frames.pop_front().expect("a frame");
+                        let from = start(j as u64, from);
                         self.answered(i, at);
                         return self.input(s, i, Input::Joining { at, from, reports });
                     }
@@ -447,6 +491,10 @@ impl World {
                 if link == Link::Closed || !up {
                     self.input(s, i, Input::Unanswered(at, String::new()))
                 } else {
+                    let (asked, now) = (self.askers[&(i, j)], self.incarnations[i]);
+                    if asked != now {
+                        return Err(format!("{j} admits the start {asked} of {i}, now {now}"));
+                    }
                     self.answered(i, at);
                     if self.revived.contains(&j) {
                         self.revived.insert(i);
@@ -503,7 +551,8 @@ impl World {
         }
         for link in self.links.values_mut() {
             if let Link::Open(frames) = link {
-                frames.iter_mut().flatten().for_each(&mut f);
+                let reports = frames.iter_mut().flat_map(|(_, reports)| reports);
+                reports.for_each(&mut f);
             }
         }
     }
@@ -591,6 +640,7 @@ fn walk(s: &Setting, paths: bool) -> Result<usize, String> {
                 path.push(event);
             }
             next.take(s, event)
+                .and_then(|()| next.agree(s))
                 .map_err(|e| format!("{e}\n{s:?}\n{path:?}"))?;
             next.renumber();
             if seen.insert(next.fingerprint()) {
@@ -672,7 +722,7 @@ fn sweep(
     founding: &[Option<Founding>],
     most: usize,
     cut: bool,
-    crashes: u32,
+    (crashes, raises): (u32, u32),
     rule: Rule,
     once: bool,
 ) -> Swept {
@@ -694,6 +744,7 @@ fn sweep(
             rule,
             attempts: 1,
             crashes,
+            raises,
             limbo: false,
             frames: false,
         }));
@@ -722,7 +773,7 @@ fn sweep(
     });
     let swept = swept.into_inner().unwrap();
     eprintln!(
-        "{founding:?}, up to {most} addresses, cut {cut}, {crashes} crashes, {rule:?}: \
+        "{founding:?}, up to {most} addresses, cut {cut}, {crashes} crashes, {raises} raises, {rule:?}: \
          {} settings, {} states, {} broken",
         swept.settings,
         swept.states,
@@ -755,7 +806,7 @@ fn three_workers_found_one_group_whatever_their_addresses() {
         [FOUND, FOUND, FOUND],
         [FOUND, FOUND, MEMBER],
     ] {
-        holds(&sweep(&founding, 2, true, 0, Rule::Closed, false));
+        holds(&sweep(&founding, 2, true, (0, 0), Rule::Closed, false));
     }
 }
 
@@ -767,7 +818,7 @@ fn no_worker_founds_next_to_a_group_that_can_admit_it() {
         &[FOUND, WAIT, WAIT, MEMBER],
         3,
         false,
-        0,
+        (0, 0),
         Rule::Closed,
         false,
     );
@@ -781,8 +832,8 @@ fn no_worker_founds_next_to_a_group_that_can_admit_it() {
 #[test]
 fn a_founder_that_does_not_look_all_the_way_is_found() {
     let settings = [FOUND, WAIT, WAIT, MEMBER];
-    let joining = sweep(&settings, 3, false, 0, Rule::Joining, false);
-    let waiting = sweep(&settings, 3, false, 0, Rule::Waiting, false);
+    let joining = sweep(&settings, 3, false, (0, 0), Rule::Joining, false);
+    let waiting = sweep(&settings, 3, false, (0, 0), Rule::Waiting, false);
     assert!(joining.broken.len() > waiting.broken.len());
     let (chain, broken) = waiting
         .broken
@@ -800,9 +851,12 @@ fn a_founder_that_does_not_look_all_the_way_is_found() {
 #[test]
 fn a_crash_of_a_joining_worker_starts_no_second_group() {
     for founding in [[FOUND, WAIT, MEMBER], [FOUND, FAIL, MEMBER]] {
-        holds(&sweep(&founding, 2, true, 1, Rule::Closed, false));
+        holds(&sweep(&founding, 2, true, (1, 0), Rule::Closed, false));
     }
 }
+
+mod raised;
+mod random;
 
 /// The sweeps of protocol.yml.
 #[test]
@@ -813,85 +867,15 @@ fn the_nightly_sweeps_hold() {
     let one = [FOUND, WAIT, WAIT, MEMBER];
     let two = [FOUND, FOUND, WAIT, MEMBER];
     for founding in [[FOUND, WAIT, WAIT], [FOUND, FAIL, WAIT], [FAIL, FAIL, FAIL]] {
-        holds(&sweep(&founding, 2, true, 1, Rule::Closed, true));
+        holds(&sweep(&founding, 2, true, (1, 0), Rule::Closed, true));
     }
-    holds(&sweep(&one, 3, true, 0, Rule::Closed, true));
-    holds(&sweep(&two, 3, true, 0, Rule::Closed, true));
-    holds(&sweep(&one, 3, false, 1, Rule::Closed, true));
+    holds(&sweep(&one, 3, true, (0, 0), Rule::Closed, true));
+    holds(&sweep(&two, 3, true, (0, 0), Rule::Closed, true));
+    holds(&sweep(&one, 3, false, (1, 0), Rule::Closed, true));
+    holds(&sweep(&one, 3, false, (0, 1), Rule::Closed, true));
+    holds(&sweep(&two, 3, false, (0, 1), Rule::Closed, true));
     let alone = [FOUND, WAIT, WAIT, WAIT];
-    holds(&sweep(&alone, 2, true, 0, Rule::Closed, true));
-}
-
-/// A run of events in a random order.
-fn random_run(seed: u64) -> Result<(Setting, World), String> {
-    let mut x = seed;
-    let mut below = move |n: usize| {
-        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) % n as u64) as usize
-    };
-    let n = 3 + below(4);
-    let crashes = below(3) as u32;
-    let founding: Vec<Option<Founding>> = (0..n)
-        .map(|i| match (i, below(6)) {
-            (0, _) => FOUND,
-            (_, 0) => MEMBER,
-            (_, 1) if crashes == 0 => FOUND,
-            (_, 1..=3) => FAIL,
-            _ => WAIT,
-        })
-        .collect();
-    let many = 1 + below(3);
-    let addresses: Vec<BTreeSet<usize>> = (0..n)
-        .map(|i| {
-            if founding[i].is_none() {
-                return BTreeSet::new();
-            }
-            (0..many).map(|_| below(n)).filter(|&j| j != i).collect()
-        })
-        .collect();
-    let cut = (0..below(3)).map(|_| (below(n), below(n))).collect();
-    let s = Setting {
-        addresses,
-        cut,
-        founding,
-        rule: Rule::Closed,
-        attempts: ATTEMPTS,
-        crashes,
-        limbo: true,
-        frames: true,
-    };
-    let mut world = s.world();
-    let mut path = Vec::new();
-    loop {
-        let events = world.events(&s);
-        if events.is_empty() {
-            break;
-        }
-        let event = events[below(events.len())];
-        path.push(event);
-        assert!(path.len() < 100_000, "seed {seed} does not end: {s:?}");
-        world
-            .take(&s, event)
-            .map_err(|e| format!("seed {seed}: {e}\n{s:?}\n{path:?}"))?;
-    }
-    world
-        .settled(&s)
-        .map_err(|e| format!("seed {seed}: {e}\n{s:?}\n{path:?}"))?;
-    Ok((s, world))
-}
-
-#[test]
-fn random_orders_of_events_hold_the_laws() {
-    let runs = if full() { 1_000_000 } else { 5_000 };
-    for seed in 0..runs {
-        let (s, world) = random_run(seed).unwrap_or_else(|e| panic!("{e}"));
-        if seed % 50 == 0 {
-            law::determinism(|| s.join(0, 1), &world.taken).unwrap();
-            law::whole_state(s.join(0, 1), &world.taken).unwrap();
-        }
-    }
+    holds(&sweep(&alone, 2, true, (0, 0), Rule::Closed, true));
 }
 
 #[test]
@@ -905,7 +889,7 @@ fn the_join_machine_obeys_the_laws_of_state_machines() {
         let mut inputs = vec![Input::Start];
         for _ in 0..40 {
             let at = below(3) as usize;
-            inputs.push(match below(12) {
+            inputs.push(match below(13) {
                 0 => Input::Admitted(at),
                 1 => Input::Refused { at, denied: true },
                 2 => Input::Refused { at, denied: false },
@@ -922,6 +906,10 @@ fn the_join_machine_obeys_the_laws_of_state_machines() {
                 6 => silent(at),
                 7 | 8 => Input::Asked(below(3)),
                 9 => Input::Gone(below(3)),
+                10 => Input::Raised {
+                    at,
+                    incarnation: 2 + below(5),
+                },
                 _ => Input::Paused(at),
             });
         }

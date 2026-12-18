@@ -29,7 +29,8 @@ pub(crate) trait Storage: Send + Sync + 'static {
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     /// Removes the file at `path`, if there is one.
     fn remove(&self, path: &Path) -> Result<()>;
-    /// Moves the file at `from` to `to`, with the directories above it.
+    /// Moves the file or directory at `from` to `to`, with the directories
+    /// above it. Once this returns, the move outlives a crash.
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
     /// The names in the directory `path`, in ascending order; none if there
     /// is no such directory. A write that a crash cut off may have left a
@@ -148,7 +149,7 @@ impl StoragePath {
 
     /// The names in this directory, in ascending order, once the files that
     /// a crash cut off in the middle of a write are removed. Only a start
-    /// may ask, before it writes anything.
+    /// may ask, before it writes anything there.
     pub(crate) fn open(&self) -> Result<Vec<String>> {
         let mut names = self.storage.list(&self.path)?;
         for name in names.extract_if(.., |n| is_unfinished(n)) {
@@ -191,7 +192,7 @@ impl Storage for Files {
     /// writes of the same file do not meet.
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let dir = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
+        make_dir(dir)?;
         let tmp = dir.join(format!(
             "{}{}.{}-{}{}",
             UNFINISHED.0,
@@ -219,9 +220,14 @@ impl Storage for Files {
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         let dir = to.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
+        make_dir(dir)?;
         std::fs::rename(from, to)?;
-        sync_dir(dir)
+        sync_dir(dir)?;
+        // Else a crash might leave the file in both places.
+        match from.parent() {
+            Some(old) if old != dir => sync_dir(old),
+            _ => Ok(()),
+        }
     }
 
     fn list(&self, path: &Path) -> Result<Vec<String>> {
@@ -243,9 +249,28 @@ impl Storage for Files {
     }
 }
 
-/// Makes a rename in `dir` durable.
+/// Makes the directory `dir` with those above it, each durable: a synced
+/// file in a directory that a crash takes back is gone with it.
+fn make_dir(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let above = dir.parent().unwrap_or(Path::new("."));
+    make_dir(above)?;
+    match std::fs::create_dir(dir) {
+        // Another thread made it, and may not have synced it yet.
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+        _ => sync_dir(above),
+    }
+}
+
+/// Makes what was made or renamed in `dir` durable.
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
+    let dir = match dir.as_os_str().is_empty() {
+        true => Path::new("."),
+        false => dir,
+    };
     std::fs::File::open(dir)?.sync_all()
 }
 

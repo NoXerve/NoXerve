@@ -144,6 +144,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     say!("event: view complete {:?}", view.members());
                 }
                 Event::Fault(e) => say!("event: fault {e}"),
+                Event::Superseded { incarnation } => {
+                    say!("event: superseded by start {incarnation}");
+                }
+                other => say!("event: {other:?}"),
             }
         }
     });

@@ -156,8 +156,7 @@ impl Group {
         let [one, two] = [1, 2].map(|m| self.worker(m).unwrap());
         let reply = HoldReply::Refused {
             round: RoundId {
-                // It has started once.
-                incarnation: 1,
+                incarnation: one.mesh().incarnation,
                 seq: 1,
             },
             refusal,

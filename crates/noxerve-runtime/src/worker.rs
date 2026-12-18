@@ -86,7 +86,8 @@ use crate::credentials::{Access, Caller, Credentials};
 use crate::effects::EffectKey;
 use crate::hold::{Hold, HoldOptions, HoldRt};
 use crate::host::{Host, Hosted, HostedConfig};
-use crate::joining::{self, Door};
+use crate::incarnation::KnownStarts;
+use crate::joining::{self, Door, Joined};
 use crate::lend::Lending;
 use crate::mesh::leave::Handover;
 use crate::mesh::relay::RelayLimits;
@@ -219,7 +220,10 @@ pub enum Gone {
 }
 
 /// Something that changed in the group, as this worker sees it.
+///
+/// More events may come: a match on it needs an arm for the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// A worker entered the view.
     Joined(PeerInfo),
@@ -242,6 +246,15 @@ pub enum Event {
     /// The hosted WebAssembly worker failed while running a call. The
     /// call's caller got an error; the worker keeps serving.
     Fault(String),
+    /// Another worker knows a later start of this worker id. This start has
+    /// stopped: shut it down, and start the worker again. Its state is of a
+    /// line of starts that was passed, such as one restored from a backup.
+    /// The next start moves it to `passed/` in the data directory, takes a
+    /// later incarnation, and recovers as a worker that lost its state.
+    Superseded {
+        /// The incarnation of the later start.
+        incarnation: noxerve_replication::Incarnation,
+    },
 }
 
 /// Why a worker could not join a group.
@@ -1125,7 +1138,8 @@ impl WorkerBuilder {
             dir.open()?;
             dir.join("holds").open()?;
         }
-        let incarnation = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
+        let taken = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
+        let starts = Arc::new(KnownStarts::open(data_dir.as_ref())?);
 
         if self.listen.is_empty() {
             self.listen.push("quic://127.0.0.1:0".into());
@@ -1146,7 +1160,7 @@ impl WorkerBuilder {
         );
         let draw = noxerve_placement::draw::draw(
             &join_key,
-            &noxerve_placement::draw::node_pedigree(serve::worker_id(&key.peer_id()), incarnation),
+            &noxerve_placement::draw::node_pedigree(serve::worker_id(&key.peer_id()), taken.get()),
             noxerve_placement::draw::Purpose::JoinOrder,
             0,
         );
@@ -1158,12 +1172,11 @@ impl WorkerBuilder {
                     &self.service,
                     &self.digest,
                     &member_addr,
-                    incarnation,
+                    taken.get(),
                     &self.credential,
                     &self.detail,
                 ),
                 peer: key.peer_id(),
-                incarnation,
                 admit: admit.clone(),
                 credentials: self.credentials.clone(),
                 // Without an address, nobody can admit it.
@@ -1175,6 +1188,7 @@ impl WorkerBuilder {
                 addrs: std::mem::take(&mut self.join),
                 draw,
             },
+            taken,
             listeners,
         );
         let started = self
@@ -1184,7 +1198,7 @@ impl WorkerBuilder {
                 admit,
                 key,
                 driver,
-                (incarnation, data_dir, &mut claim),
+                (starts, data_dir, &mut claim),
                 member_addr,
             )
             .await;
@@ -1203,12 +1217,14 @@ impl WorkerBuilder {
         admit: Admit,
         key: Arc<PeerKey>,
         driver: Arc<crate::driver::Driver>,
-        (incarnation, data_dir, claim): (u64, Option<StoragePath>, &mut Option<Claim>),
+        (starts, data_dir, claim): (Arc<KnownStarts>, Option<StoragePath>, &mut Option<Claim>),
         member_addr: String,
     ) -> Result<Worker, WorkerError> {
         // Join through a member before starting: it admits this worker and
         // gives it the group's seed.
-        let (seeds, admitted) = match door.joined().await? {
+        let Joined { taken, through } = door.joined().await?;
+        let incarnation = taken.get();
+        let (seeds, admitted) = match through {
             Some((addr, answer)) => (vec![addr], Some(answer)),
             None => (Vec::new(), None),
         };
@@ -1285,19 +1301,34 @@ impl WorkerBuilder {
             relay_limits: self.relay_limits,
             events: events.clone(),
             incarnation,
+            starts: starts.clone(),
             driver,
         });
-        // A member before this start whose register state is gone (no data
-        // directory, or one that holds none) has lost its state.
+        // A worker that the group knows from before this start, and whose
+        // register state is gone (no data directory, or one that holds
+        // none), has lost its state. It need not be a member still: it may
+        // have left, or have been declared dead.
         let fresh = match &data_dir {
             Some(dir) => mesh.state.open_dir(dir)?,
             None => true,
         };
-        if fresh && listed.contains(&me) {
+        let known = |a: &Admitted| a.earlier.is_some() || a.members.contains(&me);
+        if taken.is_passed() || (fresh && admitted.as_ref().is_some_and(known)) {
             mesh.state.lost_state()?;
         }
+        taken.settle()?;
         if mesh.state.is_amnesic() {
-            crate::replicas::Replicas::catch_up(&mesh, &listed);
+            // One that joins nobody asks every worker it has heard of.
+            let others = match &admitted {
+                Some(_) => listed,
+                None => starts.workers(),
+            };
+            crate::replicas::Replicas::catch_up(&mesh, &others);
+        }
+        // A start whose recovery a replica here recorded is known, also if
+        // the list of starts missed it.
+        for (worker, start) in mesh.state.recoveries() {
+            let _ = starts.hear(worker, start);
         }
         let (stop, stopped) = oneshot::channel();
         let claim = claim.take().expect("claimed by this start");
@@ -2205,6 +2236,7 @@ mod tests {
                                 id: join.id,
                                 reason,
                                 message: "refused by the test".into(),
+                                incarnation: None,
                             });
                             let _ = conn.send(wire::encode(&refused).unwrap()).await;
                         }

@@ -348,6 +348,23 @@ impl Replicas {
         Ok(fresh)
     }
 
+    /// Whether `worker` is in the universe.
+    pub(crate) fn has_seen(&self, worker: WorkerId) -> bool {
+        let universe = self.universe.lock().expect("universe lock");
+        universe.contains(&worker)
+    }
+
+    /// The recoveries this worker's replicas recorded: starts of other
+    /// workers that it answered.
+    pub(crate) fn recoveries(&self) -> Vec<(WorkerId, Incarnation)> {
+        let registers = self.registers.lock().expect("registers lock");
+        let recorded = registers.values().flat_map(|r| {
+            let counter = &r.counter.durable().recovered;
+            r.register.durable().recovered.iter().chain(counter)
+        });
+        recorded.copied().collect()
+    }
+
     /// Marks this worker as one that lost its state: it was a member
     /// before this start, and has no data directory. Its register and epoch
     /// counter replicas recover before they answer.
@@ -1471,7 +1488,10 @@ impl Replicas {
         name: String,
         message: StateMessage,
     ) {
-        if self.kind(&name).is_none() {
+        // A worker that leaves waits for an answer also from one that does
+        // not declare the map.
+        let hands_over = matches!(message, StateMessage::MapHandOver { .. });
+        if self.kind(&name).is_none() && !hands_over {
             return;
         }
         let answer = |message: StateMessage| {
@@ -1522,6 +1542,11 @@ impl Replicas {
                     let digest = maps.get(&name).map(|m| m.map().digest());
                     digest.filter(|_| !mesh.leaving.begun())
                 };
+                // Passed by a later start, it is gone, and its worker has
+                // not left: its links close, unanswered.
+                if digest.is_none() && mesh.is_passed() {
+                    return;
+                }
                 answer(match digest {
                     Some(digest) => StateMessage::MapHeld {
                         id,
