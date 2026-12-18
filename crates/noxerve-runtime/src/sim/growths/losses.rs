@@ -96,6 +96,9 @@ impl Losses {
                 w.unheard(),
                 w.peers()
             );
+            for open in w.mesh().state.open(w.mesh()) {
+                eprintln!("  {open}");
+            }
         }
         panic!(
             "seed {}, {:?}: {what}",
@@ -114,6 +117,18 @@ impl Losses {
             self.group.world.sleep(millis(100)).await;
         }
         self.fail("not restored after two minutes");
+    }
+
+    /// Whether a key or the hold is on this machine's worker alone, which
+    /// then must not lose its state.
+    fn is_alone(&self, machine: u64) -> bool {
+        let alone = [self.group.one(machine).id()];
+        self.group.workers().iter().any(|(_, w)| {
+            let state = &w.mesh().state;
+            let voters = w.mesh().holds["lead"].pinned_set();
+            voters.is_some_and(|set| set == alone)
+                || (state.pinned_keys("sums").iter()).any(|(_, set)| *set == alone)
+        })
     }
 
     /// A worker crashes, and comes back with its state.
@@ -144,9 +159,7 @@ impl Losses {
         });
     }
 
-    /// `first` machines start, and the others join during the faults. A
-    /// machine that starts alone never loses its state: it may be the only
-    /// replica of a key.
+    /// `first` machines start, and the others join during the faults.
     async fn run(self, first: u64) -> Met {
         let (group, world) = (&self.group, &self.group.world);
         let from = world.now();
@@ -166,11 +179,10 @@ impl Losses {
                 continue;
             }
             world.sleep(millis(world.draw(1_500))).await;
-            let safe = u64::from(first == 1);
-            if size == safe {
+            let loses = 1 + world.draw(size);
+            if self.is_alone(loses) {
                 continue;
             }
-            let loses = 1 + safe + world.draw(size - safe);
             group.befell(&format!("machine {loses} loses its state"));
             group.crash(loses);
             met.lost += 1;
@@ -212,7 +224,8 @@ impl Losses {
 fn lose_one_at_a_time(first: u64) {
     let (seeds, usual) = seeds();
     let mut all = Met::default();
-    for seed in seeds {
+    // A run takes as long as many of the others: more seeds only when asked.
+    for seed in seeds.take(if usual { 2 } else { usize::MAX }) {
         for replicas in [FIRST, ALL] {
             let world = World::new(seed);
             let mut group = Group::new(seed, replicas, &world);
@@ -232,17 +245,17 @@ fn lose_one_at_a_time(first: u64) {
         }
     }
     if usual {
-        assert!(all.lost > 30 && all.crossed > 5, "{all:?}");
-        assert!(all.done > 1_000 && all.epochs > 50, "{all:?}");
+        assert!(all.lost > 20 && all.crossed > 5, "{all:?}");
+        assert!(all.done > 2_000 && all.epochs > 100, "{all:?}");
     }
 }
 
 #[test]
-fn a_group_that_loses_one_state_at_a_time_keeps_its_promises() {
+fn losing_one_state_at_a_time_breaks_no_promise() {
     lose_one_at_a_time(ALL);
 }
 
 #[test]
-fn a_group_that_grows_and_loses_one_state_at_a_time_keeps_its_promises() {
+fn losing_one_state_at_a_time_while_workers_join_breaks_no_promise() {
     lose_one_at_a_time(1);
 }

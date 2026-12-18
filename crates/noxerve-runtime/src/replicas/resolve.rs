@@ -26,6 +26,21 @@ impl Replicas {
         keys + mesh.holds.values().filter(|h| h.is_unresolved()).count()
     }
 
+    /// What is unresolved, for a failing test's report.
+    #[cfg(test)]
+    pub(crate) fn open(&self, mesh: &Mesh) -> Vec<String> {
+        let keys = self.unresolved.lock().expect("unresolved lock").clone();
+        let busy = self.restoring.lock().expect("restoring lock").clone();
+        let registers = self.registers.lock().expect("registers lock");
+        let keys = keys.iter().map(|k| {
+            let replicas = registers.get(k).map(|r| (&r.register, &r.counter));
+            format!("{k:?}, resolving {}: {replicas:?}", busy.contains(k))
+        });
+        let holds = mesh.holds.iter().filter(|(_, h)| h.is_unresolved());
+        keys.chain(holds.map(|(name, h)| format!("the hold {name} on {:?}", h.pinned_set())))
+            .collect()
+    }
+
     /// Whether this worker is restored ([`crate::Worker::restored`]).
     pub(crate) fn restored(&self) -> tokio::sync::watch::Receiver<bool> {
         self.restored_now.subscribe()

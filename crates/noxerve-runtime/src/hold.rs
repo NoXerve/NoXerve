@@ -1523,6 +1523,12 @@ impl HoldRt {
         self.desk.is_lost() && self.desk.pinned().is_some()
     }
 
+    /// The voter set this worker's voter is pinned to.
+    #[cfg(test)]
+    pub(crate) fn pinned_set(&self) -> Option<Vec<WorkerId>> {
+        self.desk.pinned()
+    }
+
     /// Pins the voter to the voter set the workers in scope named as this
     /// worker caught up, if they named one; returns whether that is
     /// stored. Run by [`crate::replicas::Replicas::catch_up`] before it

@@ -500,7 +500,6 @@ fn two_to_three(faults: u8, amnesia: u8) -> RegisterModel {
 fn a_recovery_needs_each_of_its_steps() {
     for (mutant, seed) in [
         (RegisterMutant::UnreadSet, 31),
-        (RegisterMutant::BlindRecord, 32),
         (RegisterMutant::UnreadSeal, 33),
         (RegisterMutant::UnrecordedRecovery, 34),
         (RegisterMutant::EmptyStart, 35),
@@ -514,6 +513,39 @@ fn a_recovery_needs_each_of_its_steps() {
             seed,
         );
     }
+}
+
+/// Of five replicas two may have lost their state at once: the one that
+/// recovers must not count the other among those it read.
+#[test]
+fn a_recovery_counts_only_replicas_that_know_their_state() {
+    let five = |scripts, faults, mutant| RegisterModel {
+        mutant,
+        replicas: 5,
+        max_number: 8,
+        ..RegisterModel::new(scripts, faults, 2)
+    };
+    walk(
+        "five replicas, 4 faults, 2 losses of state",
+        five(
+            [
+                vec![Script::Write, Script::Read],
+                vec![Script::Read, Script::Write],
+            ],
+            4,
+            RegisterMutant::None,
+        ),
+        32,
+    );
+    walks_find_any(
+        &[SAFETY[0], SAFETY[1]],
+        five(
+            [vec![Script::Write], vec![Script::Read]],
+            2,
+            RegisterMutant::BlindRecord,
+        ),
+        32,
+    );
 }
 
 /// The old set serves every read and write while a growth waits for enough
