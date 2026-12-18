@@ -18,5 +18,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-noxerve-runtime.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal"] }
+
+# The worker needs Unix sockets; elsewhere the program only says so.
+[target.'cfg(unix)'.dependencies]
+noxerve-runtime.workspace = true
