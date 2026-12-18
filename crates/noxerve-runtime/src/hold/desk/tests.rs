@@ -289,6 +289,7 @@ async fn a_voter_that_lost_its_state_votes_on_nothing() {
     assert_eq!(stored.voters, Some(vec![5, 7, 9]));
     let again = Desk::new(7, Some(kept.clone()), stored.loaded());
     assert!(again.is_lost());
+    assert_eq!(again.named(), named);
     // A voter that read back a state of its own keeps it.
     let kept_state = Desk::new(
         7,

@@ -1,0 +1,248 @@
+//! Workers that lose their data directories, as often as the bound allows:
+//! one at a time, and the next only once every worker is restored.
+//! Meanwhile links break, what goes one way waits, and other workers crash
+//! and come back with their state. No addition told done is missing from a
+//! read, and no epoch of a hold is held twice.
+
+use super::*;
+use crate::hold::HoldEvent;
+
+/// How long the faults last.
+const TIME: u64 = 40_000;
+
+/// What befell a group besides its keys.
+#[derive(Clone)]
+struct Losses {
+    group: Group,
+    /// The data directory of each machine.
+    dirs: Arc<Mutex<BTreeMap<u64, String>>>,
+    /// Who held each epoch: the machine, and how often it had started.
+    held: Arc<Mutex<BTreeMap<u64, (u64, u64)>>>,
+    /// How often each machine has started.
+    starts: Arc<Mutex<BTreeMap<u64, u64>>>,
+}
+
+/// What a run met.
+#[derive(Debug, Default)]
+struct Met {
+    /// Data directories lost, and those lost while another worker crashed
+    /// before all were restored.
+    lost: u64,
+    crossed: u64,
+    /// Additions told done, and epochs held.
+    done: i64,
+    epochs: usize,
+}
+
+impl Losses {
+    /// Starts a machine with the data directory that it has, or with an
+    /// empty one, and runs its programs until the faults end.
+    async fn start(&self, machine: u64, empty: bool, time: (Duration, Duration)) {
+        let start = {
+            let mut starts = self.starts.lock().unwrap();
+            let n = starts.entry(machine).or_default();
+            *n += 1;
+            *n
+        };
+        let dir = {
+            let mut dirs = self.dirs.lock().unwrap();
+            let dir = dirs.entry(machine).or_insert_with(|| "data".to_string());
+            if empty {
+                *dir = format!("data-{start}");
+            }
+            dir.clone()
+        };
+        self.group.start_from(machine, &dir).await;
+        self.group.programs(machine, time);
+        let (home, worker) = self.group.up.lock().unwrap()[&machine].clone();
+        let hold = worker.hold("lead").unwrap();
+        let (mut news, all) = (hold.watch(), self.clone());
+        home.driver().spawn(async move {
+            while let Ok(event) = news.recv().await {
+                if let HoldEvent::Held(token) = event {
+                    let me = (machine, start);
+                    let was = all.held.lock().unwrap().insert(token.epoch, me);
+                    all.group
+                        .befell(&format!("{me:?} holds epoch {}", token.epoch));
+                    if let Some(other) = was.filter(|o| *o != me) {
+                        all.fail(&format!("{other:?} held epoch {} too", token.epoch));
+                    }
+                }
+            }
+        });
+        let world = self.group.world.clone();
+        home.driver().spawn(async move {
+            while world.now() < time.1 {
+                world.sleep(millis(world.draw(1_500))).await;
+                if hold.acquire().await.is_ok() {
+                    world.sleep(millis(world.draw(800))).await;
+                    let _ = hold.release().await;
+                }
+            }
+            let _ = hold.release().await;
+        });
+    }
+
+    fn fail(&self, what: &str) -> ! {
+        for line in self.group.log.lock().unwrap().iter() {
+            eprintln!("{line}");
+        }
+        for (m, w) in self.group.workers() {
+            eprintln!(
+                "{m} ({}): catching up {}, unresolved {}, unheard {:?}, sees {:?}",
+                w.id(),
+                w.is_catching_up(),
+                w.unresolved(),
+                w.unheard(),
+                w.peers()
+            );
+        }
+        panic!(
+            "seed {}, {:?}: {what}",
+            self.group.seed,
+            self.group.world.now()
+        );
+    }
+
+    /// Waits until every worker is up, in every view, and restored.
+    async fn restored(&self, size: u64) {
+        self.group.whole(size).await;
+        for _ in 0..1_200 {
+            if self.group.workers().iter().all(|(_, w)| w.is_restored()) {
+                return;
+            }
+            self.group.world.sleep(millis(100)).await;
+        }
+        self.fail("not restored after two minutes");
+    }
+
+    /// A worker crashes, and comes back with its state.
+    async fn bounce(&self, machine: u64, time: (Duration, Duration)) {
+        self.group.crash(machine);
+        let world = &self.group.world;
+        world.sleep(millis(world.draw(2_000))).await;
+        self.start(machine, false, time).await;
+    }
+
+    /// Links that break and messages that wait, until `end`.
+    fn trouble(&self, end: Duration) {
+        let (group, world) = (self.group.clone(), self.group.world.clone());
+        world.clone().spawn(async move {
+            while world.now() < end {
+                let a = 1 + world.draw(ALL);
+                let b = 1 + (a + world.draw(ALL - 1)) % ALL;
+                if world.draw(3) == 0 {
+                    group.befell(&format!("the links of {a} and {b} break"));
+                    world.snap(a, b);
+                } else {
+                    let wait = millis(50 + world.draw(1_000));
+                    group.befell(&format!("from {a} to {b} all waits for {wait:?}"));
+                    world.stall(a, b, wait);
+                }
+                world.sleep(millis(world.draw(800))).await;
+            }
+        });
+    }
+
+    /// `first` machines start, and the others join during the faults. A
+    /// machine that starts alone never loses its state: it may be the only
+    /// replica of a key.
+    async fn run(self, first: u64) -> Met {
+        let (group, world) = (&self.group, &self.group.world);
+        let from = world.now();
+        let time = (from, from + millis(TIME));
+        let mut met = Met::default();
+        let mut size = first;
+        for machine in 1..=first {
+            self.start(machine, false, time).await;
+            self.restored(machine).await;
+        }
+        self.trouble(time.1);
+        while world.now() < time.1 || size < ALL {
+            self.restored(size).await;
+            if size < ALL && world.draw(2) == 0 {
+                size += 1;
+                self.start(size, false, time).await;
+                continue;
+            }
+            world.sleep(millis(world.draw(1_500))).await;
+            let safe = u64::from(first == 1);
+            if size == safe {
+                continue;
+            }
+            let loses = 1 + safe + world.draw(size - safe);
+            group.befell(&format!("machine {loses} loses its state"));
+            group.crash(loses);
+            met.lost += 1;
+            world.sleep(millis(world.draw(2_500))).await;
+            self.start(loses, true, time).await;
+            let other = 1 + world.draw(size);
+            if other != loses && world.draw(2) == 0 {
+                world.sleep(millis(world.draw(200))).await;
+                met.crossed += 1;
+                self.bounce(other, time).await;
+            }
+        }
+        self.restored(size).await;
+        // The operations under way end.
+        world.sleep(millis(35_000)).await;
+        let keys = group.keys.lock().unwrap().clone();
+        for (&key, additions) in &keys {
+            for (machine, worker) in group.workers() {
+                let Some(sum) = group.read(machine, &worker, key).await else {
+                    self.fail(&format!("without faults, {machine} cannot read key {key}"));
+                };
+                if !(additions.done..=additions.begun).contains(&sum) {
+                    self.fail(&format!("key {key} is {sum} after {additions:?}"));
+                }
+            }
+        }
+        let last = self.held.lock().unwrap().keys().next_back().copied();
+        let (_, worker) = group.workers().remove(0);
+        let token = worker.hold("lead").unwrap().acquire().await.unwrap();
+        if Some(token.epoch) <= last {
+            self.fail(&format!("epoch {} after {last:?}", token.epoch));
+        }
+        met.done = keys.values().map(|k| k.done).sum();
+        met.epochs = self.held.lock().unwrap().len();
+        met
+    }
+}
+
+fn lose_one_at_a_time(first: u64) {
+    let (seeds, usual) = seeds();
+    let mut all = Met::default();
+    for seed in seeds {
+        for replicas in [FIRST, ALL] {
+            let world = World::new(seed);
+            let mut group = Group::new(seed, replicas, &world);
+            group.hold = true;
+            let losses = Losses {
+                group,
+                dirs: Arc::default(),
+                held: Arc::default(),
+                starts: Arc::default(),
+            };
+            let met = world.run(losses.run(first));
+            eprintln!("seed {seed}, {replicas} replicas: {met:?}");
+            all.lost += met.lost;
+            all.crossed += met.crossed;
+            all.done += met.done;
+            all.epochs += met.epochs;
+        }
+    }
+    if usual {
+        assert!(all.lost > 30 && all.crossed > 5, "{all:?}");
+        assert!(all.done > 1_000 && all.epochs > 50, "{all:?}");
+    }
+}
+
+#[test]
+fn a_group_that_loses_one_state_at_a_time_keeps_its_promises() {
+    lose_one_at_a_time(ALL);
+}
+
+#[test]
+fn a_group_that_grows_and_loses_one_state_at_a_time_keeps_its_promises() {
+    lose_one_at_a_time(1);
+}

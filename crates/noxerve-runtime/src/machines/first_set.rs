@@ -41,6 +41,12 @@ struct Rules {
     name_nobody: bool,
     /// A worker leaves out a set that it is not in, whoever is in its view.
     leave_out: bool,
+    /// The object is pinned to worker 1 alone, and each worker that has
+    /// caught up is to know it: one that does not counts as a split, and is
+    /// one step from placing a set of its own. So no worker uses the object
+    /// here, and no other set comes up. Workers 3 and 4 do the same steps
+    /// then, and 4 joins after 3.
+    learn: bool,
     /// How often workers go down, in all: any worker, at any step.
     downs: u8,
     /// A worker that went down may start again, with the state it stored,
@@ -282,10 +288,11 @@ impl World {
     fn may_join(&self, id: WorkerId, rules: Rules) -> bool {
         let others = || self.up.iter().filter(move |(w, _)| **w != id);
         let caught_up = || others().filter(|(_, n)| !n.pins.is_catching_up());
+        let in_turn = !rules.learn || id != 4 || self.up.contains_key(&3);
         let all_up = !rules.one_at_a_time || others().all(|(_, n)| !n.down);
         let in_view = !rules.all_in_view
             || caught_up().all(|(&a, _)| caught_up().all(|(&b, _)| self.views(a, b)));
-        all_up && in_view
+        in_turn && all_up && in_view
     }
 
     fn steps(&self, rules: Rules) -> Vec<Step> {
@@ -358,7 +365,7 @@ impl World {
             if !n.complete && n.listed.iter().all(|&w| self.views(id, w)) && self.views(n.by, id) {
                 steps.push(Step::Complete(id));
             }
-            if n.pins.is_settled() && n.used.is_none() {
+            if n.pins.is_settled() && n.used.is_none() && !rules.learn {
                 match &n.asking {
                     None => steps.push(Step::Pick(id)),
                     Some((set, granted)) => {
@@ -587,8 +594,22 @@ impl World {
         self
     }
 
-    /// Two workers used the object on two sets.
-    fn split(&self) -> bool {
+    /// Every worker that takes part has done what the rules have it do.
+    fn ended(&self, rules: Rules) -> bool {
+        let ended = |n: &Node| match rules.learn {
+            true => n.pins.is_settled(),
+            false => n.used.is_some(),
+        };
+        self.up.len() == self.workers as usize && self.up.values().all(ended)
+    }
+
+    /// Two workers used the object on two sets, or one does not know of
+    /// the only one.
+    fn split(&self, rules: Rules) -> bool {
+        if rules.learn {
+            let knows = |n: &Node| n.pins.is_catching_up() || n.pinned == Some(vec![1]);
+            return !self.up.values().all(knows);
+        }
         let used: BTreeSet<_> = self.up.values().filter_map(|n| n.used.as_ref()).collect();
         used.len() > 1
     }
@@ -603,7 +624,7 @@ struct Found {
     /// The steps to a world from which none lead to every worker having
     /// used the object.
     stuck: Option<Vec<Step>>,
-    /// Every worker used it, in some world.
+    /// Every worker used it, or learned of it, in some world.
     all_used: bool,
 }
 
@@ -613,8 +634,7 @@ struct Seen {
     by: BTreeMap<u64, u32>,
     /// The world before, and which of its steps led here.
     first: Vec<(u32, u32)>,
-    /// Every world before, unless the links are cut: then no test asks
-    /// which worlds are stuck.
+    /// Every world before, if the test asks which worlds are stuck.
     before: Vec<Vec<u32>>,
     rank: &'static [WorkerId],
     rules: Rules,
@@ -644,16 +664,28 @@ impl Seen {
     }
 }
 
-fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
-    search_from(World::new(), rank, rules)
+/// What a search is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aim {
+    /// The shortest way to a split, and whether a world is stuck: it keeps
+    /// every world that it has still to visit.
+    Ways,
+    /// Whether there is a split, among many millions of worlds. It goes
+    /// deep first, and so keeps few whole worlds at a time.
+    Split,
 }
 
-fn search_from(first: World, rank: &'static [WorkerId], rules: Rules) -> Found {
+fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
+    search_from(World::new(), rank, rules, Aim::Ways)
+}
+
+fn search_from(first: World, rank: &'static [WorkerId], rules: Rules, aim: Aim) -> Found {
     let print = |w: &World| {
         let mut h = DefaultHasher::new();
         w.hash(&mut h);
         h.finish()
     };
+    let ways = aim == Aim::Ways;
     let mut seen = Seen {
         by: BTreeMap::from([(print(&first), 0)]),
         first: vec![(0, 0)],
@@ -662,18 +694,28 @@ fn search_from(first: World, rank: &'static [WorkerId], rules: Rules) -> Found {
         rules,
         start: first.clone(),
     };
-    let mut queue = VecDeque::from([first]);
+    let mut queue = VecDeque::from([(0, first)]);
     let mut done: Vec<u32> = Vec::new();
     let mut found = Found::default();
-    let mut at = 0;
-    while let Some(w) = queue.pop_front() {
+    while let Some((at, w)) = match aim {
+        Aim::Ways => queue.pop_front(),
+        Aim::Split => queue.pop_back(),
+    } {
         found.states += 1;
-        if w.split() {
+        if found.states % 10_000_000 == 0 {
+            eprintln!(
+                "{rank:?}: {} states, {} to go on from",
+                found.states,
+                queue.len()
+            );
+        }
+        if w.split(rules) {
             found.split = Some(seen.way(at));
             return found;
         }
-        if w.up.len() == w.workers as usize && w.up.values().all(|n| n.used.is_some()) {
-            done.push(at);
+        if w.ended(rules) {
+            found.all_used = true;
+            done.extend(ways.then_some(at));
         }
         for (pick, step) in (0..).zip(w.steps(rules)) {
             let next = w.take(step, rank, rules).reduced(rules);
@@ -683,19 +725,17 @@ fn search_from(first: World, rank: &'static [WorkerId], rules: Rules) -> Found {
                     let to = seen.first.len() as u32;
                     e.insert(to);
                     seen.first.push((at, pick));
-                    seen.before.extend((!rules.cut).then(Vec::new));
-                    queue.push_back(next);
+                    seen.before.extend(ways.then(Vec::new));
+                    queue.push_back((to, next));
                     to
                 }
             };
-            if !rules.cut {
+            if ways {
                 seen.before[to as usize].push(at);
             }
         }
-        at += 1;
     }
-    found.all_used = !done.is_empty();
-    if rules.cut {
+    if !ways {
         return found;
     }
     let mut ends = vec![false; seen.first.len()];
@@ -769,9 +809,28 @@ fn joiners_that_do_not_hear_of_each_other_are_found() {
 #[test]
 #[ignore = "millions of states"]
 fn a_set_whose_workers_are_down_is_named_by_another() {
-    let found = search_from(World::pinner_down(), &[2, 3, 4, 1], Rules::default());
+    let rules = Rules {
+        learn: true,
+        ..Rules::default()
+    };
+    let first = World::pinner_down();
+    let found = search_from(first, &[2, 3, 4, 1], rules, Aim::Split);
     eprintln!("{} states", found.states);
     assert!(found.split.is_none(), "{:#?}", found.split);
+    assert!(found.all_used);
+}
+
+/// The planted bug of the next test, found by the same search.
+#[test]
+fn a_worker_that_leaves_out_what_nobody_else_names_is_found() {
+    let rules = Rules {
+        learn: true,
+        leave_out: true,
+        ..Rules::default()
+    };
+    let first = World::pinner_down();
+    let found = search_from(first, &[2, 3, 4, 1], rules, Aim::Ways);
+    assert!(found.split.is_some(), "{} states", found.states);
 }
 
 /// One order of the same: worker 3 joins through 2, and 4 through 3, and
@@ -810,8 +869,8 @@ fn a_worker_that_leaves_out_what_nobody_else_names_splits_a_set() {
     for id in [3, 4] {
         assert_eq!(right.up[&id].pinned, Some(vec![1]), "worker {id}");
     }
-    assert!(!right.split());
-    assert!(run(true).split());
+    assert!(!right.split(Rules::default()));
+    assert!(run(true).split(Rules::default()));
 }
 
 /// What stays open (protocol.md, section 13, item 26): a worker uses the
@@ -860,7 +919,7 @@ fn no_worker_down_splits_a_set_if_none_joins_meanwhile() {
         ..Rules::default()
     };
     for rank in RANKS {
-        let found = search(rank, rules);
+        let found = search_from(World::new(), rank, rules, Aim::Split);
         eprintln!("{rank:?}: {} states", found.states);
         assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
     }
@@ -873,7 +932,7 @@ fn no_worker_down_splits_a_set_if_none_joins_meanwhile() {
 #[test]
 fn a_worker_that_joins_the_smaller_side_of_a_cut_splits_a_set() {
     let first = World::group_of_three(Links::Cut);
-    let found = search_from(first, &[1, 4, 2, 3], Rules::default());
+    let found = search_from(first, &[1, 4, 2, 3], Rules::default(), Aim::Ways);
     let way = found.split.expect("the gap");
     let leaves = way
         .iter()
@@ -902,7 +961,7 @@ fn a_cut_splits_no_set_if_all_were_in_view_as_the_fourth_joined() {
             all_in_view: true,
             ..Rules::default()
         };
-        let found = search_from(World::group_of_three(Links::Whole), rank, rules);
+        let found = search_from(World::group_of_three(Links::Whole), rank, rules, Aim::Split);
         eprintln!("{rank:?}: {} states", found.states);
         assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
         assert!(found.all_used, "{rank:?}");

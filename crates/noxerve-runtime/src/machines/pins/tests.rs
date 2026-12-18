@@ -192,7 +192,15 @@ fn two_workers_that_lost_their_state_do_not_wait_for_each_other() {
         m.step(Input::Stored, &mut out);
         out.clear();
         m.step(Input::View(vec![1, 2, 3]), &mut out);
-        assert!(matches!(out[..], [Output::Ask { to: 2, .. }]), "{out:?}");
+        let all = matches!(
+            out[..],
+            [Output::Ask {
+                to: 2,
+                all: true,
+                ..
+            }]
+        );
+        assert!(all, "{out:?}");
         out.clear();
         m.step(lost_too(2, &seen), &mut out);
         assert_eq!(out, []);
@@ -331,6 +339,111 @@ fn a_list_of_workers_is_asked_of_one_worker() {
     assert_eq!(out, [], "worker 2 is asked again");
     m.step(answer(2, &seen, true), &mut out);
     assert_eq!(out, [Output::Learned(BTreeMap::new())]);
+}
+
+/// An answer waits for every list whose digest one of its parts gave and
+/// that this worker lacks: the view each part was picked by, the universe
+/// and the losses. They are asked for at once, and again by the pacer.
+#[test]
+fn an_answer_waits_for_every_list_it_names() {
+    let mut other = Pins::new(2, 7);
+    other.step(Input::View(vec![2, 5]), &mut Vec::new());
+    let before = other.digests(1, digest([]));
+    other.step(Input::View(vec![2]), &mut Vec::new());
+    let part = |after: Option<&[u8]>, key: &[u8], more, knows| Input::Listed {
+        id: 7,
+        from: 2,
+        after: after.map(at_key),
+        pins: vec![(at_key(key), first(vec![2]))],
+        more,
+        knows,
+        complete: !more,
+        lost: false,
+    };
+    let mut m = Pins::new(1, 7);
+    m.restore([2], true);
+    let mut out = Vec::new();
+    m.step(Input::Complete, &mut out);
+    m.step(catch_up(vec![], false), &mut out);
+    m.step(part(None, b"a", true, before), &mut out);
+    out.clear();
+    let now = other.digests(1, digest([9]));
+    m.step(part(Some(b"a"), b"b", false, now), &mut out);
+    let lists = [Output::AskWorkers {
+        id: 7,
+        to: 2,
+        lists: BTreeSet::from([List::Universe, List::View, List::Losses]),
+    }];
+    assert_eq!(out, lists);
+    out.clear();
+    for _ in 0..RESEND_TICKS {
+        m.step(Input::Tick, &mut out);
+    }
+    assert_eq!(out, lists, "the question may be lost");
+}
+
+/// A worker that asks everyone for all pins counts none of the answers it
+/// has, also not one that only waits for a list: they may leave a pin out.
+#[test]
+fn an_answer_that_may_leave_a_pin_out_goes_once_all_are_asked_for() {
+    let seen = [1, 2, 3, 4];
+    let mut m = Pins::new(1, 7);
+    m.restore([2, 3], true);
+    let mut out = Vec::new();
+    m.step(Input::Complete, &mut out);
+    m.step(catch_up(vec![], true), &mut out);
+    m.step(answer(2, &seen, true), &mut out);
+    assert_eq!(names(&out), [2]);
+    out.clear();
+    m.step(lost_too(3, &seen), &mut out);
+    let all = |o: &Output| {
+        matches!(
+            o,
+            Output::Ask {
+                to: 2,
+                all: true,
+                ..
+            }
+        )
+    };
+    assert!(out.iter().any(all), "{out:?}");
+    m.step(workers(2, &seen), &mut out);
+    assert!(m.asks(2), "its first answer counts");
+}
+
+/// A worker whose links closed names its pins again, and each counts once.
+#[test]
+fn a_pin_named_again_counts_once() {
+    let seen = [1, 2, 3, 4];
+    let pin = || vec![(at_key(b"k"), first(vec![2, 3, 4]))];
+    let mut m = Pins::new(1, 7);
+    m.restore([2, 3, 4], true);
+    let mut out = Vec::new();
+    m.step(Input::View(seen.to_vec()), &mut out);
+    m.step(Input::Complete, &mut out);
+    m.step(catch_up(vec![], false), &mut out);
+    m.step(named(2, &seen, pin()), &mut out);
+    m.step(Input::Gone(2), &mut out);
+    m.step(named(2, &seen, pin()), &mut out);
+    out.clear();
+    for from in [3, 4] {
+        m.step(answer(from, &seen, true), &mut out);
+    }
+    // One of three is pinned to the set: it is in use nowhere.
+    assert_eq!(out, [Output::Learned(BTreeMap::new())]);
+}
+
+/// The voters a worker names are seen: one that comes back without its
+/// state is known by them.
+#[test]
+fn the_voters_of_a_named_set_are_seen() {
+    let mut m = Pins::new(1, 7);
+    m.restore([2], true);
+    let mut out = Vec::new();
+    m.step(catch_up(vec![], false), &mut out);
+    let pins = vec![(at_hold(), first(vec![2, 8, 9]))];
+    m.step(named(2, &[1, 2], pins), &mut out);
+    assert_eq!(m.universe(), [1, 2, 8, 9]);
 }
 
 /// A list of pins in parts: each is asked for after the last place of the

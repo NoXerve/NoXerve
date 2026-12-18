@@ -8,10 +8,11 @@
 //! they are asked for.
 //!
 //! Workers that run other versions of the package may declare other
-//! objects. One that does asks for the names. One that does not declare an object serves no request for it,
-//! and still answers for it, with the pins that an earlier start, which
-//! declared the object, left in its data directory. It stays silent if it
-//! cannot read them: an answer that leaves a pin out would be wrong.
+//! objects. One that does asks for the names. One that does not declare an
+//! object serves no request for it, and still answers for it, with the pins
+//! that an earlier start, which declared the object, left in its data
+//! directory. It stays silent if it cannot read them: an answer that leaves
+//! a pin out would be wrong.
 
 use std::ops::Bound;
 
