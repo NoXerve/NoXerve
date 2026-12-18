@@ -50,10 +50,9 @@
 //!   completed operation on the key ran on a set that neither holds the
 //!   new set nor lies in it increments the counter on the new set first,
 //!   and every replica raises its register's epoch to its counter's. A
-//!   worker that lost its state (no data directory, and the join answer
-//!   lists it as a member already) recovers each register and counter
-//!   replica of a set that holds it from the others before it answers for
-//!   it.
+//!   worker that lost its state (no data directory, and the group knows an
+//!   earlier start of it) recovers each register and counter replica from
+//!   the others before it answers for it ([`resolve`]).
 //!
 //! A worker also serves watches of its maps ([`crate::watch`]): after every
 //! change to its copy, it passes the entries that strictly changed it on

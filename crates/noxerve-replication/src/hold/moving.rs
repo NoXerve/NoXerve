@@ -14,7 +14,7 @@
 //!   long as it takes, and a move given up leaves nothing behind.
 //! - **Freeze.** A mover sends its ballot to `V`. A voter that promises it
 //!   ([`MoveReply::Promised`]) refuses every grant, confirm and release for
-//!   `V` from then on ([`Refusal::Moving`]): with a quorum frozen, no
+//!   `V` from then on ([`Refusal::Moving`](super::Refusal::Moving)): with a quorum frozen, no
 //!   quorum of `V` grants or confirms anything more. Its promise reports
 //!   its newest epoch, the holder it keeps that epoch for, the move it
 //!   sealed, if any, and the moves that brought the hold to `V`.
@@ -54,7 +54,7 @@
 //! ([`Certificate::moves`](super::Certificate::moves)).
 //!
 //! **Holder across the move.** A holder's confirm during the freeze is
-//! refused ([`Refusal::Moving`]), never granted on `V`. Once installed, the
+//! refused ([`Refusal::Moving`](super::Refusal::Moving)), never granted on `V`. Once installed, the
 //! voters of `T` keep the floor for the carried holder, and the holder
 //! confirms its epoch there.
 
@@ -779,7 +779,7 @@ impl Mover {
 
     /// Takes in that the next answer from voter `from` comes from its
     /// incarnation `incarnation`, and names the recoveries `recovered`, as
-    /// [`HoldCandidate::lifetime_of`] does: a promise, seal or install of a
+    /// [`super::HoldCandidate::lifetime_of`] does: a promise, seal or install of a
     /// voter's lifetime that a recovery ended counts for nothing, and is
     /// asked for again.
     pub fn lifetime_of(

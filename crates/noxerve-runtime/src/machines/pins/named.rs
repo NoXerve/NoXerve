@@ -79,7 +79,7 @@ pub(crate) struct PinnedSet {
 /// What a catch-up learned of a register key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Learned {
-    /// The set it is pinned to ([`Pins::set_of`]).
+    /// The set it is pinned to ([`super::Pins::set_of`]).
     pub(crate) pin: PinnedSet,
     /// If that is a first set: the other first sets named. Only the replica
     /// of a worker that lost its state needs them, to tell which of them it

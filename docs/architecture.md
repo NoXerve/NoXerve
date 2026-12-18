@@ -394,9 +394,9 @@ flowchart LR
     view -- "view changes, verdicts" --> calls
     view -- "view changes" --> replicas
     view -- "view changes, the first view's completion" --> pins
-    links -- "listings of pins" --> pins
-    pins -- "listings to ask, sets learned, settled" --> replicas
-    pins -- "listings to ask, sets learned, settled, the universe grew" --> holds
+    links -- "pins and workers that others named" --> pins
+    pins -- "whom to ask for pins, sets learned, settled" --> replicas
+    pins -- "sets learned, settled, the universe grew" --> holds
     view -- "view changes, verdicts" --> holds
     view -- "view changes, verdicts" --> blobs
     view -- "members that join and leave" --> leave
@@ -410,7 +410,7 @@ flowchart LR
 |---|---|---|---|
 | `links` | each link's peer, hello, admission decision and role; the pool of one link per member; dial gates and the failures counted per address; relayed links: paths, streams and their credit, and the relays this worker lists | links opened and closed, every frame, the program's admission decisions, ticks | frames, links to open or close, the frames for the other machines |
 | `view` | membership, the view and its epoch, the members' metadata and what the program last heard of each, the first view's completion | membership frames, ticks, the program's updates and its leave | membership frames, events, view changes and verdicts for the other machines |
-| `pins` | the universe (every worker seen), the catch-up of a worker that started without state, whether a first set may be chosen; one rule for a register key's replicas and a hold's voters | view changes, the first view's completion, workers named in requests, listings answered, writes done, ticks | listings to ask, the universe to store, the sets learned, settled, the universe grew |
+| `pins` | the universe (every worker seen), the catch-up of a worker that started without state, whether a first set may be chosen; one rule for a register key's replicas and a hold's voters | view changes, the first view's completion, workers named in requests, the pins and workers others named, writes done, ticks | whom to ask for pins and for workers, the universe to store, the sets learned, settled, the universe grew |
 | `leave` | the workers asked to hold the maps of this worker as it leaves, what each showed to hold, the attempts made | the start of the leave, answers, links that closed or did not open, members that left or joined, ticks | whom to ask, whom to send what it lacks, and the end: which worker holds the maps, or none |
 | `calls` | the choice of a worker (key order, two choices, bounded loads, latency samples); attempts and retries by the callee's law; requests waiting for replies; the callable tables of each link; the credentials presented on each link; deadlines as counts of ticks | the program's calls and invocations, call, invoke, reply and release frames, functions returned, view changes, ticks | frames, functions to run, answers |
 | `replicas` | `map`, `register` and `log` replicas and operations, watches, the rounds of anti-entropy | state frames, writes done, view changes, the program's reads and writes, ticks | frames, the durable state to store before a reply leaves, answers |
