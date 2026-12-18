@@ -594,6 +594,7 @@ impl HoldModel {
                     HoldEvent::HandedOver { .. }
                     | HoldEvent::NotHandedOver { .. }
                     | HoldEvent::Released { .. }
+                    | HoldEvent::Refused { .. }
                     | HoldEvent::Moving,
                 ) => {}
             }

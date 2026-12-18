@@ -93,7 +93,8 @@ impl Group {
 fn a_worker_that_lost_its_state_recovers_on_the_first_set_in_use() {
     let (seeds, _) = seeds();
     for seed in seeds {
-        let group = Group::new(seed);
-        group.world.clone().run(group.two_first_sets());
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(group.two_first_sets());
     }
 }

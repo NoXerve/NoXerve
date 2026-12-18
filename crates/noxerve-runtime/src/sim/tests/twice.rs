@@ -10,12 +10,7 @@ use crate::WorkerError;
 fn a_second_process_starts_a_worker_only_once_the_first_is_over() {
     for seed in seeds().0 {
         let world = World::new(seed);
-        let group = Group {
-            seed,
-            world: world.clone(),
-            up: Arc::default(),
-            ledger: Arc::default(),
-        };
+        let group = Group::new(seed, &world);
         world.run(group.started_twice());
         assert_eq!(world.noise(), Vec::<String>::new(), "seed {seed}");
     }

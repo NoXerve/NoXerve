@@ -534,7 +534,8 @@ fn stored_register(
     part: &mut Part,
 ) -> std::io::Result<()> {
     let dir = dir.join(hex(name.as_bytes()));
-    let mut keys: Vec<Vec<u8>> = dir.list()?.iter().filter_map(|f| unhex(f)).collect();
+    // Nothing is written there: this start does not declare the object.
+    let mut keys: Vec<Vec<u8>> = dir.open()?.iter().filter_map(|f| unhex(f)).collect();
     keys.retain(|k| Some(k.as_slice()) > after);
     keys.sort_unstable();
     for key in keys {

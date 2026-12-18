@@ -165,7 +165,7 @@ pub(crate) fn passes(known: Incarnation, other: Incarnation) -> bool {
 /// Moves the state in `dir` away, under the name of the start `known` that
 /// passed it, or the next name that is free.
 fn set_aside(dir: &StoragePath, known: Incarnation) -> std::io::Result<()> {
-    let names = |at: &StoragePath| at.list();
+    let names = |at: &StoragePath| at.open();
     let mut aside = dir.join(ASIDE).join(known.to_string());
     let mut more = 1;
     while !names(&aside)?.is_empty() {
@@ -312,6 +312,18 @@ impl KnownStarts {
             false => of.newest,
         };
         Some(before).filter(|&b| b > 0)
+    }
+
+    /// The newest start known of `worker`, if it passes its start
+    /// `incarnation`.
+    pub(crate) fn passing(
+        &self,
+        worker: WorkerId,
+        incarnation: Incarnation,
+    ) -> Option<Incarnation> {
+        let heard = self.heard.lock().expect("starts lock");
+        let newest = heard.known.get(&worker)?.newest;
+        Some(newest).filter(|&n| passes(n, incarnation))
     }
 
     /// The workers it has heard a start of, sorted.

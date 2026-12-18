@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use noxerve_runtime::client::{Client, Connect, Options};
-use noxerve_runtime::{Decision, Functions, Health, Law, Reply, Value, Worker};
+use noxerve_runtime::{Decision, Functions, Handover, Health, Law, Reply, Value, Worker};
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
@@ -157,7 +157,9 @@ async fn a_draining_worker_finishes_its_calls_and_gets_no_new_keyed_work() {
     // The call it ran finished, and then it left.
     let answer = running.await.unwrap().unwrap();
     assert_eq!(answer.value, Value::Int(gone as i64));
-    assert_eq!(drained.await.unwrap(), 0);
+    let drained = drained.await.unwrap();
+    assert_eq!(drained.running, 0);
+    assert_eq!(drained.handover, Handover::Complete);
     until("c leaves", || !a.peers().contains(&gone)).await;
 
     for w in [a, b] {

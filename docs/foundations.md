@@ -333,7 +333,7 @@ Under model A, a liar in the meet of two quorums can break the safety of what th
 
 **Definition.** The **composite** of state machines M₁, …, M_n under a **wiring** w is the state machine on S₁ × … × S_n whose step feeds the input to the machine w names, and feeds every output that w addresses to another machine to that machine, in order, until no output is addressed inside; the other outputs leave, in the order they were given.
 
-**Unfolding.** The runtime library's **core** is one such composite: the machines `links`, `view`, `calls`, `replicas`, `holds`, `blobs` and `effects`, each owning its own state ([architecture.md](architecture.md#the-deterministic-core)). A machine reaches another only through an output the wiring carries, never through shared state, so the composite has no locks.
+**Unfolding.** The runtime library's **core** is one such composite: the machines `links`, `view`, `leave`, `calls`, `replicas`, `holds`, `blobs` and `effects`, each owning its own state ([architecture.md](architecture.md#the-deterministic-core)). A machine reaches another only through an output the wiring carries, never through shared state, so the composite has no locks.
 
 **Definition.** A **driver** is a state machine whose inputs are the core's outputs and the **events** of its process (a frame arrived, a link opened or closed, a write completed, a function returned, the pacer ticked), and whose outputs are the core's inputs; a **run** is the feedback composite of the core and its driver.
 
