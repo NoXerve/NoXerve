@@ -28,6 +28,8 @@ use crate::replicas::Replicas;
 use crate::worker::Swap;
 use crate::{Value, Worker, WorkerId};
 
+mod losses;
+
 /// The machines of the first three workers, and of all.
 const FIRST: u64 = 3;
 const ALL: u64 = 5;
@@ -52,6 +54,8 @@ struct Additions {
 struct Group {
     /// How many replicas a key has.
     replicas: usize,
+    /// Whether its workers run the hold `lead` too.
+    hold: bool,
     seed: u64,
     world: World,
     up: Arc<Mutex<BTreeMap<u64, (Home, Worker)>>>,
@@ -67,6 +71,21 @@ struct Group {
 }
 
 impl Group {
+    fn new(seed: u64, replicas: u64, world: &World) -> Self {
+        Self {
+            replicas: replicas as usize,
+            hold: false,
+            seed,
+            world: world.clone(),
+            up: Arc::default(),
+            keys: Arc::default(),
+            met: Arc::default(),
+            tags: Arc::default(),
+            ends: Arc::default(),
+            log: Arc::default(),
+        }
+    }
+
     fn befell(&self, what: &str) {
         let line = format!("{:?}: {what}", self.world.now());
         self.log.lock().unwrap().push(line);
@@ -94,6 +113,9 @@ impl Group {
             .replicas(self.replicas)
             .register("sums")
             .driver(home.driver());
+        if self.hold {
+            builder = builder.hold("lead");
+        }
         for (other, _) in self.workers() {
             builder = builder.join(format!("quic://127.0.0.1:{other}"));
         }
@@ -365,17 +387,7 @@ fn read_of(
 /// One run: the additions told done, and the keys that all five keep.
 fn run(seed: u64) -> (i64, usize) {
     let world = World::new(seed);
-    let group = Group {
-        replicas: ALL as usize,
-        seed,
-        world: world.clone(),
-        up: Arc::default(),
-        keys: Arc::default(),
-        met: Arc::default(),
-        tags: Arc::default(),
-        ends: Arc::default(),
-        log: Arc::default(),
-    };
+    let group = Group::new(seed, ALL, &world);
     world.run(async move {
         let world = group.world.clone();
         for machine in 1..=FIRST {
@@ -561,17 +573,7 @@ impl Group {
 #[test]
 fn a_seal_that_comes_late_takes_no_write_back() {
     let world = World::new(1);
-    let group = Group {
-        replicas: ALL as usize,
-        seed: 1,
-        world: world.clone(),
-        up: Arc::default(),
-        keys: Arc::default(),
-        met: Arc::default(),
-        tags: Arc::default(),
-        ends: Arc::default(),
-        log: Arc::default(),
-    };
+    let group = Group::new(1, ALL, &world);
     let last = world.run({
         let (world, group) = (world.clone(), group.clone());
         async move {
@@ -675,17 +677,7 @@ fn a_seal_that_comes_late_takes_no_write_back() {
 fn a_replica_that_was_down_at_a_keys_first_use_takes_its_set() {
     const NAMES: u8 = 16;
     let world = World::new(1);
-    let group = Group {
-        replicas: FIRST as usize,
-        seed: 1,
-        world: world.clone(),
-        up: Arc::default(),
-        keys: Arc::default(),
-        met: Arc::default(),
-        tags: Arc::default(),
-        ends: Arc::default(),
-        log: Arc::default(),
-    };
+    let group = Group::new(1, FIRST, &world);
     let lost = world.run({
         let (world, group) = (world.clone(), group.clone());
         async move {
@@ -747,17 +739,7 @@ fn a_replica_that_was_down_at_a_keys_first_use_takes_its_set() {
 fn a_worker_that_lost_its_state_asks_for_keys_that_only_workers_down_hold() {
     const NAMES: u8 = 60;
     let world = World::new(1);
-    let group = Group {
-        replicas: FIRST as usize,
-        seed: 1,
-        world: world.clone(),
-        up: Arc::default(),
-        keys: Arc::default(),
-        met: Arc::default(),
-        tags: Arc::default(),
-        ends: Arc::default(),
-        log: Arc::default(),
-    };
+    let group = Group::new(1, FIRST, &world);
     let lost = world.run({
         let (world, group) = (world.clone(), group.clone());
         async move {

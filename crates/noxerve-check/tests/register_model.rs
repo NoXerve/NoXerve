@@ -25,8 +25,10 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use noxerve_check::register_model::{Action, RegisterModel, RegisterMutant, Script, World};
-use stateright::{Checker, HasDiscoveries, Model, Path, UniformChooser};
+use noxerve_check::register_model::{
+    Action, LateMessages, RegisterModel, RegisterMutant, Script, World,
+};
+use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// One exhaustive check at a time: each can take gigabytes.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -114,7 +116,7 @@ fn walk(what: &str, m: RegisterModel, seed: u64) {
         .threads(threads())
         .target_state_count(states())
         .target_max_depth(150)
-        .spawn_simulation(seed, UniformChooser)
+        .spawn_simulation(seed, LateMessages)
         .join();
     eprintln!(
         "register model, random walks, {what}: {} states, {:.1?}",
@@ -354,7 +356,7 @@ fn a_sealed_replica_must_show_its_record() {
         .target_state_count(20_000_000)
         .target_max_depth(150)
         .finish_when(HasDiscoveries::AnyOf([SAFETY[3]].into()))
-        .spawn_simulation(7, UniformChooser)
+        .spawn_simulation(7, LateMessages)
         .join();
     assert!(
         c.discovery(SAFETY[3]).is_some(),
@@ -545,7 +547,7 @@ fn walks_find_any(properties: &[&'static str], m: RegisterModel, seed: u64) {
         .target_state_count(40_000_000)
         .target_max_depth(150)
         .finish_when(HasDiscoveries::AnyOf(properties.iter().copied().collect()))
-        .spawn_simulation(seed, UniformChooser)
+        .spawn_simulation(seed, LateMessages)
         .join();
     let found = |p: &&&'static str| c.discovery(p).is_some();
     let found = properties.iter().find(found);

@@ -14,6 +14,7 @@ mod leaves;
 mod first_sets;
 mod gone;
 mod holds;
+mod joins;
 mod passed;
 mod starts;
 mod twice;
