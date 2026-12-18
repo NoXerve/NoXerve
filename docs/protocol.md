@@ -1315,7 +1315,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 | `refused` | `id`, `reason`, `message`, `incarnation` (section 9.7) | a side that refuses a hello or a join, before it closes the link |
 | `membership` | one membership message (section 9.2) | workers of the same group |
 | `call` | `id`, `function`, `args`, `callables`, `key`, `deadline-ms`, `idempotent`, `any`, `credential`, `credential-ref`, `caller-peer`, `request`, `root`, `mark` (section 9.3) | clients and workers |
-| `invoke` | `id`, `target`, `args`, `callables`, `deadline-ms` (section 9.4) | clients and workers |
+| `invoke` | `id`, `target`, `args`, `callables`, `deadline-ms`, `request`, `root`, `mark` (section 9.4) | clients and workers |
 | `reply` | `id`, `result` (section 9.3) | the side that received a `call` or `invoke` |
 | `release` | `export`, `count` (section 9.4) | the side that holds a borrowed callable |
 | `state` | `name`, `message` (section 9.5) | workers of the same group |
@@ -1337,7 +1337,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 4. It is not the version of this document |
+| `version` | unsigned integer | the envelope version: 6. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -1502,6 +1502,8 @@ A callable always belongs to the worker that created it, and is named by that wo
 | `{"named": local-id}` | the receiving worker's own callable `local-id`. Only workers of the group (section 9.1) may invoke by name; others get `denied`. |
 
 `args` is one NoxDataType value and `callables` its table. The receiver runs its own callable (a host calls its component's `callables.invoke(local-id, args)`), or forwards the invocation along the proxy, and answers with a `reply`. A callable that the owner has dropped, or a target the receiver does not know, fails with `not-found`.
+
+An invocation belongs to a call tree as a call does (section 9.3), so that what the callable does is recorded under the root of the call that invokes it, whichever worker owns the callable. The frame carries `request`, `root` and `mark` by the rules of `call`: all three between two workers of one group, where the receiver MUST refuse an invocation that lacks one, and no `root` or `mark` on any other connection. An invocation that a worker makes while it runs a call is a child of that call, with `callables.invoke` as `function` and the CBOR array of the callable's owner, its local id and the argument as `args`; one made on nobody's behalf, or received from a peer outside the group, opens a root. A worker that forwards an invocation along a proxy passes its `request` and `root` on unchanged. The calls that a callable makes while it runs are children of its invocation.
 
 **Releasing.** When a side holds no more references to a borrowed callable, it removes the import entry and sends `release` with the export id and the number of receptions it recorded. The exporter subtracts `count` from the entry's sendings and removes the entry when that reaches zero. Counting receptions, as CapTP does, keeps a `release` that crosses a new sending of the same export from removing an entry that is still in use. When a connection closes, both of its tables are emptied: the exporter drops its entries, and invocations of the importer's handles fail with `unavailable`.
 
@@ -2157,7 +2159,7 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 4 in the hello | the frames of section 9 |
+| Envelope | `version` 6 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:
@@ -2204,7 +2206,7 @@ The threat model is the one in [security.md](security.md): processes fail by cra
 | `effects.json` | effect key and argument hashes, slots and their register keys, root and child request ids, slot values byte for byte (sections 9.3 and 9.11) |
 | `blob.json` | chunk hashes, manifests and blob ids of fixed blobs, refused manifests, `blob` frames byte for byte, how an item is cut into pieces (sections 7.7 and 9.5) |
 | `epoch.json` | epoch order, an epoch counter replica's answers, recoveries recorded and answers while recovering (section 7.8) |
-| `state.json` | `hello` frames with an incarnation, `map` entries with their digests, `register`, `epoch`, `effect-wait` and `effect-done` frames byte for byte (sections 2.5, 9.1, 9.5 and 9.11) |
+| `state.json` | `hello` frames with an incarnation, `map` entries with their digests, `register`, `pins`, `epoch`, `effect-wait`, `effect-done` and `invoke` frames byte for byte (sections 2.5, 9.1, 9.4, 9.5 and 9.11) |
 | `map.json` | `map` entries that name a premise, with their buckets and hashes and the digest of a map that holds them; which of two entries of one key a merge keeps; and the outcomes of writes that name a premise or none, written or superseded (section 9.5) |
 | `pkg.json` | a tiny package: inputs, the tar stream's size and first header, the digest, its service description byte for byte; manifest acceptance, including the mode; packages that must be refused, such as one that imports a kernel interface without kernel mode (sections 8 and 9.9) |
 | `signing.json` | publisher and revocation keys, the tiny package's signature file, revocation lists byte for byte, the install check with each result, and the lists a host accepts or refuses, one for every refusal reason (sections 8.7 to 8.9) |

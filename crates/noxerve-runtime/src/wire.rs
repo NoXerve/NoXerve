@@ -47,12 +47,14 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+pub use invoke::{Invoke, Target};
 pub use pins::{KeyPin, Knows, ObjectPins, PinPlace, PinsMessage};
 pub use record::{RegisterRecord, RegisterSeal};
 pub use relay::{
     RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
 };
 
+mod invoke;
 mod pins;
 mod record;
 mod relay;
@@ -60,7 +62,7 @@ mod relay;
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 6;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -372,35 +374,6 @@ pub struct Root {
     pub incarnation: u64,
     /// The root's number among that start's roots.
     pub number: u64,
-}
-
-/// An invocation of a callable.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct Invoke {
-    /// As in [`Call::id`].
-    pub id: u64,
-    /// Which callable.
-    pub target: Target,
-    /// The argument.
-    pub args: Value,
-    /// The callables the argument refers to.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callables: Vec<Desc>,
-    /// As in [`Call::deadline_ms`].
-    pub deadline_ms: u64,
-}
-
-/// The callable an [`Invoke`] names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Target {
-    /// An entry of the receiver's export table on this connection.
-    Export(u64),
-    /// One of the receiving worker's own callables, by its local id, as
-    /// named in replicated state. Only workers of the same service may
-    /// invoke by name.
-    Named(u64),
 }
 
 /// The answer to a [`Call`] or an [`Invoke`].
@@ -2170,6 +2143,13 @@ mod tests {
                 local_id: 2,
             }],
             deadline_ms: 1,
+            request: Some(vec![7; 16]),
+            root: Some(Root {
+                worker: 1,
+                incarnation: 2,
+                number: 3,
+            }),
+            mark: Some(3),
         }));
         round_trip(Frame::Release(Release {
             export: 1,

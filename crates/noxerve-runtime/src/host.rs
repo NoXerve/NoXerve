@@ -513,13 +513,18 @@ impl Hosted {
                 local_id,
                 args,
                 handles,
+                pedigree,
                 reply,
             } => {
+                self.store.data_mut().pedigree = Some(pedigree);
                 let answer = match self.invoke_with(local_id, &args, handles).await {
                     Ok(Ok(r)) => Ok((r.value, r.callables)),
                     Ok(Err(e)) => Err(e.into()),
                     Err(e) => Err(e.failure()),
                 };
+                let state = self.store.data_mut();
+                state.pedigree = None;
+                state.attempts.clear();
                 let _ = reply.send(answer);
             }
             Job::Count(local_id, delta) => self.count(local_id, delta).await?,

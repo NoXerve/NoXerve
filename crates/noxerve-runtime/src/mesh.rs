@@ -34,7 +34,9 @@
 //! other members: see [`relay`].
 
 mod gossip;
+mod invoke;
 pub(crate) mod leave;
+mod lineage;
 pub(crate) mod relay;
 mod starts;
 
@@ -449,24 +451,6 @@ impl Mesh {
     /// key, so that the callee takes each key once.
     pub(crate) fn may_repeat(&self, function: &str) -> bool {
         self.law(function).may_repeat() || self.effect_key(function).is_some()
-    }
-
-    /// The pedigree of a call of `function` with `args` that this worker
-    /// makes: a child of the call it runs in this task, or else a new
-    /// root, which stays open while the guard lives.
-    pub(crate) fn begin(
-        &self,
-        parent: Option<Pedigree>,
-        function: &str,
-        args: &[Value],
-    ) -> (Pedigree, Option<RootGuard>) {
-        match parent.or_else(crate::pedigree::current) {
-            Some(p) => (self.roots.refresh(p.child(function, args)), None),
-            None => {
-                let (p, guard) = self.roots.open(None);
-                (p, Some(guard))
-            }
-        }
     }
 
     fn now(&self) -> Duration {
@@ -1314,7 +1298,8 @@ impl Mesh {
                     .take()
                     .and_then(|p| <[u8; 32]>::try_from(p).ok())
                     .map(PeerId);
-                let (pedigree, root) = match self.pedigree_of(link, &call) {
+                let fields = (call.request.take(), call.root, call.mark);
+                let (pedigree, root) = match self.pedigree_of(link, fields) {
                     Ok(p) => p,
                     Err(f) => {
                         link.reply(call.id, Err(f));
@@ -1345,49 +1330,7 @@ impl Mesh {
                     link.reply(call.id, answer);
                 });
             }
-            Frame::Invoke(invoke) => {
-                let handles = match link.resolve_all(&invoke.callables) {
-                    Ok(h) => h,
-                    Err(f) => {
-                        link.reply(invoke.id, Err(f));
-                        return;
-                    }
-                };
-                let target = match invoke.target {
-                    Target::Export(e) => link.exports.lock().expect("exports lock").target(e),
-                    Target::Named(local) if link.is_member() => Ok(ExportTarget::Own(local)),
-                    Target::Named(_) => Err(Failure::new(
-                        FailureKind::Denied,
-                        "only workers of the service invoke callables by name",
-                    )),
-                };
-                let mesh = self.clone();
-                let link = link.clone();
-                self.driver.spawn(async move {
-                    let deadline = mesh
-                        .driver
-                        .deadline(Duration::from_millis(invoke.deadline_ms));
-                    let answer = match target {
-                        Err(f) => Err(f),
-                        Ok(ExportTarget::Own(local)) => {
-                            mesh.invoke_local(local, invoke.args, handles, deadline)
-                                .await
-                        }
-                        Ok(ExportTarget::Proxy(import)) => {
-                            import
-                                .link
-                                .invoke(
-                                    Target::Export(import.export),
-                                    invoke.args,
-                                    handles,
-                                    deadline,
-                                )
-                                .await
-                        }
-                    };
-                    link.reply(invoke.id, answer);
-                });
-            }
+            Frame::Invoke(invoke) => self.invoked(link, invoke),
             Frame::Reply(reply) => {
                 let waiter = link.pending.lock().expect("pending lock").remove(&reply.id);
                 let answer = match reply.result {
@@ -1487,50 +1430,6 @@ impl Mesh {
     }
 
     /// Refuses the peer on `link`: tells it why, then closes the link.
-    /// The pedigree of a call that arrived on `link`. A call from another
-    /// member of the group carries its own, and the mark in it is taken
-    /// in; a call from anyone else is a new root of this worker, which its
-    /// connection keeps open a while after the call ends, and keeps the
-    /// request id it came with.
-    ///
-    /// The two ends must agree on which it is: an effect record under a
-    /// root of this worker would end with this start, while the caller's
-    /// call goes on. So a member's call without its root, and any other
-    /// call with one, is refused before anything of it runs.
-    fn pedigree_of(
-        &self,
-        link: &Arc<Link>,
-        call: &Call,
-    ) -> Result<(Pedigree, Option<RootGuard>), Failure> {
-        let request: Option<RequestId> = call
-            .request
-            .as_deref()
-            .and_then(|r| <[u8; 16]>::try_from(r).ok());
-        if link.is_member()
-            && let (Some(request), Some(root), Some(mark)) = (request, call.root, call.mark)
-        {
-            let p = Pedigree {
-                request,
-                root: noxerve_replication::effect::Root {
-                    worker: root.worker,
-                    incarnation: root.incarnation,
-                    number: root.number,
-                },
-                mark,
-            };
-            self.roots.learn(&p);
-            return Ok((self.roots.refresh(p), None));
-        }
-        if link.is_member() || call.root.is_some() || call.mark.is_some() {
-            return Err(Failure::new(
-                FailureKind::Unavailable,
-                "not run: a call carries its request, root and mark between two workers of one group, and only there",
-            ));
-        }
-        let (p, guard) = self.roots.open(request);
-        Ok((p, Some(guard.hold_in(link.held.clone()))))
-    }
-
     fn refuse(&self, link: &Arc<Link>, id: u64, reason: RefusedReason, message: String) {
         let refused = Refused {
             id,
@@ -2065,27 +1964,6 @@ impl Mesh {
         wait(&self.driver, answer, deadline).await
     }
 
-    /// Hands an invocation of one of its callables to this worker.
-    pub(crate) async fn invoke_local(
-        &self,
-        local_id: u64,
-        args: Value,
-        handles: Vec<Handle>,
-        deadline: Deadline,
-    ) -> Answer {
-        let _running = self.in_flight.enter();
-        let (reply, answer) = oneshot::channel();
-        self.jobs
-            .send(Job::Invoke {
-                local_id,
-                args,
-                handles,
-                reply,
-            })
-            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
-        wait(&self.driver, answer, deadline).await
-    }
-
     /// `peer.call`: calls `function` on worker `target` of this service,
     /// on behalf of `caller` if the call is made for one, as the call
     /// `pedigree` names.
@@ -2180,42 +2058,6 @@ impl Mesh {
                 (w, a)
             })
             .collect()
-    }
-
-    /// Invokes a callable held by this worker, wherever it lives. Own
-    /// callables are not handled here.
-    pub(crate) async fn invoke(
-        self: &Arc<Self>,
-        handle: &Handle,
-        args: Value,
-        handles: Vec<Handle>,
-    ) -> Answer {
-        let deadline = self.driver.deadline(CALL_DEADLINE);
-        match &handle.route {
-            Route::Import(import) => {
-                import
-                    .link
-                    .invoke(Target::Export(import.export), args, handles, deadline)
-                    .await
-            }
-            Route::Named => {
-                let owner = handle.name().owner;
-                let link = self.member_link(owner).await.map_err(|f| {
-                    Failure::new(
-                        FailureKind::Unavailable,
-                        format!("the owner of {} is gone: {}", handle.name(), f.message),
-                    )
-                })?;
-                link.invoke(
-                    Target::Named(handle.name().local_id),
-                    args,
-                    handles,
-                    deadline,
-                )
-                .await
-            }
-            Route::Own(_) => Err(Failure::new(FailureKind::Invalid, "an own callable")),
-        }
     }
 
     // ----- state -----------------------------------------------------------
@@ -2688,24 +2530,6 @@ impl Link {
         posted
     }
 
-    /// The request id, root and mark fields of a call frame for
-    /// `pedigree`: the root and mark only to another member of the group.
-    fn pedigree_fields(
-        &self,
-        pedigree: Option<&Pedigree>,
-    ) -> (Option<Vec<u8>>, Option<wire::Root>, Option<u64>) {
-        let Some(p) = pedigree else {
-            return (None, None, None);
-        };
-        let member = self.is_member();
-        let root = member.then_some(wire::Root {
-            worker: p.root.worker,
-            incarnation: p.root.incarnation,
-            number: p.root.number,
-        });
-        (Some(p.request.to_vec()), root, member.then_some(p.mark))
-    }
-
     /// Calls `function` on the peer. `idempotent` is only the frame's hint
     /// (protocol section 9.3): the peer decides by the function's law.
     #[allow(clippy::too_many_arguments)]
@@ -2784,32 +2608,6 @@ impl Link {
                 })
             },
             presenting,
-            deadline,
-        )
-        .await
-    }
-
-    /// Invokes a callable on the peer.
-    pub(crate) async fn invoke(
-        self: &Arc<Self>,
-        target: Target,
-        args: Value,
-        handles: Vec<Handle>,
-        deadline: Deadline,
-    ) -> Answer {
-        let callables = self.export_all(handles);
-        let deadline_ms = remaining_ms(&self.driver, deadline);
-        self.request(
-            |id| {
-                Frame::Invoke(Invoke {
-                    id,
-                    target,
-                    args,
-                    callables,
-                    deadline_ms,
-                })
-            },
-            None,
             deadline,
         )
         .await
@@ -3379,6 +3177,18 @@ mod tests {
                 mark,
             })
         };
+        let invoke = |id, request: bool, root: Option<wire::Root>, mark| {
+            Frame::Invoke(Invoke {
+                id,
+                target: Target::Named(1),
+                args: Value::Null,
+                callables: vec![],
+                deadline_ms: 10_000,
+                request: request.then(|| vec![1; 16]),
+                root,
+                mark,
+            })
+        };
         let refused = |fed: &Arc<Fed>, id| {
             let sent = fed.sent.lock().unwrap();
             sent.iter().any(|f| {
@@ -3393,23 +3203,35 @@ mod tests {
             call(2, true, Some(root), None),
             call(3, true, None, Some(0)),
             call(4, false, Some(root), Some(0)),
+            invoke(5, true, None, None),
+            invoke(6, true, Some(root), None),
+            invoke(7, true, None, Some(0)),
+            invoke(8, false, Some(root), Some(0)),
         ];
         for frame in &lacking {
             tx.send(wire::encode(frame).unwrap()).unwrap();
         }
-        until("each is refused", || (1..=4).all(|id| refused(&member, id))).await;
+        until("each is refused", || (1..=8).all(|id| refused(&member, id))).await;
 
         let (client, tx) = link_of_client(&mesh);
-        tx.send(wire::encode(&call(5, true, Some(root), Some(0))).unwrap())
-            .unwrap();
-        until("the client's is refused", || refused(&client, 5)).await;
+        for frame in [
+            call(9, true, Some(root), Some(0)),
+            invoke(10, true, Some(root), Some(0)),
+        ] {
+            tx.send(wire::encode(&frame).unwrap()).unwrap();
+        }
+        until("the client's are refused", || {
+            (9..=10).all(|id| refused(&client, id))
+        })
+        .await;
         assert_eq!(mesh.roots.mark(), 0, "a root of this worker was opened");
         while let Ok(job) = jobs.try_recv() {
-            assert!(!matches!(job, Job::Call { .. }), "a refused call ran");
+            let ran = matches!(job, Job::Call { .. } | Job::Invoke { .. });
+            assert!(!ran, "a refused call ran");
         }
 
         let (_member, tx) = link_from(&mesh, peer, 7 << 32);
-        tx.send(wire::encode(&call(6, true, Some(root), Some(0))).unwrap())
+        tx.send(wire::encode(&call(11, true, Some(root), Some(0))).unwrap())
             .unwrap();
         let ran = async {
             loop {
@@ -3585,8 +3407,9 @@ mod tests {
         })
         .await;
         let deadline = a.driver.deadline(CALL_DEADLINE);
+        let (pedigree, _root) = a.begin(None, "", &[]);
         let freed = a
-            .invoke_local(lent.name.local_id, Value::Null, vec![], deadline)
+            .invoke_local(lent.name.local_id, Value::Null, vec![], deadline, pedigree)
             .await;
         assert!(
             matches!(&freed, Err(f) if f.kind == FailureKind::NotFound),
