@@ -1414,7 +1414,7 @@ impl Items {
     fn read(&self, hash: &Hash) -> std::io::Result<Option<Bytes>> {
         match &*self.0 {
             ItemsInner::Memory(items) => Ok(items.lock().expect("items lock").get(hash).cloned()),
-            ItemsInner::Disk { root, present, .. } => {
+            ItemsInner::Disk { root, present } => {
                 if !present.lock().expect("items lock").contains(hash) {
                     return Ok(None);
                 }
