@@ -110,19 +110,23 @@ pub mod placement {
         (salt, view, loads)
     }
 
-    /// Where a call with a key goes, and its retries.
+    /// Where a call with a key goes, and its retries: from the beginning of
+    /// the key's ranking, or from all of it if that does not decide.
     pub fn keyed_call((salt, view, loads): &(GroupSalt, View, Loads)) -> Vec<WorkerId> {
-        let ranked = place(salt, view, b"bench", b"some key", view.members().len());
-        let mut order = loads.bounded_order(&ranked);
-        order.truncate(3);
-        order
+        [8, view.members().len()]
+            .into_iter()
+            .find_map(|k| {
+                let top = place(salt, view, b"bench", b"some key", k);
+                loads.first_few(view, None, &top, 3, |_| 0)
+            })
+            .expect("the whole ranking decides")
     }
 
     /// Where a call without a key goes: the cheapest of two members drawn
     /// and this worker.
     pub fn any_call((_, view, loads): &(GroupSalt, View, Loads)) -> Option<WorkerId> {
         let pair = call_pair(&DrawKey::derive(b"bench"), b"some request id.", 0);
-        loads.choose(view.members(), Some(0), Duration::ZERO, pair)
+        loads.choose_in(view, &[], Some(0), Duration::ZERO, pair)
     }
 
     /// A broadcast plan over `n` members.
