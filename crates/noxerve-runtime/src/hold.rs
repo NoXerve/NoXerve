@@ -1518,7 +1518,8 @@ impl HoldRt {
         }
         let liar = worker_of_key(&key);
         if let Some(c) = st.candidate_mut() {
-            c.evict(key);
+            let out = c.evict(key);
+            self.run(mesh, st, out);
         }
         let wire = proof_to_wire(&proof);
         if let Some(dir) = &self.evidence {

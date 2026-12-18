@@ -1614,30 +1614,6 @@ impl HoldCandidate {
             .collect()
     }
 
-    /// Stops counting the answers signed by `key`, whose owner a proof
-    /// shows to have lied. Certificates are checked without its votes.
-    pub fn evict(&mut self, key: VoterKey) {
-        self.evicted.insert(key);
-    }
-
-    /// Whether `certificate` shows that a quorum of this hold's voters,
-    /// none of them evicted, granted its epoch to its holder.
-    pub fn certified(&self, certificate: &Certificate) -> bool {
-        let c = &self.config;
-        let honest = Certificate {
-            votes: certificate
-                .votes
-                .iter()
-                .filter(|v| !self.evicted.contains(&v.key))
-                .copied()
-                .collect(),
-            ..certificate.clone()
-        };
-        honest
-            .verify_by_worker(&c.instance, &c.voters, c.faults, c.scheme)
-            .is_ok()
-    }
-
     /// Handles a signed reply from voter `from`. Replies from non-voters,
     /// signed by a key that is not the sender's, that do not verify, from
     /// an evicted key, to other rounds, or repeated, are ignored.
@@ -1764,13 +1740,12 @@ impl HoldCandidate {
     /// last of which was `behind` or not.
     fn tally(&mut self, behind: bool) -> Vec<Output> {
         let quorum = self.config.quorum();
-        let most_no = self.config.voters.len() - quorum;
         let me = self.lifetime();
         let able = self.able();
         let Some(round) = self.round_mut() else {
             return Vec::new();
         };
-        let (yes, no) = (round.yes.len(), round.no.len());
+        let yes = round.yes.len();
         let votes = round.votes.clone();
         match &self.state {
             // A voter knows a newer state version: a grant under this one
@@ -1814,11 +1789,14 @@ impl HoldCandidate {
             State::Holding {
                 token, certificate, ..
             } => {
-                let (token, certificate) = (*token, certificate.clone());
+                let (token, mut certificate) = (*token, certificate.clone());
                 if behind {
                     let then = self.after_failure();
                     self.stop(token, StopReason::Behind, then)
                 } else if yes >= quorum {
+                    if self.has_vote_of_a_liar(&certificate) {
+                        certificate = Certificate::from_votes(token, me, votes);
+                    }
                     self.state = State::Holding {
                         token,
                         certificate,
@@ -1826,7 +1804,7 @@ impl HoldCandidate {
                         confirm: None,
                     };
                     vec![Output::Event(HoldEvent::Confirmed { token })]
-                } else if no > most_no {
+                } else if able < quorum {
                     let then = self.after_failure();
                     self.stop(token, StopReason::Superseded, then)
                 } else {
@@ -2151,11 +2129,10 @@ impl HoldCandidate {
         else {
             return Vec::new();
         };
-        let able = self
-            .config
-            .voters
-            .iter()
-            .filter(|v| round.yes.contains(v) || !gone.contains(v))
+        let lied = self.liars();
+        let voters = self.config.voters.iter();
+        let able = voters
+            .filter(|v| round.yes.contains(v) || !(gone.contains(v) || lied.contains(v)))
             .count();
         if able >= quorum {
             return Vec::new();

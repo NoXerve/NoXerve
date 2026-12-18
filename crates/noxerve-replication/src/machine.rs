@@ -140,10 +140,7 @@ impl Machine for HoldCandidate {
             CandidateInput::Unreachable(voter, round) => self.unreachable(voter, round),
             CandidateInput::ReleaseKept => self.release_kept(),
             CandidateInput::Abandon => self.abandon(),
-            CandidateInput::Evict(key) => {
-                self.evict(key);
-                Vec::new()
-            }
+            CandidateInput::Evict(key) => self.evict(key),
             CandidateInput::SetRank(rank) => {
                 self.set_rank(rank);
                 Vec::new()

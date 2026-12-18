@@ -1050,7 +1050,9 @@ impl Bus {
                     self.evicted.push(key);
                     for id in self.members() {
                         if let Some(c) = self.client(id) {
-                            c.candidate.evict(key);
+                            let out = c.candidate.evict(key);
+                            self.outputs(id, out);
+                            self.wake_client(id);
                         }
                     }
                 }
