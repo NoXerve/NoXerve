@@ -2034,6 +2034,9 @@ impl<V: Clone + PartialEq> Operation<V> {
                             false => self.decide(),
                         }
                     }
+                    // Its answer to this round's freeze, once the quorum had
+                    // promised: the round goes on.
+                    Phase::Store if promised == self.ballot => Vec::new(),
                     // Another round passed this one: it looks at the whole
                     // old set before it bids, as that round may have decided
                     // the growth.

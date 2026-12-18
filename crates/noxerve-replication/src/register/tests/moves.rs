@@ -490,3 +490,39 @@ fn an_operation_sent_to_the_new_set_takes_a_new_ballot() {
         }
     }
 }
+
+/// Replica 3 sealed a growth that stopped, and answers the freeze of the
+/// next one once 1 and 2 have promised and that one seals. Its answer is a
+/// promise of the same ballot, not another round's: the growth goes on.
+#[test]
+fn a_late_answer_to_the_freeze_stops_no_seal() {
+    let mut g = Group::new(&S, &[4, 5]);
+    let no = g.op();
+    let (mut first, out) = Operation::grow((50, 1), majority(&S), 1, no, T.to_vec());
+    let seals = g.until(&mut first, out, ALL, |r| matches!(r, Request::Seal { .. }));
+    g.once(&mut first, seals, &|w, _| w == 3, &[]);
+
+    let no = g.op();
+    let (mut next, out) = Operation::grow((51, 1), majority(&S), 1, no, T.to_vec());
+    let seals = g.until(&mut next, out, &|w, _| w != 3, |r| {
+        matches!(r, Request::Seal { .. })
+    });
+    let Request::Seal {
+        id, epoch, ballot, ..
+    } = seals[0].1
+    else {
+        panic!("{seals:?}");
+    };
+    let late = Request::Freeze {
+        id,
+        epoch,
+        ballot,
+        to: T.to_vec(),
+    };
+    let reply = g.answer(51, &S, 3, late);
+    assert!(matches!(reply.answer, Answer::Sealed { .. }), "{reply:?}");
+    assert_eq!(next.handle(3, reply), []);
+    assert!(!next.is_waiting());
+    let end = g.run(&mut next, seals, ALL, &[]);
+    assert_eq!(end, Some(Outcome::Grown { set: T.to_vec() }));
+}
