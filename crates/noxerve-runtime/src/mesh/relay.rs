@@ -690,9 +690,12 @@ impl Mesh {
                         via: relay,
                         opened: true,
                     };
+                    // Pooled at the peer's hello.
                     let link = self.adopt_with(conn, Some(hop));
-                    self.pool_member(&link);
-                    return Ok(link);
+                    match self.greeted(&link, deadline).await {
+                        Ok(()) => return Ok(link),
+                        Err(f) => answered = Some(f),
+                    }
                 }
                 Err(e) => {
                     answered = Some(Failure::new(

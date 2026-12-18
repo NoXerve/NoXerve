@@ -142,6 +142,8 @@ struct State {
     silent: BTreeSet<u64>,
     /// What those did since.
     noise: Vec<String>,
+    /// The calls sent without their request, root or mark.
+    rootless: Vec<String>,
     steps: Vec<Step>,
 }
 
@@ -207,6 +209,7 @@ impl World {
                 files: BTreeMap::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
+                rootless: Vec::new(),
                 steps: Vec::new(),
             }),
         }))
@@ -241,6 +244,13 @@ impl World {
     /// took, and frames they sent.
     pub(crate) fn noise(&self) -> Vec<String> {
         self.lock().noise.clone()
+    }
+
+    /// The calls between workers that went out without their request, root
+    /// or mark: every link of this world is one between two workers of a
+    /// group.
+    pub(crate) fn rootless(&self) -> Vec<String> {
+        self.lock().rootless.clone()
     }
 
     /// Ends after `wait` of the world's time.
@@ -858,6 +868,13 @@ impl Connection for End {
             let now = s.now;
             let takes = Duration::from_micros(100 + s.rng.below(10_000));
             s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
+            if let Ok(wire::Frame::Call(call)) = wire::decode(&frame)
+                && (call.request.is_none() || call.root.is_none() || call.mark.is_none())
+            {
+                let (from, to) = s.pipes[&self.out].ends;
+                let what = format!("{now:?}: machine {from} calls {} on {to}", call.function);
+                s.rootless.push(what);
+            }
             let pipe = &s.pipes[&self.out];
             if pipe.ended || pipe.broken {
                 return Err(LinkError::Closed);

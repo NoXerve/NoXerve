@@ -417,6 +417,7 @@ fn run(seed: u64, plan: Plan) -> Ended {
             group.settled().await
         }
     });
+    assert_eq!(world.rootless(), [""; 0], "seed {seed}");
     let ledger = std::mem::take(&mut *group.ledger.lock().unwrap());
     Ended {
         steps: world.steps(),
@@ -685,4 +686,125 @@ fn a_worker_that_was_shut_down_is_silent() {
         stopped += ledger.stopped;
     }
     assert!(!usual || stopped > 5, "{stopped} workers were shut down");
+}
+
+/// A call over a link that has just opened carries its root. The worker
+/// that ran it crashes and comes back, and the same key is called again:
+/// its record is still there, for the caller's root is still kept, though
+/// every root of the worker that ran it is over.
+#[test]
+fn a_call_on_a_new_link_is_recorded_under_its_callers_root() {
+    let (seeds, _) = seeds();
+    for seed in seeds.start..seeds.start + 4 * (seeds.end - seeds.start) {
+        let world = World::new(seed);
+        let group = Group {
+            seed,
+            world: world.clone(),
+            up: Arc::default(),
+            ledger: Arc::default(),
+        };
+        world.run({
+            let group = group.clone();
+            async move {
+                for machine in 1..=3 {
+                    group.start(machine).await;
+                }
+                // Worker 3 has just joined: it opens a link to worker 2 as
+                // soon as it sees it.
+                let caller = group.worker(3).unwrap();
+                let ran = group.worker(2).unwrap().id();
+                while !caller.peers().contains(&ran) {
+                    group.world.sleep(Duration::from_micros(100)).await;
+                }
+                let args = || vec![Value::Text("order".into())];
+                let first = caller.call(ran, "w.once", args(), vec![]).await;
+                assert_eq!(first.unwrap().value, Value::Int(1));
+                group.crash(2);
+                group.world.sleep(millis(2_000)).await;
+                group.start(2).await;
+                group.world.sleep(millis(5_000)).await;
+                let to = group.worker(1).unwrap().id();
+                let again = caller.call(to, "w.once", args(), vec![]).await;
+                assert_eq!(again.unwrap().value, Value::Int(1));
+            }
+        });
+        let rootless = world.rootless();
+        let runs = group.ledger.lock().unwrap().runs["order"];
+        assert_eq!(runs, 1, "seed {seed}: without their root: {rootless:?}");
+        assert_eq!(rootless, [""; 0], "seed {seed}");
+    }
+}
+
+/// A peer that takes connections and never says hello is one that does not
+/// answer: the dial ends after its counted ticks, the connection closes,
+/// and the next dials fail at once, while calls and joins go on.
+#[test]
+fn a_peer_that_never_says_hello_holds_nothing_up() {
+    let world = World::new(1);
+    let group = Group {
+        seed: 1,
+        world: world.clone(),
+        up: Arc::default(),
+        ledger: Arc::default(),
+    };
+    let tick = crate::machines::pacer::PACE;
+    world.run(async move {
+        let world = group.world.clone();
+        group.start(1).await;
+        group.start(2).await;
+        let one = group.worker(1).unwrap();
+        let two = group.worker(2).unwrap().id();
+        while !one.peers().contains(&two) {
+            world.sleep(millis(1)).await;
+        }
+        let addr: LinkAddr = "quic://127.0.0.1:4".parse().unwrap();
+        let silent = world.home(4, &World::key(4));
+        let listener = silent.driver().listen(&addr).await.ok().unwrap();
+        let closed = Arc::new(Mutex::new(0));
+        world.spawn({
+            let (world, closed) = (world.clone(), closed.clone());
+            async move {
+                while let Ok(conn) = listener.accept().await {
+                    let closed = closed.clone();
+                    world.spawn(async move {
+                        while let Ok(Some(_)) = conn.recv().await {}
+                        *closed.lock().unwrap() += 1;
+                    });
+                }
+            }
+        });
+
+        let began = world.now();
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..3 {
+            let (mesh, world) = (one.mesh().clone(), world.clone());
+            let (addr, ended) = (addr.to_string(), ended.clone());
+            group.world.spawn(async move {
+                let failure = mesh.dial(&addr).await.unwrap_err();
+                ended.lock().unwrap().push((world.now(), failure.kind));
+            });
+        }
+        world.sleep(millis(100)).await;
+        // Meanwhile calls are answered, and a worker joins.
+        let called = world.now();
+        let hi = Value::Int(1);
+        let answer = one.call(two, "w.echo", vec![hi.clone()], vec![]).await;
+        assert_eq!(answer.unwrap().value, hi);
+        group.start(3).await;
+        let three = group.worker(3).unwrap().id();
+        while !one.peers().contains(&three) {
+            world.sleep(millis(1)).await;
+        }
+        assert!(world.now() - called < millis(2_000), "{:?}", world.now());
+        assert!(ended.lock().unwrap().is_empty());
+
+        let ticks = u32::try_from(crate::driver::DIAL_TICKS).unwrap();
+        world.sleep(began + tick * (ticks + 20) - world.now()).await;
+        let ended = ended.lock().unwrap().clone();
+        let kinds: Vec<FailureKind> = ended.iter().map(|e| e.1).collect();
+        let (timeout, refused) = (FailureKind::Timeout, FailureKind::Unavailable);
+        assert_eq!(kinds, [timeout, refused, refused], "{ended:?}");
+        assert!(ended[2].0 - ended[0].0 < tick, "{ended:?}");
+        assert_eq!(*closed.lock().unwrap(), 1);
+    });
 }
