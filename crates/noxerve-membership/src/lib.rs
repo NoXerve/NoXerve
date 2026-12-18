@@ -563,15 +563,12 @@ impl Membership {
     }
 }
 
-/// A fixed 64-bit mix of a member ID (the SplitMix64 finalizer). View
+/// A fixed 64-bit mix of a member ID (one step of SplitMix64). View
 /// digests are the XOR of it over the members, so every worker computes the
 /// same digest for the same member set, in any order; observers are ranked
 /// by it too.
 fn mix(id: WorkerId) -> u64 {
-    let mut z = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+    Rng::new(id).next_u64()
 }
 
 /// Up to `count` distinct random members that pass `keep`, by reservoir
