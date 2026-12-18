@@ -2081,7 +2081,7 @@ mod tests {
         use std::path::Path;
         use std::sync::atomic::AtomicBool;
 
-        use crate::storage::{Files, Storage};
+        use crate::storage::{Files, Lock, Storage};
 
         /// A storage whose writes can be made to fail.
         struct Failing(AtomicBool);
@@ -2104,6 +2104,9 @@ mod tests {
             }
             fn list(&self, path: &Path) -> std::io::Result<Vec<String>> {
                 Files.list(path)
+            }
+            fn lock(&self, path: &Path) -> std::io::Result<Option<Lock>> {
+                Files.lock(path)
             }
         }
 

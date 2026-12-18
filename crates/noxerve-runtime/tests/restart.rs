@@ -1,6 +1,9 @@
 //! A worker that starts again in the process where it ran: only once its
 //! earlier start is over (protocol.md, section 2.5).
 
+// The tests act as programs do: they start tasks.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::Path;
 
 use noxerve_runtime::{Value, Worker, WorkerBuilder, WorkerError};
@@ -81,4 +84,46 @@ fn a_worker_starts_again_once_its_async_runtime_is_gone() {
     let first = start();
     let second = start();
     assert_eq!(first.id(), second.id());
+}
+
+/// Every call to shut a worker down returns only once it is over: each of
+/// them could be the one that the program waits for before it starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_shut_down_through_two_handles_ends_for_both() {
+    let home = tempfile::tempdir().unwrap();
+    for _ in 0..5 {
+        let w = worker(home.path()).start().await.unwrap();
+        let first = tokio::spawn(w.clone().shutdown());
+        w.shutdown().await;
+        let again = worker(home.path()).start().await.unwrap();
+        first.await.unwrap();
+        again.shutdown().await;
+    }
+}
+
+/// Two first starts at once make one key, and one of them runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_starts_at_once_one_runs() {
+    for _ in 0..10 {
+        let home = tempfile::tempdir().unwrap();
+        let starts = [(); 2].map(|()| tokio::spawn(worker(home.path()).start()));
+        let [a, b] = starts;
+        let (a, b) = (a.await.unwrap(), b.await.unwrap());
+        let (runs, refused) = if a.is_ok() { (a, b) } else { (b, a) };
+        assert!(
+            matches!(
+                refused,
+                Err(WorkerError::Running(_) | WorkerError::Locked(_))
+            ),
+            "{refused:?}"
+        );
+        let w = runs.unwrap();
+        let taken: u64 = taken(home.path()).trim().parse().unwrap();
+        assert_eq!(taken >> 32, 1);
+        let id = w.id();
+        w.shutdown().await;
+        let again = worker(home.path()).start().await.unwrap();
+        assert_eq!(again.id(), id);
+        again.shutdown().await;
+    }
 }
