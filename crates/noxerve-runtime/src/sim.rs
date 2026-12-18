@@ -132,7 +132,7 @@ struct State {
     silent: BTreeSet<u64>,
     /// What those did since.
     noise: Vec<String>,
-    /// The calls sent without their request, root or mark.
+    /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
     steps: Vec<Step>,
 }
@@ -872,11 +872,18 @@ impl Connection for End {
             let now = s.now;
             let takes = Duration::from_micros(100 + s.rng.below(10_000));
             s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
-            if let Ok(wire::Frame::Call(call)) = wire::decode(&frame)
-                && (call.request.is_none() || call.root.is_none() || call.mark.is_none())
+            let called = match wire::decode(&frame) {
+                Ok(wire::Frame::Call(c)) => Some((c.function, c.request, c.root, c.mark)),
+                Ok(wire::Frame::Invoke(i)) => {
+                    Some((format!("{:?}", i.target), i.request, i.root, i.mark))
+                }
+                _ => None,
+            };
+            if let Some((what, request, root, mark)) = called
+                && (request.is_none() || root.is_none() || mark.is_none())
             {
                 let (from, to) = s.pipes[&self.out].ends;
-                let what = format!("{now:?}: machine {from} calls {} on {to}", call.function);
+                let what = format!("{now:?}: machine {from} calls {what} on {to}");
                 s.rootless.push(what);
             }
             let what = head_of(&frame);

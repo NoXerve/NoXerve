@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::callables::Handle;
 use crate::mesh::Answer;
+use crate::pedigree::Pedigree;
 
 /// The peer key file in a worker's directory.
 pub const PEER_KEY: &str = "peer.key";
@@ -217,6 +218,9 @@ pub(crate) enum Job {
         args: Value,
         /// The callables the argument refers to.
         handles: Vec<Handle>,
+        /// Its request id, root and mark: the calls the callable makes are
+        /// its children.
+        pedigree: Pedigree,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },

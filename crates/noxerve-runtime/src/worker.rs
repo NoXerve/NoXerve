@@ -68,7 +68,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use noxerve_credential::{Allowed, Refusal};
@@ -81,7 +81,7 @@ use tokio::sync::{OnceCell, broadcast, mpsc, oneshot, watch};
 use wasmtime::component::Component;
 
 use crate::blob::{Blob, BlobOptions, BlobRt};
-use crate::callables::{CallableRef, Handle, Route};
+use crate::callables::{CallableRef, Handle};
 use crate::credentials::{Access, Caller, Credentials};
 use crate::effects::EffectKey;
 use crate::hold::{Hold, HoldOptions, HoldRt};
@@ -99,9 +99,11 @@ use crate::storage::{OfStart, StoragePath};
 use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
 
+mod callable;
 mod error;
 mod stop;
 
+pub use callable::Callable;
 pub use error::WorkerError;
 pub use stop::Drained;
 
@@ -294,26 +296,6 @@ pub enum Founding {
     Wait,
     /// It starts a group of its own.
     Found,
-}
-
-/// A callable handle: a function value that can be passed in arguments
-/// and results to other workers and clients, and invoked with
-/// [`Worker::invoke`]. It belongs to the worker that created it, which runs
-/// its invocations. Dropping the last handle anywhere frees it.
-#[derive(Debug)]
-pub struct Callable(pub(crate) Handle);
-
-impl Callable {
-    /// Its name: the worker that owns it and its id there.
-    pub fn name(&self) -> CallableRef {
-        self.0.name()
-    }
-}
-
-impl Clone for Callable {
-    fn clone(&self) -> Self {
-        Callable(self.0.duplicate())
-    }
 }
 
 /// A call or an invocation that a native function answers.
@@ -1770,56 +1752,6 @@ impl Worker {
             .collect()
     }
 
-    /// Creates a callable that `f` answers, to lend to others in results
-    /// and arguments. Only a worker with native functions has native
-    /// callables; a hosted component makes its own.
-    pub fn callable<F, Fut>(&self, f: F) -> Result<Callable, Failure>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Reply, Failure>> + Send + 'static,
-    {
-        if !self.inner.is_native {
-            return Err(Failure::new(
-                FailureKind::Invalid,
-                "a worker that hosts a component creates callables in the component",
-            ));
-        }
-        let local_id = self.inner.next_local.fetch_add(1, Ordering::Relaxed) + 1;
-        self.inner
-            .native
-            .lock()
-            .expect("native lock")
-            .insert(local_id, function(f));
-        let name = CallableRef {
-            owner: self.id(),
-            local_id,
-        };
-        Ok(Callable(
-            Handle::own_uncounted(name).counted(self.mesh().counts()),
-        ))
-    }
-
-    /// Invokes `callable` with `arg`, whose [`Value::Callable`]s refer to
-    /// `callables`, wherever its owner is.
-    pub async fn invoke(
-        &self,
-        callable: &Callable,
-        arg: Value,
-        callables: Vec<Callable>,
-    ) -> Result<Reply, Failure> {
-        let handles = callables.into_iter().map(|c| c.0).collect();
-        let answer = match callable.0.route {
-            Route::Own(_) => {
-                let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
-                self.mesh()
-                    .invoke_local(callable.name().local_id, arg, handles, deadline)
-                    .await
-            }
-            _ => self.mesh().invoke(&callable.0, arg, handles).await,
-        };
-        answer.map(Reply::from_answer)
-    }
-
     /// Opens the declared `map` named `name`.
     pub fn map(&self, name: &str) -> Result<Store, Failure> {
         self.open(name, StateKind::Map)
@@ -2130,6 +2062,7 @@ async fn run_native(
                 local_id,
                 args,
                 handles,
+                pedigree,
                 reply,
             } => {
                 let f = worker
@@ -2140,7 +2073,10 @@ async fn run_native(
                     .get(&local_id)
                     .cloned();
                 match f {
-                    Some(f) => (f, vec![args], handles, None, None, None, reply),
+                    Some(f) => {
+                        let pedigree = Some(pedigree);
+                        (f, vec![args], handles, None, None, pedigree, reply)
+                    }
                     None => {
                         let _ = reply.send(Err(Failure::new(
                             FailureKind::NotFound,
