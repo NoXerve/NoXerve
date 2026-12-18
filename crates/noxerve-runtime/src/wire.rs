@@ -47,10 +47,16 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+mod relay;
+
+pub use relay::{
+    RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
+};
+
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -519,6 +525,27 @@ pub enum StateMessage {
         /// The answerer's digest.
         #[serde(with = "plain_bytes")]
         digest: Vec<u8>,
+    },
+    /// `map`: from a worker that leaves and takes no more writes: "do you
+    /// hold what I hold?" Answered with [`StateMessage::MapHeld`] or
+    /// [`StateMessage::MapLeaving`].
+    MapHandOver {
+        /// Numbers the question, among all that the asker asks.
+        id: u64,
+    },
+    /// `map`: the answerer stays, and this is the digest of its copy, with
+    /// everything merged that came before the question on the link.
+    MapHeld {
+        /// The question's id.
+        id: u64,
+        /// The digest.
+        #[serde(with = "plain_bytes")]
+        digest: Vec<u8>,
+    },
+    /// `map`: the answerer leaves too.
+    MapLeaving {
+        /// The question's id.
+        id: u64,
     },
     /// `map`: a read from a worker outside the key's replica set.
     MapGet {
@@ -1552,128 +1579,6 @@ pub(crate) fn from_cbor<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T,
         .map_err(|e| Failure::new(FailureKind::Invalid, format!("malformed state: {e}")))
 }
 
-/// Opens a relayed stream between two members that have no link of their
-/// own. Sent by the member that opens it, and by each relay to the next
-/// hop. Relays read these routing fields only; the stream's bytes are an
-/// end-to-end TLS session that they cannot read or change.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct RelayOpen {
-    /// Chosen by the sender, unique among the streams it opened on this
-    /// connection.
-    pub stream: u64,
-    /// The peer ID of the member the stream ends at (32 bytes).
-    #[serde(with = "plain_bytes")]
-    pub to: Vec<u8>,
-    /// The peer ID of the member that opened the stream (32 bytes). The end
-    /// checks it against the peer ID the session proves.
-    #[serde(with = "plain_bytes")]
-    pub from: Vec<u8>,
-    /// How many more relays the stream may pass through. A relay refuses
-    /// a stream with 0, and passes it on with one less.
-    pub hops: u8,
-    /// How long the sender waits for the answer, in milliseconds. Each
-    /// relay passes on what is left.
-    pub deadline_ms: u64,
-}
-
-/// The answer to a [`RelayOpen`]: the stream is open from here to its end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct RelayOpened {
-    /// The id its opener chose.
-    pub stream: u64,
-    /// How many bytes of `data` the opener may send on the stream before
-    /// the answerer grants more with [`RelayCredit`].
-    pub credit: u64,
-}
-
-/// Why a relayed stream was not opened.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct RelayRefused {
-    /// The id its opener chose.
-    pub stream: u64,
-    /// Why.
-    pub reason: RelayRefusal,
-    /// A message for people.
-    #[serde(default)]
-    pub message: String,
-}
-
-/// Why a relay or the end refused a stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RelayRefusal {
-    /// The stream may pass through no more relays.
-    HopLimit,
-    /// The receiver cannot reach `to`.
-    Unreachable,
-    /// The previous hop or `from` is not an admitted member of the
-    /// receiver's group.
-    Denied,
-    /// The receiver passes on as many streams as it allows.
-    Busy,
-    /// The frame is malformed.
-    Invalid,
-}
-
-impl std::fmt::Display for RelayRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            RelayRefusal::HopLimit => "hop limit",
-            RelayRefusal::Unreachable => "unreachable",
-            RelayRefusal::Denied => "denied",
-            RelayRefusal::Busy => "busy",
-            RelayRefusal::Invalid => "invalid",
-        })
-    }
-}
-
-/// Bytes of a relayed stream, in order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct RelayData {
-    /// The id the stream's opener chose on this connection.
-    pub stream: u64,
-    /// Whether the sender opened the stream on this connection. Both sides
-    /// of a connection open streams, so the id and this flag together
-    /// name one.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub opener: bool,
-    /// The bytes.
-    #[serde(with = "plain_bytes")]
-    pub data: Vec<u8>,
-}
-
-/// Lets the receiver send `bytes` more bytes of `data` on a relayed
-/// stream, on top of what it was granted before. Each side grants the
-/// other on each connection a stream crosses; a sender never has more
-/// bytes out than the receiver granted, and a receiver that gets more
-/// closes the stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct RelayCredit {
-    /// As in [`RelayData::stream`].
-    pub stream: u64,
-    /// As in [`RelayData::opener`].
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub opener: bool,
-    /// How many more bytes.
-    pub bytes: u64,
-}
-
-/// Ends a relayed stream. A relay passes it on to the other side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct RelayClose {
-    /// As in [`RelayData::stream`].
-    pub stream: u64,
-    /// As in [`RelayData::opener`].
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub opener: bool,
-}
-
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -1981,6 +1886,19 @@ mod tests {
                 digest: vec![0; 16],
             },
         }));
+        for message in [
+            StateMessage::MapHandOver { id: 3 },
+            StateMessage::MapHeld {
+                id: 3,
+                digest: vec![0; 16],
+            },
+            StateMessage::MapLeaving { id: 3 },
+        ] {
+            round_trip(Frame::State(StateFrame {
+                name: "visitors".into(),
+                message,
+            }));
+        }
         round_trip(Frame::State(StateFrame {
             name: "visitors".into(),
             message: StateMessage::WatchOpen {

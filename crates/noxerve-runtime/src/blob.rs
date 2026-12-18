@@ -245,6 +245,7 @@ impl Blob {
     /// stored here when this returns; the members of its replica set pull
     /// it in the background.
     pub async fn put_reader<R: AsyncRead + Unpin>(&self, mut reader: R) -> Result<BlobId, Failure> {
+        self.mesh.takes_writes()?;
         let _writing = self.rt.collecting.read().await;
         let chunk_size = self.rt.options.chunk_size;
         let mut hashes = Vec::new();
@@ -340,6 +341,7 @@ impl Blob {
 
     /// Pins blob `id` for this worker: on its replica set, and here.
     pub fn pin(&self, id: BlobId) -> Result<(), Failure> {
+        self.mesh.takes_writes()?;
         self.rt.pin_mine(&self.mesh, id, &self.rt.holder)
     }
 
@@ -353,17 +355,20 @@ impl Blob {
                 "that holder name is used by the runtime library",
             ));
         }
+        self.mesh.takes_writes()?;
         self.rt.pin_mine(&self.mesh, id, holder)
     }
 
     /// Unpins blob `id` for this worker, everywhere this worker pinned it.
     pub fn unpin(&self, id: BlobId) -> Result<(), Failure> {
+        self.mesh.takes_writes()?;
         self.rt.unpin_mine(&self.mesh, id, &self.rt.holder)
     }
 
     /// Unpins blob `id` for `holder`, everywhere this worker pinned it for
     /// that holder.
     pub fn unpin_as(&self, id: BlobId, holder: &[u8]) -> Result<(), Failure> {
+        self.mesh.takes_writes()?;
         self.rt.unpin_mine(&self.mesh, id, holder)
     }
 
@@ -455,6 +460,7 @@ struct Writing {
 impl Writing {
     /// Pins the blob for the write, here and on its replica set.
     fn start(mesh: &Arc<Mesh>, rt: &Arc<BlobRt>, manifest: Manifest) -> Result<Self, Failure> {
+        mesh.takes_writes()?;
         let mut write = Self {
             mesh: mesh.clone(),
             rt: rt.clone(),
@@ -740,7 +746,7 @@ impl BlobRt {
             pins: BTreeMap::new(),
         };
         if let Some(dir) = &pins {
-            for name in dir.list()? {
+            for name in dir.open()? {
                 let Ok(id) = name.parse::<BlobId>() else {
                     continue;
                 };
@@ -1376,20 +1382,14 @@ impl Items {
     /// The items stored under `root`.
     fn open(root: StoragePath) -> std::io::Result<Self> {
         let mut present = BTreeSet::new();
-        for dir in root.list()? {
+        for dir in root.open()? {
             if u8::from_str_radix(&dir, 16).is_err() {
                 continue;
             }
             let dir = root.join(dir);
-            for name in dir.list()? {
-                match name.parse::<BlobId>() {
-                    Ok(hash) => {
-                        present.insert(hash.0);
-                    }
-                    // A temporary file of a write that did not finish.
-                    Err(_) => {
-                        let _ = dir.join(name).remove();
-                    }
+            for name in dir.open()? {
+                if let Ok(hash) = name.parse::<BlobId>() {
+                    present.insert(hash.0);
                 }
             }
         }

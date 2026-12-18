@@ -438,7 +438,7 @@ impl Hold {
     pub async fn acquire(&self) -> Result<Token, HoldError> {
         {
             let mut st = self.rt.lock();
-            if st.stopped {
+            if st.stopped || self.mesh.leaving.begun() {
                 return Err(HoldError::Stopped);
             }
             st.contend = true;
@@ -462,7 +462,7 @@ impl Hold {
     pub async fn try_acquire(&self) -> Result<Token, HoldError> {
         let failures = {
             let mut st = self.rt.lock();
-            if st.stopped {
+            if st.stopped || self.mesh.leaving.begun() {
                 return Err(HoldError::Stopped);
             }
             if let Some(t) = HoldRt::holding(&st) {
@@ -1944,11 +1944,7 @@ fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
 /// hold is not trusted.
 fn load_evidence(dir: &StoragePath) -> std::io::Result<BTreeSet<VoterKey>> {
     let mut keys = BTreeSet::new();
-    for name in dir.list()? {
-        // A write that a crash cut off.
-        if name.contains('.') {
-            continue;
-        }
+    for name in dir.open()? {
         let Some(bytes) = dir.join(name).read()? else {
             continue;
         };

@@ -50,14 +50,32 @@ impl Mesh {
         before.or_else(|| self.state.has_seen(link.worker).then_some(0))
     }
 
+    /// The newest start known of the worker at the other end of `link`, if
+    /// it passed the one the link leads to.
+    pub(super) fn passed_by(&self, link: &Link) -> Option<Incarnation> {
+        self.starts.passing(link.worker, link.incarnation()?)
+    }
+
     /// Another worker knows the start `newest` of this worker, later than
     /// this one: what this one answers may count for nothing, so it ends,
     /// and so does its line. The next start goes on without its state
     /// ([`crate::incarnation`]).
+    ///
+    /// For its maps it is like a crash: from here on it takes no write, and
+    /// it hands none of their entries over. A leave under way ends.
     pub(super) fn superseded(self: &Arc<Self>, newest: Incarnation) {
-        if self.passed.swap(true, Ordering::Relaxed) {
-            return;
-        }
+        let marking = {
+            // A start that is over has closed its data directory, or does
+            // so once the mark is written.
+            let _links = self.links.lock().expect("links lock");
+            if self.is_over() || self.passed.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let marking = self.marking.clone().try_lock_owned();
+            marking.expect("a start is marked once")
+        };
+        self.state.freeze(self);
+        self.step_leave(machines::leave::Input::Passed);
         let (mesh, starts) = (self.clone(), self.starts.clone());
         self.driver.spawn(async move {
             // Before the program hears of it, which may start it again.
@@ -68,12 +86,18 @@ impl Mesh {
                      Start it with an empty data directory"
                 ));
             }
+            drop(marking);
             mesh.halt();
             mesh.end().await;
             mesh.events.emit(Event::Superseded {
                 incarnation: newest,
             });
         });
+    }
+
+    /// Whether a later start of this worker is known.
+    pub(crate) fn is_passed(&self) -> bool {
+        self.passed.load(Ordering::SeqCst)
     }
 
     /// Refuses the hello of a start older than `newest`, which this worker
@@ -93,7 +117,7 @@ impl Mesh {
 // The tests wait on the clock.
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use super::super::tests::{alone, link_from, link_of_client, until};
+    use super::super::tests::{alone, alone_with, link_from, link_of_client, until};
     use super::*;
 
     /// A start older than one this worker knows is refused at its hello,
@@ -160,5 +184,45 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
         assert_eq!(ended.unwrap(), 5 << 32);
         assert!(mesh.driver.stopped());
+    }
+
+    /// Two starts of one worker while a worker leaves: what the older one
+    /// says it holds counts for nothing, and one that knows it was passed
+    /// does not say that its worker leaves, which its later start may not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_that_was_passed_neither_takes_maps_nor_says_it_leaves() {
+        use crate::wire::{StateFrame, StateMessage};
+        use noxerve_pkg::StateKind;
+        let state = |message| {
+            let name = "notes".to_string();
+            wire::encode(&Frame::State(StateFrame { name, message })).unwrap()
+        };
+        let key = Arc::new(PeerKey::generate().unwrap());
+        let notes = BTreeMap::from([("notes".to_string(), StateKind::Map)]);
+        let (mesh, _jobs) = alone_with(key, notes);
+        mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
+        let peer = PeerKey::generate().unwrap().peer_id();
+        let (older, tx) = link_from(&mesh, peer, 8 << 32);
+        let leaving = |id| {
+            let sent = older.sent.lock().unwrap();
+            sent.iter().any(|f| {
+                matches!(f, Frame::State(s) if matches!(s.message, StateMessage::MapLeaving { id: i } if i == id))
+            })
+        };
+        mesh.leaving.begin();
+        tx.send(state(StateMessage::MapHandOver { id: 1 })).unwrap();
+        until("it is told so", || leaving(1)).await;
+        mesh.passed.store(true, Ordering::SeqCst);
+        tx.send(state(StateMessage::MapHandOver { id: 2 })).unwrap();
+
+        assert_eq!(mesh.hear(worker_id(&peer), 9 << 32), Ok(()));
+        let digest = Vec::new();
+        tx.send(state(StateMessage::MapHeld { id: 3, digest }))
+            .unwrap();
+        until("the link closes", || older.closed.load(Ordering::Relaxed)).await;
+        assert!(!leaving(2));
+        let refused = |f: &Frame| matches!(f, Frame::Refused(r) if r.incarnation == Some(9 << 32));
+        assert!(older.sent.lock().unwrap().iter().any(refused));
+        mesh.leave().await;
     }
 }

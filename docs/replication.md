@@ -94,6 +94,14 @@ The runtime library does not name premises yet: its register calls do not return
 
 **Optimal deltas.** A map is the join of its entries, and a single entry is the join of nothing smaller, so entries are the units a delta is made of. The optimal delta Δ(a, b) is the set of entries of `a` that `b` lacks or holds with a smaller tag: merged into `b` it gives `a ⊔ b`, and every delta that does so holds at least those entries. Merging a delta returns exactly the entries that changed the replica, so a delta delivered twice returns nothing the second time, and only real changes are passed on to [watches](#watching-state). Entries are independent, so a map delta can be merged into any state, before or after anything else.
 
+**When a write is done.** A `put` or `remove` is done once the worker that took it holds it, in memory. It waits for no other worker: the delta goes out after it, and anti-entropy repairs a lost one within a few seconds. So a worker that crashes may take its newest writes with it. A write that must outlive its worker from the moment it is told done belongs in a [`register`](#register-leaderless-quorum), which waits for a majority.
+
+**What a proper leave keeps.** A worker that leaves with `shutdown` or `drain` first stops taking writes, and then stays until one worker that stays has shown, by its digest, that it holds every entry the leaver holds ([protocol.md, section 9.5](protocol.md#95-replicated-state)). So every write told done survives a proper leave: the call returns `Handover::Complete`. It returns `Handover::Incomplete`, with an `Event::Fault`, if no worker could show it: the worker was alone, every other one left as well, or none could be reached after a count of attempts. Then the entries that only this worker held are gone. Two workers that leave at once do not count on each other, so a whole group that stops at once ends with at least one `Incomplete`: a `map` lives in memory, and nothing of it is left.
+
+A start that a later start of the same worker passed ([protocol.md, section 2.5](protocol.md#25-incarnation)) is for its maps like one that crashed: from the moment it learns of the later one it takes no write, and it hands nothing over, since no other worker takes its links any more. Its `shutdown` waits for nobody, also one that was under way, and returns `Incomplete` if its maps held entries.
+
+**Writes after a leave.** From the moment a worker starts to leave, every write through a handle that the program kept fails with the same `unavailable` failure, "the worker stopped": `put` and `remove` of a map, every register operation, reads included, since each asks a majority, `put`, `pin` and `unpin` of a blob, and every call, the keyed ones and those with `any` included, since a call may write. Asking for a hold fails with `HoldError::Stopped`. A hosted component's `lifecycle.stop` runs after the leave, so its writes fail the same way: what a component must store, it stores before. What still works on such a handle reads what the worker itself holds: `get` and the listing of a map, `has`, `ids` and `get` of a blob whose chunks are there, and `peers` and `view`, as they were.
+
 **Anti-entropy.** A replica's keys are split into 64 buckets by a hash of the key. A replica's **digest** holds one 128-bit value per bucket: the XOR of the BLAKE3 hashes of the bucket's entries (key, tag, value and premise), kept up to date on every change. Two replicas exchange digests and send each other the entries of the buckets that differ:
 
 ```mermaid
@@ -658,6 +666,8 @@ These are the messages the state machines exchange today. They are provisional: 
 | `Delta` | entries to merge | none |
 | `Digest` | the sender's digest | `Repair`, or none if the digests are equal |
 | `Repair` | the entries in differing buckets, and the answerer's digest | `Delta` with what the answerer lacks, or none |
+| `HandOver` | nothing: the sender leaves | `Held`, or `Leaving` from a worker that leaves too |
+| `Held` | the digest of the answerer's copy | `Delta` with what it lacks and `HandOver` again, or none |
 
 `map` watches, between a watcher and the replica that serves it ([protocol.md, section 9.5](protocol.md#95-replicated-state)):
 
