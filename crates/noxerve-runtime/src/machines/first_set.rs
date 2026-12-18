@@ -22,7 +22,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 
-use super::pins::{Input, Object, Output, PinnedSet, Pins};
+use noxerve_replication::sets::digest;
+
+use super::pins::{Digests, Input, Object, Output, PinnedSet, Pins, Place, leaves_out};
 
 /// How many workers take part, unless a group is there already.
 const N: WorkerId = 3;
@@ -65,11 +67,20 @@ enum Links {
 
 /// A member's answer to a question of a worker that catches up.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct Answer {
-    set: PinnedSet,
-    universe: Vec<WorkerId>,
-    view: Vec<WorkerId>,
-    complete: bool,
+enum Answer {
+    /// What it names after a place: which set it uses, unless it leaves
+    /// that out, and the digests of whom it knows.
+    Pins {
+        after: Option<Place>,
+        set: Option<PinnedSet>,
+        knows: Digests,
+        complete: bool,
+    },
+    /// Whom it knows.
+    Workers {
+        universe: Vec<WorkerId>,
+        view: Vec<WorkerId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -106,6 +117,11 @@ enum Step {
         by: WorkerId,
     },
     Ask {
+        from: WorkerId,
+        to: WorkerId,
+    },
+    /// It asks for the workers whose digests an answer gave.
+    AskWorkers {
         from: WorkerId,
         to: WorkerId,
     },
@@ -204,7 +220,7 @@ impl World {
             self.input(
                 id,
                 Input::CatchUp {
-                    objects: vec![object()],
+                    declares: true,
                     members: listed,
                     lost: false,
                 },
@@ -313,7 +329,10 @@ impl World {
                 let waits = n.pins.is_catching_up()
                     && !self.net.iter().any(|(a, b, _)| (*a, *b) == (who, id));
                 if waits && !other.down && n.pins.asks(who) {
-                    steps.push(Step::Ask { from: id, to: who });
+                    steps.push(match n.pins.wants(who).is_empty() {
+                        true => Step::Ask { from: id, to: who },
+                        false => Step::AskWorkers { from: id, to: who },
+                    });
                 }
             }
             if !n.complete && n.listed.iter().all(|&w| self.views(id, w)) && self.views(n.by, id) {
@@ -359,6 +378,9 @@ impl World {
                 if !rules.forget_asker {
                     w.input(to, Input::Asked(from));
                 }
+                let Some((after, all)) = w.up[&from].pins.question(to) else {
+                    return w;
+                };
                 let n = &w.up[&to];
                 // One that is not pinned names the set it learned of.
                 let learned = n.used.clone().or_else(|| n.named.clone());
@@ -366,37 +388,67 @@ impl World {
                     pinned: n.pinned.is_some(),
                     ..PinnedSet::first(n.pinned.clone().or(learned).unwrap_or_default())
                 };
+                let in_view = |v| v != from && n.pins.sees(v);
+                let out = !all && leaves_out(to, &set.set, &[], in_view);
+                let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);
                 let answer = match rules.name_nobody {
-                    true => Answer {
+                    true => Answer::Pins {
+                        after,
                         set,
-                        universe: vec![to],
-                        view: vec![to],
+                        knows: Pins::new(to, 1).digests(from, digest([])),
                         complete: true,
                     },
-                    false => Answer {
+                    false => Answer::Pins {
+                        after,
                         set,
-                        universe: n.pins.universe(),
-                        view: n.pins.view(),
+                        knows: n.pins.digests(from, digest([])),
                         complete: !n.pins.awaits_newcomer(from),
                     },
                 };
                 w.net.insert((to, from, answer));
             }
+            Step::AskWorkers { from, to } => {
+                let alone = Pins::new(to, 1);
+                let pins = match rules.name_nobody {
+                    true => &alone,
+                    false => &w.up[&to].pins,
+                };
+                let answer = Answer::Workers {
+                    universe: pins.universe(),
+                    view: pins.view_with(from).into_iter().collect(),
+                };
+                w.net.insert((to, from, answer));
+            }
             Step::Deliver(from, to, answer) => {
                 w.net.remove(&(from, to, answer.clone()));
-                w.input(
-                    to,
-                    Input::Listed {
+                let input = match answer {
+                    Answer::Pins {
+                        after,
+                        set,
+                        knows,
+                        complete,
+                    } => Input::Listed {
                         id: 1,
                         from,
-                        object: object(),
-                        pins: vec![(Vec::new(), answer.set)],
-                        universe: answer.universe,
-                        view: answer.view,
-                        complete: answer.complete,
+                        after,
+                        pins: set
+                            .map(|s| ((object(), Vec::new()), s))
+                            .into_iter()
+                            .collect(),
+                        more: false,
+                        knows,
+                        complete,
                         lost: false,
                     },
-                );
+                    Answer::Workers { universe, view } => Input::Workers {
+                        id: 1,
+                        from,
+                        universe: Some(universe),
+                        view: Some(view),
+                        losses: None,
+                    },
+                };
+                w.input(to, input);
             }
             Step::Enter { at, who } => {
                 let mut view = w.up[&at].pins.view();
@@ -468,7 +520,7 @@ impl World {
                     w.input(
                         id,
                         Input::CatchUp {
-                            objects: vec![object()],
+                            declares: true,
                             members,
                             lost: false,
                         },

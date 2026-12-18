@@ -47,8 +47,10 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+pub use pins::{KeyPin, Knows, ObjectPins, PinPlace, PinsMessage};
 pub use record::{RegisterRecord, RegisterSeal};
 
+mod pins;
 mod record;
 
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
@@ -103,6 +105,9 @@ pub enum Frame {
     State(StateFrame),
     /// A message of one declared hold.
     Hold(HoldFrame),
+    /// A worker that catches up asks which sets its objects are pinned to,
+    /// or the answer.
+    Pins(PinsMessage),
     /// A message of one declared `blob` object.
     Blob(BlobFrame),
     /// A local client's request about a hold the worker lends.
@@ -605,59 +610,6 @@ pub enum StateMessage {
         /// The reply.
         reply: EpochReply,
     },
-    /// `register`: from a worker that joins without state, or lost it,
-    /// "which keys of this object are pinned, and to which sets?"
-    RegisterKeys {
-        /// Matches the answer.
-        id: u64,
-        /// The asker's incarnation, if it lost the state it had before this
-        /// start.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lost: Option<u64>,
-    },
-    /// `register`: the answer to [`StateMessage::RegisterKeys`].
-    RegisterKeysAnswer {
-        /// The request's id.
-        id: u64,
-        /// Every key of the object the answerer holds a pin for, with the
-        /// set.
-        pins: Vec<KeyPin>,
-        /// The answerer's universe: every worker it has seen, sorted.
-        universe: Vec<WorkerId>,
-        /// The answerer's view, sorted: the asker asks these too.
-        view: Vec<WorkerId>,
-        /// Whether the answer is complete: false while the answerer lost
-        /// its state and has not caught up, and while another worker that
-        /// asked it has neither entered its view nor gone.
-        complete: bool,
-        /// Whether the answerer lost its state and has not caught up.
-        #[serde(default, skip_serializing_if = "is_false")]
-        lost: bool,
-        /// The workers it knows to have lost their state, each with the
-        /// incarnation it started again in, itself included: what they
-        /// answered before counts for nothing.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        losses: Vec<Recovered>,
-    },
-}
-
-/// A register key and the replica set it is pinned to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct KeyPin {
-    /// The key.
-    #[serde(with = "plain_bytes")]
-    pub key: Vec<u8>,
-    /// The set, sorted.
-    pub set: Vec<WorkerId>,
-    /// The set that one grew from, sorted; absent for a first set
-    /// (protocol.md, section 9.5).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub from: Vec<WorkerId>,
-    /// The set that a growth of the set seals, sorted; absent if this
-    /// replica sealed none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sealed: Vec<WorkerId>,
 }
 
 /// An epoch: its number, the worker that made it and that worker's
@@ -1102,42 +1054,6 @@ pub enum HoldMessage {
     /// To every member: two votes by one voter for one epoch and two
     /// holders, which prove that the voter lied.
     Proof(HoldProof),
-    /// From a worker that starts without state and catches up: "which
-    /// voter set do you use?"
-    PinQuery {
-        /// Matches the answer.
-        id: u64,
-        /// As in [`StateMessage::RegisterKeys`].
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lost: Option<u64>,
-    },
-    /// The answer to [`HoldMessage::PinQuery`].
-    PinAnswer {
-        /// The query's id.
-        id: u64,
-        /// The voter set the sender's voter is pinned to, or else the one
-        /// its candidate uses, if another worker named that one, sorted;
-        /// empty if it knows none.
-        voters: Vec<WorkerId>,
-        /// The set it grew from, sorted; empty for the hold's first set, or
-        /// if the sender does not know.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        grew_from: Vec<WorkerId>,
-        /// Whether the sender's voter is pinned to it.
-        pinned: bool,
-        /// As in [`StateMessage::RegisterKeysAnswer`].
-        universe: Vec<WorkerId>,
-        /// As in [`StateMessage::RegisterKeysAnswer`].
-        view: Vec<WorkerId>,
-        /// As in [`StateMessage::RegisterKeysAnswer`].
-        complete: bool,
-        /// As in [`StateMessage::RegisterKeysAnswer`].
-        #[serde(default, skip_serializing_if = "is_false")]
-        lost: bool,
-        /// As in [`StateMessage::RegisterKeysAnswer`].
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        losses: Vec<Recovered>,
-    },
     /// From a mover to a voter: a step of a move of the voter set.
     Move(HoldMoveRequest),
     /// From a voter to a mover: the answer to a step of a move.
@@ -2535,29 +2451,6 @@ mod tests {
                 recovered: vec![HoldRecovery {
                     worker: 4,
                     incarnation: 2,
-                }],
-            },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::PinQuery { id: 7, lost: None },
-        }));
-        round_trip(Frame::Hold(HoldFrame {
-            name: "leader".into(),
-            key: None,
-            message: HoldMessage::PinAnswer {
-                id: 7,
-                voters: vec![1, 2, 3],
-                grew_from: vec![1],
-                pinned: true,
-                universe: vec![1, 2, 3],
-                view: vec![1, 2],
-                complete: true,
-                lost: false,
-                losses: vec![Recovered {
-                    worker: 2,
-                    incarnation: 9,
                 }],
             },
         }));

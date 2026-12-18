@@ -865,11 +865,11 @@ impl Mesh {
     /// Takes in the universe and the catch-up mark that a run before
     /// stored, before the first step.
     pub(crate) fn restore_pins(&self, r: crate::replicas::Restored) {
-        let objects = self.state.objects(self);
+        let declares = self.state.declares_pinned(self);
         let mut core = self.core.lock().expect("core lock");
         if let Some(pins) = core.pins.as_mut() {
             pins.restore(r.universe, r.catching_up);
-            pins.restore_unheard(objects, r.unheard);
+            pins.restore_unheard(declares, r.unheard);
         }
     }
 
@@ -1474,9 +1474,11 @@ impl Mesh {
                 }
                 if let Some(hold) = self.holds.get(&name) {
                     hold.receive(self, link, message);
-                } else if let crate::wire::HoldMessage::PinQuery { id, lost } = message {
-                    let object = crate::machines::pins::Object::Hold(name);
-                    Replicas::list_undeclared(self, link, object, id, lost);
+                }
+            }
+            Frame::Pins(message) => {
+                if link.is_member() {
+                    Replicas::receive_pins(self, link, message);
                 }
             }
             Frame::Blob(BlobFrame { name, message }) => {
