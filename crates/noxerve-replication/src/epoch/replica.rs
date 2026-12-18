@@ -1,0 +1,183 @@
+//! One replica of an epoch counter: what it stores before it answers, and
+//! how it answers.
+
+use noxerve_placement::WorkerId;
+
+use super::{Epoch, EpochAnswer, EpochReply, EpochRequest};
+use crate::Incarnation;
+
+/// What a replica must keep on stable storage, and store before a reply
+/// that follows from a change to it leaves.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EpochDurable {
+    /// The epoch accepted last.
+    pub epoch: Epoch,
+    /// The ballot `epoch` was accepted under: the largest one accepted.
+    pub accepted: Epoch,
+    /// Whether `epoch` was taken from other replicas in a recovery rather
+    /// than accepted by this one. A replica that lost its state may have
+    /// promised a ballot above `accepted` before, and answered that it had
+    /// accepted nothing: an adopted epoch shows the operations a value that
+    /// some replica accepted, but does not count as this replica's
+    /// acceptance when an operation asks whether a write quorum holds it.
+    pub adopted: bool,
+    /// The largest ballot promised; never below `accepted`.
+    pub promised: Epoch,
+    /// The recoveries recorded, sorted by worker: the latest incarnation
+    /// each replica recovered in.
+    pub recovered: Vec<(WorkerId, Incarnation)>,
+}
+
+impl EpochDurable {
+    /// Records that `worker` recovered in `incarnation`, keeping the latest.
+    fn record(&mut self, worker: WorkerId, incarnation: Incarnation) {
+        match self.recovered.binary_search_by_key(&worker, |&(w, _)| w) {
+            Ok(i) => self.recovered[i].1 = self.recovered[i].1.max(incarnation),
+            Err(i) => self.recovered.insert(i, (worker, incarnation)),
+        }
+    }
+
+    /// Takes the epoch accepted under the larger ballot, the larger
+    /// promise, and every recovery recorded.
+    pub fn join(&mut self, other: &EpochDurable) {
+        if other.accepted > self.accepted {
+            self.accepted = other.accepted;
+            self.epoch = other.epoch;
+            self.adopted = other.adopted;
+        }
+        self.promised = self.promised.max(other.promised);
+        for &(w, i) in &other.recovered {
+            self.record(w, i);
+        }
+    }
+}
+
+/// One replica of an epoch counter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EpochReplica {
+    incarnation: Incarnation,
+    durable: EpochDurable,
+    recovering: bool,
+}
+
+impl EpochReplica {
+    /// A replica that has never answered, on a worker at `incarnation`: it
+    /// starts at the zero epoch.
+    pub fn new(incarnation: Incarnation) -> Self {
+        Self {
+            incarnation,
+            ..Self::default()
+        }
+    }
+
+    /// A replica restarted, at `incarnation`, with the state it stored.
+    pub fn from_durable(durable: EpochDurable, incarnation: Incarnation) -> Self {
+        Self {
+            incarnation,
+            durable,
+            recovering: false,
+        }
+    }
+
+    /// A replica that lost its state, restarted at `incarnation`: it
+    /// answers every request with [`EpochAnswer::Recovering`] until
+    /// [`recover`](Self::recover).
+    pub fn recovering(incarnation: Incarnation) -> Self {
+        Self {
+            incarnation,
+            durable: EpochDurable::default(),
+            recovering: true,
+        }
+    }
+
+    /// The state to store.
+    pub fn durable(&self) -> &EpochDurable {
+        &self.durable
+    }
+
+    /// The epoch accepted last.
+    pub fn epoch(&self) -> Epoch {
+        self.durable.epoch
+    }
+
+    /// The ballot the epoch was accepted under, the largest one accepted:
+    /// it never goes back.
+    pub fn accepted(&self) -> Epoch {
+        self.durable.accepted
+    }
+
+    /// Whether the replica still waits to recover.
+    pub fn is_recovering(&self) -> bool {
+        self.recovering
+    }
+
+    /// Ends recovery with what a [`Recovery`](super::Recovery) read from the other replicas,
+    /// and answers again. Store the state before answering.
+    pub fn recover(&mut self, found: &EpochDurable) {
+        self.durable.join(found);
+        // Whatever it holds now, this replica did not accept it.
+        self.durable.adopted = self.durable.accepted != Epoch::ZERO;
+        self.recovering = false;
+    }
+
+    /// Handles a request from worker `from` and returns the reply. If
+    /// [`durable`](Self::durable) changed, store it before sending the
+    /// reply.
+    pub fn handle(&mut self, from: WorkerId, request: EpochRequest) -> EpochReply {
+        let id = request.id();
+        let answer = self.answer(from, request);
+        EpochReply {
+            id,
+            incarnation: self.incarnation,
+            recovered: self.durable.recovered.clone(),
+            answer,
+        }
+    }
+
+    fn answer(&mut self, from: WorkerId, request: EpochRequest) -> EpochAnswer {
+        if self.recovering {
+            return EpochAnswer::Recovering;
+        }
+        let d = &mut self.durable;
+        match request {
+            EpochRequest::Query { .. } => EpochAnswer::Query {
+                epoch: d.epoch,
+                accepted: d.accepted,
+                adopted: d.adopted,
+                promised: d.promised,
+            },
+            EpochRequest::Recover { id } => {
+                d.record(from, id.incarnation);
+                EpochAnswer::Query {
+                    epoch: d.epoch,
+                    accepted: d.accepted,
+                    adopted: d.adopted,
+                    promised: d.promised,
+                }
+            }
+            EpochRequest::Prepare { ballot, .. } => {
+                if ballot > d.promised {
+                    d.promised = ballot;
+                    EpochAnswer::Promise {
+                        epoch: d.epoch,
+                        accepted: d.accepted,
+                        adopted: d.adopted,
+                    }
+                } else {
+                    EpochAnswer::Rejected { above: d.promised }
+                }
+            }
+            EpochRequest::Store { ballot, .. } if ballot < d.promised => {
+                EpochAnswer::Rejected { above: d.promised }
+            }
+            // Accepting under a ballot promises it too.
+            EpochRequest::Store { epoch, ballot, .. } => {
+                d.promised = ballot;
+                d.accepted = ballot;
+                d.epoch = epoch;
+                d.adopted = false;
+                EpochAnswer::Stored
+            }
+        }
+    }
+}
