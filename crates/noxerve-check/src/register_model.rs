@@ -72,17 +72,19 @@
 //!   ([`check`](crate::linearizable::check)); an operation that ends in
 //!   [`Outcome::Conflict`] may or may not have taken effect, and never
 //!   returns;
-//! - always: no replica's promise goes down, other than by losing its
+//! - always: no replica's promise or tag goes down, other than by losing its
 //!   state or being installed in another set;
 //! - always: the growths of a set decide one move: one new set, with one
-//!   value; and a growth installs only that;
+//!   value; and only a decided growth installs, and moves a replica;
 //! - always: a replica keeps no freeze and no seal of a set it left: those
 //!   it holds move the set it is pinned to;
 //! - always: a replica that lost its state answers only `Recovering` until
 //!   it recovered;
 //! - always: once a growth is **decided** (a write quorum of the old set
-//!   sealed under one ballot), a growth raises its ballot at most once
-//!   more, on answers it had before;
+//!   sealed under one ballot) on a set of two, a growth raises its ballot
+//!   at most once more, on answers it had before. On a larger set it may
+//!   hear a quorum with one sealed replica in it, which does not show the
+//!   decision, and then has to bid to complete it;
 //! - always: when a client is killed at any step of a growth it runs
 //!   ([`RegisterModel::kills`]), the others end what they run, with nothing
 //!   but the answers of the replicas and their own loops' ticks;
@@ -320,7 +322,7 @@ pub struct World {
     decided: Option<Move>,
     /// Two moves were decided.
     torn: bool,
-    /// A growth installed what was not decided.
+    /// A growth installed what was not decided, or a replica moved to it.
     early: bool,
     /// A growth's owner was killed, and whether the others then never end.
     killed: bool,
@@ -353,7 +355,7 @@ impl World {
 
     /// Notes the ballots that client `c`'s growth freezes `set` with.
     fn freezes(&mut self, c: usize, set: &[WorkerId], out: &Outgoing<Value>) {
-        let decided = self.decided.as_ref().is_some_and(|(to, _)| to != set);
+        let decided = set.len() == 2 && self.decided.as_ref().is_some_and(|(to, _)| to != set);
         let Some(run) = &mut self.clients[c].running else {
             return;
         };
@@ -694,6 +696,13 @@ impl RegisterModel {
                 w.sealed(e.to, ballot, (to, tag), set.len());
             }
         }
+        // Judged after the seal, which a planted bug may have taken for an
+        // install.
+        let now = w.replicas[r].replica.durable();
+        let moved_here = now.set != held.set && !held.set.is_empty();
+        let undecided = moved_here && w.decided.as_ref().is_none_or(|(to, _)| *to != now.set);
+        w.regressed |= !moved_here && now.tag < held.tag;
+        w.early |= undecided;
         let node = &mut w.replicas[r];
         if self.mutant == RegisterMutant::ForeignFreeze
             && recovery
@@ -1206,7 +1215,7 @@ impl Model for RegisterModel {
             Property::always("the history is linearizable", |_, w: &World| {
                 !w.unlinearizable
             }),
-            Property::always("no replica's promise goes down", |_, w: &World| {
+            Property::always("no replica's promise or tag goes down", |_, w: &World| {
                 !w.regressed
             }),
             Property::always(
@@ -1214,7 +1223,7 @@ impl Model for RegisterModel {
                 |_, w: &World| !w.answered_while_recovering,
             ),
             Property::always("a set moves once, with one value", |_, w: &World| !w.torn),
-            Property::always("a growth installs only what was decided", |_, w: &World| {
+            Property::always("only a decided growth moves a replica", |_, w: &World| {
                 !w.early
             }),
             Property::always(

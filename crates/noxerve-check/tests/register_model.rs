@@ -61,12 +61,12 @@ fn trace(m: &RegisterModel, path: Path<World, Action>) -> String {
 
 const SAFETY: [&str; 8] = [
     "the history is linearizable",
-    "no replica's promise goes down",
+    "no replica's promise or tag goes down",
     "a replica without its state answers nothing",
     "a decided growth is not outbid",
     "no growth waits for a dead one for ever",
     "a set moves once, with one value",
-    "a growth installs only what was decided",
+    "only a decided growth moves a replica",
     "a replica keeps nothing of a set it left",
 ];
 
@@ -479,14 +479,17 @@ fn walks_find(property: &'static str, m: RegisterModel, seed: u64) {
     );
 }
 
-/// A replica that takes a seal for an install loses a completed write:
-/// one that moves before the growth is decided, and one that was installed
-/// and takes a late seal over what it holds.
+/// A replica that takes a seal for an install: one that moves before the
+/// growth is decided, and one that was installed and takes a late seal over
+/// what it holds. Either loses a completed write some steps later.
 #[test]
 fn a_seal_moves_no_replica() {
-    for mutant in [RegisterMutant::SealMoves, RegisterMutant::LateSeal] {
+    for (mutant, property) in [
+        (RegisterMutant::SealMoves, SAFETY[6]),
+        (RegisterMutant::LateSeal, SAFETY[1]),
+    ] {
         walks_find(
-            SAFETY[0],
+            property,
             RegisterModel {
                 mutant,
                 ..three_to_five(1, 0)
