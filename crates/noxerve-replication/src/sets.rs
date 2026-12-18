@@ -90,6 +90,36 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
+/// A digest of the set of these workers, given in ascending order: two sets
+/// with one digest are the same.
+pub fn digest(workers: impl IntoIterator<Item = WorkerId>) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_derive_key("noxerve 2026 worker set");
+    for w in workers {
+        h.update(&w.to_be_bytes());
+    }
+    short(&h)
+}
+
+/// A digest of the names of the register objects and the holds that a
+/// worker declares, each in ascending order.
+pub fn digest_names(registers: &[String], holds: &[String]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_derive_key("noxerve 2026 pinned objects");
+    for names in [registers, holds] {
+        h.update(&(names.len() as u64).to_be_bytes());
+        for name in names {
+            h.update(&(name.len() as u64).to_be_bytes());
+            h.update(name.as_bytes());
+        }
+    }
+    short(&h)
+}
+
+fn short(h: &blake3::Hasher) -> [u8; 16] {
+    let mut out = [0; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
+}
+
 /// Whether the object was kept on `a` before it was kept on `b`: the one
 /// order of an object's sets. Both are sorted. A growth only adds workers,
 /// so it is inclusion.

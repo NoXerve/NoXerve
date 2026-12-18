@@ -25,7 +25,9 @@ use noxerve_replication::effect::{self, Claim, Knowledge, Root};
 use super::blobs::Blobs;
 use super::calls::{self, How};
 use super::effects::{self, Attempt, EffectsInput};
-use super::pins::{self, Object, Pins};
+use noxerve_replication::sets::digest;
+
+use super::pins::{self, Object, Pins, Place};
 use super::view::{self, ViewMachine};
 use super::{Core, Input, Output, links};
 use crate::pedigree::Known;
@@ -83,16 +85,34 @@ enum Event {
         from: WorkerId,
         to: WorkerId,
         id: u64,
+        after: Option<Place>,
+        all: bool,
     },
-    /// Worker `from` answers listing `id` of `to` with the set it uses.
+    /// Worker `from` answers listing `id` of `to` with the set it uses,
+    /// unless it named that before or leaves it out, and the digests of
+    /// whom it knows.
     PinAnswer {
         from: WorkerId,
         to: WorkerId,
         id: u64,
-        set: pins::PinnedSet,
+        after: Option<Place>,
+        set: Option<pins::PinnedSet>,
+        knows: pins::Digests,
+        complete: bool,
+    },
+    /// Worker `from` asks `to` whom it knows, for listing `id`.
+    WorkersQuery {
+        from: WorkerId,
+        to: WorkerId,
+        id: u64,
+    },
+    /// Worker `from` names whom it knows, for listing `id` of `to`.
+    Workers {
+        from: WorkerId,
+        to: WorkerId,
+        id: u64,
         universe: Vec<WorkerId>,
         view: Vec<WorkerId>,
-        complete: bool,
     },
     /// Worker `id` starts: it joins through a worker that is up, or starts
     /// the group if it is worker 1.
@@ -228,6 +248,8 @@ struct Worker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plant {
     None,
+    /// A worker leaves a set out that it is not in, whoever is in its view.
+    LeaveOut,
     /// Workers go down while others catch up, and others join meanwhile.
     BreakRule,
     /// Joiners do not catch up.
@@ -450,7 +472,7 @@ impl Bus {
             self.input(
                 id,
                 Input::Pins(pins::Input::CatchUp {
-                    objects: vec![Object::Hold(HOLD.into())],
+                    declares: true,
                     members: members.unwrap_or_default(),
                     lost: false,
                 }),
@@ -598,7 +620,10 @@ impl Bus {
                 self.workers.get_mut(&id).expect("a worker").stored = universe;
             }
             pins::Output::Ask {
-                id: listing, to, ..
+                id: listing,
+                to,
+                after,
+                all,
             } => {
                 if self.lost() {
                     return;
@@ -610,8 +635,23 @@ impl Bus {
                         from: id,
                         to,
                         id: listing,
+                        after,
+                        all,
                     },
                 );
+            }
+            pins::Output::AskWorkers {
+                id: listing, to, ..
+            } => {
+                if !self.lost() {
+                    let delay = 1 + self.rng.below(30);
+                    let asks = Event::WorkersQuery {
+                        from: id,
+                        to,
+                        id: listing,
+                    };
+                    self.at(delay, asks);
+                }
             }
             // The voter takes the set named, then the worker has caught up.
             pins::Output::Learned(_) => {
@@ -1151,7 +1191,13 @@ impl Bus {
                     );
                 }
             }
-            Event::PinQuery { from, to, id } => {
+            Event::PinQuery {
+                from,
+                to,
+                id,
+                after,
+                all,
+            } => {
                 if !self.workers[&to].up {
                     return;
                 }
@@ -1166,10 +1212,13 @@ impl Bus {
                     pinned: w.chosen.is_some(),
                     ..pins::PinnedSet::first(w.chosen.clone().or(learned).unwrap_or_default())
                 };
-                let p = w.pins();
-                let (universe, view, complete) = match self.plant {
-                    Plant::NameNobody => (vec![to], vec![to], true),
-                    _ => (p.universe(), p.view(), !p.awaits_newcomer(from)),
+                let (p, none) = (w.pins(), digest([]));
+                let in_view = |v| self.plant == Plant::LeaveOut || (v != from && p.sees(v));
+                let out = !all && pins::leaves_out(to, &set.set, &[], in_view);
+                let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);
+                let (knows, complete) = match self.plant {
+                    Plant::NameNobody => (Pins::new(to, 1).digests(from, none), true),
+                    _ => (p.digests(from, none), !p.awaits_newcomer(from)),
                 };
                 if self.lost() {
                     return;
@@ -1181,32 +1230,70 @@ impl Bus {
                         from: to,
                         to: from,
                         id,
+                        after,
                         set,
-                        universe,
-                        view,
+                        knows,
                         complete,
                     },
                 );
+            }
+            Event::WorkersQuery { from, to, id } => {
+                if !self.workers[&to].up || self.lost() {
+                    return;
+                }
+                let alone = Pins::new(to, 1);
+                let p = match self.plant {
+                    Plant::NameNobody => &alone,
+                    _ => self.workers[&to].pins(),
+                };
+                let names = Event::Workers {
+                    from: to,
+                    to: from,
+                    id,
+                    universe: p.universe(),
+                    view: p.view_with(from).into_iter().collect(),
+                };
+                let delay = 1 + self.rng.below(30);
+                self.at(delay, names);
+            }
+            Event::Workers {
+                from,
+                to,
+                id,
+                universe,
+                view,
+            } => {
+                if self.workers[&to].up {
+                    let names = pins::Input::Workers {
+                        id,
+                        from,
+                        universe: Some(universe),
+                        view: Some(view),
+                        losses: None,
+                    };
+                    self.input(to, Input::Pins(names));
+                }
             }
             Event::PinAnswer {
                 from,
                 to,
                 id,
+                after,
                 set,
-                universe,
-                view,
+                knows,
                 complete,
             } => {
                 if self.workers[&to].up {
+                    let at = (Object::Hold(HOLD.into()), Vec::new());
                     self.input(
                         to,
                         Input::Pins(pins::Input::Listed {
                             id,
                             from,
-                            object: Object::Hold(HOLD.into()),
-                            pins: vec![(Vec::new(), set)],
-                            universe,
-                            view,
+                            after,
+                            pins: set.map(|s| (at, s)).into_iter().collect(),
+                            more: false,
+                            knows,
                             complete,
                             lost: false,
                         }),
@@ -1544,6 +1631,14 @@ fn a_group_that_breaks_the_rule_for_crashes_pins_two_sets() {
 #[test]
 fn joiners_that_skip_the_catch_up_place_sets_of_their_own() {
     assert!(!grown(0..40, 3, false, Plant::SkipCatchUp).is_empty());
+}
+
+/// One that leaves a set out though its answer does not say who else names
+/// it keeps it from a joiner.
+#[test]
+fn a_worker_that_leaves_out_what_nobody_else_names_splits_a_set() {
+    let wrong = [false, true].map(|crashes| grown(0..60, 5, crashes, Plant::LeaveOut));
+    assert!(wrong.iter().any(|w| !w.is_empty()), "{wrong:?}");
 }
 
 /// A worker that answers without adding the asker to its universe later

@@ -1,0 +1,581 @@
+//! The exchange of a catch-up: the question of a worker that started
+//! without state, about all its objects at once, and the answers
+//! ([`crate::machines::pins`] says what they are for).
+//!
+//! An answer holds [`PART`] bytes of pins at most, about, so that a worker
+//! with any number of keys can answer. A question names the objects by a
+//! digest, and an answer the workers: the names themselves go out only when
+//! they are asked for.
+//!
+//! Workers that run other versions of the package may declare other
+//! objects. One that does asks for the names. One that does not declare an object serves no request for it,
+//! and still answers for it, with the pins that an earlier start, which
+//! declared the object, left in its data directory. It stays silent if it
+//! cannot read them: an answer that leaves a pin out would be wrong.
+
+use std::ops::Bound;
+
+use noxerve_replication::sets::{digest, digest_names};
+
+use super::*;
+use crate::hold::desk::Stored;
+use crate::machines::pins::{Digest, Digests, PinnedSet, Place, leaves_out};
+use crate::wire::{KeyPin, Knows, ObjectPins, PinPlace};
+
+/// How many bytes of pins an answer holds, about: a quarter of what a frame
+/// does.
+const PART: usize = 256 * 1024;
+
+/// A part of a list of pins.
+#[derive(Debug, Default)]
+struct Part {
+    pins: Vec<ObjectPins>,
+    /// About what they take in a frame.
+    bytes: usize,
+    /// There are more, which this part has no room for.
+    more: bool,
+    /// The worker that answers.
+    me: WorkerId,
+    /// The workers that name their pins to the asker as well.
+    named_by: BTreeSet<WorkerId>,
+}
+
+impl Part {
+    /// Makes room for a pin of about `bytes`, or notes that there is one
+    /// more. A pin that is larger than a part has a part of its own.
+    fn takes(&mut self, bytes: usize) -> bool {
+        self.more |= self.bytes > 0 && self.bytes + bytes > PART;
+        if !self.more {
+            self.bytes += bytes;
+        }
+        !self.more
+    }
+
+    /// Whether enough others name the pin to `set`, which seals `sealed`.
+    fn leaves_out(&self, set: &[WorkerId], sealed: &[WorkerId]) -> bool {
+        leaves_out(self.me, set, sealed, |w| self.named_by.contains(&w))
+    }
+
+    /// Adds the pin of a key of the register `name`, unless others name it.
+    /// Returns whether it had room.
+    fn add_key(&mut self, name: &str, pin: KeyPin) -> bool {
+        if self.leaves_out(&pin.set, &pin.sealed) {
+            return true;
+        }
+        let workers = pin.set.len() + pin.from.len() + pin.sealed.len();
+        if !self.takes(32 + pin.key.len() + 9 * workers) {
+            return false;
+        }
+        match self.pins.last_mut() {
+            Some(ObjectPins::Register { name: last, keys }) if last == name => keys.push(pin),
+            _ => self.pins.push(ObjectPins::Register {
+                name: name.to_string(),
+                keys: vec![pin],
+            }),
+        }
+        true
+    }
+
+    /// The answer with these pins, of a worker that `lost` its state or
+    /// `waits` for a newcomer.
+    fn answer(
+        self,
+        id: u64,
+        after: Option<PinPlace>,
+        knows: Digests,
+        lost: bool,
+        waits: bool,
+    ) -> PinsMessage {
+        PinsMessage::Answer {
+            id,
+            after,
+            pins: self.pins,
+            more: self.more,
+            knows: Knows {
+                universe: knows.universe.to_vec(),
+                view: knows.view.to_vec(),
+                losses: knows.losses.to_vec(),
+            },
+            complete: !self.more && !lost && !waits,
+            lost,
+        }
+    }
+
+    /// Adds the voter set of the hold `name`, unless others name it.
+    /// Returns whether it had room.
+    fn add_hold(&mut self, name: &str, set: PinnedSet) -> bool {
+        let workers = set.set.len() + set.from.len();
+        if set.set.is_empty() || self.leaves_out(&set.set, &[]) {
+            return true;
+        }
+        if !self.takes(48 + name.len() + 9 * workers) {
+            return false;
+        }
+        self.pins.push(ObjectPins::Hold {
+            name: name.to_string(),
+            voters: set.set,
+            from: set.from,
+            pinned: set.pinned,
+        });
+        true
+    }
+}
+
+/// The objects of a worker that are pinned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Objects {
+    /// Register objects, sorted.
+    registers: Vec<String>,
+    /// Holds, sorted.
+    holds: Vec<String>,
+}
+
+impl Objects {
+    fn digest(&self) -> Digest {
+        digest_names(&self.registers, &self.holds)
+    }
+
+    /// The question about them; `named` gives their names too.
+    fn query(
+        &self,
+        id: u64,
+        named: bool,
+        after: Option<Place>,
+        all: bool,
+        lost: Option<Incarnation>,
+    ) -> PinsMessage {
+        let names = |of: &Vec<String>| if named { of.clone() } else { Vec::new() };
+        PinsMessage::Query {
+            id,
+            objects: self.digest().to_vec(),
+            registers: names(&self.registers),
+            holds: names(&self.holds),
+            after: after.map(pin_place),
+            all,
+            lost,
+        }
+    }
+}
+
+/// The question whom a worker knows.
+pub(super) fn workers_query(id: u64, lists: &BTreeSet<List>) -> PinsMessage {
+    PinsMessage::WorkersQuery {
+        id,
+        universe: lists.contains(&List::Universe),
+        view: lists.contains(&List::View),
+        losses: lists.contains(&List::Losses),
+    }
+}
+
+/// What a worker that catches up asks.
+struct Question {
+    id: u64,
+    objects: Objects,
+    after: Option<PinPlace>,
+    all: bool,
+    lost: Option<Incarnation>,
+}
+
+fn place(p: PinPlace) -> Place {
+    match p {
+        PinPlace::Register { name, key } => (Object::Register(name), key),
+        PinPlace::Hold { name } => (Object::Hold(name), Vec::new()),
+    }
+}
+
+fn pin_place((object, key): Place) -> PinPlace {
+    match object {
+        Object::Register(name) => PinPlace::Register { name, key },
+        Object::Hold(name) => PinPlace::Hold { name },
+    }
+}
+
+/// The pins of an answer by place, if they are in order after `after`, and
+/// each set is one.
+fn pins_of(pins: Vec<ObjectPins>, after: Option<&Place>) -> Option<Vec<(Place, PinnedSet)>> {
+    let mut all: Vec<(Place, PinnedSet)> = Vec::new();
+    for of in pins {
+        match of {
+            ObjectPins::Register { name, keys } => all.extend(keys.into_iter().map(|p| {
+                let set = PinnedSet {
+                    from: p.from,
+                    sealed: p.sealed,
+                    ..PinnedSet::first(p.set)
+                };
+                ((Object::Register(name.clone()), p.key), set)
+            })),
+            ObjectPins::Hold {
+                name,
+                voters,
+                from,
+                pinned,
+            } => {
+                let set = PinnedSet {
+                    from,
+                    pinned,
+                    ..PinnedSet::first(voters)
+                };
+                all.push(((Object::Hold(name), Vec::new()), set));
+            }
+        }
+    }
+    let placed = |(_, p): &(Place, PinnedSet)| {
+        !p.set.is_empty()
+            && ascending(&p.set)
+            && ascending(&p.sealed)
+            && ascending(&p.from)
+            && (p.from.is_empty() || precedes(&p.from, &p.set))
+    };
+    let in_order =
+        all.windows(2).all(|p| p[0].0 < p[1].0) && all.first().is_none_or(|(p, _)| Some(p) > after);
+    (in_order && all.iter().all(placed)).then_some(all)
+}
+
+/// The digest of losses of state, sorted by worker.
+fn digest_of(losses: &[Recovered]) -> Digest {
+    digest(losses.iter().flat_map(|r| [r.worker, r.incarnation]))
+}
+
+fn digests(k: Knows) -> Option<Digests> {
+    Some(Digests {
+        universe: k.universe.try_into().ok()?,
+        view: k.view.try_into().ok()?,
+        losses: k.losses.try_into().ok()?,
+    })
+}
+
+impl Replicas {
+    /// The register objects and the holds this worker declares.
+    fn pinned_objects(&self, mesh: &Mesh) -> Objects {
+        let registers = self
+            .kinds
+            .iter()
+            .filter(|(_, k)| **k == StateKind::Register);
+        Objects {
+            registers: registers.map(|(n, _)| n.clone()).collect(),
+            holds: mesh.holds.keys().cloned().collect(),
+        }
+    }
+
+    /// Whether this worker declares an object that is pinned.
+    pub(crate) fn declares_pinned(&self, mesh: &Mesh) -> bool {
+        let of = self.pinned_objects(mesh);
+        !of.registers.is_empty() || !of.holds.is_empty()
+    }
+
+    /// The question of this worker's catch-up `id`.
+    pub(super) fn pins_query(
+        &self,
+        mesh: &Mesh,
+        id: u64,
+        after: Option<Place>,
+        all: bool,
+    ) -> PinsMessage {
+        let of = self.pinned_objects(mesh);
+        of.query(id, false, after, all, self.lost_since())
+    }
+
+    /// Takes a message of a catch-up from `link`'s worker.
+    pub(crate) fn receive_pins(mesh: &Arc<Mesh>, link: &Arc<Link>, message: PinsMessage) {
+        let from = link.worker;
+        match message {
+            PinsMessage::Query {
+                id,
+                objects,
+                registers,
+                holds,
+                after,
+                all,
+                lost,
+            } => {
+                let named = Objects { registers, holds };
+                let mine = mesh.state.pinned_objects(mesh);
+                let of = [mine, named].into_iter().find(|o| objects == o.digest());
+                let Some(objects) = of else {
+                    let _ = link.post(&Frame::Pins(PinsMessage::ObjectsQuery { id }));
+                    return;
+                };
+                let question = Question {
+                    id,
+                    objects,
+                    after,
+                    all,
+                    lost,
+                };
+                Self::answer_query(mesh, link, question);
+            }
+            PinsMessage::ObjectsQuery { id } => {
+                let this = &mesh.state;
+                if let Some((after, all)) = mesh.pins(|p| p.open_question(id, from)) {
+                    let of = this.pinned_objects(mesh);
+                    let names = of.query(id, true, after, all, this.lost_since());
+                    let _ = link.post(&Frame::Pins(names));
+                }
+            }
+            PinsMessage::Answer {
+                id,
+                after,
+                pins,
+                more,
+                knows,
+                complete,
+                lost,
+            } => {
+                let after = after.map(place);
+                if let Some(pins) = pins_of(pins, after.as_ref())
+                    && let Some(knows) = digests(knows)
+                {
+                    mesh.step_pins(pins::Input::Listed {
+                        id,
+                        from,
+                        after,
+                        pins,
+                        more,
+                        knows,
+                        complete,
+                        lost,
+                    });
+                }
+            }
+            PinsMessage::WorkersQuery {
+                id,
+                universe,
+                view,
+                losses,
+            } => {
+                let seen = mesh.pins(|p| PinsMessage::Workers {
+                    id,
+                    universe: universe.then(|| p.universe()),
+                    view: view.then(|| p.view_with(from).into_iter().collect()),
+                    losses: losses.then(|| mesh.state.losses()),
+                });
+                let _ = link.post(&Frame::Pins(seen));
+            }
+            PinsMessage::Workers {
+                id,
+                universe,
+                view,
+                losses,
+            } => {
+                let sorted = |l: &Option<Vec<WorkerId>>| l.as_ref().is_none_or(|l| ascending(l));
+                if !sorted(&universe) || !sorted(&view) {
+                    return;
+                }
+                // The losses are recorded before a pin of the answer
+                // counts: a replica made from it names them.
+                let mesh = mesh.clone();
+                mesh.driver.clone().spawn(async move {
+                    let of = losses.as_deref().unwrap_or_default();
+                    if mesh.state.record_losses(&mesh, of).await {
+                        mesh.step_pins(pins::Input::Workers {
+                            id,
+                            from,
+                            universe,
+                            view,
+                            losses: losses.as_deref().map(digest_of),
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    fn answer_query(mesh: &Arc<Mesh>, link: &Arc<Link>, question: Question) {
+        // From now on, the first set this worker accepts for an object is
+        // placed with the asker in its universe: one first used later is
+        // one the asker learns of as any other worker does.
+        mesh.step_pins(pins::Input::Asked(link.worker));
+        let (mesh, link) = (mesh.clone(), link.clone());
+        mesh.driver.clone().spawn(async move {
+            let this = &mesh.state;
+            // A replica made and a vote cast from now on know that the
+            // asker lost its state; what was made before is listed.
+            let of = question.lost.map(|incarnation| Recovered {
+                worker: link.worker,
+                incarnation,
+            });
+            if !this.record_losses(&mesh, of.as_slice()).await {
+                return;
+            }
+            // A worker that lost its state may have held pins it cannot
+            // list. One that joined without state held none.
+            let lost = this.is_amnesic();
+            let asker = link.worker;
+            let view = || mesh.pins(|p| p.view_with(asker));
+            let mut picked = view();
+            let (part, knows, waits) = loop {
+                let part = match lost {
+                    true => Ok(Part::default()),
+                    false => this.part(&mesh, &question, (asker, &picked)).await,
+                };
+                let part = match part {
+                    Ok(part) => part,
+                    Err(e) => return mesh.fault(format!("cannot read the pins: {e}")),
+                };
+                let losses = digest_of(&this.losses());
+                let (knows, waits, now) = mesh.pins(|p| {
+                    let waits = p.awaits_newcomer(asker);
+                    (p.digests(asker, losses), waits, p.view_with(asker))
+                });
+                // A worker that entered the view meanwhile is told of, and
+                // none that left it is relied on.
+                if now == picked {
+                    break (part, knows, waits);
+                }
+                picked = now;
+            };
+            let answer = part.answer(question.id, question.after, knows, lost, waits);
+            let _ = link.post(&Frame::Pins(answer));
+        });
+    }
+
+    /// The pins that `question` asks for, as many as a part holds.
+    async fn part(
+        &self,
+        mesh: &Mesh,
+        question: &Question,
+        (asker, view): (WorkerId, &BTreeSet<WorkerId>),
+    ) -> std::io::Result<Part> {
+        let named_by = match question.all {
+            true => BTreeSet::new(),
+            false => view.iter().copied().filter(|w| *w != asker).collect(),
+        };
+        let mut part = Part {
+            me: self.me,
+            named_by,
+            ..Part::default()
+        };
+        let after = question.after.clone().map(place);
+        // The last key named of the object, if any; `None` if all of it is
+        // named.
+        let left = |of: Object| match &after {
+            Some((last, key)) if *last == of => match of {
+                Object::Register(_) => Some(Some(key.clone())),
+                Object::Hold(_) => None,
+            },
+            Some((last, _)) if of < *last => None,
+            _ => Some(None),
+        };
+        // A first set checked without the asker in the universe is listed:
+        // its store ends before the pins are read.
+        drop(self.firsts.write().await);
+        for name in &question.objects.registers {
+            let Some(key) = left(Object::Register(name.clone())) else {
+                continue;
+            };
+            if self.kind(name) == Some(StateKind::Register) {
+                self.held(name, key.as_deref(), &mut part);
+            } else if let Some(dir) = self.dir.get().cloned() {
+                let of = name.clone();
+                let read = move || {
+                    let mut part = part;
+                    stored_register(&dir, &of, key.as_deref(), &mut part).map(|()| part)
+                };
+                part = mesh.driver.block(read).await.flatten()?;
+            }
+            if part.more {
+                return Ok(part);
+            }
+        }
+        for name in &question.objects.holds {
+            if left(Object::Hold(name.clone())).is_none() {
+                continue;
+            }
+            let set = if let Some(hold) = mesh.holds.get(name) {
+                hold.named_set().await
+            } else if let Some(dir) = self.dir.get().cloned() {
+                let of = name.clone();
+                let read = move || stored_hold(&dir, &of);
+                mesh.driver.block(read).await.flatten()?
+            } else {
+                None
+            };
+            if set.is_some_and(|set| !part.add_hold(name, set)) {
+                break;
+            }
+        }
+        Ok(part)
+    }
+
+    /// Adds the pins of the register `name` that this worker's replicas
+    /// hold, after the key `after`.
+    fn held(&self, name: &str, after: Option<&[u8]>, part: &mut Part) {
+        let first = match after {
+            Some(key) => Bound::Excluded((name.to_string(), key.to_vec())),
+            None => Bound::Included((name.to_string(), Vec::new())),
+        };
+        let registers = self.registers.lock().expect("registers lock");
+        for ((_, key), r) in registers
+            .range((first, Bound::Unbounded))
+            .take_while(|((n, _), _)| n == name)
+            .filter(|(_, r)| !r.register.set().is_empty())
+        {
+            let d = r.register.durable();
+            let sealed = d.sealed.as_ref();
+            let pin = KeyPin {
+                key: key.clone(),
+                set: r.register.set().to_vec(),
+                from: d.from.clone(),
+                sealed: sealed.map_or_else(Vec::new, |s| s.to.clone()),
+            };
+            if !part.add_key(name, pin) {
+                return;
+            }
+        }
+    }
+}
+
+/// Adds the pins of the register `name` after the key `after` in `dir`, the
+/// directory of the register replicas.
+fn stored_register(
+    dir: &StoragePath,
+    name: &str,
+    after: Option<&[u8]>,
+    part: &mut Part,
+) -> std::io::Result<()> {
+    let dir = dir.join(hex(name.as_bytes()));
+    let mut keys: Vec<Vec<u8>> = dir.list()?.iter().filter_map(|f| unhex(f)).collect();
+    keys.retain(|k| Some(k.as_slice()) > after);
+    keys.sort_unstable();
+    for key in keys {
+        let Some(bytes) = dir.join(hex(&key)).read()? else {
+            continue;
+        };
+        let d: DurableRegister = stored(&bytes)?;
+        let pin = KeyPin {
+            key,
+            set: d.set,
+            from: d.from,
+            sealed: d.sealed.map_or_else(Vec::new, |s| s.to),
+        };
+        if !pin.set.is_empty() && !part.add_key(name, pin) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The voter set of the hold `name` that its voter was pinned to, beside
+/// `dir`, the directory of the register replicas.
+fn stored_hold(dir: &StoragePath, name: &str) -> std::io::Result<Option<PinnedSet>> {
+    let Some(bytes) = crate::hold::voter_file(&dir.parent(), name)?.read()? else {
+        return Ok(None);
+    };
+    let d: Stored = stored(&bytes)?;
+    let moves = d.moving.map_or_else(Vec::new, |m| m.moves);
+    Ok(d.voters.filter(|_| !d.lost).map(|set| {
+        let last = moves.into_iter().next_back().filter(|m| m.to == set);
+        PinnedSet {
+            from: last.map_or_else(Vec::new, |m| m.from),
+            ..PinnedSet::first(set)
+        }
+    }))
+}
+
+fn stored<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> std::io::Result<T> {
+    wire::from_cbor(bytes)
+        .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))
+}
+
+#[cfg(test)]
+mod tests;

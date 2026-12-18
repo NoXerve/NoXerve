@@ -26,6 +26,9 @@ use noxerve_runtime::wire::{
 };
 use serde_json::{Value as Json, json};
 
+#[path = "state_vectors/pins.rs"]
+mod pins;
+
 fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/state.json")
 }
@@ -241,7 +244,7 @@ fn entries() -> Vec<MapEntry> {
 }
 
 fn frames() -> Vec<(&'static str, Frame)> {
-    vec![
+    let mut frames = vec![
         (
             "a worker's hello with its incarnation",
             Frame::Hello(Hello {
@@ -621,66 +624,6 @@ fn frames() -> Vec<(&'static str, Frame)> {
             ),
         ),
         (
-            "register-keys",
-            state("counter", StateMessage::RegisterKeys { id: 7, lost: None }),
-        ),
-        (
-            "register-keys of a worker that lost its state",
-            state(
-                "counter",
-                StateMessage::RegisterKeys {
-                    id: 7,
-                    lost: Some(9),
-                },
-            ),
-        ),
-        (
-            "register-keys-answer of a worker that lost its state too",
-            state(
-                "counter",
-                StateMessage::RegisterKeysAnswer {
-                    id: 7,
-                    pins: vec![],
-                    universe: vec![10, 20],
-                    view: vec![10, 20],
-                    complete: false,
-                    lost: true,
-                    losses: vec![Recovered {
-                        worker: 20,
-                        incarnation: 4,
-                    }],
-                },
-            ),
-        ),
-        (
-            "register-keys-answer",
-            state(
-                "counter",
-                StateMessage::RegisterKeysAnswer {
-                    id: 7,
-                    pins: vec![
-                        wire::KeyPin {
-                            key: b"k".to_vec(),
-                            set: vec![10],
-                            from: Vec::new(),
-                            sealed: vec![10, 20, 30],
-                        },
-                        wire::KeyPin {
-                            key: b"n".to_vec(),
-                            set: vec![10, 20, 30],
-                            from: vec![10],
-                            sealed: Vec::new(),
-                        },
-                    ],
-                    complete: true,
-                    lost: false,
-                    losses: vec![],
-                    universe: vec![10, 20, 30, 40],
-                    view: vec![10, 20, 30],
-                },
-            ),
-        ),
-        (
             "hold pre-vote",
             ask(HoldRequest::PreVote {
                 round: ROUND,
@@ -994,41 +937,6 @@ fn frames() -> Vec<(&'static str, Frame)> {
             })),
         ),
         (
-            "hold pin-query of a worker that catches up",
-            hold(HoldMessage::PinQuery {
-                id: 9,
-                lost: Some(3),
-            }),
-        ),
-        (
-            "hold pin-answer: the voter set the sender uses",
-            hold(HoldMessage::PinAnswer {
-                id: 9,
-                voters: vec![10, 20, 30],
-                grew_from: vec![10],
-                pinned: true,
-                universe: vec![10, 20, 30, 40],
-                view: vec![10, 20, 30],
-                complete: true,
-                lost: false,
-                losses: vec![],
-            }),
-        ),
-        (
-            "hold pin-answer of a worker that knows no voter set",
-            hold(HoldMessage::PinAnswer {
-                id: 9,
-                voters: Vec::new(),
-                grew_from: Vec::new(),
-                pinned: false,
-                universe: vec![10, 20, 30, 40],
-                view: vec![10, 20, 30],
-                complete: true,
-                lost: false,
-                losses: vec![],
-            }),
-        ),
-        (
             "local-hold confirm",
             Frame::LocalHold(LocalHold {
                 id: 4,
@@ -1086,7 +994,9 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 },
             }),
         ),
-    ]
+    ];
+    frames.extend(pins::frames());
+    frames
 }
 
 /// The digest buckets of a map holding `entries()` that are not zero.

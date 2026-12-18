@@ -81,19 +81,19 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{Deadline, Driver};
 use crate::hold::hex;
-use crate::machines::pins::{self, Object, Pins};
+use crate::machines::pins::{self, List, Object, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::storage::StoragePath;
 use crate::watch::Watches;
 use crate::wire::{
-    self, EpochAnswer, EpochValue, Failure, FailureKind, Frame, MapEntry, Recovered,
+    self, EpochAnswer, EpochValue, Failure, FailureKind, Frame, MapEntry, PinsMessage, Recovered,
     RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Slot, StateFrame,
     StateMessage, Stored,
 };
 
 mod growth;
+mod listing;
 mod resolve;
-mod undeclared;
 
 /// How often each worker starts anti-entropy for its maps.
 pub const ANTI_ENTROPY: Duration = Duration::from_secs(2);
@@ -306,17 +306,6 @@ struct DurableCounter {
     recovering: bool,
 }
 
-/// What a worker says of the workers it knows, in an answer to a listing.
-pub(crate) struct Listing {
-    pub(crate) universe: Vec<WorkerId>,
-    pub(crate) view: Vec<WorkerId>,
-    pub(crate) complete: bool,
-    /// The one that answers lost its state and has not caught up.
-    pub(crate) lost: bool,
-    /// The workers it knows to have lost their state.
-    pub(crate) losses: Vec<Recovered>,
-}
-
 impl Replicas {
     pub(crate) fn new(
         me: WorkerId,
@@ -515,16 +504,6 @@ impl Replicas {
         losses.insert(self.me, self.incarnation);
     }
 
-    /// The objects whose pins a worker learns from the others.
-    pub(crate) fn objects(&self, mesh: &Mesh) -> Vec<Object> {
-        self.kinds
-            .iter()
-            .filter(|(_, k)| **k == StateKind::Register)
-            .map(|(n, _)| Object::Register(n.clone()))
-            .chain(mesh.holds.keys().map(|n| Object::Hold(n.clone())))
-            .collect()
-    }
-
     /// The incarnation this worker started in after it last lost its
     /// state, if it ever did.
     fn lost_since(&self) -> Option<Incarnation> {
@@ -590,26 +569,6 @@ impl Replicas {
         }
     }
 
-    /// Takes a listing's answer: `listed` is the machine's input, given once
-    /// the `losses` that the answer names are recorded.
-    fn take_answer(mesh: &Arc<Mesh>, losses: Vec<Recovered>, listed: pins::Input) {
-        let known = {
-            let held = mesh.state.losses.lock().expect("losses lock");
-            let known = |r: &Recovered| held.get(&r.worker).is_some_and(|i| *i >= r.incarnation);
-            losses.iter().all(known)
-        };
-        if known {
-            mesh.step_pins(listed);
-            return;
-        }
-        let mesh = mesh.clone();
-        mesh.driver.clone().spawn(async move {
-            if mesh.state.record_losses(&mesh, &losses).await {
-                mesh.step_pins(listed);
-            }
-        });
-    }
-
     /// Marks this worker as one that started without state: it learns
     /// every key's pin before its register replicas answer.
     pub(crate) fn started_empty(&self) -> std::io::Result<()> {
@@ -627,41 +586,6 @@ impl Replicas {
         std::mem::take(&mut *self.restored.lock().expect("restored lock"))
     }
 
-    /// Takes worker `from`'s answer to the listing `id` about the hold
-    /// `name`: the voter set it uses, empty if none.
-    pub(crate) fn hold_listed(
-        mesh: &Arc<Mesh>,
-        id: u64,
-        from: WorkerId,
-        name: &str,
-        voters: pins::PinnedSet,
-        whom: Listing,
-    ) {
-        let listed = pins::Input::Listed {
-            id,
-            from,
-            object: Object::Hold(name.to_string()),
-            pins: vec![(Vec::new(), voters)],
-            universe: whom.universe,
-            view: whom.view,
-            complete: whom.complete,
-            lost: whom.lost,
-        };
-        Self::take_answer(mesh, whom.losses, listed);
-    }
-
-    /// What an answer to a listing that `asker` asks for says of workers.
-    pub(crate) fn listing(&self, mesh: &Mesh, asker: WorkerId) -> Listing {
-        let lost = self.is_amnesic();
-        mesh.pins(|p| Listing {
-            universe: p.universe(),
-            view: p.view(),
-            complete: !lost && !p.awaits_newcomer(asker),
-            lost,
-            losses: self.losses(),
-        })
-    }
-
     /// Carries out one output of the `pins` state machine.
     pub(crate) fn pins_output(&self, mesh: &Arc<Mesh>, o: pins::Output) {
         match o {
@@ -676,29 +600,14 @@ impl Replicas {
                     mesh.fault(format!("cannot store the workers seen: {e}"));
                 }
             }
-            pins::Output::Ask { id, to, object } => match object {
-                Object::Register(name) => mesh.send_state(
-                    to,
-                    StateFrame {
-                        name,
-                        message: StateMessage::RegisterKeys {
-                            id,
-                            lost: self.lost_since(),
-                        },
-                    },
-                ),
-                Object::Hold(name) => mesh.send_hold(
-                    to,
-                    wire::HoldFrame {
-                        name,
-                        key: None,
-                        message: wire::HoldMessage::PinQuery {
-                            id,
-                            lost: self.lost_since(),
-                        },
-                    },
-                ),
-            },
+            pins::Output::Ask { id, to, after, all } => {
+                let query = self.pins_query(mesh, id, after, all);
+                mesh.send_frame(to, Frame::Pins(query));
+            }
+            pins::Output::AskWorkers { id, to, lists } => {
+                let query = listing::workers_query(id, &lists);
+                mesh.send_frame(to, Frame::Pins(query));
+            }
             pins::Output::Learned(listed) => {
                 let mesh = mesh.clone();
                 mesh.driver.clone().spawn(async move {
@@ -712,30 +621,11 @@ impl Replicas {
                     }
                 });
             }
-            pins::Output::Told { from, object, pins } => {
+            pins::Output::Told { from, pins } => {
                 let mesh = mesh.clone();
                 mesh.driver.clone().spawn(async move {
-                    let stored = match &object {
-                        Object::Register(name) => {
-                            let others = mesh.pins(|p| p.unheard().iter().any(|w| *w != from));
-                            let of = |(key, pin): (_, pins::PinnedSet)| {
-                                let learned = pins::Learned {
-                                    lost: others || pin.holds(mesh.state.me),
-                                    rivals: Vec::new(),
-                                    pin,
-                                };
-                                ((name.clone(), key), learned)
-                            };
-                            let pins = pins.into_iter().map(of).collect();
-                            Replicas::store_pins(&mesh, &pins).await
-                        }
-                        Object::Hold(name) => match mesh.holds.get(name) {
-                            Some(hold) if hold.lost_pin() => hold.learned(&mesh).await,
-                            _ => true,
-                        },
-                    };
-                    if stored {
-                        mesh.step_pins(pins::Input::Took(from, object));
+                    if Self::take_told(&mesh, from, pins).await {
+                        mesh.step_pins(pins::Input::Took(from));
                         mesh.state.resolve_all(&mesh);
                     }
                 });
@@ -757,6 +647,37 @@ impl Replicas {
                 }
             }
         }
+    }
+
+    /// Stores what worker `from`, not heard since the loss until now, named.
+    /// Returns whether all of it is stored.
+    async fn take_told(
+        mesh: &Arc<Mesh>,
+        from: WorkerId,
+        pins: BTreeMap<pins::Place, pins::PinnedSet>,
+    ) -> bool {
+        let others = mesh.pins(|p| p.unheard().iter().any(|w| *w != from));
+        let learned = |((object, key), pin): (pins::Place, pins::PinnedSet)| {
+            let Object::Register(name) = object else {
+                return None;
+            };
+            let learned = pins::Learned {
+                lost: others || pin.holds(mesh.state.me),
+                rivals: Vec::new(),
+                pin,
+            };
+            Some(((name, key), learned))
+        };
+        let registers = pins.into_iter().filter_map(learned).collect();
+        if !Self::store_pins(mesh, &registers).await {
+            return false;
+        }
+        for hold in mesh.holds.values().filter(|h| h.lost_pin()) {
+            if !hold.learned(mesh).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// Stores whom this worker has not heard since it lost its state.
@@ -804,7 +725,7 @@ impl Replicas {
         let state = &mesh.state;
         state.learn(mesh, members);
         mesh.step_pins(pins::Input::CatchUp {
-            objects: state.objects(mesh),
+            declares: state.declares_pinned(mesh),
             members: members.to_vec(),
             lost: state.is_amnesic() || mesh.holds.values().any(|h| h.lost_pin()),
         });
@@ -1973,12 +1894,6 @@ impl Replicas {
         name: String,
         message: StateMessage,
     ) {
-        if let StateMessage::RegisterKeys { id, lost } = &message
-            && self.kind(&name) != Some(StateKind::Register)
-        {
-            let object = Object::Register(name);
-            return Self::list_undeclared(mesh, link, object, *id, *lost);
-        }
         if self.kind(&name).is_none() {
             return;
         }
@@ -2099,106 +2014,6 @@ impl Replicas {
             }
             StateMessage::EpochReply { reply, .. } => {
                 self.route_epoch_reply(link.worker, epoch_reply_from_wire(reply));
-            }
-            StateMessage::RegisterKeys { id, lost } => {
-                // From now on, the first set this worker accepts for a key
-                // is placed with the asker in view: a key first used later
-                // is one the asker learns of as any other worker does.
-                mesh.step_pins(pins::Input::Asked(link.worker));
-                let (mesh, link) = (mesh.clone(), link.clone());
-                mesh.driver.clone().spawn(async move {
-                    let this = &mesh.state;
-                    // A replica made from now on knows that the asker lost
-                    // its state; one made before is listed.
-                    let of = lost.map(|incarnation| Recovered {
-                        worker: link.worker,
-                        incarnation,
-                    });
-                    if !this.record_losses(&mesh, of.as_slice()).await {
-                        return;
-                    }
-                    // A first set checked without the asker in view is
-                    // listed: its store ends before the pins are read.
-                    drop(this.firsts.write().await);
-                    let pins = this
-                        .registers
-                        .lock()
-                        .expect("registers lock")
-                        .iter()
-                        .filter(|((n, _), r)| *n == name && !r.register.set().is_empty())
-                        .map(|((_, key), r)| wire::KeyPin {
-                            key: key.clone(),
-                            set: r.register.set().to_vec(),
-                            from: r.register.durable().from.clone(),
-                            sealed: (r.register.durable().sealed.as_ref())
-                                .map_or_else(Vec::new, |s| s.to.clone()),
-                        })
-                        .collect();
-                    // A worker that lost its state may have held pins it
-                    // cannot list. One that joined without state held none.
-                    let Listing {
-                        universe,
-                        view,
-                        complete,
-                        lost,
-                        losses,
-                    } = this.listing(&mesh, link.worker);
-                    let _ = link.post(&Frame::State(StateFrame {
-                        name,
-                        message: StateMessage::RegisterKeysAnswer {
-                            id,
-                            pins,
-                            universe,
-                            view,
-                            complete,
-                            lost,
-                            losses,
-                        },
-                    }));
-                });
-            }
-            StateMessage::RegisterKeysAnswer {
-                id,
-                pins,
-                universe,
-                view,
-                complete,
-                lost,
-                losses,
-            } => {
-                let placed = |p: &wire::KeyPin| {
-                    !p.set.is_empty()
-                        && ascending(&p.set)
-                        && ascending(&p.sealed)
-                        && ascending(&p.from)
-                        && (p.from.is_empty() || precedes(&p.from, &p.set))
-                };
-                if !pins.iter().all(placed) {
-                    return;
-                }
-                let listed = pins::Input::Listed {
-                    id,
-                    from: link.worker,
-                    object: Object::Register(name),
-                    pins: pins
-                        .into_iter()
-                        .map(|p| {
-                            (
-                                p.key,
-                                pins::PinnedSet {
-                                    from: p.from,
-                                    sealed: p.sealed,
-                                    ..pins::PinnedSet::first(p.set)
-                                },
-                            )
-                        })
-                        .collect(),
-                    universe,
-                    view,
-                    complete,
-                    lost,
-                };
-                Self::take_answer(mesh, losses, listed);
             }
             StateMessage::RegisterReply { reply, .. } => {
                 if let wire::RegisterAnswer::Record { record, .. } = &reply.answer

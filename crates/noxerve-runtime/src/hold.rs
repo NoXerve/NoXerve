@@ -177,7 +177,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
 use self::desk::{Decision, Desk, FileStore, Stored, VoterStore};
-use crate::machines::pins::Pins;
+use crate::machines::pins::{PinnedSet, Pins};
 use crate::mesh::{Link, Mesh};
 use crate::storage::StoragePath;
 use crate::wire::{
@@ -2142,93 +2142,34 @@ impl HoldRt {
         }
     }
 
+    /// The voter set this worker names to one that catches up, which is in
+    /// the universe already: the one its voter is pinned to, or else the one
+    /// its candidate learned of another worker. A stopped hold names it too.
+    pub(crate) async fn named_set(&self) -> Option<PinnedSet> {
+        // A first set checked without the asker in the base is named: its
+        // store ends before the pin is read.
+        drop(self.firsts.write().await);
+        if let Some(set) = self.desk.pinned() {
+            let moves = self.desk.moves();
+            let last = moves.last().filter(|m| m.to == set);
+            return Some(PinnedSet {
+                from: last.map(|m| m.from.clone()).unwrap_or_default(),
+                ..PinnedSet::first(set)
+            });
+        }
+        // A set this worker chose alone is no pin: it places that one
+        // again, with the asker in the base.
+        let st = self.lock();
+        let learned = st.voters.clone().filter(|_| !st.chosen)?;
+        Some(PinnedSet {
+            pinned: false,
+            ..PinnedSet::first(learned)
+        })
+    }
+
     /// Handles a hold frame from worker `link` of this service.
     pub(crate) fn receive(&self, mesh: &Arc<Mesh>, link: &Arc<Link>, message: HoldMessage) {
         let from = link.worker;
-        // A worker that catches up waits for every answer: a stopped hold
-        // answers too.
-        let message = match message {
-            HoldMessage::PinQuery { id, lost } => {
-                // The asker is in the universe before the answer is read: a
-                // set chosen after it is placed with the asker in the base.
-                mesh.step_pins(crate::machines::pins::Input::Asked(from));
-                let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) else {
-                    return;
-                };
-                mesh.driver.clone().spawn(async move {
-                    // A vote cast from now on knows that the asker lost its
-                    // state.
-                    let of = lost.map(|incarnation| wire::Recovered {
-                        worker: from,
-                        incarnation,
-                    });
-                    if !mesh.state.record_losses(&mesh, of.as_slice()).await {
-                        return;
-                    }
-                    // A first set checked without the asker in the base is
-                    // named: its store ends before the pin is read.
-                    drop(rt.firsts.write().await);
-                    // A set this worker chose alone is no pin: it places
-                    // that one again, with the asker in the base.
-                    let pinned = rt.desk.pinned();
-                    let is_pinned = pinned.is_some();
-                    let voters = pinned
-                        .or_else(|| {
-                            let st = rt.lock();
-                            st.voters.clone().filter(|_| !st.chosen)
-                        })
-                        .unwrap_or_default();
-                    let moves = rt.desk.moves();
-                    let last = moves.last().filter(|m| m.to == voters);
-                    let grew_from = last.map(|m| m.from.clone()).unwrap_or_default();
-                    let whom = mesh.state.listing(&mesh, from);
-                    rt.send(
-                        &mesh,
-                        from,
-                        HoldMessage::PinAnswer {
-                            id,
-                            voters,
-                            grew_from,
-                            pinned: is_pinned,
-                            universe: whom.universe,
-                            view: whom.view,
-                            complete: whom.complete,
-                            lost: whom.lost,
-                            losses: whom.losses,
-                        },
-                    );
-                });
-                return;
-            }
-            HoldMessage::PinAnswer {
-                id,
-                voters,
-                grew_from,
-                pinned,
-                universe,
-                view,
-                complete,
-                lost,
-                losses,
-            } => {
-                let voters = crate::machines::pins::PinnedSet {
-                    set: voters,
-                    from: grew_from,
-                    pinned,
-                    sealed: Vec::new(),
-                };
-                let whom = crate::replicas::Listing {
-                    universe,
-                    view,
-                    complete,
-                    lost,
-                    losses,
-                };
-                crate::replicas::Replicas::hold_listed(mesh, id, from, &self.name, voters, whom);
-                return;
-            }
-            message => message,
-        };
         if self.lock().stopped {
             return;
         }
@@ -2327,7 +2268,6 @@ impl HoldRt {
                 }
                 return;
             }
-            HoldMessage::PinQuery { .. } | HoldMessage::PinAnswer { .. } => {}
             HoldMessage::Peer { voters, message } => {
                 let Some(message) = peer_from_wire(message) else {
                     return;
