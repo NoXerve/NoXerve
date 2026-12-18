@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use noxerve_machine::Machine;
 use noxerve_membership::Status;
-use noxerve_placement::WorkerId;
+use noxerve_placement::View;
 
 use crate::worker::Event;
 
@@ -141,19 +141,22 @@ impl Core {
         if o.contains(&view::Output::InGroup) {
             others.push(leave::Input::InGroup);
         }
-        let changed: Vec<Vec<WorkerId>> = o
+        let changed: Vec<View> = o
             .iter()
             .filter_map(|o| match o {
-                view::Output::ViewChanged(v) => Some(v.members().to_vec()),
+                view::Output::ViewChanged(v) => Some(v.clone()),
                 _ => None,
             })
             .collect();
+        let unwell = (!changed.is_empty()).then(|| view.unwell());
         out.extend(o.into_iter().map(Output::View));
         for input in others {
             self.leave(input, out);
         }
-        for members in changed {
-            self.calls(calls::Input::View(members.clone()), out);
+        for view in changed {
+            let members = view.members().to_vec();
+            let unwell = unwell.clone().unwrap_or_default();
+            self.calls(calls::Input::View { view, unwell }, out);
             self.every_blob(&blobs::Input::View(members), out);
         }
     }

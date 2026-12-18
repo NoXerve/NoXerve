@@ -21,8 +21,10 @@ use noxerve_bench::{datatype, frame, map, placement, reconcile, register};
 use std::hint::black_box;
 
 #[library_benchmark]
+#[bench::n_3(args = (3), setup = placement::view)]
 #[bench::n_100(args = (100), setup = placement::view)]
 #[bench::n_1000(args = (1000), setup = placement::view)]
+#[bench::n_3000(args = (3000), setup = placement::view)]
 #[bench::n_10000(args = (10000), setup = placement::view)]
 fn place_3(input: (noxerve_placement::GroupSalt, noxerve_placement::View)) -> Vec<u64> {
     black_box(placement::place_3(black_box(&input)))
@@ -52,6 +54,36 @@ fn bounded_loads(input: (Vec<u64>, Vec<u64>)) -> Option<u64> {
     black_box(placement::bounded_choice(black_box(&input)))
 }
 
+type Loaded = (
+    noxerve_placement::GroupSalt,
+    noxerve_placement::View,
+    noxerve_placement::balance::Loads,
+);
+
+#[library_benchmark]
+#[bench::n_3(args = (3), setup = placement::loaded)]
+#[bench::n_100(args = (100), setup = placement::loaded)]
+#[bench::n_1000(args = (1000), setup = placement::loaded)]
+#[bench::n_3000(args = (3000), setup = placement::loaded)]
+fn keyed_call(input: Loaded) -> Vec<u64> {
+    let chosen = black_box(placement::keyed_call(black_box(&input)));
+    // Only the call is counted, not freeing what it read.
+    std::mem::forget(input);
+    chosen
+}
+
+#[library_benchmark]
+#[bench::n_3(args = (3), setup = placement::loaded)]
+#[bench::n_100(args = (100), setup = placement::loaded)]
+#[bench::n_1000(args = (1000), setup = placement::loaded)]
+#[bench::n_3000(args = (3000), setup = placement::loaded)]
+fn any_call(input: Loaded) -> Option<u64> {
+    let chosen = black_box(placement::any_call(black_box(&input)));
+    // Only the call is counted, not freeing what it read.
+    std::mem::forget(input);
+    chosen
+}
+
 #[library_benchmark]
 #[bench::n_1000(args = (1000), setup = placement::plan)]
 fn fanout_tree(plan: noxerve_placement::fanout::FanoutPlan) -> usize {
@@ -60,7 +92,15 @@ fn fanout_tree(plan: noxerve_placement::fanout::FanoutPlan) -> usize {
 
 library_benchmark_group!(
     name = placement_group,
-    benchmarks = [place_3, rank_all, place_on_3, bounded_loads, fanout_tree]
+    benchmarks = [
+        place_3,
+        rank_all,
+        place_on_3,
+        bounded_loads,
+        keyed_call,
+        any_call,
+        fanout_tree
+    ]
 );
 
 #[library_benchmark]

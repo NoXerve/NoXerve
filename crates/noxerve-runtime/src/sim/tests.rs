@@ -15,6 +15,7 @@ mod roots;
 mod gone;
 mod holds;
 mod passed;
+mod sizes;
 mod starts;
 mod twice;
 
