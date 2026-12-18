@@ -18,7 +18,10 @@ pub mod compare;
 
 /// Placement: rankings, weights and needs, bounded loads, broadcast trees.
 pub mod placement {
-    use noxerve_placement::balance::{LoadBound, bounded};
+    use std::time::Duration;
+
+    use noxerve_placement::balance::{LoadBound, LoadConfig, Loads, bounded, call_pair};
+    use noxerve_placement::draw::DrawKey;
     use noxerve_placement::fanout::{FanoutPlan, FanoutTree};
     use noxerve_placement::{GroupSalt, Needs, Profile, View, WorkerId, place, place_on};
 
@@ -91,6 +94,35 @@ pub mod placement {
     pub fn bounded_choice(input: &(Vec<WorkerId>, Vec<u64>)) -> Option<WorkerId> {
         let (ranked, loads) = input;
         bounded(ranked, |w| loads[w as usize], LoadBound::DEFAULT)
+    }
+
+    /// A view of `n` members, and the loads of a caller with one call in
+    /// flight to every tenth.
+    pub fn loaded(n: u64) -> (GroupSalt, View, Loads) {
+        let (salt, view) = view(n);
+        let mut loads = Loads::new(LoadConfig::default());
+        for w in 0..n {
+            loads.begin(w);
+            if w % 10 != 0 {
+                loads.end(w, Duration::ZERO, Duration::from_millis(1), true);
+            }
+        }
+        (salt, view, loads)
+    }
+
+    /// Where a call with a key goes, and its retries.
+    pub fn keyed_call((salt, view, loads): &(GroupSalt, View, Loads)) -> Vec<WorkerId> {
+        let ranked = place(salt, view, b"bench", b"some key", view.members().len());
+        let mut order = loads.bounded_order(&ranked);
+        order.truncate(3);
+        order
+    }
+
+    /// Where a call without a key goes: the cheapest of two members drawn
+    /// and this worker.
+    pub fn any_call((_, view, loads): &(GroupSalt, View, Loads)) -> Option<WorkerId> {
+        let pair = call_pair(&DrawKey::derive(b"bench"), b"some request id.", 0);
+        loads.choose(view.members(), Some(0), Duration::ZERO, pair)
     }
 
     /// A broadcast plan over `n` members.
