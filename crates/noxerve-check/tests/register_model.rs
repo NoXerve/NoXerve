@@ -265,20 +265,20 @@ fn random_runs_are_linearizable() {
 /// budget. Faults in growth are the random walks' below.
 #[test]
 fn a_key_used_alone_grows_linearizably() {
-    let faults = 0;
-    let joined = |scripts| RegisterModel {
+    let joined = |scripts, max_number| RegisterModel {
         old: Some(1),
-        max_number: 1,
-        ..RegisterModel::new(scripts, faults, 0)
+        max_number,
+        ..RegisterModel::new(scripts, 0, 0)
     };
     check(
         "a key used alone, a write on it and a read over three",
-        joined([vec![Script::Write], vec![Script::Read]]),
+        joined([vec![Script::Write], vec![Script::Read]], 1),
         &["every operation completes"],
     );
+    // The compare-and-set bids once on each set.
     check(
         "a key used alone, a write on it and a compare-and-set over three",
-        joined([vec![Script::Write], vec![Script::Cas]]),
+        joined([vec![Script::Write], vec![Script::Cas]], 2),
         &["every operation completes"],
     );
 }
