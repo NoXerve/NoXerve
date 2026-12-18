@@ -17,37 +17,45 @@
 //! answered the recovery, and the recovering voter read that vote, or
 //! after, and its reply names the recovery, which drops the older vote.
 //!
+//! # Which set it belongs to
+//!
+//! Only an install moves a voter to another set, and it clears everything
+//! that belongs to the old one. The voter does not know whether one reached
+//! it before the loss, so it searches, as a register's replica does
+//! ([`Search`]): it starts at the set it was told of, follows the moves
+//! that the voters it reads name to the newest set, and reads a wider set
+//! too if one of them sealed a move to it. It belongs to the newest set in
+//! which a voter it read was installed. Of one that nobody read was
+//! installed in, it answered for nothing: no quorum of that set counts a
+//! vote of its own.
+//!
+//! A voter that the set does not hold recovers in the same way, from the
+//! set's voters: it then knows that it answered for nothing on a set it
+//! does not know, so a move may take it in. One that must have belonged to
+//! a set made by a move, since a voter was installed there, waits for a
+//! voter that was: only such a one knows the floor of the set.
+//!
 //! # What the voter recovers
 //!
 //! The newest epoch it read, which it takes as released: it votes only for
 //! newer epochs from then on, never again for one it may have voted for in
-//! a round it no longer knows. The newest state version; the largest
-//! ballot promised and the move sealed under the largest ballot, as a round
-//! of Paxos recovers an acceptor; the longest chain of moves; and every
-//! recovery the voters it read recorded, which it names in its replies
-//! from then on, so that a recovery stays known to candidates however
-//! many voters lose their state one after another. A voter
-//! whose answer names moves from the set being read to a later one is
-//! followed: the recovery starts again on the set the moves end at.
-//!
-//! Only an install moves a voter to another set, and it clears everything
-//! that belongs to the old one. So a voter read that still belongs to
-//! another set says nothing of this one: of what it keeps of moves, its
-//! promise, its seal and the chain, nothing is taken. Its answer counts,
-//! since it recorded the recovery. But a set that a move made, of which no
-//! voter read was installed, has no floor yet that this voter could take:
-//! the recovery waits until one that was installed answers, or the move's
-//! install reaches one. A voter outside its set, which a move may have made
-//! one of the new set's before it lost its state, recovers in the same way:
-//! it answers no install, and starts on the new set once a voter of the old
-//! one names the move to it.
+//! a round it no longer knows. The newest state version; of the voters of
+//! its set, the largest ballot promised and the move sealed under the
+//! largest ballot, as a round of Paxos recovers an acceptor; the longest
+//! chain of moves; and every recovery the voters it read recorded, which it
+//! names in its replies from then on, so that a recovery stays known to
+//! candidates however many voters lose their state one after another. A
+//! voter read that still belongs to another set says nothing of this one:
+//! of what it keeps of moves, its promise, its seal and the chain, nothing
+//! is taken. Its answer counts, since it recorded the recovery.
 
 use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 
-use super::{Faults, Instance, MoveCertificate, MoveDurable, Scheme, VoterDurable, follow};
+use super::{Ballot, Faults, Instance, MoveDurable, Scheme, VoterDurable, follow};
 use crate::Incarnation;
+use crate::sets::{Answer, Basis, Next, Placed, Search, precedes};
 
 /// What a voter answers to a recovery read: its state, the moves it keeps,
 /// and the set it is pinned to.
@@ -63,6 +71,28 @@ pub struct RecoveryAnswer {
     pub recorded: Vec<(WorkerId, Incarnation)>,
 }
 
+impl Placed for RecoveryAnswer {
+    type Ballot = Ballot;
+
+    fn set(&self) -> &[WorkerId] {
+        &self.set
+    }
+
+    fn from(&self) -> &[WorkerId] {
+        let last = self.moving.moves.last().filter(|m| m.to == self.set);
+        last.map_or(&[], |m| &m.from)
+    }
+
+    fn is_awaiting(&self) -> bool {
+        false
+    }
+
+    fn sealed(&self) -> Option<(Ballot, &[WorkerId])> {
+        let (ballot, to) = self.moving.sealed.as_ref()?;
+        Some((*ballot, to))
+    }
+}
+
 /// The state a voter takes once it has recovered.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Recovered {
@@ -76,94 +106,97 @@ pub struct Recovered {
     pub recorded: Vec<(WorkerId, Incarnation)>,
 }
 
-/// How many others of `set` a recovering `me` must read so that every
-/// quorum of `set` holds one of them besides `me`; `None` if `set` does not
-/// hold `me`, or has too few others for that, as a set of one.
-pub fn recovery_reads(set: &[WorkerId], me: WorkerId, faults: Faults) -> Option<usize> {
-    let n = set.len();
-    let q = faults.quorum(n);
-    let others = set.iter().filter(|&&w| w != me).count();
-    let needed = n - q + 1;
-    (set.contains(&me) && needed <= others).then_some(needed)
-}
-
-/// The recovery of one voter, as a state machine: it asks the others of
-/// its set, takes their answers, and says when it has read enough. Its only
-/// notion of time is its own rounds ([`VoterRecovery::tick`]).
+/// The recovery of one voter, as a state machine: it asks the voters of the
+/// set it reads, takes their answers, and says when it has read enough. Its
+/// only notion of time is its own rounds ([`VoterRecovery::tick`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VoterRecovery {
     me: WorkerId,
     faults: Faults,
-    set: Vec<WorkerId>,
-    /// The moves that brought the hold to `set`, as far as known.
-    chain: Vec<MoveCertificate>,
-    answers: BTreeMap<WorkerId, RecoveryAnswer>,
+    search: Search<RecoveryAnswer>,
+    /// The set being read.
+    reads: Vec<WorkerId>,
     resend: u64,
     quiet: u64,
 }
 
 impl VoterRecovery {
-    /// Starts the recovery of `me` on `set`, asking again every `resend`
-    /// rounds. Returns the voters to ask.
+    /// Starts the recovery of `me`, told that the hold is on `set`, asking
+    /// again every `resend` rounds. Returns the voters to ask.
     pub fn start(
         me: WorkerId,
         set: Vec<WorkerId>,
         faults: Faults,
         resend: u64,
     ) -> (Self, Vec<WorkerId>) {
-        let r = Self {
+        let mut r = Self {
             me,
             faults,
-            set,
-            chain: Vec::new(),
-            answers: BTreeMap::new(),
+            search: Search::new(me, set, Vec::new()),
+            reads: Vec::new(),
             resend: resend.max(1),
             quiet: 0,
         };
-        let ask = r.unanswered();
+        let ask = r.next();
         (r, ask)
     }
 
-    /// The set being read.
+    /// The set being read: what a request names, and its answer repeats.
     pub fn set(&self) -> &[WorkerId] {
-        &self.set
+        &self.reads
     }
 
-    fn unanswered(&self) -> Vec<WorkerId> {
-        self.set
-            .iter()
-            .copied()
-            .filter(|&w| w != self.me && !self.answers.contains_key(&w))
-            .collect()
+    /// The voters of the set being read that have not answered.
+    fn unanswered(&self) -> (Vec<WorkerId>, Vec<WorkerId>) {
+        match self.search.next(|n| self.faults.quorum(n)) {
+            Next::Read { set, of } => (set, of),
+            // It waits for a voter that was installed.
+            Next::Found(found) => {
+                let of = found.set.iter().copied().filter(|&w| w != self.me);
+                (found.set.clone(), of.collect())
+            }
+        }
     }
 
-    /// Takes `from`'s answer. If it names moves from the set being read to
-    /// a later set that holds this voter, each signed by a quorum of the
-    /// set before it, the recovery starts again there: returns the voters
-    /// to ask.
+    /// The voters to ask if another set is read from now on.
+    fn next(&mut self) -> Vec<WorkerId> {
+        let (set, of) = self.unanswered();
+        if set == self.reads {
+            return Vec::new();
+        }
+        self.reads = set;
+        self.quiet = 0;
+        of
+    }
+
+    /// Takes `from`'s answer to a request that named the set `asked`.
+    /// Returns the voters to ask next, if it leads to another set. A set
+    /// that the answer names after the one known counts only by moves to
+    /// it, each signed by a quorum of the set before.
     pub fn handle(
         &mut self,
         from: WorkerId,
+        asked: &[WorkerId],
         answer: RecoveryAnswer,
         instance: &Instance,
         scheme: Scheme,
     ) -> Vec<WorkerId> {
-        if from == self.me || !self.set.contains(&from) {
+        let known = self.search.set();
+        if precedes(known, &answer.set) {
+            let moves = &answer.moving.moves;
+            let leads = |i: usize| follow(&moves[i..], known, instance, self.faults, scheme);
+            let first = moves.iter().position(|m| m.from == known);
+            if first.map(leads) != Some(Ok(answer.set.clone())) {
+                return Vec::new();
+            }
+        }
+        let resolved = true;
+        let copy = answer;
+        self.search.take(from, asked, Answer { resolved, copy });
+        if self.done().is_some() {
             return Vec::new();
         }
-        let moves = &answer.moving.moves;
-        if let Some(i) = moves.iter().position(|m| m.from == self.set)
-            && let Ok(end) = follow(&moves[i..], &self.set, instance, self.faults, scheme)
-            && end.contains(&self.me)
-        {
-            self.set = end;
-            self.chain.clone_from(moves);
-            self.answers.clear();
-            self.quiet = 0;
-            return self.unanswered();
-        }
-        self.answers.insert(from, answer);
-        Vec::new()
+        self.next()
     }
 
     /// One round: the voters to ask again, every `resend` rounds.
@@ -176,25 +209,27 @@ impl VoterRecovery {
             return Vec::new();
         }
         self.quiet = 0;
-        self.unanswered()
+        self.unanswered().1
     }
 
-    /// The state to take, once enough voters answered, one of them a voter
-    /// of the set, if any is pinned at all.
+    /// The state to take, once enough voters answered.
     pub fn done(&self) -> Option<Recovered> {
-        let needed = recovery_reads(&self.set, self.me, self.faults)?;
-        let mut sets = self.answers.values().map(|a| &a.set);
-        let installed = sets.clone().any(|set| *set == self.set) || sets.all(|set| set.is_empty());
-        if self.answers.len() < needed || !installed {
+        let Next::Found(found) = self.search.next(|n| self.faults.quorum(n)) else {
             return None;
+        };
+        let read = || self.search.copies();
+        match found.basis {
+            // Voters pinned to nothing say that no move made the set. One
+            // pinned to another says that a move did.
+            Basis::Installed if found.copies.is_empty() && read().any(|a| !a.set.is_empty()) => {
+                return None;
+            }
+            Basis::Installed | Basis::Outside => {}
+            Basis::Sealed | Basis::Awaiting => return None,
         }
         let mut durable = VoterDurable::default();
-        let mut moving = MoveDurable {
-            moves: self.chain.clone(),
-            ..MoveDurable::default()
-        };
         let mut recorded: BTreeMap<WorkerId, Incarnation> = BTreeMap::new();
-        for a in self.answers.values() {
+        for a in read() {
             for &(w, inc) in &a.recorded {
                 let known = recorded.entry(w).or_default();
                 *known = (*known).max(inc);
@@ -204,24 +239,26 @@ impl VoterRecovery {
                 durable.holder = a.durable.holder;
             }
             durable.version = durable.version.max(a.durable.version);
-            if a.set != self.set {
-                continue;
-            }
-            moving.promised = moving.promised.max(a.moving.promised);
-            if a.moving.sealed.as_ref().map(|s| s.0) > moving.sealed.as_ref().map(|s| s.0) {
-                moving.sealed.clone_from(&a.moving.sealed);
-            }
-            if a.moving.moves.len() > moving.moves.len() {
-                moving.moves.clone_from(&a.moving.moves);
-            }
         }
         // It votes only above every epoch it read: one it may have voted
         // for before the loss is never voted for again.
         durable.released = true;
+        let mut moving = MoveDurable::default();
+        for a in read().filter(|a| a.set == found.set) {
+            if a.moving.moves.len() > moving.moves.len() {
+                moving.moves.clone_from(&a.moving.moves);
+            }
+        }
+        for a in &found.copies {
+            moving.promised = moving.promised.max(a.moving.promised);
+            if a.moving.sealed.as_ref().map(|s| s.0) > moving.sealed.as_ref().map(|s| s.0) {
+                moving.sealed.clone_from(&a.moving.sealed);
+            }
+        }
         Some(Recovered {
             durable,
             moving,
-            set: self.set.clone(),
+            set: found.set,
             recorded: recorded.into_iter().collect(),
         })
     }
@@ -278,14 +315,33 @@ impl Fencing {
 mod tests {
     use super::*;
 
+    /// The voters `me` must hear of `set`, which nobody used, to recover.
+    fn needed(set: &[WorkerId], me: WorkerId) -> Option<usize> {
+        let (mut r, ask) = VoterRecovery::start(me, set.to_vec(), Faults::Crash, 1);
+        for (n, &w) in ask.iter().enumerate() {
+            let answer = RecoveryAnswer {
+                durable: VoterDurable::default(),
+                moving: MoveDurable::default(),
+                set: Vec::new(),
+                recorded: Vec::new(),
+            };
+            r.handle(w, set, answer, &Instance::default(), Scheme::ED25519);
+            if r.done().is_some() {
+                return Some(n + 1);
+            }
+        }
+        None
+    }
+
     #[test]
     fn a_voter_reads_enough_others_that_every_quorum_holds_one() {
-        let c = Faults::Crash;
-        assert_eq!(recovery_reads(&[1], 1, c), None);
-        assert_eq!(recovery_reads(&[1, 2], 1, c), Some(1));
-        assert_eq!(recovery_reads(&[1, 2, 3], 1, c), Some(2));
-        assert_eq!(recovery_reads(&[1, 2, 3, 4, 5], 1, c), Some(3));
-        assert_eq!(recovery_reads(&[2, 3, 4], 1, c), None);
+        assert_eq!(needed(&[1], 1), None);
+        assert_eq!(needed(&[1, 2], 1), Some(1));
+        assert_eq!(needed(&[1, 2, 3], 1), Some(2));
+        assert_eq!(needed(&[1, 2, 3, 4, 5], 1), Some(3));
+        // One outside the set reads it as well.
+        assert_eq!(needed(&[2, 3, 4], 1), Some(2));
+        assert_eq!(needed(&[2], 1), Some(1));
     }
 
     /// A voter that missed a move's install still belongs to the old set:
@@ -309,9 +365,15 @@ mod tests {
         let instance = Instance::default();
         for (set, taken) in [(&two, false), (&three, true)] {
             let (mut r, _) = VoterRecovery::start(3, three.clone(), Faults::Crash, 1);
-            r.handle(1, answer(set, behind.clone()), &instance, Scheme::ED25519);
+            r.handle(
+                1,
+                &three,
+                answer(set, behind.clone()),
+                &instance,
+                Scheme::ED25519,
+            );
             let other = answer(&three, MoveDurable::default());
-            r.handle(2, other, &instance, Scheme::ED25519);
+            r.handle(2, &three, other, &instance, Scheme::ED25519);
             let moving = r.done().expect("recovered").moving;
             assert_eq!(moving.frozen(), taken, "{set:?}");
             assert_eq!(moving.sealed.is_some(), taken, "{set:?}");
@@ -335,14 +397,14 @@ mod tests {
         let start = || VoterRecovery::start(3, three.clone(), Faults::Crash, 1).0;
         let mut r = start();
         for voter in [1, 2] {
-            r.handle(voter, answer(&two), &instance, Scheme::ED25519);
+            r.handle(voter, &three, answer(&two), &instance, Scheme::ED25519);
         }
         assert_eq!(r.done(), None);
-        r.handle(2, answer(&three), &instance, Scheme::ED25519);
+        r.handle(2, &three, answer(&three), &instance, Scheme::ED25519);
         assert_eq!(r.done().expect("recovered").set, three);
         let mut r = start();
         for voter in [1, 2] {
-            r.handle(voter, answer(&[]), &instance, Scheme::ED25519);
+            r.handle(voter, &three, answer(&[]), &instance, Scheme::ED25519);
         }
         assert_eq!(r.done().expect("recovered").set, three);
     }

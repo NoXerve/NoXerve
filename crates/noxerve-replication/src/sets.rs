@@ -203,8 +203,19 @@ impl<P: Placed> Search<P> {
         }
         if resolved {
             let read = self.read.entry(asked.to_vec()).or_default();
-            read.entry(from).or_insert(copy);
+            // One asked again may have been installed since.
+            if read
+                .get(&from)
+                .is_none_or(|c| precedes(c.set(), copy.set()))
+            {
+                read.insert(from, copy);
+            }
         }
+    }
+
+    /// Every copy read that counts, of whatever set.
+    pub fn copies(&self) -> impl Iterator<Item = &P> {
+        self.read.values().flat_map(BTreeMap::values)
     }
 
     fn answers(&self, set: &[WorkerId]) -> impl Iterator<Item = &P> {
@@ -290,3 +301,6 @@ fn newest_seal<'a, P: Placed>(copies: impl Iterator<Item = &'a P>) -> Option<&'a
         .filter(|p| p.sealed().is_some())
         .max_by_key(|p| p.sealed().map(|(ballot, _)| ballot))
 }
+
+#[cfg(test)]
+mod tests;

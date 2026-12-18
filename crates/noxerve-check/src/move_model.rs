@@ -27,6 +27,14 @@
 //!   postponed to a later round, lost, or delivered with a copy left in
 //!   flight; a voter may crash once, keeping what it stored, and start
 //!   again. Every fault counts against one budget, [`MoveModel::faults`].
+//! - **Losses of state.** A voter may come back without its state
+//!   ([`MoveModel::losses`]), in a new incarnation, told of the old set
+//!   `V` only, however far the hold has moved: it recovers
+//!   ([`VoterRecovery`]) before it votes or takes part in a move. As many
+//!   may be without state at once as the hold bears: fewer than a quorum's
+//!   worth of each set, `V` until a quorum of the new set is installed, and
+//!   every set a mover moves to. Or the voters that join start without
+//!   their state ([`MoveModel::joiners_lost`]).
 //!
 //! # Properties
 //!
@@ -36,6 +44,8 @@
 //!   never a success on `V`;
 //! - always: every move of `V` that any voter or mover holds moves it to
 //!   one set;
+//! - always: a voter freezes its set only for a move to a set of which a
+//!   quorum could vote, at some time before;
 //! - always: the sink never takes an older epoch than one it took, takes
 //!   one holder per epoch, and takes a certificate of a new set for an
 //!   epoch it has not taken only once it took the moves to it;
@@ -53,11 +63,22 @@ use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Ballot, Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldReply,
     HoldRequest, HoldVoter, Instance, MoveCertificate, MoveContext, MoveDurable, MoveOutcome,
-    MoveReply, MoveRequest, Mover, Output, PeerMessage, SignedReply, VoterDurable, VoterSet,
+    MoveReply, MoveRequest, Mover, Output, PeerMessage, RecoveryAnswer, SignedReply, VoterDurable,
+    VoterRecovery, VoterSet, recovering,
 };
 use stateright::{Model, Property};
 
 use crate::{MODEL, ModelKey, Mutant, answer};
+
+/// The recoveries a voter recorded, with the incarnation of each.
+type Recorded = Vec<(WorkerId, u64)>;
+
+/// What a voter that lost its state knows of moves.
+static NOTHING: MoveDurable = MoveDurable {
+    promised: Ballot { round: 0, mover: 0 },
+    sealed: None,
+    moves: Vec::new(),
+};
 
 /// The member that takes the holders' effects.
 pub const SINK: WorkerId = 0;
@@ -71,14 +92,21 @@ const ATTEMPT: u64 = 4;
 pub enum Msg {
     /// From a candidate to a voter, for the candidate's set.
     Request(Vec<WorkerId>, HoldRequest),
-    /// From a voter to a candidate, signed.
-    Reply(SignedReply),
+    /// From a voter to a candidate, signed, with the voter's incarnation
+    /// and the recoveries it recorded.
+    Reply(SignedReply, u64, Recorded),
+    /// From a voter that recovers, in this incarnation, to one of the set
+    /// it reads.
+    Recover(u64, Vec<WorkerId>),
+    /// The answer, with the incarnation and the set of the request.
+    Recovery(u64, Vec<WorkerId>, RecoveryAnswer),
     /// Between candidates.
     Peer(PeerMessage),
     /// From a mover, or a candidate that installs, to a voter.
     Move(MoveRequest),
-    /// From a voter to a mover.
-    MoveReply(MoveReply),
+    /// From a voter to a mover, with its incarnation and the recoveries it
+    /// recorded.
+    MoveReply(MoveReply, u64, Recorded),
     /// The moves, from a voter or a mover that ended, to a candidate or the
     /// sink.
     Moved(Vec<MoveCertificate>),
@@ -166,12 +194,15 @@ impl Net {
 enum Voter {
     Up(HoldVoter, Vec<WorkerId>),
     Down(VoterDurable, MoveDurable, Vec<WorkerId>),
+    /// Back without its state.
+    Recovering(VoterRecovery),
 }
 
 impl Voter {
     fn set(&self) -> &[WorkerId] {
         match self {
             Self::Up(_, s) | Self::Down(_, _, s) => s,
+            Self::Recovering(_) => &[],
         }
     }
 
@@ -179,6 +210,7 @@ impl Voter {
         match self {
             Self::Up(v, _) => v.moving(),
             Self::Down(_, m, _) => m,
+            Self::Recovering(_) => &NOTHING,
         }
     }
 
@@ -186,7 +218,12 @@ impl Voter {
         match self {
             Self::Up(v, _) => v.durable(),
             Self::Down(d, _, _) => *d,
+            Self::Recovering(_) => VoterDurable::default(),
         }
+    }
+
+    fn is_recovering(&self) -> bool {
+        matches!(self, Self::Recovering(_))
     }
 }
 
@@ -219,11 +256,17 @@ pub struct World {
     /// Rounds so far.
     pub round: u64,
     voters: Vec<Voter>,
+    /// Each voter's incarnation, and the recoveries it recorded.
+    lives: Vec<u64>,
+    recorded: Vec<BTreeMap<WorkerId, u64>>,
+    /// The voters that could vote at some time.
+    resolved: BTreeSet<WorkerId>,
     candidates: Vec<CandidateNode>,
     movers: Vec<MoverNode>,
     net: Net,
     sink: Fence<u64>,
     faults: u8,
+    losses: u8,
     crashed: bool,
     released: bool,
     /// The holder of each epoch acquired.
@@ -232,6 +275,10 @@ pub struct World {
     pub shared: bool,
     /// A voter frozen by a move voted on its old set.
     pub frozen_voted: bool,
+    /// A voter froze its set for a set of which no quorum ever could vote.
+    pub frozen_unready: bool,
+    /// A voter that had lost its state recovered.
+    pub recovered: bool,
     /// The sets that moves of the first set name.
     pub targets: BTreeSet<Vec<WorkerId>>,
     /// The sink took an older epoch than one it took before.
@@ -292,6 +339,8 @@ pub enum Action {
     Crash(WorkerId),
     /// A crashed voter starts again with what it stored.
     Restart(WorkerId),
+    /// A voter comes back without its state.
+    Forget(WorkerId),
 }
 
 /// The move model: the sets, the movers, the bounds and the fault budget.
@@ -309,6 +358,10 @@ pub struct MoveModel {
     pub horizon: u64,
     /// Faults of any kind per run.
     pub faults: u8,
+    /// Losses of a voter's state per run.
+    pub losses: u8,
+    /// The voters that join the hold's set start without their state.
+    pub joiners_lost: bool,
     /// A planted bug, or none.
     pub mutant: Mutant,
 }
@@ -327,6 +380,8 @@ impl MoveModel {
             candidates: vec![10, 11],
             horizon,
             faults,
+            losses: 0,
+            joiners_lost: false,
             mutant: Mutant::None,
         }
     }
@@ -374,10 +429,10 @@ impl MoveModel {
         let mut out = format!("r={}", w.round);
         for (v, id) in w.voters.iter().zip(&self.voters) {
             let d = v.durable();
-            let up = if matches!(v, Voter::Down(..)) {
-                " down"
-            } else {
-                ""
+            let up = match v {
+                Voter::Up(..) => "",
+                Voter::Down(..) => " down",
+                Voter::Recovering(_) => " recovering",
             };
             let holder = d.holder.map(|h| h.worker.to_string()).unwrap_or_default();
             let frozen = if v.moving().frozen() { " frozen" } else { "" };
@@ -522,9 +577,11 @@ impl MoveModel {
         let Envelope { from, to, msg } = e;
         match msg {
             Msg::Request(set, request) => self.request(w, from, to, set, request),
-            Msg::Reply(reply) => {
+            Msg::Reply(reply, life, recorded) => {
                 if let Some(c) = self.candidate_index(to) {
-                    let out = w.candidates[c].candidate.handle(from, reply);
+                    let candidate = &mut w.candidates[c].candidate;
+                    candidate.lifetime_of(from, life, &recorded);
+                    let out = candidate.handle(from, reply);
                     self.outputs(w, c, out);
                 }
             }
@@ -535,10 +592,13 @@ impl MoveModel {
                 }
             }
             Msg::Move(request) => self.move_request(w, from, to, &request),
-            Msg::MoveReply(reply) => {
+            Msg::Recover(life, asked) => self.recover(w, from, to, life, asked),
+            Msg::Recovery(life, asked, answer) => self.recovery(w, from, to, life, &asked, answer),
+            Msg::MoveReply(reply, life, recorded) => {
                 if let Some(m) = self.mover_index(to)
                     && let Some(mover) = w.movers[m].mover.as_mut()
                 {
+                    mover.lifetime_of(from, life, &recorded);
                     let out = mover.handle(from, reply);
                     self.mover_outputs(w, m, out);
                 }
@@ -555,6 +615,123 @@ impl MoveModel {
         }
     }
 
+    /// What voter `v`'s answers name besides: its incarnation and the
+    /// recoveries it recorded.
+    fn names(w: &World, v: usize) -> (u64, Recorded) {
+        let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
+        (w.lives[v], recorded)
+    }
+
+    /// Voter `v` comes back without its state, and asks those of the old
+    /// set, the one it is told of.
+    fn forget(&self, w: &mut World, v: usize) {
+        w.lives[v] += 1;
+        w.recorded[v].clear();
+        let faults = self.config().faults();
+        let (recovery, ask) =
+            VoterRecovery::start(self.voters[v], self.from.clone(), faults, RESEND);
+        self.ask(w, v, &recovery, ask);
+        w.voters[v] = Voter::Recovering(recovery);
+    }
+
+    fn ask(&self, w: &mut World, v: usize, recovery: &VoterRecovery, ask: Vec<WorkerId>) {
+        for to in ask {
+            w.net.insert(Envelope {
+                from: self.voters[v],
+                to,
+                msg: Msg::Recover(w.lives[v], recovery.set().to_vec()),
+            });
+        }
+    }
+
+    /// A recovery read at a voter: it records the recovery, and answers.
+    fn recover(&self, w: &mut World, from: WorkerId, to: WorkerId, life: u64, asked: Vec<u64>) {
+        let Some(v) = self.voter_index(to) else {
+            return;
+        };
+        let Voter::Up(voter, set) = &w.voters[v] else {
+            return;
+        };
+        let (durable, mut moving, set) = (voter.durable(), voter.moving().clone(), set.clone());
+        if self.mutant == Mutant::UnreadSeal {
+            moving.sealed = None;
+        }
+        let known = w.recorded[v].entry(from).or_default();
+        *known = (*known).max(life);
+        let answer = RecoveryAnswer {
+            durable,
+            moving,
+            set,
+            recorded: Self::names(w, v).1,
+        };
+        w.net.insert(Envelope {
+            from: to,
+            to: from,
+            msg: Msg::Recovery(life, asked, answer),
+        });
+    }
+
+    /// The answer to a recovery read.
+    fn recovery(
+        &self,
+        w: &mut World,
+        from: WorkerId,
+        to: WorkerId,
+        life: u64,
+        asked: &[WorkerId],
+        answer: RecoveryAnswer,
+    ) {
+        let Some(v) = self.voter_index(to).filter(|&v| w.lives[v] == life) else {
+            return;
+        };
+        let Voter::Recovering(recovery) = &w.voters[v] else {
+            return;
+        };
+        let mut recovery = recovery.clone();
+        let ask = recovery.handle(from, asked, answer, &Instance::default(), MODEL);
+        let Some(done) = recovery.done() else {
+            self.ask(w, v, &recovery, ask);
+            w.voters[v] = Voter::Recovering(recovery);
+            return;
+        };
+        for (worker, inc) in done.recorded.into_iter().chain([(to, life)]) {
+            let known = w.recorded[v].entry(worker).or_default();
+            *known = (*known).max(inc);
+        }
+        let voter = HoldVoter::from_durable(done.durable).with_moving(done.moving);
+        w.voters[v] = Voter::Up(voter, done.set);
+        w.resolved.insert(to);
+        w.recovered = true;
+    }
+
+    /// Whether voter `v` may lose its state: the hold bears one more voter
+    /// without state in each set that counts.
+    fn bears(&self, w: &World, v: WorkerId) -> bool {
+        let faults = self.config().faults();
+        let lost = |set: &[WorkerId]| {
+            let lost =
+                |(voter, id): &(&Voter, &WorkerId)| voter.is_recovering() && set.contains(id);
+            w.voters.iter().zip(&self.voters).filter(lost).count()
+        };
+        let installed = |set: &[WorkerId]| {
+            let on = |(voter, id): &(&Voter, &WorkerId)| voter.set() == set && set.contains(id);
+            w.voters.iter().zip(&self.voters).filter(on).count() >= faults.quorum(set.len())
+        };
+        let moved = w.targets.iter().find(|set| installed(set));
+        let sets: Vec<&Vec<WorkerId>> = match moved {
+            Some(set) => vec![set],
+            None => self
+                .movers
+                .iter()
+                .map(|(_, to)| to)
+                .chain([&self.from])
+                .collect(),
+        };
+        sets.iter()
+            .filter(|set| set.contains(&v))
+            .all(|set| lost(set) < set.len() - faults.quorum(set.len()))
+    }
+
     /// A candidate's request at a voter, through the pin check.
     fn request(
         &self,
@@ -568,6 +745,17 @@ impl MoveModel {
         else {
             return;
         };
+        let (life, recorded) = Self::names(w, v);
+        if w.voters[v].is_recovering() {
+            let reply = recovering(&request);
+            let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+            w.net.insert(Envelope {
+                from: to,
+                to: from,
+                msg: Msg::Reply(signed, life, recorded),
+            });
+            return;
+        }
         let Voter::Up(voter, pinned) = &mut w.voters[v] else {
             return;
         };
@@ -617,7 +805,7 @@ impl MoveModel {
         w.net.insert(Envelope {
             from: to,
             to: from,
-            msg: Msg::Reply(signed),
+            msg: Msg::Reply(signed, life, recorded),
         });
     }
 
@@ -626,6 +814,19 @@ impl MoveModel {
         let Some(v) = self.voter_index(to) else {
             return;
         };
+        let (life, recorded) = Self::names(w, v);
+        if w.voters[v].is_recovering()
+            && self.mutant == Mutant::UnreadyMove
+            && matches!(request, MoveRequest::Look { .. })
+        {
+            w.net.insert(Envelope {
+                from: to,
+                to: from,
+                msg: Msg::MoveReply(MoveReply::Ready, life, recorded),
+            });
+            return;
+        }
+        let resolved = w.resolved.clone();
         let Voter::Up(voter, set) = &mut w.voters[v] else {
             return;
         };
@@ -644,6 +845,13 @@ impl MoveModel {
         let (reply, pin) = voter.handle_move(set, request, &cx);
         if voter.moving().frozen() && !was_frozen && self.from.contains(&to) {
             w.frozen_both.insert(to);
+            let ready = |set: &[WorkerId]| {
+                let can = set.iter().filter(|v| resolved.contains(v)).count();
+                can >= config.faults().quorum(set.len())
+            };
+            w.frozen_unready |= self
+                .mover_index(from)
+                .is_some_and(|m| !ready(&self.movers[m].1));
         }
         if let Some(pin) = pin {
             if self.mutant == Mutant::MoveWithoutFloor && !self.from.contains(&to) {
@@ -668,7 +876,7 @@ impl MoveModel {
             w.net.insert(Envelope {
                 from: to,
                 to: from,
-                msg: Msg::MoveReply(reply),
+                msg: Msg::MoveReply(reply, life, recorded),
             });
         }
     }
@@ -728,6 +936,14 @@ impl MoveModel {
         for m in &mut w.movers {
             m.ticked = false;
         }
+        for v in 0..w.voters.len() {
+            if let Voter::Recovering(recovery) = &w.voters[v] {
+                let mut recovery = recovery.clone();
+                let ask = recovery.tick();
+                self.ask(w, v, &recovery, ask);
+                w.voters[v] = Voter::Recovering(recovery);
+            }
+        }
     }
 
     /// The first candidate acquires the hold on the old set, with nothing
@@ -765,6 +981,9 @@ impl Model for MoveModel {
                 .iter()
                 .map(|_| Voter::Up(HoldVoter::new(), self.from.clone()))
                 .collect(),
+            lives: vec![1; self.voters.len()],
+            recorded: vec![BTreeMap::new(); self.voters.len()],
+            resolved: BTreeSet::new(),
             candidates: self
                 .candidates
                 .iter()
@@ -794,11 +1013,14 @@ impl Model for MoveModel {
             net: Net::default(),
             sink: Fence::with_scheme(VoterSet::new(Instance::default(), keys), MODEL),
             faults: self.faults,
+            losses: self.losses,
             crashed: false,
             released: false,
             epochs: BTreeMap::new(),
             shared: false,
             frozen_voted: false,
+            frozen_unready: false,
+            recovered: false,
             targets: BTreeSet::new(),
             sink_regressed: false,
             sink_split: false,
@@ -815,6 +1037,13 @@ impl Model for MoveModel {
             sink_took_new_after_refusal: false,
         };
         self.prelude(&mut w);
+        for (v, id) in self.voters.iter().enumerate() {
+            if self.joiners_lost && !self.from.contains(id) {
+                self.forget(&mut w, v);
+            } else {
+                w.resolved.insert(*id);
+            }
+        }
         vec![w]
     }
 
@@ -869,8 +1098,11 @@ impl Model for MoveModel {
         for (v, &id) in w.voters.iter().zip(&self.voters) {
             match v {
                 Voter::Up(..) if crash => actions.push(Action::Crash(id)),
-                Voter::Up(..) => {}
+                Voter::Up(..) | Voter::Recovering(_) => {}
                 Voter::Down(..) => actions.push(Action::Restart(id)),
+            }
+            if w.losses > 0 && matches!(v, Voter::Up(..)) && self.bears(w, id) {
+                actions.push(Action::Forget(id));
             }
         }
     }
@@ -948,6 +1180,11 @@ impl Model for MoveModel {
                 };
                 w.voters[v] = Voter::Down(voter.durable(), voter.moving().clone(), set.clone());
             }
+            Action::Forget(id) => {
+                w.losses -= 1;
+                let v = self.voter_index(id)?;
+                self.forget(&mut w, v);
+            }
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
                 let Voter::Down(d, m, set) = &w.voters[v] else {
@@ -971,6 +1208,9 @@ impl Model for MoveModel {
             Property::always("a set moves to one set", |_, w: &World| {
                 w.targets.len() <= 1
             }),
+            Property::always("a set freezes for one that can vote", |_, w: &World| {
+                !w.frozen_unready
+            }),
             Property::always("the sink never takes an older epoch", |_, w: &World| {
                 !w.sink_regressed
             }),
@@ -982,6 +1222,7 @@ impl Model for MoveModel {
                 |_, w: &World| !w.sink_unmoved,
             ),
             Property::sometimes("the hold moved", |_, w: &World| w.moved),
+            Property::sometimes("a voter recovered", |_, w: &World| w.recovered),
             Property::sometimes(
                 "a voter frozen on the old set is installed on the new one",
                 |_, w: &World| w.frozen_then_installed,

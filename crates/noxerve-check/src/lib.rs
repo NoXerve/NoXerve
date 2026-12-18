@@ -207,6 +207,12 @@ pub enum Mutant {
     /// Candidates that do not drop replies from a voter's lifetime that a
     /// recovery ended.
     UnfencedRecovery,
+    /// A voter that lost its state and has not recovered says that it can
+    /// vote, so a move freezes the old set for a new one that cannot.
+    UnreadyMove,
+    /// A voter that recovers does not see the moves that the voters it
+    /// reads sealed, and takes itself for one that the new set never had.
+    UnreadSeal,
 }
 
 /// Hands `request` from candidate `from` to `voter`, with the planted bug

@@ -37,10 +37,11 @@ fn trace(m: &MoveModel, path: Path<World, Action>) -> String {
     out
 }
 
-const SAFETY: [&str; 6] = [
+const SAFETY: [&str; 7] = [
     "each epoch has one holder",
     "a frozen voter votes on nothing",
     "a set moves to one set",
+    "a set freezes for one that can vote",
     "the sink never takes an older epoch",
     "the sink takes one holder per epoch",
     "the sink takes a new set's certificate only after the moves",
@@ -124,6 +125,76 @@ fn a_hold_moves_from_three_voters_to_one_set_of_more() {
             "a new epoch on the new set",
         ],
     );
+}
+
+/// The voters that join the set come back without their state, told of the
+/// old set only, and each has to recover before it votes: the hold moves
+/// all the same, and not before a quorum of the new set can vote.
+#[test]
+fn a_hold_moves_to_voters_that_lost_their_state() {
+    let m = MoveModel {
+        joiners_lost: true,
+        ..MoveModel::new(&[1, 2, 3], HORIZON, faults())
+    };
+    let reached = [
+        "the hold moved",
+        "a voter recovered",
+        "the holder confirms on the new set",
+        "a new epoch on the new set",
+    ];
+    check(&m, &reached);
+}
+
+/// Voters lose their state at any point of a move, one after another, and
+/// hear of the old set only: each finds the set it belongs to, and no epoch
+/// is held twice.
+#[test]
+fn voters_that_lose_their_state_around_a_move_find_their_set() {
+    let m = MoveModel {
+        losses: 2,
+        ..MoveModel::new(&[1, 2, 3], HORIZON, 0)
+    };
+    check(
+        &m,
+        &[
+            "the hold moved",
+            "a voter recovered",
+            "a new epoch on the new set",
+        ],
+    );
+}
+
+/// A planted bug: a voter that has not recovered says that it can vote.
+/// The old set is frozen for a new one that has no quorum.
+#[test]
+fn a_move_to_voters_that_cannot_vote_is_found() {
+    let m = MoveModel {
+        mutant: Mutant::UnreadyMove,
+        joiners_lost: true,
+        ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
+    };
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let path = c
+        .discovery("a set freezes for one that can vote")
+        .expect("a freeze for a set that cannot vote is found");
+    eprintln!("{}", trace(&m, path));
+}
+
+/// A planted bug: a voter that recovers does not see the move that the old
+/// set sealed, so it does not read the new set, where it voted. The epoch
+/// it granted there is granted again.
+#[test]
+fn a_recovery_that_misses_a_sealed_move_is_found() {
+    let m = MoveModel {
+        mutant: Mutant::UnreadSeal,
+        losses: 1,
+        ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
+    };
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let path = c
+        .discovery("each epoch has one holder")
+        .expect("an epoch held twice is found");
+    eprintln!("{}", trace(&m, path));
 }
 
 /// A planted bug: a voter that promised a move still grants and confirms

@@ -185,7 +185,9 @@ pub(crate) struct Replicas {
     /// The keys whose register or counter replica does not know yet what it
     /// answered before this worker lost its state.
     unresolved: Mutex<BTreeSet<RegisterKey>>,
-    /// Whether any key was ever among them.
+    /// Whether this worker knows again all that it knew before a loss.
+    restored_now: tokio::sync::watch::Sender<bool>,
+    /// Whether any key was ever among the unresolved ones.
     lost_before: AtomicBool,
     /// The workers known to have lost their state, this one among them,
     /// and the incarnation each started again in: what it answered before
@@ -331,6 +333,7 @@ impl Replicas {
             amnesia: AtomicBool::new(false),
             firsts: tokio::sync::RwLock::new(()),
             unresolved: Mutex::new(BTreeSet::new()),
+            restored_now: tokio::sync::watch::Sender::new(false),
             lost_before: AtomicBool::new(false),
             losses: Mutex::new(BTreeMap::new()),
             recording: tokio::sync::Mutex::new(()),
@@ -690,10 +693,12 @@ impl Replicas {
                 if let Err(e) = self.store_unheard(mesh) {
                     mesh.fault(format!("cannot store whom this worker has not heard: {e}"));
                 }
+                self.note_restored(mesh);
             }
             pins::Output::Settled | pins::Output::Grown => {
                 if o == pins::Output::Settled {
                     self.resolve_all(mesh);
+                    self.note_restored(mesh);
                 }
                 for hold in mesh.holds.values() {
                     hold.pins_changed();

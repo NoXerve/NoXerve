@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod losses;
+
 /// A cheap signature scheme for tests: a key names its worker in its first
 /// 8 bytes, and a signature is a keyed hash of the message. Nothing here
 /// forges another worker's signature, so it stands in for Ed25519.
@@ -2629,7 +2631,9 @@ fn a_hold_used_alone_moves_to_three_with_its_holder() {
 
     // The freeze reaches the old voter; its seal waits.
     let (mut m, out) = w.mover(ballot(1, 1), &[1], &[1, 2, 3]);
-    w.deliver(&mut m, out, |_, r| matches!(r, MoveRequest::Freeze { .. }));
+    w.deliver(&mut m, out, |_, r| {
+        matches!(r, MoveRequest::Look { .. } | MoveRequest::Freeze { .. })
+    });
     // The holder's confirm is refused, and says a move is under way.
     w.events.clear();
     let out = w.cands.get_mut(&1).unwrap().confirm();
@@ -2741,7 +2745,7 @@ fn two_movers_with_different_sets_move_to_one() {
     let (mut a, out) = w.mover(ballot(1, 10), &[1, 2, 3], &ta);
     // a freezes all three, and seals on voter 1 alone.
     w.deliver(&mut a, out, |v, r| {
-        matches!(r, MoveRequest::Freeze { .. }) || v == 1
+        matches!(r, MoveRequest::Look { .. } | MoveRequest::Freeze { .. }) || v == 1
     });
     // b freezes 1 and 2 under a larger ballot, finds a's seal on 1, and
     // seals a's set.

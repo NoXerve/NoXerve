@@ -253,3 +253,41 @@ fn a_key_grows_to_workers_that_are_still_recovering() {
     assert!(written(l.go(1, one, three, Some(8), three)));
     assert_eq!(read(l.go(1, three, three, None, three)), Some(Some(8)));
 }
+
+/// A growth that waits for the workers that join, which are down or have
+/// not recovered, asks nothing of the old set that stops it: however long it
+/// waits, reads and writes of the old set complete, in between and at once.
+/// Given up there, it leaves nothing behind.
+#[test]
+fn a_set_goes_on_while_its_growth_waits_for_the_new_one() {
+    for (old, new, all) in [
+        (&S[..1], &[2, 3][..], &S[..]),
+        (&S[..], &[4, 5, 6, 7][..], &[1, 2, 3, 4, 5, 6, 7][..]),
+    ] {
+        let mut l = Losses::new(old, new);
+        assert!(written(l.go(1, old, old, Some(0), old)));
+        for &w in new {
+            l.lose(w, old);
+        }
+        // What the growth asks meets the replicas in the middle of every
+        // operation, too.
+        let no = l.g.op();
+        let (mut grow, mut out) = Operation::grow((9, 1), majority(old), 1, no, all.to_vec());
+        for value in 1..40 {
+            for (to, q) in std::mem::take(&mut out) {
+                let reply = l.serve(9, old, to, q);
+                assert_eq!(grow.handle(to, reply), []);
+            }
+            assert_eq!(grow.outcome(), None);
+            assert!(written(l.go(1, old, old, Some(value), old)), "{value}");
+            assert_eq!(read(l.go(2, old, old, None, old)), Some(Some(value)));
+            out = grow.tick();
+            out.extend(grow.resend());
+        }
+        assert!(grow.is_held_up());
+        for w in old {
+            let d = l.g.ws[w].durable();
+            assert!(!d.moving && d.sealed.is_none() && d.set == *old);
+        }
+    }
+}

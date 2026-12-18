@@ -19,10 +19,27 @@ const ASK_AGAIN: u32 = 3;
 
 impl Replicas {
     /// The register keys whose replica or epoch counter does not know yet
-    /// what it answered before this worker lost its state.
-    #[allow(dead_code)]
-    pub(crate) fn unresolved(&self) -> usize {
-        self.unresolved.lock().expect("unresolved lock").len()
+    /// what it answered before this worker lost its state, and the holds
+    /// whose voter does not.
+    pub(crate) fn unresolved(&self, mesh: &Mesh) -> usize {
+        let keys = self.unresolved.lock().expect("unresolved lock").len();
+        keys + mesh.holds.values().filter(|h| h.is_unresolved()).count()
+    }
+
+    /// Whether this worker is restored ([`crate::Worker::restored`]).
+    pub(crate) fn restored(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.restored_now.subscribe()
+    }
+
+    /// Tells the program once this worker is restored. Called after each
+    /// step that may be the last one. Once it is, it stays so: a key is
+    /// unresolved only if it was listed after a loss, and it is listed
+    /// before whoever named it counts as heard.
+    pub(crate) fn note_restored(&self, mesh: &Mesh) {
+        let heard = mesh.pins(|p| p.is_settled() && p.unheard().is_empty());
+        if heard && self.unresolved(mesh) == 0 && !self.restored_now.send_replace(true) {
+            mesh.restored();
+        }
     }
 
     /// Notes whether the replicas of key `k` are resolved.
@@ -117,8 +134,8 @@ impl Replicas {
                 .await;
             }
         }
-        let mut restoring = self.restoring.lock().expect("restoring lock");
-        restoring.remove(k);
+        self.restoring.lock().expect("restoring lock").remove(k);
+        self.note_restored(mesh);
     }
 
     /// Changes the replicas of `k` with `step`, and stores them.
