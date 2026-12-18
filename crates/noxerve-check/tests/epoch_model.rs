@@ -8,11 +8,12 @@
 //! compare-and-set against a read without faults. With
 //! `NOXERVE_MODEL_FAULTS` at 1 or more (the nightly run), the first gets
 //! that budget, and the compare-and-set runs against an increment instead
-//! (about 5 million states each).
+//! (31 million different states with one fault, and 13 million).
 //!
 //! Longer runs, with five operations and three faults, and three clients
-//! with two compare-and-sets and three reads, are explored by random walks: `NOXERVE_MODEL_STATES` states for each (5 million by
-//! default; the nightly run takes 300 million).
+//! with two compare-and-sets and three reads, are explored by random walks:
+//! `NOXERVE_MODEL_STATES` states for each (5 million by default; the nightly
+//! run takes 300 million).
 
 use std::sync::Mutex;
 use std::time::Instant;
