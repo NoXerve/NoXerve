@@ -443,6 +443,7 @@ impl Hold {
                 return Err(HoldError::Stopped);
             }
             st.contend = true;
+            st.withdrawn = false;
             if let Some(t) = HoldRt::holding(&st) {
                 return Ok(t);
             }
@@ -471,6 +472,7 @@ impl Hold {
             }
             st.keep |= st.contend;
             st.contend = true;
+            st.withdrawn = false;
             st.trying += 1;
             st.kick = true;
             self.rt.refresh(&self.mesh, &mut st);
@@ -673,6 +675,7 @@ impl Hold {
         let (let_go, handed, not_handed) = {
             let mut st = self.rt.lock();
             st.contend = false;
+            st.withdrawn = true;
             if HoldRt::holding(&st).is_none() {
                 // An attempt still under way is given up, so that it
                 // cannot win a hold this worker no longer wants.
@@ -800,6 +803,10 @@ struct RtState {
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
     contend: bool,
+    /// The program asked for the hold and gave up, or let it go, and has
+    /// not asked since: a handover that answers a `back` sent before that
+    /// is not wanted any more.
+    withdrawn: bool,
     acquiring: usize,
     trying: usize,
     keep: bool,
@@ -866,6 +873,7 @@ impl Drop for Busy<'_> {
             && self.rt.options.assign == Assign::Contend
         {
             st.contend = false;
+            st.withdrawn = !self.trying;
             // Between rounds, it releases an epoch it kept for a handover.
             self.rt.wake.notify_one();
         }
@@ -947,6 +955,7 @@ impl HoldRt {
                 candidate: None,
                 cand_voters: Vec::new(),
                 contend,
+                withdrawn: false,
                 acquiring: 0,
                 trying: 0,
                 keep: false,
@@ -1122,6 +1131,7 @@ impl HoldRt {
                 return;
             }
             st.contend = false;
+            st.withdrawn = true;
             let successor = match self.options.assign {
                 Assign::Runtime => self.successor(mesh, &st),
                 Assign::Contend => None,
@@ -1741,14 +1751,22 @@ impl HoldRt {
                     st.voters = Some(voters);
                 }
                 if let PeerMessage::TakeOver {
-                    token, certificate, ..
+                    token,
+                    certificate,
+                    back,
+                    ..
                 } = &message
                 {
                     // The hold was handed to this worker: it takes it. One
                     // that has had the hold since is told of an earlier
-                    // handover, and does not ask for it again.
+                    // handover, and does not ask for it again. One whose
+                    // program gave up after it claimed the hold with a
+                    // `back` lets it go.
                     let late = (st.candidate.as_ref()).is_some_and(|c| c.has_held(*token));
-                    st.contend |= !late;
+                    if !late && !(*back && st.withdrawn) {
+                        st.contend = true;
+                        st.withdrawn = false;
+                    }
                     self.refresh(mesh, &mut st);
                     if let Some(c) = certificate
                         && st.candidate.as_ref().is_some_and(|cand| cand.certified(c))
@@ -2251,10 +2269,12 @@ pub(crate) fn peer_to_wire(m: PeerMessage) -> HoldPeer {
             token,
             certificate,
             version,
+            back,
         } => HoldPeer::TakeOver {
             token: token_to_wire(token),
             certificate: certificate.as_ref().map(certificate_to_wire),
             version,
+            back,
         },
     }
 }
@@ -2278,6 +2298,7 @@ fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
             token,
             certificate,
             version,
+            back,
         } => PeerMessage::TakeOver {
             token: token_from_wire(token),
             certificate: match certificate {
@@ -2285,6 +2306,7 @@ fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
                 None => None,
             },
             version,
+            back,
         },
     })
 }

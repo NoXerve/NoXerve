@@ -922,6 +922,7 @@ fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
             token: next,
             certificate: Some(certificate),
             version: 0,
+            back: false,
         },
     );
     assert_eq!(c.holding(), None);
@@ -967,6 +968,7 @@ fn a_late_handover_is_taken_once_enough_voters_answered() {
             token: next,
             certificate: Some(certificate),
             version: 0,
+            back: false,
         },
     );
     w.run(30, out);
@@ -1009,6 +1011,7 @@ fn an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists() {
             token: next,
             certificate: Some(certificate),
             version: 0,
+            back: false,
         },
     );
     w.cands.insert(30, c);
@@ -1060,6 +1063,7 @@ fn a_candidate_releasing_an_older_epoch_takes_a_newer_handover() {
             token: next,
             certificate: Some(certificate),
             version: 0,
+            back: false,
         },
     );
     assert_eq!(c.holding(), Some(next));
@@ -1105,6 +1109,7 @@ fn a_successor_away_from_its_handover_clears_it_on_back() {
             token: next_token(old),
             certificate: Some(late),
             version: 0,
+            back: false,
         },
     );
     assert_eq!(c30.holding(), None);
@@ -1128,6 +1133,7 @@ fn a_take_over_needs_a_valid_certificate_for_this_lifetime() {
                 token: certificate.token,
                 certificate: Some(certificate),
                 version: 0,
+                back: false,
             },
         )
     };
@@ -1499,6 +1505,7 @@ fn a_word_to_ask_that_comes_late_is_ignored() {
         token: token(epoch),
         certificate: None,
         version: 0,
+        back: false,
     };
     let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(20));
     w.run(10, out);
@@ -1510,6 +1517,58 @@ fn a_word_to_ask_that_comes_late_is_ignored() {
     assert!(c10.is_idle());
     c10.handle_peer(20, ask(3));
     assert!(c10.is_attempting());
+}
+
+/// A handover says whether it answers a `back`; a member that no longer
+/// wants the hold does not ask for it at such a word, but does when the
+/// holder's program handed it over.
+#[test]
+fn a_handover_says_whether_it_answers_a_back() {
+    let sent = |out: Vec<Output>| {
+        let mut said = out.into_iter().filter_map(|o| match o {
+            Output::Peer(20, PeerMessage::TakeOver { back, .. }) => Some(back),
+            _ => None,
+        });
+        said.next()
+    };
+    for asked in [false, true] {
+        let mut w = World::new(&[(10, 1)]);
+        w.rounds(20);
+        assert_eq!(w.holders(), [(10, token(1))]);
+        let c10 = w.cands.get_mut(&10).unwrap();
+        let mut queue = match asked {
+            true => c10.handle_peer(
+                20,
+                PeerMessage::Back {
+                    rank: 0,
+                    version: 0,
+                    incarnation: 1,
+                    token: token(1),
+                },
+            ),
+            false => c10.hand_over(lifetime(20)),
+        };
+        let mut back = None;
+        for o in std::mem::take(&mut queue) {
+            if let Output::Request(v, req) = o {
+                let reply = w.voters.get_mut(&v).unwrap().handle(10, &req);
+                let c10 = w.cands.get_mut(&10).unwrap();
+                back = back.or(sent(c10.handle(v, sign(v, 10, reply))));
+            }
+        }
+        assert_eq!(back, Some(asked));
+
+        let mut c20 = HoldCandidate::new(20, 1, config(), 0);
+        c20.set_contending(false);
+        let word = PeerMessage::TakeOver {
+            token: token(2),
+            certificate: None,
+            version: 0,
+            back: asked,
+        };
+        c20.handle_peer(10, word);
+        assert_eq!(c20.is_attempting(), !asked);
+    }
 }
 
 #[test]
@@ -1524,6 +1583,7 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
             token: token(0),
             certificate: None,
             version: 0,
+            back: false,
         },
     );
     for o in out {
@@ -2016,6 +2076,7 @@ fn a_successor_refuses_a_handover_it_cannot_act_on() {
                 token: token(4),
                 certificate: Some(votes(token(4), lifetime(30))),
                 version,
+                back: false,
             },
         )
     };

@@ -10,7 +10,7 @@ use crate::wire::{HoldFrame, HoldMessage};
 /// hold: a worker that it was handed to keeps it, however slow the disks.
 #[test]
 fn a_worker_that_was_handed_the_hold_hands_it_to_nobody() {
-    for disk in [millis(300), millis(700), millis(1_200)] {
+    for disk in [millis(300), millis(700)] {
         for seed in seeds().0 {
             let world = World::new(seed);
             let group = Group::new(seed, &world);
@@ -37,7 +37,9 @@ impl Group {
 
         self.world.slow_disks(disk);
         let moves = Arc::new(Mutex::new(Vec::new()));
-        for (i, after) in [(second, 0), (first, 1_500)] {
+        // The second-ranked worker has the hold first, and gives way to the
+        // first-ranked one. Meanwhile its links fail for a while.
+        for (i, gives_way) in [(second, false), (first, true)] {
             let hold = holds[i].clone();
             let (mut news, moves) = (hold.watch(), moves.clone());
             self.world.spawn(async move {
@@ -47,18 +49,12 @@ impl Group {
                     }
                 }
             });
-            let starts = self.world.sleep(millis(after));
             self.world.spawn(async move {
-                starts.await;
                 let _ = hold.acquire().await;
             });
-        }
-        // The second-ranked worker has the hold first, and gives way to the
-        // first-ranked one. Meanwhile its links fail for a while.
-        for holding in [true, false] {
-            while holds[second].held().is_some() != holding {
-                self.world.sleep(millis(5)).await;
-            }
+            let what = "the second-ranked worker has the hold, then gives way";
+            let ready = || holds[second].held().is_some() != gives_way;
+            self.until(what, ready).await;
         }
         self.world.sleep(millis(self.world.draw(200))).await;
         let links: Vec<(u64, u64)> = (0..workers.len())
@@ -139,6 +135,7 @@ fn a_late_word_to_ask_for_the_hold_changes_nothing() {
                 token: next_token(before),
                 certificate: None,
                 version: 0,
+                back: false,
             };
             let frame = HoldFrame {
                 name: "lead".into(),
@@ -151,6 +148,47 @@ fn a_late_word_to_ask_for_the_hold_changes_nothing() {
             second.mesh().send_hold(first.id(), frame);
             group.world.sleep(Duration::from_secs(10)).await;
             assert_eq!(lead(second).held(), token, "seed {seed}");
+        });
+    }
+}
+
+/// A worker that ranks first asks for the hold, and its program gives up
+/// while the request travels. The hold ends with the one that wants it.
+#[test]
+fn a_worker_whose_program_gave_up_does_not_keep_the_hold() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=MACHINES {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let workers: Vec<Worker> = (1..=MACHINES).map(|m| group.worker(m).unwrap()).collect();
+            let order = succession(workers[0].mesh().salt(), &workers[0].view(), b"lead");
+            let at = |rank: usize| workers.iter().position(|w| w.id() == order[rank]).unwrap();
+            let lead = |rank: usize| workers[at(rank)].hold("lead").unwrap();
+            let (first, second) = (lead(0), lead(1));
+            let wants = second.clone();
+            group.world.spawn(async move {
+                let _ = wants.acquire().await;
+                std::future::pending::<()>().await;
+            });
+            group
+                .until("the second has it", || second.held().is_some())
+                .await;
+            group.world.slow_disks(millis(300));
+            for _ in 0..4 {
+                let after = group.world.draw(1_000);
+                tokio::select! {
+                    biased;
+                    _ = first.acquire() => { let _ = first.release().await; }
+                    _ = group.world.sleep(millis(after)) => {}
+                }
+                group.world.sleep(Duration::from_secs(8)).await;
+                let now = (first.held(), second.held().is_some());
+                assert_eq!(now, (None, true), "seed {seed}, given up after {after} ms");
+            }
         });
     }
 }

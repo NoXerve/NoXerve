@@ -530,6 +530,19 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     token: grant(5),
                     certificate: Some(certificate()),
                     version: 6,
+                    back: false,
+                },
+            }),
+        ),
+        (
+            "hold peer take-over that answers a back, without a certificate",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                message: HoldPeer::TakeOver {
+                    token: grant(5),
+                    certificate: None,
+                    version: 6,
+                    back: true,
                 },
             }),
         ),

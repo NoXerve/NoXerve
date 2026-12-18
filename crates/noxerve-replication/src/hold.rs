@@ -456,6 +456,9 @@ pub enum PeerMessage {
         /// The sender's state version: the successor holds only at this
         /// version or a newer one.
         version: u64,
+        /// It answers the receiver's [`Back`](Self::Back): a receiver that
+        /// no longer wants the hold lets it go.
+        back: bool,
     },
 }
 
@@ -1028,6 +1031,8 @@ pub struct HoldCandidate {
     /// The newest token it released or gave up: a handover of this token
     /// or an older one, arriving late, is not taken.
     let_go: Option<Stamp>,
+    /// The handover under way answers a `back`.
+    answers_back: bool,
     /// The newest epoch it handed to a successor: the successor's, never
     /// this member's to release.
     handed: Option<Stamp>,
@@ -1059,6 +1064,7 @@ impl HoldCandidate {
             pending: None,
             held: None,
             let_go: None,
+            answers_back: false,
             handed: None,
             keys: BTreeMap::new(),
             evicted: BTreeSet::new(),
@@ -1549,6 +1555,7 @@ impl HoldCandidate {
                             token: next_token(token),
                             certificate: None,
                             version: self.version,
+                            back: self.answers_back,
                         },
                     ),
                 ];
@@ -1834,6 +1841,7 @@ impl HoldCandidate {
                                         token: next,
                                         certificate: Some(certificate.clone()),
                                         version: self.version,
+                                        back: self.answers_back,
                                     },
                                 ),
                                 Output::Event(HoldEvent::HandedOver {
@@ -1921,11 +1929,13 @@ impl HoldCandidate {
                 self.highest = self.highest.max(token);
                 let mine = self.release_token(token);
                 match self.state {
-                    State::Holding { .. } if rank < self.rank && version >= self.version => self
-                        .hand_over(Holder {
+                    State::Holding { .. } if rank < self.rank && version >= self.version => {
+                        self.answers_back = true;
+                        self.give_up(Some(Holder {
                             worker: from,
                             incarnation,
-                        }),
+                        }))
+                    }
                     State::Holding { .. } => Vec::new(),
                     // A voter names this member as holder while it does not
                     // hold, as when a take-over to it is late or lost. If it
@@ -1954,6 +1964,7 @@ impl HoldCandidate {
                 token,
                 certificate,
                 version,
+                back,
             } => {
                 // An epoch newer than the one handed over supersedes it: the
                 // votes for it were gathered while another holder was
@@ -2006,7 +2017,7 @@ impl HoldCandidate {
                         _ => Vec::new(),
                     };
                 }
-                if self.has_held(token) {
+                if self.has_held(token) || (back && !self.contends) {
                     return Vec::new();
                 }
                 self.ask_now()
@@ -2107,6 +2118,7 @@ impl HoldCandidate {
     /// the votes of a quorum this member sends the successor its
     /// certificate. Does nothing unless holding.
     pub fn hand_over(&mut self, successor: Holder) -> Vec<Output> {
+        self.answers_back = false;
         self.give_up(Some(successor))
     }
 

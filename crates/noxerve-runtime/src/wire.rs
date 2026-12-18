@@ -1176,7 +1176,7 @@ pub enum HoldPeer {
     /// "The hold is yours under `token`, by this certificate"; without one,
     /// "ask now".
     TakeOver {
-        /// The epoch handed over, or the newest the sender knows.
+        /// The epoch after the one the sender held.
         token: HoldToken,
         /// The certificate of the epoch's grant to the receiver.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1184,6 +1184,9 @@ pub enum HoldPeer {
         /// The sender's state version; the receiver holds only at this
         /// version or a newer one.
         version: u64,
+        /// It answers the receiver's `back`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        back: bool,
     },
 }
 
@@ -2082,6 +2085,7 @@ mod tests {
                     },
                     certificate: Some(certificate()),
                     version: 6,
+                    back: true,
                 },
             },
         }));
