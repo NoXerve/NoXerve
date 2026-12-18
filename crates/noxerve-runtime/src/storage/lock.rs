@@ -30,6 +30,10 @@ pub(super) fn lock(path: &Path) -> Result<Option<Lock>> {
     // every file so.
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
+    // A key is written into the file that is made here: no other account
+    // may ever have had it open.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = match options.open(path) {
         // A key that the worker may only read can be locked all the same.
         Err(e) if refuses_writes(&e) => File::open(path).map_err(|_| e)?,
@@ -97,6 +101,18 @@ mod tests {
         assert!(held.is_some());
         assert_eq!(std::fs::read(&key).unwrap(), b"secret");
         assert!(lock(&of_key(&key)).unwrap().is_none());
+    }
+
+    /// The file is private from the start, not once something is in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_made_to_be_locked_is_for_this_account_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/key");
+        let _held = lock(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     /// A key that is mounted read-only.
