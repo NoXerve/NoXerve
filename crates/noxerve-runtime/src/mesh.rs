@@ -170,7 +170,7 @@ pub(crate) struct MeshConfig {
 /// One worker's networking state. See the module documentation.
 pub(crate) struct Mesh {
     me: WorkerId,
-    incarnation: Incarnation,
+    pub(crate) incarnation: Incarnation,
     /// The newest start known of every other worker.
     starts: Arc<KnownStarts>,
     key: Arc<PeerKey>,
