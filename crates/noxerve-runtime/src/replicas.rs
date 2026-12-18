@@ -1261,6 +1261,7 @@ impl Replicas {
         // Refused before anything is kept for the key: a request may name
         // any.
         if let Some(refused) = self.refused(mesh, &k, set, &request) {
+            self.confirm(mesh, &k, set);
             return Some(refused);
         }
         let turn = self.turn(&k);

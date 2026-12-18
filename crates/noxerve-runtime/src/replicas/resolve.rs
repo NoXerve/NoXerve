@@ -13,6 +13,10 @@ use super::*;
 /// How many keys this worker resolves at a time.
 const AT_ONCE: usize = 16;
 
+/// How many times a replica that was never pinned asks again whether a set
+/// is the key's. The next request that names the set starts over.
+const ASK_AGAIN: u32 = 3;
+
 impl Replicas {
     /// The register keys whose replica or epoch counter does not know yet
     /// what it answered before this worker lost its state.
@@ -141,16 +145,46 @@ impl Replicas {
         }
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let started = register::Recovery::start(self.me, &replica, op_no);
-        self.read(mesh, k, op_no, started).await
+        self.read(mesh, k, op_no, started, None).await
     }
 
-    /// Runs a recovery that started as operation `op_no` until it ends.
+    /// Asks, in a task, the members of `set` whether it is the set of key
+    /// `k`, for a replica that was never pinned and refused it: this worker
+    /// did not see the key's first use, and learned of other workers since,
+    /// so placement gives it another set than it gave then. Once a quorum of
+    /// `set` belongs to it, the replica does too. Without this the key's
+    /// set would have one member fewer than it counts on.
+    pub(super) fn confirm(&self, mesh: &Arc<Mesh>, k: &RegisterKey, set: &[WorkerId]) {
+        if !set.contains(&self.me) || !self.restores(k) {
+            return;
+        }
+        let (mesh, k, set) = (mesh.clone(), k.clone(), set.to_vec());
+        mesh.driver.clone().spawn(async move {
+            let this = &mesh.state;
+            let op_no = this.next.fetch_add(1, Ordering::Relaxed) + 1;
+            let started = register::Recovery::confirm(this.me, this.incarnation, set, op_no);
+            let found = this.read(&mesh, &k, op_no, started, Some(ASK_AGAIN)).await;
+            if let Some(found) = found {
+                this.settle(&mesh, &k, |r| {
+                    if r.register.set().is_empty() {
+                        r.register.recover(&found);
+                    }
+                })
+                .await;
+            }
+            this.restoring.lock().expect("restoring lock").remove(&k);
+        });
+    }
+
+    /// Runs a recovery that started as operation `op_no` until it ends, or
+    /// until it asked `again` times without ending, if that is given.
     async fn read(
         &self,
         mesh: &Arc<Mesh>,
         k: &RegisterKey,
         op_no: u64,
         (mut recovery, out): (register::Recovery<Vec<u8>>, Outgoing<Vec<u8>>),
+        mut again: Option<u32>,
     ) -> Option<RegisterDurable<Vec<u8>>> {
         let (tx, mut replies) = mpsc::unbounded_channel();
         self.operations
@@ -187,10 +221,13 @@ impl Replicas {
                     }
                     None => break None,
                 },
-                on = mesh.ticks(RESEND_TICKS) => match on {
-                    true => send(recovery.set(), recovery.resend()),
-                    false => break None,
-                },
+                on = mesh.ticks(RESEND_TICKS) => {
+                    if !on || again == Some(0) {
+                        break None;
+                    }
+                    again = again.map(|n| n - 1);
+                    send(recovery.set(), recovery.resend());
+                }
             }
         };
         self.operations
