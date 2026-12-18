@@ -1,0 +1,18 @@
+# Code files still over 1,000 lines (docs/style.md, "Code"). The CI step
+# "Code files of at most 1,000 lines" fails if a file here is within the
+# limit or gone, so this list only gets shorter.
+crates/noxerve-check/src/bus.rs
+crates/noxerve-check/src/hold_model.rs
+crates/noxerve-replication/src/hold.rs
+crates/noxerve-replication/src/hold/signed.rs
+crates/noxerve-replication/src/hold/tests.rs
+crates/noxerve-replication/src/register.rs
+crates/noxerve-runtime/src/blob.rs
+crates/noxerve-runtime/src/hold.rs
+crates/noxerve-runtime/src/machines/sim.rs
+crates/noxerve-runtime/src/machines/sim/blobs.rs
+crates/noxerve-runtime/src/mesh.rs
+crates/noxerve-runtime/src/mesh/relay.rs
+crates/noxerve-runtime/src/replicas.rs
+crates/noxerve-runtime/src/wire.rs
+crates/noxerve-runtime/src/worker.rs

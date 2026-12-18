@@ -258,12 +258,15 @@ async fn pinned_blobs_stay_and_unpinned_ones_go_after_the_grace_period() {
             .all(|w| w.blob(FILES).unwrap().ids().is_empty())
     })
     .await;
-    // Nothing is left on disk either.
-    for i in 0..2 {
-        for hash in [xid.0, yid.0] {
-            assert!(!item_path(dir.path(), i, &hash).exists());
-        }
-    }
+    // Nothing stays on disk either: the files go after the entries.
+    until("no file is left", || {
+        (0..2).all(|i| {
+            [xid.0, yid.0]
+                .iter()
+                .all(|hash| !item_path(dir.path(), i, hash).exists())
+        })
+    })
+    .await;
     for w in workers {
         w.shutdown().await;
     }

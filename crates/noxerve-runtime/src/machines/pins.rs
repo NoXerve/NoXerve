@@ -174,10 +174,9 @@ pub(crate) enum Output {
         object: Object,
     },
     /// Every worker answered: for each register key listed, the set it is
-    /// pinned to ([`Pins::set_of`]), and whether a growth reached it. Store
-    /// each key's replica, and each hold's voter set ([`Pins::hold_set`]),
-    /// then give [`Input::Stored`].
-    Learned(BTreeMap<Key, PinnedSet>),
+    /// pinned to. Store each key's replica, and each hold's voter set
+    /// ([`Pins::hold_set`]), then give [`Input::Stored`].
+    Learned(BTreeMap<Key, Learned>),
     /// After the catch-up, worker `from`, not heard since this worker lost
     /// its state, named these pins of `object`: store a replica for each
     /// key that has none, then give [`Input::Took`].
@@ -208,6 +207,31 @@ pub(crate) struct PinnedSet {
     /// Whether the worker that named it is pinned to it. One that is not
     /// learned it of another, and counts in no quorum of it.
     pub(crate) pinned: bool,
+}
+
+/// What a catch-up learned of a register key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Learned {
+    /// The set it is pinned to ([`Pins::set_of`]).
+    pub(crate) pin: PinnedSet,
+    /// If that is a first set: the other first sets named. Only the replica
+    /// of a worker that lost its state needs them, to tell which of them it
+    /// was on (`noxerve_replication::sets`).
+    pub(crate) rivals: Vec<Vec<WorkerId>>,
+}
+
+impl Learned {
+    fn new(pin: PinnedSet, named: &[NamedSet]) -> Self {
+        let first = |p: &&PinnedSet| !pin.is_grown() && !p.is_grown() && p.set != pin.set;
+        let rivals: BTreeSet<_> = (named.iter().map(|(_, p)| p).filter(first))
+            .map(|p| p.set.clone())
+            .filter(|set| !set.is_empty())
+            .collect();
+        Self {
+            rivals: rivals.into_iter().collect(),
+            pin,
+        }
+    }
 }
 
 impl PinnedSet {
@@ -349,6 +373,11 @@ impl Pins {
             .copied()
             .filter(|w| !set.contains(w))
             .collect()
+    }
+
+    /// Whether `worker` is in the universe.
+    pub(crate) fn has_seen(&self, worker: WorkerId) -> bool {
+        self.universe.contains(&worker)
     }
 
     /// The universe, sorted.
@@ -512,7 +541,7 @@ impl Pins {
         let sets = c
             .listed
             .iter()
-            .filter_map(|(k, named)| Some((k.clone(), self.set_of(named)?)))
+            .filter_map(|(k, named)| Some((k.clone(), Learned::new(self.set_of(named)?, named))))
             .collect();
         out.push(Output::Learned(sets));
     }
@@ -587,6 +616,18 @@ impl Pins {
         let mut named = self.named(name).to_vec();
         named.retain(|(w, _)| scope(*w));
         self.set_of(&named).map(|p| p.set)
+    }
+
+    /// Every set that the workers `scope` takes named for hold `name`.
+    pub(crate) fn hold_named(
+        &self,
+        name: &str,
+        scope: impl Fn(WorkerId) -> bool,
+    ) -> BTreeSet<(Vec<WorkerId>, Vec<WorkerId>)> {
+        let named = self.named(name).iter().filter(|(w, _)| scope(*w));
+        named
+            .map(|(_, p)| (p.set.clone(), p.from.clone()))
+            .collect()
     }
 
     fn settle(&mut self, out: &mut Vec<Output>) {
@@ -1105,7 +1146,10 @@ mod tests {
                 listed(3, hold("h"), vec![], true),
             ],
         );
-        let learned = BTreeMap::from([(("r".to_string(), b"k".to_vec()), grown(vec![2, 3]))]);
+        let learned = BTreeMap::from([(
+            ("r".to_string(), b"k".to_vec()),
+            Learned::new(grown(vec![2, 3]), &[]),
+        )]);
         assert_eq!(
             trace,
             vec![

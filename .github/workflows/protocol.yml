@@ -1,6 +1,7 @@
 # The protocol checks, each night and on demand: the hold, epoch counter
 # and register models with a larger fault budget, every order in which
-# three workers pin a first set while one may go down, and a sweep of the
+# three workers pin a first set while one may go down, the joins of workers
+# that start together with a cut link or a crash, and a sweep of the
 # simulation bus over fresh seeds, in shards. Every change already runs the
 # models at a smaller budget and a fixed set of seeds in the tests of ci.yml; these
 # checks have a workflow of their own so that their status badge shows
@@ -35,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, register growth, first set, calls, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, epoch model, register model, register growth, first set, joins, calls, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -69,6 +70,12 @@ jobs:
           cargo test --release --locked -p noxerve-runtime --lib first_set -- --nocapture --include-ignored
           NOXERVE_SIM_SEEDS=20000 \
             cargo test --release --locked -p noxerve-runtime --lib a_group_that_grows -- --nocapture
+        run: cargo test --release --locked -p noxerve-check --test register_model -- --nocapture --test-threads 1
+      - name: Joins, every order of events with a cut link or a crash, and a million random orders
+        if: ${{ matrix.check == 'joins' }}
+        env:
+          NOXERVE_JOIN_SWEEP: full
+        run: cargo test --release --locked -p noxerve-runtime --lib machines::join -- --nocapture --test-threads 1
       - name: Calls bus, 20,000 seeds
         if: ${{ matrix.check == 'calls' }}
         run: |

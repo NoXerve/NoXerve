@@ -174,6 +174,12 @@ pub trait Listener: Send + Sync {
 
     /// Waits for the next authenticated, admitted connection.
     async fn accept(&self) -> Result<Box<dyn Connection>, LinkError>;
+
+    /// Stops listening, closes the connections accepted here, and returns
+    /// once the address is free for another listener. The connections must
+    /// have no other use left. Dropping a listener stops it too, but leaves
+    /// the connections open, and the address taken while they are.
+    async fn release(self: Box<Self>) {}
 }
 
 /// An authenticated connection to one peer, carrying frames both ways.

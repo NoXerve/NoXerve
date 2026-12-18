@@ -649,6 +649,7 @@ impl HoldModel {
                 };
                 // Recorded, durably, before the answer leaves.
                 let answer = RecoveryAnswer {
+                    resolved: true,
                     durable: voter.durable(),
                     moving: voter.moving().clone(),
                     set: self.voters().to_vec(),

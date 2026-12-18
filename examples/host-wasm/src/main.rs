@@ -113,7 +113,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::Restored => say!("event: restored"),
             Event::Fault(e) => say!("event: fault {e}"),
-            _ => {}
+            Event::Superseded { incarnation } => {
+                say!("event: superseded by start {incarnation}");
+            }
+            other => say!("event: {other:?}"),
         })
         .wasm(wasm);
     if let Some(addr) = &args.join {

@@ -904,6 +904,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             "hold recovery: the answer, once the recovery is recorded",
             hold(HoldMessage::Recovery(HoldRecoveryAnswer {
                 asked: vec![10, 20, 30],
+                lost: false,
                 highest: grant(5),
                 holder: Some(HOLDER),
                 released: false,
@@ -914,6 +915,20 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     worker: 20,
                     incarnation: 3,
                 }],
+            })),
+        ),
+        (
+            "hold recovery: a voter that recovers itself",
+            hold(HoldMessage::Recovery(HoldRecoveryAnswer {
+                asked: vec![10, 20, 30],
+                lost: true,
+                highest: grant(0),
+                holder: None,
+                released: false,
+                version: 0,
+                moving: None,
+                voters: vec![],
+                recovered: vec![],
             })),
         ),
         (
@@ -988,6 +1003,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             hold(HoldMessage::PinAnswer {
                 id: 9,
                 voters: vec![10, 20, 30],
+                grew_from: vec![10],
                 pinned: true,
                 universe: vec![10, 20, 30, 40],
                 view: vec![10, 20, 30],
@@ -1001,6 +1017,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             hold(HoldMessage::PinAnswer {
                 id: 9,
                 voters: Vec::new(),
+                grew_from: Vec::new(),
                 pinned: false,
                 universe: vec![10, 20, 30, 40],
                 view: vec![10, 20, 30],

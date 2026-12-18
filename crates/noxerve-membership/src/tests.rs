@@ -1,0 +1,652 @@
+//! Tests of one member, driven by hand: joins, heartbeats, probes,
+//! suspicions and verdicts.
+
+use super::*;
+use std::collections::BTreeSet;
+
+mod clusters;
+mod merge;
+
+fn test_draws(id: WorkerId, seed: u64) -> NodeDraws {
+    NodeDraws::new(
+        noxerve_placement::draw::DrawKey::derive(&seed.to_be_bytes()),
+        id,
+        1,
+    )
+}
+
+fn new(id: WorkerId) -> Membership {
+    Membership::new(
+        id,
+        format!("test://{id}"),
+        Meta::new(),
+        Config::default(),
+        test_draws(id, 1),
+    )
+}
+
+fn alive(id: WorkerId, incarnation: u64) -> Update {
+    Update {
+        id,
+        incarnation,
+        status: Status::Alive,
+        addr: format!("test://{id}"),
+        meta: Meta::new(),
+        accuser: None,
+    }
+}
+
+fn with(u: Update, status: Status) -> Update {
+    Update { status, ..u }
+}
+
+fn gossip(heartbeat: u64, gossip: Vec<Update>) -> Message {
+    Message::Gossip { heartbeat, gossip }
+}
+
+fn ack(heartbeat: u64, seq: u64) -> Message {
+    Message::Ack {
+        heartbeat,
+        seq,
+        digest: 0,
+        gossip: vec![],
+    }
+}
+
+fn nack(heartbeat: u64, seq: u64) -> Message {
+    Message::Nack { heartbeat, seq }
+}
+
+/// Member 1, started alone, then told of members `others`.
+fn with_members(others: impl IntoIterator<Item = WorkerId>) -> Membership {
+    let mut m = new(1);
+    m.join([]);
+    let all: Vec<Update> = others.into_iter().map(|id| alive(id, 0)).collect();
+    let from = all[0].id;
+    m.receive(from, gossip(0, all));
+    m
+}
+
+/// Runs `rounds` rounds of `m`. Every message of a round goes to
+/// `answer`, whose answers (sender, message) `m` receives before its
+/// next round. The others run at the same pace: `answer` gets the
+/// round number to use as their heartbeat.
+fn drive(
+    m: &mut Membership,
+    rounds: u64,
+    mut answer: impl FnMut(u64, &Outgoing) -> Vec<(WorkerId, Message)>,
+) -> Vec<Event> {
+    let mut events = Vec::new();
+    for _ in 0..rounds {
+        let out = m.tick();
+        events.extend(out.events);
+        let round = m.round();
+        let mut queue: VecDeque<Outgoing> = out.messages.into();
+        while let Some(o) = queue.pop_front() {
+            for (from, reply) in answer(round, &o) {
+                let out = m.receive(from, reply);
+                events.extend(out.events);
+                queue.extend(out.messages);
+            }
+        }
+    }
+    events
+}
+
+/// Everyone answers: pings with acks, ping-reqs with the target's ack.
+fn everyone_answers(round: u64, o: &Outgoing) -> Vec<(WorkerId, Message)> {
+    match o.message {
+        Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+        Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), ack(round, seq))],
+        _ => vec![],
+    }
+}
+
+#[test]
+fn join_through_any_member_returns_the_list() {
+    let mut a = new(1);
+    a.join([]);
+    a.receive(3, gossip(0, vec![alive(3, 0)]));
+    let mut b = new(2);
+    let out = b.join(["test://1".to_string()]);
+    assert_eq!(out.messages.len(), 1);
+    assert_eq!(out.messages[0].addr.as_deref(), Some("test://1"));
+    let out = a.receive(2, out.messages[0].message.clone());
+    assert_eq!(out.events, vec![Event::Joined(2)]);
+    let reply = out.messages[0].clone();
+    assert_eq!(reply.to, Some(2));
+    let out = b.receive(1, reply.message);
+    assert!(b.is_joined());
+    assert_eq!(out.events.len(), 2);
+    assert_eq!(b.view().members(), &[1, 2, 3]);
+    assert_eq!(a.view().members(), &[1, 2, 3]);
+}
+
+#[test]
+fn a_join_tries_the_next_address_after_its_rounds_or_at_once_when_unreachable() {
+    let mut b = new(2);
+    let seeds = ["test://1".to_string(), "test://3".to_string()];
+    let out = b.join(seeds);
+    let first = out.messages[0].addr.clone().expect("an address");
+    // The next round: no answer yet, the other address.
+    let out = b.tick();
+    let joins: Vec<_> = out
+        .messages
+        .iter()
+        .filter(|o| matches!(o.message, Message::Join { .. }))
+        .collect();
+    assert_eq!(joins.len(), 1);
+    let second = joins[0].addr.clone().expect("an address");
+    assert_ne!(first, second);
+    // The link driver could not reach it: back to the first at once.
+    let out = b.unreachable(&second);
+    assert_eq!(out.messages[0].addr.as_deref(), Some(first.as_str()));
+    // Reports about other addresses change nothing.
+    assert!(b.unreachable("test://9").messages.is_empty());
+}
+
+/// A worker restarts with the same id, so with incarnation 0, while the
+/// group remembers its earlier life at a higher incarnation: alive, or
+/// declared dead. The list it gets back names its earlier life, and it
+/// refutes it with a higher incarnation, which brings it back.
+#[test]
+fn a_member_that_restarts_with_its_id_is_admitted_again() {
+    for earlier in [Status::Alive, Status::Dead, Status::Left] {
+        let mut a = new(1);
+        a.join([]);
+        let old = Update {
+            addr: "test://old".into(),
+            ..with(alive(2, 7), earlier)
+        };
+        a.receive(3, gossip(0, vec![old]));
+        assert_eq!(a.view().members().contains(&2), earlier.in_view());
+
+        let mut b = new(2);
+        let out = b.join(["test://1".to_string()]);
+        let out = a.receive(2, out.messages[0].message.clone());
+        let out = b.receive(1, out.messages[0].message.clone());
+        assert!(b.is_joined());
+        assert_eq!(b.incarnation(), 8, "after {earlier:?}");
+        assert!(out.events.contains(&Event::Joined(1)));
+        // Its next message carries the refutation.
+        let rumors = b.gossip(Some(1));
+        let out = a.receive(2, gossip(1, rumors));
+        assert!(a.view().members().contains(&2), "after {earlier:?}");
+        assert_eq!(a.member(2).unwrap().addr, "test://2");
+        assert_eq!(a.member(2).unwrap().incarnation, 8);
+        if !earlier.in_view() {
+            assert!(out.events.contains(&Event::Joined(2)));
+        }
+    }
+}
+
+#[test]
+fn precedence_follows_incarnation_then_status() {
+    let mut m = new(1);
+    m.join([]);
+    m.receive(2, gossip(0, vec![alive(2, 5)]));
+    let epoch = m.epoch();
+    // Older news is ignored.
+    m.receive(3, gossip(0, vec![with(alive(2, 4), Status::Dead)]));
+    assert_eq!(m.status(2), Some(Status::Alive));
+    // Same incarnation: suspect beats alive, alive does not undo it.
+    let out = m.receive(3, gossip(0, vec![with(alive(2, 5), Status::Suspect)]));
+    assert_eq!(out.events, vec![Event::Suspected(2)]);
+    m.receive(3, gossip(0, vec![alive(2, 5)]));
+    assert_eq!(m.status(2), Some(Status::Suspect));
+    assert_eq!(m.epoch(), epoch, "a suspicion does not change the view");
+    // A higher incarnation refutes.
+    let out = m.receive(3, gossip(0, vec![alive(2, 6)]));
+    assert_eq!(out.events, vec![Event::Recovered(2)]);
+    // Dead is final for that incarnation, and leaves the view.
+    let out = m.receive(3, gossip(0, vec![with(alive(2, 6), Status::Dead)]));
+    assert_eq!(out.events, vec![Event::Died(2)]);
+    assert_eq!(m.epoch(), epoch + 1);
+    assert!(!m.view().contains(2));
+    m.receive(3, gossip(0, vec![alive(2, 6)]));
+    assert_eq!(m.status(2), Some(Status::Dead));
+    // Unless the member comes back with a higher incarnation.
+    let out = m.receive(3, gossip(0, vec![alive(2, 7)]));
+    assert_eq!(out.events, vec![Event::Joined(2)]);
+    assert_eq!(m.epoch(), epoch + 2);
+}
+
+#[test]
+fn a_suspicion_about_me_is_refuted() {
+    let mut m = with_members([2]);
+    let out = m.receive(
+        2,
+        Message::Ping {
+            heartbeat: 4,
+            seq: 9,
+            target: 1,
+            digest: 0,
+            gossip: vec![with(alive(1, 0), Status::Suspect)],
+        },
+    );
+    assert_eq!(out.events, vec![Event::Refuted { incarnation: 1 }]);
+    let Message::Ack { seq: 9, gossip, .. } = &out.messages[0].message else {
+        panic!("expected an ack, got {:?}", out.messages);
+    };
+    assert!(
+        gossip.contains(&alive(1, 1)),
+        "the ack carries the refutation"
+    );
+}
+
+#[test]
+fn every_message_carries_the_heartbeat_and_a_fresh_one_counts_once() {
+    let mut m = with_members([2, 3]);
+    for _ in 0..3 {
+        let out = m.tick();
+        for o in &out.messages {
+            assert_eq!(o.message.heartbeat(), m.round());
+        }
+    }
+    assert_eq!(m.round(), 3);
+    let before = m.progress();
+    m.receive(2, gossip(5, vec![]));
+    m.receive(2, gossip(5, vec![]));
+    m.receive(2, gossip(4, vec![]));
+    assert_eq!(m.progress(), before + 1, "one fresh heartbeat");
+    assert_eq!(m.heartbeat_of(2), Some(5));
+    m.receive(2, gossip(6, vec![]));
+    m.receive(3, gossip(1, vec![]));
+    assert_eq!(m.progress(), before + 3);
+    // A member that restarted counts again from its new incarnation.
+    m.receive(3, gossip(1, vec![alive(2, 1)]));
+    m.receive(2, gossip(1, vec![]));
+    assert_eq!(m.heartbeat_of(2), Some(1));
+    assert_eq!(m.progress(), before + 4);
+    // Unknown members count nothing.
+    m.receive(9, gossip(100, vec![]));
+    assert_eq!(m.progress(), before + 4);
+}
+
+#[test]
+fn nacks_make_a_missed_probe_conclusive() {
+    let mut m = with_members(2..=5);
+    let mut first = None;
+    let events = drive(&mut m, 3, |round, o| match o.message {
+        Message::Ping { target, .. } if first.is_none() || first == Some(target) => {
+            first = Some(target);
+            vec![]
+        }
+        Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+        Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, seq))],
+        _ => vec![],
+    });
+    let target = first.expect("a probe went out");
+    assert!(events.contains(&Event::Suspected(target)), "{events:?}");
+    assert_eq!(m.local_health(), 0);
+}
+
+#[test]
+fn a_probe_without_controls_accuses_nobody_and_raises_local_health() {
+    let mut m = with_members(2..=5);
+    // Nobody answers anything, helpers included: the fault may be this
+    // member's own.
+    let mut first = None;
+    let events = drive(&mut m, 30, |_, o| {
+        if let Message::Ping { target, seq, .. } = o.message
+            && first.is_none()
+        {
+            first = Some((target, seq));
+        }
+        vec![]
+    });
+    let (target, seq) = first.expect("a probe went out");
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Suspected(_))),
+        "{events:?}"
+    );
+    assert!(m.local_health() >= 3, "health {}", m.local_health());
+    assert!(m.is_degraded());
+    // One nack is not enough either: the controls are two.
+    let mut m = with_members(2..=5);
+    let mut nacked = false;
+    let events = drive(&mut m, 30, |round, o| match o.message {
+        Message::PingReq { seq, .. } if !nacked => {
+            nacked = true;
+            vec![(o.to.expect("helper"), nack(round, seq))]
+        }
+        _ => vec![],
+    });
+    assert!(nacked);
+    assert!(!events.iter().any(|e| matches!(e, Event::Suspected(_))));
+    // A late answer to the first probe brings no suspicion.
+    let health = m.local_health();
+    let out = m.receive(target, ack(100, seq));
+    assert!(out.events.is_empty());
+    assert!(m.local_health() <= health);
+}
+
+#[test]
+fn a_helper_nacks_after_a_full_round_of_its_own() {
+    let mut m = with_members([2, 3]);
+    let out = m.receive(
+        2,
+        Message::PingReq {
+            heartbeat: 1,
+            seq: 77,
+            target: 3,
+            target_addr: "test://3".into(),
+            gossip: vec![],
+        },
+    );
+    assert!(matches!(
+        out.messages[0].message,
+        Message::Ping { target: 3, .. }
+    ));
+    let nacks = |out: &Output| {
+        out.messages
+            .iter()
+            .filter(|o| matches!(o.message, Message::Nack { seq: 77, .. }))
+            .count()
+    };
+    // The round in which it arrived ends: not yet.
+    assert_eq!(nacks(&m.tick()), 0);
+    // A full round passed.
+    let out = m.tick();
+    assert_eq!(nacks(&out), 1);
+    assert_eq!(
+        out.messages.iter().find(|o| o.to == Some(2)).unwrap().to,
+        Some(2)
+    );
+    assert_eq!(nacks(&m.tick()), 0, "once");
+    // A late ack from the target is still relayed.
+    let out = m.receive(3, ack(9, 2));
+    assert!(
+        out.messages
+            .iter()
+            .any(|o| o.to == Some(2) && matches!(o.message, Message::Ack { seq: 77, .. })),
+        "{:?}",
+        out.messages
+    );
+}
+
+/// The driver hands over the messages that arrived before a round:
+/// however long the process stood still, an ack that waited in its
+/// queue counts, and no round is "late".
+#[test]
+fn answers_that_waited_in_the_queue_count() {
+    let mut m = with_members([2, 3, 4]);
+    let out = m.tick();
+    let (target, seq) = out
+        .messages
+        .iter()
+        .find_map(|o| match o.message {
+            Message::Ping { target, seq, .. } => Some((target, seq)),
+            _ => None,
+        })
+        .expect("a probe");
+    // The process stops; the ack waits in its queue, then comes first.
+    let out = m.receive(target, ack(50, seq));
+    assert!(out.events.is_empty());
+    let events = drive(&mut m, 10, everyone_answers);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(m.local_health(), 0);
+}
+
+/// Hearing from the target in any message answers the probe: it made
+/// progress.
+#[test]
+fn a_fresh_heartbeat_from_the_target_answers_its_probe() {
+    let mut m = with_members([2, 3, 4]);
+    let out = m.tick();
+    let target = out
+        .messages
+        .iter()
+        .find_map(|o| match o.message {
+            Message::Ping { target, .. } => Some(target),
+            _ => None,
+        })
+        .expect("a probe");
+    m.receive(target, gossip(1, vec![]));
+    let events = drive(&mut m, 6, |round, o| match o.message {
+        Message::Ping { target: t, .. } if t == target => vec![],
+        Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+        Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, seq))],
+        _ => vec![],
+    });
+    // Its next probe (a pass later) may miss; the first one did not.
+    assert!(
+        events.iter().all(|e| *e != Event::Suspected(target)) || m.round() > 3,
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_silent_member_is_suspected_then_dead() {
+    let mut m = with_members(2..=5);
+    let mut asked = 0;
+    let mut pinged = false;
+    let events = drive(&mut m, 120, |round, o| match o.message {
+        Message::Ping { target: 2, .. } => {
+            pinged = true;
+            vec![]
+        }
+        Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+        // Asked to help, the others cannot reach 2 either and say so.
+        Message::PingReq { target: 2, seq, .. } => {
+            asked += 1;
+            vec![(o.to.expect("helper"), nack(round, seq))]
+        }
+        _ => vec![],
+    });
+    assert!(pinged);
+    assert!(asked >= 1, "indirect probes went out");
+    assert!(events.contains(&Event::Suspected(2)));
+    assert!(events.contains(&Event::Died(2)));
+    assert_eq!(m.view().members(), &[1, 3, 4, 5]);
+    assert_eq!(
+        m.local_health(),
+        0,
+        "every helper nacked: not this member's fault"
+    );
+}
+
+#[test]
+fn a_confirmed_suspicion_waits_for_the_others_progress() {
+    let mut m = with_members(2..=8);
+    let n = m.len();
+    let need = m.config().suspicion_rounds(n);
+    assert_eq!(m.config().confirmations_in(n), 3);
+    // Three accusers of 2's incarnation 0.
+    for accuser in [3, 4, 5] {
+        let u = Update {
+            accuser: Some(accuser),
+            ..with(alive(2, 0), Status::Suspect)
+        };
+        m.receive(accuser, gossip(0, vec![u]));
+    }
+    assert_eq!(m.status(2), Some(Status::Suspect));
+    // However many rounds pass, without others' progress no verdict.
+    let events = drive(&mut m, 50, |_, _| vec![]);
+    assert!(!events.contains(&Event::Died(2)));
+    // Many rounds with fresh heartbeats from one member are not
+    // enough: they must come from `witnesses` members.
+    for beat in 1..=need * 3 {
+        m.receive(6, gossip(beat, vec![]));
+        assert!(!m.tick().events.contains(&Event::Died(2)));
+    }
+    // Hearing from the suspect starts the count again.
+    m.receive(2, gossip(1, vec![]));
+    assert!(!m.tick().events.contains(&Event::Died(2)));
+    // Many fresh heartbeats from three members in one round count once.
+    for beat in 1..=need * 3 {
+        m.receive(6 + beat % 3, gossip(1_000 + beat, vec![]));
+    }
+    assert!(!m.tick().events.contains(&Event::Died(2)));
+    for beat in 2..need {
+        m.receive(6 + beat % 3, gossip(2_000 + beat, vec![]));
+        assert!(!m.tick().events.contains(&Event::Died(2)));
+    }
+    m.receive(6, gossip(3_000, vec![]));
+    let out = m.tick();
+    assert!(out.events.contains(&Event::Died(2)), "{:?}", out.events);
+}
+
+#[test]
+fn an_unconfirmed_suspicion_waits_longer_and_checks_first() {
+    let c = Config::default();
+    let n = 8;
+    assert!(c.suspicion_rounds_after(n, 0) > c.suspicion_rounds_after(n, 1));
+    assert!(c.suspicion_rounds_after(n, 1) > c.suspicion_rounds_after(n, 2));
+    assert_eq!(c.suspicion_rounds_after(n, 2), c.suspicion_rounds(n));
+    let mut m = with_members(2..=8);
+    let u = Update {
+        accuser: Some(3),
+        ..with(alive(2, 0), Status::Suspect)
+    };
+    m.receive(3, gossip(0, vec![u]));
+    let wait = c.suspicion_rounds_after(n, 0);
+    // Every round brings fresh heartbeats from 6, 7 and 8; everyone
+    // but 2 answers, and helpers nack the probes of 2.
+    let mut probed = 0;
+    let mut answer = |round: u64, o: &Outgoing| match o.message {
+        Message::Ping { target: 2, .. } => {
+            probed += 1;
+            vec![]
+        }
+        Message::Ping { seq, target, .. } => vec![(target, ack(round, seq))],
+        Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, seq))],
+        _ => vec![],
+    };
+    let mut died = None;
+    for round in 1..=wait + 12 {
+        for id in 6..=8 {
+            m.receive(id, gossip(10_000 + round, vec![]));
+        }
+        if drive(&mut m, 1, &mut answer).contains(&Event::Died(2)) {
+            died = Some(round);
+            break;
+        }
+    }
+    // This member's own probes of 2 miss too, so it accuses 2 as well:
+    // two accusers, not the three that confirm. The verdict waits for
+    // the longer wait, and this member probed 2 itself before it.
+    let died = died.expect("a verdict");
+    assert!(died > c.suspicion_rounds_after(n, 1), "{died} rounds");
+    assert!(wait > c.suspicion_rounds_after(n, 1));
+    assert!(probed >= 2, "{probed}");
+}
+
+#[test]
+fn the_first_accuser_tells_the_observers_who_probe_out_of_turn() {
+    let mut m = with_members(2..=12);
+    let observers = m.observers_of(2);
+    assert_eq!(observers.len(), m.config().observers);
+    assert!(!observers.contains(&2));
+    // Every member with the same view computes the same observers.
+    let mut other = Membership::new(
+        7,
+        "test://7",
+        Meta::new(),
+        Config::default(),
+        test_draws(7, 99),
+    );
+    other.join([]);
+    let all: Vec<Update> = (1..=12).filter(|&i| i != 7).map(|i| alive(i, 0)).collect();
+    other.receive(1, gossip(0, all));
+    assert_eq!(other.observers_of(2), observers);
+    // 1 accuses 2 and tells its observers.
+    let mut told = BTreeSet::new();
+    drive(&mut m, 6, |round, o| match &o.message {
+        Message::Ping { target: 2, .. } => vec![],
+        Message::Ping { seq, target, .. } => vec![(*target, ack(round, *seq))],
+        Message::PingReq { seq, .. } => vec![(o.to.expect("helper"), nack(round, *seq))],
+        Message::Gossip { gossip, .. }
+            if gossip
+                .iter()
+                .any(|u| u.id == 2 && u.status == Status::Suspect) =>
+        {
+            told.insert(o.to.expect("an observer"));
+            vec![]
+        }
+        _ => vec![],
+    });
+    if m.status(2) == Some(Status::Suspect) {
+        let expected: BTreeSet<WorkerId> = observers.iter().copied().filter(|&o| o != 1).collect();
+        assert_eq!(told, expected);
+    }
+    // An observer that hears the accusation probes the suspect in its
+    // next round, out of turn.
+    let observed = (2..=12)
+        .find(|&s| other.observers_of(s).contains(&7))
+        .expect("7 observes someone");
+    let u = Update {
+        accuser: Some(1),
+        ..with(alive(observed, 0), Status::Suspect)
+    };
+    other.receive(1, gossip(1, vec![u]));
+    let out = other.tick();
+    assert!(
+        out.messages
+            .iter()
+            .any(|o| matches!(o.message, Message::Ping { target, .. } if target == observed)),
+        "{:?}",
+        out.messages
+    );
+}
+
+#[test]
+fn an_isolated_member_is_degraded_until_it_hears_progress() {
+    let mut m = with_members([2, 3]);
+    let rounds = u64::from(m.config().degraded_rounds);
+    drive(&mut m, rounds - 1, |_, _| vec![]);
+    assert!(!m.is_degraded());
+    m.tick();
+    assert!(m.is_degraded());
+    m.receive(2, gossip(1, vec![]));
+    assert!(!m.is_degraded());
+}
+
+#[test]
+fn a_group_of_two_counts_its_own_rounds() {
+    let mut m = with_members([2]);
+    let mut pings = 0;
+    let events = drive(&mut m, 30, |_, o| {
+        if matches!(o.message, Message::Ping { target: 2, .. }) {
+            pings += 1;
+        }
+        assert!(!matches!(o.message, Message::PingReq { .. }));
+        vec![]
+    });
+    let c = m.config();
+    assert!(pings >= c.alone_misses);
+    assert!(events.contains(&Event::Suspected(2)));
+    assert!(events.contains(&Event::Died(2)), "{events:?}");
+}
+
+#[test]
+fn leaving_announces_itself() {
+    let mut m = with_members([2]);
+    let out = m.leave();
+    assert!(m.has_left());
+    assert!(!m.view().contains(1));
+    let Message::Gossip { gossip: g, .. } = &out.messages[0].message else {
+        panic!("expected gossip");
+    };
+    assert_eq!(g[0].status, Status::Left);
+    let mut other = new(2);
+    other.join([]);
+    other.receive(1, gossip(0, vec![alive(1, 0)]));
+    let out = other.receive(1, out.messages[0].message.clone());
+    assert_eq!(out.events, vec![Event::Left(1)]);
+}
+
+#[test]
+fn tombstones_expire_after_the_others_progress() {
+    let mut m = with_members([3, 4]);
+    m.receive(3, gossip(0, vec![with(alive(2, 3), Status::Dead)]));
+    assert_eq!(m.status(2), Some(Status::Dead));
+    // Rounds alone do not expire it.
+    drive(&mut m, 500, |_, _| vec![]);
+    assert_eq!(m.status(2), Some(Status::Dead));
+    for beat in 1..=m.config().tombstone_heartbeats {
+        m.receive(3, gossip(beat, vec![]));
+    }
+    m.tick();
+    assert_eq!(m.status(2), None);
+}

@@ -262,6 +262,9 @@ struct DurableRegister {
     /// The replica lost its state and has not recovered yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recovering: bool,
+    /// While it recovers: the other first sets named for the key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rivals: Vec<Vec<WorkerId>>,
     /// The key's epoch counter replica.
     #[serde(default)]
     counter: DurableCounter,
@@ -432,7 +435,9 @@ impl Replicas {
                 let k = (name.clone(), key);
                 let replicas = KeyReplicas {
                     register: if d.recovering {
-                        RegisterReplica::recovering_from(register, self.incarnation)
+                        let mut r = RegisterReplica::recovering_from(register, self.incarnation);
+                        d.rivals.iter().for_each(|set| r.name(set));
+                        r
                     } else {
                         RegisterReplica::from_durable(register, self.incarnation)
                     },
@@ -472,6 +477,19 @@ impl Replicas {
         root.join(UNIVERSE).write(&wire::to_cbor(&known))?;
         let _ = self.dir.set(root);
         Ok(fresh)
+    }
+
+    /// The losses of state that this worker recorded, in all its replicas
+    /// or in one: starts of other workers that it answered.
+    pub(crate) fn recoveries(&self) -> Vec<(WorkerId, Incarnation)> {
+        let registers = self.registers.lock().expect("registers lock");
+        let recorded = registers.values().flat_map(|r| {
+            let counter = &r.counter.durable().recovered;
+            r.register.durable().recovered.iter().chain(counter)
+        });
+        let losses = self.losses.lock().expect("losses lock");
+        let whole = losses.iter().map(|(&w, &i)| (w, i));
+        whole.chain(recorded.copied()).collect()
     }
 
     /// Marks this worker as one that lost its state: it was a member
@@ -673,7 +691,10 @@ impl Replicas {
                 mesh.driver.clone().spawn(async move {
                     let stored = match &object {
                         Object::Register(name) => {
-                            let of = |(key, pin)| ((name.clone(), key), pin);
+                            let of = |(key, pin)| {
+                                let rivals = Vec::new();
+                                ((name.clone(), key), pins::Learned { pin, rivals })
+                            };
                             let pins = pins.into_iter().map(of).collect();
                             Replicas::store_pins(&mesh, &pins, true).await
                         }
@@ -762,7 +783,7 @@ impl Replicas {
     /// [`Replicas::catch_up`] says, and each hold's voter set. Returns
     /// whether all of it is stored; if not, the worker stays one that has
     /// not caught up, and a later start catches up again.
-    async fn take_listed(mesh: &Arc<Mesh>, listed: BTreeMap<RegisterKey, pins::PinnedSet>) -> bool {
+    async fn take_listed(mesh: &Arc<Mesh>, listed: BTreeMap<RegisterKey, pins::Learned>) -> bool {
         let this = &mesh.state;
         if !Self::store_pins(mesh, &listed, this.is_amnesic()).await {
             return false;
@@ -795,11 +816,11 @@ impl Replicas {
     /// lost its state. Returns whether all of it is stored.
     async fn store_pins(
         mesh: &Arc<Mesh>,
-        listed: &BTreeMap<RegisterKey, pins::PinnedSet>,
+        listed: &BTreeMap<RegisterKey, pins::Learned>,
         lost: bool,
     ) -> bool {
         let this = &mesh.state;
-        for (k, pin) in listed {
+        for (k, pins::Learned { pin, rivals }) in listed {
             this.learn(mesh, &pin.set);
             let turn = this.turn(k);
             let _turn = turn.lock().await;
@@ -809,7 +830,16 @@ impl Replicas {
                 .expect("registers lock")
                 .get(k)
                 .cloned();
-            if held.as_ref().is_some_and(|r| !r.register.set().is_empty()) {
+            if let Some(mut known) = held.clone().filter(|r| !r.register.set().is_empty()) {
+                // One that still looks for its set reads this one too.
+                let before = known.register.rivals().len();
+                let first = pin.from.is_empty().then_some(&pin.set);
+                for set in first.into_iter().chain(rivals) {
+                    known.register.name(set);
+                }
+                if known.register.rivals().len() > before && !this.commit(mesh, k, known).await {
+                    return false;
+                }
                 continue;
             }
             // The key's epoch counter replica may have answered while
@@ -822,6 +852,9 @@ impl Replicas {
                 RegisterReplica::learned(this.me, &pin.set, &pin.from, lost, this.incarnation);
             for r in this.losses() {
                 register.record(r.worker, r.incarnation);
+            }
+            for set in rivals {
+                register.name(set);
             }
             let next = KeyReplicas { register, counter };
             if !this.commit(mesh, k, next).await {
@@ -2507,6 +2540,7 @@ fn durable_of(r: &KeyReplicas) -> DurableRegister {
         set: d.set.clone(),
         recovered: recovered_to_wire(&d.recovered),
         recovering: r.register.is_recovering(),
+        rivals: r.register.rivals().to_vec(),
         moving: d.moving.clone(),
         sealed: d.sealed.clone().map(register::Seal::into),
         awaiting: d.awaiting,

@@ -623,6 +623,9 @@ pub struct RegisterReplica<V> {
     incarnation: Incarnation,
     durable: RegisterDurable<V>,
     recovering: bool,
+    /// While it recovers: the other sets that workers took for the key's
+    /// first one.
+    rivals: Vec<Vec<WorkerId>>,
 }
 
 impl<V: Clone> Default for RegisterReplica<V> {
@@ -638,6 +641,7 @@ impl<V: Clone> RegisterReplica<V> {
             incarnation,
             durable: RegisterDurable::default(),
             recovering: false,
+            rivals: Vec::new(),
         }
     }
 
@@ -647,6 +651,7 @@ impl<V: Clone> RegisterReplica<V> {
             incarnation,
             durable,
             recovering: false,
+            rivals: Vec::new(),
         }
     }
 
@@ -664,6 +669,7 @@ impl<V: Clone> RegisterReplica<V> {
             incarnation,
             durable,
             recovering: true,
+            rivals: Vec::new(),
         }
     }
 
@@ -694,6 +700,22 @@ impl<V: Clone> RegisterReplica<V> {
             true => Self::recovering_from(durable, incarnation),
             false => Self::from_durable(durable, incarnation),
         }
+    }
+
+    /// While it recovers, takes in that a worker took `set` for the key's
+    /// first set too. Its [`Recovery`] reads that set as well, to tell which
+    /// of them the key was on.
+    pub fn name(&mut self, set: &[WorkerId]) {
+        let known = set.is_empty() || self.durable.set == set;
+        if self.recovering && !known && !self.rivals.iter().any(|r| r == set) {
+            self.rivals.push(set.to_vec());
+        }
+    }
+
+    /// The sets given to [`name`](Self::name) so far. Store them with the
+    /// state.
+    pub fn rivals(&self) -> &[Vec<WorkerId>] {
+        &self.rivals
     }
 
     /// The state to store.
@@ -760,6 +782,7 @@ impl<V: Clone> RegisterReplica<V> {
         }
         self.durable = d;
         self.recovering = false;
+        self.rivals.clear();
     }
 
     /// Handles a request from worker `from`, sent for the replica set `set`

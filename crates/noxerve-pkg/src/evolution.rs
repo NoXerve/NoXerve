@@ -52,7 +52,7 @@
 //! So an old caller's calls still type-check against the new version, and
 //! the new version's results type-check against the old caller's types:
 //! that is what [`evolve`] checks and what the property tests in
-//! `tests/evolution.rs` check against a model of the decoder.
+//! `tests/evolution` check against a model of the decoder.
 //!
 //! # Versions
 //!

@@ -6,6 +6,7 @@ use super::*;
 fn answer(w: &Moves, v: WorkerId) -> RecoveryAnswer {
     let (voter, set) = &w.voters[&v];
     RecoveryAnswer {
+        resolved: true,
         durable: voter.durable(),
         moving: voter.moving().clone(),
         set: set.clone(),

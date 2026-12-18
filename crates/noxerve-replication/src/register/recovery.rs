@@ -24,6 +24,12 @@ impl<V> Placed for RegisterDurable<V> {
     fn sealed(&self) -> Option<(Tag, &[WorkerId])> {
         self.sealed.as_ref().map(|s| (s.ballot, s.to.as_slice()))
     }
+
+    fn is_used(&self) -> bool {
+        // The epoch is the counter's: an increment raises it where it is
+        // stored.
+        self.tag != Tag::default() || self.sealed.is_some() || self.epoch > 0
+    }
 }
 
 /// The smaller quorum of a set of `n` replicas: both are majorities.
@@ -65,7 +71,10 @@ impl<V: Clone> Recovery<V> {
     /// [`resend`](Self::resend) does.
     pub fn start(me: WorkerId, replica: &RegisterReplica<V>, op: u64) -> (Self, Outgoing<V>) {
         let d = replica.durable();
-        let search = Search::new(me, d.set.clone(), d.from.clone());
+        let mut search = Search::new(me, d.set.clone(), d.from.clone());
+        for set in &replica.rivals {
+            search.name(set, &[]);
+        }
         Self::with(replica.incarnation, search, op)
     }
 
@@ -100,6 +109,13 @@ impl<V: Clone> Recovery<V> {
         this.asked.push(this.next());
         let out = this.resend();
         (this, out)
+    }
+
+    /// Takes in that others said the key's first set is `set`. Returns the
+    /// requests to send, if it goes on to read another set.
+    pub fn name(&mut self, set: &[WorkerId]) -> Outgoing<V> {
+        self.search.name(set, &[]);
+        self.follow()
     }
 
     /// The set it reads now, which its requests are sent for.
@@ -145,6 +161,11 @@ impl<V: Clone> Recovery<V> {
         let copy = *state;
         self.search
             .take(from, asked, sets::Answer { resolved, copy });
+        self.follow()
+    }
+
+    /// Goes on to the set to read next, if that is another one.
+    fn follow(&mut self) -> Outgoing<V> {
         let next = self.next();
         if next == self.set() {
             return Vec::new();

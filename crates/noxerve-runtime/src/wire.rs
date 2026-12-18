@@ -13,6 +13,7 @@
 //! |---|---|
 //! | [`Frame::Hello`] | who the sender is: protocol version, service, package digest, listen address, credential and detail |
 //! | [`Frame::Join`] | a newcomer asks the member it contacted to let it into the group |
+//! | [`Frame::Joining`] | the answer of a worker that is joining itself: wait on this link; what it and the workers it waits for depend on |
 //! | [`Frame::Admitted`] | the member's yes to a [`Frame::Join`]: what the newcomer needs to start |
 //! | [`Frame::Refused`] | the member's no to a hello or a join, with the reason; the link closes |
 //! | [`Frame::Membership`] | one membership message (`noxerve-membership`), between workers of one service |
@@ -53,7 +54,7 @@ mod record;
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 4;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -78,6 +79,10 @@ pub enum Frame {
     Hello(Hello),
     /// A newcomer asks to join the sender's group.
     Join(Join),
+    /// The answer to a [`Join`] from a worker that is joining itself: the
+    /// newcomer's answer follows on this link once the sender's own join
+    /// ends. Sent again as the reports in it change.
+    Joining(Joining),
     /// The answer to a [`Join`] that lets the newcomer in.
     Admitted(Admitted),
     /// The receiver refused the sender's hello or join. The sender closes
@@ -158,12 +163,61 @@ pub struct Hello {
 
 /// A newcomer's request to join the receiver's group. The receiver has
 /// already admitted the newcomer's [`Hello`]; it answers with
-/// [`Frame::Admitted`] or [`Frame::Refused`].
+/// [`Frame::Admitted`] or [`Frame::Refused`], or first with
+/// [`Frame::Joining`] if it is joining a group itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Join {
     /// Matches the answer.
     pub id: u64,
+}
+
+/// The most addresses a worker may join through, and so the most starts a
+/// [`Report`] names (protocol.md, section 9.7).
+pub const MAX_JOIN_ADDRESSES: usize = 64;
+
+/// The most reports a [`Joining`] frame carries, and the most a newcomer
+/// keeps from one link (protocol.md, section 9.7).
+pub const MAX_REPORTS: usize = 256;
+
+/// One start of a worker: its id and the incarnation of that start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Start {
+    /// The worker.
+    pub worker: WorkerId,
+    /// Its incarnation.
+    pub incarnation: u64,
+}
+
+/// What one start of a worker that is joining says of its join: which
+/// starts it waits for. Of two reports of one start, the one with the
+/// larger number holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Report {
+    /// The start the report is of.
+    pub of: Start,
+    /// Grows with every change of the report.
+    pub number: u64,
+    /// Whether it starts a group when no admission can reach it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub founds: bool,
+    /// The starts that can still admit it, all of them joining themselves;
+    /// `None` while anyone else can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<Vec<Start>>,
+}
+
+/// The answer to a [`Join`] of a worker that is joining itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Joining {
+    /// The request's id.
+    pub id: u64,
+    /// The sender's own report and those of the starts it depends on, as
+    /// far as they changed since it last sent them on this link.
+    pub reports: Vec<Report>,
 }
 
 /// What a newcomer needs to start: the answer to a [`Join`].
@@ -176,13 +230,17 @@ pub struct Admitted {
     pub worker: WorkerId,
     /// The epoch of the member's view.
     pub epoch: u64,
-    /// The workers in the member's view, and the newcomer if the member
-    /// saw it before this start of it.
+    /// The workers in the member's view.
     pub members: Vec<WorkerId>,
     /// The group's placement seed, from which every member derives the
     /// same placement salt.
     #[serde(with = "plain_bytes")]
     pub seed: Vec<u8>,
+    /// If the member has heard of the newcomer's worker id before this
+    /// start, the newest start it knows of; 0 if it knows none. A newcomer
+    /// without state then lost what it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<noxerve_replication::Incarnation>,
 }
 
 /// A refusal, and why.
@@ -198,6 +256,10 @@ pub struct Refused {
     /// A message for people.
     #[serde(default)]
     pub message: String,
+    /// With the reason `superseded`, the newest incarnation of the sender
+    /// of the hello that the receiver knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<noxerve_replication::Incarnation>,
 }
 
 /// Why a hello or a join was refused.
@@ -210,6 +272,8 @@ pub enum RefusedReason {
     /// The receiver cannot tell the group: it is not in a group yet, or it
     /// has left.
     NotAnnounced,
+    /// The receiver knows a later start of the sender's worker id.
+    Superseded,
     /// Any other reason, and any reason this version does not know.
     #[serde(other)]
     Unknown,
@@ -220,6 +284,7 @@ impl std::fmt::Display for RefusedReason {
         f.write_str(match self {
             RefusedReason::Denied => "denied",
             RefusedReason::NotAnnounced => "not announced",
+            RefusedReason::Superseded => "superseded",
             RefusedReason::Unknown => "unknown",
         })
     }
@@ -1050,6 +1115,10 @@ pub enum HoldMessage {
         /// its candidate uses, if another worker named that one, sorted;
         /// empty if it knows none.
         voters: Vec<WorkerId>,
+        /// The set it grew from, sorted; empty for the hold's first set, or
+        /// if the sender does not know.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        grew_from: Vec<WorkerId>,
         /// Whether the sender's voter is pinned to it.
         pinned: bool,
         /// As in [`StateMessage::RegisterKeysAnswer`].
@@ -1108,6 +1177,10 @@ pub struct HoldRecovery {
 pub struct HoldRecoveryAnswer {
     /// The set that the request named.
     pub asked: Vec<WorkerId>,
+    /// Whether the voter lost its state and recovers itself. The rest then
+    /// says nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lost: bool,
     /// The newest epoch it granted.
     pub highest: HoldToken,
     /// The holder it granted it to.
@@ -2008,6 +2081,8 @@ pub(crate) const META_HEALTH: &str = "health";
 /// spaces.
 pub(crate) const META_HOLD: &str = "hold.";
 
+/// The membership metadata key of a worker's incarnation, in decimal.
+pub(crate) const META_START: &str = "start";
 /// The membership metadata key of a worker's peer ID, in its text form.
 pub(crate) const META_PEER: &str = "peer";
 /// The membership metadata key of the members that hold a direct link to
@@ -2168,17 +2243,46 @@ mod tests {
             detail: BTreeMap::new(),
         }));
         round_trip(Frame::Join(Join { id: 1 }));
+        let start = |worker| Start {
+            worker,
+            incarnation: 2,
+        };
+        round_trip(Frame::Joining(Joining {
+            id: 1,
+            reports: vec![
+                Report {
+                    of: start(1),
+                    number: 3,
+                    founds: true,
+                    on: Some(vec![start(4)]),
+                },
+                Report {
+                    of: start(4),
+                    number: 1,
+                    founds: false,
+                    on: None,
+                },
+            ],
+        }));
         round_trip(Frame::Admitted(Admitted {
             id: 1,
             worker: 7,
             epoch: 3,
             members: vec![1, 7],
             seed: b"lab".to_vec(),
+            earlier: Some(6),
         }));
         round_trip(Frame::Refused(Refused {
             id: 0,
             reason: RefusedReason::NotAnnounced,
             message: "not in a group".into(),
+            incarnation: None,
+        }));
+        round_trip(Frame::Refused(Refused {
+            id: 0,
+            reason: RefusedReason::Superseded,
+            message: "start 9 is known".into(),
+            incarnation: Some(9),
         }));
         round_trip(Frame::Call(Call {
             id: 3,
@@ -2441,6 +2545,7 @@ mod tests {
             message: HoldMessage::PinAnswer {
                 id: 7,
                 voters: vec![1, 2, 3],
+                grew_from: vec![1],
                 pinned: true,
                 universe: vec![1, 2, 3],
                 view: vec![1, 2],

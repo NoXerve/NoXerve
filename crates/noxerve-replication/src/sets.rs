@@ -59,6 +59,32 @@
 //! One answer counts for nothing: that of a worker that lost its state and
 //! has not found out itself ([`Answer::resolved`]). The sets it names are
 //! followed all the same: it learned them of others.
+//!
+//! **First sets.** Nothing decides an object's first set: a worker belongs
+//! to the one it first grants a request, and it is the object's once a
+//! quorum of it belongs to it. A worker that missed the first requests and
+//! learned of a newcomer since may belong to another one alone. So a first
+//! set that a copy names is a **candidate**, and any decided set outranks
+//! it. The search reads `n + 1 − q` others of each candidate. If too many of
+//! them lost their state for that, the candidate drops out, as long as a
+//! worker outside it belongs to a wider one: that worker joined later, asked
+//! everyone, and found that no quorum belonged to the smaller one. A
+//! candidate is **possible** if a quorum of it may belong to it, counting `c` and
+//! those whose answers are missing.
+//!
+//! 1. One that a quorum belongs to without `c` is the object's.
+//! 2. So is the only possible one, if those that belong to it are a quorum
+//!    with `c`. If none is possible, none was ever the object's, and the
+//!    widest serves as well as another.
+//! 3. Else `c` waits for those that have not answered: they can tell the
+//!    candidates apart, or belong to one that nobody named. If those left all lost their state too, they go one
+//!    after another, in the order of their ids, so that each sees what the
+//!    one before it took. The first takes the one candidate in which a
+//!    member holds what an operation stored ([`Placed::is_used`]), or the
+//!    widest if nobody holds anything. An operation that completed in a
+//!    candidate with `c` in its quorum left its mark on a member that was
+//!    read, so none is lost. If there are marks in several, the search does
+//!    not end: an answer could be wrong.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -91,6 +117,11 @@ pub trait Placed {
     /// The growth of [`set`](Self::set) it sealed, or copied the seal of:
     /// the ballot and the new set.
     fn sealed(&self) -> Option<(Self::Ballot, &[WorkerId])>;
+
+    /// Whether the copy holds anything that an operation stores before it
+    /// completes: every operation that completed on the copy's set with the
+    /// copy in its quorum shows here, reads of an unused object excepted.
+    fn is_used(&self) -> bool;
 }
 
 /// One worker's answer to a search.
@@ -154,29 +185,37 @@ pub enum Next<'a, P> {
 pub struct Search<P> {
     me: WorkerId,
     /// The widest decided set known, and the one it grew from.
-    at: (Vec<WorkerId>, Vec<WorkerId>),
-    /// A set that only a request named: it counts once a quorum of it
-    /// belongs to it.
+    grown: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
+    /// The first sets named.
+    firsts: BTreeSet<Vec<WorkerId>>,
+    /// The search began with a set that only a request named: a first set
+    /// counts once a quorum belongs to it.
     claimed: bool,
     /// What each member of each set read answered.
     read: BTreeMap<Vec<WorkerId>, BTreeMap<WorkerId, P>>,
+    /// The workers that answered that they lost their state.
+    lost: BTreeSet<WorkerId>,
 }
 
 impl<P: Placed> Search<P> {
     /// A search that starts at `set`, which others said the object is on,
     /// and which grew from `from` (empty for a first set).
     pub fn new(me: WorkerId, set: Vec<WorkerId>, from: Vec<WorkerId>) -> Self {
-        Self {
+        let mut this = Self {
             me,
-            at: (set, from),
+            grown: None,
+            firsts: BTreeSet::new(),
             claimed: false,
             read: BTreeMap::new(),
-        }
+            lost: BTreeSet::new(),
+        };
+        this.name(&set, &from);
+        this
     }
 
     /// A search that starts at `set`, which nobody but a request named: it
-    /// ends once a quorum of `set` belongs to it, or the object is on a
-    /// wider set.
+    /// ends once a quorum of `set` belongs to it, or the object is on
+    /// another set.
     pub fn claimed(me: WorkerId, set: Vec<WorkerId>) -> Self {
         Self {
             claimed: true,
@@ -184,9 +223,24 @@ impl<P: Placed> Search<P> {
         }
     }
 
-    /// The widest decided set known.
-    pub fn set(&self) -> &[WorkerId] {
-        &self.at.0
+    /// Takes in that others said the object is on `set`, which grew from
+    /// `from` (empty for a first set).
+    pub fn name(&mut self, set: &[WorkerId], from: &[WorkerId]) {
+        if set.is_empty() {
+        } else if from.is_empty() {
+            self.firsts.insert(set.to_vec());
+        } else if (self.grown.as_ref()).is_none_or(|(known, _)| precedes(known, set)) {
+            self.grown = Some((set.to_vec(), from.to_vec()));
+        }
+    }
+
+    /// The sets the object may be on, as far as is known: the widest
+    /// decided one, or else each first set named.
+    pub fn sets(&self) -> Vec<&[WorkerId]> {
+        match &self.grown {
+            Some((set, _)) => vec![set],
+            None => self.firsts.iter().map(Vec::as_slice).collect(),
+        }
     }
 
     /// Takes `from`'s answer to the request that read `asked`.
@@ -195,21 +249,19 @@ impl<P: Placed> Search<P> {
         if from == self.me || asked.binary_search(&from).is_err() {
             return;
         }
-        if precedes(&self.at.0, copy.set()) {
-            self.at = (copy.set().to_vec(), copy.from().to_vec());
-            self.claimed = false;
-        } else if self.at.0 == copy.set() && self.at.1.is_empty() {
-            self.at.1 = copy.from().to_vec();
+        self.name(copy.set(), copy.from());
+        if !resolved {
+            self.lost.insert(from);
+            return;
         }
-        if resolved {
-            let read = self.read.entry(asked.to_vec()).or_default();
-            // One asked again may have been installed since.
-            if read
-                .get(&from)
-                .is_none_or(|c| precedes(c.set(), copy.set()))
-            {
-                read.insert(from, copy);
-            }
+        self.lost.remove(&from);
+        let read = self.read.entry(asked.to_vec()).or_default();
+        // One asked again may have been installed since.
+        if read
+            .get(&from)
+            .is_none_or(|c| precedes(c.set(), copy.set()))
+        {
+            read.insert(from, copy);
         }
     }
 
@@ -241,8 +293,13 @@ impl<P: Placed> Search<P> {
         }
     }
 
-    fn found<'a>(&self, basis: Basis, copies: Vec<&'a P>) -> Next<'a, P> {
-        let (set, from) = self.at.clone();
+    fn found<'a>(
+        &self,
+        (set, from): (&[WorkerId], &[WorkerId]),
+        basis: Basis,
+        copies: Vec<&'a P>,
+    ) -> Next<'a, P> {
+        let (set, from) = (set.to_vec(), from.to_vec());
         let (basis, copies) = match set.binary_search(&self.me) {
             Ok(_) => (basis, copies),
             Err(_) => (Basis::Outside, Vec::new()),
@@ -255,21 +312,108 @@ impl<P: Placed> Search<P> {
         })
     }
 
+    /// What `w` says of the object's sets, in whatever read.
+    fn heard(&self, w: WorkerId) -> impl Iterator<Item = &P> {
+        self.read.values().filter_map(move |r| r.get(&w))
+    }
+
+    /// The first set the object is on, as far as this worker's copy goes,
+    /// or what to read to tell. See the module documentation.
+    fn first(&self, quorum: &impl Fn(usize) -> usize) -> Result<&[WorkerId], Next<'_, P>> {
+        let others = |set: &'_ Vec<WorkerId>| {
+            let others = set.iter().copied().filter(|w| *w != self.me);
+            others.collect::<Vec<_>>()
+        };
+        let belongs = |w: &WorkerId, set: &Vec<WorkerId>| {
+            self.heard(*w)
+                .any(|p| p.set() == set && p.from().is_empty())
+        };
+        let votes = |set: &Vec<WorkerId>| others(set).iter().filter(|w| belongs(w, set)).count();
+        let open = |set: &Vec<WorkerId>| {
+            let mut open = others(set);
+            open.retain(|w| self.heard(*w).next().is_none());
+            open
+        };
+        // A worker outside a set that belongs to a wider one found no quorum
+        // of the smaller one when it joined.
+        let outrun = |set: &Vec<WorkerId>| {
+            let wider = self.firsts.iter().filter(|s| s.len() > set.len());
+            wider
+                .flat_map(|s| others(s).into_iter().map(move |w| (w, s)))
+                .any(|(w, s)| !set.contains(&w) && belongs(&w, s))
+        };
+        // Every candidate is read as far as anyone can answer, and only then
+        // one that too few can answer for is dropped, or waited for.
+        let mut all: Vec<&Vec<WorkerId>> = self.firsts.iter().collect();
+        let short = |set: &Vec<WorkerId>| self.missing(set, quorum(set.len()));
+        let answerable = |read: &Next<'_, P>| match read {
+            Next::Read { of, .. } => of.iter().any(|w| !self.lost.contains(w)),
+            Next::Found(_) => false,
+        };
+        let chosen = |s: &&&Vec<WorkerId>| short(s).is_none() && votes(s) >= quorum(s.len());
+        if let Some(set) = all.iter().find(chosen) {
+            return Ok(set);
+        }
+        if let Some(read) = all.iter().filter_map(|s| short(s)).find(answerable) {
+            return Err(read);
+        }
+        all.retain(|s| self.claimed || short(s).is_none() || !outrun(s));
+        if let Some(read) = all.iter().find_map(|s| short(s)) {
+            return Err(read);
+        }
+        if self.claimed {
+            let left = all.iter().copied().find(|s| !open(s).is_empty());
+            return Err(self.rest(left.map_or_else(|| widest(&all), Vec::as_slice)));
+        }
+        let with_mine = |s: &Vec<WorkerId>| votes(s) + usize::from(s.contains(&self.me));
+        let mut possible = all.clone();
+        possible.retain(|s| with_mine(s) + open(s).len() >= quorum(s.len()));
+        match possible.as_slice() {
+            [] => return Ok(widest(&all)),
+            [one] if with_mine(one) >= quorum(one.len()) => return Ok(one),
+            _ => {}
+        }
+        // Those that lost their state too wait for the first of them.
+        let waits = |w: &WorkerId| !self.lost.contains(w) || *w < self.me;
+        if let Some(set) = possible.iter().find(|s| open(s).iter().any(waits)) {
+            return Err(self.rest(set));
+        }
+        let used = |set: &Vec<WorkerId>| {
+            let copies = others(set).into_iter().flat_map(|w| self.heard(w));
+            copies.filter(|p| p.set() == set).any(Placed::is_used)
+        };
+        let marked: Vec<_> = possible.iter().copied().filter(|s| used(s)).collect();
+        match marked.as_slice() {
+            [] => Ok(widest(&possible)),
+            [one] => Ok(one),
+            _ => Err(self.rest(widest(&possible))),
+        }
+    }
+
     /// What to do next, where `quorum` gives the smaller quorum of a set of
     /// a size.
     pub fn next(&self, quorum: impl Fn(usize) -> usize) -> Next<'_, P> {
-        let (set, from) = &self.at;
+        let (set, from): (&[WorkerId], &[WorkerId]) = match &self.grown {
+            Some((set, from)) => (set, from),
+            None => match self.first(&quorum) {
+                Ok(set) => (set, &[]),
+                Err(read) => return read,
+            },
+        };
+        let at = (set, from);
         if let Some(read) = self.missing(set, quorum(set.len())) {
             return read;
         }
-        let copies = self.read.values().flatten();
+        // One that took a set the object grew to for its first one was not
+        // installed there.
         let belongs = |(w, p): &(&WorkerId, &P)| {
-            p.set() == set && !p.is_awaiting() && set.binary_search(w).is_ok()
+            p.set() == set
+                && !p.is_awaiting()
+                && p.from().is_empty() == from.is_empty()
+                && set.binary_search(w).is_ok()
         };
-        let (belong, installed): (BTreeSet<WorkerId>, Vec<&P>) = copies.filter(belongs).unzip();
-        if self.claimed && belong.len() < quorum(set.len()) {
-            return self.rest(set);
-        }
+        let copies = self.read.values().flatten().filter(belongs);
+        let installed: Vec<&P> = copies.map(|(_, p)| p).collect();
         if !installed.is_empty() || from.is_empty() {
             let newest = newest_seal(installed.iter().copied());
             if let Some((_, to)) = newest.and_then(Placed::sealed)
@@ -278,21 +422,27 @@ impl<P: Placed> Search<P> {
             {
                 return read;
             }
-            return self.found(Basis::Installed, installed);
+            return self.found(at, Basis::Installed, installed);
         }
         if from.binary_search(&self.me).is_err() {
-            return self.found(Basis::Awaiting, Vec::new());
+            return self.found(at, Basis::Awaiting, Vec::new());
         }
         if let Some(read) = self.missing(from, quorum(from.len())) {
             return read;
         }
         match newest_seal(self.answers(from).filter(|p| p.set() == from)) {
             Some(p) if p.sealed().is_some_and(|(_, to)| to == set) => {
-                self.found(Basis::Sealed, vec![p])
+                self.found(at, Basis::Sealed, vec![p])
             }
             _ => self.rest(from),
         }
     }
+}
+
+/// The set of `sets` with the most workers, the last of those in their order.
+fn widest<'a>(sets: &[&'a Vec<WorkerId>]) -> &'a [WorkerId] {
+    let widest = sets.iter().max_by_key(|set| set.len());
+    widest.map_or(&[], |set| set.as_slice())
 }
 
 /// Of `copies`, the one that keeps the seal with the largest ballot.

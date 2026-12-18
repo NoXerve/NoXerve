@@ -29,6 +29,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::machines::pacer::{self, PACE};
 use crate::serve::ServeError;
+use crate::starts::Starts;
 use crate::storage::{Files, Storage};
 
 /// A future the driver's interfaces give.
@@ -54,6 +55,8 @@ pub(crate) trait Platform: Send + Sync + 'static {
     }
     /// Where the files of the worker's data directory are.
     fn storage(&self) -> Arc<dyn Storage>;
+    /// The workers that run in this process.
+    fn starts(&self) -> Arc<Starts>;
     /// Fills `bytes` with randomness, for keys and incarnations the core
     /// does not have yet.
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()>;
@@ -124,6 +127,11 @@ impl Platform for OsPlatform {
 
     fn storage(&self) -> Arc<dyn Storage> {
         Arc::new(Files)
+    }
+
+    fn starts(&self) -> Arc<Starts> {
+        static STARTS: OnceLock<Arc<Starts>> = OnceLock::new();
+        STARTS.get_or_init(Arc::default).clone()
     }
 
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()> {
@@ -217,7 +225,20 @@ pub(crate) struct Running<T> {
 impl<T> Running<T> {
     /// What the task gave; `None` if it panicked.
     pub(crate) async fn join(mut self) -> Option<T> {
+        self.ended().await
+    }
+
+    /// [`Self::join`], for a caller that may stop waiting and come back.
+    /// It ends once.
+    pub(crate) async fn ended(&mut self) -> Option<T> {
         (&mut self.result).await.ok()
+    }
+
+    /// Stops the task, and returns once it runs no more: what it gave, if
+    /// it ended first.
+    pub(crate) async fn stop(self) -> Option<T> {
+        self.task.abort();
+        self.join().await
     }
 }
 
