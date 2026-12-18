@@ -2850,7 +2850,7 @@ mod tests {
         use std::path::Path;
         use std::sync::atomic::AtomicBool;
 
-        use crate::storage::{Files, Storage};
+        use crate::storage::{Files, Lock, Storage};
 
         /// A storage whose writes can be made to fail.
         struct Failing(AtomicBool);
@@ -2873,6 +2873,9 @@ mod tests {
             }
             fn list(&self, path: &Path) -> std::io::Result<Vec<String>> {
                 Files.list(path)
+            }
+            fn lock(&self, path: &Path) -> std::io::Result<Option<Lock>> {
+                Files.lock(path)
             }
         }
 
@@ -2984,7 +2987,7 @@ mod tests {
     fn a_crash_while_starting_never_hides_a_loss() {
         use std::path::Path;
 
-        use crate::storage::{Files, Storage};
+        use crate::storage::{Files, Lock, Storage};
 
         /// A storage whose worker crashes after so many writes.
         struct Crashing(AtomicU64);
@@ -3009,6 +3012,9 @@ mod tests {
             }
             fn list(&self, path: &Path) -> std::io::Result<Vec<String>> {
                 Files.list(path)
+            }
+            fn lock(&self, path: &Path) -> std::io::Result<Option<Lock>> {
+                Files.lock(path)
             }
         }
 

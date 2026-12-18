@@ -12,6 +12,13 @@ use std::io::{ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+mod lock;
+
+pub(crate) use lock::of_key as lock_of_key;
+
+/// A lock on a file ([`Storage::lock`]), until it is dropped.
+pub(crate) type Lock = Box<dyn std::any::Any + Send>;
+
 /// Files by path. See the module documentation.
 pub(crate) trait Storage: Send + Sync + 'static {
     /// What the file at `path` holds; `None` if there is none.
@@ -29,6 +36,11 @@ pub(crate) trait Storage: Send + Sync + 'static {
     /// is no such directory. A write that a crash cut off may have left a
     /// file whose name ends in `.tmp`.
     fn list(&self, path: &Path) -> Result<Vec<String>>;
+    /// Locks the file at `path`, which is made if there is none: nobody
+    /// else gets the lock, in this process or another, until it is dropped
+    /// or the process dies. `None` if someone has it, at once. Fails if
+    /// the file system has no locks.
+    fn lock(&self, path: &Path) -> Result<Option<Lock>>;
     /// Waits for the changes under way, and lets no other begin.
     fn close(&self) {}
 }
@@ -78,6 +90,10 @@ impl Storage for OfStart {
 
     fn list(&self, path: &Path) -> Result<Vec<String>> {
         self.files.list(path)
+    }
+
+    fn lock(&self, path: &Path) -> Result<Option<Lock>> {
+        self.files.lock(path)
     }
 
     fn close(&self) {
@@ -223,6 +239,10 @@ impl Storage for Files {
             }
         }
         Ok(names.into_iter().collect())
+    }
+
+    fn lock(&self, path: &Path) -> Result<Option<Lock>> {
+        lock::lock(path)
     }
 }
 

@@ -13,6 +13,7 @@ mod first_sets;
 mod gone;
 mod passed;
 mod starts;
+mod twice;
 
 const SERVICE: &str = "org.example.world";
 

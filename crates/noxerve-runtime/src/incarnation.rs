@@ -24,7 +24,6 @@
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
@@ -230,13 +229,20 @@ struct Known {
 /// outlives a restart with a data directory.
 #[derive(Default)]
 pub(crate) struct KnownStarts {
-    known: Mutex<BTreeMap<WorkerId, Known>>,
-    /// Held while the file is written, so that an older map is never
-    /// written over a newer one; with how much news the file has.
-    file: Option<Mutex<(StoragePath, u64)>>,
-    /// How much news this worker heard since it started.
-    news: AtomicU64,
+    heard: Mutex<Heard>,
     dir: Option<StoragePath>,
+}
+
+/// What was heard, and how much of it is in the file. All of it changes
+/// under one lock, so that no news falls between two writes.
+#[derive(Default)]
+struct Heard {
+    known: BTreeMap<WorkerId, Known>,
+    /// There is news that no write has taken yet.
+    unwritten: bool,
+    /// A write is under way, or about to begin. It goes on until it has
+    /// taken all news.
+    writing: bool,
 }
 
 impl KnownStarts {
@@ -262,41 +268,45 @@ impl KnownStarts {
             None => BTreeMap::new(),
         };
         Ok(Self {
-            known: Mutex::new(known),
-            file: Some(Mutex::new((file, 0))),
-            news: AtomicU64::new(0),
+            heard: Mutex::new(Heard {
+                known,
+                ..Heard::default()
+            }),
             dir: Some(dir.clone()),
         })
     }
 
     /// Takes in that `worker` started as `incarnation`, and returns whether
-    /// that is news, which [`store`](Self::store) then stores. Fails with
-    /// the newest one known if that passes it.
+    /// the caller is to call [`store`](Self::store): not if it is no news,
+    /// nor while a write is under way, which takes this too before it ends.
+    /// Fails with the newest one known if that passes it.
     pub(crate) fn hear(
         &self,
         worker: WorkerId,
         incarnation: Incarnation,
     ) -> Result<bool, Incarnation> {
-        let mut known = self.known.lock().expect("starts lock");
-        let of = known.entry(worker).or_default();
+        let mut heard = self.heard.lock().expect("starts lock");
+        let of = heard.known.entry(worker).or_default();
         if of.newest > 0 && passes(of.newest, incarnation) {
             return Err(of.newest);
         }
-        let news = of.newest != incarnation;
-        if news {
-            *of = Known {
-                newest: incarnation,
-                before: of.newest,
-            };
-            self.news.fetch_add(1, Ordering::Relaxed);
+        if of.newest == incarnation {
+            return Ok(false);
         }
-        Ok(news)
+        *of = Known {
+            newest: incarnation,
+            before: of.newest,
+        };
+        heard.unwritten = true;
+        let begins = self.dir.is_some() && !heard.writing;
+        heard.writing |= begins;
+        Ok(begins)
     }
 
     /// The newest start known of `worker` before its start `incarnation`.
     pub(crate) fn before(&self, worker: WorkerId, incarnation: Incarnation) -> Option<Incarnation> {
-        let known = self.known.lock().expect("starts lock");
-        let of = known.get(&worker)?;
+        let heard = self.heard.lock().expect("starts lock");
+        let of = heard.known.get(&worker)?;
         let before = match of.newest == incarnation {
             true => of.before,
             false => of.newest,
@@ -306,31 +316,38 @@ impl KnownStarts {
 
     /// The workers it has heard a start of, sorted.
     pub(crate) fn workers(&self) -> Vec<WorkerId> {
-        let known = self.known.lock().expect("starts lock");
-        known.keys().copied().collect()
+        let heard = self.heard.lock().expect("starts lock");
+        heard.known.keys().copied().collect()
     }
 
-    /// Writes what is known now to the data directory, if there is one,
-    /// unless a write since has it: many workers that start at once cost a
-    /// few writes of the whole list and not one each. It blocks its thread.
+    /// Writes what is known to the data directory, if there is one, until no
+    /// news is left: a worker that hears of thousands at once writes the
+    /// whole list a few times, and keeps one thread for it. Called by the
+    /// one that [`hear`](Self::hear) told to, and by no other at the same
+    /// time. It blocks its thread. If it fails, the next news has it tried
+    /// again.
     pub(crate) fn store(&self) -> std::io::Result<()> {
-        let Some(file) = &self.file else {
+        let Some(dir) = &self.dir else {
             return Ok(());
         };
-        let needed = self.news.load(Ordering::Relaxed);
-        let mut file = file.lock().expect("starts file lock");
-        if needed > 0 && file.1 >= needed {
-            return Ok(());
+        let file = dir.join(STARTS);
+        loop {
+            let text: String = {
+                let mut heard = self.heard.lock().expect("starts lock");
+                if !heard.unwritten {
+                    heard.writing = false;
+                    return Ok(());
+                }
+                heard.unwritten = false;
+                let line = |(w, k): (&WorkerId, &Known)| format!("{w} {} {}\n", k.newest, k.before);
+                heard.known.iter().map(line).collect()
+            };
+            if let Err(e) = file.write(text.as_bytes()) {
+                let mut heard = self.heard.lock().expect("starts lock");
+                (heard.unwritten, heard.writing) = (true, false);
+                return Err(e);
+            }
         }
-        let (text, news): (String, u64) = {
-            let known = self.known.lock().expect("starts lock");
-            let line = |(w, k): (&WorkerId, &Known)| format!("{w} {} {}\n", k.newest, k.before);
-            let news = self.news.load(Ordering::Relaxed);
-            (known.iter().map(line).collect(), news)
-        };
-        file.0.write(text.as_bytes())?;
-        file.1 = news;
-        Ok(())
     }
 
     /// Marks the data directory as one whose state is of a line of starts
@@ -479,10 +496,11 @@ mod tests {
         assert_eq!(starts.hear(1, five), Ok(false));
         assert_eq!(starts.hear(1, at(4, 9)), Err(five));
         assert_eq!(starts.hear(1, at(5, 8)), Err(five));
-        assert_eq!(starts.hear(2, nine), Ok(true));
+        // One write takes all that is heard until it ends.
+        assert_eq!(starts.hear(2, nine), Ok(false));
         assert_eq!(starts.before(1, five), None);
         assert_eq!(starts.before(1, eight), Some(five));
-        assert_eq!(starts.hear(1, eight), Ok(true));
+        assert_eq!(starts.hear(1, eight), Ok(false));
         // Asked again by the same start, it still knows the one before.
         assert_eq!(starts.before(1, eight), Some(five));
         assert_eq!(starts.before(3, at(1, 1)), None);
@@ -492,5 +510,81 @@ mod tests {
         assert_eq!(again.workers(), [1, 2]);
         assert_eq!(again.hear(1, five), Err(eight));
         assert_eq!(again.hear(2, nine), Ok(false));
+    }
+
+    /// Files whose writes are counted, wait for a word to go on, and fail
+    /// on demand.
+    struct Slow {
+        files: crate::storage::Files,
+        begun: std::sync::mpsc::Sender<()>,
+        go_on: Mutex<std::sync::mpsc::Receiver<std::io::Result<()>>>,
+    }
+
+    impl crate::storage::Storage for Slow {
+        fn read(&self, path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+            self.files.read(path)
+        }
+        fn write(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.begun.send(()).unwrap();
+            self.go_on.lock().unwrap().recv().unwrap()?;
+            self.files.write(path, bytes)
+        }
+        fn remove(&self, path: &std::path::Path) -> std::io::Result<()> {
+            self.files.remove(path)
+        }
+        fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            self.files.rename(from, to)
+        }
+        fn list(&self, path: &std::path::Path) -> std::io::Result<Vec<String>> {
+            self.files.list(path)
+        }
+        fn lock(&self, path: &std::path::Path) -> std::io::Result<Option<crate::storage::Lock>> {
+            self.files.lock(path)
+        }
+    }
+
+    /// A worker that joins a large group hears of thousands of starts at
+    /// once. One call writes them, in two writes: the one under way, and one
+    /// more for all that was heard meanwhile. A crash in between leaves what
+    /// the last write that ended had, whole.
+    #[test]
+    fn thousands_of_starts_heard_at_once_cost_two_writes() {
+        const N: u64 = 3_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (begun, begins) = std::sync::mpsc::channel();
+        let (go, go_on) = std::sync::mpsc::channel();
+        let slow = Slow {
+            files: crate::storage::Files,
+            begun,
+            go_on: Mutex::new(go_on),
+        };
+        let slow = StoragePath::new(std::sync::Arc::new(slow), dir.path());
+        let starts = KnownStarts::open(Some(&slow)).unwrap();
+        let on_disk = || KnownStarts::open(Some(&StoragePath::files(dir.path()))).unwrap();
+
+        assert_eq!(starts.hear(1, at(1, 1)), Ok(true));
+        std::thread::scope(|s| {
+            let write = s.spawn(|| starts.store());
+            begins.recv().unwrap();
+            let calls = (2..=N).filter(|w| starts.hear(*w, at(1, *w)).unwrap());
+            assert_eq!(calls.count(), 0, "the write under way takes them");
+            assert!(on_disk().workers().is_empty());
+            go.send(Ok(())).unwrap();
+            begins.recv().unwrap();
+            assert_eq!(on_disk().workers(), [1], "older, and whole");
+            go.send(Ok(())).unwrap();
+            write.join().unwrap().unwrap();
+        });
+        assert!(begins.try_recv().is_err(), "no third write");
+        assert_eq!(on_disk().workers(), (1..=N).collect::<Vec<_>>());
+
+        // A write that fails loses no news: the next one takes it along.
+        assert_eq!(starts.hear(N + 1, 1), Ok(true));
+        go.send(Err(std::io::Error::other("full"))).unwrap();
+        assert!(starts.store().is_err());
+        assert_eq!(starts.hear(N + 2, 1), Ok(true));
+        go.send(Ok(())).unwrap();
+        starts.store().unwrap();
+        assert_eq!(on_disk().workers(), (1..=N + 2).collect::<Vec<_>>());
     }
 }
