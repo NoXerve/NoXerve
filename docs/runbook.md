@@ -125,7 +125,7 @@ A fault comes once for each cause, however often the worker tries again and howe
 | `Fault`: `the entries for a watch of [state.<name>]` | A watcher does not get what it lacks of the map at once. It waits, or goes on with what it has | Watch a longer prefix, or keep the map smaller |
 | `Fault`: `the records of calls with an effect key` | The outcomes kept together in one slot are too large. The last one waits until older ones are collected, and copies of its call wait with it | Return less from functions with an effect key |
 | `Fault` naming anything else | A name, an address, a credential or a detail that the program gave is very long | Shorten it |
-| a write, a read or a watch fails with `invalid`: `[state.<name>]: the entry with its key` | The key and the value take more than 1,044,480 bytes together: no frame could carry them to the other replicas. Nothing was changed | Store the value as a `blob` |
+| a write, a read or a watch fails with `invalid`: `[state.<name>]: the entry with its key` | The key and the value take too much together: no frame could carry them to the other replicas. The most is 1,044,480 bytes, and for a `register` 40 less for each replica of the key. Nothing was changed | Store the value as a `blob` |
 | a call fails with `failed`: `the call of <function>` or `the answer` | The arguments or the result take more than a frame. With `the answer`, the function ran. `members` fails so in a very large group | Pass a blob id, or a callable that gives the result in parts |
 
 In a group of three workers with short records, only the maps and the values a program writes come near the limit. The list of members grows with the group.

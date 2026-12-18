@@ -18,14 +18,21 @@ use noxerve_membership::Message;
 use super::*;
 use crate::wire::{BlobMessage, HoldMessage, StateMessage};
 
-/// What a frame keeps free for all that goes with one entry of a program:
-/// names, tags, the digest of a map, the lineage of a register value, the
-/// workers of a replica set.
+/// What a frame keeps free for what goes with one entry of a program:
+/// names, tags, the digest of a map, the lineage of a register value.
 const ROOM: usize = 4 << 10;
 
+/// And for each worker of a register key's replica set: a request names
+/// them all, and a reply those that lost their state, with the incarnation
+/// each recovered in.
+const ROOM_PER_REPLICA: usize = 40;
+
 /// The most bytes a key and its value take together, the value as it is
-/// stored.
-pub(crate) const MOST: usize = MAX_FRAME - ROOM;
+/// stored, with the name of their state object: of a register whose keys
+/// have `replicas` replicas, or of a map, with 0.
+pub(crate) fn most(replicas: usize) -> usize {
+    (MAX_FRAME - ROOM).saturating_sub(replicas.saturating_mul(ROOM_PER_REPLICA))
+}
 
 /// What kept a message from going out.
 pub(crate) fn too_large(what: &str, bytes: usize) -> String {
@@ -33,16 +40,18 @@ pub(crate) fn too_large(what: &str, bytes: usize) -> String {
 }
 
 /// Whether a frame can carry an entry of `bytes` bytes, key and value, of
-/// the state object `name` to every worker that keeps it.
-pub(crate) fn entry_fits(name: &str, bytes: usize) -> Result<(), Failure> {
-    if name.len() + bytes <= MOST {
+/// the state object `name` to every worker that keeps it: `replicas` of
+/// them for a register, 0 for a map.
+pub(crate) fn entry_fits(name: &str, bytes: usize, replicas: usize) -> Result<(), Failure> {
+    let most = most(replicas);
+    if name.len() + bytes <= most {
         return Ok(());
     }
     Err(Failure::new(
         FailureKind::Invalid,
         too_large(
             &format!("[state.{name}]: the entry with its key"),
-            name.len() + bytes + ROOM,
+            name.len() + bytes + (MAX_FRAME - most),
         ),
     ))
 }
@@ -363,6 +372,122 @@ impl Link {
         });
         if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
             let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{
+        MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest,
+        RegisterTag,
+    };
+
+    const TAG: RegisterTag = RegisterTag {
+        epoch: u64::MAX,
+        sequence: u64::MAX,
+        writer: u64::MAX,
+        incarnation: u64::MAX,
+        op: u64::MAX,
+    };
+
+    /// The largest frames about the largest entry that is taken, with the
+    /// longest lineage, for a key with `replicas` replicas that all lost
+    /// their state once.
+    fn largest(replicas: usize) -> Vec<Frame> {
+        let name = "a-name-of-some-length".to_string();
+        let key = vec![0xff; 1_000];
+        let most = (1..=MAX_FRAME)
+            .rev()
+            .find(|&n| entry_fits(&name, n, replicas).is_ok())
+            .expect("some entry fits");
+        let value = Some(vec![0xff; most - key.len()]);
+        let lineage = vec![TAG; noxerve_replication::register::LINEAGE];
+        let id = RegisterId {
+            incarnation: u64::MAX,
+            op: u64::MAX,
+            attempt: u32::MAX,
+        };
+        let reply = |answer| StateMessage::RegisterReply {
+            key: key.clone(),
+            reply: RegisterReply {
+                id,
+                incarnation: u64::MAX,
+                recovered: vec![
+                    Recovered {
+                        worker: u64::MAX,
+                        incarnation: u64::MAX,
+                    };
+                    replicas
+                ],
+                answer,
+            },
+        };
+        let entry = MapEntry {
+            key: key.clone(),
+            counter: u64::MAX,
+            writer: u64::MAX,
+            incarnation: u64::MAX,
+            value: value.clone(),
+        };
+        let messages = [
+            StateMessage::RegisterRequest {
+                key: key.clone(),
+                set: vec![u64::MAX; replicas],
+                request: RegisterRequest::Store {
+                    id,
+                    epoch: u64::MAX,
+                    tag: TAG,
+                    value: value.clone(),
+                    lineage: lineage.clone(),
+                },
+            },
+            reply(RegisterAnswer::Query {
+                tag: TAG,
+                value: value.clone(),
+                lineage: lineage.clone(),
+                adopted: true,
+                promised: TAG,
+            }),
+            reply(RegisterAnswer::Promise {
+                tag: TAG,
+                value,
+                lineage,
+                adopted: true,
+            }),
+            StateMessage::MapRepair {
+                delta: vec![entry.clone()],
+                digest: vec![0xff; 16 * noxerve_replication::map::BUCKETS],
+            },
+            StateMessage::WatchBatch {
+                id: u64::MAX,
+                entries: vec![entry],
+                synced: true,
+            },
+        ];
+        let frame = |message| {
+            Frame::State(StateFrame {
+                name: name.clone(),
+                message,
+            })
+        };
+        messages.into_iter().map(frame).collect()
+    }
+
+    /// An entry that is taken can go to every replica, and come back from
+    /// it, however many there are.
+    #[test]
+    fn a_frame_carries_every_entry_that_is_taken() {
+        for replicas in [1, 3, 5, 100, 1_000, 3_000] {
+            for frame in largest(replicas) {
+                let bytes = wire::encode(&frame).unwrap().len();
+                assert!(
+                    bytes <= MAX_FRAME,
+                    "{replicas} replicas: {}, {bytes} bytes",
+                    about(&frame).what
+                );
+            }
         }
     }
 }

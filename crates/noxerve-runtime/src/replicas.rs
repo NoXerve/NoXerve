@@ -597,6 +597,12 @@ impl Replicas {
         self.agreed_set(mesh, name, key, &[])
     }
 
+    /// The most replicas a register key has now.
+    pub(crate) fn most_replicas(&self, mesh: &Mesh) -> usize {
+        let known = self.universe.lock().expect("universe lock").len();
+        mesh.declared_replicas().min(known).max(1)
+    }
+
     /// The `k` workers placement ranks first for register `key` of `name`
     /// among the universe and `with`, sorted, with
     /// `k = min([workers] replicas, those workers)`.
@@ -638,7 +644,7 @@ impl Replicas {
     ) -> Result<Option<Stored>, Failure> {
         match self.kind(name) {
             Some(StateKind::Map) => {
-                entry_fits(name, key.len())?;
+                entry_fits(name, key.len(), 0)?;
                 let replicas = self.replica_set(mesh, name, key);
                 if !replicas.contains(&self.me) {
                     self.read_remote(mesh, name, key, &replicas).await;
@@ -697,7 +703,7 @@ impl Replicas {
         match self.kind(name) {
             Some(StateKind::Map) => {
                 let value = value.map(|v| wire::to_cbor(&v));
-                entry_fits(name, key.len() + value.as_ref().map_or(0, Vec::len))?;
+                entry_fits(name, key.len() + value.as_ref().map_or(0, Vec::len), 0)?;
                 let message = {
                     let mut maps = self.maps.lock().expect("maps lock");
                     mesh.takes_writes()?;
@@ -867,10 +873,10 @@ impl Replicas {
             RegisterOp::Write(v) | RegisterOp::Cas { new: v, .. } => v.len(),
             RegisterOp::Read => 0,
         };
-        entry_fits(name, key.len() + value)?;
         let deadline = mesh.driver.deadline(STATE_DEADLINE);
         for _ in 0..=PINNED_RUNS {
             let set = self.register_set(mesh, name, key);
+            entry_fits(name, key.len() + value, set.len())?;
             match self
                 .run_on(mesh, name, key, operation.clone(), set, deadline)
                 .await?

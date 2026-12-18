@@ -32,7 +32,7 @@ use tokio::sync::Notify;
 
 use crate::driver::Deadline;
 use crate::machines::effects::{self as machine, Attempt, EffectsInput, Event, Output};
-use crate::mesh::post::{MOST, too_large};
+use crate::mesh::post::{most, too_large};
 use crate::mesh::{Answer, MAX_FRAME, Mesh};
 use crate::pedigree::Pedigree;
 use crate::wire::{self, EffectClaim, EffectDone, EffectWait, Failure, FailureKind, Frame, Stored};
@@ -41,9 +41,9 @@ use crate::wire::{self, EffectClaim, EffectDone, EffectWait, Failure, FailureKin
 /// be declared: a declared state name has no `:`.
 pub(crate) const EFFECTS: &str = "noxerve:effects";
 
-/// The most bytes of an outcome: a frame carries its record, with room for
-/// the rest of the slot.
-const MOST_OUTCOME: usize = MOST - (4 << 10);
+/// What a frame that carries an outcome's record keeps free for the rest of
+/// the slot.
+const REST: usize = 4 << 10;
 
 /// What a slot of records is called when no frame can carry it.
 const RECORDS: &str = "the records of calls with an effect key";
@@ -138,13 +138,14 @@ fn settled(answer: Answer) -> Answer {
 /// The answer as every copy of the call of `function` gets it, and as the
 /// record keeps it: a failure if no record can hold it, so that the key is
 /// not held by an outcome that is never recorded.
-fn recorded(function: &str, answer: Answer) -> (Answer, Vec<u8>) {
+fn recorded(mesh: &Mesh, function: &str, answer: Answer) -> (Answer, Vec<u8>) {
     let outcome = encode(&answer);
-    if outcome.len() <= MOST_OUTCOME {
+    let most = most(mesh.state.most_replicas(mesh)).saturating_sub(REST);
+    if outcome.len() <= most {
         return (answer, outcome);
     }
     let what = format!("the answer of {function}, which ran,");
-    let why = too_large(&what, outcome.len() + (MAX_FRAME - MOST_OUTCOME));
+    let why = too_large(&what, outcome.len() + (MAX_FRAME - most));
     let failed = Err(Failure::new(FailureKind::Failed, why));
     let outcome = encode(&failed);
     (failed, outcome)
@@ -189,7 +190,7 @@ async fn write(
     let next = stored_of(next);
     // The register's name and the encoding around the slot take some more.
     let bytes = 64 + key.len() + next.as_ref().map_or(0, |s| s.data.len());
-    if bytes <= MOST {
+    if bytes <= most(mesh.state.most_replicas(mesh)) {
         mesh.oversized.fits(RECORDS, mesh.me(), key);
     } else {
         // Written again until older records are collected from the slot.
@@ -339,7 +340,7 @@ pub(crate) async fn run(
         let event = match action {
             Some(Action::Run) => {
                 let answer = settled(body.take().expect("one run").await);
-                let (answer, outcome) = recorded(function, answer);
+                let (answer, outcome) = recorded(mesh, function, answer);
                 ran = Some(answer);
                 Event::Ran(outcome)
             }
