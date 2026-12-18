@@ -666,3 +666,74 @@ fn a_seal_that_comes_late_takes_no_write_back() {
         "after 3 was told written: {read}"
     );
 }
+
+/// Worker 3 is down while 1 and 2 first use some keys, which are
+/// placed on 1 to 3. Worker 4 joins, then 3 comes back with its state, and
+/// the keys are used while all four are up. With 2 down then, 1 and 3 are a
+/// majority of each key's set.
+#[test]
+fn a_replica_that_was_down_at_a_keys_first_use_takes_its_set() {
+    const NAMES: u8 = 16;
+    let world = World::new(1);
+    let group = Group {
+        replicas: FIRST as usize,
+        seed: 1,
+        world: world.clone(),
+        up: Arc::default(),
+        keys: Arc::default(),
+        met: Arc::default(),
+        tags: Arc::default(),
+        ends: Arc::default(),
+        log: Arc::default(),
+    };
+    let lost = world.run({
+        let (world, group) = (world.clone(), group.clone());
+        async move {
+            for machine in 1..=FIRST {
+                group.start(machine).await;
+                group.whole(machine).await;
+            }
+            group.crash(3);
+            let sums = group.one(1).register("sums").unwrap();
+            for k in 0..NAMES {
+                let (key, value) = ([k], Value::Int(7));
+                let swap = sums.compare_and_set(&key, None, Some(&value), vec![]);
+                assert!(matches!(swap.await, Ok(Swap::Done)));
+            }
+            for _ in 0..600 {
+                if group.one(1).peers().len() == 2 {
+                    break;
+                }
+                world.sleep(millis(100)).await;
+            }
+            group.start(4).await;
+            group.whole(3).await;
+            group.start(3).await;
+            group.whole(4).await;
+            for k in 0..NAMES {
+                sums.get(&[k]).await.unwrap();
+            }
+            world.sleep(millis(1_000)).await;
+            let third = group.one(3);
+            let pins: Vec<_> = (0..NAMES)
+                .map(|k| third.mesh().state.replica_of("sums", &[k]))
+                .map(|r| r.map(|r| r.set().to_vec()))
+                .collect();
+            group.befell(&format!("3 is pinned to {pins:?}"));
+            group.crash(2);
+            world.sleep(millis(1_000)).await;
+            let mut lost = Vec::new();
+            for k in 0..NAMES {
+                match sums.get(&[k]).await {
+                    Ok(found) if found.as_ref().map(|r| &r.value) == Some(&Value::Int(7)) => {}
+                    other => lost.push((k, format!("{other:?}"))),
+                }
+            }
+            lost
+        }
+    });
+    for line in group.log.lock().unwrap().iter() {
+        eprintln!("{line}");
+    }
+    assert!(lost.is_empty(), "{} of {NAMES}: {:?}", lost.len(), lost[0]);
+}
