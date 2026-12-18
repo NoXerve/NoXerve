@@ -957,6 +957,15 @@ impl Mesh {
         link.shut();
         link.held.close();
         self.relay_closed(link.id);
+        let last = !self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .any(|l| l.worker == link.worker && l.is_member());
+        if link.is_member() && last {
+            self.step_pins(crate::machines::pins::Input::Gone(link.worker));
+        }
         // A wait for an effect record sent over the link may be lost: the
         // attempts that wait read their record again, and ask again.
         if link.is_member() {

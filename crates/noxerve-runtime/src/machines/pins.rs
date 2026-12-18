@@ -13,10 +13,9 @@
 //!    same way whatever else is in the universe, so a set placed later,
 //!    over a larger universe, differs from the first one only by workers
 //!    that came since.
-//! 2. A worker that came since started without state, and learned every
-//!    pin from every worker of its universe before it answers or chooses:
-//!    it catches up. Each worker it asks adds it to its universe first, so
-//!    a set chosen after that answer is placed with the newcomer in view.
+//! 2. A worker that came since started without state, and learns every pin
+//!    from every worker it hears of before it answers or chooses: it
+//!    catches up (below).
 //! 3. A member with no pin accepts only the set that placement over its
 //!    own universe, and the set's members, gives.
 //! 4. A set is chosen only once this worker is **settled**: it caught up,
@@ -30,12 +29,34 @@
 //! ([`Pins::outside`]); a hold's chosen set, until a voter takes it,
 //! follows the universe ([`Output::Grown`]).
 //!
-//! **Catching up.** Given [`Input::CatchUp`], the machine asks every other
-//! worker of the universe for its pins of each object, again every
-//! [`RESEND_TICKS`] ticks of the pacer, until each has answered; an answer
-//! from a worker that lost its state counts only once complete. Then it
-//! gives [`Output::Learned`], and once the driver stored that,
-//! [`Input::Stored`], the worker has caught up.
+//! **Catching up.** Given [`Input::CatchUp`], the machine asks the members
+//! its join answer listed for their pins of each object, then every worker
+//! that enters its view, and every worker in the view of one that
+//! answered, again every [`RESEND_TICKS`] ticks of the pacer, until each
+//! has answered. A worker that is asked adds the asker to its universe
+//! first ([`Input::Asked`]), and only then reads its pins, after every
+//! first pin it was storing. Its answer names its universe, which the asker
+//! adds to its own, and its view. The answer is complete only once every
+//! **newcomer**, another worker that asked and is not in the view yet, has
+//! entered the view or is gone, its links closed. A link that closes takes
+//! back the answer that came over it: that worker is asked again, unless
+//! the complete first view no longer holds it. Once every worker asked has
+//! answered and the first view is complete, the machine gives
+//! [`Output::Learned`], and once the driver stored that, [`Input::Stored`],
+//! the worker has caught up.
+//!
+//! **Why two first sets never meet.** Take two workers that joined one
+//! group. Each asked the member that admitted it, that member's own, and so
+//! on to the founder, so both asked some worker D. Say C asked D after B
+//! did. D names B to C, in its view or by not completing its answer before
+//! B is there, and C asks B. So of any two settled workers one, C, asked
+//! the other, B. If B had pinned a first set by then, B named it to C; if
+//! not, B had C in its universe, and every first set B accepts later is
+//! placed with C in view, as C's own are with B in view.
+//!
+//! What this does not cover: a pin only workers that are down hold. A
+//! worker that left the view is named, and placed over, but not waited for:
+//! one that is gone for good would keep every later worker from settling.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,7 +70,7 @@ use super::pacer::Every;
 pub(crate) const RESEND_TICKS: u64 = crate::replicas::RESEND_TICKS;
 
 /// An object whose set is pinned: a register object or a hold, by name.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Object {
     /// The register object of this name: a pin per key.
     Register(String),
@@ -61,7 +82,7 @@ pub(crate) enum Object {
 pub(crate) type Key = (String, Vec<u8>);
 
 /// A set of workers, and the worker that named it.
-pub(crate) type NamedSet = (WorkerId, Vec<WorkerId>);
+pub(crate) type NamedSet = (WorkerId, PinnedSet);
 
 /// One input to the `pins` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,11 +92,24 @@ pub(crate) enum Input {
     /// Workers seen otherwise: the members of a set a request names, or a
     /// worker that asked for a listing.
     Seen(Vec<WorkerId>),
+    /// A worker asked for a listing. Given before the pins the answer names
+    /// are read.
+    Asked(WorkerId),
+    /// The last link to this worker closed.
+    Gone(WorkerId),
     /// The first view is complete.
     Complete,
     /// Catch up on the pins of `objects`. Given once, to a worker that
-    /// started without state.
-    CatchUp(Vec<Object>),
+    /// started without state. `members` are the workers its join answer
+    /// listed; without any, it asks every worker it knows.
+    CatchUp {
+        /// What to learn the pins of.
+        objects: Vec<Object>,
+        /// The workers to ask first.
+        members: Vec<WorkerId>,
+        /// This worker lost the state it had: it may have been pinned.
+        lost: bool,
+    },
     /// A tick of the pacer.
     Tick,
     /// Worker `from` answered listing `id` about `object`: the pins it
@@ -91,8 +125,13 @@ pub(crate) enum Input {
         /// The pins: per key, the set and whether a growth reached it. A
         /// hold's answer names one set, under an empty key.
         pins: Vec<(Vec<u8>, PinnedSet)>,
-        /// Whether the list is complete: false from a worker that lost its
-        /// state and has not caught up.
+        /// The universe of the worker that answered.
+        universe: Vec<WorkerId>,
+        /// Its view.
+        view: Vec<WorkerId>,
+        /// Whether the answer is complete: false from a worker that lost
+        /// its state and has not caught up, and while the worker that
+        /// answered waits for a newcomer ([`Pins::awaits_newcomer`]).
         complete: bool,
     },
     /// The driver stored what [`Output::Learned`] gave.
@@ -113,10 +152,10 @@ pub(crate) enum Output {
         /// What about.
         object: Object,
     },
-    /// Every worker answered: for each register key listed, the widest set
-    /// named, its newest, and whether a growth reached it. Store each key's
-    /// replica, and each hold's voter set ([`Pins::named`]), then give
-    /// [`Input::Stored`].
+    /// Every worker answered: for each register key listed, the set it is
+    /// pinned to ([`Pins::set_of`]), and whether a growth reached it. Store
+    /// each key's replica, and each hold's voter set ([`Pins::hold_set`]),
+    /// then give [`Input::Stored`].
     Learned(BTreeMap<Key, PinnedSet>),
     /// The worker is settled: a first set may be chosen now.
     Settled,
@@ -131,35 +170,52 @@ pub(crate) struct PinnedSet {
     pub(crate) set: Vec<WorkerId>,
     /// Whether a growth reached it.
     pub(crate) grown: bool,
+    /// Whether the worker that named it is pinned to it. One that is not
+    /// learned it of another, and counts in no quorum of it.
+    pub(crate) pinned: bool,
 }
 
 impl PinnedSet {
-    /// A set no growth reached.
+    /// A set no growth reached, named by a worker pinned to it.
     pub(crate) fn first(set: Vec<WorkerId>) -> Self {
-        Self { set, grown: false }
+        Self {
+            set,
+            grown: false,
+            pinned: true,
+        }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct CatchUp {
     /// The listings not answered yet, by object and worker; `None` before
     /// [`Input::CatchUp`].
     pending: Option<BTreeSet<(Object, WorkerId)>>,
-    /// Per register key, the widest set named.
-    widest: BTreeMap<Key, PinnedSet>,
+    /// What to learn the pins of.
+    objects: Vec<Object>,
+    /// Those that answered, and whose links closed since.
+    again: BTreeSet<WorkerId>,
+    /// Per register key, the sets named, and by whom.
+    listed: BTreeMap<Key, Vec<NamedSet>>,
     /// [`Output::Learned`] was given.
     learned: bool,
 }
 
 /// The `pins` state machine. See the module documentation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Pins {
     me: WorkerId,
     universe: BTreeSet<WorkerId>,
     /// The members of the current view.
     view: BTreeSet<WorkerId>,
+    /// The workers that asked for a listing and have not entered the view.
+    newcomers: BTreeSet<WorkerId>,
     /// While this worker catches up.
     catch_up: Option<CatchUp>,
+    /// The workers it asked as it caught up.
+    asked: BTreeSet<WorkerId>,
+    /// This worker lost the state it had before it caught up.
+    lost: bool,
     /// The first view is complete.
     complete: bool,
     settled: bool,
@@ -178,7 +234,10 @@ impl Pins {
             me,
             universe: BTreeSet::from([me]),
             view: BTreeSet::from([me]),
+            newcomers: BTreeSet::new(),
             catch_up: None,
+            asked: BTreeSet::new(),
+            lost: false,
             complete: false,
             settled: false,
             named: BTreeMap::new(),
@@ -221,6 +280,44 @@ impl Pins {
         self.universe.iter().copied().collect()
     }
 
+    /// Whether this worker still waits for an answer of `worker`.
+    #[cfg(test)]
+    pub(super) fn asks(&self, worker: WorkerId) -> bool {
+        self.catch_up
+            .as_ref()
+            .and_then(|c| c.pending.as_ref())
+            .is_some_and(|p| p.iter().any(|(_, w)| *w == worker))
+    }
+
+    /// Forgets what this worker learned as it caught up, which nothing here
+    /// reads once the driver stored it: worlds that differ only in it are
+    /// one to a search.
+    #[cfg(test)]
+    pub(super) fn forget_catch_up(&mut self) {
+        if self.catch_up.is_none() {
+            self.named.clear();
+            self.asked.clear();
+            self.resend = Every::new(RESEND_TICKS);
+        }
+    }
+
+    /// Whether `worker` is in the view.
+    #[cfg(test)]
+    pub(super) fn sees(&self, worker: WorkerId) -> bool {
+        self.view.contains(&worker)
+    }
+
+    /// The current view, sorted.
+    pub(crate) fn view(&self) -> Vec<WorkerId> {
+        self.view.iter().copied().collect()
+    }
+
+    /// Whether an answer to `asker` is not complete yet: another worker
+    /// asked, and is neither in the view yet nor gone.
+    pub(crate) fn awaits_newcomer(&self, asker: WorkerId) -> bool {
+        self.newcomers.iter().any(|&w| w != asker)
+    }
+
     /// Whether this worker started without state and has not caught up.
     pub(crate) fn is_catching_up(&self) -> bool {
         self.catch_up.is_some()
@@ -250,15 +347,123 @@ impl Pins {
         }
     }
 
+    /// Asks `workers` too, those not asked yet, while this worker catches
+    /// up.
+    fn ask_also(&mut self, workers: &[WorkerId], out: &mut Vec<Output>) {
+        let me = self.me;
+        let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned) else {
+            return;
+        };
+        let Some(pending) = c.pending.as_mut() else {
+            return;
+        };
+        for &to in workers {
+            if to == me || !self.asked.insert(to) {
+                continue;
+            }
+            for object in &c.objects {
+                pending.insert((object.clone(), to));
+                out.push(Output::Ask {
+                    id: self.listing,
+                    to,
+                    object: object.clone(),
+                });
+            }
+        }
+    }
+
     fn learned(&mut self, out: &mut Vec<Output>) {
+        if !self.complete {
+            return;
+        }
+        let view = &self.view;
         let Some(c) = self.catch_up.as_mut() else {
             return;
         };
-        if c.learned || c.pending.as_ref().is_none_or(|p| !p.is_empty()) {
+        // One that answered, and then left for good, is not asked again.
+        let waits = |p: &BTreeSet<(Object, WorkerId)>| {
+            p.iter()
+                .any(|(_, w)| view.contains(w) || !c.again.contains(w))
+        };
+        if c.learned || c.pending.as_ref().is_none_or(waits) {
             return;
         }
         c.learned = true;
-        out.push(Output::Learned(c.widest.clone()));
+        let Some(c) = self.catch_up.as_ref() else {
+            return;
+        };
+        let sets = c
+            .listed
+            .iter()
+            .filter_map(|(k, named)| Some((k.clone(), self.set_of(named)?)))
+            .collect();
+        out.push(Output::Learned(sets));
+    }
+
+    /// The set an object is pinned to, of those `named` for it as this
+    /// worker caught up, each by a worker pinned to it or that used it.
+    ///
+    /// A set a growth reached is newer than every set it did not, and the
+    /// widest is the newest. Among first sets, more than one can be named:
+    /// a member pins the set it grants itself before it learns of another,
+    /// and then uses the other. One that a majority of its own members named
+    /// is the object's; two of those are the object's before and after a
+    /// move, and the widest is the newest. Else, one that a majority of its
+    /// members may be pinned to, counting those that were not asked, and
+    /// this worker if it lost its state, may be in use: one without this
+    /// worker first, since a wrong choice counts in no quorum of it.
+    ///
+    /// A set that only this worker's own vote could bring to a majority is
+    /// not in use, and no pin: this worker accepts a first set by rule 3,
+    /// with everyone it heard of in view. Taking one here could complete a
+    /// set placed without some of them, while they complete another.
+    pub(crate) fn set_of(&self, named: &[NamedSet]) -> Option<PinnedSet> {
+        let widest = |sets: Vec<&PinnedSet>| {
+            sets.into_iter()
+                .max_by(|a, b| {
+                    let by = |p: &PinnedSet| p.set.len();
+                    by(a).cmp(&by(b)).then_with(|| b.set.cmp(&a.set))
+                })
+                .cloned()
+        };
+        if let Some(p) = widest(named.iter().map(|(_, p)| p).filter(|p| p.grown).collect()) {
+            return Some(p);
+        }
+        let pinned = |p: &PinnedSet| {
+            named
+                .iter()
+                .filter(|(w, n)| n.pinned && n.set == p.set && p.set.contains(w))
+                .count()
+        };
+        let unknown = |p: &PinnedSet| {
+            p.set
+                .iter()
+                .filter(|&&w| match w == self.me {
+                    true => self.lost,
+                    false => !self.asked.contains(&w),
+                })
+                .count()
+        };
+        let majority = |p: &PinnedSet, n: usize| n > p.set.len() / 2;
+        let of = |keep: &dyn Fn(&PinnedSet) -> bool| {
+            widest(named.iter().map(|(_, p)| p).filter(|p| keep(p)).collect())
+        };
+        let possible = |p: &PinnedSet| majority(p, pinned(p) + unknown(p));
+        of(&|p| majority(p, pinned(p)))
+            .or_else(|| of(&|p| possible(p) && !p.set.contains(&self.me)))
+            .or_else(|| of(&possible))
+    }
+
+    /// The voter set of hold `name`, of those the workers `scope` takes
+    /// named as this worker caught up.
+    pub(crate) fn hold_set(
+        &self,
+        name: &str,
+        scope: impl Fn(WorkerId) -> bool,
+    ) -> Option<Vec<WorkerId>> {
+        let mut named = self.named(name).to_vec();
+        named.retain(|(w, _)| scope(*w));
+        self.set_of(&named).map(|p| p.set)
     }
 
     fn settle(&mut self, out: &mut Vec<Output>) {
@@ -277,7 +482,30 @@ impl Machine for Pins {
         match input {
             Input::View(members) => {
                 self.view = members.iter().copied().collect();
-                self.step(Input::Seen(members), out);
+                self.newcomers.retain(|w| !self.view.contains(w));
+                self.step(Input::Seen(members.clone()), out);
+                self.ask_also(&members, out);
+                self.learned(out);
+            }
+            Input::Asked(worker) => {
+                if !self.view.contains(&worker) {
+                    self.newcomers.insert(worker);
+                }
+                self.step(Input::Seen(vec![worker]), out);
+            }
+            Input::Gone(worker) => {
+                self.newcomers.remove(&worker);
+                if let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned)
+                    && self.asked.contains(&worker)
+                    && let Some(pending) = c.pending.as_mut()
+                    && !pending.iter().any(|(_, w)| *w == worker)
+                {
+                    c.again.insert(worker);
+                    for object in &c.objects {
+                        pending.insert((object.clone(), worker));
+                    }
+                    self.learned(out);
+                }
             }
             Input::Seen(workers) => {
                 let before = self.universe.len();
@@ -291,27 +519,30 @@ impl Machine for Pins {
             }
             Input::Complete => {
                 self.complete = true;
+                self.learned(out);
                 self.settle(out);
             }
-            Input::CatchUp(objects) => {
-                let others: Vec<WorkerId> = self
-                    .universe
-                    .iter()
-                    .copied()
-                    .filter(|&w| w != self.me)
-                    .collect();
+            Input::CatchUp {
+                objects,
+                members,
+                lost,
+            } => {
                 let Some(c) = self.catch_up.as_mut().filter(|c| c.pending.is_none()) else {
                     return;
                 };
-                c.pending = Some(
-                    objects
-                        .iter()
-                        .flat_map(|o| others.iter().map(move |&w| (o.clone(), w)))
-                        .collect(),
-                );
+                c.pending = Some(BTreeSet::new());
+                c.objects = objects;
+                self.lost = lost;
                 self.resend = Every::new(RESEND_TICKS);
                 self.resend.tick();
-                self.ask(out);
+                let mut first = if members.is_empty() {
+                    self.universe()
+                } else {
+                    members.clone()
+                };
+                first.extend(self.view());
+                self.step(Input::Seen(members), out);
+                self.ask_also(&first, out);
                 self.learned(out);
             }
             Input::Tick => {
@@ -324,6 +555,8 @@ impl Machine for Pins {
                 from,
                 object,
                 pins,
+                universe,
+                view,
                 complete,
             } => {
                 let Some(c) = self.catch_up.as_mut() else {
@@ -332,42 +565,50 @@ impl Machine for Pins {
                 let Some(pending) = c.pending.as_mut() else {
                     return;
                 };
-                if id != self.listing || c.learned {
+                if id != self.listing
+                    || c.learned
+                    || !self.asked.contains(&from)
+                    || !pending.contains(&(object.clone(), from))
+                {
                     return;
                 }
+                if !complete {
+                    // Asked again; whom it knows is known from now on.
+                    self.step(Input::Seen(universe), out);
+                    self.ask_also(&view, out);
+                    return;
+                }
+                pending.remove(&(object.clone(), from));
                 match &object {
                     Object::Register(name) => {
-                        if !complete || !pending.remove(&(object.clone(), from)) {
-                            return;
-                        }
-                        // Sets only grow: the widest is the newest. Every
-                        // replica pinned to a set a growth reached knows it.
-                        for (key, named) in pins {
-                            let widest = c.widest.entry((name.clone(), key)).or_default();
-                            if named.set.len() > widest.set.len() {
-                                *widest = named;
-                            } else if named.set == widest.set {
-                                widest.grown |= named.grown;
+                        for ((n, _), named) in &mut c.listed {
+                            if n == name {
+                                named.retain(|(w, _)| *w != from);
                             }
+                        }
+                        for (key, set) in pins {
+                            c.listed
+                                .entry((name.clone(), key))
+                                .or_default()
+                                .push((from, set));
                         }
                     }
                     Object::Hold(name) => {
-                        if !pending.remove(&(object.clone(), from)) {
-                            return;
-                        }
-                        if let Some((_, PinnedSet { set, .. })) =
+                        if let Some((_, named_set)) =
                             pins.into_iter().find(|(_, l)| !l.set.is_empty())
                         {
-                            self.named
-                                .entry(name.clone())
-                                .or_default()
-                                .push((from, set.clone()));
+                            let named = self.named.entry(name.clone()).or_default();
+                            named.retain(|(w, _)| *w != from);
+                            let set = named_set.set.clone();
+                            named.push((from, named_set));
                             // Its voters are seen: one that comes back
                             // without state is known by them.
                             self.step(Input::Seen(set), out);
                         }
                     }
                 }
+                self.step(Input::Seen(universe), out);
+                self.ask_also(&view, out);
                 self.learned(out);
             }
             Input::Stored => {
@@ -394,6 +635,140 @@ mod tests {
         Object::Register(name.to_string())
     }
 
+    fn catch_up(objects: Vec<Object>) -> Input {
+        Input::CatchUp {
+            objects,
+            members: vec![],
+            lost: false,
+        }
+    }
+
+    /// Worker `from`'s answer about hold `h`, which names no set.
+    fn answer(from: WorkerId, view: &[WorkerId], complete: bool) -> Input {
+        Input::Listed {
+            id: 7,
+            from,
+            object: hold("h"),
+            pins: vec![],
+            universe: view.to_vec(),
+            view: view.to_vec(),
+            complete,
+        }
+    }
+
+    fn asks(out: &[Output]) -> Vec<WorkerId> {
+        out.iter()
+            .filter_map(|o| match o {
+                Output::Ask { to, .. } => Some(*to),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The set a joiner takes for an object, of those named for it.
+    #[test]
+    fn a_joiner_takes_the_set_a_majority_of_its_members_named() {
+        let mut m = Pins::new(2, 7);
+        m.restore([], true);
+        let mut out = Vec::new();
+        let asked = Input::CatchUp {
+            objects: vec![hold("h")],
+            members: vec![1, 3, 4],
+            lost: false,
+        };
+        m.step(asked, &mut out);
+        let set = |named: &[(WorkerId, PinnedSet)]| m.set_of(named).map(|p| p.set);
+        // Worker 3 pinned a wider set by its own vote alone.
+        let wide = first(vec![1, 2, 3]);
+        assert_eq!(
+            set(&[(1, first(vec![1])), (3, wide.clone())]),
+            Some(vec![1])
+        );
+        // With this worker's vote alone, it would have a majority: it is
+        // not in use.
+        assert_eq!(set(&[(3, wide.clone())]), None);
+        // Worker 1 only learned of the set that worker 3 pinned alone.
+        let learned = PinnedSet {
+            pinned: false,
+            ..wide.clone()
+        };
+        assert_eq!(set(&[(1, learned), (3, wide.clone())]), None);
+        // Worker 9, a member, is down: the set may be in use.
+        assert_eq!(set(&[(3, first(vec![3, 4, 9]))]), Some(vec![3, 4, 9]));
+        // Worker 4 answered that it has no pin: nobody used the set yet.
+        assert_eq!(set(&[(3, first(vec![1, 3, 4]))]), None);
+        // After a move, the new set is the wider one; a growth's is newest.
+        assert_eq!(
+            set(&[
+                (1, first(vec![1])),
+                (1, first(vec![1, 3, 4])),
+                (3, first(vec![1, 3, 4]))
+            ]),
+            Some(vec![1, 3, 4])
+        );
+        assert_eq!(
+            set(&[(1, first(vec![1])), (3, grown(vec![1, 2, 3]))]),
+            Some(vec![1, 2, 3])
+        );
+    }
+
+    /// A worker that catches up asks everyone in the view of one that
+    /// answered, and takes an incomplete answer only for whom it names.
+    #[test]
+    fn a_worker_that_catches_up_asks_everyone_it_hears_of() {
+        let mut m = Pins::new(1, 7);
+        m.restore([2], true);
+        let mut out = Vec::new();
+        m.step(Input::Complete, &mut out);
+        m.step(catch_up(vec![hold("h")]), &mut out);
+        assert_eq!(asks(&out), [2]);
+        out.clear();
+        m.step(answer(2, &[2, 3], false), &mut out);
+        assert_eq!(asks(&out), [3]);
+        assert_eq!(m.universe(), [1, 2, 3]);
+        out.clear();
+        m.step(answer(3, &[2, 3], true), &mut out);
+        assert_eq!(out, [], "worker 2 has not answered in full");
+        m.step(answer(2, &[2, 3], true), &mut out);
+        assert_eq!(out, [Output::Learned(BTreeMap::new())]);
+    }
+
+    /// An answer whose link closed is asked for again, unless its worker
+    /// left the view for good; one a worker never gave is waited for.
+    #[test]
+    fn a_link_that_closes_takes_its_answer_back() {
+        let mut m = Pins::new(1, 7);
+        m.restore([2, 3], true);
+        let mut out = Vec::new();
+        m.step(Input::View(vec![1, 2, 3]), &mut out);
+        m.step(catch_up(vec![hold("h")]), &mut out);
+        m.step(answer(2, &[1, 2, 3], true), &mut out);
+        m.step(Input::Gone(2), &mut out);
+        m.step(answer(3, &[1, 2, 3], true), &mut out);
+        out.clear();
+        m.step(Input::Complete, &mut out);
+        assert_eq!(out, [], "worker 2's answer is taken back");
+        m.step(Input::View(vec![1, 3]), &mut out);
+        assert_eq!(out, [Output::Learned(BTreeMap::new())]);
+    }
+
+    /// An answer waits for a newcomer until it enters the view or its
+    /// links close.
+    #[test]
+    fn an_answer_waits_for_a_newcomer_until_it_is_in_view_or_gone() {
+        let mut m = Pins::new(1, 7);
+        let mut out = Vec::new();
+        m.step(Input::Asked(2), &mut out);
+        assert!(!m.awaits_newcomer(2) && m.awaits_newcomer(3));
+        m.step(Input::View(vec![1, 2]), &mut out);
+        assert!(!m.awaits_newcomer(3));
+        m.step(Input::Asked(4), &mut out);
+        assert!(m.awaits_newcomer(3));
+        m.step(Input::Gone(4), &mut out);
+        assert!(!m.awaits_newcomer(3));
+        assert_eq!(m.universe(), [1, 2, 4]);
+    }
+
     #[test]
     fn a_worker_with_state_settles_when_its_first_view_is_complete() {
         let mut m = Pins::new(1, 7);
@@ -418,13 +793,15 @@ mod tests {
         m.step(Input::Complete, &mut out);
         assert!(!m.is_settled() && m.is_catching_up());
         out.clear();
-        m.step(Input::CatchUp(objects), &mut out);
+        m.step(catch_up(objects), &mut out);
         assert_eq!(out.len(), 4, "{out:?}");
         let listed = |from, object, pins, complete| Input::Listed {
             id: 7,
             from,
             object,
             pins,
+            universe: vec![2, 3],
+            view: vec![2, 3],
             complete,
         };
         let trace = run(
@@ -452,6 +829,8 @@ mod tests {
                     from: 3,
                     object: hold("h"),
                     pins: vec![(Vec::new(), first(vec![3]))],
+                    universe: vec![3],
+                    view: vec![3],
                     complete: true,
                 },
                 listed(3, hold("h"), vec![], true),
@@ -469,7 +848,7 @@ mod tests {
                 vec![Output::Learned(learned)]
             ]
         );
-        assert_eq!(m.named("h"), &[(2, vec![2])]);
+        assert_eq!(m.named("h"), &[(2, first(vec![2]))]);
         assert!(!m.is_settled());
         assert_eq!(run(&mut m, [Input::Stored]), vec![vec![Output::Settled]]);
         assert!(!m.is_catching_up());
@@ -480,7 +859,7 @@ mod tests {
         let mut m = Pins::new(1, 7);
         m.restore([2], true);
         let mut out = Vec::new();
-        m.step(Input::CatchUp(vec![hold("h")]), &mut out);
+        m.step(catch_up(vec![hold("h")]), &mut out);
         assert_eq!(out.len(), 1);
         let ticks: Vec<usize> = (0..2 * RESEND_TICKS)
             .map(|_| {
@@ -497,7 +876,10 @@ mod tests {
     }
 
     fn grown(set: Vec<WorkerId>) -> PinnedSet {
-        PinnedSet { set, grown: true }
+        PinnedSet {
+            grown: true,
+            ..PinnedSet::first(set)
+        }
     }
 
     /// Inputs drawn from `seed` by a fixed rule.
@@ -511,11 +893,17 @@ mod tests {
         };
         let objects = [register("r"), hold("h")];
         (0..n)
-            .map(|_| match next(8) {
+            .map(|_| match next(14) {
                 0 => Input::Seen(vec![next(5) + 1, next(5) + 1]),
                 7 => Input::View(vec![1, next(5) + 1]),
                 1 => Input::Complete,
-                2 => Input::CatchUp(objects.to_vec()),
+                2 => Input::CatchUp {
+                    objects: objects.to_vec(),
+                    members: vec![1; next(2) as usize],
+                    lost: next(2) == 1,
+                },
+                8 => Input::Asked(next(5) + 1),
+                9 => Input::Gone(next(5) + 1),
                 3 => Input::Tick,
                 4 => Input::Stored,
                 _ => {
@@ -530,8 +918,11 @@ mod tests {
                             PinnedSet {
                                 set,
                                 grown: next(2) == 1,
+                                pinned: next(2) == 1,
                             },
                         )],
+                        universe: vec![next(6) + 1],
+                        view: vec![next(5) + 1],
                         complete: next(3) > 0,
                     }
                 }
@@ -560,17 +951,13 @@ mod tests {
         m.restore([], true);
         let trace = run(
             &mut m,
-            [
-                Input::CatchUp(vec![hold("h")]),
-                Input::Stored,
-                Input::Complete,
-            ],
+            [catch_up(vec![hold("h")]), Input::Complete, Input::Stored],
         );
         assert_eq!(
             trace,
             vec![
-                vec![Output::Learned(BTreeMap::new())],
                 vec![],
+                vec![Output::Learned(BTreeMap::new())],
                 vec![Output::Settled]
             ]
         );

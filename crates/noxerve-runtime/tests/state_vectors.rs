@@ -578,6 +578,8 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         },
                     ],
                     complete: true,
+                    universe: vec![10, 20, 30, 40],
+                    view: vec![10, 20, 30],
                 },
             ),
         ),
@@ -876,6 +878,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
             hold(HoldMessage::PinAnswer {
                 id: 9,
                 voters: vec![10, 20, 30],
+                pinned: true,
+                universe: vec![10, 20, 30, 40],
+                view: vec![10, 20, 30],
+                complete: true,
             }),
         ),
         (
@@ -883,6 +889,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
             hold(HoldMessage::PinAnswer {
                 id: 9,
                 voters: Vec::new(),
+                pinned: false,
+                universe: vec![10, 20, 30, 40],
+                view: vec![10, 20, 30],
+                complete: true,
             }),
         ),
         (

@@ -1,0 +1,532 @@
+//! Every order in which three workers form a group and first use one
+//! object, over the real `pins` state machine: no two of them use it on
+//! two sets.
+//!
+//! Worker 1 founds the group; workers 2 and 3 join it, through any member.
+//! A step is one event at one worker: a question or an answer of a
+//! catch-up arrives, a worker enters another's view, a first view is
+//! complete, a worker picks the set it uses the object on, or a member of
+//! that set grants it. Answers wait any time, so every loss and delay is
+//! the prefix of a run; a question changes nothing until it arrives, so it
+//! is asked as it arrives. The search visits every state.
+//!
+//! A worker enters the view of the member that admitted it first, and
+//! another's view from a view it is in, as gossip spreads it. A first view
+//! is complete only once the member that admitted the worker has it in
+//! view, since the list it joined with comes back from there.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use noxerve_machine::Machine;
+use noxerve_placement::WorkerId;
+
+use super::pins::{Input, Object, Output, PinnedSet, Pins};
+
+const N: WorkerId = 3;
+
+/// What a run may do besides, and the bugs planted in it.
+#[derive(Clone, Copy, Default)]
+struct Rules {
+    /// A worker that is asked does not add the asker to its universe.
+    forget_asker: bool,
+    /// An answer names no other worker, and waits for no newcomer.
+    name_nobody: bool,
+    /// One worker goes down for good.
+    down: bool,
+    /// No worker joins once one is down.
+    join_first: bool,
+}
+
+/// A member's answer to a question of a worker that catches up.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Answer {
+    set: PinnedSet,
+    universe: Vec<WorkerId>,
+    view: Vec<WorkerId>,
+    complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Node {
+    pins: Pins,
+    /// The member that admitted it.
+    by: WorkerId,
+    listed: Vec<WorkerId>,
+    complete: bool,
+    down: bool,
+    pinned: Option<Vec<WorkerId>>,
+    /// The set it asks for, and the members that granted it.
+    asking: Option<(Vec<WorkerId>, BTreeSet<WorkerId>)>,
+    /// The set a member named instead.
+    named: Option<Vec<WorkerId>>,
+    used: Option<Vec<WorkerId>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct World {
+    up: BTreeMap<WorkerId, Node>,
+    net: BTreeSet<(WorkerId, WorkerId, Answer)>,
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Join { id: WorkerId, by: WorkerId },
+    Ask { from: WorkerId, to: WorkerId },
+    Deliver(WorkerId, WorkerId, Answer),
+    Enter { at: WorkerId, who: WorkerId },
+    Leave { at: WorkerId, who: WorkerId },
+    Complete(WorkerId),
+    Pick(WorkerId),
+    Grant { to: WorkerId, member: WorkerId },
+    Down(WorkerId),
+}
+
+fn object() -> Object {
+    Object::Hold("h".into())
+}
+
+/// The first one of one or two workers in the order `rank`, or all three.
+fn placed(rank: [WorkerId; 3], base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
+    if base.len() == 3 {
+        return base.iter().copied().collect();
+    }
+    rank.iter()
+        .copied()
+        .filter(|w| base.contains(w))
+        .take(1)
+        .collect()
+}
+
+impl World {
+    fn new() -> Self {
+        let mut w = World::default();
+        w.start(1, 1, vec![]);
+        w
+    }
+
+    fn start(&mut self, id: WorkerId, by: WorkerId, listed: Vec<WorkerId>) {
+        let mut pins = Pins::new(id, 1);
+        pins.restore([], id != 1);
+        self.up.insert(
+            id,
+            Node {
+                pins,
+                by,
+                listed: listed.clone(),
+                complete: false,
+                down: false,
+                pinned: None,
+                asking: None,
+                named: None,
+                used: None,
+            },
+        );
+        if id == 1 {
+            self.input(1, Input::Complete);
+        } else {
+            self.input(
+                id,
+                Input::CatchUp {
+                    objects: vec![object()],
+                    members: listed,
+                    lost: false,
+                },
+            );
+        }
+    }
+
+    fn node(&mut self, id: WorkerId) -> &mut Node {
+        self.up.get_mut(&id).expect("a worker that started")
+    }
+
+    fn input(&mut self, id: WorkerId, input: Input) {
+        if input == Input::Complete {
+            self.node(id).complete = true;
+            self.node(id).listed.clear();
+        }
+        let mut out = Vec::new();
+        self.node(id).pins.step(input, &mut out);
+        for o in out {
+            if let Output::Learned(_) = o {
+                let n = self.node(id);
+                n.pinned = n.pins.hold_set("h", |_| true);
+                self.input(id, Input::Stored);
+            }
+        }
+    }
+
+    fn views(&self, at: WorkerId, who: WorkerId) -> bool {
+        self.up[&at].pins.sees(who)
+    }
+
+    fn steps(&self, rules: Rules) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let someone_down = self.up.values().any(|n| n.down);
+        for id in 2..=N {
+            if self.up.contains_key(&id) || (rules.join_first && someone_down) {
+                continue;
+            }
+            for (&by, n) in &self.up {
+                if !n.down && (by == 1 || n.complete) {
+                    steps.push(Step::Join { id, by });
+                }
+            }
+        }
+        for (from, to, m) in self.net.iter().filter(|(_, to, _)| !self.up[to].down) {
+            steps.push(Step::Deliver(*from, *to, m.clone()));
+        }
+        for (&id, n) in self.up.iter().filter(|(_, n)| !n.down) {
+            for (&who, other) in &self.up {
+                if who == id {
+                    continue;
+                }
+                let told = self
+                    .up
+                    .iter()
+                    .any(|(&v, _)| v != who && self.views(id, v) && self.views(v, who));
+                let joins = other.by == id && who != 1;
+                let answered = n.by == who && id != 1 && self.views(who, id);
+                if !other.down && !self.views(id, who) && (joins || answered || told) {
+                    steps.push(Step::Enter { at: id, who });
+                }
+                if other.down && self.views(id, who) {
+                    steps.push(Step::Leave { at: id, who });
+                }
+                let waits = n.pins.is_catching_up()
+                    && !self.net.iter().any(|(a, b, _)| (*a, *b) == (who, id));
+                if waits && !other.down && n.pins.asks(who) {
+                    steps.push(Step::Ask { from: id, to: who });
+                }
+            }
+            if !n.complete && n.listed.iter().all(|&w| self.views(id, w)) && self.views(n.by, id) {
+                steps.push(Step::Complete(id));
+            }
+            if n.pins.is_settled() && n.used.is_none() {
+                match &n.asking {
+                    None => steps.push(Step::Pick(id)),
+                    Some((set, granted)) => {
+                        for &m in set {
+                            if !granted.contains(&m)
+                                && self
+                                    .up
+                                    .get(&m)
+                                    .is_some_and(|m| !m.down && !m.pins.is_catching_up())
+                            {
+                                steps.push(Step::Grant { to: id, member: m });
+                            }
+                        }
+                    }
+                }
+            }
+            if rules.down && !someone_down {
+                steps.push(Step::Down(id));
+            }
+        }
+        steps
+    }
+
+    fn take(&self, step: Step, rank: [WorkerId; 3], rules: Rules) -> World {
+        let mut w = self.clone();
+        match step {
+            Step::Join { id, by } => {
+                let listed = w.up[&by].pins.view();
+                w.start(id, by, listed);
+            }
+            Step::Ask { from, to } => {
+                if !rules.forget_asker {
+                    w.input(to, Input::Asked(from));
+                }
+                let n = &w.up[&to];
+                // One that is not pinned names the set it learned of.
+                let learned = n.used.clone().or_else(|| n.named.clone());
+                let set = PinnedSet {
+                    pinned: n.pinned.is_some(),
+                    ..PinnedSet::first(n.pinned.clone().or(learned).unwrap_or_default())
+                };
+                let answer = match rules.name_nobody {
+                    true => Answer {
+                        set,
+                        universe: vec![to],
+                        view: vec![to],
+                        complete: true,
+                    },
+                    false => Answer {
+                        set,
+                        universe: n.pins.universe(),
+                        view: n.pins.view(),
+                        complete: !n.pins.awaits_newcomer(from),
+                    },
+                };
+                w.net.insert((to, from, answer));
+            }
+            Step::Deliver(from, to, answer) => {
+                w.net.remove(&(from, to, answer.clone()));
+                w.input(
+                    to,
+                    Input::Listed {
+                        id: 1,
+                        from,
+                        object: object(),
+                        pins: vec![(Vec::new(), answer.set)],
+                        universe: answer.universe,
+                        view: answer.view,
+                        complete: answer.complete,
+                    },
+                );
+            }
+            Step::Enter { at, who } => {
+                let mut view = w.up[&at].pins.view();
+                view.push(who);
+                view.sort_unstable();
+                w.input(at, Input::View(view));
+            }
+            Step::Leave { at, who } => {
+                let mut view = w.up[&at].pins.view();
+                view.retain(|&v| v != who);
+                w.input(at, Input::Gone(who));
+                w.input(at, Input::View(view));
+            }
+            Step::Complete(id) => w.input(id, Input::Complete),
+            Step::Pick(id) => {
+                let n = w.node(id);
+                let set = n
+                    .named
+                    .clone()
+                    .or_else(|| n.pinned.clone())
+                    .unwrap_or_else(|| placed(rank, &n.pins.base(&[])));
+                n.asking = Some((set, BTreeSet::new()));
+            }
+            Step::Grant { to, member } => {
+                let (set, _) = w.up[&to].asking.clone().expect("a set it asks for");
+                let m = w.node(member);
+                if m.pinned.is_none() && placed(rank, &m.pins.base(&set)) == set {
+                    m.pinned = Some(set.clone());
+                }
+                let pinned = m.pinned.clone();
+                let n = w.node(to);
+                if pinned.as_ref() == Some(&set) {
+                    let (_, granted) = n.asking.as_mut().expect("a set it asks for");
+                    granted.insert(member);
+                    if granted.len() > set.len() / 2 {
+                        n.used = Some(set);
+                        n.asking = None;
+                        n.named = None;
+                    }
+                } else {
+                    n.named = pinned;
+                    n.asking = None;
+                }
+            }
+            Step::Down(id) => w.node(id).down = true,
+        }
+        w
+    }
+
+    /// The world without what no later step reads, so that worlds that
+    /// differ only in it are visited once.
+    fn reduced(mut self) -> World {
+        let up = &self.up;
+        self.net
+            .retain(|(from, to, _)| !up[to].down && up[to].pins.asks(*from));
+        let done = up.len() == N as usize && up.values().all(|n| n.down || n.pins.is_settled());
+        let everyone: Vec<WorkerId> = up.keys().copied().collect();
+        let met: Vec<WorkerId> = up
+            .iter()
+            .filter(|(id, n)| n.complete && self.views(n.by, **id) && self.views(**id, n.by))
+            .map(|(&id, _)| id)
+            .collect();
+        for (id, n) in &mut self.up {
+            n.pins.forget_catch_up();
+            if met.contains(id) {
+                n.by = *id;
+            }
+            // Views count only while a worker catches up.
+            if done && !n.down {
+                n.pins.step(Input::View(everyone.clone()), &mut Vec::new());
+            }
+        }
+        self
+    }
+
+    /// Two workers used the object on two sets.
+    fn split(&self) -> bool {
+        let used: BTreeSet<_> = self.up.values().filter_map(|n| n.used.as_ref()).collect();
+        used.len() > 1
+    }
+}
+
+/// What a search of every state found.
+#[derive(Debug, Default)]
+struct Found {
+    states: usize,
+    /// The steps to a world in which two workers used two sets.
+    split: Option<Vec<Step>>,
+    /// The steps to a world from which none lead to every worker having
+    /// used the object.
+    stuck: Option<Vec<Step>>,
+    /// Every worker used it, in some world.
+    all_used: bool,
+}
+
+/// Every world seen, by its fingerprint: how it was first reached, and
+/// from which worlds.
+struct Seen {
+    by: BTreeMap<u64, u32>,
+    /// The world before, and which of its steps led here.
+    first: Vec<(u32, u32)>,
+    before: Vec<Vec<u32>>,
+    rank: [WorkerId; 3],
+    rules: Rules,
+}
+
+impl Seen {
+    /// The steps that first led to world `at`.
+    fn way(&self, at: u32) -> Vec<Step> {
+        let mut picks = Vec::new();
+        let mut i = at;
+        while i != 0 {
+            let (before, pick) = self.first[i as usize];
+            picks.push(pick);
+            i = before;
+        }
+        let mut world = World::new();
+        let mut way = Vec::new();
+        for pick in picks.into_iter().rev() {
+            let step = world.steps(self.rules).swap_remove(pick as usize);
+            world = world.take(step.clone(), self.rank, self.rules).reduced();
+            way.push(step);
+        }
+        way
+    }
+}
+
+fn search(rank: [WorkerId; 3], rules: Rules) -> Found {
+    let print = |w: &World| {
+        let mut h = DefaultHasher::new();
+        w.hash(&mut h);
+        h.finish()
+    };
+    let first = World::new();
+    let mut seen = Seen {
+        by: BTreeMap::from([(print(&first), 0)]),
+        first: vec![(0, 0)],
+        before: vec![Vec::new()],
+        rank,
+        rules,
+    };
+    let mut queue = VecDeque::from([first]);
+    let mut done: Vec<u32> = Vec::new();
+    let mut found = Found::default();
+    let mut at = 0;
+    while let Some(w) = queue.pop_front() {
+        found.states += 1;
+        if w.split() {
+            found.split = Some(seen.way(at));
+            return found;
+        }
+        if w.up.len() == N as usize && w.up.values().all(|n| n.used.is_some()) {
+            done.push(at);
+        }
+        for (pick, step) in (0..).zip(w.steps(rules)) {
+            let next = w.take(step, rank, rules).reduced();
+            let to = match seen.by.entry(print(&next)) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    let to = seen.first.len() as u32;
+                    e.insert(to);
+                    seen.first.push((at, pick));
+                    seen.before.push(Vec::new());
+                    queue.push_back(next);
+                    to
+                }
+            };
+            seen.before[to as usize].push(at);
+        }
+        at += 1;
+    }
+    found.all_used = !done.is_empty();
+    let mut ends = vec![false; seen.first.len()];
+    while let Some(w) = done.pop() {
+        if !std::mem::replace(&mut ends[w as usize], true) {
+            done.extend(&seen.before[w as usize]);
+        }
+    }
+    found.stuck = (0..)
+        .zip(&ends)
+        .find(|(_, e)| !**e)
+        .map(|(i, _)| seen.way(i));
+    found
+}
+
+/// Whom placement ranks first, second and third. Workers 2 and 3 do the
+/// same steps, so their places are not exchanged.
+const RANKS: [[WorkerId; 3]; 3] = [[1, 2, 3], [2, 1, 3], [2, 3, 1]];
+
+fn one_set_in_every_order(rank: [WorkerId; 3]) {
+    let found = search(rank, Rules::default());
+    assert!(found.split.is_none(), "two sets: {:#?}", found.split);
+    assert!(found.stuck.is_none(), "stuck: {:#?}", found.stuck);
+    assert!(found.all_used && found.states > 100_000, "{}", found.states);
+}
+
+/// Whatever the order of joins and first uses, the three workers use the
+/// object on one set: the founder ranks first.
+#[test]
+fn one_set_in_every_order_if_the_founder_ranks_first() {
+    one_set_in_every_order(RANKS[0]);
+}
+
+/// The same if a joiner ranks first, and the founder second.
+#[test]
+fn one_set_in_every_order_if_a_joiner_ranks_first() {
+    one_set_in_every_order(RANKS[1]);
+}
+
+/// The same if the founder ranks last.
+#[test]
+fn one_set_in_every_order_if_the_founder_ranks_last() {
+    one_set_in_every_order(RANKS[2]);
+}
+
+/// A planted bug: a worker that answers without adding the asker to its
+/// universe.
+#[test]
+fn a_worker_that_forgets_its_asker_is_found() {
+    let rules = Rules {
+        forget_asker: true,
+        ..Rules::default()
+    };
+    assert!(RANKS.iter().any(|&r| search(r, rules).split.is_some()));
+}
+
+/// A planted bug: joiners that do not hear of each other.
+#[test]
+fn joiners_that_do_not_hear_of_each_other_are_found() {
+    let rules = Rules {
+        name_nobody: true,
+        ..Rules::default()
+    };
+    assert!(RANKS.iter().any(|&r| search(r, rules).split.is_some()));
+}
+
+/// What stays open (protocol.md, section 13, item 26): worker 2 uses the
+/// object on itself alone and goes down before any other worker used it;
+/// worker 3 joins then, and uses it on another set. With no join while a
+/// worker is down, no order does that.
+#[test]
+fn a_worker_that_joins_while_the_only_pinner_is_down_is_the_gap_left() {
+    let down = Rules {
+        down: true,
+        ..Rules::default()
+    };
+    let rules = Rules {
+        join_first: true,
+        ..down
+    };
+    assert!(RANKS.iter().any(|&r| search(r, down).split.is_some()));
+    for rank in RANKS {
+        assert!(search(rank, rules).split.is_none(), "{rank:?}");
+    }
+}

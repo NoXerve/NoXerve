@@ -85,11 +85,36 @@ enum Event {
         from: WorkerId,
         to: WorkerId,
         id: u64,
+        set: pins::PinnedSet,
+        universe: Vec<WorkerId>,
+        view: Vec<WorkerId>,
+        complete: bool,
+    },
+    /// Worker `id` starts: it joins through a worker that is up, or starts
+    /// the group if it is worker 1.
+    Start(WorkerId),
+    /// Every link between `at` and `gone` closed.
+    Gone {
+        at: WorkerId,
+        gone: WorkerId,
+    },
+    /// Worker `.0` tries to use the one object, again until it has.
+    Use(WorkerId),
+    /// Worker `from` asks `to`, a member of `set`, to grant it the object
+    /// on `set`.
+    Propose {
+        from: WorkerId,
+        to: WorkerId,
         set: Vec<WorkerId>,
     },
-    /// Worker `id` starts, joining worker 1, or starting the group if it
-    /// is worker 1.
-    Start(WorkerId),
+    /// The answer: the member granted it, or the set it is pinned to.
+    Proposed {
+        from: WorkerId,
+        to: WorkerId,
+        set: Vec<WorkerId>,
+        granted: bool,
+        pinned: Option<Vec<WorkerId>>,
+    },
     /// Worker `.0` calls a function with effect key `.1`.
     Call(WorkerId, u8),
     /// An attempt of call `call` of start `from` reaches `to`.
@@ -178,6 +203,25 @@ struct Worker {
     /// across restarts as the data directory keeps them.
     stored: Vec<WorkerId>,
     catching_up: bool,
+    /// The set a member named when this worker asked it to grant another.
+    named: Option<Vec<WorkerId>>,
+    /// The set this worker asks for, and the members that granted it.
+    asking: (Vec<WorkerId>, BTreeSet<WorkerId>),
+    /// The set it used the object on, once a majority granted it.
+    used: Option<Vec<WorkerId>>,
+}
+
+/// A bug planted in the runs of a group that grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plant {
+    None,
+    /// Joiners do not catch up.
+    SkipCatchUp,
+    /// A worker that is asked does not add the asker to its universe.
+    ForgetAsker,
+    /// Answers name no other worker and do not wait for newcomers: two
+    /// workers that join at once do not hear of each other.
+    NameNobody,
 }
 
 impl Worker {
@@ -195,7 +239,16 @@ impl Worker {
             chosen: None,
             stored: Vec::new(),
             catching_up: false,
+            named: None,
+            asking: Default::default(),
+            used: None,
         }
+    }
+}
+
+impl Worker {
+    fn pins(&self) -> &Pins {
+        self.core.machine.pins.as_ref().expect("the pins machine")
     }
 }
 
@@ -203,10 +256,11 @@ impl Worker {
 const HOLD: &str = "h";
 
 /// The voters placement gives over `base`: the first `min(5, n)`, made
-/// odd, by a score of each worker alone, as rendezvous placement ranks.
-fn placed(base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
+/// odd, by a score of each worker alone under `salt`, as rendezvous
+/// placement ranks.
+fn placed(salt: u64, base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
     let mut ranked: Vec<WorkerId> = base.iter().copied().collect();
-    ranked.sort_by_key(|&w| Rng(w ^ 0x5EED).next());
+    ranked.sort_by_key(|&w| Rng(w ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED).next());
     let k = base.len().clamp(1, 5);
     let k = if k.is_multiple_of(2) { k - 1 } else { k };
     let mut set: Vec<WorkerId> = ranked.into_iter().take(k).collect();
@@ -264,8 +318,12 @@ pub(crate) struct Bus {
     beginning: Option<Running>,
     /// The workers make calls: not in the runs of a group that grows.
     calling: bool,
-    /// Joiners do not catch up, as before the `pins` rule: a planted bug.
-    skip_catch_up: bool,
+    /// The bug planted in a run of growth.
+    plant: Plant,
+    /// What placement ranks by in a run of growth.
+    salt: u64,
+    /// Workers crash, before `calm`.
+    crashes: bool,
 }
 
 impl Bus {
@@ -288,7 +346,9 @@ impl Bus {
             routing: None,
             beginning: None,
             calling: true,
-            skip_catch_up: false,
+            plant: Plant::None,
+            salt: seed,
+            crashes: true,
         };
         for id in 1..=n {
             let pace = 1 + bus.rng.below(3);
@@ -301,57 +361,180 @@ impl Bus {
         bus
     }
 
-    /// A group that grows: worker 1 starts alone and pins the set of the
-    /// one object; workers `2..=n` start later, each at a time the seed
-    /// picks, two of them often at once, and join it.
-    pub(crate) fn growth(seed: u64, n: u64, calm: u64, skip_catch_up: bool) -> Self {
+    /// A group that grows: worker 1 starts alone; workers `2..=n` start
+    /// later, each at a time the seed picks, two of them often at once, and
+    /// join it. Every worker first uses the one object at a time of its
+    /// own, from before another joins to long after. Joiners may crash
+    /// until `calm`, if `crashes`.
+    fn growth(seed: u64, n: u64, calm: u64, crashes: bool, plant: Plant) -> Self {
         let mut bus = Bus::new(seed, 0, calm);
         bus.calling = false;
-        bus.skip_catch_up = skip_catch_up;
+        bus.crashes = crashes;
+        bus.plant = plant;
+        let spread = [1, 40, 800][bus.rng.below(3) as usize];
         for id in 1..=n {
             let pace = 1 + bus.rng.below(3);
             let mut w = Worker::new(id, 1, pace);
             w.up = false;
             w.catching_up = id != 1;
             bus.workers.insert(id, w);
-            let start = if id == 1 { 0 } else { 500 + bus.rng.below(800) };
+            let start = if id == 1 {
+                0
+            } else {
+                500 + bus.rng.below(spread)
+            };
             bus.at(start, Event::Start(id));
+            // Worker 1 uses it first around the joins as often as not.
+            let first = match id == 1 && bus.rng.below(2) == 0 {
+                true => 480 + bus.rng.below(120),
+                false => bus.rng.below(1_500),
+            };
+            bus.at(start + first, Event::Use(id));
         }
         bus
     }
 
-    /// Starts worker `id`: as a worker that starts without state, it
-    /// catches up on the pins of the universe it knows, which is the
-    /// worker it joins; then it joins.
-    fn start_worker(&mut self, id: WorkerId) {
+    /// The worker that admits `id`: any that is up and in the group, or
+    /// worker 1.
+    fn admitter(&mut self, id: WorkerId) -> WorkerId {
+        let up: Vec<WorkerId> = self
+            .workers
+            .iter()
+            .filter(|&(&w, x)| !self.calling && w != id && x.up && x.pins().view().len() > 1)
+            .map(|(&w, _)| w)
+            .collect();
+        match up.len() {
+            0 => 1,
+            n => up[self.rng.below(n as u64) as usize],
+        }
+    }
+
+    /// Starts worker `id`, or starts it again: as a worker that starts
+    /// without state, it catches up on the pins of the workers it hears
+    /// of, from those its admitter listed on; then it joins.
+    fn join(&mut self, id: WorkerId) {
+        let by = (id != 1).then(|| self.admitter(id));
+        let members = by.map(|by| self.workers[&by].pins().view());
+        let skip = self.plant == Plant::SkipCatchUp;
         let w = self.workers.get_mut(&id).expect("a worker");
-        w.up = true;
-        let (stored, catching_up) = (w.stored.clone(), w.catching_up && !self.skip_catch_up);
-        let pace = w.pace;
+        let (stored, catching_up) = (w.stored.clone(), w.catching_up && !skip);
         if let Some(p) = w.core.machine.pins.as_mut() {
             p.restore(stored, catching_up);
         }
-        let seeds = if id == 1 { vec![] } else { vec![addr(1)] };
-        if id != 1 {
-            self.input(id, Input::Pins(pins::Input::Seen(vec![1])));
+        if let Some(members) = members.clone() {
+            self.input(id, Input::Pins(pins::Input::Seen(members)));
         }
         if catching_up {
             self.input(
                 id,
-                Input::Pins(pins::Input::CatchUp(vec![Object::Hold(HOLD.into())])),
+                Input::Pins(pins::Input::CatchUp {
+                    objects: vec![Object::Hold(HOLD.into())],
+                    members: members.unwrap_or_default(),
+                    lost: false,
+                }),
             );
         }
+        let seeds = by.map(addr).into_iter().collect();
         self.input(id, Input::View(view::Input::Join(seeds)));
+    }
+
+    fn start_worker(&mut self, id: WorkerId) {
+        let w = self.workers.get_mut(&id).expect("a worker");
+        w.up = true;
+        let pace = w.pace;
+        self.join(id);
         let first = self.rng.below(pace) + 1;
         self.at(first, Event::Tick(id));
     }
 
-    /// The set each worker that started uses for the one object.
-    pub(crate) fn chosen(&self) -> BTreeMap<WorkerId, Option<Vec<WorkerId>>> {
+    /// Worker `id` asks the members of a set to grant it the object: of
+    /// the one it knows pinned, or of the one it places, once it settled.
+    fn try_use(&mut self, id: WorkerId) {
+        let w = &self.workers[&id];
+        if w.used.is_some() {
+            return;
+        }
+        self.at(60, Event::Use(id));
+        let w = &self.workers[&id];
+        if !w.up || !w.pins().is_settled() {
+            return;
+        }
+        let set = w
+            .named
+            .clone()
+            .or_else(|| w.chosen.clone())
+            .unwrap_or_else(|| placed(self.salt, &w.pins().base(&[])));
+        let w = self.workers.get_mut(&id).expect("a worker");
+        if w.asking.0 != set {
+            w.asking = (set.clone(), BTreeSet::new());
+        }
+        for &to in &set {
+            for _ in 0..self.copies() {
+                let delay = self.rng.below(30);
+                let set = set.clone();
+                self.at(delay, Event::Propose { from: id, to, set });
+            }
+        }
+    }
+
+    /// A member of `set` decides, as a voter or a replica does: pinned, it
+    /// grants its own set; else the one placement over its universe and
+    /// the set's members gives, once its worker caught up.
+    fn propose(&mut self, from: WorkerId, to: WorkerId, set: Vec<WorkerId>) {
+        let salt = self.salt;
+        if !self.workers[&to].up || self.workers[&to].pins().is_catching_up() {
+            return;
+        }
+        let w = self.workers.get_mut(&to).expect("a worker");
+        let base = w.pins().base(&set);
+        if w.chosen.is_none() && placed(salt, &base) == set {
+            w.chosen = Some(set.clone());
+        }
+        let pinned = w.chosen.clone();
+        let granted = pinned.as_ref() == Some(&set);
+        for _ in 0..self.copies() {
+            let delay = self.rng.below(30);
+            let (set, pinned) = (set.clone(), pinned.clone());
+            self.at(
+                delay,
+                Event::Proposed {
+                    from: to,
+                    to: from,
+                    set,
+                    granted,
+                    pinned,
+                },
+            );
+        }
+    }
+
+    fn proposed(
+        &mut self,
+        from: WorkerId,
+        to: WorkerId,
+        set: Vec<WorkerId>,
+        granted: bool,
+        pinned: Option<Vec<WorkerId>>,
+    ) {
+        let w = self.workers.get_mut(&to).expect("a worker");
+        if !w.up || w.asking.0 != set || w.used.is_some() {
+            return;
+        }
+        if granted {
+            w.asking.1.insert(from);
+            if w.asking.1.len() > set.len() / 2 {
+                w.used = Some(set);
+            }
+        } else {
+            w.named = pinned;
+        }
+    }
+
+    /// The set each worker used the one object on.
+    pub(crate) fn used(&self) -> BTreeMap<WorkerId, Option<Vec<WorkerId>>> {
         self.workers
             .iter()
-            .filter(|(_, w)| w.up)
-            .map(|(&id, w)| (id, w.chosen.clone()))
+            .map(|(&id, w)| (id, w.used.clone()))
             .collect()
     }
 
@@ -378,34 +561,16 @@ impl Bus {
                     },
                 );
             }
-            // The voter takes the set most named, then the worker has
-            // caught up.
+            // The voter takes the set named, then the worker has caught up.
             pins::Output::Learned(_) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
-                let named = w.core.machine.pins.as_ref().expect("pins").named(HOLD);
-                let mut counts: BTreeMap<Vec<WorkerId>, usize> = BTreeMap::new();
-                for (_, set) in named {
-                    *counts.entry(set.clone()).or_default() += 1;
-                }
-                if w.chosen.is_none()
-                    && let Some((set, _)) = counts.into_iter().max_by_key(|(_, n)| *n)
-                {
-                    w.chosen = Some(set);
+                if w.chosen.is_none() {
+                    w.chosen = w.pins().hold_set(HOLD, |_| true);
                 }
                 w.catching_up = false;
                 self.input(id, Input::Pins(pins::Input::Stored));
             }
-            // Settled with no set: it places one over its universe, and
-            // pins it, as the first worker's voter pins the set it grants
-            // itself.
-            pins::Output::Settled => {
-                let w = self.workers.get_mut(&id).expect("a worker");
-                if w.chosen.is_none() {
-                    let base = w.core.machine.pins.as_ref().expect("pins").base(&[]);
-                    w.chosen = Some(placed(&base));
-                }
-            }
-            pins::Output::Grown => {}
+            pins::Output::Settled | pins::Output::Grown => {}
         }
     }
 
@@ -912,7 +1077,7 @@ impl Bus {
                     }
                 }
                 self.at(pace, Event::Tick(id));
-                if self.now < self.calm && up && id != 1 && self.rng.chance(1) {
+                if self.crashes && self.now < self.calm && up && id != 1 && self.rng.chance(1) {
                     self.at(0, Event::Crash(id));
                 }
             }
@@ -933,8 +1098,21 @@ impl Bus {
                     return;
                 }
                 // The asker is in the universe before the answer is read.
-                self.input(to, Input::Pins(pins::Input::Seen(vec![from])));
-                let set = self.workers[&to].chosen.clone().unwrap_or_default();
+                if self.plant != Plant::ForgetAsker {
+                    self.input(to, Input::Pins(pins::Input::Asked(from)));
+                }
+                let w = &self.workers[&to];
+                // One that is not pinned names the set it learned of.
+                let learned = w.used.clone().or_else(|| w.named.clone());
+                let set = pins::PinnedSet {
+                    pinned: w.chosen.is_some(),
+                    ..pins::PinnedSet::first(w.chosen.clone().or(learned).unwrap_or_default())
+                };
+                let p = w.pins();
+                let (universe, view, complete) = match self.plant {
+                    Plant::NameNobody => (vec![to], vec![to], true),
+                    _ => (p.universe(), p.view(), !p.awaits_newcomer(from)),
+                };
                 if self.lost() {
                     return;
                 }
@@ -946,10 +1124,21 @@ impl Bus {
                         to: from,
                         id,
                         set,
+                        universe,
+                        view,
+                        complete,
                     },
                 );
             }
-            Event::PinAnswer { from, to, id, set } => {
+            Event::PinAnswer {
+                from,
+                to,
+                id,
+                set,
+                universe,
+                view,
+                complete,
+            } => {
                 if self.workers[&to].up {
                     self.input(
                         to,
@@ -957,17 +1146,44 @@ impl Bus {
                             id,
                             from,
                             object: Object::Hold(HOLD.into()),
-                            pins: vec![(Vec::new(), pins::PinnedSet::first(set))],
-                            complete: true,
+                            pins: vec![(Vec::new(), set)],
+                            universe,
+                            view,
+                            complete,
                         }),
                     );
                 }
             }
+            Event::Gone { at, gone } => {
+                // A link closes at both ends; the end that crashed is gone.
+                if self.workers[&at].up {
+                    self.input(at, Input::Pins(pins::Input::Gone(gone)));
+                }
+            }
+            Event::Use(id) => self.try_use(id),
+            Event::Propose { from, to, set } => self.propose(from, to, set),
+            Event::Proposed {
+                from,
+                to,
+                set,
+                granted,
+                pinned,
+            } => self.proposed(from, to, set, granted, pinned),
             Event::Start(id) => self.start_worker(id),
             Event::Crash(id) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
                 if w.up {
                     w.up = false;
+                    let others: Vec<WorkerId> = self
+                        .workers
+                        .keys()
+                        .copied()
+                        .filter(|&w| !self.calling && w != id)
+                        .collect();
+                    for at in others {
+                        let delay = 1 + self.rng.below(30);
+                        self.at(delay, Event::Gone { at, gone: id });
+                    }
                     let after = 50 + self.rng.below(500);
                     self.at(after, Event::Restart(id));
                 }
@@ -977,26 +1193,18 @@ impl Bus {
                 // A new start: a fresh core, its lines kept after the
                 // earlier start's.
                 let lines = std::mem::take(&mut w.core.lines);
-                let (chosen, stored, catching_up) = (
+                let (chosen, used, stored, catching_up) = (
                     w.chosen.take(),
+                    w.used.take(),
                     std::mem::take(&mut w.stored),
                     w.catching_up,
                 );
                 *w = Worker::new(id, w.incarnation + 1, w.pace);
                 w.core.lines = lines;
                 w.chosen = chosen;
-                w.stored.clone_from(&stored);
+                w.used = used;
+                w.stored = stored;
                 w.catching_up = catching_up;
-                let catch_up = catching_up && !self.skip_catch_up;
-                if let Some(p) = w.core.machine.pins.as_mut() {
-                    p.restore(stored, catch_up);
-                }
-                if catch_up {
-                    self.input(
-                        id,
-                        Input::Pins(pins::Input::CatchUp(vec![Object::Hold(HOLD.into())])),
-                    );
-                }
                 // The runs of the earlier starts are over: what waits for
                 // them wakes, as a change of the view wakes it.
                 let over: Vec<Claim> = self
@@ -1008,7 +1216,7 @@ impl Bus {
                 for claim in over {
                     self.wake(claim);
                 }
-                self.input(id, Input::View(view::Input::Join(vec![addr(1)])));
+                self.join(id);
             }
             Event::Call(id, key) => {
                 if self.workers[&id].up {
@@ -1202,50 +1410,72 @@ fn an_effect_runs_once_while_its_callers_need_it_and_every_answer_agrees() {
     }
 }
 
-/// Runs of growth from one worker to `n`, with `skip_catch_up` planted or
-/// not; gives, per seed, the workers whose set is not the first worker's.
-fn grown(seeds: std::ops::Range<u64>, n: u64, skip_catch_up: bool) -> Vec<(u64, String)> {
+/// Runs of growth from one worker to `n`; gives the seeds in which two
+/// workers used the object on different sets, or a worker never could.
+fn grown(seeds: std::ops::Range<u64>, n: u64, crashes: bool, plant: Plant) -> Vec<(u64, String)> {
     let mut wrong = Vec::new();
-    for seed in seeds {
-        let mut bus = Bus::growth(seed, n, 4_000, skip_catch_up);
-        bus.run(4_000 + 3 * 20 * view::ROUND_TICKS);
-        let chosen = bus.chosen();
-        let first = chosen[&1].clone();
-        assert_eq!(
-            first,
-            Some(vec![1]),
-            "seed {seed}: the first worker pins itself"
-        );
-        let off: Vec<_> = chosen.iter().filter(|(_, c)| **c != first).collect();
-        if !off.is_empty() {
-            wrong.push((seed, format!("{off:?}")));
+    // `NOXERVE_SIM_SEEDS` runs more of them.
+    let more = std::env::var("NOXERVE_SIM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    for seed in seeds.start..seeds.end.max(more) {
+        let mut bus = Bus::growth(seed, n, 4_000, crashes, plant);
+        bus.run(4_000 + 6 * 20 * view::ROUND_TICKS);
+        let used = bus.used();
+        let sets: BTreeSet<_> = used.values().collect();
+        if sets.len() != 1 || sets.contains(&None) {
+            wrong.push((seed, format!("{used:?}")));
         }
     }
     wrong
 }
 
-/// A group grows from one worker to three, and to five, through lost,
-/// duplicated and delayed messages and joiners that crash and restart:
-/// every worker uses the set the first worker pinned alone, and none
-/// places one of its own over the universe it has seen.
+/// A group grows from one worker to two, three and five, through lost,
+/// duplicated and delayed messages, with joiners that start together or
+/// apart and first uses of the one object on every side: before a worker
+/// joins, after it was answered, or at once. Every worker uses it on one
+/// set.
 #[test]
-fn a_group_that_grows_keeps_the_set_its_first_worker_pinned() {
-    assert_eq!(grown(0..40, 3, false), []);
-    assert_eq!(grown(40..60, 5, false), []);
+fn a_group_that_grows_pins_one_set() {
+    for n in [2, 3, 5] {
+        assert_eq!(grown(0..80, n, false, Plant::None), [], "{n} workers");
+    }
 }
 
-/// Joiners that settle without catching up place a set of their own over
-/// the workers they have seen, which is not the first worker's.
+/// The same with joiners that crash and restart.
+#[test]
+fn a_group_that_grows_through_crashes_pins_one_set() {
+    for n in [2, 3, 5] {
+        assert_eq!(grown(0..60, n, true, Plant::None), [], "{n} workers");
+    }
+}
+
+/// Joiners that settle without catching up place sets of their own.
 #[test]
 fn joiners_that_skip_the_catch_up_place_sets_of_their_own() {
-    assert!(!grown(0..40, 3, true).is_empty());
+    assert!(!grown(0..80, 3, false, Plant::SkipCatchUp).is_empty());
+}
+
+/// A worker that answers without adding the asker to its universe later
+/// pins a set placed without it.
+#[test]
+fn a_worker_that_forgets_its_asker_pins_a_second_set() {
+    assert!(!grown(0..80, 2, false, Plant::ForgetAsker).is_empty());
+}
+
+/// Two workers that join at once and do not hear of each other pin two
+/// sets.
+#[test]
+fn joiners_that_do_not_hear_of_each_other_pin_two_sets() {
+    assert!(!grown(0..400, 3, false, Plant::NameNobody).is_empty());
 }
 
 #[test]
 fn one_seed_gives_one_trace_of_a_growth() {
     for seed in 0..3 {
         let run = || {
-            let mut bus = Bus::growth(seed, 3, 4_000, false);
+            let mut bus = Bus::growth(seed, 3, 4_000, true, Plant::None);
             bus.run(8_000);
             bus.trace()
         };

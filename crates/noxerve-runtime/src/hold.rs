@@ -805,6 +805,9 @@ pub(crate) struct HoldRt {
     /// Notified after every round.
     ticked: Notify,
     changed: Notify,
+    /// Held for reading from the check of the voter's first set until it is
+    /// stored; an answer to a `pin-query` waits for one under way.
+    firsts: tokio::sync::RwLock<()>,
     wake: Notify,
     events: broadcast::Sender<HoldEvent>,
 }
@@ -1041,6 +1044,7 @@ impl HoldRt {
             ticked: Notify::new(),
             changed: Notify::new(),
             wake: Notify::new(),
+            firsts: tokio::sync::RwLock::new(()),
             events,
         }))
     }
@@ -1484,8 +1488,7 @@ impl HoldRt {
         if !self.desk.keep_lost().await {
             return false;
         }
-        let named = self.listed(mesh);
-        let Some(set) = named.into_iter().next() else {
+        let Some(set) = self.listed(mesh) else {
             return true;
         };
         if !self.desk.pin(set.clone()).await {
@@ -1499,14 +1502,9 @@ impl HoldRt {
         true
     }
 
-    /// The voter sets workers in scope named as this worker caught up, the
-    /// one most of them named first.
-    fn listed(&self, mesh: &Mesh) -> Vec<Vec<WorkerId>> {
-        let named = mesh
-            .pins(|p| p.named(&self.name).to_vec())
-            .into_iter()
-            .filter(|(w, _)| self.in_scope(mesh, *w));
-        most_named(named)
+    /// The voter set the workers in scope named as this worker caught up.
+    fn listed(&self, mesh: &Mesh) -> Option<Vec<WorkerId>> {
+        mesh.pins(|p| p.hold_set(&self.name, |w| self.in_scope(mesh, w)))
     }
 
     /// Tells the hold that the `pins` state machine settled, or that the
@@ -1517,12 +1515,15 @@ impl HoldRt {
         self.wake.notify_one();
     }
 
-    /// The voter set another member in scope advertises, or named as this
-    /// worker caught up, if any; the one most of them name if they
-    /// disagree.
+    /// The voter set this worker learned as it caught up, or else the one
+    /// another member in scope advertises, the one most of them name if
+    /// they disagree.
     fn advertised(&self, mesh: &Arc<Mesh>) -> Option<Vec<WorkerId>> {
         if let Some(pinned) = self.desk.pinned() {
             return Some(pinned);
+        }
+        if let Some(listed) = self.listed(mesh) {
+            return Some(listed);
         }
         let key = format!("{}{}", wire::META_HOLD, self.name);
         let scoped = self.scoped(mesh);
@@ -1531,11 +1532,7 @@ impl HoldRt {
             .into_iter()
             .filter(|(w, _)| scoped.contains(*w))
             .filter_map(|(w, text)| Some((w, parse_ids(&text)?)));
-        let listed = mesh
-            .pins(|p| p.named(&self.name).to_vec())
-            .into_iter()
-            .filter(|(w, _)| self.in_scope(mesh, *w));
-        most_named(advertised.chain(listed)).into_iter().next()
+        most_named(advertised).into_iter().next()
     }
 
     /// Carries out what the candidate asked for: sends requests and
@@ -1967,6 +1964,11 @@ impl HoldRt {
             return None;
         }
         self.seed(mesh);
+        // Only the first votes of a voter take it: see [`HoldRt::firsts`].
+        let _first = match self.desk.pinned() {
+            None => Some(self.firsts.read().await),
+            Some(_) => None,
+        };
         let agreed = (!mesh.pins(Pins::is_catching_up)).then(|| self.placed(mesh, voters));
         let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
         // A voter that lost its state and is not pinned recovers on the
@@ -2038,17 +2040,58 @@ impl HoldRt {
             HoldMessage::PinQuery { id } => {
                 // The asker is in the universe before the answer is read: a
                 // set chosen after it is placed with the asker in the base.
-                mesh.state.learn(mesh, &[from]);
-                let voters = self
-                    .desk
-                    .pinned()
-                    .or_else(|| self.lock().voters.clone())
-                    .unwrap_or_default();
-                self.send(mesh, from, HoldMessage::PinAnswer { id, voters });
+                mesh.step_pins(crate::machines::pins::Input::Asked(from));
+                let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    // A first set checked without the asker in the base is
+                    // named: its store ends before the pin is read.
+                    drop(rt.firsts.write().await);
+                    // A set this worker chose alone is no pin: it places
+                    // that one again, with the asker in the base.
+                    let pinned = rt.desk.pinned();
+                    let is_pinned = pinned.is_some();
+                    let voters = pinned
+                        .or_else(|| {
+                            let st = rt.lock();
+                            st.voters.clone().filter(|_| !st.chosen)
+                        })
+                        .unwrap_or_default();
+                    let whom = mesh.state.listing(&mesh, from);
+                    rt.send(
+                        &mesh,
+                        from,
+                        HoldMessage::PinAnswer {
+                            id,
+                            voters,
+                            pinned: is_pinned,
+                            universe: whom.universe,
+                            view: whom.view,
+                            complete: whom.complete,
+                        },
+                    );
+                });
                 return;
             }
-            HoldMessage::PinAnswer { id, voters } => {
-                crate::replicas::Replicas::hold_listed(mesh, id, from, &self.name, voters);
+            HoldMessage::PinAnswer {
+                id,
+                voters,
+                pinned,
+                universe,
+                view,
+                complete,
+            } => {
+                let voters = crate::machines::pins::PinnedSet {
+                    pinned,
+                    ..crate::machines::pins::PinnedSet::first(voters)
+                };
+                let whom = crate::replicas::Listing {
+                    universe,
+                    view,
+                    complete,
+                };
+                crate::replicas::Replicas::hold_listed(mesh, id, from, &self.name, voters, whom);
                 return;
             }
             message => message,

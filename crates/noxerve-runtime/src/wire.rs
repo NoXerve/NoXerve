@@ -547,8 +547,13 @@ pub enum StateMessage {
         /// Every key of the object the answerer holds a pin for, with the
         /// set.
         pins: Vec<KeyPin>,
-        /// Whether the answerer knows every pin: false while it has not
-        /// caught up itself.
+        /// The answerer's universe: every worker it has seen, sorted.
+        universe: Vec<WorkerId>,
+        /// The answerer's view, sorted: the asker asks these too.
+        view: Vec<WorkerId>,
+        /// Whether the answer is complete: false while the answerer lost
+        /// its state and has not caught up, and while another worker that
+        /// asked it has neither entered its view nor gone.
         complete: bool,
     },
 }
@@ -1007,8 +1012,17 @@ pub enum HoldMessage {
         /// The query's id.
         id: u64,
         /// The voter set the sender's voter is pinned to, or else the one
-        /// its candidate uses, sorted; empty if it knows none.
+        /// its candidate uses, if another worker named that one, sorted;
+        /// empty if it knows none.
         voters: Vec<WorkerId>,
+        /// Whether the sender's voter is pinned to it.
+        pinned: bool,
+        /// As in [`StateMessage::RegisterKeysAnswer`].
+        universe: Vec<WorkerId>,
+        /// As in [`StateMessage::RegisterKeysAnswer`].
+        view: Vec<WorkerId>,
+        /// As in [`StateMessage::RegisterKeysAnswer`].
+        complete: bool,
     },
     /// From a mover to a voter: a step of a move of the voter set.
     Move(HoldMoveRequest),
@@ -2338,6 +2352,10 @@ mod tests {
             message: HoldMessage::PinAnswer {
                 id: 7,
                 voters: vec![1, 2, 3],
+                pinned: true,
+                universe: vec![1, 2, 3],
+                view: vec![1, 2],
+                complete: true,
             },
         }));
         round_trip(Frame::Hold(HoldFrame {

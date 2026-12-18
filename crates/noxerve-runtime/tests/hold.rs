@@ -25,13 +25,18 @@ use noxerve_runtime::{
     Assign, Certificate, Fence, FenceRefusal, Hold, HoldError, HoldEvent, HoldOptions, LostReason,
     PeerKey, Refusal, Scope, SinkFence, SinkRefusal, Token, VoterSet, Worker, WorkerId,
 };
+use tokio::sync::broadcast::error::TryRecvError;
 
 const SERVICE: &str = "org.example.hold";
 
 const HOLD: &str = "leader";
 
+/// Rounds of 20 ms, and as long without a confirm as with the defaults
+/// before a holder stops: a loaded runner may run a round late.
 fn options() -> HoldOptions {
-    HoldOptions::new().pace(Duration::from_millis(20))
+    HoldOptions::new()
+        .pace(Duration::from_millis(20))
+        .stop_after(100)
 }
 
 /// Starts worker `i` under `dir`, with its own key and, if `durable`, its
@@ -82,21 +87,27 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("never: {what}");
 }
 
-/// The next event of `news` that `pick` takes.
+/// Waits [`until`] `pick` takes one of the events of `news`, and gives what
+/// it took; events it leaves do not extend the wait.
 async fn next<T>(
     news: &mut tokio::sync::broadcast::Receiver<HoldEvent>,
     mut pick: impl FnMut(HoldEvent) -> Option<T>,
 ) -> T {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(20), news.recv()).await {
-            Ok(Ok(e)) => {
-                if let Some(t) = pick(e) {
-                    return t;
-                }
+    let mut taken = None;
+    until("such an event", || {
+        loop {
+            match news.try_recv() {
+                Ok(e) => taken = pick(e),
+                Err(TryRecvError::Empty) => return false,
+                Err(e) => panic!("the events ended: {e:?}"),
             }
-            other => panic!("no such event: {other:?}"),
+            if taken.is_some() {
+                return true;
+            }
         }
-    }
+    })
+    .await;
+    taken.expect("the event taken")
 }
 
 /// The voters' keys a sink pins, once the worker knows them all.
@@ -801,30 +812,14 @@ impl Journal {
             .collect::<Vec<_>>()
             .join("\n")
     }
-
-    /// The next event of `news` that `pick` takes; with none in time, the
-    /// test fails and shows every event so far.
-    async fn next<T>(
-        &self,
-        news: &mut tokio::sync::broadcast::Receiver<HoldEvent>,
-        what: &str,
-        mut pick: impl FnMut(HoldEvent) -> Option<T>,
-    ) -> T {
-        loop {
-            match tokio::time::timeout(Duration::from_secs(20), news.recv()).await {
-                Ok(Ok(e)) => {
-                    if let Some(t) = pick(e) {
-                        return t;
-                    }
-                }
-                other => panic!("{what}: {other:?}\n{}", self.text()),
-            }
-        }
-    }
 }
 
 impl Drop for Journal {
+    /// Shows every event of a test that fails.
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.text());
+        }
         for t in &self.tasks {
             t.abort();
         }
@@ -884,20 +879,18 @@ async fn a_successor_keeps_the_hold_it_was_handed() {
             "handover {round}: {handed:?}\n{}",
             journal.text()
         );
-        let what = format!("handover {round}: the successor holds");
-        let token = journal
-            .next(&mut news, &what, |e| match e {
-                HoldEvent::Held(t) => Some(t),
-                _ => None,
-            })
-            .await;
+        let token = next(&mut news, |e| match e {
+            HoldEvent::Held(t) => Some(t),
+            _ => None,
+        })
+        .await;
         assert!(token > held, "handover {round}: {token:?} after {held:?}");
         held = token;
         // The successor keeps the hold through many confirms, while the
         // last-ranked worker keeps asking.
         let mut confirmed = 0;
         while confirmed < 10 {
-            match journal.next(&mut news, &what, Some).await {
+            match next(&mut news, Some).await {
                 HoldEvent::Confirmed(t) if t == token => confirmed += 1,
                 HoldEvent::Lost(t, why) => panic!(
                     "handover {round}: the successor lost {t:?}: {why:?}\n{}",

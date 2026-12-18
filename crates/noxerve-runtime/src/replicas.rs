@@ -171,6 +171,9 @@ pub(crate) struct Replicas {
     /// This worker lost the state of its counter replicas: each one
     /// recovers before it answers.
     amnesia: AtomicBool,
+    /// Held for reading from the check of a key's first set until it is
+    /// stored; a listing waits for those under way.
+    firsts: tokio::sync::RwLock<()>,
     /// The keys whose counter replica is recovering.
     recovering: Mutex<HashSet<(String, Vec<u8>)>>,
     /// Where register replicas keep their state, if anywhere.
@@ -282,6 +285,13 @@ struct DurableCounter {
     recovering: bool,
 }
 
+/// What a worker says of the workers it knows, in an answer to a listing.
+pub(crate) struct Listing {
+    pub(crate) universe: Vec<WorkerId>,
+    pub(crate) view: Vec<WorkerId>,
+    pub(crate) complete: bool,
+}
+
 impl Replicas {
     pub(crate) fn new(
         me: WorkerId,
@@ -306,6 +316,7 @@ impl Replicas {
             fences: Mutex::new(HashMap::new()),
             increments: tokio::sync::Mutex::new(()),
             amnesia: AtomicBool::new(false),
+            firsts: tokio::sync::RwLock::new(()),
             recovering: Mutex::new(HashSet::new()),
             dir: OnceLock::new(),
             writer: Arc::new(|path: &Path, bytes: &[u8]| crate::hold::write_atomic(path, bytes)),
@@ -472,15 +483,28 @@ impl Replicas {
         id: u64,
         from: WorkerId,
         name: &str,
-        voters: Vec<WorkerId>,
+        voters: pins::PinnedSet,
+        whom: Listing,
     ) {
         mesh.step_pins(pins::Input::Listed {
             id,
             from,
             object: Object::Hold(name.to_string()),
-            pins: vec![(Vec::new(), pins::PinnedSet::first(voters))],
-            complete: true,
+            pins: vec![(Vec::new(), voters)],
+            universe: whom.universe,
+            view: whom.view,
+            complete: whom.complete,
         });
+    }
+
+    /// What an answer to a listing that `asker` asks for says of workers.
+    pub(crate) fn listing(&self, mesh: &Mesh, asker: WorkerId) -> Listing {
+        let lost = self.is_amnesic();
+        mesh.pins(|p| Listing {
+            universe: p.universe(),
+            view: p.view(),
+            complete: !lost && !p.awaits_newcomer(asker),
+        })
     }
 
     /// Carries out one output of the `pins` state machine.
@@ -541,7 +565,7 @@ impl Replicas {
     /// and for each hold, which voter set it uses, until each has answered.
     /// The holds take the sets named ([`Pins::named`]) and choose
     /// none of their own before the catch-up ends.
-    /// For each key listed, the widest set named is the key's newest:
+    /// For each key listed, [`Pins::set_of`] gives the set it is pinned to:
     ///
     /// * if it holds this worker, and this worker lost its state, the
     ///   replica recovers, as before the loss it may have counted in a
@@ -571,7 +595,11 @@ impl Replicas {
             .map(|(n, _)| Object::Register(n.clone()))
             .chain(mesh.holds.keys().map(|n| Object::Hold(n.clone())))
             .collect();
-        mesh.step_pins(pins::Input::CatchUp(objects));
+        mesh.step_pins(pins::Input::CatchUp {
+            objects,
+            members: members.to_vec(),
+            lost: state.is_amnesic() || mesh.holds.values().any(|h| h.lost_pin()),
+        });
     }
 
     /// Stores what a catch-up learned: each register key's replica, as
@@ -581,8 +609,8 @@ impl Replicas {
     async fn take_listed(mesh: &Arc<Mesh>, listed: BTreeMap<RegisterKey, pins::PinnedSet>) -> bool {
         let this = &mesh.state;
         let amnesic = this.is_amnesic();
-        for (k, widest) in &listed {
-            this.learn(mesh, &widest.set);
+        for (k, pin) in &listed {
+            this.learn(mesh, &pin.set);
             let turn = this.turn(k);
             let _turn = turn.lock().await;
             let held = this
@@ -603,11 +631,11 @@ impl Replicas {
                     EpochReplica::new(this.incarnation)
                 }
             });
-            let register = if !widest.set.contains(&this.me) || (!amnesic && !widest.grown) {
+            let register = if !pin.set.contains(&this.me) || (!amnesic && !pin.grown) {
                 RegisterReplica::from_durable(
                     RegisterDurable {
-                        set: widest.set.clone(),
-                        grown: widest.grown,
+                        set: pin.set.clone(),
+                        grown: pin.grown,
                         ..RegisterDurable::default()
                     },
                     this.incarnation,
@@ -1234,6 +1262,16 @@ impl Replicas {
         let k = (name.to_string(), key.to_vec());
         let turn = self.turn(&k);
         let _turn = turn.lock().await;
+        let unpinned = {
+            let mut registers = self.registers.lock().expect("registers lock");
+            let replicas = self.key_replicas(&mut registers, name, key);
+            replicas.register.set().is_empty()
+        };
+        // Only a key's first requests take it.
+        let _first = match unpinned {
+            true => Some(self.firsts.read().await),
+            false => None,
+        };
         {
             let mut registers = self.registers.lock().expect("registers lock");
             let replicas = self.key_replicas(&mut registers, name, key);
@@ -1835,28 +1873,51 @@ impl Replicas {
                 // From now on, the first set this worker accepts for a key
                 // is placed with the asker in view: a key first used later
                 // is one the asker learns of as any other worker does.
-                self.learn(mesh, &[link.worker]);
-                let pins = self
-                    .registers
-                    .lock()
-                    .expect("registers lock")
-                    .iter()
-                    .filter(|((n, _), r)| *n == name && !r.register.set().is_empty())
-                    .map(|((_, key), r)| wire::KeyPin {
-                        key: key.clone(),
-                        set: r.register.set().to_vec(),
-                        grown: r.register.durable().grown,
-                    })
-                    .collect();
-                // A worker that lost its state may have held pins it cannot
-                // list. One that joined without state held none.
-                answer(StateMessage::RegisterKeysAnswer {
-                    id,
-                    pins,
-                    complete: !self.is_amnesic(),
+                mesh.step_pins(pins::Input::Asked(link.worker));
+                let (mesh, link) = (mesh.clone(), link.clone());
+                tokio::spawn(async move {
+                    let this = &mesh.state;
+                    // A first set checked without the asker in view is
+                    // listed: its store ends before the pins are read.
+                    drop(this.firsts.write().await);
+                    let pins = this
+                        .registers
+                        .lock()
+                        .expect("registers lock")
+                        .iter()
+                        .filter(|((n, _), r)| *n == name && !r.register.set().is_empty())
+                        .map(|((_, key), r)| wire::KeyPin {
+                            key: key.clone(),
+                            set: r.register.set().to_vec(),
+                            grown: r.register.durable().grown,
+                        })
+                        .collect();
+                    // A worker that lost its state may have held pins it
+                    // cannot list. One that joined without state held none.
+                    let Listing {
+                        universe,
+                        view,
+                        complete,
+                    } = this.listing(&mesh, link.worker);
+                    let _ = link.post(&Frame::State(StateFrame {
+                        name,
+                        message: StateMessage::RegisterKeysAnswer {
+                            id,
+                            pins,
+                            universe,
+                            view,
+                            complete,
+                        },
+                    }));
                 });
             }
-            StateMessage::RegisterKeysAnswer { id, pins, complete } => {
+            StateMessage::RegisterKeysAnswer {
+                id,
+                pins,
+                universe,
+                view,
+                complete,
+            } => {
                 mesh.step_pins(pins::Input::Listed {
                     id,
                     from: link.worker,
@@ -1867,12 +1928,14 @@ impl Replicas {
                             (
                                 p.key,
                                 pins::PinnedSet {
-                                    set: p.set,
                                     grown: p.grown,
+                                    ..pins::PinnedSet::first(p.set)
                                 },
                             )
                         })
                         .collect(),
+                    universe,
+                    view,
                     complete,
                 });
             }

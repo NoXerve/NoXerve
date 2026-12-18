@@ -35,7 +35,7 @@ pub(crate) fn ticks(pace: Duration) -> u64 {
 
 /// A round every `period` ticks: the first comes on the first tick, as the
 /// first tick of a `tokio::time::interval` comes at once.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Every {
     period: u64,
     left: u64,

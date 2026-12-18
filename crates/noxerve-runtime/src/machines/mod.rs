@@ -14,6 +14,8 @@ pub(crate) mod pins;
 pub(crate) mod view;
 
 #[cfg(test)]
+mod first_set;
+#[cfg(test)]
 mod sim;
 
 use noxerve_machine::Machine;
