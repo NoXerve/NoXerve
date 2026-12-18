@@ -8,6 +8,7 @@ pub(crate) mod blobs;
 pub(crate) mod calls;
 pub(crate) mod effects;
 pub(crate) mod join;
+pub(crate) mod leave;
 pub(crate) mod links;
 pub(crate) mod pacer;
 pub(crate) mod pins;
@@ -24,13 +25,15 @@ use noxerve_machine::Machine;
 use noxerve_membership::Status;
 use noxerve_placement::WorkerId;
 
+use crate::worker::Event;
+
 /// The core so far: the composite of the state machines built, wired as
 /// the driver drives them. A tick of the pacer reaches every machine, in
-/// one order: `links`, then `view`, then the `blobs` machine of each
-/// declared object, whose rounds end once the worker leaves, then `pins`;
-/// the attempts of `effects` count no ticks, since each input they take
-/// carries the tick it came at. The `view` machine runs once the worker
-/// starts; an input for it before then is dropped, and so is one for
+/// one order: `links`, then `view`, then `leave`, then the `blobs` machine
+/// of each declared object, whose rounds end once the worker leaves, then
+/// `pins`; the attempts of `effects` count no ticks, since each input they
+/// take carries the tick it came at. The `view` machine runs once the
+/// worker starts; an input for it before then is dropped, and so is one for
 /// `pins`. The view changes and the first view's completion that `view`
 /// gives reach the other machines in the same step, after `view`'s own
 /// outputs.
@@ -40,6 +43,7 @@ pub(crate) struct Core {
     pub(crate) view: Option<view::ViewMachine>,
     pub(crate) calls: calls::Calls,
     pub(crate) effects: effects::Effects,
+    pub(crate) leave: leave::Leave,
     pub(crate) pins: Option<pins::Pins>,
     /// The declared `blob` objects, by name.
     pub(crate) blobs: BTreeMap<String, blobs::Blobs>,
@@ -62,6 +66,8 @@ pub(crate) enum Input {
     Effects(effects::EffectsInput),
     /// An input for `pins`.
     Pins(pins::Input),
+    /// An input for `leave`.
+    Leave(leave::Input),
     /// An input for the `blobs` machine of the object with this name.
     Blobs(String, blobs::Input),
 }
@@ -79,6 +85,8 @@ pub(crate) enum Output {
     Effects(u64, effects::Output),
     /// From `pins`.
     Pins(pins::Output),
+    /// From `leave`.
+    Leave(leave::Output),
     /// From `blobs`: an output of the object with this name.
     Blobs(String, blobs::Output),
 }
@@ -95,6 +103,7 @@ impl Core {
             view: None,
             calls,
             effects: effects::Effects::default(),
+            leave: leave::Leave::default(),
             pins,
             blobs,
             blob_round: pacer::Every::pace(blobs::ROUND),
@@ -117,11 +126,37 @@ impl Core {
         let Some(view) = self.view.as_mut() else {
             return;
         };
+        let asks = match &input {
+            view::Input::Join(addrs) => addrs.len(),
+            _ => 0,
+        };
         let mut o = Vec::new();
         view.step(input, &mut o);
+        // A join through no address but the worker's own is done at once.
+        if asks > 0 && !view.membership().is_joined() {
+            self.leave
+                .step(leave::Input::Joining(asks), &mut Vec::new());
+        }
         // The wiring: `calls` forgets the load of workers that left,
-        // `blobs` repairs the replica sets, and `pins` takes in every view
-        // and the first view's completion.
+        // `blobs` repairs the replica sets, `leave` learns who is there to
+        // take the maps over, and `pins` takes in every view and the first
+        // view's completion.
+        let mut others: Vec<leave::Input> = o
+            .iter()
+            .filter_map(|o| match o {
+                view::Output::Gone(id) => Some(leave::Input::Gone(*id)),
+                view::Output::Event(Event::Joined(peer)) => Some(leave::Input::Joined(peer.worker)),
+                // Only a join asks an address without knowing whose it is.
+                view::Output::Send { to: None, addr, .. } => {
+                    addr.is_some().then_some(leave::Input::AsksToJoin)
+                }
+                _ => None,
+            })
+            .collect();
+        // After the members that the answer named.
+        if o.contains(&view::Output::InGroup) {
+            others.push(leave::Input::InGroup);
+        }
         let changed: Vec<Vec<WorkerId>> = o
             .iter()
             .filter_map(|o| match o {
@@ -138,6 +173,9 @@ impl Core {
             })
             .collect();
         out.extend(o.into_iter().map(Output::View));
+        for input in others {
+            self.leave(input, out);
+        }
         for members in changed {
             self.calls(calls::Input::View(members.clone()), out);
             self.every_blob(&blobs::Input::View(members), out);
@@ -154,6 +192,12 @@ impl Core {
         let mut o = Vec::new();
         pins.step(input, &mut o);
         out.extend(o.into_iter().map(Output::Pins));
+    }
+
+    fn leave(&mut self, input: leave::Input, out: &mut Vec<Output>) {
+        let mut o = Vec::new();
+        self.leave.step(input, &mut o);
+        out.extend(o.into_iter().map(Output::Leave));
     }
 
     fn blobs(&mut self, name: &str, input: blobs::Input, out: &mut Vec<Output>) {
@@ -209,6 +253,7 @@ impl Machine for Core {
             Input::Tick => {
                 self.links(links::Input::Tick, out);
                 self.view(view::Input::Tick, out);
+                self.leave(leave::Input::Tick, out);
                 self.tick_blobs(out);
                 self.pins(pins::Input::Tick, out);
             }
@@ -216,6 +261,7 @@ impl Machine for Core {
             Input::View(i) => self.view(i, out),
             Input::Calls(i) => self.calls(i, out),
             Input::Pins(i) => self.pins(i, out),
+            Input::Leave(i) => self.leave(i, out),
             Input::Blobs(name, i) => self.blobs(&name, i, out),
             Input::Effects(i) => {
                 let mut o = Vec::new();

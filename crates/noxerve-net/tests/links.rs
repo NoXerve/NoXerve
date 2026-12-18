@@ -138,6 +138,15 @@ mod quic {
     }
 
     #[tokio::test]
+    async fn frames_both_ways_over_ipv6() {
+        let (ka, kb) = (key(), key());
+        let a = QuicLink::new(&ka).unwrap();
+        let b = QuicLink::new(&kb).unwrap();
+        let addr = "quic://[::1]:0".parse().unwrap();
+        super::frames_both_ways(&a, ka.peer_id(), &b, kb.peer_id(), &addr).await;
+    }
+
+    #[tokio::test]
     async fn wrong_expected_peer_is_rejected() {
         let (ka, kb) = (key(), key());
         let a = QuicLink::new(&ka).unwrap();

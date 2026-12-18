@@ -4,7 +4,7 @@ use super::*;
 
 /// A worker that was shut down does nothing more, though its process goes
 /// on and a program keeps using its handle, and its machine's next worker
-/// is heard in its place.
+/// is heard in its place. Every write it was told done stays in the group.
 #[test]
 fn a_worker_that_was_shut_down_is_silent() {
     let mut stopped = 0;
@@ -41,12 +41,7 @@ fn a_worker_that_has_left_answers_nothing() {
     let (seeds, _) = seeds();
     for seed in seeds {
         let world = World::new(seed);
-        let group = Group {
-            seed,
-            world: world.clone(),
-            up: Arc::default(),
-            ledger: Arc::default(),
-        };
+        let group = Group::new(seed, &world);
         world.run(group.leaves_one());
         let mut kinds: BTreeMap<String, u32> = BTreeMap::new();
         for noise in world.noise() {

@@ -82,7 +82,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::driver::{Deadline, Driver};
 use crate::hold::hex;
 use crate::machines::pins::{self, List, Object, Pins};
-use crate::mesh::{Link, Mesh};
+use crate::mesh::{Link, Mesh, leave};
 use crate::storage::StoragePath;
 use crate::watch::Watches;
 use crate::wire::{
@@ -357,6 +357,7 @@ impl Replicas {
     /// as one; whoever starts without state catches up first.
     pub(crate) fn open_dir(&self, dir: &StoragePath, member: bool) -> std::io::Result<bool> {
         let root = dir.join("registers");
+        root.open()?;
         let mut fresh = true;
         let lost = root.join(LOST).read()?.is_some();
         if lost {
@@ -390,7 +391,7 @@ impl Replicas {
                 continue;
             }
             let dir = root.join(hex(name.as_bytes()));
-            for file in dir.list()? {
+            for file in dir.open()? {
                 let Some(key) = unhex(&file) else {
                     continue;
                 };
@@ -995,6 +996,24 @@ impl Replicas {
         Some(crate::worker::reply_of(stored).expect("a value").value)
     }
 
+    /// Takes no more writes to maps, its own or others', and gives the maps
+    /// that hold entries.
+    pub(crate) fn freeze(&self, mesh: &Mesh) -> BTreeSet<String> {
+        let maps = self.maps.lock().expect("maps lock");
+        mesh.leaving.begin();
+        let held = maps.iter().filter(|(_, m)| !m.map().is_empty());
+        held.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The entries of the map `name` in every bucket that differs from
+    /// `digest`.
+    pub(crate) fn lacks(&self, name: &str, digest: &Digest) -> Delta {
+        let maps = self.maps.lock().expect("maps lock");
+        maps.get(name)
+            .map(|m| m.map().delta_since(digest))
+            .unwrap_or_default()
+    }
+
     /// Whether this worker's own copy of the map `name` has an entry for
     /// `key`.
     #[cfg(test)]
@@ -1015,6 +1034,7 @@ impl Replicas {
             Some(StateKind::Map) => {
                 let message = {
                     let mut maps = self.maps.lock().expect("maps lock");
+                    mesh.takes_writes()?;
                     let replica = maps.get_mut(name).ok_or_else(|| undeclared(name))?;
                     match &value {
                         Some(v) => replica.put(key.clone(), wire::to_cbor(v)),
@@ -1040,6 +1060,7 @@ impl Replicas {
                 Ok(())
             }
             Some(StateKind::Register) => {
+                mesh.takes_writes()?;
                 let slot: Slot = value;
                 self.run(mesh, name, &key, RegisterOp::Write(wire::to_cbor(&slot)))
                     .await
@@ -1155,6 +1176,10 @@ impl Replicas {
     fn merge(&self, mesh: &Arc<Mesh>, name: &str, entries: &[MapEntry]) {
         let changed = {
             let mut maps = self.maps.lock().expect("maps lock");
+            // What a worker hands over as it leaves grows no more.
+            if mesh.leaving.begun() {
+                return;
+            }
             let Some(replica) = maps.get_mut(name) else {
                 return;
             };
@@ -1894,7 +1919,10 @@ impl Replicas {
         name: String,
         message: StateMessage,
     ) {
-        if self.kind(&name).is_none() {
+        // A worker that leaves waits for an answer also from one that does
+        // not declare the map.
+        let hands_over = matches!(message, StateMessage::MapHandOver { .. });
+        if self.kind(&name).is_none() && !hands_over {
             return;
         }
         let answer = |message: StateMessage| {
@@ -1923,6 +1951,9 @@ impl Replicas {
             StateMessage::MapRepair { delta, digest } => {
                 let (reply, changed) = {
                     let mut maps = self.maps.lock().expect("maps lock");
+                    if mesh.leaving.begun() {
+                        return;
+                    }
                     match maps.get_mut(&name) {
                         Some(m) => m.receive(MapMessage::Repair {
                             delta: from_entries(&delta),
@@ -1936,6 +1967,29 @@ impl Replicas {
                     answer(StateMessage::MapDelta(to_entries(&delta)));
                 }
             }
+            StateMessage::MapHandOver { id } => {
+                let digest = {
+                    let maps = self.maps.lock().expect("maps lock");
+                    let digest = maps.get(&name).map(|m| m.map().digest());
+                    digest.filter(|_| !mesh.leaving.begun())
+                };
+                // Passed by a later start, it is gone, and its worker has
+                // not left: its links close, unanswered.
+                if digest.is_none() && mesh.is_passed() {
+                    return;
+                }
+                answer(match digest {
+                    Some(digest) => StateMessage::MapHeld {
+                        id,
+                        digest: digest_to_bytes(&digest),
+                    },
+                    None => StateMessage::MapLeaving { id },
+                });
+            }
+            StateMessage::MapHeld { id, digest } => {
+                leave::held(mesh, link, &name, id, &digest_from_bytes(&digest));
+            }
+            StateMessage::MapLeaving { id } => leave::leaves(mesh, link, id),
             StateMessage::WatchOpen { id, prefix, digest } => {
                 if let Some(batch) = self.watch_open(
                     mesh,
@@ -2100,6 +2154,11 @@ fn entry_to_wire(key: &[u8], e: &Entry) -> MapEntry {
         incarnation: e.tag.incarnation,
         value: e.value.clone(),
     }
+}
+
+/// About how many bytes an entry takes in a frame.
+pub(crate) fn wire_size(e: &MapEntry) -> usize {
+    e.key.len() + e.value.as_ref().map_or(0, Vec::len) + 64
 }
 
 pub(crate) fn to_entries(delta: &Delta) -> Vec<MapEntry> {

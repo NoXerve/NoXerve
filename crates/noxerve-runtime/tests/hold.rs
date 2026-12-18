@@ -193,11 +193,12 @@ async fn one_holder_per_epoch(n: usize) {
         HOLD.as_bytes(),
     );
     let index = |w: WorkerId| ids.iter().position(|&i| i == w).unwrap();
-    let rank = |i: usize| order.iter().position(|&w| w == ids[i]).unwrap();
 
     // Every worker contends. The first to win need not rank first: a worker
     // that ranks earlier and asks after it is handed the hold. While all
-    // contend, the hold ends with the first-ranked worker.
+    // contend, the hold ends with the first-ranked worker. On the way it may
+    // go to a later rank: a handover that too few voters take in time is a
+    // plain release, after which any contender may be next.
     let mut contenders = tokio::task::JoinSet::new();
     for hold in &holds {
         let hold = hold.clone();
@@ -355,16 +356,11 @@ async fn one_holder_per_epoch(n: usize) {
 
     let tenures = recorder.check();
     assert!(tenures.len() >= tokens.len(), "{tenures:?}");
-    let (early, late) = tenures.split_at(tenures.len() - tokens.len());
+    let late = &tenures[tenures.len() - tokens.len()..];
     let seen: Vec<Token> = late.iter().map(|t| t.1).collect();
     assert_eq!(seen, tokens);
     let owners: Vec<usize> = late.iter().map(|t| t.0).collect();
     assert_eq!(owners, vec![a, b, c, d]);
-    // Before the first-ranked worker, the hold moved only to workers that
-    // rank earlier.
-    for pair in tenures[..=early.len()].windows(2) {
-        assert!(rank(pair[1].0) < rank(pair[0].0), "{tenures:?}");
-    }
     for w in workers {
         w.shutdown().await;
     }

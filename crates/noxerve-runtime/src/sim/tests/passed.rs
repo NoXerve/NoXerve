@@ -22,6 +22,11 @@ enum Back {
     EmptyAfterLeaving,
 }
 
+/// Waits until the worker says that a later start passed it.
+async fn superseded(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+    while !matches!(events.recv().await, Ok(Event::Superseded { .. })) {}
+}
+
 /// The files of the directories that were set aside.
 fn aside(files: &BTreeMap<std::path::PathBuf, Vec<u8>>) -> usize {
     files
@@ -38,16 +43,6 @@ fn last_start(world: &World, machine: u64) -> u64 {
 }
 
 impl Group {
-    /// Nobody yet, in the world of `seed`.
-    pub(super) fn new(seed: u64) -> Self {
-        Group {
-            seed,
-            world: World::new(seed),
-            up: Arc::default(),
-            ledger: Arc::default(),
-        }
-    }
-
     /// Starts worker 3 on `machine`, where it joins through the others.
     async fn start_third(&self, machine: u64) -> Worker {
         let key = World::key(3);
@@ -58,6 +53,7 @@ impl Group {
             .listen(format!("quic://127.0.0.1:{machine}"))
             .data_dir("data")
             .register("marks")
+            .map("notes")
             .driver(home.driver());
         for other in [1, 2] {
             builder = builder.join(format!("quic://127.0.0.1:{other}"));
@@ -99,12 +95,7 @@ impl Group {
             }
             Back::Elsewhere => {
                 self.start_third(4).await;
-                loop {
-                    let event = events.recv().await.expect("an event");
-                    if let Event::Superseded { .. } = event {
-                        break;
-                    }
-                }
+                superseded(&mut events).await;
                 self.crash(3);
                 self.see(&[1, 2, 4], 3).await;
             }
@@ -126,7 +117,9 @@ impl Group {
         world.cut(1, third);
         marks(&two).put(b"k", &mark(2), vec![]).await.unwrap();
         match back {
-            Back::EmptyAfterLeaving => self.stop(third).await,
+            Back::EmptyAfterLeaving => {
+                self.stop(third).await;
+            }
             _ => self.crash(third),
         }
         world.heal(1, 2);
@@ -184,8 +177,9 @@ fn a_worker_without_the_last_state_it_had_recovers_before_it_answers() {
             Back::EmptyAfterCrash,
             Back::EmptyAfterLeaving,
         ] {
-            let group = Group::new(seed);
-            group.world.clone().run(group.comes_back(back));
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            world.run(group.comes_back(back));
         }
     }
 }
@@ -195,11 +189,11 @@ fn a_worker_without_the_last_state_it_had_recovers_before_it_answers() {
 /// start is not its last: worker 3 goes on as a later one, and admits worker
 /// 2 as that.
 #[test]
-fn a_worker_that_is_passed_while_it_joins_admits_those_that_wait_for_it() {
+fn a_worker_that_goes_on_until_passed_it_joins_admits_those_that_wait_for_it() {
     let (seeds, _) = seeds();
     for seed in seeds {
-        let group = Group::new(seed);
-        let world = group.world.clone();
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
         world.run(async move {
             let world = &group.world;
             let start = |machine: u64, through: Option<u64>| {
@@ -249,5 +243,116 @@ fn a_worker_that_is_passed_while_it_joins_admits_those_that_wait_for_it() {
                 .until("worker 3 has caught up", || !three.is_catching_up())
                 .await;
         });
+    }
+}
+
+/// What a start does when it learns that a later one passed it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Busy {
+    /// Its program writes one note after another to a map.
+    Writing,
+    /// It leaves, and waits for a worker to take its notes.
+    Leaving,
+}
+
+impl Group {
+    /// Worker 3 was cut off when it was started elsewhere, and took notes
+    /// that no other worker has.
+    async fn goes_on_until_passed(self, busy: Busy) {
+        let world = &self.world;
+        for machine in 1..=2 {
+            self.start(machine).await;
+        }
+        let old = self.start_third(3).await;
+        self.see(&[1, 2, 3], 3).await;
+        let mut events = old.events();
+        world.cut(1, 3);
+        world.cut(2, 3);
+        let new = self.start_third(4).await;
+        self.up.lock().unwrap().remove(&3);
+        for n in 0..3 {
+            self.note(&old, format!("cut off, {n}")).await;
+        }
+
+        let heal = |after: Duration| {
+            let world = world.clone();
+            async move {
+                world.sleep(after).await;
+                world.heal(1, 3);
+            }
+        };
+        let passed = || old.mesh().is_passed();
+        let after = millis(world.draw(2_000));
+        if busy == Busy::Leaving {
+            let over = async {
+                superseded(&mut events).await;
+                world.now()
+            };
+            let (over, (handover, left), ()) = tokio::join!(
+                over,
+                async { (old.clone().shutdown().await, world.now()) },
+                async {
+                    heal(after).await;
+                    assert!(!passed(), "seed {}", self.seed);
+                    self.until("the leave is under way", || old.mesh().leaving.begun())
+                        .await;
+                }
+            );
+            self.befell(&format!("passed by {over:?}, left by {left:?}"));
+            assert_eq!(handover, Handover::Incomplete, "seed {}", self.seed);
+            // It waits for no tick and no worker from then on.
+            assert!(left <= over + millis(10), "seed {}", self.seed);
+        } else {
+            let write = async {
+                for n in 0.. {
+                    let before = passed();
+                    let name = format!("at {n}");
+                    let notes = old.map("notes").unwrap();
+                    let wrote = notes.put(name.as_bytes(), &Value::Int(n), vec![]).await;
+                    if before {
+                        let refused = wrote.expect_err("no write is told done any more");
+                        assert_eq!(refused.kind, FailureKind::Unavailable);
+                        return;
+                    }
+                    world.sleep(millis(world.draw(5))).await;
+                }
+            };
+            tokio::join!(heal(after), write);
+            let asked = world.now();
+            assert_eq!(old.clone().shutdown().await, Handover::Incomplete);
+            assert!(world.now() <= asked + millis(10), "seed {}", self.seed);
+            superseded(&mut events).await;
+        }
+
+        // The worker did not leave: its later start stays in the group.
+        world.heal(2, 3);
+        world.sleep(millis(5_000)).await;
+        self.see(&[1, 2, 4], 3).await;
+        let notes = new.map("notes").unwrap();
+        notes
+            .put(b"later", &Value::Int(1), vec![])
+            .await
+            .expect("the later start takes writes");
+        assert_eq!(new.shutdown().await, Handover::Complete);
+        assert!(
+            world.files(3)[Path::new("data/incarnation")].ends_with(b" passed\n"),
+            "seed {}: the directory is marked",
+            self.seed
+        );
+    }
+}
+
+/// For its maps, a start that a later one passed is like one that crashed:
+/// from the moment it knows, it takes no write and hands nothing over, and
+/// its program is told so at once, also in the middle of a leave.
+#[test]
+fn a_start_that_is_passed_ends_at_once_and_says_that_it_handed_nothing_over() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        for busy in [Busy::Writing, Busy::Leaving] {
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            world.run(group.goes_on_until_passed(busy));
+        }
     }
 }
