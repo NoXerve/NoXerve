@@ -76,6 +76,8 @@
 //!   state or being installed in another set;
 //! - always: the growths of a set decide one move: one new set, with one
 //!   value; and a growth installs only that;
+//! - always: a replica keeps no freeze and no seal of a set it left: those
+//!   it holds move the set it is pinned to;
 //! - always: a replica that lost its state answers only `Recovering` until
 //!   it recovered;
 //! - always: once a growth is **decided** (a write quorum of the old set
@@ -93,7 +95,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use noxerve_placement::WorkerId;
 use noxerve_replication::register::{
     Answer, Config, Operation, Outcome, Outgoing, Recovery, RegisterClient, RegisterDurable,
-    RegisterReplica, Request, Tag,
+    RegisterReplica, Request, Tag, is_strict_subset,
 };
 use stateright::{Model, Property};
 
@@ -145,7 +147,7 @@ pub enum RegisterMutant {
     EarlyInstall,
     /// A replica that holds nothing of the set that recovers answers with
     /// what it holds of its own, smaller set: the recovery takes over a
-    /// freeze, a promise and a value of another set.
+    /// freeze and a promise of another set.
     ForeignFreeze,
     /// A replica answers each look of a growth that waits as if its promise
     /// had just moved, so the wait for a growth whose owner died never ends.
@@ -1215,6 +1217,17 @@ impl Model for RegisterModel {
             Property::always("a growth installs only what was decided", |_, w: &World| {
                 !w.early
             }),
+            Property::always(
+                "a replica keeps nothing of a set it left",
+                |_, w: &World| {
+                    w.replicas.iter().all(|r| {
+                        let d = r.replica.durable();
+                        let on = |to: &[WorkerId]| is_strict_subset(&d.set, to);
+                        (d.moving.is_empty() || on(&d.moving))
+                            && d.sealed.as_ref().is_none_or(|s| on(&s.to))
+                    })
+                },
+            ),
             Property::always("a decided growth is not outbid", |_, w: &World| !w.outbid),
             Property::always("no growth waits for a dead one for ever", |_, w: &World| {
                 !w.stuck

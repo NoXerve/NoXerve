@@ -59,7 +59,7 @@ fn trace(m: &RegisterModel, path: Path<World, Action>) -> String {
     out
 }
 
-const SAFETY: [&str; 7] = [
+const SAFETY: [&str; 8] = [
     "the history is linearizable",
     "no replica's promise goes down",
     "a replica without its state answers nothing",
@@ -67,6 +67,7 @@ const SAFETY: [&str; 7] = [
     "no growth waits for a dead one for ever",
     "a set moves once, with one value",
     "a growth installs only what was decided",
+    "a replica keeps nothing of a set it left",
 ];
 
 fn failures(m: &RegisterModel, c: &impl Checker<RegisterModel>) {
@@ -478,8 +479,9 @@ fn walks_find(property: &'static str, m: RegisterModel, seed: u64) {
     );
 }
 
-/// The ways in which a replica or a growth may confuse the old set with
-/// the new one: each loses a completed write.
+/// A replica that takes a seal for an install loses a completed write:
+/// one that moves before the growth is decided, and one that was installed
+/// and takes a late seal over what it holds.
 #[test]
 fn a_seal_moves_no_replica() {
     for mutant in [RegisterMutant::SealMoves, RegisterMutant::LateSeal] {
@@ -509,7 +511,7 @@ fn a_growth_installs_only_what_a_write_quorum_sealed() {
 #[test]
 fn a_recovery_takes_nothing_of_another_set() {
     walks_find(
-        SAFETY[0],
+        SAFETY[7],
         RegisterModel {
             mutant: RegisterMutant::ForeignFreeze,
             ..three_to_five(2, 1)
