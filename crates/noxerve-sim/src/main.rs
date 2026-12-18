@@ -24,12 +24,16 @@
 //! | `relays` | the choice of relays for members others cannot reach |
 //! | `membership` | joins, a crash and loss, over `--members` |
 //! | `partition` | two halves, and one worker alone, cut off until declared dead, then healed into one view |
+//! | `joins` | workers that join while another one is suspected: rounds to the verdict, and wrong verdicts, with 3 to `--members` |
+//! | `crashes` | one member, a tenth and almost half that crash at once: rounds to the verdicts, wrong verdicts, and members that call themselves cut off, with 3 to `--members` |
 //! | `heterogeneous` | slow members, three distant clusters, a whole cluster failing |
 //! | `stress-starved`, `stress-lossy`, `stress-slowed` | the failure detector under starved observers, lossy and flapping links, and a uniformly slowed cluster (`stress` runs all three) |
 
 mod balance;
 mod choices;
+mod crashes;
 mod fanout;
+mod joins;
 mod membership;
 mod placement;
 mod relays;
@@ -45,7 +49,7 @@ use std::time::Instant;
 use stress::Stress;
 
 /// Every scenario group, in the order they run.
-const GROUPS: [&str; 11] = [
+const GROUPS: [&str; 13] = [
     "placement",
     "routing",
     "balance",
@@ -53,6 +57,8 @@ const GROUPS: [&str; 11] = [
     "relays",
     "membership",
     "partition",
+    "crashes",
+    "joins",
     "heterogeneous",
     "stress-starved",
     "stress-lossy",
@@ -202,6 +208,8 @@ fn run(args: &Args) -> Report {
             "relays" => relays::run(args, r),
             "membership" => membership::membership(args, r),
             "partition" => membership::partition(args, r),
+            "crashes" => crashes::run(args, r),
+            "joins" => joins::run(args, r),
             "heterogeneous" => membership::heterogeneous(args, r),
             "stress-starved" => stress::run(args, r, Stress::Starved),
             "stress-lossy" => stress::run(args, r, Stress::Lossy),
