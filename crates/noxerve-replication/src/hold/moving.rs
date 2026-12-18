@@ -86,7 +86,7 @@ impl Ballot {
     /// The first ballot of `mover` above `other`.
     pub fn above(other: Ballot, mover: WorkerId) -> Ballot {
         Ballot {
-            round: other.round + 1,
+            round: other.round.saturating_add(1),
             mover,
         }
     }

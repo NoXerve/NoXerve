@@ -2385,7 +2385,7 @@ impl HoldRt {
         let Ok(config) = self.options.config(voters.clone(), self.instance(mesh)) else {
             return;
         };
-        st.move_round += 1;
+        st.move_round = st.move_round.saturating_add(1);
         let ballot = Ballot {
             round: st.move_round,
             mover: self.me,

@@ -140,6 +140,19 @@ async fn taken(c: &Cluster, i: usize) -> noxerve_runtime::Token {
     panic!("no majority grants worker {i} the hold");
 }
 
+/// Where worker `i` keeps its voter's state.
+fn voter_file(c: &Cluster, i: usize) -> std::path::PathBuf {
+    c.data_dir(i)
+        .join("holds")
+        .join(HOLD.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// Whether worker `i`'s voter has its state: what it stores holds the
+/// field `lost` until it has recovered.
+fn votes(c: &Cluster, i: usize) -> bool {
+    std::fs::read(voter_file(c, i)).is_ok_and(|state| !state.windows(4).any(|w| w == b"lost"))
+}
+
 /// Worker 0 holds the hold, granted by every voter; then it and worker 1
 /// go down, and worker 1 comes back without its voter's state, its file
 /// gone (`whole` false) or its whole data directory (`whole` true). With
@@ -148,10 +161,7 @@ async fn taken(c: &Cluster, i: usize) -> noxerve_runtime::Token {
 async fn lose_a_voter(c: &mut Cluster, whole: bool) -> noxerve_runtime::Token {
     let hold = |c: &Cluster, i: usize| c.worker(i).hold(HOLD).unwrap();
     let first = hold(c, 0).acquire().await.unwrap();
-    let file = c
-        .data_dir(1)
-        .join("holds")
-        .join(HOLD.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+    let file = voter_file(c, 1);
     // A worker hears of the holder before its own voter takes the grant,
     // which the holder's confirms bring if it was catching up.
     eventually("worker 1's voter stores its state", || file.exists()).await;
@@ -195,6 +205,9 @@ async fn recover_the_voter(c: &mut Cluster, first: noxerve_runtime::Token) {
     let next = taken(c, 2).await;
     assert!(next > first, "{next:?} after {first:?}");
     hold(c, 2).release().await.unwrap();
+    // Worker 0's vote was enough for that grant. Worker 1's voter needs its
+    // answer too, before worker 0 goes down again.
+    eventually("worker 1's voter recovers", || votes(c, 1)).await;
     c.crash(0).await;
     c.until_views(&[1, 2]).await;
     let last = taken(c, 2).await;

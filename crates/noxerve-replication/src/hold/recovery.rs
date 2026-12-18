@@ -29,6 +29,18 @@
 //! many voters lose their state one after another. A voter
 //! whose answer names moves from the set being read to a later one is
 //! followed: the recovery starts again on the set the moves end at.
+//!
+//! Only an install moves a voter to another set, and it clears everything
+//! that belongs to the old one. So a voter read that still belongs to
+//! another set says nothing of this one: of what it keeps of moves, its
+//! promise, its seal and the chain, nothing is taken. Its answer counts,
+//! since it recorded the recovery. But a set that a move made, of which no
+//! voter read was installed, has no floor yet that this voter could take:
+//! the recovery waits until one that was installed answers, or the move's
+//! install reaches one. A voter outside its set, which a move may have made
+//! one of the new set's before it lost its state, recovers in the same way:
+//! it answers no install, and starts on the new set once a voter of the old
+//! one names the move to it.
 
 use std::collections::BTreeMap;
 
@@ -167,10 +179,13 @@ impl VoterRecovery {
         self.unanswered()
     }
 
-    /// The state to take, once enough voters answered.
+    /// The state to take, once enough voters answered, one of them a voter
+    /// of the set, if any is pinned at all.
     pub fn done(&self) -> Option<Recovered> {
         let needed = recovery_reads(&self.set, self.me, self.faults)?;
-        if self.answers.len() < needed {
+        let mut sets = self.answers.values().map(|a| &a.set);
+        let installed = sets.clone().any(|set| *set == self.set) || sets.all(|set| set.is_empty());
+        if self.answers.len() < needed || !installed {
             return None;
         }
         let mut durable = VoterDurable::default();
@@ -189,6 +204,9 @@ impl VoterRecovery {
                 durable.holder = a.durable.holder;
             }
             durable.version = durable.version.max(a.durable.version);
+            if a.set != self.set {
+                continue;
+            }
             moving.promised = moving.promised.max(a.moving.promised);
             if a.moving.sealed.as_ref().map(|s| s.0) > moving.sealed.as_ref().map(|s| s.0) {
                 moving.sealed.clone_from(&a.moving.sealed);
@@ -268,6 +286,65 @@ mod tests {
         assert_eq!(recovery_reads(&[1, 2, 3], 1, c), Some(2));
         assert_eq!(recovery_reads(&[1, 2, 3, 4, 5], 1, c), Some(3));
         assert_eq!(recovery_reads(&[2, 3, 4], 1, c), None);
+    }
+
+    /// A voter that missed a move's install still belongs to the old set:
+    /// what it promised and sealed there is nothing to the new set, whose
+    /// recovering voter would refuse every grant for it.
+    #[test]
+    fn a_recovery_takes_no_freeze_of_another_set() {
+        let (two, three) = (vec![1, 2], vec![1, 2, 3]);
+        let ballot = super::super::Ballot { round: 4, mover: 1 };
+        let answer = |set: &Vec<WorkerId>, moving| RecoveryAnswer {
+            durable: VoterDurable::default(),
+            moving,
+            set: set.clone(),
+            recorded: Vec::new(),
+        };
+        let behind = MoveDurable {
+            promised: ballot,
+            sealed: Some((ballot, three.clone())),
+            moves: Vec::new(),
+        };
+        let instance = Instance::default();
+        for (set, taken) in [(&two, false), (&three, true)] {
+            let (mut r, _) = VoterRecovery::start(3, three.clone(), Faults::Crash, 1);
+            r.handle(1, answer(set, behind.clone()), &instance, Scheme::ED25519);
+            let other = answer(&three, MoveDurable::default());
+            r.handle(2, other, &instance, Scheme::ED25519);
+            let moving = r.done().expect("recovered").moving;
+            assert_eq!(moving.frozen(), taken, "{set:?}");
+            assert_eq!(moving.sealed.is_some(), taken, "{set:?}");
+        }
+    }
+
+    /// Voters that missed the install know no floor of the new set: one that
+    /// recovers from them alone would grant epochs that the old set did. It
+    /// waits for one that was installed. Voters pinned to nothing say that
+    /// no move made the set.
+    #[test]
+    fn a_recovery_waits_for_a_voter_of_the_set() {
+        let (two, three) = (vec![1, 2], vec![1, 2, 3]);
+        let answer = |set: &[WorkerId]| RecoveryAnswer {
+            durable: VoterDurable::default(),
+            moving: MoveDurable::default(),
+            set: set.to_vec(),
+            recorded: Vec::new(),
+        };
+        let instance = Instance::default();
+        let start = || VoterRecovery::start(3, three.clone(), Faults::Crash, 1).0;
+        let mut r = start();
+        for voter in [1, 2] {
+            r.handle(voter, answer(&two), &instance, Scheme::ED25519);
+        }
+        assert_eq!(r.done(), None);
+        r.handle(2, answer(&three), &instance, Scheme::ED25519);
+        assert_eq!(r.done().expect("recovered").set, three);
+        let mut r = start();
+        for voter in [1, 2] {
+            r.handle(voter, answer(&[]), &instance, Scheme::ED25519);
+        }
+        assert_eq!(r.done().expect("recovered").set, three);
     }
 
     #[test]
