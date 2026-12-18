@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Files by path. See the module documentation.
 pub(crate) trait Storage: Send + Sync + 'static {
@@ -28,6 +28,60 @@ pub(crate) trait Storage: Send + Sync + 'static {
     /// is no such directory. A write that a crash cut off may have left a
     /// file whose name ends in `.tmp`.
     fn list(&self, path: &Path) -> Result<Vec<String>>;
+    /// Waits for the changes under way, and lets no other begin.
+    fn close(&self) {}
+}
+
+/// The storage of one start of a worker: once the worker has left its
+/// group, it changes no file any more ([`Storage::close`]), so that a later
+/// start loads what this one wrote last.
+pub(crate) struct OfStart {
+    files: Arc<dyn Storage>,
+    over: RwLock<bool>,
+}
+
+impl OfStart {
+    pub(crate) fn new(files: Arc<dyn Storage>) -> Self {
+        Self {
+            files,
+            over: RwLock::new(false),
+        }
+    }
+
+    /// Makes a change, unless the start is over.
+    fn change(&self, change: impl FnOnce(&dyn Storage) -> Result<()>) -> Result<()> {
+        let over = self.over.read().expect("storage lock");
+        if *over {
+            return Err(std::io::Error::other("this worker has left its group"));
+        }
+        change(&*self.files)
+    }
+}
+
+impl Storage for OfStart {
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.files.read(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.change(|files| files.write(path, bytes))
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        self.change(|files| files.remove(path))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.change(|files| files.rename(from, to))
+    }
+
+    fn list(&self, path: &Path) -> Result<Vec<String>> {
+        self.files.list(path)
+    }
+
+    fn close(&self) {
+        *self.over.write().expect("storage lock") = true;
+    }
 }
 
 /// A path in a storage: a worker's data directory, or a file or directory
@@ -78,6 +132,11 @@ impl StoragePath {
 
     pub(crate) fn list(&self) -> Result<Vec<String>> {
         self.storage.list(&self.path)
+    }
+
+    /// [`Storage::close`], for the whole storage the path is in.
+    pub(crate) fn close(&self) {
+        self.storage.close();
     }
 }
 

@@ -81,6 +81,8 @@ An **incarnation** names one start of a worker's process: an unsigned 64-bit int
 
 Incarnations from a data directory grow from start to start; random ones are only distinct with overwhelming probability. Incarnations keep the tags, request ids and hold rounds of one start apart from those of every other start (sections 7.5, 7.6, 7.8, 9.5), with no clock. They are not membership incarnations (section 9.2), which a worker raises to refute a suspicion.
 
+At most one start of a worker acts at a time. A worker that leaves its group sends its goodbye (section 9.2), then closes every link; from then on that start MUST NOT open or accept a link, act on a frame or answer one. It MUST NOT write to its data directory once it reports that it has stopped, and it reports so only when the writes under way are done. Only then may the next start with the same peer key begin, in the same process or another. The reason is the rule that the newest link to a worker wins (section 9): a link from a start that has left would take the place of the next start's, and the state of replicas and voters that it kept would count in quorums that the next start's newer state belongs in.
+
 ## 3. Frames
 
 A link carries **frames**: byte strings delivered whole, in order, or not at all. Their content is defined in section 9; this section defines only how frames travel on links that carry a byte stream (both links in section 4).
