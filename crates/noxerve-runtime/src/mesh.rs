@@ -1070,9 +1070,6 @@ impl Mesh {
     /// kernel-mode worker calls.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
-        if self.is_over() {
-            return Err(unavailable("this worker has left its group".into()));
-        }
         let gate = self
             .dials
             .lock()
@@ -1081,6 +1078,10 @@ impl Mesh {
             .or_default()
             .clone();
         let _turn = gate.lock().await;
+        // It may have left while it waited for its turn.
+        if self.is_over() {
+            return Err(unavailable("this worker has left its group".into()));
+        }
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
@@ -3110,7 +3111,6 @@ mod tests {
         }
     }
 
-    /// A mesh of the service `org.example.starts` that runs alone.
     /// A program may dial from its start, before the worker starts: the
     /// driver bounds the dial by its ticks, which count from the first
     /// wait, so an address that never answers fails in time.
@@ -3130,6 +3130,33 @@ mod tests {
         assert!(mesh.driver.now() <= crate::driver::DIAL_TICKS + crate::machines::pacer::CATCH_UP);
     }
 
+    /// Dials of one address take turns. One that waits for its turn while
+    /// the worker leaves opens no link once it gets it.
+    #[tokio::test]
+    async fn a_dial_that_waits_while_the_worker_leaves_opens_nothing() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        let at = "quic://192.0.2.1:9";
+        let gate = mesh
+            .dials
+            .lock()
+            .unwrap()
+            .entry(at.into())
+            .or_default()
+            .clone();
+        let turn = gate.lock().await;
+        let dialer = mesh.clone();
+        let waits = tokio::spawn(async move { dialer.dial(at).await.map(|_| ()) });
+        // The map, this test and the dial hold the gate.
+        while Arc::strong_count(&gate) < 3 {
+            tokio::task::yield_now().await;
+        }
+        mesh.leave().await;
+        drop(turn);
+        let failure = waits.await.unwrap().expect_err("it has left");
+        assert_eq!(failure.message, "this worker has left its group");
+    }
+
+    /// A mesh of the service `org.example.starts` that runs alone.
     fn alone(key: Arc<PeerKey>) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
         Mesh::new(MeshConfig {
             key: key.clone(),
