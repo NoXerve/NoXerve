@@ -203,27 +203,32 @@ fn a_replica_that_may_have_answered_on_a_set_counts_for_nothing_there() {
 }
 
 /// F4. The write of 7 is held by workers 2 and 3, sealed by both, and
-/// installed on 3 alone. Each loses its state, one after the other.
+/// installed on 3 alone or on nobody. Each loses its state, one after the
+/// other. Where nobody of the new set was installed, the recovery takes what the old set
+/// sealed: one that began there with nothing would lose the write.
 #[test]
 fn a_value_that_only_the_old_set_holds_outlives_two_losses() {
-    let mut l = Losses::new(&S, &[4, 5]);
-    assert!(written(l.go(2, &S, &S, Some(7), &[2, 3])));
-    let (mut op, installs) = l.decided(&[2, 3]);
-    l.install(&mut op, &installs, &[3]);
-    // Each first hears the three that are not the other, then all.
-    for (w, other) in [(2, 3), (3, 2)] {
-        let rest: Vec<_> = T.into_iter().filter(|o| *o != w).collect();
-        l.lose_and_heal(w, &rest, &[1, 4, 5]);
-        assert!(l.heal(w, &rest), "{w} never recovers, {other} up");
+    for (reached, empty) in [(&[3][..], false), (&[], false), (&[], true)] {
+        let mut l = Losses::new(&S, &[4, 5]);
+        assert!(written(l.go(2, &S, &S, Some(7), &[2, 3])));
+        let (mut op, installs) = l.decided(&[2, 3]);
+        l.install(&mut op, &installs, reached);
+        // Each first hears the three that are not the other, then all.
+        for (w, other) in [(2, 3), (3, 2)] {
+            let rest: Vec<_> = T.into_iter().filter(|o| *o != w).collect();
+            let healed = l.lose_and_heal(w, &rest, &[1, 4, 5]) || l.heal(w, &rest);
+            assert!(healed, "{w} never recovers, {other} up");
+            let installed = |o: &WorkerId| l.g.ws[o].durable().set == T;
+            if empty && !rest.iter().any(installed) {
+                let nothing = RegisterReplica::learned(w, &T, &S, false, 2);
+                let mut d = nothing.durable().clone();
+                d.awaiting = false;
+                l.g.ws.insert(w, RegisterReplica::from_durable(d, 2));
+            }
+        }
+        let read = read(l.go(1, &S, &T, None, &T));
+        assert_eq!(read, Some((!empty).then_some(7)));
     }
-    assert!(
-        l.g.ws.values().any(|r| r.value() == Some(&7) || {
-            let seal = r.durable().sealed.as_ref();
-            seal.is_some_and(|s| s.value == Some(7))
-        }),
-        "7 is nowhere"
-    );
-    assert_eq!(read(l.go(1, &S, &T, None, &T)), Some(Some(7)));
 }
 
 /// F5. A replica that awaits the new set says so to one that recovers on
@@ -288,6 +293,35 @@ fn a_set_goes_on_while_its_growth_waits_for_the_new_one() {
         for w in old {
             let d = l.g.ws[w].durable();
             assert!(d.moving.is_empty() && d.sealed.is_none() && d.set == *old);
+        }
+    }
+}
+
+/// Of five replicas two lose their state at once: a write that 1, 2 and 3
+/// stored is on 3 alone then. The one that recovers must not count the other
+/// among those it read: if 2 answers as one that knows its state, 1 begins
+/// with nothing, and a read that 3 does not answer misses the write.
+#[test]
+fn a_recovery_counts_only_replicas_that_know_their_state() {
+    for blind in [false, true] {
+        let mut l = Losses::new(&T, &T);
+        let done = l.go(9, &T, &T, Some(9), &[1, 2, 3]);
+        assert!(matches!(done, Some(Outcome::Written { .. })), "{done:?}");
+        l.lose(1, &[3, 4, 5]);
+        l.lose(2, &[3, 4, 5]);
+        if blind {
+            let knows = RegisterReplica::learned(2, &T, &[], false, 2);
+            l.g.ws.insert(2, knows);
+        }
+        assert_eq!(l.heal(1, &[1, 2, 4, 5]), blind);
+        let without = l.go(8, &T, &T, None, &[1, 2, 4, 5]);
+        let missed = matches!(without, Some(Outcome::Read { value: None, .. }));
+        assert_eq!(missed, blind, "{without:?}");
+        if !blind {
+            assert!(l.heal(1, &T) && l.heal(2, &T));
+            let read = l.go(8, &T, &T, None, &[1, 2, 4]);
+            let found = matches!(read, Some(Outcome::Read { value: Some(9), .. }));
+            assert!(found, "{read:?}");
         }
     }
 }

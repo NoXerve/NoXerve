@@ -137,10 +137,6 @@ pub enum RegisterMutant {
     /// The history holds one write, called when the first run starts and
     /// returned when the copy ends.
     CopiedWrite,
-    /// A replica that sealed a growth rejects a freeze or a seal it does
-    /// not take without showing its record, so growths outbid each other
-    /// after the decision.
-    HiddenSeal,
     /// A replica that sealed a growth moves to the new set at once, without
     /// the install, though the growth may never be decided.
     SealMoves,
@@ -156,17 +152,11 @@ pub enum RegisterMutant {
     /// A replica that lost its state and learned a set that does not hold
     /// it answers at once: it was never a replica, as far as it knows.
     UnreadSet,
-    /// A replica that lost its state and has not recovered counts among
-    /// those that a recovery reads.
-    BlindRecord,
     /// A recovery does not read the set that a seal names: it goes back to
     /// the set it read though it may have answered on the new one.
     UnreadSeal,
     /// Replicas answer a recovery without recording it.
     UnrecordedRecovery,
-    /// A replica that recovers in a set where nobody was installed begins
-    /// there with nothing, instead of with what the old set sealed.
-    EmptyStart,
     /// A growth takes a worker that has not recovered for one that is ready
     /// to hold the new set: it freezes the old set and cannot end.
     UnreadyGrowth,
@@ -616,16 +606,9 @@ impl RegisterModel {
     /// Replica `r` takes what its recovery found, once it ended.
     fn recovered(&self, w: &mut World, r: usize) {
         let node = &mut w.replicas[r];
-        let Some(mut found) = node.recovery.as_ref().and_then(Recovery::done) else {
+        let Some(found) = node.recovery.as_ref().and_then(Recovery::done) else {
             return;
         };
-        if self.mutant == RegisterMutant::EmptyStart && found.tag != Tag::default() {
-            let nobody = |n: &&ReplicaNode| n.replica.set() == found.set;
-            if !w.replicas.iter().any(|n| nobody(&n)) {
-                (found.tag, found.value, found.lineage) = Default::default();
-            }
-        }
-        let node = &mut w.replicas[r];
         node.replica.recover(&found);
         node.recovery = None;
         w.recovered = true;
@@ -706,28 +689,6 @@ impl RegisterModel {
             w.looks += 1;
             promised.stamp.sequence += w.looks;
         }
-        if self.mutant == RegisterMutant::HiddenSeal
-            && let Answer::Sealed {
-                ballot,
-                promised,
-                tag,
-                ..
-            } = reply.answer
-            && Some(promised) != asked
-        {
-            let above = promised.max(ballot);
-            reply.answer = if asked == Some(Tag::default()) {
-                Answer::Query {
-                    tag,
-                    value: None,
-                    lineage: Vec::new(),
-                    adopted: false,
-                    promised: above,
-                }
-            } else {
-                Answer::Rejected { above }
-            };
-        }
         if node.replica.promised() < held.promised && node.replica.set() == held.set {
             w.regressed = true;
         }
@@ -735,12 +696,11 @@ impl RegisterModel {
             Answer::Recovering => {}
             Answer::Record { resolved, state } => {
                 w.answered_while_recovering |= recovering && *resolved;
-                *resolved |= self.mutant == RegisterMutant::BlindRecord;
                 if self.mutant == RegisterMutant::UnreadSeal {
                     state.sealed = None;
                 }
                 if self.mutant == RegisterMutant::ForeignFreeze && precedes(&state.set, &set) {
-                    state.set.clone_from(&set);
+                    state.from = std::mem::replace(&mut state.set, set.to_vec());
                 }
             }
             _ => w.answered_while_recovering |= recovering,
