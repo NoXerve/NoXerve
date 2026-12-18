@@ -210,7 +210,10 @@ pub enum Gone {
 }
 
 /// Something that changed in the group, as this worker sees it.
+///
+/// More events may come: a match on it needs an arm for the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// A worker entered the view.
     Joined(PeerInfo),
@@ -230,6 +233,10 @@ pub enum Event {
     /// comes once per worker, before or after the [`Event::ViewChanged`]
     /// events of joining. See [`Worker::view_complete`].
     ViewComplete(View),
+    /// This worker is restored: it knows all that it has to know of keyed
+    /// state with `linearizable` consistency and of holds, also after it
+    /// lost its state. It comes once per worker. See [`Worker::restored`].
+    Restored,
     /// The hosted WebAssembly worker failed while running a call. The
     /// call's caller got an error; the worker keeps serving.
     Fault(String),
@@ -1572,6 +1579,41 @@ impl Worker {
     pub fn is_catching_up(&self) -> bool {
         self.mesh()
             .pins(crate::machines::pins::Pins::is_catching_up)
+    }
+
+    /// How many register keys (each with its epoch counter) and holds of
+    /// this worker are **unresolved**: it lost its state, and its replica or
+    /// voter has not read yet, from the others, which set it belongs to and
+    /// what it held. An unresolved one answers nothing, and counts as down.
+    pub fn unresolved(&self) -> usize {
+        self.mesh().state.unresolved(self.mesh())
+    }
+
+    /// The workers that this one knew of and has not heard since it lost
+    /// its state, sorted. One of them may be the only one that still knows
+    /// of a key that this worker held, so this worker answers nothing for a
+    /// key that nobody named yet and whose replicas they would be. Each is
+    /// asked when it comes back. One that never will is replaced by a
+    /// worker started with its peer key and an empty data directory.
+    pub fn unheard(&self) -> Vec<WorkerId> {
+        self.mesh().pins(crate::machines::pins::Pins::unheard)
+    }
+
+    /// Waits until this worker is **restored**: it has
+    /// [caught up](Self::is_catching_up), its first view is complete,
+    /// nothing is [unresolved](Self::unresolved) and nobody
+    /// [unheard](Self::unheard). Until then another worker that loses its
+    /// state may be one too many. Returns at once after that, and for a
+    /// worker that lost nothing once its first view is complete.
+    /// [`Event::Restored`] reports the same moment.
+    pub async fn restored(&self) {
+        let mut restored = self.mesh().state.restored();
+        let _ = restored.wait_for(|&r| r).await;
+    }
+
+    /// Whether this worker is restored; see [`restored`](Self::restored).
+    pub fn is_restored(&self) -> bool {
+        *self.mesh().state.restored().borrow()
     }
 
     /// The service it runs.

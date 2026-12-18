@@ -1499,6 +1499,12 @@ impl HoldRt {
         self.desk.is_lost() && self.desk.pinned().is_none()
     }
 
+    /// Whether the voter lost its state, and has not read yet what it held
+    /// on its set.
+    pub(crate) fn is_unresolved(&self) -> bool {
+        self.desk.is_lost() && self.desk.pinned().is_some()
+    }
+
     /// Pins the voter to the voter set the workers in scope named as this
     /// worker caught up, if they named one; returns whether that is
     /// stored. Run by [`crate::replicas::Replicas::catch_up`] before it
@@ -1636,12 +1642,12 @@ impl HoldRt {
 
     /// One round of the recovery of this worker's voter, if it lost its
     /// state: once the worker caught up, it starts on the set the voter is
-    /// pinned to, or, if it is not pinned, on `asked`, the set a request
-    /// named that placement over this worker's base gives; it asks again
-    /// those that have not answered. It ends when enough voters answered,
-    /// and never otherwise: a set none of whose other voters keeps state,
-    /// such as a set of one, cannot recover, and the voter answers
-    /// `recovering` until an operator gives it a new identity.
+    /// pinned to, or, if it is not pinned, on `asked`, a set that a request
+    /// named; it asks again those that have not answered. It ends when
+    /// enough voters answered, and never otherwise: a set none of whose
+    /// other voters keeps state, such as a set of one that holds this
+    /// worker, cannot recover, and the voter answers `recovering` until an
+    /// operator gives it a new identity.
     fn recovery_round(&self, mesh: &Arc<Mesh>, st: &mut RtState, asked: Option<Vec<WorkerId>>) {
         if !self.desk.is_lost() || st.storing_recovery || mesh.pins(Pins::is_catching_up) {
             return;
@@ -1686,7 +1692,7 @@ impl HoldRt {
     /// Answers a recovery read from the worker at the other end of `link`,
     /// in a task: the voter records the recovery, stored, before it
     /// answers.
-    fn answer_recovery(&self, mesh: &Arc<Mesh>, link: &Arc<Link>) {
+    fn answer_recovery(&self, mesh: &Arc<Mesh>, link: &Arc<Link>, asked: Vec<WorkerId>) {
         let (Some(rt), mesh, link) = (self.this.upgrade(), mesh.clone(), link.clone()) else {
             return;
         };
@@ -1710,7 +1716,7 @@ impl HoldRt {
             let _ = link.post(&wire::Frame::Hold(HoldFrame {
                 name: rt.name.clone(),
                 key: None,
-                message: HoldMessage::Recovery(recovery_answer_to_wire(&answer)),
+                message: HoldMessage::Recovery(recovery_answer_to_wire(asked, &answer)),
             }));
         });
     }
@@ -1718,7 +1724,13 @@ impl HoldRt {
     /// Takes a voter's answer to this worker's recovery; once enough
     /// answered, stores the state recovered, in a task, and the voter
     /// votes again.
-    fn take_recovery(&self, mesh: &Arc<Mesh>, from: WorkerId, answer: RecoveryAnswer) {
+    fn take_recovery(
+        &self,
+        mesh: &Arc<Mesh>,
+        from: WorkerId,
+        asked: &[WorkerId],
+        answer: RecoveryAnswer,
+    ) {
         let mut st = self.lock();
         let Some(r) = st.recovery.as_mut() else {
             return;
@@ -1726,7 +1738,7 @@ impl HoldRt {
         let Ok(config) = self.options.config(r.set().to_vec(), self.instance(mesh)) else {
             return;
         };
-        let ask = r.handle(from, answer, config.instance(), config.scheme());
+        let ask = r.handle(from, asked, answer, config.instance(), config.scheme());
         let done = r.done();
         self.ask_recovery(mesh, &st, ask);
         let Some(recovered) = done else {
@@ -1761,6 +1773,8 @@ impl HoldRt {
                     st.chosen = false;
                 }
                 rt.take_moves(&mesh, &mut st, moves);
+                drop(st);
+                mesh.state.note_restored(&mesh);
             }
         });
     }
@@ -2234,13 +2248,14 @@ impl HoldRt {
                     self.take_move_reply(mesh, &mut st, from, reply);
                 }
             }
-            HoldMessage::Recover { voters: _ } => {
-                self.answer_recovery(mesh, link);
+            HoldMessage::Recover { voters } => {
+                self.answer_recovery(mesh, link, voters);
                 return;
             }
             HoldMessage::Recovery(answer) => {
+                let asked = answer.asked.clone();
                 if let Some(answer) = recovery_answer_from_wire(answer) {
-                    self.take_recovery(mesh, from, answer);
+                    self.take_recovery(mesh, from, &asked, answer);
                 }
                 return;
             }
@@ -2495,6 +2510,11 @@ impl HoldRt {
             let Ok(config) = rt.options.config(vec![rt.me], instance.clone()) else {
                 return;
             };
+            if let MoveRequest::Look { from } = &request
+                && rt.lost_pin()
+            {
+                rt.recovery_round(&mesh, &mut rt.lock(), Some(from.clone()));
+            }
             let key = mesh.peer_key().clone();
             let me = rt.me;
             let decided = rt
@@ -2774,8 +2794,12 @@ fn recoveries_from_wire(r: &[HoldRecovery]) -> Vec<(WorkerId, Incarnation)> {
     r.iter().map(|r| (r.worker, r.incarnation)).collect()
 }
 
-pub(crate) fn recovery_answer_to_wire(a: &RecoveryAnswer) -> HoldRecoveryAnswer {
+pub(crate) fn recovery_answer_to_wire(
+    asked: Vec<WorkerId>,
+    a: &RecoveryAnswer,
+) -> HoldRecoveryAnswer {
     HoldRecoveryAnswer {
+        asked,
         highest: token_to_wire(a.durable.highest),
         holder: a.durable.holder.map(holder_to_wire),
         released: a.durable.released,
@@ -2982,6 +3006,7 @@ pub(crate) fn move_state_from_wire(m: HoldMoveState) -> Option<MoveDurable> {
 
 pub(crate) fn move_request_to_wire(r: &MoveRequest) -> HoldMoveRequest {
     match r {
+        MoveRequest::Look { from } => HoldMoveRequest::Look { from: from.clone() },
         MoveRequest::Freeze { ballot, from } => HoldMoveRequest::Freeze {
             ballot: ballot_to_wire(*ballot),
             from: from.clone(),
@@ -2999,6 +3024,7 @@ pub(crate) fn move_request_to_wire(r: &MoveRequest) -> HoldMoveRequest {
 
 pub(crate) fn move_request_from_wire(r: HoldMoveRequest) -> Option<MoveRequest> {
     Some(match r {
+        HoldMoveRequest::Look { from } => MoveRequest::Look { from },
         HoldMoveRequest::Freeze { ballot, from } => MoveRequest::Freeze {
             ballot: ballot_from_wire(ballot),
             from,
@@ -3033,6 +3059,7 @@ pub(crate) fn move_reply_to_wire(r: &MoveReply) -> HoldMoveReply {
             ballot: ballot_to_wire(*ballot),
             seal: move_seal_to_wire(seal),
         },
+        MoveReply::Ready => HoldMoveReply::Ready,
         MoveReply::Installed => HoldMoveReply::Installed,
         MoveReply::Refused { promised } => HoldMoveReply::Refused {
             promised: ballot_to_wire(*promised),
@@ -3062,6 +3089,7 @@ pub(crate) fn move_reply_from_wire(r: HoldMoveReply) -> Option<MoveReply> {
             ballot: ballot_from_wire(ballot),
             seal: move_seal_from_wire(seal)?,
         },
+        HoldMoveReply::Ready => MoveReply::Ready,
         HoldMoveReply::Installed => MoveReply::Installed,
         HoldMoveReply::Refused { promised } => MoveReply::Refused {
             promised: ballot_from_wire(promised),

@@ -799,6 +799,20 @@ fn a_worker_that_lost_its_state_asks_for_keys_that_only_workers_down_hold() {
                     other => lost.push((k, format!("{other:?}"))),
                 }
             }
+            // Once worker 3 named its keys, the first one knows them all.
+            let first = group.one(1);
+            assert_eq!(
+                first.unheard(),
+                [crate::serve::worker_id(&World::key(3).peer_id())]
+            );
+            assert!(!first.is_restored());
+            group.start(3).await;
+            first.restored().await;
+            assert_eq!((first.unresolved(), first.unheard()), (0, vec![]));
+            for k in 0..NAMES {
+                let found = sums.get(&[k]).await.unwrap().map(|r| r.value);
+                assert_eq!(found, Some(Value::Int(7)), "key {k}");
+            }
             lost
         }
     });

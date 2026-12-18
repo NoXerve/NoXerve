@@ -7,6 +7,11 @@
 //! the old set's epochs to `T`. It is the hold's form of a register's
 //! growth (freeze, seal, install).
 //!
+//! - **Look.** A mover first asks the voters of `T` whether they can vote,
+//!   and goes on once a quorum of `T` can ([`MoveReply::Ready`]): one that
+//!   lost its state and has not recovered does not answer. Until then
+//!   nothing is asked of `V` that stops it, so the hold goes on there for as
+//!   long as it takes, and a move given up leaves nothing behind.
 //! - **Freeze.** A mover sends its ballot to `V`. A voter that promises it
 //!   ([`MoveReply::Promised`]) refuses every grant, confirm and release for
 //!   `V` from then on ([`Refusal::Moving`]): with a quorum frozen, no
@@ -321,6 +326,12 @@ impl MoveDurable {
 /// A request of a mover to a voter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MoveRequest {
+    /// "Can you vote?", to a voter of the new set. One that lost its state
+    /// and knows no set of the hold recovers on `from`.
+    Look {
+        /// The set that moves, sorted.
+        from: Vec<WorkerId>,
+    },
     /// "Promise ballot `ballot` for a move of `from`."
     Freeze {
         /// The ballot.
@@ -347,6 +358,8 @@ pub enum MoveRequest {
 /// A voter's answer to a mover.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MoveReply {
+    /// The voter can vote: it knows what it voted for before.
+    Ready,
     /// The voter promised `ballot`.
     Promised {
         /// The ballot.
@@ -431,6 +444,7 @@ pub fn decide(
     };
     let kept = durable.holder.filter(|_| !durable.released);
     match request {
+        MoveRequest::Look { .. } => answer(MoveReply::Ready),
         MoveRequest::Freeze { ballot, from } => {
             if from.as_slice() != set {
                 return answer(MoveReply::Moved {
@@ -577,6 +591,7 @@ fn install(
 /// A move's stage, for a [`Mover`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Stage {
+    Look,
     Freeze,
     Seal,
     Install,
@@ -602,8 +617,9 @@ pub enum MoveOutcome {
     GaveUp,
 }
 
-/// One move of a hold's voter set, as its mover runs it: the freeze and
-/// seal on the old set, then the install on the new one. Its only notion
+/// One move of a hold's voter set, as its mover runs it: the look at the
+/// new set, the freeze and seal on the old set, then the install on the new
+/// one. Its only notion
 /// of time is its own rounds ([`Mover::tick`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Mover {
@@ -615,6 +631,8 @@ pub struct Mover {
     /// The new set: the mover's own until a promise names a sealed one.
     to: Vec<WorkerId>,
     stage: Stage,
+    /// The voters of the new set that can vote.
+    ready: BTreeSet<WorkerId>,
     promised: BTreeMap<WorkerId, (Option<Sealed>, Vec<MoveCertificate>)>,
     seals: BTreeMap<WorkerId, MoveSeal>,
     installed: BTreeSet<WorkerId>,
@@ -654,7 +672,8 @@ impl Mover {
             ballot,
             from,
             to,
-            stage: Stage::Freeze,
+            stage: Stage::Look,
+            ready: BTreeSet::new(),
             promised: BTreeMap::new(),
             seals: BTreeMap::new(),
             installed: BTreeSet::new(),
@@ -704,6 +723,13 @@ impl Mover {
     fn send(&mut self) -> Vec<(WorkerId, MoveRequest)> {
         self.quiet = 0;
         match self.stage {
+            Stage::Look => {
+                let asked = self.to.iter().filter(|w| !self.ready.contains(w));
+                let from = || self.from.clone();
+                asked
+                    .map(|&w| (w, MoveRequest::Look { from: from() }))
+                    .collect()
+            }
             Stage::Freeze => self
                 .from
                 .iter()
@@ -765,6 +791,7 @@ impl Mover {
         for (voter, inc) in self.fencing.learn(from, incarnation, recovered) {
             if self.lives.get(&voter).is_some_and(|&l| l < inc) {
                 self.lives.remove(&voter);
+                self.ready.remove(&voter);
                 self.promised.remove(&voter);
                 self.seals.remove(&voter);
                 self.installed.remove(&voter);
@@ -780,6 +807,14 @@ impl Mover {
         }
         self.lives.insert(from, life);
         match (self.stage.clone(), reply) {
+            (Stage::Look, MoveReply::Ready) if self.to.contains(&from) => {
+                self.ready.insert(from);
+                if self.ready.len() < self.faults.quorum(self.to.len()) {
+                    return Vec::new();
+                }
+                self.stage = Stage::Freeze;
+                self.send()
+            }
             (Stage::Freeze | Stage::Seal, MoveReply::Refused { promised })
                 if promised > self.ballot =>
             {

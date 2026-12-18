@@ -1079,11 +1079,11 @@ pub enum HoldMessage {
     /// moved; these are the moves, oldest first, the last of which ends at
     /// the set this voter is pinned to.
     Moved(Vec<HoldMoveCertificate>),
-    /// From a voter that lost its state to another voter of its set: "give
-    /// me your state, and record that I recover in the incarnation of this
-    /// link".
+    /// From a voter that lost its state to a voter of a set the hold was on:
+    /// "give me your state, and record that I recover in the incarnation of
+    /// this link".
     Recover {
-        /// The voter set it recovers on, sorted.
+        /// The voter set it reads, sorted.
         voters: Vec<WorkerId>,
     },
     /// The answer to [`HoldMessage::Recover`], once the recovery is
@@ -1106,6 +1106,8 @@ pub struct HoldRecovery {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct HoldRecoveryAnswer {
+    /// The set that the request named.
+    pub asked: Vec<WorkerId>,
     /// The newest epoch it granted.
     pub highest: HoldToken,
     /// The holder it granted it to.
@@ -1184,6 +1186,11 @@ pub struct HoldSealedMove {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum HoldMoveRequest {
+    /// "Can you vote?", to a voter of the new set.
+    Look {
+        /// The set that moves, sorted.
+        from: Vec<WorkerId>,
+    },
     /// "Promise this ballot for a move of `from`."
     Freeze {
         /// The ballot.
@@ -1211,6 +1218,8 @@ pub enum HoldMoveRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum HoldMoveReply {
+    /// The voter can vote.
+    Ready,
     /// The voter promised the ballot.
     Promised {
         /// The ballot.

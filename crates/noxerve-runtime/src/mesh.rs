@@ -558,6 +558,13 @@ impl Mesh {
         self.events.emit(Event::Fault(message));
     }
 
+    /// Tells the program that this worker is restored.
+    pub(crate) fn restored(&self) {
+        if !self.is_over() {
+            self.events.emit(Event::Restored);
+        }
+    }
+
     /// The addresses this worker advertises: its member address first.
     pub(crate) fn addrs(&self) -> Vec<String> {
         self.listen

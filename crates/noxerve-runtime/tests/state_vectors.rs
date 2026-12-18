@@ -811,6 +811,17 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "hold move look: whether a voter of the new set can vote",
+            hold(HoldMessage::Move(HoldMoveRequest::Look { from: vec![10] })),
+        ),
+        (
+            "hold move-reply ready",
+            hold(HoldMessage::MoveReply {
+                reply: HoldMoveReply::Ready,
+                recovered: Vec::new(),
+            }),
+        ),
+        (
             "hold move freeze",
             hold(HoldMessage::Move(HoldMoveRequest::Freeze {
                 ballot: BALLOT,
@@ -892,6 +903,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
         (
             "hold recovery: the answer, once the recovery is recorded",
             hold(HoldMessage::Recovery(HoldRecoveryAnswer {
+                asked: vec![10, 20, 30],
                 highest: grant(5),
                 holder: Some(HOLDER),
                 released: false,

@@ -669,7 +669,7 @@ impl HoldModel {
                 let Voter::Recovering(recovery) = &mut w.voters[v] else {
                     return;
                 };
-                let _ = recovery.handle(from, answer, &Instance::default(), MODEL);
+                let _ = recovery.handle(from, self.voters(), answer, &Instance::default(), MODEL);
                 if let Some(done) = recovery.done() {
                     w.voters[v] =
                         Voter::Up(HoldVoter::from_durable(done.durable).with_moving(done.moving));
