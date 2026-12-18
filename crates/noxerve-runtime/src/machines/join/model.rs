@@ -340,7 +340,8 @@ struct World {
     paused: BTreeSet<(usize, usize)>,
     crashes: u32,
     /// The workers an address answered after they had settled it, and told
-    /// the others so: only a crash brings that about.
+    /// the others so, and those they admitted: only a crash brings that
+    /// about.
     revived: BTreeSet<usize>,
     /// The inputs the first start of worker 0 took, if frames are kept
     /// apart.
@@ -645,6 +646,9 @@ impl World {
                     self.input(s, i, Input::Unanswered(at, String::new()))
                 } else {
                     self.answered(i, at);
+                    if self.revived.contains(&j) {
+                        self.revived.insert(i);
+                    }
                     self.input(s, i, Input::Admitted(at))
                 }
             }
