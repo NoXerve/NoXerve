@@ -430,9 +430,10 @@ pub fn recovering(request: &HoldRequest) -> HoldReply {
 pub enum PeerMessage {
     /// From a candidate to a member that a voter named as holder: "I am
     /// back, at this rank and state version, in this lifetime". A holder
-    /// hands the hold over to the sender if the sender ranks earlier and is
-    /// not behind; a member that does not hold the hold releases whatever
-    /// token a voter may still keep for it, up to `token`.
+    /// hands the hold over to the sender if the sender claims it, ranks
+    /// earlier and is not behind; a member that does not hold the hold
+    /// releases whatever token a voter may still keep for it, up to
+    /// `token`.
     Back {
         /// The sender's rank.
         rank: u32,
@@ -443,6 +444,10 @@ pub enum PeerMessage {
         /// The newest epoch that a voter which named the receiver as holder
         /// keeps for it.
         token: Stamp,
+        /// The sender wants the hold until it has it ([`Wish::Hold`]): a
+        /// holder that ranks later gives way. Without it, the holder keeps
+        /// the hold.
+        claims: bool,
     },
     /// To a successor, from the former holder: with a certificate, "you
     /// hold this epoch"; without one, the handover did not gather a
@@ -460,6 +465,18 @@ pub enum PeerMessage {
         /// no longer wants the hold lets it go.
         back: bool,
     },
+}
+
+/// How much a member wants the hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Wish {
+    /// It does not want the hold, and releases what a voter keeps for it.
+    Nothing,
+    /// It makes one attempt: it takes the hold if nobody has it.
+    Attempt,
+    /// It wants the hold until it has it: a holder that ranks later gives
+    /// way to it.
+    Hold,
 }
 
 /// What membership says about a member's current lifetime.
@@ -1019,9 +1036,8 @@ pub struct HoldCandidate {
     /// A voter may keep a token for this member, up to this one, that it
     /// does not hold: once idle, it releases it.
     stray: Option<Stamp>,
-    /// The member wants the hold: a voter that names it asks it to
-    /// claim the hold, not to release it.
-    contends: bool,
+    /// How much the member wants the hold.
+    wish: Wish,
     /// A handover that reached it while its pre-vote was reading the
     /// voters: it is taken once enough of them answered to show no newer
     /// epoch.
@@ -1060,7 +1076,7 @@ impl HoldCandidate {
             highest: Stamp::default(),
             last: None,
             stray: None,
-            contends: true,
+            wish: Wish::Hold,
             pending: None,
             held: None,
             let_go: None,
@@ -1133,7 +1149,7 @@ impl HoldCandidate {
         self.highest = self.highest.max(earlier.highest);
         self.last = self.last.max(earlier.last);
         self.stray = self.stray.max(earlier.stray);
-        self.contends = earlier.contends;
+        self.wish = earlier.wish;
         self.held = self.held.max(earlier.held);
         self.let_go = self.let_go.max(earlier.let_go);
         self.handed = self.handed.max(earlier.handed);
@@ -1144,11 +1160,11 @@ impl HoldCandidate {
         self.evicted.extend(earlier.evicted.iter().copied());
     }
 
-    /// Says whether the member wants the hold. One that does not releases
-    /// what a voter keeps for it when a contender says so; one that does
-    /// asks for the hold instead.
-    pub fn set_contending(&mut self, contends: bool) {
-        self.contends = contends;
+    /// Says how much the member wants the hold. One that wants nothing
+    /// releases what a voter keeps for it when a contender says so; any
+    /// other asks for the hold instead.
+    pub fn set_wish(&mut self, wish: Wish) {
+        self.wish = wish;
     }
 
     /// The token under which this member may act, if it has the hold.
@@ -1402,26 +1418,30 @@ impl HoldCandidate {
         // keep for it: if it does not hold, it releases that epoch, and
         // never a newer one that a voter which missed a handover would
         // take from it in the successor's way.
-        let mut backed = false;
-        for (&h, &kept) in round.held_by.iter().filter(|&(&h, _)| h != self.id) {
+        // A member that gave up meanwhile says nothing.
+        let claims = self.wish == Wish::Hold;
+        let mut claimed = false;
+        let named = round.held_by.iter().filter(|&(&h, _)| h != self.id);
+        for (&h, &kept) in named.filter(|_| self.wish > Wish::Nothing) {
             let back = PeerMessage::Back {
                 rank: self.rank,
                 version: self.version,
                 incarnation: self.incarnation,
                 token: kept,
+                claims,
             };
             out.push(Output::Peer(h, back));
-            backed = true;
+            claimed = claims;
         }
         match (token, self.stray) {
-            // A holder that takes the back hands over the epoch after its
+            // A holder that takes the claim hands over the epoch after its
             // own, which is the one asked for here as a rule: released now,
             // it would void the handover at every voter it reaches. It is
             // kept instead, and released when an attempt fails again or the
             // member no longer wants the hold; a take-over of it, or of a
             // newer epoch, makes it this member's own. One kept before is
             // released now, with this one.
-            (Some(token), None) if backed => {
+            (Some(token), None) if claimed => {
                 self.stray = Some(self.release_token(token));
             }
             (Some(token), _) => {
@@ -1922,6 +1942,7 @@ impl HoldCandidate {
                 version,
                 incarnation,
                 token,
+                claims,
             } => {
                 if from == self.id {
                     return Vec::new();
@@ -1929,7 +1950,9 @@ impl HoldCandidate {
                 self.highest = self.highest.max(token);
                 let mine = self.release_token(token);
                 match self.state {
-                    State::Holding { .. } if rank < self.rank && version >= self.version => {
+                    State::Holding { .. }
+                        if claims && rank < self.rank && version >= self.version =>
+                    {
                         self.answers_back = true;
                         self.give_up(Some(Holder {
                             worker: from,
@@ -1942,7 +1965,7 @@ impl HoldCandidate {
                     // wants the hold it asks at once: those voters grant it,
                     // a late take-over finds it attempting and is taken, and
                     // an attempt it loses releases what the voters keep.
-                    State::Idle { .. } if self.contends => {
+                    State::Idle { .. } if self.wish > Wish::Nothing => {
                         self.stray = self.stray.max(Some(mine));
                         self.start_attempt()
                     }
@@ -2017,7 +2040,7 @@ impl HoldCandidate {
                         _ => Vec::new(),
                     };
                 }
-                if self.has_held(token) || (back && !self.contends) {
+                if self.has_held(token) || (back && self.wish == Wish::Nothing) {
                     return Vec::new();
                 }
                 self.ask_now()

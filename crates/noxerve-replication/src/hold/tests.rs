@@ -906,6 +906,7 @@ fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
             version: 0,
             incarnation: 1,
             token: next,
+            claims: true,
         },
     );
     assert!(c.is_attempting());
@@ -1045,7 +1046,7 @@ fn a_candidate_releasing_an_older_epoch_takes_a_newer_handover() {
     // epoch it knew of, which is older than the handed one; then it wants
     // the hold, and the take-over arrives.
     let mut c = HoldCandidate::new(30, 1, config(), 0);
-    c.set_contending(false);
+    c.set_wish(Wish::Nothing);
     c.handle_peer(
         20,
         PeerMessage::Back {
@@ -1053,10 +1054,11 @@ fn a_candidate_releasing_an_older_epoch_takes_a_newer_handover() {
             version: 0,
             incarnation: 1,
             token: old,
+            claims: true,
         },
     );
     assert!(c.is_releasing());
-    c.set_contending(true);
+    c.set_wish(Wish::Hold);
     c.handle_peer(
         10,
         PeerMessage::TakeOver {
@@ -1113,6 +1115,44 @@ fn a_successor_away_from_its_handover_clears_it_on_back() {
         },
     );
     assert_eq!(c30.holding(), None);
+}
+
+#[test]
+fn a_holder_gives_way_only_to_a_claim() {
+    let back = |claims| PeerMessage::Back {
+        rank: 0,
+        version: 0,
+        incarnation: 1,
+        token: token(1),
+        claims,
+    };
+    let mut w = World::new(&[(20, 1)]);
+    w.rounds(5);
+    let (_, held) = w.holders()[0];
+    let holder = w.cands.get_mut(&20).unwrap();
+    assert_eq!(holder.handle_peer(10, back(false)), vec![]);
+    assert_eq!(holder.holding(), Some(held));
+    holder.handle_peer(10, back(true));
+    assert!(holder.is_handing_over());
+}
+
+#[test]
+fn a_refused_attempt_claims_only_what_its_program_waits_for() {
+    for wish in [Wish::Nothing, Wish::Attempt, Wish::Hold] {
+        let mut w = World::new(&[(20, 1)]);
+        w.rounds(5);
+        // 10 ranks first, and asks while 20 holds.
+        let mut c = HoldCandidate::new(10, 1, config(), 0);
+        let asked = c.ask_now();
+        c.set_wish(wish);
+        w.cands.insert(10, c);
+        w.run(10, asked);
+        let expected = match wish {
+            Wish::Hold => 10,
+            _ => 20,
+        };
+        assert_eq!(w.holders()[0].0, expected, "{wish:?}");
+    }
 }
 
 #[test]
@@ -1544,6 +1584,7 @@ fn a_handover_says_whether_it_answers_a_back() {
                     version: 0,
                     incarnation: 1,
                     token: token(1),
+                    claims: true,
                 },
             ),
             false => c10.hand_over(lifetime(20)),
@@ -1559,7 +1600,7 @@ fn a_handover_says_whether_it_answers_a_back() {
         assert_eq!(back, Some(asked));
 
         let mut c20 = HoldCandidate::new(20, 1, config(), 0);
-        c20.set_contending(false);
+        c20.set_wish(Wish::Nothing);
         let word = PeerMessage::TakeOver {
             token: token(2),
             certificate: None,
@@ -2116,7 +2157,7 @@ fn a_former_holder_never_releases_its_successors_epoch() {
     // A contender tells the former holder, which no longer wants the hold,
     // that it is back, naming the successor's epoch: the former holder
     // releases its own epoch, not the successor's.
-    w.cands.get_mut(&10).unwrap().set_contending(false);
+    w.cands.get_mut(&10).unwrap().set_wish(Wish::Nothing);
     let out = w.cands.get_mut(&10).unwrap().handle_peer(
         20,
         PeerMessage::Back {
@@ -2124,6 +2165,7 @@ fn a_former_holder_never_releases_its_successors_epoch() {
             version: 0,
             incarnation: 1,
             token: next,
+            claims: true,
         },
     );
     assert!(out.iter().all(|o| !matches!(
@@ -2323,6 +2365,13 @@ mod composite {
             }
         }
 
+        fn wish(&self, id: WorkerId) -> CandidateInput {
+            CandidateInput::SetWish(match self.wants.contains(&id) {
+                true => Wish::Hold,
+                false => Wish::Nothing,
+            })
+        }
+
         fn want(&mut self, id: WorkerId, on: bool) {
             if on {
                 self.wants.insert(id);
@@ -2337,22 +2386,6 @@ mod composite {
             for o in o {
                 match o {
                     Output::Request(v, req) => self.wire.push(Wire::Request(id, v, req)),
-                    Output::Peer(_, PeerMessage::Back { .. }) if !self.wants.contains(&id) => {
-                        let mut kept = Vec::new();
-                        self.cands
-                            .get_mut(&id)
-                            .unwrap()
-                            .step(CandidateInput::ReleaseKept, &mut kept);
-                        for k in kept {
-                            match k {
-                                Output::Request(v, req) => {
-                                    self.wire.push(Wire::Request(id, v, req))
-                                }
-                                Output::Peer(to, msg) => self.wire.push(Wire::Peer(id, to, msg)),
-                                Output::Event(e) => out.push(e),
-                            }
-                        }
-                    }
                     Output::Peer(to, msg) => self.wire.push(Wire::Peer(id, to, msg)),
                     Output::Event(e) => out.push(e),
                 }
@@ -2378,13 +2411,13 @@ mod composite {
                         incarnation: 1,
                     };
                     self.want(pick(i), false);
-                    self.candidate(pick(i), CandidateInput::SetContending(false), out);
+                    self.candidate(pick(i), self.wish(pick(i)), out);
                     self.candidate(pick(i), CandidateInput::HandOver(to), out);
                 }
                 Step::HandOver(..) => {}
                 Step::Contend(i, on) => {
                     self.want(pick(i), on);
-                    self.candidate(pick(i), CandidateInput::SetContending(on), out)
+                    self.candidate(pick(i), self.wish(pick(i)), out)
                 }
                 Step::Lose(i) if !self.wire.is_empty() => {
                     let n = self.wire.len();
@@ -2413,8 +2446,7 @@ mod composite {
                             if let PeerMessage::TakeOver { .. } = msg {
                                 self.want(to, true);
                             }
-                            let on = self.wants.contains(&to);
-                            self.candidate(to, CandidateInput::SetContending(on), out);
+                            self.candidate(to, self.wish(to), out);
                             self.candidate(to, CandidateInput::Peer(from, msg), out)
                         }
                     }

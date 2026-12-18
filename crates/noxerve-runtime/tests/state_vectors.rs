@@ -519,6 +519,20 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     version: 2,
                     incarnation: 4,
                     token: grant(5),
+                    claims: false,
+                },
+            }),
+        ),
+        (
+            "hold peer back that claims the hold",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                message: HoldPeer::Back {
+                    rank: 1,
+                    version: 2,
+                    incarnation: 4,
+                    token: grant(5),
+                    claims: true,
                 },
             }),
         ),

@@ -58,7 +58,7 @@ pub use relay::{
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// The request name that lists a worker's functions.
 pub const FUNCTIONS: &str = "functions";
@@ -1172,6 +1172,11 @@ pub enum HoldPeer {
         /// The newest epoch that a voter which named the receiver as
         /// holder keeps for it.
         token: HoldToken,
+        /// The sender's program waits for the hold: a holder that ranks
+        /// later gives way. Left out when false: the program made one
+        /// attempt, and a holder keeps the hold.
+        #[serde(default, skip_serializing_if = "is_false")]
+        claims: bool,
     },
     /// "The hold is yours under `token`, by this certificate"; without one,
     /// "ask now".
@@ -1338,7 +1343,8 @@ pub enum LocalHoldOp {
     /// hold for this client, or the client sends `release`, or its
     /// connection closes.
     Acquire,
-    /// "Try once to have the hold for me": one attempt.
+    /// "Try once to have the hold for me": one attempt, to which no holder
+    /// gives way.
     Try,
     /// "Do I still hold it?"
     Held,
@@ -2099,6 +2105,7 @@ mod tests {
                     version: 0,
                     incarnation: 4,
                     token: HoldToken::default(),
+                    claims: true,
                 },
             },
         }));

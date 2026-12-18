@@ -622,8 +622,8 @@ while let Some(epoch) = hold.held() {
 
 | The program calls | Does |
 |---|---|
-| `acquire()` | contends until this worker has the hold and returns its epoch; the worker stays a contender, and asks again if it loses the hold, until it releases or hands it over |
-| `try_acquire()` | makes one attempt at once: the epoch, or the voters' most telling refusal |
+| `acquire()` | contends until this worker has the hold and returns its epoch; a holder that ranks after this worker gives way to it. The worker stays a contender, and asks again if it loses the hold, until it releases or hands it over |
+| `try_acquire()` | gets the hold if it is free, or fails: one attempt at once, which returns the epoch, or the voters' most telling refusal. No holder gives way to it: to take the hold over from a worker that ranks later, use `acquire()` |
 | `held()` | the epoch while this worker has the hold, as far as it knows |
 | `confirm()` | asks a majority of the voters now whether the epoch is still theirs; the epoch once they answer yes |
 | `observe(epoch)` | takes in an epoch learned elsewhere, such as the newest one a sink names when it refuses an effect; a newer one makes this worker stop |

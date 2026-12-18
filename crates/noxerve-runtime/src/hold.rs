@@ -163,7 +163,7 @@ pub use noxerve_replication::hold::{
 use noxerve_replication::hold::{
     HoldCandidate, HoldConfig, HoldEvent as MachineEvent, HoldReply, HoldRequest, Holder, Instance,
     Output, PeerMessage, RoundId, Scheme, Signature, SignedReply, SignedVote, Signer, StopReason,
-    Verdict, VoteSeal, VoterKey, succession, worker_of_key,
+    Verdict, VoteSeal, VoterKey, Wish, succession, worker_of_key,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
@@ -433,18 +433,18 @@ impl Hold {
 
     /// Contends for the hold until this worker holds it, and returns its
     /// token. The worker stays a contender until it releases or hands over
-    /// the hold: if it loses the hold, it asks again. To give up waiting,
-    /// drop the future: the worker stops contending unless something else
-    /// keeps it a contender.
+    /// the hold: if it loses the hold, it asks again. A holder that ranks
+    /// after this worker gives way to it. To give up waiting, drop the
+    /// future: the worker stops contending unless something else keeps it a
+    /// contender, and lets go of a hold that it gets all the same.
     pub async fn acquire(&self) -> Result<Token, HoldError> {
         {
             let mut st = self.rt.lock();
             if st.stopped || self.mesh.leaving.begun() {
                 return Err(HoldError::Stopped);
             }
-            st.contend = true;
-            st.withdrawn = false;
             if let Some(t) = HoldRt::holding(&st) {
+                st.wants = true;
                 return Ok(t);
             }
             st.acquiring += 1;
@@ -457,10 +457,17 @@ impl Hold {
         self.wait_until(|_| None).await
     }
 
-    /// Makes one attempt at once, and returns the token if it succeeds; why
-    /// the voters refused; or [`HoldError::NoMajority`] if no majority
-    /// answered within the attempt's rounds. The worker contends only for
-    /// this attempt, unless it is already a contender.
+    /// Gets the hold if it is free, or fails: makes one attempt at once,
+    /// and returns the token if it succeeds; why the voters refused; or
+    /// [`HoldError::NoMajority`] if no majority answered within the
+    /// attempt's rounds. The worker contends only for this attempt, unless
+    /// it is already a contender, and no holder gives way to it: to take the
+    /// hold over from a worker that ranks later, use
+    /// [`acquire`](Self::acquire).
+    ///
+    /// A refused attempt tells the workers that the voters named. One that
+    /// does not hold releases what the voters still keep for it, so a later
+    /// attempt can succeed.
     pub async fn try_acquire(&self) -> Result<Token, HoldError> {
         let failures = {
             let mut st = self.rt.lock();
@@ -468,11 +475,9 @@ impl Hold {
                 return Err(HoldError::Stopped);
             }
             if let Some(t) = HoldRt::holding(&st) {
+                st.wants = true;
                 return Ok(t);
             }
-            st.keep |= st.contend;
-            st.contend = true;
-            st.withdrawn = false;
             st.trying += 1;
             st.kick = true;
             self.rt.refresh(&self.mesh, &mut st);
@@ -503,11 +508,12 @@ impl Hold {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let st = self.rt.lock();
+                let mut st = self.rt.lock();
                 if st.stopped {
                     return Err(HoldError::Stopped);
                 }
                 if let Some(t) = HoldRt::holding(&st) {
+                    st.wants = true;
                     return Ok(t);
                 }
                 if let Some(e) = fail(&st) {
@@ -538,7 +544,7 @@ impl Hold {
             let Some(token) = HoldRt::holding(&st) else {
                 return Err(HoldError::NotHeld);
             };
-            let out = st.candidate.as_mut().map(HoldCandidate::confirm);
+            let out = st.candidate_mut().map(HoldCandidate::confirm);
             let confirmed = st.confirmed;
             self.rt.run(&self.mesh, &mut st, out.unwrap_or_default());
             (token, confirmed)
@@ -581,7 +587,7 @@ impl Hold {
     /// ([`LostReason::Superseded`]).
     pub fn observe(&self, token: Token) {
         let mut st = self.rt.lock();
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             let out = c.observe(token);
             self.rt.run(&self.mesh, &mut st, out);
         }
@@ -674,18 +680,17 @@ impl Hold {
         }
         let (let_go, handed, not_handed) = {
             let mut st = self.rt.lock();
-            st.contend = false;
-            st.withdrawn = true;
+            st.wants = false;
             if HoldRt::holding(&st).is_none() {
                 // An attempt still under way is given up, so that it
                 // cannot win a hold this worker no longer wants.
-                if let Some(c) = st.candidate.as_mut() {
+                if let Some(c) = st.candidate_mut() {
                     let out = c.abandon();
                     self.rt.run(&self.mesh, &mut st, out);
                 }
                 return Err(HoldError::NotHeld);
             }
-            let c = st.candidate.as_mut().expect("a holder has a candidate");
+            let c = st.candidate_mut().expect("a holder has a candidate");
             let out = match to {
                 Some(to) => c.hand_over(to),
                 None => c.release(),
@@ -802,14 +807,16 @@ struct RtState {
     candidate: Option<HoldCandidate>,
     /// The voter set the candidate was built with.
     cand_voters: Vec<WorkerId>,
-    contend: bool,
-    /// The program asked for the hold and gave up, or let it go, and has
-    /// not asked since: a handover that answers a `back` sent before that
-    /// is not wanted any more.
-    withdrawn: bool,
+    /// The worker wants the hold until its program lets go of it: the
+    /// program got the token, another worker handed it the hold, or the
+    /// runtime library assigns the hold.
+    wants: bool,
+    /// The program's `acquire` calls that wait.
     acquiring: usize,
+    /// The program's `try_acquire` calls that wait.
     trying: usize,
-    keep: bool,
+    /// The worker leaves: it wants no hold any more.
+    leaving: bool,
     /// The worker lends the hold to a client now: it keeps it until the
     /// lending ends, and hands it to no better-ranked candidate meanwhile.
     lent: bool,
@@ -846,14 +853,36 @@ struct RtState {
 }
 
 impl RtState {
-    fn busy(&self) -> usize {
-        self.acquiring + self.trying
+    /// How much this worker wants the hold now. It contends while it wants
+    /// anything, and holds only while it does.
+    fn wish(&self) -> Wish {
+        if self.leaving {
+            Wish::Nothing
+        } else if self.wants || self.acquiring > 0 {
+            Wish::Hold
+        } else if self.trying > 0 {
+            Wish::Attempt
+        } else {
+            Wish::Nothing
+        }
+    }
+
+    fn contends(&self) -> bool {
+        self.wish() > Wish::Nothing
+    }
+
+    /// The candidate, told how much this worker wants the hold now. Every
+    /// step of it goes through here.
+    fn candidate_mut(&mut self) -> Option<&mut HoldCandidate> {
+        let wish = self.wish();
+        let candidate = self.candidate.as_mut()?;
+        candidate.set_wish(wish);
+        Some(candidate)
     }
 }
 
-/// Counts a waiting `acquire` or `try_acquire`. When the last one ends
-/// without the hold, the worker stops contending, unless it was a
-/// contender before.
+/// Counts a waiting `acquire` or `try_acquire`. Once none waits, and the
+/// program did not get the token, the worker stops contending.
 struct Busy<'a> {
     rt: &'a HoldRt,
     trying: bool,
@@ -867,19 +896,13 @@ impl Drop for Busy<'_> {
         } else {
             st.acquiring -= 1;
         }
-        if HoldRt::holding(&st).is_none()
-            && st.busy() == 0
-            && !st.keep
-            && self.rt.options.assign == Assign::Contend
-        {
-            st.contend = false;
-            st.withdrawn = !self.trying;
-            // Between rounds, it releases an epoch it kept for a handover.
-            self.rt.wake.notify_one();
-        }
         if st.trying == 0 {
-            st.keep = false;
             st.kick = false;
+        }
+        if !st.contends() {
+            // Between rounds, it releases a hold it got meanwhile, or an
+            // epoch it kept for a handover.
+            self.rt.wake.notify_one();
         }
     }
 }
@@ -934,7 +957,7 @@ impl HoldRt {
             Some(dir) => load_evidence(dir)?,
             None => BTreeSet::new(),
         };
-        let contend = options.assign == Assign::Runtime;
+        let wants = options.assign == Assign::Runtime;
         let (events, _) = broadcast::channel(256);
         let desk = Desk::new(me, store, stored);
         // No link tells the voter of its own worker's start: a grant it
@@ -954,11 +977,10 @@ impl HoldRt {
                 voters: pinned.clone(),
                 candidate: None,
                 cand_voters: Vec::new(),
-                contend,
-                withdrawn: false,
+                wants,
                 acquiring: 0,
                 trying: 0,
-                keep: false,
+                leaving: false,
                 lent: false,
                 kick: false,
                 stopped: false,
@@ -1078,7 +1100,7 @@ impl HoldRt {
             }
             MemberEvent::Refuted { .. } => {
                 let mut st = self.lock();
-                if let Some(c) = st.candidate.as_mut() {
+                if let Some(c) = st.candidate_mut() {
                     let out = c.suspected();
                     self.run(mesh, &mut st, out);
                 }
@@ -1130,13 +1152,12 @@ impl HoldRt {
             if Self::holding(&st).is_none() {
                 return;
             }
-            st.contend = false;
-            st.withdrawn = true;
+            st.leaving = true;
             let successor = match self.options.assign {
                 Assign::Runtime => self.successor(mesh, &st),
                 Assign::Contend => None,
             };
-            let c = st.candidate.as_mut().expect("a holder has a candidate");
+            let c = st.candidate_mut().expect("a holder has a candidate");
             let out = match successor {
                 Some(s) => c.hand_over(s),
                 None => c.release(),
@@ -1182,8 +1203,8 @@ impl HoldRt {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
             self.gone(mesh, &mut st);
-            let active = st.contend || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
-            match st.candidate.as_mut() {
+            let active = st.contends() || st.candidate.as_ref().is_some_and(|c| !c.is_idle());
+            match st.candidate_mut() {
                 Some(c) if active => {
                     let out = c.tick();
                     self.run(mesh, &mut st, out);
@@ -1211,10 +1232,14 @@ impl HoldRt {
         }
         self.refresh(mesh, &mut st);
         self.kick(mesh, &mut st);
-        if !st.contend
-            && let Some(c) = st.candidate.as_mut()
+        if !st.contends()
+            && let Some(c) = st.candidate_mut()
         {
-            let out = c.release_kept();
+            let out = if c.holding().is_some() {
+                c.release()
+            } else {
+                c.release_kept()
+            };
             self.run(mesh, &mut st, out);
         }
         self.after(&mut st);
@@ -1244,7 +1269,7 @@ impl HoldRt {
         if gone.is_empty() {
             return;
         }
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             let out = c.voters_gone(&gone);
             self.run(mesh, st, out);
         }
@@ -1256,7 +1281,7 @@ impl HoldRt {
         if !st.kick {
             return;
         }
-        let out = match st.candidate.as_mut() {
+        let out = match st.candidate_mut() {
             // Ask now, as a successor does, rather than after the rank's
             // wait.
             Some(c) if c.is_idle() => c.ask_now(),
@@ -1276,7 +1301,7 @@ impl HoldRt {
             st.looked = Some(changes);
         }
         let ranked = self.ranked(mesh);
-        if st.voters.is_none() && st.contend && self.settled(mesh) {
+        if st.voters.is_none() && st.contends() && self.settled(mesh) {
             let n = ranked.order.len();
             let k = match self.options.voters {
                 Some(k) => k,
@@ -1312,7 +1337,7 @@ impl HoldRt {
             }
             st.cand_voters = voters;
             st.candidate = Some(candidate);
-        } else if let Some(c) = st.candidate.as_mut() {
+        } else if let Some(c) = st.candidate_mut() {
             c.set_rank(rank);
         }
     }
@@ -1370,14 +1395,6 @@ impl HoldRt {
                         );
                     }
                 }
-                // A worker that no longer contends does not claim the
-                // hold from a holder that ranks later, though an attempt
-                // of its own may still be under way.
-                Output::Peer(_, PeerMessage::Back { .. }) if !st.contend => {
-                    if let Some(c) = st.candidate.as_mut() {
-                        queue.extend(c.release_kept());
-                    }
-                }
                 Output::Peer(to, message) => {
                     // A holder that ranks before this worker does not hand
                     // it the hold: the epoch its attempt asked for is
@@ -1387,13 +1404,13 @@ impl HoldRt {
                         let ranked = self.ranked(mesh);
                         let place = |w| ranked.rank(w);
                         if place(to).is_some_and(|h| place(self.me).is_none_or(|me| h < me))
-                            && let Some(c) = st.candidate.as_mut()
+                            && let Some(c) = st.candidate_mut()
                         {
                             queue.extend(c.release_kept());
                         }
                     }
                     if to == self.me {
-                        if let Some(c) = st.candidate.as_mut() {
+                        if let Some(c) = st.candidate_mut() {
                             queue.extend(c.handle_peer(self.me, message));
                         }
                     } else {
@@ -1409,11 +1426,11 @@ impl HoldRt {
                     }
                 }
                 Output::Event(event) => {
-                    let unwanted = matches!(event, MachineEvent::Acquired { .. }) && !st.contend;
+                    let unwanted = matches!(event, MachineEvent::Acquired { .. }) && !st.contends();
                     self.event(mesh, st, event);
                     // An attempt that began while the worker contended won
                     // after it stopped: it lets the hold go at once.
-                    if unwanted && let Some(c) = st.candidate.as_mut() {
+                    if unwanted && let Some(c) = st.candidate_mut() {
                         queue.extend(c.release());
                     }
                 }
@@ -1445,7 +1462,7 @@ impl HoldRt {
     }
 
     fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: SignedReply) {
-        match st.candidate.as_mut() {
+        match st.candidate_mut() {
             Some(c) => {
                 let out = c.handle(from, reply);
                 self.run(mesh, st, out);
@@ -1465,7 +1482,7 @@ impl HoldRt {
             return;
         }
         st.probe_in = PROBE_ROUNDS;
-        let out = st.candidate.as_mut().map(HoldCandidate::probe);
+        let out = st.candidate_mut().map(HoldCandidate::probe);
         self.run(mesh, st, out.unwrap_or_default());
     }
 
@@ -1481,7 +1498,7 @@ impl HoldRt {
             return;
         }
         self.remember(mesh, st, certificate.clone());
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             let out = c.observe_certified(&certificate);
             self.run(mesh, st, out);
         }
@@ -1520,7 +1537,7 @@ impl HoldRt {
             return;
         }
         let liar = worker_of_key(&key);
-        if let Some(c) = st.candidate.as_mut() {
+        if let Some(c) = st.candidate_mut() {
             c.evict(key);
         }
         let wire = proof_to_wire(&proof);
@@ -1759,13 +1776,12 @@ impl HoldRt {
                 {
                     // The hold was handed to this worker: it takes it. One
                     // that has had the hold since is told of an earlier
-                    // handover, and does not ask for it again. One whose
-                    // program gave up after it claimed the hold with a
-                    // `back` lets it go.
+                    // handover, and does not ask for it again. One that
+                    // claimed it with a `back` takes it if its program
+                    // still wants it, and else lets it go.
                     let late = (st.candidate.as_ref()).is_some_and(|c| c.has_held(*token));
-                    if !late && !(*back && st.withdrawn) {
-                        st.contend = true;
-                        st.withdrawn = false;
+                    if !late && !*back {
+                        st.wants = true;
                     }
                     self.refresh(mesh, &mut st);
                     if let Some(c) = certificate
@@ -1782,6 +1798,7 @@ impl HoldRt {
                         version,
                         incarnation,
                         token,
+                        claims,
                         ..
                     } => {
                         self.refresh(mesh, &mut st);
@@ -1793,6 +1810,7 @@ impl HoldRt {
                             version,
                             incarnation,
                             token,
+                            claims,
                         }
                     }
                     other => other,
@@ -1802,11 +1820,9 @@ impl HoldRt {
                 let lent_away = st.lent
                     && matches!(message, PeerMessage::Back { .. })
                     && Self::holding(&st).is_some();
-                let contend = st.contend;
-                if let Some(c) = st.candidate.as_mut()
+                if let Some(c) = st.candidate_mut()
                     && !lent_away
                 {
-                    c.set_contending(contend);
                     let out = c.handle_peer(from, message);
                     self.run(mesh, &mut st, out);
                 }
@@ -1883,7 +1899,7 @@ impl HoldRt {
             st.candidate = None;
             st.attempting = false;
             self.refresh(mesh, st);
-            if let Some(c) = st.candidate.as_mut() {
+            if let Some(c) = st.candidate_mut() {
                 c.continue_from(&earlier);
             }
         }
@@ -2259,11 +2275,13 @@ pub(crate) fn peer_to_wire(m: PeerMessage) -> HoldPeer {
             version,
             incarnation,
             token,
+            claims,
         } => HoldPeer::Back {
             rank,
             version,
             incarnation,
             token: token_to_wire(token),
+            claims,
         },
         PeerMessage::TakeOver {
             token,
@@ -2288,11 +2306,13 @@ fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
             version,
             incarnation,
             token,
+            claims,
         } => PeerMessage::Back {
             rank,
             version,
             incarnation,
             token: token_from_wire(token),
+            claims,
         },
         HoldPeer::TakeOver {
             token,

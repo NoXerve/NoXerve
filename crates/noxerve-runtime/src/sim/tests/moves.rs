@@ -1,9 +1,11 @@
 //! When a hold moves from worker to worker, and when it must not.
 
-use noxerve_replication::hold::{PeerMessage, next_token, succession};
+use noxerve_replication::hold::{HoldRequest, PeerMessage, RoundId, next_token, succession};
 
 use super::*;
-use crate::hold::{Hold, HoldEvent, LostReason, Token, peer_to_wire};
+use crate::hold::{
+    Hold, HoldError, HoldEvent, LostReason, Refusal, Token, peer_to_wire, request_to_wire,
+};
 use crate::wire::{HoldFrame, HoldMessage};
 
 /// Once every contender has what it asked for, only the program moves the
@@ -101,94 +103,227 @@ impl Group {
     }
 }
 
+/// The workers of a group, in the order they rank for the hold `lead`.
+struct Ranked {
+    seed: u64,
+    group: Group,
+    workers: Vec<Worker>,
+}
+
+impl Ranked {
+    /// Starts a group for each seed, and runs `test` with it.
+    fn each<F: Future<Output = ()> + Send + 'static>(test: impl Fn(Self) -> F) {
+        for seed in seeds().0 {
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            let (send, ready) = tokio::sync::oneshot::channel();
+            let start = async move {
+                for machine in 1..=MACHINES {
+                    group.start(machine).await;
+                }
+                group.whole().await;
+                let mut workers: Vec<Worker> =
+                    (1..=MACHINES).map(|m| group.worker(m).unwrap()).collect();
+                let order = succession(workers[0].mesh().salt(), &workers[0].view(), b"lead");
+                workers.sort_by_key(|w| order.iter().position(|&o| o == w.id()));
+                let _ = send.send(Self {
+                    seed,
+                    group,
+                    workers,
+                });
+            };
+            world.run(start);
+            let ranked = ready.blocking_recv().expect("the group started");
+            world.run(test(ranked));
+        }
+    }
+
+    fn lead(&self, rank: usize) -> Hold {
+        self.workers[rank].hold("lead").unwrap()
+    }
+
+    /// The worker of `rank` contends until the test ends.
+    async fn contend(&self, rank: usize) {
+        let hold = self.lead(rank);
+        self.group.world.spawn(async move {
+            let _ = hold.acquire().await;
+        });
+        self.has_it(rank).await;
+    }
+
+    async fn has_it(&self, rank: usize) {
+        let ready = || self.lead(rank).held().is_some();
+        self.group
+            .until(&format!("rank {rank} has the hold"), ready)
+            .await;
+    }
+
+    async fn sleep(&self, wait: Duration) {
+        self.group.world.sleep(wait).await;
+    }
+
+    /// Sends `message` in the name of the worker of rank `from`.
+    fn send(&self, from: usize, to: usize, message: HoldMessage) {
+        let frame = HoldFrame {
+            name: "lead".into(),
+            key: None,
+            message,
+        };
+        let to = self.workers[to].id();
+        self.workers[from].mesh().send_hold(to, frame);
+    }
+}
+
 /// A worker had the hold and handed it on. The word of an earlier holder
 /// that it may ask for the hold arrives only then: it is out of date, and
 /// the worker does not ask for the hold it just gave away.
 #[test]
 fn a_late_word_to_ask_for_the_hold_changes_nothing() {
-    for seed in seeds().0 {
-        let world = World::new(seed);
-        let group = Group::new(seed, &world);
-        world.run(async move {
-            for machine in 1..=MACHINES {
-                group.start(machine).await;
-            }
-            group.whole().await;
-            let workers: Vec<Worker> = (1..=MACHINES).map(|m| group.worker(m).unwrap()).collect();
-            let order = succession(workers[0].mesh().salt(), &workers[0].view(), b"lead");
-            let at = |rank: usize| workers.iter().position(|w| w.id() == order[rank]).unwrap();
-            let (first, second) = (&workers[at(0)], &workers[at(1)]);
-            let lead = |w: &Worker| w.hold("lead").unwrap();
+    Ranked::each(async |r| {
+        let (first, second) = (r.workers[0].id(), r.workers[1].id());
+        let before = r.lead(1).acquire().await.unwrap();
+        assert_eq!(r.lead(1).handover(first).await, Ok(()));
+        r.has_it(0).await;
+        assert_eq!(r.lead(0).handover(second).await, Ok(()));
+        r.has_it(1).await;
+        let token = r.lead(1).held();
 
-            let before = lead(second).acquire().await.unwrap();
-            assert_eq!(lead(second).handover(first.id()).await, Ok(()));
-            group
-                .until("the first has it", || lead(first).held().is_some())
-                .await;
-            assert_eq!(lead(first).handover(second.id()).await, Ok(()));
-            group
-                .until("the second has it", || lead(second).held().is_some())
-                .await;
-            let token = lead(second).held();
-
-            let late = PeerMessage::TakeOver {
-                token: next_token(before),
-                certificate: None,
-                version: 0,
-                back: false,
-            };
-            let frame = HoldFrame {
-                name: "lead".into(),
-                key: None,
-                message: HoldMessage::Peer {
-                    voters: Vec::new(),
-                    message: peer_to_wire(late),
-                },
-            };
-            second.mesh().send_hold(first.id(), frame);
-            group.world.sleep(Duration::from_secs(10)).await;
-            assert_eq!(lead(second).held(), token, "seed {seed}");
-        });
-    }
+        let late = PeerMessage::TakeOver {
+            token: next_token(before),
+            certificate: None,
+            version: 0,
+            back: false,
+        };
+        let message = HoldMessage::Peer {
+            voters: Vec::new(),
+            message: peer_to_wire(late),
+        };
+        r.send(1, 0, message);
+        r.sleep(Duration::from_secs(10)).await;
+        assert_eq!(r.lead(1).held(), token, "seed {}", r.seed);
+    });
 }
 
 /// A worker that ranks first asks for the hold, and its program gives up
 /// while the request travels. The hold ends with the one that wants it.
 #[test]
 fn a_worker_whose_program_gave_up_does_not_keep_the_hold() {
-    for seed in seeds().0 {
-        let world = World::new(seed);
-        let group = Group::new(seed, &world);
-        world.run(async move {
-            for machine in 1..=MACHINES {
-                group.start(machine).await;
+    Ranked::each(async |r| {
+        r.contend(1).await;
+        let (first, world) = (r.lead(0), &r.group.world);
+        world.slow_disks(millis(300));
+        for _ in 0..4 {
+            let after = world.draw(1_000);
+            tokio::select! {
+                biased;
+                _ = first.acquire() => { let _ = first.release().await; }
+                _ = world.sleep(millis(after)) => {}
             }
-            group.whole().await;
-            let workers: Vec<Worker> = (1..=MACHINES).map(|m| group.worker(m).unwrap()).collect();
-            let order = succession(workers[0].mesh().salt(), &workers[0].view(), b"lead");
-            let at = |rank: usize| workers.iter().position(|w| w.id() == order[rank]).unwrap();
-            let lead = |rank: usize| workers[at(rank)].hold("lead").unwrap();
-            let (first, second) = (lead(0), lead(1));
-            let wants = second.clone();
-            group.world.spawn(async move {
-                let _ = wants.acquire().await;
-                std::future::pending::<()>().await;
-            });
-            group
-                .until("the second has it", || second.held().is_some())
-                .await;
-            group.world.slow_disks(millis(300));
-            for _ in 0..4 {
-                let after = group.world.draw(1_000);
-                tokio::select! {
-                    biased;
-                    _ = first.acquire() => { let _ = first.release().await; }
-                    _ = group.world.sleep(millis(after)) => {}
-                }
-                group.world.sleep(Duration::from_secs(8)).await;
-                let now = (first.held(), second.held().is_some());
-                assert_eq!(now, (None, true), "seed {seed}, given up after {after} ms");
+            r.sleep(Duration::from_secs(8)).await;
+            let now = (first.held(), r.lead(1).held().is_some());
+            let seed = r.seed;
+            assert_eq!(now, (None, true), "seed {seed}, given up after {after} ms");
+        }
+    });
+}
+
+/// A program stops waiting for the hold just as its worker gets it, so the
+/// program never sees the token: the worker lets the hold go.
+#[test]
+fn a_hold_that_comes_as_the_program_gives_up_is_let_go() {
+    Ranked::each(async |r| {
+        let first = r.lead(0);
+        let mut news = first.watch();
+        {
+            let asking = first.acquire();
+            tokio::pin!(asking);
+            // Polled once, and not again when the grant comes.
+            tokio::select! {
+                biased;
+                got = asking.as_mut() => panic!("had at once: {got:?}"),
+                () = std::future::ready(()) => {}
             }
-        });
-    }
+            r.has_it(0).await;
+        }
+        r.group
+            .until("the first let it go", || first.held().is_none())
+            .await;
+        assert!(matches!(news.recv().await, Ok(HoldEvent::Held(_))));
+        r.contend(1).await;
+    });
+}
+
+/// A worker that ranks first tries for a hold that another one has: it is
+/// refused, however often, and the holder keeps the hold.
+#[test]
+fn a_hold_that_is_only_tried_for_does_not_move() {
+    Ranked::each(async |r| {
+        r.contend(1).await;
+        let token = r.lead(1).held();
+        for n in 0..100 {
+            let tried = r.lead(0).try_acquire().await;
+            assert!(tried.is_err(), "seed {}, try {n}: {tried:?}", r.seed);
+            r.sleep(millis(r.group.world.draw(150))).await;
+        }
+        // Two attempts at once are two attempts, and no more.
+        let (one, other) = (r.lead(0), r.lead(0));
+        let both = tokio::join!(one.try_acquire(), other.try_acquire());
+        assert!(both.0.is_err() && both.1.is_err(), "{both:?}");
+        r.sleep(Duration::from_secs(5)).await;
+        assert_eq!(r.lead(1).held(), token, "seed {}", r.seed);
+        // Once it is free, a try gets it, and nobody asked before.
+        assert_eq!(r.lead(1).release().await, Ok(()));
+        r.sleep(Duration::from_secs(5)).await;
+        assert_eq!(r.lead(0).held(), None, "seed {}", r.seed);
+        let tried = r.lead(0).try_acquire().await;
+        assert!(tried.is_ok(), "seed {}: {tried:?}", r.seed);
+    });
+}
+
+/// While the same program also waits in `acquire`, it wants the hold, and
+/// the holder that ranks later gives way.
+#[test]
+fn a_program_that_waits_and_tries_gets_the_hold() {
+    Ranked::each(async |r| {
+        r.contend(1).await;
+        let (waits, tries) = (r.lead(0), r.lead(0));
+        let (got, _) = tokio::join!(waits.acquire(), tries.try_acquire());
+        assert_eq!(got.ok(), r.lead(0).held(), "seed {}", r.seed);
+        assert_eq!(r.lead(1).held(), None, "seed {}", r.seed);
+    });
+}
+
+/// Two voters keep an epoch for a worker that does not know of it. Who
+/// tries for the hold is refused, and tells that worker, which releases
+/// the epoch: a later try gets the hold.
+#[test]
+fn a_try_clears_an_epoch_kept_for_a_worker_that_does_not_hold() {
+    Ranked::each(async |r| {
+        let before = r.lead(0).try_acquire().await.unwrap();
+        assert_eq!(r.lead(0).release().await, Ok(()));
+        let grant = HoldRequest::Grant {
+            round: RoundId {
+                incarnation: r.workers[2].mesh().incarnation,
+                seq: 1 << 40,
+            },
+            token: next_token(next_token(before)),
+            version: 0,
+        };
+        for voter in [0, 1] {
+            let message = HoldMessage::Request {
+                voters: r.lead(0).voters().unwrap(),
+                request: request_to_wire(grant.clone()),
+            };
+            r.send(2, voter, message);
+        }
+        r.sleep(Duration::from_secs(1)).await;
+        let refused = r.lead(0).try_acquire().await;
+        let held = Err(HoldError::Refused(Refusal::Held {
+            holder: r.workers[2].id(),
+        }));
+        assert_eq!(refused, held, "seed {}", r.seed);
+        r.sleep(Duration::from_secs(1)).await;
+        let tried = r.lead(0).try_acquire().await;
+        assert!(tried.is_ok(), "seed {}: {tried:?}", r.seed);
+    });
 }
