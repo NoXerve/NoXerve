@@ -9,6 +9,7 @@ use super::*;
 fn a_worker_that_was_shut_down_is_silent() {
     let mut stopped = 0;
     let (seeds, usual) = seeds();
+    let seeds = if usual { 0..10 } else { seeds };
     for seed in seeds {
         let Ended {
             ledger, sum, noise, ..

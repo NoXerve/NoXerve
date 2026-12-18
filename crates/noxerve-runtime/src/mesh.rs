@@ -61,7 +61,7 @@ use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Present
 use crate::driver::{DIAL_TICKS, Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
-use crate::incarnation::Starts;
+use crate::incarnation::KnownStarts;
 use crate::lend::Lending;
 use crate::machines::pacer::Every;
 use crate::machines::view::{self, ViewMachine};
@@ -160,7 +160,7 @@ pub(crate) struct MeshConfig {
     /// This start's incarnation (protocol.md, section 2.5).
     pub incarnation: Incarnation,
     /// The newest start known of every other worker.
-    pub starts: Arc<Starts>,
+    pub starts: Arc<KnownStarts>,
     /// The driver the worker acts through.
     pub driver: Arc<Driver>,
 }
@@ -170,7 +170,7 @@ pub(crate) struct Mesh {
     me: WorkerId,
     incarnation: Incarnation,
     /// The newest start known of every other worker.
-    starts: Arc<Starts>,
+    starts: Arc<KnownStarts>,
     key: Arc<PeerKey>,
     service: String,
     digest: String,

@@ -39,6 +39,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::driver::{BoxFuture, Driver, Executor, Link, Platform, Task};
 use crate::serve::ServeError;
+use crate::starts::Starts;
 use crate::storage::Storage;
 use crate::wire;
 
@@ -123,6 +124,8 @@ struct State {
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
     files: BTreeMap<u64, BTreeMap<PathBuf, Vec<u8>>>,
+    /// The workers that run on each machine, which is one process.
+    starts: BTreeMap<u64, Arc<Starts>>,
     /// The homes whose worker was shut down.
     silent: BTreeSet<u64>,
     /// What those did since.
@@ -184,6 +187,7 @@ impl World {
                 cuts: BTreeSet::new(),
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
+                starts: BTreeMap::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
                 rootless: Vec::new(),
@@ -530,6 +534,11 @@ impl Platform for Home {
 
     fn storage(&self) -> Arc<dyn Storage> {
         Arc::new(self.clone())
+    }
+
+    fn starts(&self) -> Arc<Starts> {
+        let mut s = self.world.lock();
+        s.starts.entry(self.machine).or_default().clone()
     }
 
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()> {

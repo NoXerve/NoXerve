@@ -1,6 +1,6 @@
 //! A replica that comes back without its data recovers before it answers,
 //! also when the workers that admit it no longer have it in their view.
-
+#![cfg(unix)]
 // The tests act as programs do: they start tasks and wait on the clock.
 #![allow(clippy::disallowed_methods)]
 

@@ -34,7 +34,7 @@ use crate::storage::StoragePath;
 /// The file under the data directory that holds the last incarnation taken.
 const FILE: &str = "incarnation";
 
-/// The file under the data directory that holds [`Starts`].
+/// The file under the data directory that holds [`KnownStarts`].
 const STARTS: &str = "starts";
 
 /// What follows the incarnation in its file while the directory may hold
@@ -228,7 +228,7 @@ struct Known {
 /// The newest incarnation known of every other worker. It only grows, and
 /// outlives a restart with a data directory.
 #[derive(Default)]
-pub(crate) struct Starts {
+pub(crate) struct KnownStarts {
     known: Mutex<BTreeMap<WorkerId, Known>>,
     /// Held while the file is written, so that an older map is never
     /// written over a newer one.
@@ -236,7 +236,7 @@ pub(crate) struct Starts {
     dir: Option<StoragePath>,
 }
 
-impl Starts {
+impl KnownStarts {
     /// What an earlier start of this worker knew, as `data_dir` has it.
     pub(crate) fn open(data_dir: Option<&StoragePath>) -> std::io::Result<Self> {
         let Some(dir) = data_dir else {
@@ -413,7 +413,7 @@ mod tests {
                     copy
                 }
                 false => {
-                    let starts = Starts::open(Some(&StoragePath::files(dir.path()))).unwrap();
+                    let starts = KnownStarts::open(Some(&StoragePath::files(dir.path()))).unwrap();
                     starts.passed(known).unwrap();
                     start(dir.path()).unwrap()
                 }
@@ -446,7 +446,7 @@ mod tests {
         }
         let invalid = ErrorKind::InvalidData;
         assert_eq!(start(dir.path()).err().unwrap().kind(), invalid);
-        let starts = Starts::open(Some(&StoragePath::files(dir.path())));
+        let starts = KnownStarts::open(Some(&StoragePath::files(dir.path())));
         assert_eq!(starts.err().unwrap().kind(), invalid);
     }
 
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn the_newest_start_of_a_worker_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || Starts::open(Some(&StoragePath::files(dir.path()))).unwrap();
+        let open = || KnownStarts::open(Some(&StoragePath::files(dir.path()))).unwrap();
         let starts = open();
         let (five, eight, nine) = (at(5, 7), at(8, 1), at(9, 2));
         assert_eq!(starts.hear(1, five), Ok(true));

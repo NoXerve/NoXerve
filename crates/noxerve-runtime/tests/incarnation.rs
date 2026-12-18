@@ -47,6 +47,30 @@ async fn a_worker_that_lost_its_directory_starts_later_than_before() {
     founder.shutdown().await;
 }
 
+/// Run by [`an_earlier_start_that_still_runs_ends`] in a process of its own,
+/// which it kills: the worker with the key and directory it is told.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run as a child process by the test of an earlier start"]
+async fn later_start() {
+    let [key, dir, at] = ["KEY", "DIR", "JOIN"].map(|v| std::env::var(format!("NOXERVE_TEST_{v}")));
+    let (Ok(key), Ok(dir), Ok(at)) = (key, dir, at) else {
+        return;
+    };
+    let builder = worker(Path::new(&key), Path::new(&dir)).join(at);
+    let _worker = builder.start().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+}
+
+/// A child process that is killed with the test, however that ends.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Two processes run one worker, each with a directory of its own. The
 /// earlier one ends, says so, and starts later than the other when it is
 /// started again.
@@ -57,16 +81,20 @@ async fn an_earlier_start_that_still_runs_ends() {
     let founder = founder.start().await.unwrap();
     let at = founder.addrs()[0].clone();
     let key = dirs[0].path().join("other");
-    let start = |dir: &Path| worker(&key, dir).join(at.clone()).start();
     let (one, two) = (dirs[1].path(), dirs[2].path());
-    let first = start(one).await.unwrap();
+    let start = || worker(&key, one).join(at.clone()).start();
+    let first = start().await.unwrap();
     first.view_complete().await;
     let earlier = incarnation(one);
     let mut events = first.events();
-    let second = start(two).await.unwrap();
-    second.view_complete().await;
-    let later = incarnation(two);
-    assert!(later > earlier);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["later_start", "--exact", "--ignored", "--nocapture"])
+        .env("NOXERVE_TEST_KEY", &key)
+        .env("NOXERVE_TEST_DIR", two)
+        .env("NOXERVE_TEST_JOIN", &at)
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    let _second = Child(child.unwrap());
 
     let ended = async {
         loop {
@@ -76,16 +104,18 @@ async fn an_earlier_start_that_still_runs_ends() {
         }
     };
     let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
-    assert_eq!(ended.expect("the first start ends"), later);
+    let later = ended.expect("the first start ends");
+    assert!(later > earlier);
+    assert_eq!(later, incarnation(two));
     first.shutdown().await;
 
     // What the first start stored is of a line that the second passed.
     assert!(one.join("registers").exists());
-    let first = start(one).await.unwrap();
+    let first = start().await.unwrap();
     assert!(incarnation(one) > later);
     let aside = one.join("passed").join(later.to_string());
     assert!(aside.join("registers").exists());
-    for w in [first, second, founder] {
+    for w in [first, founder] {
         w.shutdown().await;
     }
 }
