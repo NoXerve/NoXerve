@@ -10,7 +10,8 @@
 use std::time::Instant;
 
 use noxerve_check::Mutant;
-use noxerve_check::move_model::{Action, MoveModel, World};
+use noxerve_check::move_model::{Action, MoveModel, Msg, World};
+use noxerve_replication::hold::MoveRequest;
 use stateright::{Checker, Model, Path};
 
 const HORIZON: u64 = 9;
@@ -120,11 +121,20 @@ fn a_hold_moves_from_three_voters_to_one_set_of_more() {
             "the hold moved",
             "a voter frozen on the old set is installed on the new one",
             "a mover is outbid",
-            "a confirm is refused with Moving",
             "the holder confirms on the new set",
             "a new epoch on the new set",
         ],
     );
+}
+
+/// With two faults a move of three voters stands still between its freeze
+/// and its seal: the holder's confirm is refused with `Moving`.
+#[test]
+fn a_confirm_is_refused_while_a_set_of_three_moves() {
+    let mut m = MoveModel::of_three(&[1, 2, 3, 4], 5, 2);
+    m.movers.truncate(1);
+    m.candidates.truncate(1);
+    check(&m, &["a confirm is refused with Moving"]);
 }
 
 /// The voters that join the set come back without their state, told of the
@@ -180,21 +190,73 @@ fn a_move_to_voters_that_cannot_vote_is_found() {
     eprintln!("{}", trace(&m, path));
 }
 
-/// A planted bug: a voter that recovers does not see the move that the old
-/// set sealed, so it does not read the new set, where it voted. The epoch
-/// it granted there is granted again.
-#[test]
-fn a_recovery_that_misses_a_sealed_move_is_found() {
+/// The order in which a voter that recovers needs the seal that another
+/// voter holds: voter 1 alone made the set that moves. It sealed the move,
+/// missed its install and stopped, while voters 2 and 3 took it and granted
+/// a new epoch on the new set. Then voter 2 loses its state, voter 1 is
+/// back, and voter 3 and the holder are cut off. Returns whether two
+/// candidates acquired one epoch.
+fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
     let m = MoveModel {
-        mutant: Mutant::UnreadSeal,
+        mutant,
         losses: 1,
-        ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
+        movers: vec![(20, vec![1, 2, 3])],
+        ..MoveModel::new(&[1, 2, 3], 20, u8::MAX)
     };
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
-    let path = c
-        .discovery("each epoch has one holder")
-        .expect("an epoch held twice is found");
-    eprintln!("{}", trace(&m, path));
+    let mut w = m.init_states().remove(0);
+    let mut between = [
+        Action::Release(10),
+        Action::Start(20),
+        Action::Crash(1),
+        Action::Forget(2),
+        Action::Restart(1),
+    ]
+    .into_iter()
+    .peekable();
+    loop {
+        eprintln!("{}", m.describe(&w));
+        let mut actions = Vec::new();
+        m.actions(&w, &mut actions);
+        let back = between.peek().is_none();
+        let holder = w.epochs.values().last();
+        let missed = |a: &Action| {
+            let Action::Lose(e) = a else { return false };
+            let installs = matches!(e.msg, Msg::Move(MoveRequest::Install { .. }));
+            match back {
+                true => e.from == 3 || e.to == 3 || Some(&e.from) == holder,
+                false => e.to == 1 && installs,
+            }
+        };
+        let due = between.peek().is_some_and(|a| match a {
+            Action::Crash(_) => w.moved,
+            Action::Forget(_) => w.epochs.len() == 2,
+            _ => true,
+        });
+        let next = match actions.iter().find(|a| missed(a)) {
+            Some(lost) => lost.clone(),
+            None if due && actions.contains(between.peek().expect("an action")) => {
+                between.next().expect("an action")
+            }
+            // What comes by itself is offered first, but for a release.
+            None => match (actions.into_iter()).find(|a| !matches!(a, Action::Release(_))) {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        eprintln!("  {next:?}");
+        w = m.next_state(&w, next).expect("an action that was offered");
+    }
+    assert!(between.next().is_none(), "the order ran to its end");
+    w.shared
+}
+
+/// A voter that recovers sees the move that the old set sealed, and so
+/// waits for a voter of the new set, where it voted. A planted bug hides the
+/// seal: the epoch it granted there is granted again.
+#[test]
+fn a_recovery_follows_a_sealed_move() {
+    assert!(!loses_its_state_next_to_a_seal(Mutant::None));
+    assert!(loses_its_state_next_to_a_seal(Mutant::UnreadSeal));
 }
 
 /// A planted bug: a voter that promised a move still grants and confirms

@@ -34,7 +34,8 @@
 //!   may be without state at once as the hold bears: fewer than a quorum's
 //!   worth of each set, `V` until a quorum of the new set is installed, and
 //!   every set a mover moves to. Or the voters that join start without
-//!   their state ([`MoveModel::joiners_lost`]).
+//!   their state ([`MoveModel::joiners_lost`]), and begin to recover
+//!   together, at any time.
 //!
 //! # Properties
 //!
@@ -267,6 +268,8 @@ pub struct World {
     sink: Fence<u64>,
     faults: u8,
     losses: u8,
+    /// The voters without state that do not ask for it yet.
+    asleep: BTreeSet<WorkerId>,
     crashed: bool,
     released: bool,
     /// The holder of each epoch acquired.
@@ -341,6 +344,8 @@ pub enum Action {
     Restart(WorkerId),
     /// A voter comes back without its state.
     Forget(WorkerId),
+    /// The voters that join begin to recover.
+    Wake,
 }
 
 /// The move model: the sets, the movers, the bounds and the fault budget.
@@ -593,7 +598,7 @@ impl MoveModel {
             }
             Msg::Move(request) => self.move_request(w, from, to, &request),
             Msg::Recover(life, asked) => self.recover(w, from, to, life, asked),
-            Msg::Recovery(life, asked, answer) => self.recovery(w, from, to, life, &asked, answer),
+            Msg::Recovery(life, asked, answer) => self.recovered(w, from, to, life, &asked, answer),
             Msg::MoveReply(reply, life, recorded) => {
                 if let Some(m) = self.mover_index(to)
                     && let Some(mover) = w.movers[m].mover.as_mut()
@@ -627,11 +632,15 @@ impl MoveModel {
     fn forget(&self, w: &mut World, v: usize) {
         w.lives[v] += 1;
         w.recorded[v].clear();
-        let faults = self.config().faults();
-        let (recovery, ask) =
-            VoterRecovery::start(self.voters[v], self.from.clone(), faults, RESEND);
+        let (recovery, ask) = self.recovery(v);
         self.ask(w, v, &recovery, ask);
         w.voters[v] = Voter::Recovering(recovery);
+    }
+
+    /// The recovery of voter `v`, told of the old set, and whom it asks.
+    fn recovery(&self, v: usize) -> (VoterRecovery, Vec<WorkerId>) {
+        let faults = self.config().faults();
+        VoterRecovery::start(self.voters[v], self.from.clone(), faults, RESEND)
     }
 
     fn ask(&self, w: &mut World, v: usize, recovery: &VoterRecovery, ask: Vec<WorkerId>) {
@@ -672,7 +681,7 @@ impl MoveModel {
     }
 
     /// The answer to a recovery read.
-    fn recovery(
+    fn recovered(
         &self,
         w: &mut World,
         from: WorkerId,
@@ -937,7 +946,9 @@ impl MoveModel {
             m.ticked = false;
         }
         for v in 0..w.voters.len() {
-            if let Voter::Recovering(recovery) = &w.voters[v] {
+            if let Voter::Recovering(recovery) = &w.voters[v]
+                && !w.asleep.contains(&self.voters[v])
+            {
                 let mut recovery = recovery.clone();
                 let ask = recovery.tick();
                 self.ask(w, v, &recovery, ask);
@@ -1014,6 +1025,7 @@ impl Model for MoveModel {
             sink: Fence::with_scheme(VoterSet::new(Instance::default(), keys), MODEL),
             faults: self.faults,
             losses: self.losses,
+            asleep: BTreeSet::new(),
             crashed: false,
             released: false,
             epochs: BTreeMap::new(),
@@ -1039,7 +1051,8 @@ impl Model for MoveModel {
         self.prelude(&mut w);
         for (v, id) in self.voters.iter().enumerate() {
             if self.joiners_lost && !self.from.contains(id) {
-                self.forget(&mut w, v);
+                w.voters[v] = Voter::Recovering(self.recovery(v).0);
+                w.asleep.insert(*id);
             } else {
                 w.resolved.insert(*id);
             }
@@ -1093,6 +1106,9 @@ impl Model for MoveModel {
             if m.mover.is_none() && !m.done && m.starts == 2 {
                 actions.push(Action::Start(*id));
             }
+        }
+        if !w.asleep.is_empty() {
+            actions.push(Action::Wake);
         }
         let crash = w.faults > 0 && !w.crashed;
         for (v, &id) in w.voters.iter().zip(&self.voters) {
@@ -1184,6 +1200,13 @@ impl Model for MoveModel {
                 w.losses -= 1;
                 let v = self.voter_index(id)?;
                 self.forget(&mut w, v);
+            }
+            Action::Wake => {
+                for id in std::mem::take(&mut w.asleep) {
+                    let v = self.voter_index(id)?;
+                    let (recovery, ask) = self.recovery(v);
+                    self.ask(&mut w, v, &recovery, ask);
+                }
             }
             Action::Restart(id) => {
                 let v = self.voter_index(id)?;
