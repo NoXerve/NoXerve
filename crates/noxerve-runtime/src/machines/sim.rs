@@ -222,6 +222,9 @@ struct Worker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plant {
     None,
+    /// Workers go down while others catch up, and others join meanwhile,
+    /// in a group of fewer than three.
+    BreakRule,
     /// Joiners do not catch up.
     SkipCatchUp,
     /// A worker that is asked does not add the asker to its universe.
@@ -462,7 +465,9 @@ impl Bus {
     /// worker goes down while another catches up, and none joins while one
     /// is down.
     fn is_forming(&self) -> bool {
-        !self.calling && self.workers.values().filter(|w| !w.catching_up).count() < 3
+        !self.calling
+            && self.plant != Plant::BreakRule
+            && self.workers.values().filter(|w| !w.catching_up).count() < 3
     }
 
     fn start_worker(&mut self, id: WorkerId) {
@@ -1498,6 +1503,13 @@ fn a_group_that_grows_through_crashes_pins_one_set() {
     for n in [2, 3, 5] {
         assert_eq!(grown(0..60, n, true, Plant::None), [], "{n} workers");
     }
+}
+
+/// Without that rule, the only worker pinned to a set may go down while
+/// another joins, which then places a second set.
+#[test]
+fn a_group_that_breaks_the_rule_for_crashes_pins_two_sets() {
+    assert!(!grown(0..60, 3, true, Plant::BreakRule).is_empty());
 }
 
 /// Joiners that settle without catching up place sets of their own.

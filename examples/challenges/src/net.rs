@@ -16,7 +16,7 @@
 //! The faults are decided by the test, never by a clock: a test checks
 //! what the workers decide, not how long they take.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,6 +44,9 @@ pub struct Slot {
 struct State {
     /// Each slot's side; slots on different sides cannot reach each other.
     side: Vec<u32>,
+    /// The pairs of slots, smaller first, between which no new connection
+    /// opens.
+    refused: HashSet<(usize, usize)>,
     /// Each slot's current listening socket.
     upstream: Vec<Option<PathBuf>>,
     /// How long each slot's traffic waits, if it is slowed down.
@@ -59,6 +62,10 @@ struct State {
 impl State {
     fn blocked(&self, from: Option<usize>, to: usize) -> bool {
         from.is_some_and(|f| self.side[f] != self.side[to])
+    }
+
+    fn refuses(&self, from: Option<usize>, to: usize) -> bool {
+        from.is_some_and(|f| self.refused.contains(&(f.min(to), f.max(to))))
     }
 }
 
@@ -172,9 +179,25 @@ impl Net {
         cut(&mut st, |st, from, to| st.blocked(from, to));
     }
 
-    /// Ends every partition.
+    /// Refuses new connections between slots `a` and `b` until
+    /// [`heal`](Self::heal); those open stay open.
+    pub fn refuse(&self, a: usize, b: usize) {
+        let mut st = self.state.lock().expect("net lock");
+        st.refused.insert((a.min(b), a.max(b)));
+    }
+
+    /// Cuts the open connections between slots `a` and `b`.
+    pub fn sever_between(&self, a: usize, b: usize) {
+        let mut st = self.state.lock().expect("net lock");
+        cut(&mut st, |_, from, to| {
+            (from, to) == (Some(a), b) || (from, to) == (Some(b), a)
+        });
+    }
+
+    /// Ends every partition, and refuses no connection any more.
     pub fn heal(&self) {
         let mut st = self.state.lock().expect("net lock");
+        st.refused.clear();
         for s in st.side.iter_mut() {
             *s = 0;
         }
@@ -265,7 +288,7 @@ async fn carry(mut inbound: UnixStream, to: usize, state: Arc<Mutex<State>>) {
     let (from, upstream) = {
         let st = state.lock().expect("net lock");
         let from = st.keys.get(&public).copied();
-        if st.blocked(from, to) {
+        if st.blocked(from, to) || st.refuses(from, to) {
             return;
         }
         (from, st.upstream[to].clone())
@@ -281,7 +304,7 @@ async fn carry(mut inbound: UnixStream, to: usize, state: Arc<Mutex<State>>) {
     let (out_r, out_w) = outbound.into_split();
     let mut st = state.lock().expect("net lock");
     // The partition may have changed while this connection was set up.
-    if st.blocked(from, to) {
+    if st.blocked(from, to) || st.refuses(from, to) {
         return;
     }
     let delay = {

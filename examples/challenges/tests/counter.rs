@@ -130,3 +130,45 @@ async fn the_linearizable_counter_counts_what_succeeded() {
         "{calm:?}"
     );
 }
+
+/// A program restarts a worker and keeps a handle on the start that has
+/// left. The handle is used, and from then on worker 0 can reach nobody
+/// but whoever that opened a link. The worker's new start increments with
+/// worker 1; worker 0 must not read less from its own replica and that of
+/// the start that has left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_has_left_answers_no_read() {
+    let mut c = Cluster::start(SERVICE, 3, true, |b, _| counter::declare(b)).await;
+    let reader = CasCounter::new(c.worker(0)).unwrap();
+    let mut done = 0;
+    for _ in 0..3 {
+        assert!(matches!(reader.increment().await, Ok(Outcome::Done(_))));
+        done += 1;
+    }
+
+    let left = c.worker(2).clone();
+    c.stop(2).await;
+    let both = [c.id(0), c.id(1)];
+    eventually("worker 2 left", || {
+        c.worker(0).peers().iter().all(|w| both.contains(w))
+    })
+    .await;
+    let _ = left.call(c.id(0), "none", vec![], vec![]).await;
+    c.net.refuse(0, 2);
+    c.net.refuse(0, 1);
+    c.net.sever_between(0, 1);
+
+    c.restart(2, true).await;
+    let fresh = CasCounter::new(c.worker(2)).unwrap();
+    for _ in 0..5 {
+        let outcome = fresh.increment().await;
+        assert!(matches!(outcome, Ok(Outcome::Done(_))), "{outcome:?}");
+        done += 1;
+    }
+    if let Ok(value) = reader.read().await {
+        assert_eq!(value, done, "a read missed increments that succeeded");
+    }
+    c.net.heal();
+    c.until_views(&[0, 1, 2]).await;
+    assert_eq!(reader.read().await.unwrap(), done);
+}

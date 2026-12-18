@@ -2627,6 +2627,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Once the worker has left, its replicas write nothing: a later start
+    /// loads what it wrote last.
+    #[tokio::test]
+    async fn a_replica_of_a_worker_that_has_left_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |incarnation| {
+            let r = Replicas::new(
+                1,
+                incarnation,
+                BTreeMap::from([("r".to_string(), StateKind::Register)]),
+            );
+            r.open_dir(dir.path()).unwrap();
+            r
+        };
+        let k = ("r".to_string(), b"key".to_vec());
+        let ballot = |sequence| register::Tag {
+            stamp: Stamp { epoch: 1, sequence },
+            writer: 2,
+            ..register::Tag::default()
+        };
+        let prepare = |sequence| Request::Prepare {
+            id: RequestId::default(),
+            epoch: 1,
+            ballot: ballot(sequence),
+        };
+        let replicas = open(1);
+        replicas
+            .decide(&k, 2, &[1, 2, 3], prepare(5))
+            .await
+            .unwrap();
+        replicas.close();
+        assert!(
+            replicas
+                .decide(&k, 2, &[1, 2, 3], prepare(9))
+                .await
+                .is_err()
+        );
+        let promised = open(2).registers.lock().unwrap()[&k].register.promised();
+        assert_eq!(promised, ballot(5));
+    }
+
     #[test]
     fn digests_round_trip() {
         let mut m = MapReplica::new(1, 1);
