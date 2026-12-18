@@ -808,8 +808,9 @@ struct RtState {
     stopped: bool,
     /// The holder another worker announced, with the newest epoch.
     holder: Option<(WorkerId, Token)>,
-    /// The refusals the current attempt got.
-    refusals: Vec<Refusal>,
+    /// The refusals the current attempt got, each with the newest token its
+    /// voter has granted.
+    refusals: Vec<(Refusal, Token)>,
     attempting: bool,
     failures: u64,
     last_failure: Option<Refusal>,
@@ -1623,7 +1624,7 @@ impl HoldRt {
                 self.remember(mesh, st, certificate);
             }
             MachineEvent::NotHandedOver { .. } => st.not_handed += 1,
-            MachineEvent::Refused { refusal } => st.refusals.push(refusal),
+            MachineEvent::Refused { refusal, highest } => st.refusals.push((refusal, highest)),
         }
     }
 
@@ -1919,8 +1920,10 @@ fn fault(mesh: &Arc<Mesh>, message: String) {
         .spawn(async move { mesh.fault(message) });
 }
 
-/// The refusal that says most about why an attempt failed.
-fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
+/// The refusal that says most about why an attempt failed. Of those that
+/// name a holder, that is the one with the newest token: a voter that has not
+/// stored a release yet still names the holder before.
+fn most_telling(refusals: &[(Refusal, Token)]) -> Option<Refusal> {
     let order = |r: &Refusal| match r {
         Refusal::Held { .. } => 0,
         Refusal::Recovering => 1,
@@ -1928,7 +1931,10 @@ fn most_telling(refusals: &[Refusal]) -> Option<Refusal> {
         Refusal::Stale => 3,
         Refusal::Superseded => 4,
     };
-    refusals.iter().min_by_key(|r| order(r)).copied()
+    let best = refusals
+        .iter()
+        .min_by_key(|(r, highest)| (order(r), std::cmp::Reverse(*highest)));
+    best.map(|(r, _)| *r)
 }
 
 /// The keys that the proofs kept in `dir` show lied. A record that does not
@@ -2341,6 +2347,21 @@ mod tests {
                 .check()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_failed_attempt_names_the_newest_holder() {
+        let held = |holder| Refusal::Held { holder };
+        let at = |epoch| Token { epoch, sequence: 0 };
+        let told = [
+            (Refusal::Recovering, at(0)),
+            (held(1), at(4)),
+            (held(2), at(5)),
+            (held(1), at(4)),
+        ];
+        assert_eq!(most_telling(&told), Some(held(2)));
+        assert_eq!(most_telling(&told[..1]), Some(Refusal::Recovering));
+        assert_eq!(most_telling(&[]), None);
     }
 
     #[test]

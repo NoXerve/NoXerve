@@ -1725,7 +1725,7 @@ The worker is the hold's candidate (section 7.5); the voters see only the worker
 | `{"held": {"token": t, "certificate": c}}` | this client has the hold under epoch `t` (a map of `epoch` and `sequence`, section 9.5), which `c` certifies (section 9.5): the votes name the worker as holder |
 | `{"voters": {"instance": i, "keys": [k, ...]}}` | `i`: the instance's bytes (section 7.5); `k`: the voters' public keys, 32 bytes each, in ascending order |
 | `"not-held"` | this client does not have the hold |
-| `{"refused": refusal}` | the voters refused the attempt; `refusal` is encoded as in section 9.5, the most telling of those that counted in the attempt's own rounds (section 7.5) |
+| `{"refused": refusal}` | the voters refused the attempt; `refusal` is encoded as in section 9.5, the most telling of those that counted in the attempt's own rounds (section 7.5); of those that name a holder, the one with the newest `highest` |
 | `"done"` | the request was carried out |
 | `{"holder": h}` | `h` is null, or a map of `worker` (the holder's worker id), `token` and `yours` (a boolean: the worker has the hold for the client that asked) |
 

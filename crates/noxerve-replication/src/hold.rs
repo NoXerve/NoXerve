@@ -543,6 +543,9 @@ pub enum HoldEvent {
     Refused {
         /// Why.
         refusal: Refusal,
+        /// The newest token the voter has granted. Of two voters that name
+        /// different holders, the one with the newer token knows more.
+        highest: Stamp,
     },
 }
 
@@ -1721,12 +1724,13 @@ impl HoldCandidate {
         let mut out = match reply {
             HoldReply::PreVote {
                 refusal: Some(refusal),
+                highest,
                 ..
             }
-            | HoldReply::Refused { refusal, .. }
-                if self.is_attempting() =>
-            {
-                vec![Output::Event(HoldEvent::Refused { refusal })]
+            | HoldReply::Refused {
+                refusal, highest, ..
+            } if self.is_attempting() => {
+                vec![Output::Event(HoldEvent::Refused { refusal, highest })]
             }
             _ => Vec::new(),
         };
