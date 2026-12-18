@@ -225,7 +225,20 @@ pub(crate) struct Running<T> {
 impl<T> Running<T> {
     /// What the task gave; `None` if it panicked.
     pub(crate) async fn join(mut self) -> Option<T> {
+        self.ended().await
+    }
+
+    /// [`Self::join`], for a caller that may stop waiting and come back.
+    /// It ends once.
+    pub(crate) async fn ended(&mut self) -> Option<T> {
         (&mut self.result).await.ok()
+    }
+
+    /// Stops the task, and returns once it runs no more: what it gave, if
+    /// it ended first.
+    pub(crate) async fn stop(self) -> Option<T> {
+        self.task.abort();
+        self.join().await
     }
 }
 

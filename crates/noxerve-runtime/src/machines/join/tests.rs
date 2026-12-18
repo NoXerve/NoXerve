@@ -1,0 +1,200 @@
+//! Unit tests of the `join` state machine.
+
+use super::model::{config, report, silent, start, step};
+use super::*;
+
+/// Runs a join that nobody else asks, over `n` addresses whose workers
+/// answer by `answer`: the addresses asked, and the last output. A worker
+/// that only waits ends after 100 asks, without one.
+fn run(
+    n: usize,
+    founding: Founding,
+    mut answer: impl FnMut(usize) -> Input,
+) -> (Vec<usize>, Option<Output>) {
+    let mut join = Join::new(config(1, founding), (0..n).collect());
+    let mut asked = Vec::new();
+    let mut inputs = VecDeque::from([Input::Start]);
+    while let Some(input) = inputs.pop_front() {
+        for o in step(&mut join, input) {
+            match o {
+                Output::Ask(i) => {
+                    asked.push(i);
+                    if asked.len() > 100 {
+                        return (asked, None);
+                    }
+                    inputs.push_back(answer(i));
+                }
+                Output::Pause(i) => inputs.push_back(Input::Paused(i)),
+                end => return (asked, Some(end)),
+            }
+        }
+    }
+    (asked, None)
+}
+
+#[test]
+fn a_join_nobody_answers_ends_after_every_address_had_its_attempts() {
+    let (asked, end) = run(2, Founding::Fail, silent);
+    assert_eq!(asked, [0, 1, 0, 1, 0, 1]);
+    let why = "no answer".to_string();
+    assert_eq!(
+        end,
+        Some(Output::Unreachable(vec![(0, why.clone()), (1, why)]))
+    );
+    assert_eq!(
+        run(2, Founding::Found, silent),
+        (vec![0, 1, 0, 1, 0, 1], Some(Output::Found))
+    );
+    // A worker set to wait keeps asking.
+    let (asked, end) = run(2, Founding::Wait, silent);
+    assert_eq!((asked.len(), end), (101, None));
+    // Without an address, nobody can admit the worker.
+    assert_eq!(
+        run(0, Founding::Found, silent),
+        (vec![], Some(Output::Found))
+    );
+}
+
+#[test]
+fn a_refusal_settles_its_address_and_a_denial_the_join() {
+    let answer = |i| match i {
+        0 => Input::Refused {
+            at: 0,
+            denied: false,
+        },
+        _ => silent(i),
+    };
+    let (asked, end) = run(2, Founding::Fail, answer);
+    assert_eq!(asked, [0, 1, 0, 1, 0, 1]);
+    assert_eq!(end, Some(Output::Refused(0)));
+    assert_eq!(run(2, Founding::Found, answer).1, Some(Output::Found));
+    for founding in [Founding::Fail, Founding::Wait, Founding::Found] {
+        let (_, end) = run(2, founding, |at| Input::Refused { at, denied: true });
+        assert_eq!(end, Some(Output::Refused(0)));
+    }
+}
+
+#[test]
+fn a_member_that_answers_a_later_attempt_admits() {
+    let mut left = 5;
+    let (asked, end) = run(3, Founding::Found, |i| {
+        left -= 1;
+        if left == 0 {
+            Input::Admitted(i)
+        } else {
+            silent(i)
+        }
+    });
+    assert_eq!((asked.len(), end), (6, Some(Output::Joined(1))));
+}
+
+#[test]
+fn only_a_few_addresses_are_asked_at_once() {
+    let mut join = Join::new(config(1, Founding::Found), (0..20).collect());
+    let asks = |out: &[Output]| {
+        out.iter()
+            .filter_map(|o| match o {
+                Output::Ask(i) => Some(*i),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asks(&step(&mut join, Input::Start)),
+        (0..ASKS).collect::<Vec<_>>()
+    );
+    // One that answers that it is joining makes place for the next, and
+    // so does one that does not answer.
+    let joining = Input::Joining {
+        at: 3,
+        from: start(4, 1),
+        reports: vec![report(4, 1, None)],
+    };
+    assert_eq!(asks(&step(&mut join, joining)), [ASKS]);
+    assert_eq!(asks(&step(&mut join, silent(0))), [ASKS + 1]);
+}
+
+#[test]
+fn a_worker_tells_those_that_ask_what_it_depends_on() {
+    let mut join = Join::new(config(1, Founding::Wait), vec![0, 1]);
+    let me = |number, on| report(1, number, on);
+    assert_eq!(
+        step(&mut join, Input::Asked(7)),
+        [Output::Answer(7, vec![me(1, None)])]
+    );
+    step(&mut join, Input::Start);
+    step(&mut join, silent(1));
+    step(&mut join, Input::Paused(1));
+    step(&mut join, silent(1));
+    step(&mut join, Input::Paused(1));
+    step(&mut join, silent(1));
+    // Every address is settled or joining: it passes on what it knows.
+    let joining = |reports| Input::Joining {
+        at: 0,
+        from: start(2, 1),
+        reports,
+    };
+    assert_eq!(
+        step(&mut join, joining(vec![report(2, 4, Some(&[3]))])),
+        [Output::Answer(
+            7,
+            vec![me(2, Some(&[2])), report(2, 4, Some(&[3]))]
+        )]
+    );
+    // Only what changed goes out, and an older report changes nothing.
+    assert_eq!(
+        step(
+            &mut join,
+            joining(vec![report(2, 3, None), report(3, 1, Some(&[]))])
+        ),
+        [Output::Answer(7, vec![report(3, 1, Some(&[]))])]
+    );
+    assert_eq!(step(&mut join, joining(vec![report(2, 4, None)])), []);
+    // A link that closed leaves the address open again, and its reports
+    // with it.
+    assert_eq!(
+        step(&mut join, silent(0)),
+        [Output::Pause(0), Output::Answer(7, vec![me(3, None)])]
+    );
+}
+
+#[test]
+fn beyond_the_bound_a_worker_reports_that_anyone_may_admit_it() {
+    let mut join = Join::new(config(1, Founding::Wait), vec![0, 1]);
+    step(&mut join, Input::Asked(7));
+    step(&mut join, Input::Start);
+    // Two workers, each of which depends on many that the other does not.
+    let many = |from: u64| -> Vec<Report> {
+        let on: Vec<u64> = (1..=MAX_REPORTS as u64 / 2)
+            .map(|n| from * 1000 + n)
+            .collect();
+        on.iter()
+            .map(|&w| report(w, 1, Some(&[])))
+            .chain([report(from, 1, Some(&on))])
+            .collect()
+    };
+    let joining = |at: usize| Input::Joining {
+        at,
+        from: start(at as u64 + 2, 1),
+        reports: many(at as u64 + 2),
+    };
+    step(&mut join, joining(0));
+    assert_eq!(step(&mut join, joining(1)), []);
+    assert_eq!(join.report.on, None);
+    // A link that carries more than the bound is closed.
+    let mut too_many = many(2);
+    too_many.extend(many(3));
+    too_many.push(report(2, 2, Some(&[3])));
+    let mut on: Vec<u64> = (1..=MAX_REPORTS as u64 / 2).map(|n| 2000 + n).collect();
+    on.push(3);
+    too_many.push(report(2, 3, Some(&on)));
+    let out = step(
+        &mut join,
+        Input::Joining {
+            at: 0,
+            from: start(2, 1),
+            reports: too_many,
+        },
+    );
+    assert_eq!(out[..2], [Output::Drop(0), Output::Pause(0)]);
+}

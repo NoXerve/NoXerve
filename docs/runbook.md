@@ -30,9 +30,9 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 ## Joining
 
-**What happens.** The newcomer listens, then tries its join addresses in random order. A worker that answers runs its program's admission decision and admits the newcomer with its worker id, its view and the group's seed, or refuses it with a reason. An admitted newcomer joins gossip membership, and every worker recomputes placement locally: only the keys that the newcomer now ranks first for move to it. It receives a full copy of every `map` by anti-entropy, and is pinned to the `blob`s whose replica sets now include it. `register` keys and holds keep the sets they were pinned to (see [Growing the group](#growing-the-group)).
+**What happens.** The newcomer listens, then asks its join addresses, several at once and in random order. A worker that answers runs its program's admission decision and admits the newcomer with its worker id, its view and the group's seed, or refuses it with a reason. An admitted newcomer joins gossip membership, and every worker recomputes placement locally: only the keys that the newcomer now ranks first for move to it. It receives a full copy of every `map` by anti-entropy, and is pinned to the `blob`s whose replica sets now include it. `register` keys and holds keep the sets they were pinned to (see [Growing the group](#growing-the-group)).
 
-**Starting a group.** The first worker starts with no join addresses. Workers started at the same time are given each other's addresses: one still joining holds a `join` and answers once its own join has completed, so they find each other in any order.
+**Starting a group.** The first worker starts with no join addresses. Workers that start at the same time, on each start of a whole installation for instance, are all given each other's addresses, and one of them is set to `Founding::Found`: it starts the group when no member of one answers, and the others, set to `Founding::Wait`, join it, whoever comes first. Set only one worker so, and give it every address: two of them start two groups when the addresses of neither lead to the other, and one whose addresses lead to no running member starts a second group next to the first ([security.md](security.md#known-limits)). Every worker set to wait needs an address that leads to the founder. More than 256 workers that start at once and all wait for each other found nothing: start some of them first. Starting together gives one group, and no more: which workers first hold a key or vote on a hold is chosen from the workers that its first user sees ([protocol.md, section 13](protocol.md#13-open-questions), item 26). So wait until every worker sees all the others before any of them uses a key for the first time or asks for a hold.
 
 **What a failure looks like.**
 
@@ -40,7 +40,8 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 |---|---|---|
 | `JoinError::Refused` with reason `denied` | The admission decision refused the newcomer, or it runs another service or package. The newcomer tries no other address | Check its credential, its detail, its service id and its package digest against the group's |
 | `JoinError::Refused` with `not-announced` or `unknown`, last of all | Every address refused for a reason of its own: a worker that has left, or another reason | Give addresses of workers that are in the group |
-| `JoinError::Unreachable`, listing each address and its error | No address answered | Check the addresses, the advertised address of the workers dialed, and the links between them |
+| `JoinError::Unreachable`, listing each address and its error | No address answered, or those that did are joining themselves and none of them starts a group | Set one worker of the group to `Founding::Found`; check the addresses, the advertised address of the workers dialed, and the links between them |
+| `start` does not return | A worker set to `Founding::Wait`, or one that waits for a worker that a member may still admit, has not been admitted yet | Check that its addresses lead to a running member, or to the worker that starts the group |
 | no `ViewComplete` for long after joining | A worker listed in the join answer is neither seen nor known gone yet | Wait: gossip, or a full-list exchange, completes it |
 
 ## A worker lost
