@@ -438,7 +438,7 @@ impl Hold {
     pub async fn acquire(&self) -> Result<Token, HoldError> {
         {
             let mut st = self.rt.lock();
-            if st.stopped {
+            if st.stopped || self.mesh.leaving.begun() {
                 return Err(HoldError::Stopped);
             }
             st.contend = true;
@@ -462,7 +462,7 @@ impl Hold {
     pub async fn try_acquire(&self) -> Result<Token, HoldError> {
         let failures = {
             let mut st = self.rt.lock();
-            if st.stopped {
+            if st.stopped || self.mesh.leaving.begun() {
                 return Err(HoldError::Stopped);
             }
             if let Some(t) = HoldRt::holding(&st) {

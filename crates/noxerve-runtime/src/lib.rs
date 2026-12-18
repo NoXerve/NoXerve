@@ -115,12 +115,13 @@ pub use hold::{
     HoldOptions, LostReason, Proof, Refusal, Scope, SinkFence, SinkRefusal, Token, VoterSet,
     certificate_from_cbor, certificate_to_cbor,
 };
+pub use mesh::leave::Handover;
 pub use mesh::relay::RelayLimits;
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use watch::{Cursor, Watch};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
-    Callable, Decision, Detail, Event, Founding, Functions, Gone, Health, JoinError, Keys,
+    Callable, Decision, Detail, Drained, Event, Founding, Functions, Gone, Health, JoinError, Keys,
     PeerInfo, Presented, Reply, Request, Role, Store, Swap, Wasm, Worker, WorkerBuilder,
     WorkerError, admit_by_credential,
 };

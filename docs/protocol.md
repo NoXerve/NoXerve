@@ -1315,7 +1315,7 @@ Each frame (section 3) holds exactly one CBOR data item (RFC 8949): a map with a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `version` | unsigned integer | the envelope version: 3. It is not the version of this document |
+| `version` | unsigned integer | the envelope version: 4. It is not the version of this document |
 | `service` | text, optional | the id of the service the sender runs (section 8.4); absent for a client |
 | `digest` | text, optional | the sender's package digest, hex (section 8.3) |
 | `listen` | text, optional | the sender's worker address: the link address (section 4.1) at which other workers reach it; absent for a client |
@@ -1501,6 +1501,9 @@ k = min([workers] replicas, number of workers in the view)
 | `{"map-delta": [entry, ...]}` | entries to merge | none |
 | `{"map-digest": digest}` | the sender's digest | `map-repair`, or nothing if the digests are equal |
 | `{"map-repair": {...}}` | `delta`: entries in the buckets that differ; `digest`: the answerer's digest | `map-delta` with what the answerer lacks, or nothing |
+| `"map-hand-over"` | none: the sender leaves, and asks whether the receiver holds what it holds (below) | `map-held`, or `map-leaving` |
+| `{"map-held": digest}` | the answerer stays; the digest of its copy, with everything merged that came before the question on the link | none, or `map-delta` and the question again |
+| `"map-leaving"` | none: the answerer leaves too, or does not declare the map | none |
 | `{"map-get": {...}}` | `id`, `key` | `map-got` |
 | `{"map-got": {...}}` | `id`, `entry`: the entry, tombstones included, or null | none |
 | `{"watch-open": {...}}` | `id`: the watch, among the sender's; `prefix` (bytes); `digest`: the digest of the watcher's copy of the keys under `prefix` | `watch-batch` with `synced` true |
@@ -1528,6 +1531,17 @@ BLAKE3-derive-key("noxerve 2026 map entry",
 An entry without a premise hashes as it would if entries had none.
 
 A worker applies a write to its own copy and sends the delta to the other workers of the key's replica set. Every worker keeps a copy of each declared map; a worker outside a key's replica set reads the key with `map-get` from the replica set, merges the first answer, and falls back to its own copy if none comes within a second. Every 2 seconds, each worker sends the digest of each map to one worker chosen at random, so that every copy converges, also after lost deltas and when workers join.
+
+**Leaving with a map.** A write is done once the worker that took it holds it, so a worker that leaves may be the only one that holds some entries. It hands them over first:
+
+1. From the moment it starts to leave it MUST NOT take a write, nor merge an entry that another worker sends, so what it has to hand over is fixed.
+2. It asks workers of its view with `map-hand-over`, one question for each map that holds an entry. The reference implementation asks as many at once as a key has replicas, in the order `place(salt, others, "leave", u64be(own worker id), n)`, and the next one for each that drops out.
+3. A worker that stays answers `map-held`. If the buckets in which the leaver has an entry are equal in both digests, the answerer holds them all. If not, the leaver sends the entries of the buckets that differ as `map-delta`, in frames of at most 256 KiB unless one entry is larger, and then asks again on the same link. A link keeps its frames in order, so the next answer covers them.
+4. A worker that leaves itself MUST answer `map-leaving`. It drops out, so two workers that leave at once never count on each other. An answer it gave before it started to leave stands: the entries it held then are among those it hands over itself.
+5. A worker whose link closes or does not open is asked again after a rest, up to a count of attempts (3 in the reference implementation), and then drops out, as does one that leaves the view.
+6. The handover is **complete** once one worker has shown that it holds every map. It is **incomplete** once every worker dropped out, or there was none. A worker whose own join is still under way waits for its view, for the same count of requests to each address it joins through. Either way the worker then announces that it leaves (section 9.2), and closes each link once its frames are written. It tells its program which of the two it was.
+
+No time limit decides whether the handover is complete.
 
 **Map watches.** A watch is identified by the watcher's worker id and its `id`. A worker that receives `watch-open` serves the watch: it answers with the entries of its copy of the map whose keys start with `prefix`, in every bucket where the digest of those entries (computed as above, over them alone) differs from `digest`, with `synced` true. Then, until the watch is closed or expires, whenever an entry under `prefix` strictly changes its copy (a write, a `map-delta`, `map-repair` or `map-got` it merges), it sends that entry to the watcher in a `watch-batch` with `synced` false. A worker MAY drop a watch whose watcher has left its view or is suspected, or whose `watch-open` it has not received for some rounds of its own membership loop (the reference implementation: 10). The watcher merges every entry it receives into its own copy, as a replica does, and reports to its program only the entries that changed that copy: a value as a put, a tombstone over a value as a removal. It sends `watch-open` with its digest once per round of its own loop (every second in the reference implementation) to the worker that serves it, and moves to another when membership suspects that worker, when it leaves the view or the link to it fails, or when it has left several `watch-open` in a row unanswered (the reference implementation: 3).
 
@@ -2031,7 +2045,7 @@ This document is version 0 of the protocol, a draft. The wire identifiers below 
 | Revocation list | `"NXV1"` and the label `"noxerve package v1: revocations"` | revocation lists (section 8.9) |
 | Threshold keys | `"NXK1"`, `"NXH1"`, `"NXN1"`, `"NXC1"`, `"NXQ1"`, `"NXZ1"`, `"NXD1"`, `"NXE1"`, the label `"noxerve key record check"` | key records, shares and the values of key generation and signing (section 8.10) |
 | Unsigned credential | `"NXI1"` | a credential for a threshold issuer key to sign (section 8.10) |
-| Envelope | `version` 3 in the hello | the frames of section 9 |
+| Envelope | `version` 4 in the hello | the frames of section 9 |
 | Credentials | Biscuit version 3, with the root key id of section 14.1 | caller credentials (section 14) |
 
 Rules:

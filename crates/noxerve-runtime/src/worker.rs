@@ -70,7 +70,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use noxerve_credential::{Allowed, Refusal};
 use noxerve_datatype::{CallableIndex, Value};
@@ -89,6 +88,7 @@ use crate::hold::{Hold, HoldOptions, HoldRt};
 use crate::host::{Host, Hosted, HostedConfig};
 use crate::joining::{self, Door};
 use crate::lend::Lending;
+use crate::mesh::leave::Handover;
 use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
@@ -99,8 +99,10 @@ use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
 
 mod error;
+mod stop;
 
 pub use error::WorkerError;
+pub use stop::Drained;
 
 /// Facts about a worker for people and programs, such as its name. The
 /// group gossips them; every member sees them in [`PeerInfo::detail`].
@@ -1444,8 +1446,8 @@ struct Inner {
     /// Resolves once the worker no longer serves.
     served: Mutex<Option<oneshot::Receiver<()>>>,
     claim: Kept,
-    /// Set once a shutdown is done.
-    ended: OnceCell<()>,
+    /// What the shutdown returned, once it is done.
+    ended: OnceCell<Handover>,
 }
 
 /// A running worker of a service, embedded in a program. Cloning it gives
@@ -1610,23 +1612,6 @@ impl Worker {
             .announce(crate::wire::META_HEALTH, health.meta());
     }
 
-    /// Drains the worker, then shuts it down: it announces
-    /// [`Health::Draining`], so that keyed work goes to other workers;
-    /// waits for the group to hear it; lets the calls it runs finish; and
-    /// leaves. It waits `grace` at most, and returns how many calls were
-    /// still running when it left (0 when all finished).
-    pub async fn drain(self, grace: Duration) -> usize {
-        let driver = self.mesh().driver.clone();
-        let deadline = driver.deadline(grace);
-        self.set_health(Health::Draining);
-        // Gossip reaches every member within a few membership rounds.
-        let spread = crate::mesh::ROUND * 3;
-        driver.until(deadline.min(driver.deadline(spread))).await;
-        let left = self.mesh().in_flight.idle(&driver, deadline).await;
-        self.shutdown().await;
-        left
-    }
-
     /// The `k` workers placement ranks first for `key`, as every member
     /// with the same view computes them.
     pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
@@ -1649,6 +1634,7 @@ impl Worker {
         args: Vec<Value>,
         callables: Vec<Callable>,
     ) -> Result<Reply, Failure> {
+        self.mesh().takes_writes()?;
         let handles = callables.into_iter().map(|c| c.0).collect();
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
         let answer = if worker == self.id() {
@@ -1686,6 +1672,7 @@ impl Worker {
         args: Vec<Value>,
         callables: Vec<Callable>,
     ) -> Result<Reply, Failure> {
+        self.mesh().takes_writes()?;
         let handles = callables.into_iter().map(|c| c.0).collect();
         let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
@@ -1715,6 +1702,7 @@ impl Worker {
         args: Vec<Value>,
         callables: Vec<Callable>,
     ) -> Result<Reply, Failure> {
+        self.mesh().takes_writes()?;
         let handles = callables.into_iter().map(|c| c.0).collect();
         let deadline = self.mesh().driver.deadline(CALL_DEADLINE);
         let (pedigree, _root) = self.mesh().begin(None, function, &args);
@@ -1860,36 +1848,6 @@ impl Worker {
         self.mesh().update(addrs, detail);
     }
 
-    /// Leaves the group, tells the others, closes every link and stops
-    /// serving. A hosted component's `lifecycle.stop` runs. Once it
-    /// returns, this start sends, answers and stores nothing more, whoever
-    /// still has a handle on it: the program may start the worker again
-    /// with the same key and data directory.
-    ///
-    /// Nothing else ends a worker while its async runtime runs: one whose
-    /// handles are all dropped still serves its group, and starting it
-    /// again in this process fails with [`WorkerError::Running`].
-    ///
-    /// Shut down through several handles at once, the worker ends once, and
-    /// each call returns when it has.
-    pub async fn shutdown(self) {
-        self.inner.ended.get_or_init(|| self.end()).await;
-    }
-
-    async fn end(&self) {
-        self.mesh().leave().await;
-        let stop = self.inner.stop.lock().expect("stop lock").take();
-        if let Some(stop) = stop {
-            let _ = stop.send(());
-        }
-        let served = self.inner.served.lock().expect("served lock").take();
-        if let Some(served) = served {
-            let _ = served.await;
-        }
-        self.inner.native.lock().expect("native lock").clear();
-        self.inner.claim.end().await;
-    }
-
     /// Statistics for tests and diagnostics: (links, export entries,
     /// import entries).
     pub fn table_sizes(&self) -> (usize, usize, usize) {
@@ -1939,6 +1897,7 @@ impl Store {
         callables: Vec<Callable>,
     ) -> Result<Swap, Failure> {
         let mesh = self.worker.mesh();
+        mesh.takes_writes()?;
         let encode = |value: &Value, n: usize| {
             noxerve_datatype::Payload::encode(value, vec![(); n])
                 .map(|p| p.data)
@@ -2220,6 +2179,8 @@ async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Rece
 // The tests act as programs do: they start tasks and wait on the clock.
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::wire::Frame;
     use noxerve_net::Link as _;
