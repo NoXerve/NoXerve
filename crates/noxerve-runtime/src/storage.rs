@@ -33,7 +33,7 @@ pub(crate) trait Storage: Send + Sync + 'static {
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
     /// The names in the directory `path`, in ascending order; none if there
     /// is no such directory. A write that a crash cut off may have left a
-    /// file whose name ends in `.tmp`.
+    /// file whose name begins with `.` and ends in `.tmp`.
     fn list(&self, path: &Path) -> Result<Vec<String>>;
     /// Locks the file at `path`, which is made if there is none: nobody
     /// else gets the lock, in this process or another, until it is dropped
@@ -146,14 +146,28 @@ impl StoragePath {
         self.storage.rename(&self.path, &to.path)
     }
 
-    pub(crate) fn list(&self) -> Result<Vec<String>> {
-        self.storage.list(&self.path)
+    /// The names in this directory, in ascending order, once the files that
+    /// a crash cut off in the middle of a write are removed. Only a start
+    /// may ask, before it writes anything.
+    pub(crate) fn open(&self) -> Result<Vec<String>> {
+        let mut names = self.storage.list(&self.path)?;
+        for name in names.extract_if(.., |n| is_unfinished(n)) {
+            self.join(name).remove()?;
+        }
+        Ok(names)
     }
 
     /// [`Storage::close`], for the whole storage the path is in.
     pub(crate) fn close(&self) {
         self.storage.close();
     }
+}
+
+/// How the name of a file begins and ends whose write has not finished.
+const UNFINISHED: (&str, &str) = (".", ".tmp");
+
+fn is_unfinished(name: &str) -> bool {
+    name.starts_with(UNFINISHED.0) && name.ends_with(UNFINISHED.1)
 }
 
 /// The files of this operating system.
@@ -179,10 +193,12 @@ impl Storage for Files {
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(
-            ".{}.{}-{}.tmp",
+            "{}{}.{}-{}{}",
+            UNFINISHED.0,
             path.file_name().and_then(|n| n.to_str()).unwrap_or("item"),
             std::process::id(),
-            crate::serve::next_temp()
+            crate::serve::next_temp(),
+            UNFINISHED.1
         ));
         let written = (|| {
             let mut f = std::fs::File::create(&tmp)?;
@@ -250,17 +266,29 @@ mod tests {
         let root = StoragePath::files(dir.path());
         let file = root.join("a/b");
         assert_eq!(file.read().unwrap(), None);
-        assert_eq!(root.join("a").list().unwrap(), Vec::<String>::new());
+        assert_eq!(root.join("a").open().unwrap(), Vec::<String>::new());
         file.remove().unwrap();
         file.write(b"a longer one").unwrap();
         file.write(b"two").unwrap();
         assert_eq!(file.read().unwrap(), Some(b"two".to_vec()));
-        assert_eq!(root.join("a").list().unwrap(), ["b"]);
+        assert_eq!(root.join("a").open().unwrap(), ["b"]);
         let other = root.join("c/d");
         file.rename(&other).unwrap();
         assert_eq!(file.read().unwrap(), None);
         assert_eq!(other.read().unwrap(), Some(b"two".to_vec()));
         other.remove().unwrap();
         assert_eq!(other.read().unwrap(), None);
+    }
+
+    /// A crash in the middle of a write leaves a file that the next start
+    /// removes, and nothing else.
+    #[test]
+    fn a_start_removes_the_files_of_writes_that_a_crash_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StoragePath::files(dir.path());
+        root.join("kept").write(b"whole").unwrap();
+        std::fs::write(dir.path().join(".kept.7-1.tmp"), b"ha").unwrap();
+        assert_eq!(root.open().unwrap(), ["kept"]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

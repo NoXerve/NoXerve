@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use super::*;
 use crate::worker::{Functions, Swap};
-use crate::{BlobId, FailureKind, Reply, Value, Worker, WorkerId};
+use crate::{BlobId, FailureKind, Handover, Reply, Value, Worker, WorkerId};
+
+mod leaves;
 
 mod gone;
 mod starts;
@@ -58,10 +60,22 @@ struct Group {
     seed: u64,
     world: World,
     up: Arc<Mutex<BTreeMap<u64, (Home, Worker)>>>,
+    /// The workers whose `shutdown` has not returned yet.
+    leaving: Arc<Mutex<BTreeMap<u64, Worker>>>,
     ledger: Arc<Mutex<Ledger>>,
 }
 
 impl Group {
+    fn new(seed: u64, world: &World) -> Self {
+        Self {
+            seed,
+            world: world.clone(),
+            up: Arc::default(),
+            leaving: Arc::default(),
+            ledger: Arc::default(),
+        }
+    }
+
     /// Starts the worker of `machine`, which joins through the others.
     async fn start(&self, machine: u64) {
         let key = World::key(machine);
@@ -137,15 +151,12 @@ impl Group {
     /// other note stays while one of its holders lives.
     fn write_off(&self, gone: &Worker) {
         let holds = |w: &Worker, key: &[u8]| w.mesh().state.holds_entry("notes", key);
-        let up: Vec<Worker> = {
-            let up = self.up.lock().unwrap();
-            up.values().map(|(_, w)| w.clone()).collect()
-        };
+        let others = self.others();
         let mut ledger = self.ledger.lock().unwrap();
         let before = ledger.written.len();
         ledger
             .written
-            .retain(|key| !holds(gone, key) || up.iter().any(|w| holds(w, key)));
+            .retain(|key| !holds(gone, key) || others.iter().any(|w| holds(w, key)));
         let lost = before - ledger.written.len();
         if lost > 0 {
             drop(ledger);
@@ -154,15 +165,57 @@ impl Group {
     }
 
     /// The worker of `machine` is shut down; its process goes on, and its
-    /// program keeps using the handle it has.
-    async fn stop(&self, machine: u64) {
-        let gone = self.up.lock().unwrap().remove(&machine);
-        if let Some((home, worker)) = gone {
-            self.befell(&format!("machine {machine} shuts down"));
-            worker.shutdown().await;
-            self.befell(&format!("machine {machine} has shut down"));
-            self.world.silence(&home);
-            self.ledger.lock().unwrap().stopped += 1;
+    /// program keeps using the handle it has. If it says that a worker that
+    /// stays holds its notes, one does.
+    async fn stop(&self, machine: u64) -> Option<Handover> {
+        let (home, worker) = self.up.lock().unwrap().remove(&machine)?;
+        self.befell(&format!("machine {machine} shuts down"));
+        let left = worker.clone();
+        self.leaving.lock().unwrap().insert(machine, left.clone());
+        let handover = worker.shutdown().await;
+        self.leaving.lock().unwrap().remove(&machine);
+        self.befell(&format!("machine {machine} has shut down: {handover:?}"));
+        self.world.silence(&home);
+        self.ledger.lock().unwrap().stopped += 1;
+        match handover {
+            Handover::Complete => self.handed_over(&left),
+            Handover::Incomplete => self.write_off(&left),
+        }
+        Some(handover)
+    }
+
+    /// Every note told done that `left` holds is on a worker that is up, or
+    /// on one that began to leave after it took the note, and so hands it
+    /// over itself.
+    fn handed_over(&self, left: &Worker) {
+        let holds = |w: &Worker, key: &[u8]| w.mesh().state.holds_entry("notes", key);
+        let others = self.others();
+        for key in &self.ledger.lock().unwrap().written {
+            assert!(
+                !holds(left, key) || others.iter().any(|w| holds(w, key)),
+                "seed {}, {:?}: worker {} left, and only it holds {:?}",
+                self.seed,
+                self.world.now(),
+                left.id(),
+                String::from_utf8_lossy(key),
+            );
+        }
+    }
+
+    /// The workers that are up, or not done leaving.
+    fn others(&self) -> Vec<Worker> {
+        let up = self.up.lock().unwrap();
+        let leaving = self.leaving.lock().unwrap();
+        let up = up.values().map(|(_, w)| w);
+        up.chain(leaving.values()).cloned().collect()
+    }
+
+    /// A few notes on `machine`, all told done.
+    async fn notes(&self, machine: u64) {
+        let worker = self.worker(machine).expect("a worker");
+        for n in 0..1 + self.world.draw(4) {
+            let name = format!("{machine}, {n}, at {:?}", self.world.now());
+            self.note(&worker, name).await;
         }
     }
 
@@ -255,9 +308,7 @@ impl Group {
     async fn note(&self, worker: &Worker, key: String) {
         let notes = worker.map("notes").unwrap();
         let value = Value::Text(key.clone());
-        // Only the worker itself has a write it took once it had left.
-        let put = notes.put(key.as_bytes(), &value, vec![]).await;
-        if put.is_ok() && !worker.mesh().is_over() {
+        if notes.put(key.as_bytes(), &value, vec![]).await.is_ok() {
             self.ledger.lock().unwrap().written.insert(key.into_bytes());
         }
     }
@@ -292,9 +343,7 @@ impl Group {
         let mut bytes = vec![0; 1 + self.world.draw(3_000) as usize];
         bytes[0] = self.world.draw(250) as u8;
         let files = worker.blob("files").unwrap();
-        if let Ok(id) = files.put(&bytes).await
-            && !worker.mesh().is_over()
-        {
+        if let Ok(id) = files.put(&bytes).await {
             self.ledger.lock().unwrap().blobs.insert(id, bytes);
         }
     }
@@ -313,12 +362,7 @@ struct Ended {
 /// workers crash or stop, the faults end, and the group is whole again.
 fn run(seed: u64, plan: Plan) -> Ended {
     let world = World::new(seed);
-    let group = Group {
-        seed,
-        world: world.clone(),
-        up: Arc::default(),
-        ledger: Arc::default(),
-    };
+    let group = Group::new(seed, &world);
     let sum = world.run({
         let group = group.clone();
         async move {
@@ -535,12 +579,7 @@ fn a_call_on_a_new_link_is_recorded_under_its_callers_root() {
     let (seeds, _) = seeds();
     for seed in seeds.start..seeds.start + 4 * (seeds.end - seeds.start) {
         let world = World::new(seed);
-        let group = Group {
-            seed,
-            world: world.clone(),
-            up: Arc::default(),
-            ledger: Arc::default(),
-        };
+        let group = Group::new(seed, &world);
         world.run({
             let group = group.clone();
             async move {
@@ -579,12 +618,7 @@ fn a_call_on_a_new_link_is_recorded_under_its_callers_root() {
 #[test]
 fn a_peer_that_never_says_hello_holds_nothing_up() {
     let world = World::new(1);
-    let group = Group {
-        seed: 1,
-        world: world.clone(),
-        up: Arc::default(),
-        ledger: Arc::default(),
-    };
+    let group = Group::new(1, &world);
     let tick = crate::machines::pacer::PACE;
     world.run(async move {
         let world = group.world.clone();

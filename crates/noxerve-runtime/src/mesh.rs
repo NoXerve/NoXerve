@@ -33,6 +33,7 @@
 //! A member that this worker cannot link to directly is reached through
 //! other members: see [`relay`].
 
+mod gossip;
 pub(crate) mod leave;
 pub(crate) mod relay;
 
@@ -175,6 +176,8 @@ pub(crate) struct Mesh {
     draw_key: DrawKey,
     /// The draws of this worker's own anti-entropy rounds.
     entropy: Mutex<NodeDraws>,
+    /// This worker's leave, once it begins.
+    pub(crate) leaving: leave::Leaving,
     /// This start's roots and marks, and what it knows of other starts.
     pub(crate) roots: Arc<Roots>,
     /// The effect records this worker wrote.
@@ -263,6 +266,7 @@ impl Mesh {
             salt: GroupSalt::derive(&config.seed),
             seed: config.seed,
             entropy: Mutex::new(NodeDraws::new(draw_key.clone(), me, config.incarnation)),
+            leaving: leave::Leaving::default(),
             draw_key: draw_key.clone(),
             roots: Roots::new(me, config.incarnation),
             effects: Effects::default(),
@@ -814,14 +818,16 @@ impl Mesh {
         then();
         // What `links` gives answers the input that asked; a tick gives
         // nothing of it.
-        let view = out
-            .into_iter()
-            .filter_map(|o| match o {
-                machines::Output::View(o) => Some(o),
-                _ => None,
-            })
-            .collect();
+        let (mut view, mut leave) = (Vec::new(), Vec::new());
+        for o in out {
+            match o {
+                machines::Output::View(o) => view.push(o),
+                machines::Output::Leave(o) => leave.push(o),
+                _ => {}
+            }
+        }
         self.apply_view(view);
+        leave::carry(self, leave);
         for blob in blobs {
             blob.carry(self);
         }
@@ -976,6 +982,7 @@ impl Mesh {
         }
         link.shut();
         link.held.close();
+        leave::lost(self, link.id);
         self.relay_closed(link.id);
         // A wait for an effect record sent over the link may be lost: the
         // attempts that wait read their record again, and ask again.
@@ -1125,60 +1132,6 @@ impl Mesh {
                         complete.send_replace(true);
                     }
                 }
-            }
-        }
-    }
-
-    /// Sends a membership message: to member `to` over its link, to the
-    /// address `addr`, or back on link `via`.
-    fn send_membership(
-        self: &Arc<Self>,
-        to: Option<WorkerId>,
-        addr: Option<String>,
-        via: Option<u64>,
-        message: noxerve_membership::Message,
-    ) {
-        let frame = Frame::Membership(message);
-        let via = via.and_then(|id| self.links.lock().expect("links lock").get(&id).cloned());
-        match (addr, to, via) {
-            (None, _, Some(link)) => {
-                let _ = link.post(&frame);
-            }
-            (None, Some(id), None) => {
-                let mesh = self.clone();
-                self.driver.spawn(async move {
-                    if let Ok(link) = mesh.member_link(id).await {
-                        let _ = link.post(&frame);
-                    }
-                });
-            }
-            (None, None, None) => {}
-            (Some(addr), to, _) => {
-                let pooled = to.and_then(|id| {
-                    self.pool
-                        .lock()
-                        .expect("pool lock")
-                        .get(&id)
-                        .filter(|l| !l.is_closed())
-                        .cloned()
-                });
-                if let Some(link) = pooled {
-                    let _ = link.post(&frame);
-                    return;
-                }
-                let mesh = self.clone();
-                self.driver.spawn(async move {
-                    match mesh.dial(&addr).await {
-                        Ok(link) if to.is_none_or(|id| id == link.worker) => {
-                            let _ = link.post(&frame);
-                        }
-                        Ok(_) => {}
-                        // A join request that could not go out: the join
-                        // tries the next address at once.
-                        Err(_) if to.is_none() => mesh.step_view(view::Input::Unreachable(addr)),
-                        Err(_) => {}
-                    }
-                });
             }
         }
     }
@@ -2900,7 +2853,8 @@ async fn write_loop(
                 piece.into()
             }
         };
-        if conn.send(frame.bytes).await.is_err() {
+        // A mark behind other frames carries none of its own.
+        if !frame.bytes.is_empty() && conn.send(frame.bytes).await.is_err() {
             break;
         }
         if let Some(written) = frame.written {
