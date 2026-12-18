@@ -111,6 +111,7 @@ fn config() -> BlobConfig {
         window: 8,
         per_source: 3,
         grace_ticks: 500,
+        step: 1_024,
     }
 }
 
