@@ -1558,7 +1558,9 @@ impl Mesh {
             self.driver.spawn(async move { other.conn.close().await });
         }
         let fits = self.list_fits(link.worker);
-        fits.map_err(|why| (RefusedReason::Unknown, why))?;
+        // Every member's answer, so the newcomer's join ends: it starts no
+        // group of its own beside this one.
+        fits.map_err(|why| (RefusedReason::Denied, why))?;
         let view = self.view();
         Ok(Admitted {
             id: 0,

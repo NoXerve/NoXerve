@@ -6,7 +6,8 @@ use tokio::sync::broadcast::Receiver;
 
 use super::*;
 use crate::machines::view::Input;
-use crate::worker::{Event, WorkerError};
+use crate::wire::RefusedReason;
+use crate::worker::{Event, Founding, WorkerError};
 use crate::{Failure, JoinError, wire};
 
 /// The faults that came on `events` since the last look.
@@ -153,7 +154,9 @@ impl Group {
     }
 
     /// A member list that no frame carries: a newcomer is refused, and a
-    /// member that asks for the list gets an error.
+    /// member that asks for the list gets an error. The newcomer starts no
+    /// group of its own beside the one that refuses it, although it may
+    /// found one.
     async fn large_list(self) {
         self.start(1).await;
         self.start(2).await;
@@ -208,6 +211,7 @@ impl Group {
             .admit_any()
             .listen("quic://127.0.0.1:3")
             .join("quic://127.0.0.1:1")
+            .founding(Founding::Found)
             .register("sum")
             .register("marks")
             .map("notes")
@@ -216,9 +220,13 @@ impl Group {
             .driver(home.driver())
             .start()
             .await;
-        let Err(WorkerError::Join(JoinError::Refused { message, .. })) = &refused else {
+        let Err(WorkerError::Join(JoinError::Refused {
+            reason, message, ..
+        })) = &refused
+        else {
             panic!("not refused: {refused:?}");
         };
+        assert_eq!(*reason, RefusedReason::Denied);
         assert!(names(message, "the list of members"), "{message}");
         let faults = faults(&mut heard);
         assert_eq!(faults.len(), 1, "{faults:?}");

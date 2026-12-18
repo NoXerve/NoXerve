@@ -259,8 +259,8 @@ pub struct Refused {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RefusedReason {
-    /// The receiver's admission decision refused the credential or detail,
-    /// or the sender runs another service or package.
+    /// Every member would refuse: for the credential or detail, another
+    /// service or package, or a list of members that no frame carries.
     Denied,
     /// The receiver cannot tell the group: it is not in a group yet, or it
     /// has left.

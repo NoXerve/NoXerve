@@ -1802,11 +1802,11 @@ The reasons:
 
 | `reason` | When |
 |---|---|
-| `denied` | the worker's admission decision refused the newcomer, or the newcomer runs another service or package |
+| `denied` | every member of the group would refuse the newcomer: the worker's admission decision refused it, it runs another service or package, or the group's list of members is too large for a frame (section 3.2), so that no member could give it to the newcomer |
 | `not-announced` | the worker cannot tell the group: it has left its group |
 | `unknown` | any other reason |
 
-A reader MUST treat a reason it does not know as `unknown`. A `denied` refusal ends the join, since every worker of the group runs the same service and package and the same decision applies. Any other refusal is about that worker, not about the newcomer.
+A reader MUST treat a reason it does not know as `unknown`. A `denied` refusal ends the join, whatever the newcomer does when nobody can admit it: every worker of the group runs the same service and package, the same decision applies and the list is the same, and the answer shows that the group exists, so the newcomer starts none. Any other refusal is about that worker, not about the newcomer.
 
 An address is **settled** once its worker refused, or once a count of attempts in a row got no answer (3 in the reference implementation). A link that closes before `admitted` or `refused` came is an attempt without an answer. A link that carried `joining` counts no attempt while it is open, however long that is, and its address is not settled. As long as the join lasts, the newcomer asks every address again that did not admit it, settled or not, after a pause (50 ticks in the reference implementation), those that are not settled first. Any answer but a refusal makes a settled address open again.
 
