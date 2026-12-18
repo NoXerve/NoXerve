@@ -1,6 +1,6 @@
 //! How a random walk picks its steps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use stateright::Chooser;
 
@@ -59,13 +59,21 @@ fn way(action: &Action) -> Option<(WorkerId, WorkerId)> {
     match action {
         Action::Start(id) | Action::Tick(id) | Action::Copy(id) => Some((*id, *id)),
         Action::Deliver(e) => Some((e.from, e.to)),
-        Action::Duplicate(_)
-        | Action::Lose(_)
-        | Action::LoseReply(_)
-        | Action::FailStore(_)
-        | Action::Restart(_)
-        | Action::Forget(..)
-        | Action::Kill(_) => None,
+        _ => None,
+    }
+}
+
+/// What a fault does, as a number; steps that are none share one.
+fn kind(action: &Action) -> u8 {
+    match action {
+        Action::Duplicate(_) => 1,
+        Action::Lose(_) => 2,
+        Action::LoseReply(_) => 3,
+        Action::FailStore(_) => 4,
+        Action::Restart(_) => 5,
+        Action::Forget(..) => 6,
+        Action::Kill(_) => 7,
+        Action::Start(_) | Action::Tick(_) | Action::Copy(_) | Action::Deliver(_) => 0,
     }
 }
 
@@ -87,7 +95,15 @@ impl Chooser<RegisterModel> for LateMessages {
         let (steps, faults): (Vec<usize>, Vec<usize>) =
             (0..actions.len()).partition(|&i| way(&actions[i]).is_some());
         if steps.is_empty() || (!faults.is_empty() && ranks.next().is_multiple_of(FAULT)) {
-            return faults[ranks.below(faults.len())];
+            // Its kind first: there are many more ways to lose a message
+            // than to lose a state.
+            let kinds: BTreeSet<u8> = faults.iter().map(|&i| kind(&actions[i])).collect();
+            let some = kinds.into_iter().collect::<Vec<u8>>();
+            let picked = some[ranks.below(some.len())];
+            let of: Vec<usize> = (faults.into_iter())
+                .filter(|&i| kind(&actions[i]) == picked)
+                .collect();
+            return of[ranks.below(of.len())];
         }
         if ranks.next().is_multiple_of(REDRAW) {
             let some = steps[ranks.below(steps.len())];
