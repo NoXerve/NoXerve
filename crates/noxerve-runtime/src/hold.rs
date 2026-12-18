@@ -949,6 +949,33 @@ fn voter_file(data_dir: &Path, name: &str) -> Result<std::path::PathBuf, WorkerE
     Ok(file)
 }
 
+/// Leaves in `data_dir` the state of a voter of hold `name` on worker `me`
+/// that is pinned to `voters` and granted epoch `epoch`.
+#[cfg(test)]
+pub(crate) fn store_voter(
+    data_dir: &Path,
+    name: &str,
+    me: WorkerId,
+    voters: &[WorkerId],
+    epoch: u64,
+) {
+    let stored = Stored {
+        worker: me,
+        voters: Some(voters.to_vec()),
+        highest: (epoch, 0),
+        holder: None,
+        holder_incarnation: None,
+        released: None,
+        version: 0,
+        moving: None,
+        lost: false,
+        recovered: Vec::new(),
+    };
+    let file = voter_file(data_dir, name).unwrap();
+    write_atomic(&voted_marker(&file), &[]).unwrap();
+    write_atomic(&file, &wire::to_cbor(&stored)).unwrap();
+}
+
 impl HoldRt {
     /// The hold `name` on worker `me` at its incarnation, with the voter's
     /// state loaded from `data_dir` if there is one.

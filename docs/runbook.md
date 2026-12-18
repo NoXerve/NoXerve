@@ -128,6 +128,23 @@ A key or a hold first used by a single worker is pinned to that worker alone unt
 
 **A newcomer that does not catch up.** If `is_catching_up()` stays `true`, a worker that the newcomer asked went down before it answered. That worker may be the only one that knows the set of some key or hold, so the newcomer waits for it: bring it back, with its key and its data directory. Only if it is gone for good, start the newcomer again once the group has declared that worker dead: the newcomer then does not ask it. That gives up every set that only the dead worker knew. A key first used there alone starts again empty, so its completed writes are lost to the group; a hold first used there alone starts again from epoch 1, so an epoch can be granted a second time, and a sink that took a newer epoch refuses the new holder. If the dead worker comes back after all, the key or the hold has two sets, and the two sides do not see each other's writes or holders.
 
+**An object with two sets.** A group that grew against the rule above can hold two sets for one `register` key or one hold, while everything else works. It does not heal by itself, and no restart heals it.
+
+How to recognise it, once every worker is up and `peers()` lists all of them on each:
+
+- **A key** fails on every worker, at once and not at the deadline, with `unavailable` and `the replicas of [state.<name>] name different replica sets for the key`, however often it is tried. It can also show no error: if one set is a single worker, that worker reads and writes values the others never see.
+- **A hold** has no holder however long it is asked for, or `holder()` names two workers. `voters()` on every worker shows it: a hold with one set gives the same voters everywhere, once no growth is under way. A worker that meets the other set also reports a fault, `hold <name>: voters pinned to different sets: <ids> and <ids>`.
+- **The stored state** settles a doubt. Each worker keeps a key's replica in `registers/<object in hex>/<key in hex>` of its data directory, and a hold's voter in `holds/<name in hex>`. Both are CBOR: the set is the field `set` of the first and `voters` of the second. A growth under way also leaves two sets for a while, the smaller one within the larger, but with every worker up the next operation on the key ends it. So if operations still fail and the files name different sets, there are two, even if one lies within the other.
+
+**How to recover.** Nothing joins two sets, so the object's state has to be dropped on every worker at once. There is no other way but to stop using the key or the hold, and use one of another name.
+
+1. Stop every worker of the group. Dropping the files on a part of the workers only, or while one runs, can make a third set, or bring an old one back.
+2. Copy the files named above to a safe place, from every worker.
+3. Remove them on every worker: for a key the one file; for a hold `holds/<name in hex>` and `holds/<name in hex>.voted`. Leave every other file.
+4. Start the workers again, with their keys and data directories. The first use pins one set.
+
+**What is lost.** A key starts again empty: its value, and every completed write on either side, is gone from the group. The copies still hold it, in the field `value` next to its `tag`; if the two sides took different writes, a person has to decide which counts, and the service writes it again. A hold starts again from epoch 1, so epochs it granted are granted a second time: before its holder acts outside the group, reset every sink that checks the hold's epochs, since one that took a newer epoch refuses the new holder. While a hold has two sets, it can have two holders, so check also what both did. Other keys and holds lose nothing.
+
 **Retiring workers.** Until sets move, a worker that leaves for good stays in every set it was pinned to, and counts there as a replica that is down. A key whose set has lost a majority for good waits until those workers come back.
 
 - To move a worker to another node, stop it and start it there with the same peer key file and data directory: it keeps its worker id and every place it holds.

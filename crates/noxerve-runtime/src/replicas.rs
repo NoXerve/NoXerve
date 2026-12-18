@@ -2704,6 +2704,128 @@ mod tests {
         assert_eq!(promised, ballot(5));
     }
 
+    /// What docs/runbook.md says of an object with two sets: an operation
+    /// on such a key fails and says so, and the workers name different
+    /// voters of such a hold. Once every worker dropped the files of the
+    /// key and the hold, with the whole group stopped, both start again on
+    /// one set: the key empty, the hold from epoch 1. Other keys keep their
+    /// values.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_object_with_two_sets_starts_again_once_every_worker_dropped_it() {
+        use noxerve_datatype::Value;
+
+        const N: usize = 4;
+        let dir = tempfile::tempdir().unwrap();
+        let mut keys: Vec<noxerve_net::PeerKey> = (0..N)
+            .map(|_| noxerve_net::PeerKey::generate().unwrap())
+            .collect();
+        keys.sort_by_key(|k| crate::serve::worker_id(&k.peer_id()));
+        let ids: Vec<WorkerId> = keys
+            .iter()
+            .map(|k| crate::serve::worker_id(&k.peer_id()))
+            .collect();
+        let home = |i: usize| dir.path().join(i.to_string());
+        let without_next = |i: usize| -> Vec<WorkerId> {
+            (0..N)
+                .filter(|j| *j != (i + 1) % N)
+                .map(|j| ids[j])
+                .collect()
+        };
+        let pem = |i: usize| dir.path().join(format!("{i}.pem"));
+        for (i, key) in keys.iter().enumerate() {
+            key.save(pem(i)).unwrap();
+        }
+        let split = ("r".to_string(), b"split".to_vec());
+        let whole = ("r".to_string(), b"whole".to_vec());
+        for (i, &me) in ids.iter().enumerate() {
+            let open = || {
+                let kinds = BTreeMap::from([("r".to_string(), StateKind::Register)]);
+                let r = Replicas::new(me, 1, kinds);
+                r.open_dir(&home(i)).unwrap();
+                r
+            };
+            // A start after the one that caught up.
+            drop(open());
+            std::fs::remove_file(home(i).join("registers").join(CATCHING_UP)).unwrap();
+            let r = open();
+            // Each worker is pinned to the set without the next one, so no
+            // set has a majority.
+            let set = without_next(i);
+            crate::hold::store_voter(&home(i), "h", me, &set, 7);
+            let query = Request::Query {
+                id: RequestId::default(),
+                epoch: 1,
+            };
+            r.decide(&split, me, &set, query).await.unwrap();
+        }
+        let start = async || {
+            let mut workers: Vec<crate::Worker> = Vec::new();
+            for i in 0..N {
+                let mut b = crate::Worker::builder("org.example.split")
+                    .admit_any()
+                    .key(noxerve_net::PeerKey::load(pem(i)).unwrap())
+                    .data_dir(home(i))
+                    .register("r")
+                    .hold("h");
+                if let Some(first) = workers.first() {
+                    b = b.join(first.addrs()[0].clone());
+                }
+                workers.push(b.start().await.unwrap());
+            }
+            for w in &workers {
+                while w.peers().len() < N {
+                    tokio::task::yield_now().await;
+                }
+            }
+            workers
+        };
+        let workers = start().await;
+        let one = Value::Int(1);
+        for (i, w) in workers.iter().enumerate() {
+            assert_eq!(w.hold("h").unwrap().voters(), Some(without_next(i)));
+            let r = w.register("r").unwrap();
+            let failure = r
+                .compare_and_set(&split.1, None, Some(&one), vec![])
+                .await
+                .unwrap_err();
+            assert_eq!(failure.kind, FailureKind::Unavailable, "{failure:?}");
+            assert!(failure.message.contains("name different replica sets"));
+        }
+        let r = workers[0].register("r").unwrap();
+        r.compare_and_set(&whole.1, None, Some(&one), vec![])
+            .await
+            .unwrap();
+        for w in workers {
+            w.shutdown().await;
+        }
+        for i in 0..N {
+            let root = home(i).join("registers");
+            std::fs::remove_file(root.join(hex(b"r")).join(hex(&split.1))).unwrap();
+            let voter = home(i).join("holds").join(hex(b"h"));
+            std::fs::remove_file(crate::hold::voted_marker(&voter)).unwrap();
+            std::fs::remove_file(voter).unwrap();
+        }
+        let workers = start().await;
+        let token = workers[0].hold("h").unwrap().acquire().await.unwrap();
+        assert_eq!(token.epoch, 1);
+        for (i, w) in workers.iter().enumerate() {
+            let r = w.register("r").unwrap();
+            let swap = r
+                .compare_and_set(&split.1, None, Some(&one), vec![])
+                .await
+                .unwrap();
+            assert_eq!(matches!(swap, crate::Swap::Done), i == 0, "{swap:?}");
+            let swap = r
+                .compare_and_set(&whole.1, None, Some(&one), vec![])
+                .await
+                .unwrap();
+            assert!(matches!(swap, crate::Swap::Found(Some(_))), "{swap:?}");
+        }
+        for w in workers {
+            w.shutdown().await;
+        }
+    }
+
     /// Operations of one worker that all need a key's set to grow run one
     /// growth: the others wait for the set it gives, so the worker freezes
     /// the old set once, and never again after the seal.
