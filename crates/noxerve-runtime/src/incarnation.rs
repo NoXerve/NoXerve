@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
@@ -231,8 +232,10 @@ struct Known {
 pub(crate) struct KnownStarts {
     known: Mutex<BTreeMap<WorkerId, Known>>,
     /// Held while the file is written, so that an older map is never
-    /// written over a newer one.
-    file: Option<Mutex<StoragePath>>,
+    /// written over a newer one; with how much news the file has.
+    file: Option<Mutex<(StoragePath, u64)>>,
+    /// How much news this worker heard since it started.
+    news: AtomicU64,
     dir: Option<StoragePath>,
 }
 
@@ -260,7 +263,8 @@ impl KnownStarts {
         };
         Ok(Self {
             known: Mutex::new(known),
-            file: Some(Mutex::new(file)),
+            file: Some(Mutex::new((file, 0))),
+            news: AtomicU64::new(0),
             dir: Some(dir.clone()),
         })
     }
@@ -284,6 +288,7 @@ impl KnownStarts {
                 newest: incarnation,
                 before: of.newest,
             };
+            self.news.fetch_add(1, Ordering::Relaxed);
         }
         Ok(news)
     }
@@ -305,19 +310,27 @@ impl KnownStarts {
         known.keys().copied().collect()
     }
 
-    /// Writes what is known now to the data directory, if there is one. It
-    /// blocks its thread.
+    /// Writes what is known now to the data directory, if there is one,
+    /// unless a write since has it: many workers that start at once cost a
+    /// few writes of the whole list and not one each. It blocks its thread.
     pub(crate) fn store(&self) -> std::io::Result<()> {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        let file = file.lock().expect("starts file lock");
-        let text: String = {
+        let needed = self.news.load(Ordering::Relaxed);
+        let mut file = file.lock().expect("starts file lock");
+        if needed > 0 && file.1 >= needed {
+            return Ok(());
+        }
+        let (text, news): (String, u64) = {
             let known = self.known.lock().expect("starts lock");
             let line = |(w, k): (&WorkerId, &Known)| format!("{w} {} {}\n", k.newest, k.before);
-            known.iter().map(line).collect()
+            let news = self.news.load(Ordering::Relaxed);
+            (known.iter().map(line).collect(), news)
         };
-        file.write(text.as_bytes())
+        file.0.write(text.as_bytes())?;
+        file.1 = news;
+        Ok(())
     }
 
     /// Marks the data directory as one whose state is of a line of starts

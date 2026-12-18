@@ -948,7 +948,7 @@ mod tests {
     }
 
     /// A voter answers a recovery read only once it stored the recovery,
-    /// and names it from then on; a voter that recovers answers none. The
+    /// and names it from then on; one that recovers itself says so. The
     /// voter that recovered takes the state read, released, stores it with
     /// its own recovery and those it read, and votes again: only above the
     /// newest epoch it read.
@@ -970,7 +970,9 @@ mod tests {
 
         let lost = Desk::new(7, Some(Arc::new(Kept::default())), None);
         lost.lose();
-        assert_eq!(lost.answer_recovery(&os(), 9, 2).await.unwrap(), None);
+        // It knows nothing yet, and says so.
+        let unknown = lost.answer_recovery(&os(), 9, 2).await.unwrap().unwrap();
+        assert!(!unknown.resolved && unknown.set.is_empty());
         let recovered = Recovered {
             durable: VoterDurable {
                 released: true,

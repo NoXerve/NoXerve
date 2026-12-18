@@ -1469,11 +1469,14 @@ impl Mesh {
             Frame::Hold(HoldFrame { name, key, message }) => {
                 // Every declared hold has one instance per scope; a frame
                 // for a per-key instance names none of them.
-                if link.is_member()
-                    && key.is_none()
-                    && let Some(hold) = self.holds.get(&name)
-                {
+                if !link.is_member() || key.is_some() {
+                    return;
+                }
+                if let Some(hold) = self.holds.get(&name) {
                     hold.receive(self, link, message);
+                } else if let crate::wire::HoldMessage::PinQuery { id, lost } = message {
+                    let object = crate::machines::pins::Object::Hold(name);
+                    Replicas::list_undeclared(self, link, object, id, lost);
                 }
             }
             Frame::Blob(BlobFrame { name, message }) => {

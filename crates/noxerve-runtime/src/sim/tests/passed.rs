@@ -39,7 +39,7 @@ fn last_start(world: &World, machine: u64) -> u64 {
 
 impl Group {
     /// Nobody yet, in the world of `seed`.
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Group {
             seed,
             world: World::new(seed),
@@ -69,7 +69,7 @@ impl Group {
     }
 
     /// Waits until each of `machines` sees `n` workers.
-    async fn see(&self, machines: &[u64], n: usize) {
+    pub(super) async fn see(&self, machines: &[u64], n: usize) {
         let see = |m: &u64| self.worker(*m).is_some_and(|w| w.peers().len() == n);
         let what = format!("{machines:?} see {n} workers");
         self.until(&what, || machines.iter().all(see)).await;

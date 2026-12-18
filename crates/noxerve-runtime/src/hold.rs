@@ -150,7 +150,7 @@
 //! [`WorkerBuilder::node`]: crate::WorkerBuilder::node
 //! [`Worker::hold`]: crate::Worker::hold
 
-mod desk;
+pub(crate) mod desk;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -807,6 +807,18 @@ pub(crate) struct HoldRt {
     firsts: tokio::sync::RwLock<()>,
     wake: Notify,
     events: broadcast::Sender<HoldEvent>,
+    /// What others asked the voter while it did not know its state.
+    waiting: Mutex<BTreeMap<WorkerId, Waiting>>,
+}
+
+/// What a worker asked a voter that could not answer yet, to be answered
+/// once it can: whoever asked does not have to find that out by asking.
+#[derive(Default)]
+struct Waiting {
+    /// A recovery: the link it came over, and the set it named.
+    recovery: Option<(Weak<Link>, Vec<WorkerId>)>,
+    /// A move's look.
+    look: Option<MoveRequest>,
 }
 
 struct RtState {
@@ -932,7 +944,7 @@ pub(crate) fn voted_marker(file: &StoragePath) -> StoragePath {
 /// directory that keeps it in the older place, `leases/`, has it moved
 /// first, so that the voter never starts from nothing while its state
 /// exists.
-fn voter_file(data_dir: &StoragePath, name: &str) -> std::io::Result<StoragePath> {
+pub(crate) fn voter_file(data_dir: &StoragePath, name: &str) -> std::io::Result<StoragePath> {
     let file = data_dir.join("holds").join(hex(name.as_bytes()));
     let older = data_dir.join("leases").join(hex(name.as_bytes()));
     if file.read()?.is_none() && older.read()?.is_some() {
@@ -1068,6 +1080,7 @@ impl HoldRt {
             wake: Notify::new(),
             firsts: tokio::sync::RwLock::new(()),
             events,
+            waiting: Mutex::default(),
         }))
     }
 
@@ -1710,6 +1723,10 @@ impl HoldRt {
             return;
         };
         mesh.driver.clone().spawn(async move {
+            // Kept before the state is read, so that a recovery that ends
+            // in between answers it.
+            let again = Some((Arc::downgrade(&link), asked.clone()));
+            rt.waits(link.worker, |w| w.recovery = again);
             let incarnation = link_incarnation(&link);
             let answer = match rt
                 .desk
@@ -1726,12 +1743,42 @@ impl HoldRt {
                     return;
                 }
             };
+            if answer.resolved {
+                rt.waits(link.worker, |w| w.recovery = None);
+            }
             let _ = link.post(&wire::Frame::Hold(HoldFrame {
                 name: rt.name.clone(),
                 key: None,
                 message: HoldMessage::Recovery(recovery_answer_to_wire(asked, &answer)),
             }));
         });
+    }
+
+    /// Changes what `from` waits for.
+    fn waits(&self, from: WorkerId, change: impl FnOnce(&mut Waiting)) {
+        let mut waiting = self.waiting.lock().expect("waiting lock");
+        let of = waiting.entry(from).or_default();
+        change(of);
+        if of.recovery.is_none() && of.look.is_none() {
+            waiting.remove(&from);
+        }
+    }
+
+    /// Answers those that asked the voter what it did not know then. Called
+    /// when that may have changed; a message that is lost is made up for by
+    /// the one who asked.
+    pub(crate) fn answer_waiting(&self, mesh: &Arc<Mesh>) {
+        let waiting = std::mem::take(&mut *self.waiting.lock().expect("waiting lock"));
+        for (from, Waiting { recovery, look }) in waiting {
+            if let Some((link, asked)) = recovery
+                && let Some(link) = link.upgrade()
+            {
+                self.answer_recovery(mesh, &link, asked);
+            }
+            if let Some(look) = look {
+                self.vote_move(mesh, from, look);
+            }
+        }
     }
 
     /// Takes a voter's answer to this worker's recovery; once enough
@@ -1787,6 +1834,7 @@ impl HoldRt {
                 }
                 rt.take_moves(&mesh, &mut st, moves);
                 drop(st);
+                rt.answer_waiting(&mesh);
                 mesh.state.note_restored(&mesh);
             }
         });
@@ -2167,6 +2215,7 @@ impl HoldRt {
                     set: voters,
                     from: grew_from,
                     pinned,
+                    sealed: Vec::new(),
                 };
                 let whom = crate::replicas::Listing {
                     universe,
@@ -2529,10 +2578,12 @@ impl HoldRt {
             let Ok(config) = rt.options.config(vec![rt.me], instance.clone()) else {
                 return;
             };
-            if let MoveRequest::Look { from } = &request
-                && rt.lost_pin()
-            {
-                rt.recovery_round(&mesh, &mut rt.lock(), Some(from.clone()));
+            let looks = matches!(request, MoveRequest::Look { .. });
+            if let MoveRequest::Look { from: set } = &request {
+                rt.waits(from, |w| w.look = Some(request.clone()));
+                if rt.lost_pin() {
+                    rt.recovery_round(&mesh, &mut rt.lock(), Some(set.clone()));
+                }
             }
             let key = mesh.peer_key().clone();
             let me = rt.me;
@@ -2562,6 +2613,9 @@ impl HoldRt {
                     return;
                 }
             };
+            if looks {
+                rt.waits(from, |w| w.look = None);
+            }
             if let Some(set) = pin {
                 *rt.advert.lock().expect("advert lock") = Some(set);
                 mesh.publish_meta();

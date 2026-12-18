@@ -654,6 +654,10 @@ pub struct KeyPin {
     /// (protocol.md, section 9.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from: Vec<WorkerId>,
+    /// The set that a growth of the set seals, sorted; absent if this
+    /// replica sealed none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed: Vec<WorkerId>,
 }
 
 /// An epoch: its number, the worker that made it and that worker's
