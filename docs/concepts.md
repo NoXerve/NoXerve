@@ -117,7 +117,9 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Admission.** A process's own decision, made by its program, about every process that opens a link to it, from that process's peer ID, the credential it presents and its detail ([definition](foundations.md#13-links-admission-and-permissions)).
 
-**Joining.** How a newcomer enters a group: it contacts workers at the addresses it was given, in random order, until one admits it and answers with its worker id, its view and the group's seed ([protocol.md](protocol.md#97-admission-and-joining)).
+**Joining.** How a newcomer enters a group: it asks workers at the addresses it was given, several at once, until one admits it and answers with its worker id, its view and the group's seed ([protocol.md](protocol.md#97-admission-and-joining)).
+
+**Founding.** What a worker does when nobody can admit it, because every worker it waits for is joining itself: it fails, waits, or starts a group ([foundations.md, section 13](foundations.md#13-links-admission-and-permissions)).
 
 **Event.** What a worker's program learns about its group: a worker joined, updated its addresses or detail, or left; the view changed ([architecture.md](architecture.md#the-runtime-library)).
 

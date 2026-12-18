@@ -71,7 +71,6 @@ use std::time::Duration;
 
 use noxerve_credential::{Allowed, Refusal};
 use noxerve_datatype::{CallableIndex, Value};
-use noxerve_machine::Machine;
 use noxerve_net::{LinkAddr, LocalPeer, PeerId, PeerKey};
 use noxerve_pkg::{Law, Manifest, StateKind, Who};
 use noxerve_placement::balance::LoadConfig;
@@ -86,14 +85,14 @@ use crate::credentials::{Access, Caller, Credentials};
 use crate::effects::EffectKey;
 use crate::hold::{Hold, HoldOptions, HoldRt};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
+use crate::joining::{self, Door};
 use crate::lend::Lending;
-use crate::machines::join;
 use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
 use crate::watch::{Cursor, Watch};
-use crate::wire::{self, Admitted, Failure, FailureKind, Frame, Join, RefusedReason, Stored};
+use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
 
 /// Facts about a worker for people and programs, such as its name. The
 /// group gossips them; every member sees them in [`PeerInfo::detail`].
@@ -254,6 +253,22 @@ pub enum JoinError {
         /// Each address tried, and what went wrong.
         tried: Vec<(String, String)>,
     },
+}
+
+/// What a worker does when nobody can admit it: every address it joins
+/// through refused, did not answer, or leads to workers that are joining
+/// themselves and that nobody can admit either. See
+/// [`WorkerBuilder::founding`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Founding {
+    /// It fails with [`JoinError`], unless a worker it waits for starts a
+    /// group.
+    #[default]
+    Fail,
+    /// It waits, and keeps asking, until a worker admits it.
+    Wait,
+    /// It starts a group of its own.
+    Found,
 }
 
 /// What can go wrong while starting a worker.
@@ -681,6 +696,7 @@ pub struct WorkerBuilder {
     advertise: Option<String>,
     node: Option<String>,
     join: Vec<String>,
+    founding: Founding,
     credential: Vec<u8>,
     detail: Detail,
     replicas: usize,
@@ -761,11 +777,25 @@ impl WorkerBuilder {
         self
     }
 
-    /// Joins the group through the member at `addr`. Repeat for several;
-    /// any member will do. Without any, the worker starts a group of its
-    /// own.
+    /// Joins the group through the member at `addr`. Repeat for several, up
+    /// to [`MAX_JOIN_ADDRESSES`](wire::MAX_JOIN_ADDRESSES); any member will
+    /// do. Without any, the worker starts a group of its own.
     pub fn join(mut self, addr: impl Into<String>) -> Self {
         self.join.push(addr.into());
+        self
+    }
+
+    /// What the worker does when nobody can admit it: fail (the default),
+    /// wait, or start a group.
+    ///
+    /// Workers that start together with each other's addresses tell each
+    /// other what they wait for, and a worker takes none of these steps
+    /// while a member of a group may still admit one of those it waits
+    /// for. Set [`Founding::Found`] on one worker of a group at most: of
+    /// two, one starts the group if it can reach the other, or the other
+    /// it; if neither can, each starts its own.
+    pub fn founding(mut self, founding: Founding) -> Self {
+        self.founding = founding;
         self
     }
 
@@ -1011,6 +1041,13 @@ impl WorkerBuilder {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
         self.relay_limits.check().map_err(WorkerError::Invalid)?;
+        if self.join.len() > wire::MAX_JOIN_ADDRESSES {
+            return Err(WorkerError::Invalid(format!(
+                "a worker joins through at most {} addresses, not {}",
+                wire::MAX_JOIN_ADDRESSES,
+                self.join.len()
+            )));
+        }
         let Some(admit) = self.admit.take() else {
             return Err(WorkerError::Invalid(
                 "a worker needs an admission decision: give WorkerBuilder::admit, \
@@ -1079,46 +1116,88 @@ impl WorkerBuilder {
         if self.listen.is_empty() {
             self.listen.push("quic://127.0.0.1:0".into());
         }
-        let mut listeners = Vec::new();
-        for addr in &self.listen {
-            let parsed: LinkAddr = addr
-                .parse()
-                .map_err(|e| WorkerError::Invalid(format!("{addr}: {e}")))?;
-            listeners.push(serve::listen(key.clone(), &parsed).await?);
+        let listeners = joining::listen(&key, &self.listen).await?;
+        let addr = member_address(&listeners[0].local_addr(), self.advertise.as_deref());
+        let member_addr = match addr {
+            Ok(addr) => addr,
+            Err(e) => {
+                joining::release(listeners).await;
+                return Err(e);
+            }
+        };
+        // Newcomers spread over the members: each starts from the members
+        // in an order drawn at its own worker id and start.
+        let join_key = noxerve_placement::draw::DrawKey::derive(
+            self.seed.as_deref().unwrap_or(self.service.as_bytes()),
+        );
+        let draw = noxerve_placement::draw::draw(
+            &join_key,
+            &noxerve_placement::draw::node_pedigree(serve::worker_id(&key.peer_id()), incarnation),
+            noxerve_placement::draw::Purpose::JoinOrder,
+            0,
+        );
+        // Whoever asks meanwhile is answered.
+        let mut door = Door::open(
+            joining::Config {
+                driver: driver.clone(),
+                hello: Mesh::hello_from(
+                    &self.service,
+                    &self.digest,
+                    &member_addr,
+                    incarnation,
+                    &self.credential,
+                    &self.detail,
+                ),
+                peer: key.peer_id(),
+                incarnation,
+                admit: admit.clone(),
+                credentials: self.credentials.clone(),
+                // Without an address, nobody can admit it.
+                founding: if self.join.is_empty() {
+                    Founding::Found
+                } else {
+                    self.founding
+                },
+                addrs: std::mem::take(&mut self.join),
+                draw,
+            },
+            listeners,
+        );
+        let started = self
+            .start_behind(
+                &mut door,
+                handler,
+                admit,
+                key,
+                driver,
+                incarnation,
+                member_addr,
+            )
+            .await;
+        if started.is_err() {
+            door.release().await;
         }
-        let member_addr = member_address(&listeners[0].local_addr(), self.advertise.as_deref())?;
+        started
+    }
 
+    /// Joins through `door`, then runs the worker behind it.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_behind(
+        mut self,
+        door: &mut Door,
+        handler: Handler,
+        admit: Admit,
+        key: Arc<PeerKey>,
+        driver: Arc<crate::driver::Driver>,
+        incarnation: u64,
+        member_addr: String,
+    ) -> Result<Worker, WorkerError> {
         // Join through a member before starting: it admits this worker and
         // gives it the group's seed.
-        let mut seeds = Vec::new();
-        let mut admitted = None;
-        if !self.join.is_empty() {
-            let hello = Mesh::hello_from(
-                &self.service,
-                &self.digest,
-                &member_addr,
-                incarnation,
-                &self.credential,
-                &self.detail,
-            );
-            // Newcomers spread over the members: each starts from the
-            // members in an order drawn at its own worker id and start.
-            let join_key = noxerve_placement::draw::DrawKey::derive(
-                self.seed.as_deref().unwrap_or(self.service.as_bytes()),
-            );
-            let order = noxerve_placement::draw::draw(
-                &join_key,
-                &noxerve_placement::draw::node_pedigree(
-                    serve::worker_id(&key.peer_id()),
-                    incarnation,
-                ),
-                noxerve_placement::draw::Purpose::JoinOrder,
-                0,
-            );
-            let (addr, answer) = handshake(&driver, &self.join, hello, order).await?;
-            seeds.push(addr);
-            admitted = Some(answer);
-        }
+        let (seeds, admitted) = match door.joined().await? {
+            Some((addr, answer)) => (vec![addr], Some(answer)),
+            None => (Vec::new(), None),
+        };
         let seed = match (&admitted, self.seed.take()) {
             (Some(a), _) => a.seed.clone(),
             (None, Some(seed)) => seed,
@@ -1265,7 +1344,12 @@ impl WorkerBuilder {
             }
         };
         *worker.inner.task.lock().expect("task lock") = Some(task);
+        // The mesh serves from here on, and answers those that asked.
+        let (listeners, links) = door.close().await;
         mesh.start(listeners, member_addr, seeds, listed, complete);
+        for link in links {
+            mesh.adopt(link);
+        }
         Ok(worker)
     }
 }
@@ -1331,115 +1415,6 @@ fn member_address(bound: &LinkAddr, advertise: Option<&str>) -> Result<String, W
     }
 }
 
-/// Asks the members at `addrs`, in random order, to let this worker join,
-/// until one admits it. Returns the address that admitted it, and its
-/// answer. The [`join`] state machine decides: a refusal that every member
-/// would give (`denied`: the admission decision, or another service or
-/// package) ends the join; any other refusal, such as `not-announced` from
-/// a member that has left, leaves the other addresses to try; an address
-/// that does not answer (a member that is joining itself answers once it is
-/// in the group) is asked again, [`join::ATTEMPTS`] times in all. When none
-/// admits it, the last refusal, or else every address's failure, is the
-/// error.
-async fn handshake(
-    driver: &Arc<crate::driver::Driver>,
-    addrs: &[String],
-    hello: wire::Hello,
-    draw: u64,
-) -> Result<(String, Admitted), JoinError> {
-    let mut order: Vec<usize> = (0..addrs.len()).collect();
-    // Spread newcomers over the members, in the order `draw` gives.
-    let mut rng = noxerve_placement::balance::Rng::new(draw);
-    for i in (1..order.len()).rev() {
-        order.swap(i, rng.index(i + 1));
-    }
-    let mut machine = join::Join::new(order);
-    let mut refused = None;
-    let mut admitted = None;
-    let mut input = join::Input::Start;
-    loop {
-        let mut out = Vec::new();
-        machine.step(input, &mut out);
-        input = match out.pop() {
-            Some(join::Output::Ask(i)) => {
-                let addr = &addrs[i];
-                let deadline = driver.after(join::ASK_TICKS);
-                match driver.within(deadline, ask(driver, addr, &hello)).await {
-                    Ok(Ok(Ok(answer))) => {
-                        admitted = Some((addr.clone(), answer));
-                        join::Input::Admitted
-                    }
-                    Ok(Ok(Err((reason, message)))) => {
-                        refused = Some(JoinError::Refused {
-                            addr: addr.clone(),
-                            reason,
-                            message,
-                        });
-                        join::Input::Refused {
-                            denied: reason == RefusedReason::Denied,
-                        }
-                    }
-                    Ok(Err(e)) => join::Input::Unanswered(e),
-                    Err(_) => join::Input::Unanswered("no answer".into()),
-                }
-            }
-            Some(join::Output::Pause) => {
-                driver.until(driver.after(join::PAUSE_TICKS)).await;
-                join::Input::Paused
-            }
-            Some(join::Output::Joined) => return Ok(admitted.expect("the answer")),
-            Some(join::Output::Refused) => return Err(refused.expect("the refusal")),
-            Some(join::Output::Unreachable(tried)) => {
-                return Err(JoinError::Unreachable {
-                    tried: tried
-                        .into_iter()
-                        .map(|(i, why)| (addrs[i].clone(), why))
-                        .collect(),
-                });
-            }
-            None => unreachable!("a join gives one output per input until it is over"),
-        };
-    }
-}
-
-type JoinAnswer = Result<Admitted, (RefusedReason, String)>;
-
-/// Asks one member. The outer error means it did not answer.
-async fn ask(
-    driver: &Arc<crate::driver::Driver>,
-    addr: &str,
-    hello: &wire::Hello,
-) -> Result<JoinAnswer, String> {
-    let parsed: LinkAddr = addr.parse().map_err(|e| format!("{e}"))?;
-    let conn = match driver.dial(&parsed).await {
-        Ok(conn) => conn,
-        Err(crate::driver::DialError::Link(e)) => return Err(e.to_string()),
-        Err(crate::driver::DialError::Timeout) => return Err("the link did not open".into()),
-    };
-    let send = |frame: &Frame| wire::encode(frame).map_err(|f| f.message);
-    let result = async {
-        conn.send(send(&Frame::Hello(hello.clone()))?)
-            .await
-            .map_err(|e| e.to_string())?;
-        conn.send(send(&Frame::Join(Join { id: 1 }))?)
-            .await
-            .map_err(|e| e.to_string())?;
-        loop {
-            let Some(bytes) = conn.recv().await.map_err(|e| e.to_string())? else {
-                return Err("the member closed the link".to_string());
-            };
-            match wire::decode(&bytes).map_err(|f| f.message)? {
-                Frame::Admitted(a) => return Ok(Ok(a)),
-                Frame::Refused(r) => return Ok(Err((r.reason, r.message))),
-                _ => {}
-            }
-        }
-    }
-    .await;
-    conn.close().await;
-    result
-}
-
 struct Inner {
     mesh: Arc<Mesh>,
     events: Events,
@@ -1484,6 +1459,7 @@ impl Worker {
             advertise: None,
             node: None,
             join: Vec::new(),
+            founding: Founding::default(),
             credential: Vec::new(),
             detail: Detail::new(),
             replicas: 3,
@@ -2239,81 +2215,61 @@ mod tests {
         addr
     }
 
-    fn hello(listen: &str) -> wire::Hello {
-        Mesh::hello_from(
-            "org.example.handshake",
-            "",
-            listen,
-            1,
-            &[],
-            &Detail::default(),
-        )
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_join_refused_by_one_member_tries_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let busy = refusing(dir.path(), RefusedReason::NotAnnounced).await;
-        let founder = Worker::builder("org.example.handshake")
-            .admit_any()
+        let worker = || Worker::builder("org.example.handshake").admit_any();
+        let founder = worker().start().await.unwrap();
+        let at = founder.addrs()[0].clone();
+        // The order is random: whichever answers first, the founder admits.
+        for _ in 0..8 {
+            let joined = worker().join(&busy).join(&at).start().await.unwrap();
+            assert!(joined.admitted().is_some());
+            joined.shutdown().await;
+        }
+        // Alone, the refusal is the answer.
+        let refused = worker().join(&busy).start().await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                WorkerError::Join(JoinError::Refused {
+                    reason: RefusedReason::NotAnnounced,
+                    ..
+                })
+            ),
+            "{refused}"
+        );
+        // A worker that may found does.
+        let founded = worker()
+            .join(&busy)
+            .founding(Founding::Found)
             .start()
             .await
             .unwrap();
-        let at = founder.addrs()[0].clone();
-        let key = Arc::new(PeerKey::generate().unwrap());
-        // The order is random: whichever comes first, the founder admits.
-        for _ in 0..8 {
-            let addrs = [busy.clone(), at.clone()];
-            let (admitted_by, _) = handshake(
-                &crate::driver::Driver::os(key.clone()),
-                &addrs,
-                hello("unix:///nowhere"),
-                0,
-            )
-            .await
-            .unwrap();
-            assert_eq!(admitted_by, at);
-        }
-        // Alone, the refusal is the answer.
-        let refused = handshake(
-            &crate::driver::Driver::os(key.clone()),
-            std::slice::from_ref(&busy),
-            hello("unix:///nowhere"),
-            0,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                refused,
-                JoinError::Refused {
-                    reason: RefusedReason::NotAnnounced,
-                    ..
-                }
-            ),
-            "{refused}"
-        );
+        assert!(founded.admitted().is_none());
+        founded.shutdown().await;
         // A denial ends the join, whatever the other addresses would say.
         let denying = tempfile::tempdir().unwrap();
         let denied = refusing(denying.path(), RefusedReason::Denied).await;
-        let refused = handshake(
-            &crate::driver::Driver::os(key.clone()),
-            std::slice::from_ref(&denied),
-            hello("unix:///nowhere"),
-            0,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                refused,
-                JoinError::Refused {
-                    reason: RefusedReason::Denied,
-                    ..
-                }
-            ),
-            "{refused}"
-        );
+        for founding in [Founding::Fail, Founding::Wait, Founding::Found] {
+            let refused = worker()
+                .join(&denied)
+                .founding(founding)
+                .start()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    WorkerError::Join(JoinError::Refused {
+                        reason: RefusedReason::Denied,
+                        ..
+                    })
+                ),
+                "{refused}"
+            );
+        }
         founder.shutdown().await;
     }
 
