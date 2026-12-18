@@ -284,6 +284,17 @@ Spawned workers run the same component and receive `args` in `lifecycle.start`. 
 
 None of this is built yet: the manifest does not accept `placement` today, and neither `noxerve:platform/process` nor `workers` is in the WIT.
 
+## How the whole behaves
+
+The services of a root cluster run side by side on the same nodes: together they are a **chimera**, many groups with different code that share nothing but the nodes. Nothing is in charge of it. Four behaviours come from all the workers together; each is a law with a mechanism that every worker or node runs by itself ([foundations.md, section 17](foundations.md#17-behaviours-of-the-whole)).
+
+| Behaviour | What the system does | Law | Mechanism | Status |
+|---|---|---|---|---|
+| **Differentiation** | workers with the same code take different roles | a role is a function of the worker and the view | placement | built |
+| **Homeostasis** | it returns by itself to what was declared, and stays there | every step comes closer to the declared state, and only that state is left unchanged | reconciliation, on every node | the service manager's part; scaling by the runtime library is planned |
+| **Regeneration** | a worker that lost its data gets it back | a recovered replica holds every completed write | recovery from a quorum | built for registers and epoch counters |
+| **Immune response** | a worker that lied is removed | only a worker that signed a contradiction is removed | proofs and eviction | built for a hold's voters; planned for the whole trust set |
+
 ## Inside a worker process
 
 ```mermaid
