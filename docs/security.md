@@ -122,6 +122,8 @@ Everything below bears on safety and is not yet enforced, or is planned. Each li
 | No signal that a worker with amnesia has caught up | An operator cannot tell when another replica may lose its state without breaking the bound ([runbook](runbook.md#amnesia-recovery)) | Hardening: a signal of catching up |
 | Fences are not everywhere | `register` state and `log` compaction do not refuse an older hold epoch yet, so a former holder's writes still reach them | [M4](roadmap.md#m4-no-planned-downtime-updatesmd): zero time, fences everywhere |
 | Admission and hold parameters may differ between workers | Workers that decide differently about one peer, or run one hold with different parameters, are not detected (items 18 and 28) | Hardening: checks that workers decide alike |
+| A stored `blob` item is checked only when it is read, sent or written again | Damage on a replica's disk that nobody reads goes unseen, and the blob is lost if its other copies go first | Hardening: stored items read back |
+| A worker that lost its state no longer knows the `blob`s it pinned | Its pins, and those blobs, stay on their replicas for good | Hardening: bounded memory |
 | A `SinkFence` keeps every effect id; effect records keep floors of workers that never return | Memory grows without bound (item 36) | Hardening: bounded memory |
 
 ### Zero time

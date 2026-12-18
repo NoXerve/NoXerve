@@ -21,9 +21,10 @@ use std::time::Duration;
 
 use noxerve_machine::Machine;
 use noxerve_placement::{GroupSalt, View, WorkerId, place};
+use noxerve_replication::Incarnation;
 use noxerve_replication::blob::{
     BlobConfig, BlobEvent, BlobId, BlobMessage, BlobOutput, BlobStore, Checked, Hash, ItemState,
-    Manifest, Storage,
+    Manifest, PinNumber, Pinner, Storage,
 };
 
 /// The time between two rounds of an object ([`Input::Tick`]). It paces
@@ -56,6 +57,8 @@ pub(crate) const READ_HOLDER: &[u8] = b"noxerve/read";
 pub(crate) struct Settings {
     /// This worker.
     pub(crate) me: WorkerId,
+    /// Its incarnation, for the numbers of its pins.
+    pub(crate) incarnation: Incarnation,
     /// The group's placement salt.
     pub(crate) salt: GroupSalt,
     /// The placement domain of the object.
@@ -72,17 +75,20 @@ pub(crate) struct Settings {
 pub(crate) struct MyPin {
     /// The holder.
     pub(crate) holder: Vec<u8>,
+    /// Its number.
+    pub(crate) number: PinNumber,
     /// The holder unpinned it; the unpins are still going out.
     pub(crate) unpinning: bool,
-    /// The workers the pin went to, that have not confirmed an unpin.
-    pub(crate) sent: Vec<WorkerId>,
+    /// The workers a pin went to, that have not confirmed an unpin, each
+    /// with the number of the last pin it got.
+    pub(crate) sent: Vec<(WorkerId, PinNumber)>,
 }
 
 /// A blob's pins, as stable storage keeps them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pins {
-    /// The holders that pin it on this worker.
-    pub(crate) holders: Vec<Vec<u8>>,
+    /// The other workers' holders that pin it on this worker.
+    pub(crate) pinners: Vec<Pinner>,
     /// Where it is pulled from.
     pub(crate) sources: Vec<WorkerId>,
     /// This worker's own pins.
@@ -115,15 +121,37 @@ pub(crate) enum Input {
     Collect,
     /// A write stored this item: a chunk, or at its end the manifest.
     Stored(Hash),
-    /// Pin `blob` for `holder`, a holder of this worker. `manifest` is the
-    /// one of the write just stored, or the one stored before, if any.
+    /// Pin `blob` for `holder`, a holder of this worker.
     Pin {
         /// The blob.
         blob: BlobId,
-        /// Its manifest.
+        /// Its manifest, if it is stored.
         manifest: Option<Manifest>,
         /// The holder.
         holder: Vec<u8>,
+    },
+    /// A write stored every item of the blob: pin it for `holder` until the
+    /// write is over.
+    Written {
+        /// The write, by a number no other write of this start has.
+        write: u64,
+        /// The blob's manifest.
+        manifest: Manifest,
+        /// The holder.
+        holder: Vec<u8>,
+    },
+    /// The write is over. If its pin was stored and the blob is whole, the
+    /// holder keeps it pinned; if not, the write's own pin ends, and no
+    /// other. [`Output::WriteOver`] says which.
+    WriteOver {
+        /// The write.
+        write: u64,
+        /// The blob.
+        blob: BlobId,
+        /// The holder.
+        holder: Vec<u8>,
+        /// Whether what [`Input::Written`] led to was stored.
+        stored: bool,
     },
     /// Unpin the blob for this holder of this worker.
     Unpin(BlobId, Vec<u8>),
@@ -169,6 +197,8 @@ pub(crate) enum Output {
     Remove(Hash),
     /// Write the blob's pins to stable storage, or remove them.
     Persist(BlobId, Option<Pins>),
+    /// This write is over: whether it left the blob whole and pinned.
+    WriteOver(u64, bool),
     /// Send a message to a worker.
     Send(WorkerId, BlobMessage),
     /// An item arrived whole, in these pieces: check it, store it unless
@@ -222,10 +252,26 @@ impl Storage for Index {
 /// A pin this worker made for one of its holders.
 #[derive(Clone, Debug, Default)]
 struct Mine {
-    unpinning: bool,
-    sent: BTreeSet<WorkerId>,
+    /// The pin's number.
+    number: PinNumber,
+    /// The holder asked for the pin, or a write of its that found the blob
+    /// whole.
+    asked: bool,
+    /// The holder's writes of the blob that are not over: each keeps it
+    /// pinned.
+    writes: BTreeSet<u64>,
+    /// The workers a pin went to, and that may keep one: the number of the
+    /// last that each got, or says it keeps.
+    sent: BTreeMap<WorkerId, PinNumber>,
     /// The workers that confirmed the pin in the current view.
     confirmed: BTreeSet<WorkerId>,
+}
+
+impl Mine {
+    /// Whether the pin ended, and its unpins go out.
+    fn unpinning(&self) -> bool {
+        !self.asked && self.writes.is_empty()
+    }
 }
 
 /// An item arriving in pieces.
@@ -253,6 +299,8 @@ pub(crate) struct Blobs {
     view: View,
     /// This worker's pins, by blob and holder.
     mine: BTreeMap<(BlobId, Vec<u8>), Mine>,
+    /// The number of the last pin this start made.
+    count: u64,
     /// Reads in progress, by blob.
     reads: BTreeMap<BlobId, usize>,
     /// Items arriving, by sender and hash.
@@ -286,20 +334,29 @@ impl Blobs {
         let mut recorded = BTreeSet::new();
         for (id, (pins, manifest)) in restored.pins {
             recorded.insert(id);
-            if pins.holders.is_empty() {
+            let pinned = !pins.pinners.is_empty() || pins.mine.iter().any(|m| !m.unpinning);
+            if !pinned {
                 // Within its grace period when the worker stopped: the
                 // grace period starts again.
                 let _ = store.pin(id, manifest.clone(), READ_HOLDER, &pins.sources);
                 store.unpin(id, READ_HOLDER);
             }
-            for holder in &pins.holders {
-                let _ = store.pin(id, manifest.clone(), holder, &pins.sources);
+            for pinner in pins.pinners {
+                let _ = store.pin_for(pinner, id, manifest.clone(), &pins.sources);
             }
             for m in pins.mine {
+                if m.unpinning && m.sent.is_empty() {
+                    continue;
+                }
+                if !m.unpinning {
+                    let _ = store.pin(id, manifest.clone(), &m.holder, &pins.sources);
+                }
                 mine.insert(
                     (id, m.holder),
                     Mine {
-                        unpinning: m.unpinning,
+                        number: m.number,
+                        asked: !m.unpinning,
+                        writes: BTreeSet::new(),
                         sent: m.sent.into_iter().collect(),
                         confirmed: BTreeSet::new(),
                     },
@@ -322,6 +379,7 @@ impl Blobs {
             store,
             view: View::new(0, [me]),
             mine,
+            count: 0,
             reads: BTreeMap::new(),
             arriving: BTreeMap::new(),
             recorded,
@@ -364,11 +422,9 @@ impl Blobs {
     /// The pins of `id` as stable storage is to keep them; `None` once
     /// nothing is left of them, or for a blob only read here.
     fn pins(&self, id: BlobId) -> Option<Pins> {
-        let holders: Vec<Vec<u8>> = self
-            .store
-            .holders(id)
-            .filter(|h| *h != READ_HOLDER)
-            .map(<[u8]>::to_vec)
+        let me = self.settings.me;
+        let pinners: Vec<Pinner> = (self.store.pinners(id))
+            .filter(|p| p.worker != me)
             .collect();
         let mine: Vec<MyPin> = self
             .mine
@@ -376,17 +432,18 @@ impl Blobs {
             .take_while(|((b, _), _)| *b == id)
             .map(|((_, holder), m)| MyPin {
                 holder: holder.clone(),
-                unpinning: m.unpinning,
-                sent: m.sent.iter().copied().collect(),
+                number: m.number,
+                unpinning: m.unpinning(),
+                sent: m.sent.iter().map(|(&w, &n)| (w, n)).collect(),
             })
             .collect();
         let kept = self.store.keeps(id);
-        let unrecorded = holders.is_empty() && !self.recorded.contains(&id);
+        let unrecorded = pinners.is_empty() && !self.recorded.contains(&id);
         if mine.is_empty() && (!kept || unrecorded) {
             return None;
         }
         Some(Pins {
-            holders,
+            pinners,
             sources: self.store.sources(id).collect(),
             mine,
         })
@@ -401,23 +458,39 @@ impl Blobs {
                 BlobOutput::Event(BlobEvent::Corrupt { from, .. }) => {
                     acts.rest.push(Output::Corrupt(from));
                 }
-                BlobOutput::Event(BlobEvent::Pinned { by, blob, holder }) => {
-                    if let Some(m) = self.mine.get_mut(&(blob, holder))
-                        && !m.unpinning
-                    {
+                BlobOutput::Event(BlobEvent::Pinned {
+                    by,
+                    blob,
+                    holder,
+                    number,
+                }) => {
+                    // For a pin that ended, a `pin` that came late: it is
+                    // ended there too.
+                    let m = self.mine.entry((blob, holder)).or_default();
+                    if m.sent.insert(by, number) != Some(number) {
+                        acts.persist.insert(blob);
+                    }
+                    if !m.unpinning() && number == m.number {
                         m.confirmed.insert(by);
-                        if m.sent.insert(by) {
-                            acts.persist.insert(blob);
-                        }
+                    } else {
+                        m.confirmed.remove(&by);
                     }
                 }
-                BlobOutput::Event(BlobEvent::Unpinned { by, blob, holder }) => {
+                BlobOutput::Event(BlobEvent::Unpinned {
+                    by,
+                    blob,
+                    holder,
+                    number,
+                }) => {
                     let key = (blob, holder);
                     if let Some(m) = self.mine.get_mut(&key)
-                        && m.unpinning
+                        && m.sent.get(&by) == Some(&number)
                     {
+                        // Also after the holder pinned the blob again, if no
+                        // pin of the new number went to `by`.
                         m.sent.remove(&by);
-                        if m.sent.is_empty() {
+                        m.confirmed.remove(&by);
+                        if m.unpinning() && m.sent.is_empty() {
                             self.mine.remove(&key);
                         }
                         acts.persist.insert(blob);
@@ -465,23 +538,15 @@ impl Blobs {
             .range_mut((id, Vec::new())..)
             .take_while(|((b, _), _)| *b == id);
         for ((_, holder), m) in pins {
-            if m.unpinning {
-                let targets: BTreeSet<WorkerId> = m
-                    .sent
-                    .iter()
-                    .chain(&set)
-                    .copied()
-                    .filter(|&w| w != me && self.view.contains(w))
-                    .collect();
-                for to in targets {
-                    if m.sent.insert(to) {
-                        acts.persist.insert(id);
-                    }
+            if m.unpinning() {
+                let targets = m.sent.iter().filter(|(w, _)| self.view.contains(**w));
+                for (&to, &number) in targets {
                     acts.rest.push(Output::Send(
                         to,
                         BlobMessage::Unpin {
                             blob: id,
                             holder: holder.clone(),
+                            number,
                         },
                     ));
                 }
@@ -490,7 +555,7 @@ impl Blobs {
                     if to == me || m.confirmed.contains(&to) {
                         continue;
                     }
-                    if m.sent.insert(to) {
+                    if m.sent.insert(to, m.number) != Some(m.number) {
                         acts.persist.insert(id);
                     }
                     acts.rest.push(Output::Send(
@@ -499,12 +564,69 @@ impl Blobs {
                             blob: id,
                             manifest: manifest.clone(),
                             holder: holder.clone(),
+                            number: m.number,
                             sources: sources.clone(),
                         },
                     ));
                 }
             }
         }
+    }
+
+    /// Pins `blob` for `holder`, for the reason that `add` notes.
+    fn pin(
+        &mut self,
+        blob: BlobId,
+        manifest: Option<Manifest>,
+        holder: Vec<u8>,
+        add: impl FnOnce(&mut Mine),
+        acts: &mut Acts,
+    ) {
+        let mut sources = self.replica_set(blob);
+        sources.push(self.settings.me);
+        // Only a manifest of another blob fails, and none is given.
+        if self.store.pin(blob, manifest, &holder, &sources).is_err() {
+            return;
+        }
+        let m = self.mine.entry((blob, holder)).or_default();
+        if m.unpinning() {
+            self.count += 1;
+            m.number = PinNumber {
+                incarnation: self.settings.incarnation,
+                count: self.count,
+            };
+        }
+        add(m);
+        m.confirmed.clear();
+        acts.persist.insert(blob);
+        let out = self.store.poll();
+        self.store_outputs(out, acts);
+        self.repair_blob(blob, acts);
+    }
+
+    /// Takes back a reason to pin `blob` for `holder`, as `drop` notes, and
+    /// ends the pin if none is left.
+    fn unpin(
+        &mut self,
+        blob: BlobId,
+        holder: Vec<u8>,
+        drop: impl FnOnce(&mut Mine),
+        acts: &mut Acts,
+    ) {
+        let key = (blob, holder);
+        if let Some(m) = self.mine.get_mut(&key) {
+            drop(m);
+            if !m.unpinning() {
+                return;
+            }
+            m.confirmed.clear();
+            if m.sent.is_empty() {
+                self.mine.remove(&key);
+            }
+        }
+        self.store.unpin(blob, &key.1);
+        acts.persist.insert(blob);
+        self.repair_blob(blob, acts);
     }
 
     fn unreachable(&mut self, workers: impl IntoIterator<Item = WorkerId>, acts: &mut Acts) {
@@ -603,7 +725,6 @@ impl Blobs {
     }
 
     fn act(&mut self, input: Input, acts: &mut Acts) {
-        let me = self.settings.me;
         match input {
             Input::View(members) => self.view_changed(members, acts),
             Input::Unreachable(workers) => self.unreachable(workers, acts),
@@ -639,33 +760,32 @@ impl Blobs {
                 blob,
                 manifest,
                 holder,
+            } => self.pin(blob, manifest, holder, |m| m.asked = true, acts),
+            Input::Written {
+                write,
+                manifest,
+                holder,
             } => {
-                let mut sources = self.replica_set(blob);
-                sources.push(me);
-                // Only a manifest of another blob fails, and none is given.
-                if self.store.pin(blob, manifest, &holder, &sources).is_ok() {
-                    let m = self.mine.entry((blob, holder)).or_default();
-                    m.unpinning = false;
-                    m.confirmed.clear();
-                    acts.persist.insert(blob);
-                    let out = self.store.poll();
-                    self.store_outputs(out, acts);
-                    self.repair_blob(blob, acts);
-                }
+                let writes = |m: &mut Mine| {
+                    m.writes.insert(write);
+                };
+                self.pin(manifest.id(), Some(manifest), holder, writes, acts);
             }
-            Input::Unpin(blob, holder) => {
-                self.store.unpin(blob, &holder);
-                let key = (blob, holder);
-                if let Some(m) = self.mine.get_mut(&key) {
-                    m.unpinning = true;
-                    m.confirmed.clear();
-                    if m.sent.is_empty() {
-                        self.mine.remove(&key);
-                    }
-                }
-                acts.persist.insert(blob);
-                self.repair_blob(blob, acts);
+            Input::WriteOver {
+                write,
+                blob,
+                holder,
+                stored,
+            } => {
+                let whole = stored && self.store.is_settled(blob);
+                let over = |m: &mut Mine| {
+                    m.writes.remove(&write);
+                    m.asked |= whole;
+                };
+                self.unpin(blob, holder, over, acts);
+                acts.rest.push(Output::WriteOver(write, whole));
             }
+            Input::Unpin(blob, holder) => self.unpin(blob, holder, |m| m.asked = false, acts),
             Input::Read(blob, manifest) => {
                 let sources = self.ranked(blob, SPARE);
                 let count = self.reads.entry(blob).or_default();
@@ -774,6 +894,7 @@ mod tests {
     fn settings(me: WorkerId) -> Settings {
         Settings {
             me,
+            incarnation: 5,
             salt: GroupSalt::derive(b"blobs"),
             domain: b"org.example/state/files".to_vec(),
             replicas: 2,
@@ -794,6 +915,13 @@ mod tests {
         let mut out = Vec::new();
         m.step(input, &mut out);
         out
+    }
+
+    fn number(count: u64) -> PinNumber {
+        PinNumber {
+            incarnation: 5,
+            count,
+        }
     }
 
     fn content() -> (Manifest, Vec<Vec<u8>>) {
@@ -823,7 +951,7 @@ mod tests {
         let out = step(&mut m, pin());
         assert!(matches!(out[0], Output::Store(h, _) if h == id.0));
         assert!(matches!(&out[1], Output::Persist(b, Some(p)) if *b == id
-            && p.mine[0].sent == [2] && p.holders == [b"a".to_vec()]));
+            && p.mine[0].sent == [(2, number(1))] && !p.mine[0].unpinning));
         assert!(matches!(
             out[2..],
             [Output::Changed, Output::Send(2, BlobMessage::Pin { .. })]
@@ -833,12 +961,145 @@ mod tests {
             blob: id,
             manifest: Some(content().0),
             holder: b"a".to_vec(),
+            number: number(1),
             sources: vec![1, 2],
         };
         let out = step(&mut machine(2), Input::Receive(1, received));
         let at = |f: fn(&Output) -> bool| out.iter().position(f).expect("an output");
         let written = at(|o| matches!(o, Output::Persist(_, Some(_))));
         assert!(written < at(|o| matches!(o, Output::Send(1, BlobMessage::Pinned { .. }))));
+    }
+
+    fn written(write: u64) -> Input {
+        Input::Written {
+            write,
+            manifest: content().0,
+            holder: b"a".to_vec(),
+        }
+    }
+
+    fn over(write: u64) -> Input {
+        Input::WriteOver {
+            write,
+            blob: content().0.id(),
+            holder: b"a".to_vec(),
+            stored: true,
+        }
+    }
+
+    /// The numbers of the pins and the unpins sent.
+    fn sent(out: &[Output]) -> Vec<(bool, u64)> {
+        let number = |o: &Output| match o {
+            Output::Send(_, BlobMessage::Pin { number, .. }) => Some((true, number.count)),
+            Output::Send(_, BlobMessage::Unpin { number, .. }) => Some((false, number.count)),
+            _ => None,
+        };
+        out.iter().filter_map(number).collect()
+    }
+
+    /// A write that fails ends its own pin only: not that of another write
+    /// of the same blob, nor one the program made meanwhile or before.
+    #[test]
+    fn a_write_that_fails_takes_back_its_own_pin_only() {
+        let hash = content().0.chunks()[0];
+        let id = content().0.id();
+        let is_pinned = |m: &Blobs| m.store().is_pinned(id);
+        // Alone.
+        let mut m = machine(1);
+        write(&mut m);
+        step(&mut m, written(1));
+        step(&mut m, Input::Lost(hash));
+        let out = step(&mut m, over(1));
+        assert!(out.contains(&Output::WriteOver(1, false)), "{out:?}");
+        assert_eq!(sent(&out), [(false, 1)]);
+        assert!(!is_pinned(&m));
+        // Another write stores the chunk again, and ends first or last.
+        for first in [1, 2] {
+            let mut m = machine(1);
+            write(&mut m);
+            step(&mut m, written(1));
+            step(&mut m, written(2));
+            step(&mut m, Input::Lost(hash));
+            if first == 1 {
+                let out = step(&mut m, over(1));
+                assert!(out.contains(&Output::WriteOver(1, false)), "{out:?}");
+            }
+            step(&mut m, Input::Stored(hash));
+            let out = step(&mut m, over(2));
+            assert!(out.contains(&Output::WriteOver(2, true)), "{out:?}");
+            if first == 2 {
+                step(&mut m, Input::Lost(hash));
+                let out = step(&mut m, over(1));
+                assert!(out.contains(&Output::WriteOver(1, false)), "{out:?}");
+            }
+            assert!(is_pinned(&m), "write {first} ended first");
+        }
+        // The program pins the blob before the write, or within it.
+        for before in [true, false] {
+            let mut m = machine(1);
+            write(&mut m);
+            let inputs = if before {
+                [pin(), written(1)]
+            } else {
+                [written(1), pin()]
+            };
+            for input in inputs {
+                step(&mut m, input);
+            }
+            step(&mut m, Input::Lost(hash));
+            assert_eq!(sent(&step(&mut m, over(1))), []);
+            assert!(is_pinned(&m), "pinned before: {before}");
+        }
+    }
+
+    /// An answer about an earlier pin neither confirms nor ends a later
+    /// one, and a replica that says it keeps a pin that ended is told.
+    #[test]
+    fn an_answer_counts_for_the_pin_it_names() {
+        let id = content().0.id();
+        let holder = || b"a".to_vec();
+        let pinned = |n| {
+            let number = number(n);
+            let message = BlobMessage::Pinned {
+                blob: id,
+                holder: holder(),
+                number,
+            };
+            Input::Receive(2, message)
+        };
+        let unpinned = |n| {
+            let number = number(n);
+            let message = BlobMessage::Unpinned {
+                blob: id,
+                holder: holder(),
+                number,
+            };
+            Input::Receive(2, message)
+        };
+        let repair = |m: &mut Blobs| {
+            let ticks = (0..REPAIR_TICKS).flat_map(|_| step(m, Input::Tick));
+            sent(&ticks.collect::<Vec<_>>())
+        };
+        let mut m = machine(1);
+        write(&mut m);
+        assert_eq!(sent(&step(&mut m, pin())), [(true, 1)]);
+        step(&mut m, pinned(1));
+        let unpin = || Input::Unpin(id, holder());
+        assert_eq!(sent(&step(&mut m, unpin())), [(false, 1)]);
+        assert_eq!(sent(&step(&mut m, pin())), [(true, 2)]);
+        step(&mut m, unpinned(1));
+        step(&mut m, pinned(1));
+        assert_eq!(repair(&mut m), [(true, 2)]);
+        step(&mut m, pinned(2));
+        assert_eq!(repair(&mut m), []);
+        assert_eq!(sent(&step(&mut m, unpin())), [(false, 2)]);
+        step(&mut m, unpinned(1));
+        assert_eq!(repair(&mut m), [(false, 2)]);
+        step(&mut m, unpinned(2));
+        assert_eq!(repair(&mut m), []);
+        // A pin that came late: the replica keeps what nobody wants.
+        step(&mut m, pinned(2));
+        assert_eq!(repair(&mut m), [(false, 2)]);
     }
 
     #[test]
@@ -893,7 +1154,11 @@ mod tests {
         let stray = chunk_hash(b"stray");
         items.insert(stray);
         let pins = Pins {
-            holders: vec![b"a".to_vec()],
+            pinners: vec![Pinner {
+                worker: 2,
+                holder: b"a".to_vec(),
+                number: number(1),
+            }],
             sources: vec![2],
             mine: Vec::new(),
         };
@@ -931,12 +1196,15 @@ mod tests {
                 BlobMessage::Pinned {
                     blob: id,
                     holder: b"a".to_vec(),
+                    number: number(1),
                 },
             ));
         }
         inputs.extend([
             Input::Stored(hash),
             Input::Continue,
+            written(1),
+            over(1),
             pin(),
             Input::Lost(hash),
             Input::Unsaved(id),
@@ -950,6 +1218,7 @@ mod tests {
                 BlobMessage::Unpinned {
                     blob: id,
                     holder: b"a".to_vec(),
+                    number: number(1),
                 },
             ));
         }

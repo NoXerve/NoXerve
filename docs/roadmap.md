@@ -180,7 +180,8 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] One set per key and per hold whatever views the workers that first use it hold: no two replica sets pinned for one key across a partition, and no two voter sets chosen from different views ([protocol.md, section 13](protocol.md#13-open-questions), item 26)
 - [ ] A signal that a worker which lost its state has caught up on every key
 - [ ] Checks that the workers of a group decide admission alike and run each hold with the same parameters (items 18 and 28)
-- [ ] Bounded memory in the `SinkFence`, and floors of workers that never return collected (item 36)
+- [ ] Bounded memory in the `SinkFence`, floors of workers that never return collected (item 36), and the pins of workers that lost their state ended
+- [ ] Stored `blob` items read back and checked in bounded steps, so that a damaged copy is found and fetched again before it is needed
 - [x] The driver's interfaces: every task, listener, link, wait and stored file of a worker goes through them, denied elsewhere by lint, and a seeded world runs groups of whole workers in one thread
 - [ ] The deterministic core finished: `replicas`, `holds` and the rest of `links` and `calls` as state machines under the driver's single loop
 - [ ] Protocol version 1 on the wire: a negotiated frame size, strict canonical decoding of NoxDataType, an envelope with versions that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)

@@ -1161,6 +1161,7 @@ impl WorkerBuilder {
         let mut blobs = BTreeMap::new();
         let place = crate::blob::Place {
             me,
+            incarnation,
             service: &self.service,
             seed: &seed,
             replicas: self.replicas.max(1),

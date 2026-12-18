@@ -872,17 +872,17 @@ A chunk list with a `chunk_size` outside the range, or another number of hashes,
 
 | Message | Fields | Answer |
 |---|---|---|
-| `pin` | blob id, chunk list (optional), pinner, sources | `pinned`, unless the chunk list's blob id is not the blob id given |
-| `unpin` | blob id, pinner | `unpinned` |
-| `pinned` | blob id, pinner | none |
-| `unpinned` | blob id, pinner | none |
+| `pin` | blob id, chunk list (optional), pinner, pin number, sources | `pinned` or `unpinned`; none if the chunk list's blob id is not the blob id given |
+| `unpin` | blob id, pinner, pin number | `unpinned` or `pinned` |
+| `pinned` | blob id, pinner, pin number | none |
+| `unpinned` | blob id, pinner, pin number | none |
 | `get` | hash, deadline | the item as `item` pieces if the replica stores an item under the hash and can start sending it before the deadline, else `missing` |
 | `item` | hash, offset, size, bytes: one piece of the item | none |
 | `missing` | hash | none |
 
-A pinner (the field `holder` on the wire) is an opaque byte string, naming whatever references the blob; sources is a list of workers, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a pinner resends them until it gets the answer.
+A pinner (the field `holder` on the wire) is an opaque byte string, naming whatever references the blob on the worker that pins: two workers that pin under one name are two pinners. A **pin number** is the pair (incarnation, count) of the worker that pins: its incarnation (section 2.5), and a count that rises with every new pin within it. A number **covers** another if both have one incarnation and its count is at least the other's; numbers of two incarnations have no order. Sources is a list of workers, normally the blob's replica set, chosen by placement (section 6) with the blob id as the key, and its writer. `pin` and `unpin` are idempotent; a pinner resends them until it gets the answer for its number.
 
-**Pins.** A replica keeps, per blob, its set of pinners and its sources. A blob with at least one pinner is **pinned**. A replica fetches the chunk list of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last pinner unpins a blob, the replica notes the time. After a grace period with no pinner, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
+**Pins.** A replica keeps, per blob, its set of pinners, each with the number of its pin, and its sources. Two workers may have more than one link, so a message about a pin can overtake another, and the number says which pin a message is about. A `pin` takes effect unless the replica holds a pin of the pinner whose number covers it, or ended one whose number covers it within the last grace period. An `unpin` ends the pinner's pin if its number covers the pin's, and no other. Either way the replica answers with what it holds for the pinner afterwards: `pinned` with the number of the pin it holds, or `unpinned` with the number it was asked about. A blob with at least one pinner is **pinned**. A replica fetches the chunk list of a pinned blob, if it lacks it, then every chunk of it that it lacks, from the blob's sources other than itself. When the last pinner unpins a blob, the replica notes the time. After a grace period with no pinner, it MAY remove the blob, and the items no blob it still keeps uses. A replica MUST NOT remove a pinned blob, or an item that a pinned blob uses.
 
 **Fetching.** A replica asks for an item with `get`, from one source at a time, and SHOULD limit its requests in flight, in all and per source. A request unanswered within a timeout, counted from the request or from the last piece of the answer that arrived, counts as a failure of the source; the item MAY then be asked of another source. A replica SHOULD back off from a source after a failure, doubling the back-off with every failure in a row, and SHOULD prefer sources it has not yet asked for the item, then those with fewer failures in a row. After `missing`, or an item that fails its check, it SHOULD NOT ask that source for that item again for a while. A replica answers `get` from what it stores, whether or not it pins the blob. Before it sends an item, it SHOULD check it against its hash, and it MUST NOT send one that fails: it drops it, answers `missing` and fetches the item again if a blob it pins uses it.
 
@@ -1653,19 +1653,19 @@ k = min(state.<name>.replicas, or else [workers] replicas, number of workers in 
 
 | `message` | Fields | Answer |
 |---|---|---|
-| `{"pin": {...}}` | `blob`: the blob id; `manifest`: the chunk list's bytes, absent if the sender leaves it out; `holder`: bytes; `sources`: an array of worker ids | `pinned` |
-| `{"unpin": {...}}` | `blob`, `holder` | `unpinned` |
-| `{"pinned": {...}}` | `blob`, `holder` | none |
-| `{"unpinned": {...}}` | `blob`, `holder` | none |
+| `{"pin": {...}}` | `blob`: the blob id; `manifest`: the chunk list's bytes, absent if the sender leaves it out; `holder`: bytes; `number`: a map of `incarnation` and `count`, unsigned integers; `sources`: an array of worker ids | `pinned` or `unpinned` |
+| `{"unpin": {...}}` | `blob`, `holder`, `number` | `unpinned` or `pinned` |
+| `{"pinned": {...}}` | `blob`, `holder`, `number` | none |
+| `{"unpinned": {...}}` | `blob`, `holder`, `number` | none |
 | `{"get": {...}}` | `hash`; `deadline-ms`: how long the asker waits for the first piece | `item` pieces, or `missing` |
 | `{"item": {...}}` | `hash`; `offset`, `size`: unsigned integers; `data`: the piece's bytes | none |
 | `{"missing": hash}` | | none |
 
 Blob ids and hashes are 32-byte byte strings; a message with another length is ignored. Answers go back over the link the request came in on.
 
-1. A writer stores every chunk and the chunk list, then pins the blob for its pinner on itself and on every worker of the replica set, with `sources` the replica set and itself. It SHOULD include the chunk list when it is at most 256 KiB; a replica fetches a chunk list left out with `get`, under the blob id.
-2. A worker that pins a blob for a pinner keeps the pin on the current replica set: it sends `pin` to each worker of the set that has not answered `pinned` since the view last changed, when the view changes and every 10 ticks of its blob store in the reference implementation (a tick every 100 ms). When the pinner unpins, it sends `unpin` to every worker it sent the pin to, until each answers `unpinned`.
-3. A worker with a data directory MUST store a blob's pinners before it answers `pinned` or `unpinned`, and every item it stores, and reads them back when it starts.
+1. A writer stores every chunk and the chunk list, then pins the blob for its pinner on itself and on every worker of the replica set, with `sources` the replica set and itself. It SHOULD include the chunk list when it is at most 256 KiB; a replica fetches a chunk list left out with `get`, under the blob id. A write whose blob is not whole when it ends, because a chunk was found damaged meanwhile, fails, and unpins only if no other write or pin of the same pinner relies on the pin: the worker decides both in one step.
+2. A worker that pins a blob for a pinner keeps the pin on the current replica set: it sends `pin` to each worker of the set that has not answered `pinned` with the pin's number since the view last changed, when the view changes and every 10 ticks of its blob store in the reference implementation (a tick every 100 ms). When the pinner unpins, it sends `unpin`, with the last number it sent there, to every worker it sent the pin to, until each answers `unpinned` with that number. A pinner that pins the blob again takes a new number, and answers about an earlier one count for nothing. A worker that receives `pinned` for a pin it ended sends `unpin` with that number.
+3. A worker with a data directory MUST store a blob's pinners and their numbers before it answers `pinned` or `unpinned`, and every item it stores, and reads them back when it starts.
 4. A worker SHOULD send `item` pieces only when no other frame waits to go out on the link, so that a large item does not hold up calls and other messages. The reference implementation queues the pieces of items apart from other frames and sends one piece at a time between them; it answers `missing` rather than queue more than 32 MiB of pieces on one link, and on a relayed link (section 9.8) it holds pieces back while its direct link to the first relay has more than 256 KiB queued.
 5. A worker adds the workers of each blob's current replica set to the blob's sources. A worker that reads a blob it does not keep pins it on itself for the length of the read, with the first `k + 2` workers of the same ranking as sources, and keeps what it fetched for the grace period after.
 

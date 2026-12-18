@@ -95,8 +95,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use noxerve_placement::{GroupSalt, WorkerId};
+use noxerve_replication::Incarnation;
 use noxerve_replication::blob::{
-    BlobConfig, BlobId, BlobMessage, CHUNK_SIZE, Checked, Hash, ItemState, Manifest, chunk_hash,
+    BlobConfig, BlobId, BlobMessage, CHUNK_SIZE, Checked, Hash, ItemState, Manifest, Pinner,
+    chunk_hash,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
@@ -292,22 +294,14 @@ impl Blob {
         let written = self.mesh.driver.block(write).await.flatten();
         written.map_err(storage_failure)?;
         self.rt.step(&self.mesh, Input::Stored(id.0));
-        let holder = &self.rt.holder;
-        let pinned = self
-            .rt
-            .ask(&self.mesh, |b| b.store().holders(id).any(|h| h == holder));
-        self.rt
-            .pin_mine(&self.mesh, id, Some(manifest), &self.rt.holder)?;
+        let mut write = Writing::start(&self.mesh, &self.rt, manifest)?;
         while self.rt.ask(&self.mesh, Blobs::is_busy) {
             self.rt.step(&self.mesh, Input::Continue);
             tokio::task::yield_now().await;
         }
-        if !self.has(id) {
+        if !write.over(true) {
             // A read found a chunk damaged since it was stored, and dropped
-            // it. A failed write leaves no pin behind that was not there.
-            if !pinned {
-                self.rt.unpin_mine(&self.mesh, id, &self.rt.holder)?;
-            }
+            // it.
             return Err(Failure::new(
                 FailureKind::Failed,
                 format!("blob storage: a chunk of blob {id} was damaged as it was written"),
@@ -346,7 +340,7 @@ impl Blob {
 
     /// Pins blob `id` for this worker: on its replica set, and here.
     pub fn pin(&self, id: BlobId) -> Result<(), Failure> {
-        self.rt.pin_mine(&self.mesh, id, None, &self.rt.holder)
+        self.rt.pin_mine(&self.mesh, id, &self.rt.holder)
     }
 
     /// Pins blob `id` for `holder`, which names whatever references it:
@@ -359,7 +353,7 @@ impl Blob {
                 "that holder name is used by the runtime library",
             ));
         }
-        self.rt.pin_mine(&self.mesh, id, None, holder)
+        self.rt.pin_mine(&self.mesh, id, holder)
     }
 
     /// Unpins blob `id` for this worker, everywhere this worker pinned it.
@@ -445,6 +439,68 @@ impl AsyncRead for BlobReader {
         let piece = self.current.split_to(n);
         buf.put_slice(&piece);
         Poll::Ready(Ok(()))
+    }
+}
+
+/// A write whose items are all stored: the pin it made, until it is over.
+/// Dropped, it fails, and takes back that pin.
+struct Writing {
+    mesh: Arc<Mesh>,
+    rt: Arc<BlobRt>,
+    id: BlobId,
+    write: u64,
+    over: bool,
+}
+
+impl Writing {
+    /// Pins the blob for the write, here and on its replica set.
+    fn start(mesh: &Arc<Mesh>, rt: &Arc<BlobRt>, manifest: Manifest) -> Result<Self, Failure> {
+        let mut write = Self {
+            mesh: mesh.clone(),
+            rt: rt.clone(),
+            id: manifest.id(),
+            write: rt.writes.fetch_add(1, Ordering::Relaxed),
+            over: false,
+        };
+        let written = Input::Written {
+            write: write.write,
+            manifest,
+            holder: rt.holder.clone(),
+        };
+        match rt.step_stored(mesh, written) {
+            Ok(()) => Ok(write),
+            Err(e) => {
+                write.over(false);
+                Err(e)
+            }
+        }
+    }
+
+    /// Ends the write, and returns whether it left the blob whole and
+    /// pinned. `stored`: whether its pin was stored.
+    fn over(&mut self, stored: bool) -> bool {
+        self.over = true;
+        let over = Input::WriteOver {
+            write: self.write,
+            blob: self.id,
+            holder: self.rt.holder.clone(),
+            stored,
+        };
+        let unpinned = self.rt.step_stored(&self.mesh, over);
+        if let Err(f) = unpinned {
+            // The pins are written again at the next repair.
+            self.mesh.fault(f.message);
+        }
+        let mut ended = self.rt.ended.lock().expect("ended writes lock");
+        ended.remove(&self.write).unwrap_or(false)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if !self.over {
+            self.over(false);
+        }
     }
 }
 
@@ -542,6 +598,8 @@ struct Batch {
 pub(crate) struct Place<'a> {
     /// This worker.
     pub(crate) me: WorkerId,
+    /// Its incarnation.
+    pub(crate) incarnation: Incarnation,
     /// The service.
     pub(crate) service: &'a str,
     /// The group's seed.
@@ -575,6 +633,11 @@ pub(crate) struct BlobRt {
     /// Writes hold it shared, collection exclusive, so that a collection
     /// never removes a chunk a write stored and has not pinned yet.
     collecting: tokio::sync::RwLock<()>,
+    /// The number of the next write.
+    writes: AtomicU64,
+    /// The writes that are over and not told yet: whether each left its
+    /// blob whole and pinned.
+    ended: Mutex<BTreeMap<u64, bool>>,
     corrupt: AtomicU64,
 }
 
@@ -582,8 +645,10 @@ pub(crate) struct BlobRt {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct PinRecord {
-    /// The holders that pin it on this worker.
-    holders: Vec<serde_bytes_vec::Bytes>,
+    /// The other workers' holders that pin it on this worker. In a record
+    /// without them, their workers pin it here again as the view changes.
+    #[serde(default)]
+    pinners: Vec<PinnerRecord>,
     sources: Vec<WorkerId>,
     /// This worker's own pins.
     #[serde(default)]
@@ -592,56 +657,65 @@ struct PinRecord {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct MineRecord {
-    holder: serde_bytes_vec::Bytes,
-    unpinning: bool,
-    sent: Vec<WorkerId>,
+struct PinnerRecord {
+    worker: WorkerId,
+    #[serde(with = "crate::wire::plain_bytes")]
+    holder: Vec<u8>,
+    number: wire::PinNumber,
 }
 
-/// Byte strings in CBOR records.
-mod serde_bytes_vec {
-    /// A byte string.
-    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    #[serde(transparent)]
-    pub(super) struct Bytes(#[serde(with = "crate::wire::plain_bytes")] pub(super) Vec<u8>);
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MineRecord {
+    #[serde(with = "crate::wire::plain_bytes")]
+    holder: Vec<u8>,
+    #[serde(default)]
+    number: wire::PinNumber,
+    unpinning: bool,
+    #[serde(default)]
+    pinned_on: Vec<(WorkerId, wire::PinNumber)>,
 }
 
 impl From<PinRecord> for Pins {
     fn from(record: PinRecord) -> Self {
-        Self {
-            holders: record.holders.into_iter().map(|h| h.0).collect(),
-            sources: record.sources,
-            mine: record
-                .mine
-                .into_iter()
-                .map(|m| MyPin {
-                    holder: m.holder.0,
-                    unpinning: m.unpinning,
-                    sent: m.sent,
-                })
+        let pinner = |p: PinnerRecord| Pinner {
+            worker: p.worker,
+            holder: p.holder,
+            number: p.number.into(),
+        };
+        let mine = |m: MineRecord| MyPin {
+            holder: m.holder,
+            number: m.number.into(),
+            unpinning: m.unpinning,
+            sent: (m.pinned_on.into_iter())
+                .map(|(w, n)| (w, n.into()))
                 .collect(),
+        };
+        Self {
+            pinners: record.pinners.into_iter().map(pinner).collect(),
+            sources: record.sources,
+            mine: record.mine.into_iter().map(mine).collect(),
         }
     }
 }
 
 impl From<Pins> for PinRecord {
     fn from(pins: Pins) -> Self {
+        let pinner = |p: Pinner| PinnerRecord {
+            worker: p.worker,
+            holder: p.holder,
+            number: p.number.into(),
+        };
+        let mine = |m: MyPin| MineRecord {
+            holder: m.holder,
+            number: m.number.into(),
+            unpinning: m.unpinning,
+            pinned_on: (m.sent.into_iter()).map(|(w, n)| (w, n.into())).collect(),
+        };
         Self {
-            holders: pins
-                .holders
-                .into_iter()
-                .map(serde_bytes_vec::Bytes)
-                .collect(),
+            pinners: pins.pinners.into_iter().map(pinner).collect(),
             sources: pins.sources,
-            mine: pins
-                .mine
-                .into_iter()
-                .map(|m| MineRecord {
-                    holder: serde_bytes_vec::Bytes(m.holder),
-                    unpinning: m.unpinning,
-                    sent: m.sent,
-                })
-                .collect(),
+            mine: pins.mine.into_iter().map(mine).collect(),
         }
     }
 }
@@ -682,6 +756,7 @@ impl BlobRt {
         }
         let settings = Settings {
             me: place.me,
+            incarnation: place.incarnation,
             salt: GroupSalt::derive(place.seed),
             domain: format!("{}/state/{name}", place.service).into_bytes(),
             replicas: options.replicas.unwrap_or(place.replicas),
@@ -700,6 +775,8 @@ impl BlobRt {
             items,
             pins,
             queue: Mutex::default(),
+            writes: AtomicU64::new(0),
+            ended: Mutex::default(),
             carrying: Mutex::default(),
             unreachable: Arc::default(),
             changed: watch::channel(0).0,
@@ -844,6 +921,11 @@ impl BlobRt {
                         }
                         Some((id, written, Input::Unsaved(id)))
                     }
+                    Output::WriteOver(write, whole) => {
+                        let mut ended = self.ended.lock().expect("ended writes lock");
+                        ended.insert(write, whole);
+                        None
+                    }
                     Output::Send(to, message) => {
                         if about(&message).is_none_or(|id| !unsaved.contains(&id)) {
                             let message = self.to_wire(message);
@@ -897,16 +979,9 @@ impl BlobRt {
         self.items.manifest(id)
     }
 
-    /// Pins `id` for `holder` here and on the replica set. `written` is the
-    /// manifest of a blob just stored here.
-    fn pin_mine(
-        &self,
-        mesh: &Arc<Mesh>,
-        id: BlobId,
-        written: Option<Manifest>,
-        holder: &[u8],
-    ) -> Result<(), Failure> {
-        let manifest = written.or_else(|| self.stored_manifest(mesh, id));
+    /// Pins `id` for `holder` here and on the replica set.
+    fn pin_mine(&self, mesh: &Arc<Mesh>, id: BlobId, holder: &[u8]) -> Result<(), Failure> {
+        let manifest = self.stored_manifest(mesh, id);
         self.step_stored(
             mesh,
             Input::Pin {
@@ -1021,24 +1096,41 @@ impl BlobRt {
                 blob,
                 manifest,
                 holder,
+                number,
                 sources,
             } => wire::BlobMessage::Pin {
                 blob: blob.0.to_vec(),
                 manifest: manifest.map(|m| m.encode()),
                 holder,
+                number: number.into(),
                 sources,
             },
-            BlobMessage::Unpin { blob, holder } => wire::BlobMessage::Unpin {
+            BlobMessage::Unpin {
+                blob,
+                holder,
+                number,
+            } => wire::BlobMessage::Unpin {
                 blob: blob.0.to_vec(),
                 holder,
+                number: number.into(),
             },
-            BlobMessage::Pinned { blob, holder } => wire::BlobMessage::Pinned {
+            BlobMessage::Pinned {
+                blob,
+                holder,
+                number,
+            } => wire::BlobMessage::Pinned {
                 blob: blob.0.to_vec(),
                 holder,
+                number: number.into(),
             },
-            BlobMessage::Unpinned { blob, holder } => wire::BlobMessage::Unpinned {
+            BlobMessage::Unpinned {
+                blob,
+                holder,
+                number,
+            } => wire::BlobMessage::Unpinned {
                 blob: blob.0.to_vec(),
                 holder,
+                number: number.into(),
             },
             BlobMessage::Get(hash) => wire::BlobMessage::Get {
                 hash: hash.to_vec(),
@@ -1094,6 +1186,7 @@ impl BlobRt {
                 blob,
                 manifest,
                 holder,
+                number,
                 sources,
             } => {
                 let Some(blob) = hash32(&blob).map(BlobId) else {
@@ -1108,27 +1201,43 @@ impl BlobRt {
                     blob,
                     manifest,
                     holder,
+                    number: number.into(),
                     sources,
                 }
             }
-            wire::BlobMessage::Unpin { blob, holder } => match hash32(&blob) {
+            wire::BlobMessage::Unpin {
+                blob,
+                holder,
+                number,
+            } => match hash32(&blob) {
                 Some(blob) => BlobMessage::Unpin {
                     blob: BlobId(blob),
                     holder,
+                    number: number.into(),
                 },
                 None => return,
             },
-            wire::BlobMessage::Pinned { blob, holder } => match hash32(&blob) {
+            wire::BlobMessage::Pinned {
+                blob,
+                holder,
+                number,
+            } => match hash32(&blob) {
                 Some(blob) => BlobMessage::Pinned {
                     blob: BlobId(blob),
                     holder,
+                    number: number.into(),
                 },
                 None => return,
             },
-            wire::BlobMessage::Unpinned { blob, holder } => match hash32(&blob) {
+            wire::BlobMessage::Unpinned {
+                blob,
+                holder,
+                number,
+            } => match hash32(&blob) {
                 Some(blob) => BlobMessage::Unpinned {
                     blob: BlobId(blob),
                     holder,
+                    number: number.into(),
                 },
                 None => return,
             },
