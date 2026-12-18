@@ -1,6 +1,9 @@
 //! Workers that start together: one group, whoever comes first, and what a
 //! worker does that nobody admits (protocol.md, section 9.7).
 
+// The tests act as programs do: they wait on the clock.
+#![allow(clippy::disallowed_methods)]
+
 use std::net::UdpSocket;
 use std::time::Duration;
 

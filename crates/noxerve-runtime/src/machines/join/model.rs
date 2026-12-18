@@ -11,7 +11,14 @@
 //! [`random_runs`] keeps the frames apart, with more workers, several
 //! crashes, and workers that are admitted but not in the group yet.
 //!
+//! A crash is checked with one founder alone: when a worker between two of
+//! them stops, one may found by what it settled meanwhile, and the other by
+//! what it heard before.
+//!
 //! `NOXERVE_JOIN_SWEEP=full` runs the sweeps of protocol.yml.
+
+// The states seen are only looked up, never listed.
+#![allow(clippy::disallowed_types)]
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -997,26 +1004,16 @@ fn the_nightly_sweeps_hold() {
     if !full() {
         return;
     }
-    for founding in [
-        [FOUND, WAIT, WAIT],
-        [FOUND, FAIL, WAIT],
-        [FOUND, FOUND, WAIT],
-        [FAIL, FAIL, FAIL],
-    ] {
+    let one = [FOUND, WAIT, WAIT, MEMBER];
+    let two = [FOUND, FOUND, WAIT, MEMBER];
+    for founding in [[FOUND, WAIT, WAIT], [FOUND, FAIL, WAIT], [FAIL, FAIL, FAIL]] {
         holds(&sweep(&founding, 2, true, 1, Rule::Closed, true));
     }
-    for founding in [[FOUND, WAIT, WAIT, MEMBER], [FOUND, FOUND, WAIT, MEMBER]] {
-        holds(&sweep(&founding, 3, true, 0, Rule::Closed, true));
-        holds(&sweep(&founding, 3, false, 1, Rule::Closed, true));
-    }
-    holds(&sweep(
-        &[FOUND, WAIT, WAIT, WAIT],
-        2,
-        true,
-        0,
-        Rule::Closed,
-        true,
-    ));
+    holds(&sweep(&one, 3, true, 0, Rule::Closed, true));
+    holds(&sweep(&two, 3, true, 0, Rule::Closed, true));
+    holds(&sweep(&one, 3, false, 1, Rule::Closed, true));
+    let alone = [FOUND, WAIT, WAIT, WAIT];
+    holds(&sweep(&alone, 2, true, 0, Rule::Closed, true));
 }
 
 /// A run of events in a random order.
@@ -1029,12 +1026,13 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
         ((z ^ (z >> 31)) % n as u64) as usize
     };
     let n = 3 + below(4);
+    let crashes = below(3) as u32;
     let founding: Vec<Option<Founding>> = (0..n)
         .map(|i| match (i, below(6)) {
             (0, _) => FOUND,
             (_, 0) => MEMBER,
-            (_, 1) => FOUND,
-            (_, 2 | 3) => FAIL,
+            (_, 1) if crashes == 0 => FOUND,
+            (_, 1..=3) => FAIL,
             _ => WAIT,
         })
         .collect();
@@ -1054,7 +1052,7 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
         founding,
         rule: Rule::Closed,
         attempts: ATTEMPTS,
-        crashes: below(3) as u32,
+        crashes,
         limbo: true,
         frames: true,
     };

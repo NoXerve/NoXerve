@@ -2183,6 +2183,7 @@ async fn run_wasm(mut hosted: Hosted, events: Events, mut stopped: oneshot::Rece
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::wire::Frame;
     use noxerve_net::Link as _;
 
     /// A member at a Unix socket under `dir` that refuses every join with
