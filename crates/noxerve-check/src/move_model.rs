@@ -331,6 +331,19 @@ impl MoveModel {
         }
     }
 
+    /// A hold used by voters 1 to 3, which movers 20 and 21 move to all
+    /// five and to `to`: a majority of the old set freezes and seals, so
+    /// one voter of it may miss either, and either mover may hear of the
+    /// other's move from one voter only.
+    pub fn of_three(to: &[WorkerId], horizon: u64, faults: u8) -> Self {
+        Self {
+            voters: (1..=5).collect(),
+            from: vec![1, 2, 3],
+            movers: vec![(20, (1..=5).collect()), (21, to.to_vec())],
+            ..Self::new(to, horizon, faults)
+        }
+    }
+
     fn config(&self) -> HoldConfig {
         HoldConfig::new(self.from.iter().copied())
             .map(|c| {

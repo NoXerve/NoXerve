@@ -3,7 +3,8 @@
 //!
 //! The bounds: a hold used by one voter, held by one candidate while
 //! another contends, two movers to sets of three, and a run of rounds
-//! enough for both to move and the hold to change holders on the new set.
+//! enough for both to move and the hold to change holders on the new set;
+//! and the same for a hold used by three voters, which moves to five.
 //! The fault budget is 1 here; `NOXERVE_MOVE_FAULTS` changes it.
 
 use std::time::Instant;
@@ -103,6 +104,26 @@ fn a_hold_moves_from_one_voter_to_three_with_one_holder_per_epoch() {
 fn two_movers_with_different_sets_move_the_hold_to_one() {
     let m = MoveModel::new(&[1, 2, 4], HORIZON, faults());
     check(&m, &["the hold moved", "a mover is outbid"]);
+}
+
+/// The set that moves has three voters, and a majority of them decides: one
+/// may miss the freeze or the seal, and two movers with different sets may
+/// each reach some of them first. The hold moves to one set alone, and no
+/// epoch is held twice.
+#[test]
+fn a_hold_moves_from_three_voters_to_one_set_of_more() {
+    let m = MoveModel::of_three(&[1, 2, 3, 4], HORIZON, faults());
+    check(
+        &m,
+        &[
+            "the hold moved",
+            "a voter frozen on the old set is installed on the new one",
+            "a mover is outbid",
+            "a confirm is refused with Moving",
+            "the holder confirms on the new set",
+            "a new epoch on the new set",
+        ],
+    );
 }
 
 /// A planted bug: a voter that promised a move still grants and confirms
