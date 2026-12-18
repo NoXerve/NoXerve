@@ -42,7 +42,12 @@ pub mod balance;
 pub mod draw;
 pub mod fanout;
 pub mod hierarchy;
+mod rank;
 pub mod select;
+
+use std::sync::Arc;
+
+use rank::{Scorer, first};
 
 /// Identifies a worker: derived from its peer ID, unique across a deployment.
 pub type WorkerId = u64;
@@ -69,13 +74,7 @@ impl GroupSalt {
     }
 
     pub(crate) fn score(&self, domain: &[u8], key: &[u8], worker: WorkerId) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new_keyed(&self.0);
-        hasher.update(&(domain.len() as u64).to_be_bytes());
-        hasher.update(domain);
-        hasher.update(&(key.len() as u64).to_be_bytes());
-        hasher.update(key);
-        hasher.update(&worker.to_be_bytes());
-        *hasher.finalize().as_bytes()
+        Scorer::new(self, domain, key).score(worker)
     }
 }
 
@@ -89,10 +88,11 @@ impl std::fmt::Debug for GroupSalt {
 ///
 /// Every deterministic computation takes a view as input, so two workers
 /// that disagree can at least tell that they disagree (different epochs).
+/// A clone shares the member list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     epoch: u64,
-    members: Vec<WorkerId>,
+    members: Arc<[WorkerId]>,
 }
 
 impl View {
@@ -101,7 +101,10 @@ impl View {
         let mut members: Vec<_> = members.into_iter().collect();
         members.sort_unstable();
         members.dedup();
-        Self { epoch, members }
+        Self {
+            epoch,
+            members: members.into(),
+        }
     }
 
     /// The epoch number. Strictly increases with every membership change.
@@ -126,14 +129,10 @@ impl View {
 /// `domain` separates independent uses (task placement, replica sets,
 /// variable homes...) so they do not all land on the same workers.
 pub fn place(salt: &GroupSalt, view: &View, domain: &[u8], key: &[u8], k: usize) -> Vec<WorkerId> {
-    let mut scored: Vec<([u8; 32], WorkerId)> = view
-        .members
-        .iter()
-        .map(|&w| (salt.score(domain, key, w), w))
-        .collect();
+    let mut scorer = Scorer::new(salt, domain, key);
     // Highest score wins; ties are impossible in practice but broken by id.
-    scored.sort_unstable_by(|a, b| b.cmp(a));
-    scored.into_iter().take(k).map(|(_, w)| w).collect()
+    let scored = view.members.iter().map(|&w| (scorer.score(w), w));
+    first(scored, k).into_iter().map(|(_, w)| w).collect()
 }
 
 /// What a node (a machine) offers, as its host states it.
@@ -190,11 +189,12 @@ pub fn place_on<'a>(
     key: &[u8],
     k: usize,
 ) -> Vec<WorkerId> {
+    let mut scorer = Scorer::new(salt, domain, key);
     let mut scored: Vec<(u128, [u8; 32], WorkerId)> = nodes
         .into_iter()
         .filter(|(_, p)| needs.met_by(p))
         .map(|(w, p)| {
-            let score = salt.score(domain, key, w);
+            let score = scorer.score(w);
             (weighted_score(&score, u64::from(p.weight)), score, w)
         })
         .collect();

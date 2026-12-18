@@ -17,6 +17,7 @@ mod gone;
 mod holds;
 mod joins;
 mod passed;
+mod sizes;
 mod starts;
 mod twice;
 

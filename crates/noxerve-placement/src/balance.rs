@@ -27,11 +27,11 @@
 //! 2a)` and `2a + 1` for attempt `a` ([`call_pair`]), so a call's choice
 //! does not depend on the choices of other calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use crate::WorkerId;
 use crate::draw::{DrawKey, Purpose, draw, index};
+use crate::{View, WorkerId};
 
 /// A small, seeded pseudo-random generator (SplitMix64, Steele, Lea and
 /// Flood), for a choice that needs many numbers at one position: seed it
@@ -195,20 +195,58 @@ pub fn two_choices(
         .collect();
     others.sort_unstable();
     others.dedup();
-    let mut candidates: Vec<WorkerId> = local.into_iter().collect();
-    match others.len() {
-        0 => {}
-        1 => candidates.push(others[0]),
+    cheapest(local, others.len(), |i| others[i], cost, pair)
+}
+
+/// [`two_choices`] over the members of `view` without those in `except`,
+/// which it does not list: the two drawn are found by their index, past the
+/// few left out. Costs the logarithm of the view for each of those, whatever
+/// the size of the view.
+pub fn two_choices_in(
+    view: &View,
+    except: &[WorkerId],
+    local: Option<WorkerId>,
+    cost: impl Fn(WorkerId) -> f64,
+    pair: (u64, u64),
+) -> Option<WorkerId> {
+    let members = view.members();
+    let local = local.filter(|l| view.contains(*l) && !except.contains(l));
+    // The places in the view that are left out, in ascending order.
+    let mut out: Vec<usize> = except
+        .iter()
+        .chain(&local)
+        .filter_map(|w| members.binary_search(w).ok())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    let at = |i: usize| {
+        let place = out.iter().fold(i, |i, &o| if o <= i { i + 1 } else { i });
+        members[place]
+    };
+    cheapest(local, members.len() - out.len(), at, cost, pair)
+}
+
+/// The cheapest of `local` and the two that `pair` draws among `n` others,
+/// where `at` gives each by its index; the first of the cheapest.
+fn cheapest(
+    local: Option<WorkerId>,
+    n: usize,
+    at: impl Fn(usize) -> WorkerId,
+    cost: impl Fn(WorkerId) -> f64,
+    pair: (u64, u64),
+) -> Option<WorkerId> {
+    let drawn = match n {
+        0 => [None, None],
+        1 => [Some(at(0)), None],
         n => {
             let a = index(pair.0, n);
             // A second index, distinct from the first.
             let b = (a + 1 + index(pair.1, n - 1)) % n;
-            candidates.push(others[a]);
-            candidates.push(others[b]);
+            [Some(at(a)), Some(at(b))]
         }
-    }
+    };
     let mut best: Option<(WorkerId, f64)> = None;
-    for w in candidates {
+    for w in local.into_iter().chain(drawn.into_iter().flatten()) {
         let c = cost(w);
         if best.is_none_or(|(_, b)| c < b) {
             best = Some((w, c));
@@ -266,6 +304,8 @@ struct Peer {
 pub struct Loads {
     config: LoadConfig,
     peers: BTreeMap<WorkerId, Peer>,
+    /// The workers with a call in flight.
+    busy: BTreeSet<WorkerId>,
 }
 
 impl Loads {
@@ -274,6 +314,7 @@ impl Loads {
         Loads {
             config,
             peers: BTreeMap::new(),
+            busy: BTreeSet::new(),
         }
     }
 
@@ -285,6 +326,7 @@ impl Loads {
     /// A call to `worker` starts.
     pub fn begin(&mut self, worker: WorkerId) {
         self.peers.entry(worker).or_default().in_flight += 1;
+        self.busy.insert(worker);
     }
 
     /// A call to `worker` that started at `now - took` ended at `now`.
@@ -295,6 +337,9 @@ impl Loads {
         let penalty = self.config.penalty;
         let peer = self.peers.entry(worker).or_default();
         peer.in_flight = peer.in_flight.saturating_sub(1);
+        if peer.in_flight == 0 {
+            self.busy.remove(&worker);
+        }
         let sample = if ok { took } else { took.max(penalty) }.as_nanos() as f64;
         let current = decayed(peer, now, tau);
         peer.latency = Some(match current {
@@ -346,6 +391,60 @@ impl Loads {
     /// over the key's full `ranked` list, by calls in flight.
     pub fn bounded_order(&self, ranked: &[WorkerId]) -> Vec<WorkerId> {
         bounded_order(ranked, |w| self.in_flight(w), self.config.bound)
+    }
+
+    /// The first `few` workers that a call with a key tries, from the
+    /// beginning of its ranking alone: those of [`bounded_order`] over the
+    /// whole ranking, the workers of a lower `class` first.
+    ///
+    /// The ranking is of the members of `view` but `without`, and `top` is
+    /// its beginning, or all of it. Only the workers with a call in flight
+    /// are looked at besides. The default class must be the lowest. `None`
+    /// if the answer depends on workers further down: give more of the
+    /// ranking, at last all of it.
+    pub fn first_few<C: Ord + Default>(
+        &self,
+        view: &View,
+        without: Option<WorkerId>,
+        top: &[WorkerId],
+        few: usize,
+        class: impl Fn(WorkerId) -> C,
+    ) -> Option<Vec<WorkerId>> {
+        let without = without.filter(|&w| view.contains(w));
+        let n = view.members().len() - usize::from(without.is_some());
+        let whole = top.len() >= n;
+        let total = (self.busy.iter())
+            .filter(|&&w| view.contains(w) && Some(w) != without)
+            .fold(0u64, |sum, &w| sum.saturating_add(self.in_flight(w)));
+        let capacity = self.config.bound.capacity(total.saturating_add(1), n);
+        let chosen = top.iter().position(|&w| self.in_flight(w) < capacity);
+        if chosen.is_none() && !whole {
+            return None;
+        }
+        let chosen = chosen.unwrap_or(0);
+        let mut order: Vec<(C, bool, usize)> = (top.iter().enumerate())
+            .map(|(i, &w)| (class(w), i != chosen, i))
+            .collect();
+        order.sort_unstable();
+        // Nobody further down comes before a worker of the lowest class.
+        let best = |o: &(C, bool, usize)| o.0 == C::default();
+        if !whole && !order.get(few.max(1) - 1).is_some_and(best) {
+            return None;
+        }
+        Some(order.iter().take(few).map(|o| top[o.2]).collect())
+    }
+
+    /// Where a call without a key goes: [`two_choices_in`] the view, by
+    /// [`Loads::cost`] at `now`, without the workers in `except`.
+    pub fn choose_in(
+        &self,
+        view: &View,
+        except: &[WorkerId],
+        local: Option<WorkerId>,
+        now: Duration,
+        pair: (u64, u64),
+    ) -> Option<WorkerId> {
+        two_choices_in(view, except, local, |w| self.cost(w, now), pair)
     }
 
     /// Where a call without a key goes: [`two_choices`] among `members` at
