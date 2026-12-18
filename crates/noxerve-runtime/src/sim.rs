@@ -20,6 +20,8 @@
 //! delay. While two machines are cut off from each other
 //! ([`World::cut`]), nothing passes between them; a link that stays cut for
 //! [`BREAK`] breaks at both ends, as a link whose peer does not answer.
+//! [`World::stall`] holds what goes one way between two machines while the
+//! rest passes, and [`World::snap`] loses what is under way between them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -71,6 +73,13 @@ pub(crate) enum Step {
     Sent(Duration, u64, [u8; 8]),
 }
 
+/// Whether what goes from the first machine to the second waits from this
+/// frame on, which is about to be sent.
+type Holds = Box<dyn FnMut(u64, u64, &wire::Frame) -> bool + Send>;
+
+/// Called whenever the clock moves.
+type Looks = Box<dyn FnMut() + Send>;
+
 /// A task that is not being run.
 struct Waiting {
     home: u64,
@@ -119,6 +128,12 @@ struct State {
     pipes: BTreeMap<u64, Pipe>,
     /// The pairs of machines cut off from each other, the smaller first.
     cuts: BTreeSet<(u64, u64)>,
+    /// From one machine to another: what is sent there waits on its way.
+    stalls: BTreeSet<(u64, u64)>,
+    /// What a scripted run stalls.
+    holds: Option<Holds>,
+    /// Someone who looks on, and changes nothing.
+    looks: Option<Looks>,
     /// The machine each home runs on.
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
@@ -138,6 +153,11 @@ impl State {
 
     fn is_cut(&self, (a, b): (u64, u64)) -> bool {
         self.cuts.contains(&(a.min(b), a.max(b)))
+    }
+
+    /// Whether what goes from one machine to the other waits.
+    fn is_held(&self, ends: (u64, u64)) -> bool {
+        self.is_cut(ends) || self.stalls.contains(&ends)
     }
 
     /// Notes that `home` did `what`, if its worker was shut down before.
@@ -180,6 +200,9 @@ impl World {
                 listeners: BTreeMap::new(),
                 pipes: BTreeMap::new(),
                 cuts: BTreeSet::new(),
+                stalls: BTreeSet::new(),
+                holds: None,
+                looks: None,
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
                 silent: BTreeSet::new(),
@@ -303,6 +326,11 @@ impl World {
             for waker in due.into_values() {
                 waker.wake();
             }
+            let looks = self.lock().looks.take();
+            if let Some(mut looks) = looks {
+                looks();
+                self.lock().looks = Some(looks);
+            }
             return true;
         }
         let n = s.ready.len() as u64;
@@ -393,6 +421,54 @@ impl World {
         let mut s = self.lock();
         s.cuts.remove(&(a.min(b), a.max(b)));
         self.wake(s, |_| true);
+    }
+
+    /// For `wait`, what machine `from` sends to machine `to` waits on its
+    /// way, and then arrives in order. The other way, and between other
+    /// machines, everything passes.
+    pub(crate) fn stall(&self, from: u64, to: u64, wait: Duration) {
+        if !self.lock().stalls.insert((from, to)) {
+            return;
+        }
+        let world = self.clone();
+        self.spawn(async move {
+            world.sleep(wait).await;
+            let mut s = world.lock();
+            s.stalls.remove(&(from, to));
+            world.wake(s, |p| p.ends == (from, to));
+        });
+    }
+
+    /// Calls `looks` whenever the clock moves. It draws nothing from the
+    /// seed, so a run goes the same with it and without it.
+    pub(crate) fn look(&self, looks: impl FnMut() + Send + 'static) {
+        self.lock().looks = Some(Box::new(looks));
+    }
+
+    /// Asks `holds` of every frame that is sent, until the next call. If it
+    /// says so, what goes the same way waits from that frame on, until
+    /// [`World::pass`].
+    pub(crate) fn hold(&self, holds: impl FnMut(u64, u64, &wire::Frame) -> bool + Send + 'static) {
+        self.lock().holds = Some(Box::new(holds));
+    }
+
+    /// From now on, what machine `from` sends to machine `to` waits, until
+    /// [`World::pass`].
+    pub(crate) fn stop(&self, from: u64, to: u64) {
+        self.lock().stalls.insert((from, to));
+    }
+
+    /// What waits on its way from machine `from` to machine `to` arrives.
+    pub(crate) fn pass(&self, from: u64, to: u64) {
+        let mut s = self.lock();
+        s.stalls.remove(&(from, to));
+        self.wake(s, |p| p.ends == (from, to));
+    }
+
+    /// The links between machines `a` and `b` break at once, and what is
+    /// under way on them is lost. A new link opens as it did before.
+    pub(crate) fn snap(&self, a: u64, b: u64) {
+        self.break_pipes(|p| p.ends == (a, b) || p.ends == (b, a));
     }
 
     /// Breaks the links that `which` picks.
@@ -633,11 +709,12 @@ impl Link for Home {
                     addr: addr.clone(),
                 });
             };
+            // One that began before its worker was shut down may still end.
+            self.world.lock().heard(self.id, "dialed");
             let takes = Duration::from_micros(1_000 + self.world.draw(20_000));
             self.world.sleep(takes).await;
             let found = {
                 let mut s = self.world.lock();
-                s.heard(self.id, "dialed");
                 match s.listeners.get(port) {
                     None => return Err(LinkError::Handshake("nothing listens there".into())),
                     Some(l) => {
@@ -781,10 +858,18 @@ impl Connection for End {
             let now = s.now;
             let takes = Duration::from_micros(100 + s.rng.below(10_000));
             s.steps.push(Step::Sent(now, self.out, trace_of(&frame)));
-            let pipe = s.pipes.get_mut(&self.out).expect("a pipe");
+            let pipe = &s.pipes[&self.out];
             if pipe.ended || pipe.broken {
                 return Err(LinkError::Closed);
             }
+            let (from, to) = pipe.ends;
+            if let Some(mut holds) = s.holds.take() {
+                if wire::decode(&frame).is_ok_and(|f| holds(from, to, &f)) {
+                    s.stalls.insert((from, to));
+                }
+                s.holds = Some(holds);
+            }
+            let pipe = s.pipes.get_mut(&self.out).expect("a pipe");
             pipe.last = pipe.last.max(now + takes);
             pipe.frames.push_back((pipe.last, frame));
             let (home, moved) = (pipe.homes.0, pipe.moved.clone());
@@ -803,11 +888,11 @@ impl Connection for End {
             changed.as_mut().enable();
             let found = {
                 let mut s = self.world.lock();
-                let (now, cut) = (s.now, s.is_cut(s.pipes[&self.into].ends));
+                let (now, held) = (s.now, s.is_held(s.pipes[&self.into].ends));
                 let pipe = s.pipes.get_mut(&self.into).expect("a pipe");
                 match pipe.frames.front() {
                     _ if pipe.broken => Found::Over(Err(LinkError::Closed)),
-                    _ if cut => Found::Nothing,
+                    _ if held => Found::Nothing,
                     Some(&(at, _)) if at <= now => {
                         Found::Frame(pipe.frames.pop_front().expect("a frame").1)
                     }
@@ -843,5 +928,7 @@ impl Drop for End {
     }
 }
 
+#[cfg(test)]
+mod growths;
 #[cfg(test)]
 mod tests;
