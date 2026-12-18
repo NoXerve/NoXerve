@@ -622,6 +622,8 @@ impl Bus {
                 w.catching_up = false;
                 self.input(id, Input::Pins(pins::Input::Stored));
             }
+            // No worker of this world loses its state.
+            pins::Output::Told { .. } | pins::Output::Unheard(_) => {}
             pins::Output::Settled | pins::Output::Grown => {}
         }
     }
@@ -1206,6 +1208,7 @@ impl Bus {
                             universe,
                             view,
                             complete,
+                            lost: false,
                         }),
                     );
                 }

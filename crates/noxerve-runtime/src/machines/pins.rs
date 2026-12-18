@@ -57,6 +57,21 @@
 //! What this does not cover: a pin only workers that are down hold. A
 //! worker that left the view is named, and placed over, but not waited for:
 //! one that is gone for good would keep every later worker from settling.
+//!
+//! **After a loss.** A worker that lost its state may have held a pin that
+//! only a worker that is down knows as well. So it keeps the workers it
+//! knows of and has not **heard** since the loss, those whose complete
+//! answer it never got, also across restarts ([`Pins::unheard`]). It asks
+//! each as it enters the view, and takes the pins it names
+//! ([`Output::Told`]); until then it accepts no first set whose other
+//! quorum members it has not heard ([`Pins::withholds`]). If the object was
+//! used before the loss, a quorum of its first set held it: one of those
+//! was heard, and named it, or the set is withheld.
+//!
+//! Two workers that lost their state and ask each other would wait for
+//! each other for ever. The answer of a worker that lost its state, and
+//! has not caught up, says so. For another that did too it counts as that
+//! of a worker that is down: it goes on, and asks again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -110,6 +125,9 @@ pub(crate) enum Input {
         /// This worker lost the state it had: it may have been pinned.
         lost: bool,
     },
+    /// The driver stored the pins of this object that this worker named
+    /// ([`Output::Told`]).
+    Took(WorkerId, Object),
     /// A tick of the pacer.
     Tick,
     /// Worker `from` answered listing `id` about `object`: the pins it
@@ -133,6 +151,9 @@ pub(crate) enum Input {
         /// its state and has not caught up, and while the worker that
         /// answered waits for a newcomer ([`Pins::awaits_newcomer`]).
         complete: bool,
+        /// Whether the worker that answered lost its state and has not
+        /// caught up.
+        lost: bool,
     },
     /// The driver stored what [`Output::Learned`] gave.
     Stored,
@@ -157,6 +178,20 @@ pub(crate) enum Output {
     /// each key's replica, and each hold's voter set ([`Pins::hold_set`]),
     /// then give [`Input::Stored`].
     Learned(BTreeMap<Key, PinnedSet>),
+    /// After the catch-up, worker `from`, not heard since this worker lost
+    /// its state, named these pins of `object`: store a replica for each
+    /// key that has none, then give [`Input::Took`].
+    Told {
+        /// Who named them.
+        from: WorkerId,
+        /// What of.
+        object: Object,
+        /// The pins, by key.
+        pins: Vec<(Vec<u8>, PinnedSet)>,
+    },
+    /// These workers are not heard since this worker lost its state: store
+    /// them.
+    Unheard(Vec<WorkerId>),
     /// The worker is settled: a first set may be chosen now.
     Settled,
     /// The universe grew after the worker settled.
@@ -196,8 +231,6 @@ struct CatchUp {
     /// The listings not answered yet, by object and worker; `None` before
     /// [`Input::CatchUp`].
     pending: Option<BTreeSet<(Object, WorkerId)>>,
-    /// What to learn the pins of.
-    objects: Vec<Object>,
     /// Those that answered, and whose links closed since.
     again: BTreeSet<WorkerId>,
     /// Per register key, the sets named, and by whom.
@@ -219,8 +252,15 @@ pub(crate) struct Pins {
     catch_up: Option<CatchUp>,
     /// The workers it asked as it caught up.
     asked: BTreeSet<WorkerId>,
+    /// Of those, the ones that answered in full.
+    heard: BTreeSet<WorkerId>,
     /// This worker lost the state it had before it caught up.
     lost: bool,
+    /// The objects whose pins it learns.
+    objects: Vec<Object>,
+    /// The workers it has not heard since it lost its state, each with the
+    /// objects it has not named the pins of.
+    unheard: BTreeMap<WorkerId, BTreeSet<Object>>,
     /// The first view is complete.
     complete: bool,
     settled: bool,
@@ -242,7 +282,10 @@ impl Pins {
             newcomers: BTreeSet::new(),
             catch_up: None,
             asked: BTreeSet::new(),
+            heard: BTreeSet::new(),
             lost: false,
+            objects: Vec::new(),
+            unheard: BTreeMap::new(),
             complete: false,
             settled: false,
             named: BTreeMap::new(),
@@ -262,6 +305,34 @@ impl Pins {
         if catching_up {
             self.catch_up.get_or_insert_with(CatchUp::default);
         }
+    }
+
+    /// Takes in the workers a run before had not heard since it lost its
+    /// state, and the `objects` whose pins they are asked for: part of
+    /// building the machine, as [`restore`](Self::restore).
+    pub(crate) fn restore_unheard(
+        &mut self,
+        objects: Vec<Object>,
+        unheard: impl IntoIterator<Item = WorkerId>,
+    ) {
+        for worker in unheard {
+            let owed = objects.iter().cloned().collect();
+            self.unheard.insert(worker, owed);
+        }
+        self.objects = objects;
+    }
+
+    /// The workers this one has not heard since it lost its state, sorted.
+    pub(crate) fn unheard(&self) -> Vec<WorkerId> {
+        self.unheard.keys().copied().collect()
+    }
+
+    /// Whether this worker, which holds no pin of an object, may have held
+    /// one to `set` before it lost its state: with it, those of `set` that
+    /// it has not heard since make a quorum.
+    pub(crate) fn withholds(&self, set: &[WorkerId]) -> bool {
+        let unheard = set.iter().filter(|w| self.unheard.contains_key(w));
+        unheard.count() >= (set.len() / 2).max(1)
     }
 
     /// The workers a first set is placed among: the universe and `with`,
@@ -302,6 +373,7 @@ impl Pins {
         if self.catch_up.is_none() {
             self.named.clear();
             self.asked.clear();
+            self.heard.clear();
             self.resend = Every::new(RESEND_TICKS);
         }
     }
@@ -339,9 +411,26 @@ impl Pins {
         self.named.get(name).map_or(&[], Vec::as_slice)
     }
 
+    /// Asks `workers`, of those not heard since the loss, for the pins they
+    /// have not named, once this worker caught up.
+    fn ask_unheard(&self, workers: &BTreeSet<WorkerId>, out: &mut Vec<Output>) {
+        if self.catch_up.is_some() {
+            return;
+        }
+        for (to, owed) in &self.unheard {
+            for object in owed.iter().filter(|_| workers.contains(to)) {
+                out.push(Output::Ask {
+                    id: self.listing,
+                    to: *to,
+                    object: object.clone(),
+                });
+            }
+        }
+    }
+
     fn ask(&self, out: &mut Vec<Output>) {
         let Some(pending) = self.catch_up.as_ref().and_then(|c| c.pending.as_ref()) else {
-            return;
+            return self.ask_unheard(&self.view, out);
         };
         for (object, to) in pending {
             out.push(Output::Ask {
@@ -366,7 +455,7 @@ impl Pins {
             if to == me || !self.asked.insert(to) {
                 continue;
             }
-            for object in &c.objects {
+            for object in &self.objects {
                 pending.insert((object.clone(), to));
                 out.push(Output::Ask {
                     id: self.listing,
@@ -375,6 +464,26 @@ impl Pins {
                 });
             }
         }
+    }
+
+    /// Takes in the voter set of hold `name` that worker `from` named, if
+    /// it named one.
+    fn name_hold(
+        &mut self,
+        name: &str,
+        from: WorkerId,
+        pins: &[(Vec<u8>, PinnedSet)],
+        out: &mut Vec<Output>,
+    ) {
+        let Some((_, set)) = pins.iter().find(|(_, p)| !p.set.is_empty()) else {
+            return;
+        };
+        let named = self.named.entry(name.to_string()).or_default();
+        named.retain(|(w, _)| *w != from);
+        named.push((from, set.clone()));
+        // Its voters are seen: one that comes back without state is known
+        // by them.
+        self.step(Input::Seen(set.set.clone()), out);
     }
 
     fn learned(&mut self, out: &mut Vec<Output>) {
@@ -391,6 +500,12 @@ impl Pins {
             return;
         }
         c.learned = true;
+        if self.lost && !self.objects.is_empty() {
+            let others = self.universe.iter().filter(|w| **w != self.me);
+            let unheard = others.filter(|w| !self.heard.contains(w));
+            let owed: BTreeSet<Object> = self.objects.iter().cloned().collect();
+            self.unheard = unheard.map(|w| (*w, owed.clone())).collect();
+        }
         let Some(c) = self.catch_up.as_ref() else {
             return;
         };
@@ -411,7 +526,7 @@ impl Pins {
     /// and then uses the other. One that a majority of its own members named
     /// is the object's; two of those are the object's before and after a
     /// move, and the widest is the newest. Else, one that a majority of its
-    /// members may be pinned to, counting those that were not asked, and
+    /// members may be pinned to, counting those that were not heard, and
     /// this worker if it lost its state, may be in use: one without this
     /// worker first, since a wrong choice counts in no quorum of it.
     ///
@@ -448,7 +563,7 @@ impl Pins {
                 .iter()
                 .filter(|&&w| match w == self.me {
                     true => self.lost,
-                    false => !self.asked.contains(&w),
+                    false => !self.heard.contains(&w),
                 })
                 .count()
         };
@@ -489,11 +604,25 @@ impl Machine for Pins {
     fn step(&mut self, input: Input, out: &mut Vec<Output>) {
         match input {
             Input::View(members) => {
-                self.view = members.iter().copied().collect();
+                let now = members.iter().copied().collect();
+                let before = std::mem::replace(&mut self.view, now);
                 self.newcomers.retain(|w| !self.view.contains(w));
+                let entered: BTreeSet<_> = members.iter().copied().collect();
+                let entered = &entered - &before;
                 self.step(Input::Seen(members.clone()), out);
                 self.ask_also(&members, out);
+                self.ask_unheard(&entered, out);
                 self.learned(out);
+            }
+            Input::Took(worker, object) => {
+                let Some(owed) = self.unheard.get_mut(&worker) else {
+                    return;
+                };
+                owed.remove(&object);
+                if owed.is_empty() {
+                    self.unheard.remove(&worker);
+                    out.push(Output::Unheard(self.unheard()));
+                }
             }
             Input::Asked(worker) => {
                 if !self.view.contains(&worker) {
@@ -509,7 +638,7 @@ impl Machine for Pins {
                     && !pending.iter().any(|(_, w)| *w == worker)
                 {
                     c.again.insert(worker);
-                    for object in &c.objects {
+                    for object in &self.objects {
                         pending.insert((object.clone(), worker));
                     }
                     self.learned(out);
@@ -539,7 +668,7 @@ impl Machine for Pins {
                     return;
                 };
                 c.pending = Some(BTreeSet::new());
-                c.objects = objects;
+                self.objects = objects;
                 self.lost = lost;
                 self.resend = Every::new(RESEND_TICKS);
                 self.resend.tick();
@@ -566,8 +695,19 @@ impl Machine for Pins {
                 universe,
                 view,
                 complete,
+                lost,
             } => {
                 let Some(c) = self.catch_up.as_mut() else {
+                    let owed = self.unheard.get(&from);
+                    if id == self.listing && owed.is_some_and(|o| o.contains(&object)) {
+                        self.step(Input::Seen(universe), out);
+                        if complete {
+                            if let Object::Hold(name) = &object {
+                                self.name_hold(name, from, &pins, out);
+                            }
+                            out.push(Output::Told { from, object, pins });
+                        }
+                    }
                     return;
                 };
                 let Some(pending) = c.pending.as_mut() else {
@@ -580,6 +720,15 @@ impl Machine for Pins {
                 {
                     return;
                 }
+                if self.lost && lost {
+                    // It knows no more than this worker, and waits for it
+                    // as this one would: it counts as one that is down.
+                    pending.retain(|(_, w)| *w != from);
+                    self.step(Input::Seen(universe), out);
+                    self.ask_also(&view, out);
+                    self.learned(out);
+                    return;
+                }
                 if !complete {
                     // Asked again; whom it knows is known from now on.
                     self.step(Input::Seen(universe), out);
@@ -587,6 +736,9 @@ impl Machine for Pins {
                     return;
                 }
                 pending.remove(&(object.clone(), from));
+                if !pending.iter().any(|(_, w)| *w == from) {
+                    self.heard.insert(from);
+                }
                 match &object {
                     Object::Register(name) => {
                         for ((n, _), named) in &mut c.listed {
@@ -602,17 +754,7 @@ impl Machine for Pins {
                         }
                     }
                     Object::Hold(name) => {
-                        if let Some((_, named_set)) =
-                            pins.into_iter().find(|(_, l)| !l.set.is_empty())
-                        {
-                            let named = self.named.entry(name.clone()).or_default();
-                            named.retain(|(w, _)| *w != from);
-                            let set = named_set.set.clone();
-                            named.push((from, named_set));
-                            // Its voters are seen: one that comes back
-                            // without state is known by them.
-                            self.step(Input::Seen(set), out);
-                        }
+                        self.name_hold(name, from, &pins, out);
                     }
                 }
                 self.step(Input::Seen(universe), out);
@@ -661,6 +803,7 @@ mod tests {
             universe: view.to_vec(),
             view: view.to_vec(),
             complete,
+            lost: false,
         }
     }
 
@@ -685,6 +828,9 @@ mod tests {
             lost: false,
         };
         m.step(asked, &mut out);
+        for from in [1, 3, 4] {
+            m.step(answer(from, &[], true), &mut out);
+        }
         let set = |named: &[(WorkerId, PinnedSet)]| m.set_of(named).map(|p| p.set);
         // Worker 3 pinned a wider set by its own vote alone.
         let wide = first(vec![1, 2, 3]);
@@ -718,6 +864,119 @@ mod tests {
             set(&[(1, first(vec![1])), (3, grown(vec![1, 2, 3]))]),
             Some(vec![1, 2, 3])
         );
+    }
+
+    /// Worker `from`'s answer that it lost its state too.
+    fn lost_too(from: WorkerId) -> Input {
+        match answer(from, &[], false) {
+            Input::Listed {
+                id,
+                from,
+                object,
+                pins,
+                universe,
+                view,
+                complete,
+                ..
+            } => Input::Listed {
+                id,
+                from,
+                object,
+                pins,
+                universe,
+                view,
+                complete,
+                lost: true,
+            },
+            input => input,
+        }
+    }
+
+    /// Two workers that lost their state do not wait for each other, and
+    /// each asks the other again once it caught up itself. One that joins
+    /// waits for both: it can learn of them what nobody else names.
+    #[test]
+    fn two_workers_that_lost_their_state_do_not_wait_for_each_other() {
+        for lost in [true, false] {
+            let mut m = Pins::new(1, 7);
+            m.restore([2, 3], true);
+            let mut out = Vec::new();
+            let asked = Input::CatchUp {
+                objects: vec![hold("h")],
+                members: vec![2, 3],
+                lost,
+            };
+            m.step(asked, &mut out);
+            m.step(Input::Complete, &mut out);
+            m.step(answer(3, &[], true), &mut out);
+            out.clear();
+            m.step(lost_too(2), &mut out);
+            assert_eq!(matches!(out.first(), Some(Output::Learned(_))), lost);
+            assert_eq!(m.unheard(), if lost { vec![2] } else { vec![] });
+            if !lost {
+                continue;
+            }
+            m.step(Input::Stored, &mut out);
+            out.clear();
+            m.step(Input::View(vec![1, 2, 3]), &mut out);
+            assert!(matches!(out[..], [Output::Ask { to: 2, .. }]), "{out:?}");
+            out.clear();
+            m.step(lost_too(2), &mut out);
+            assert_eq!(out, []);
+            m.step(answer(2, &[], true), &mut out);
+            assert!(matches!(out[..], [Output::Told { from: 2, .. }]), "{out:?}");
+        }
+    }
+
+    /// A worker that lost its state withholds each first set whose quorum
+    /// it may have made with workers it has not heard since, also after a
+    /// start with state, until each named its pins and they are stored.
+    #[test]
+    fn a_worker_that_lost_its_state_withholds_the_sets_of_those_it_has_not_heard() {
+        let mut m = Pins::new(1, 7);
+        m.restore([2, 3, 4], true);
+        let mut out = Vec::new();
+        let objects = vec![hold("h"), register("r")];
+        let asked = Input::CatchUp {
+            objects: objects.clone(),
+            members: vec![2],
+            lost: true,
+        };
+        m.step(asked, &mut out);
+        m.step(Input::Complete, &mut out);
+        let told = |from, object| Input::Listed {
+            id: 7,
+            from,
+            object,
+            pins: vec![],
+            universe: vec![],
+            view: vec![],
+            complete: true,
+            lost: false,
+        };
+        for object in &objects {
+            m.step(told(2, object.clone()), &mut out);
+        }
+        m.step(Input::Stored, &mut out);
+        let mut again = Pins::new(1, 7);
+        again.restore(m.universe(), false);
+        again.restore_unheard(objects.clone(), m.unheard());
+        for mut m in [m, again] {
+            assert_eq!(m.unheard(), [3, 4]);
+            assert!(m.withholds(&[1, 2, 3]) && m.withholds(&[1, 3]));
+            assert!(m.withholds(&[1, 2, 3, 4, 5]) && !m.withholds(&[1, 2, 3, 5, 6]));
+            assert!(!m.withholds(&[1, 2]) && !m.withholds(&[1]));
+            let mut out = Vec::new();
+            m.step(Input::View(vec![1, 2, 3]), &mut out);
+            assert_eq!(out.len(), 2, "{out:?}");
+            for object in &objects {
+                assert!(m.withholds(&[1, 2, 3]));
+                m.step(told(3, object.clone()), &mut out);
+                m.step(Input::Took(3, object.clone()), &mut out);
+            }
+            assert_eq!(out.last(), Some(&Output::Unheard(vec![4])));
+            assert!(!m.withholds(&[1, 2, 3]) && m.withholds(&[1, 2, 4]));
+        }
     }
 
     /// A worker that catches up asks everyone in the view of one that
@@ -811,6 +1070,7 @@ mod tests {
             universe: vec![2, 3],
             view: vec![2, 3],
             complete,
+            lost: false,
         };
         let trace = run(
             &mut m,
@@ -840,6 +1100,7 @@ mod tests {
                     universe: vec![3],
                     view: vec![3],
                     complete: true,
+                    lost: false,
                 },
                 listed(3, hold("h"), vec![], true),
             ],
@@ -902,7 +1163,7 @@ mod tests {
         };
         let objects = [register("r"), hold("h")];
         (0..n)
-            .map(|_| match next(14) {
+            .map(|_| match next(16) {
                 0 => Input::Seen(vec![next(5) + 1, next(5) + 1]),
                 7 => Input::View(vec![1, next(5) + 1]),
                 1 => Input::Complete,
@@ -914,6 +1175,7 @@ mod tests {
                 8 => Input::Asked(next(5) + 1),
                 9 => Input::Gone(next(5) + 1),
                 3 => Input::Tick,
+                10 => Input::Took(next(5) + 1, objects[next(2) as usize].clone()),
                 4 => Input::Stored,
                 _ => {
                     let object = objects[next(2) as usize].clone();
@@ -933,6 +1195,7 @@ mod tests {
                         universe: vec![next(6) + 1],
                         view: vec![next(5) + 1],
                         complete: next(3) > 0,
+                        lost: false,
                     }
                 }
             })

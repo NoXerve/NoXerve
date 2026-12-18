@@ -622,7 +622,35 @@ fn frames() -> Vec<(&'static str, Frame)> {
         ),
         (
             "register-keys",
-            state("counter", StateMessage::RegisterKeys { id: 7 }),
+            state("counter", StateMessage::RegisterKeys { id: 7, lost: None }),
+        ),
+        (
+            "register-keys of a worker that lost its state",
+            state(
+                "counter",
+                StateMessage::RegisterKeys {
+                    id: 7,
+                    lost: Some(9),
+                },
+            ),
+        ),
+        (
+            "register-keys-answer of a worker that lost its state too",
+            state(
+                "counter",
+                StateMessage::RegisterKeysAnswer {
+                    id: 7,
+                    pins: vec![],
+                    universe: vec![10, 20],
+                    view: vec![10, 20],
+                    complete: false,
+                    lost: true,
+                    losses: vec![Recovered {
+                        worker: 20,
+                        incarnation: 4,
+                    }],
+                },
+            ),
         ),
         (
             "register-keys-answer",
@@ -643,6 +671,8 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         },
                     ],
                     complete: true,
+                    lost: false,
+                    losses: vec![],
                     universe: vec![10, 20, 30, 40],
                     view: vec![10, 20, 30],
                 },
@@ -936,7 +966,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
         ),
         (
             "hold pin-query of a worker that catches up",
-            hold(HoldMessage::PinQuery { id: 9 }),
+            hold(HoldMessage::PinQuery {
+                id: 9,
+                lost: Some(3),
+            }),
         ),
         (
             "hold pin-answer: the voter set the sender uses",
@@ -947,6 +980,8 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 universe: vec![10, 20, 30, 40],
                 view: vec![10, 20, 30],
                 complete: true,
+                lost: false,
+                losses: vec![],
             }),
         ),
         (
@@ -958,6 +993,8 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 universe: vec![10, 20, 30, 40],
                 view: vec![10, 20, 30],
                 complete: true,
+                lost: false,
+                losses: vec![],
             }),
         ),
         (
