@@ -545,6 +545,10 @@ pub enum StateMessage {
     RegisterKeys {
         /// Matches the answer.
         id: u64,
+        /// The asker's incarnation, if it lost the state it had before this
+        /// start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost: Option<u64>,
     },
     /// `register`: the answer to [`StateMessage::RegisterKeys`].
     RegisterKeysAnswer {
@@ -561,6 +565,14 @@ pub enum StateMessage {
         /// its state and has not caught up, and while another worker that
         /// asked it has neither entered its view nor gone.
         complete: bool,
+        /// Whether the answerer lost its state and has not caught up.
+        #[serde(default, skip_serializing_if = "is_false")]
+        lost: bool,
+        /// The workers it knows to have lost their state, each with the
+        /// incarnation it started again in, itself included: what they
+        /// answered before counts for nothing.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        losses: Vec<Recovered>,
     },
 }
 
@@ -1026,6 +1038,9 @@ pub enum HoldMessage {
     PinQuery {
         /// Matches the answer.
         id: u64,
+        /// As in [`StateMessage::RegisterKeys`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost: Option<u64>,
     },
     /// The answer to [`HoldMessage::PinQuery`].
     PinAnswer {
@@ -1043,6 +1058,12 @@ pub enum HoldMessage {
         view: Vec<WorkerId>,
         /// As in [`StateMessage::RegisterKeysAnswer`].
         complete: bool,
+        /// As in [`StateMessage::RegisterKeysAnswer`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        lost: bool,
+        /// As in [`StateMessage::RegisterKeysAnswer`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        losses: Vec<Recovered>,
     },
     /// From a mover to a voter: a step of a move of the voter set.
     Move(HoldMoveRequest),
@@ -2403,7 +2424,7 @@ mod tests {
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
             key: None,
-            message: HoldMessage::PinQuery { id: 7 },
+            message: HoldMessage::PinQuery { id: 7, lost: None },
         }));
         round_trip(Frame::Hold(HoldFrame {
             name: "leader".into(),
@@ -2415,6 +2436,11 @@ mod tests {
                 universe: vec![1, 2, 3],
                 view: vec![1, 2],
                 complete: true,
+                lost: false,
+                losses: vec![Recovered {
+                    worker: 2,
+                    incarnation: 9,
+                }],
             },
         }));
         round_trip(Frame::Hold(HoldFrame {

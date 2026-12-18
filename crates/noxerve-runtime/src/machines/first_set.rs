@@ -394,6 +394,7 @@ impl World {
                         universe: answer.universe,
                         view: answer.view,
                         complete: answer.complete,
+                        lost: false,
                     },
                 );
             }

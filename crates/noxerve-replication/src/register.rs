@@ -731,6 +731,12 @@ impl<V: Clone> RegisterReplica<V> {
         self.recovering
     }
 
+    /// Records that `worker` lost its state and started again at
+    /// `incarnation`. Store the state before the next reply.
+    pub fn record(&mut self, worker: WorkerId, incarnation: Incarnation) {
+        self.durable.record(worker, incarnation);
+    }
+
     /// Raises the replica's epoch to `epoch`, so that requests of older
     /// epochs are fenced. Store the state before the next reply.
     pub fn raise_epoch(&mut self, epoch: u64) {

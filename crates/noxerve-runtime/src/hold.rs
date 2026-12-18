@@ -1997,7 +1997,11 @@ impl HoldRt {
             None => Some(self.firsts.read().await),
             Some(_) => None,
         };
-        let agreed = (!mesh.pins(Pins::is_catching_up)).then(|| self.placed(mesh, voters));
+        // A voter without a pin grants nothing while this worker catches
+        // up, nor on a set that those it has not heard since it lost its
+        // state may know.
+        let silent = mesh.pins(|p| p.is_catching_up() || p.withholds(voters));
+        let agreed = (!silent).then(|| self.placed(mesh, voters));
         let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
         // A voter that lost its state and is not pinned recovers on the
         // set a request names, if placement over its base gives it.
@@ -2069,7 +2073,7 @@ impl HoldRt {
         // A worker that catches up waits for every answer: a stopped hold
         // answers too.
         let message = match message {
-            HoldMessage::PinQuery { id } => {
+            HoldMessage::PinQuery { id, lost } => {
                 // The asker is in the universe before the answer is read: a
                 // set chosen after it is placed with the asker in the base.
                 mesh.step_pins(crate::machines::pins::Input::Asked(from));
@@ -2077,6 +2081,15 @@ impl HoldRt {
                     return;
                 };
                 mesh.driver.clone().spawn(async move {
+                    // A vote cast from now on knows that the asker lost its
+                    // state.
+                    let of = lost.map(|incarnation| wire::Recovered {
+                        worker: from,
+                        incarnation,
+                    });
+                    if !mesh.state.record_losses(&mesh, of.as_slice()).await {
+                        return;
+                    }
                     // A first set checked without the asker in the base is
                     // named: its store ends before the pin is read.
                     drop(rt.firsts.write().await);
@@ -2101,6 +2114,8 @@ impl HoldRt {
                             universe: whom.universe,
                             view: whom.view,
                             complete: whom.complete,
+                            lost: whom.lost,
+                            losses: whom.losses,
                         },
                     );
                 });
@@ -2113,6 +2128,8 @@ impl HoldRt {
                 universe,
                 view,
                 complete,
+                lost,
+                losses,
             } => {
                 let voters = crate::machines::pins::PinnedSet {
                     pinned,
@@ -2122,6 +2139,8 @@ impl HoldRt {
                     universe,
                     view,
                     complete,
+                    lost,
+                    losses,
                 };
                 crate::replicas::Replicas::hold_listed(mesh, id, from, &self.name, voters, whom);
                 return;

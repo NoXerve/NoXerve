@@ -1232,8 +1232,9 @@ impl WorkerBuilder {
         if !fresh && mesh.holds.values().any(|h| h.lost_pin()) {
             mesh.state.started_empty()?;
         }
-        let (universe, catching_up) = mesh.state.take_restored();
-        mesh.restore_pins(universe, catching_up);
+        let restored = mesh.state.take_restored();
+        let catching_up = restored.catching_up;
+        mesh.restore_pins(restored);
         if catching_up {
             crate::replicas::Replicas::catch_up(&mesh, &listed);
         } else {

@@ -737,3 +737,73 @@ fn a_replica_that_was_down_at_a_keys_first_use_takes_its_set() {
     }
     assert!(lost.is_empty(), "{} of {NAMES}: {:?}", lost.len(), lost[0]);
 }
+
+/// Worker 1 writes some keys while nothing it sends reaches 2. Then 2 and
+/// 3 go down, and leave the view, and 1 loses its state. It comes back to
+/// workers 4 and 5, which never held some of those keys, and then 2 comes
+/// back. One worker lost its state, so every write is still read, or the
+/// read waits for 3; and once 3 is back, every write is read.
+#[test]
+fn a_worker_that_lost_its_state_asks_for_keys_that_only_workers_down_hold() {
+    const NAMES: u8 = 60;
+    let world = World::new(1);
+    let group = Group {
+        replicas: FIRST as usize,
+        seed: 1,
+        world: world.clone(),
+        up: Arc::default(),
+        keys: Arc::default(),
+        met: Arc::default(),
+        tags: Arc::default(),
+        ends: Arc::default(),
+        log: Arc::default(),
+    };
+    let lost = world.run({
+        let (world, group) = (world.clone(), group.clone());
+        async move {
+            for machine in 1..=ALL {
+                group.start(machine).await;
+                group.whole(machine).await;
+            }
+            world.stop(1, 2);
+            let sums = group.one(1).register("sums").unwrap();
+            for k in 0..NAMES {
+                let (key, value) = ([k], Value::Int(7));
+                let swap = sums.compare_and_set(&key, None, Some(&value), vec![]);
+                assert!(matches!(swap.await, Ok(Swap::Done)));
+            }
+            drop(sums);
+            for (machine, left) in [(2, 4), (3, 3)] {
+                group.crash(machine);
+                for _ in 0..600 {
+                    if group.one(4).peers().len() == left {
+                        break;
+                    }
+                    world.sleep(millis(100)).await;
+                }
+            }
+            group.befell(&format!("4 sees {:?}", group.one(4).peers()));
+            world.pass(1, 2);
+            group.crash(1);
+            group.start_from(1, "empty").await;
+            group.whole(3).await;
+            group.befell("machine 1 caught up");
+            group.start(2).await;
+            group.whole(4).await;
+            let sums = group.one(2).register("sums").unwrap();
+            let mut lost = Vec::new();
+            for k in 0..NAMES {
+                match sums.get(&[k]).await {
+                    Ok(found) if found.as_ref().map(|r| &r.value) == Some(&Value::Int(7)) => {}
+                    Err(_) => {}
+                    other => lost.push((k, format!("{other:?}"))),
+                }
+            }
+            lost
+        }
+    });
+    for line in group.log.lock().unwrap().iter() {
+        eprintln!("{line}");
+    }
+    assert!(lost.is_empty(), "{} of {NAMES}: {:?}", lost.len(), lost[0]);
+}

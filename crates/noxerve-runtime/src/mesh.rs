@@ -845,10 +845,12 @@ impl Mesh {
 
     /// Takes in the universe and the catch-up mark that a run before
     /// stored, before the first step.
-    pub(crate) fn restore_pins(&self, universe: Vec<WorkerId>, catching_up: bool) {
+    pub(crate) fn restore_pins(&self, r: crate::replicas::Restored) {
+        let objects = self.state.objects(self);
         let mut core = self.core.lock().expect("core lock");
         if let Some(pins) = core.pins.as_mut() {
-            pins.restore(universe, catching_up);
+            pins.restore(r.universe, r.catching_up);
+            pins.restore_unheard(objects, r.unheard);
         }
     }
 
