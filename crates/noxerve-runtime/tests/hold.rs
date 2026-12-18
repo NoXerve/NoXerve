@@ -475,9 +475,10 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
     let dir = tempfile::tempdir().unwrap();
-    // Three voters, declared: the hold outlives its first candidate only
-    // with more than one, and a set chosen while the first worker is
-    // alone has one.
+    // Three voters, declared: a hold that a lone first worker declares
+    // without a number has that worker as its one voter, and cannot outlive
+    // it until the group takes every first set from one stem set
+    // (docs/foundations.md, "Replica sets and quorum systems").
     let opts = options().assign(Assign::Runtime).voters(3);
     let mut workers = group(dir.path(), 3, &opts, true).await;
     let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
