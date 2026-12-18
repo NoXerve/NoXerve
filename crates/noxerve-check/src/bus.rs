@@ -996,7 +996,9 @@ impl Bus {
                 );
                 self.handed.push(certificate);
             }
-            HoldEvent::NotHandedOver { .. } | HoldEvent::Released { .. } => {}
+            HoldEvent::NotHandedOver { .. }
+            | HoldEvent::Released { .. }
+            | HoldEvent::Refused { .. } => {}
         }
     }
 

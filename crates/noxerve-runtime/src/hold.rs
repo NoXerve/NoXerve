@@ -734,7 +734,7 @@ const PROBE_ROUNDS: u64 = 10;
 const KNOWN_EPOCHS: usize = 16;
 
 /// Signs a voter's answers with the worker's peer key.
-struct PeerSigner<'a>(&'a PeerKey);
+pub(crate) struct PeerSigner<'a>(pub(crate) &'a PeerKey);
 
 impl Signer for PeerSigner<'_> {
     fn key(&self) -> VoterKey {
@@ -1471,9 +1471,6 @@ impl HoldRt {
     }
 
     fn take_reply(&self, mesh: &Arc<Mesh>, st: &mut RtState, from: WorkerId, reply: SignedReply) {
-        if st.attempting {
-            note_refusal(st, &reply.reply);
-        }
         match st.candidate.as_mut() {
             Some(c) => {
                 let out = c.handle(from, reply);
@@ -1622,6 +1619,7 @@ impl HoldRt {
                 self.remember(mesh, st, certificate);
             }
             MachineEvent::NotHandedOver { .. } => st.not_handed += 1,
+            MachineEvent::Refused { refusal } => st.refusals.push(refusal),
         }
     }
 
@@ -1915,17 +1913,6 @@ fn fault(mesh: &Arc<Mesh>, message: String) {
     mesh.driver
         .clone()
         .spawn(async move { mesh.fault(message) });
-}
-
-/// Records a refusal from a voter during an attempt.
-fn note_refusal(st: &mut RtState, reply: &HoldReply) {
-    match *reply {
-        HoldReply::PreVote {
-            refusal: Some(r), ..
-        }
-        | HoldReply::Refused { refusal: r, .. } => st.refusals.push(r),
-        _ => {}
-    }
 }
 
 /// The refusal that says most about why an attempt failed.

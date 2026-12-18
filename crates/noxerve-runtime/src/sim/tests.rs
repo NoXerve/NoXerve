@@ -12,6 +12,7 @@ use crate::{BlobId, FailureKind, Handover, Reply, Value, Worker, WorkerId};
 mod leaves;
 
 mod gone;
+mod holds;
 mod starts;
 mod twice;
 

@@ -538,6 +538,12 @@ pub enum HoldEvent {
         /// The successor.
         successor: Holder,
     },
+    /// A voter refused the attempt under way. An answer that does not count
+    /// in the attempt, to an earlier round say, is none of these.
+    Refused {
+        /// Why.
+        refusal: Refusal,
+    },
 }
 
 /// What a candidate asks the caller to do.
@@ -939,7 +945,6 @@ struct Round {
     quiet: u64,
     yes: BTreeSet<WorkerId>,
     no: BTreeSet<WorkerId>,
-    /// Members that voters named as holders in refusals.
     /// Members that voters named as holders in refusals, each with the
     /// newest epoch a voter that named it keeps for it.
     held_by: BTreeMap<WorkerId, Stamp>,
@@ -1632,8 +1637,6 @@ impl HoldCandidate {
             // is sent to it again.
             return Vec::new();
         }
-        let quorum = self.config.quorum();
-        let most_no = self.config.voters.len() - quorum;
         let behind = self.is_behind(&reply);
         let me = self.lifetime();
         let ok = match (&self.state, &reply) {
@@ -1715,6 +1718,31 @@ impl HoldCandidate {
         } else {
             round.no.insert(from);
         }
+        let mut out = match reply {
+            HoldReply::PreVote {
+                refusal: Some(refusal),
+                ..
+            }
+            | HoldReply::Refused { refusal, .. }
+                if self.is_attempting() =>
+            {
+                vec![Output::Event(HoldEvent::Refused { refusal })]
+            }
+            _ => Vec::new(),
+        };
+        out.extend(self.tally(behind));
+        out
+    }
+
+    /// Goes on from the answers that the round under way has so far, the
+    /// last of which was `behind` or not.
+    fn tally(&mut self, behind: bool) -> Vec<Output> {
+        let quorum = self.config.quorum();
+        let most_no = self.config.voters.len() - quorum;
+        let me = self.lifetime();
+        let Some(round) = self.round_mut() else {
+            return Vec::new();
+        };
         let (yes, no) = (round.yes.len(), round.no.len());
         let votes = round.votes.clone();
         match &self.state {
