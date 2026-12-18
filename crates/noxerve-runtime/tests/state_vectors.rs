@@ -21,8 +21,8 @@ use noxerve_runtime::wire::{
     HoldMoveCertificate, HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof,
     HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
     HoldToken, HoldVote, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
-    Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, StateFrame,
-    StateMessage,
+    Recovered, RegisterAnswer, RegisterId, RegisterRecord, RegisterReply, RegisterRequest,
+    RegisterSeal, RegisterTag, StateFrame, StateMessage,
 };
 use serde_json::{Value as Json, json};
 
@@ -317,7 +317,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        grown: false,
+                        from: Vec::new(),
                         answer: RegisterAnswer::Fenced { epoch: 5 },
                     },
                 },
@@ -336,7 +336,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                             worker: 30,
                             incarnation: 9,
                         }],
-                        grown: false,
+                        from: Vec::new(),
                         answer: RegisterAnswer::Pinned {
                             set: vec![10, 20, 30],
                         },
@@ -393,12 +393,13 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         value: Some(vec![1, 2]),
                         lineage: vec![tag(4, 2, 10)],
                         adopted: false,
+                        from: vec![10],
                     },
                 },
             ),
         ),
         (
-            "register-reply query of a replica frozen for a growth",
+            "register-reply query under a promise, in a set that grew",
             state(
                 "counter",
                 StateMessage::RegisterReply {
@@ -407,14 +408,77 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        grown: false,
+                        from: vec![10, 20],
                         answer: RegisterAnswer::Query {
                             tag: tag(4, 2, 10),
                             value: Some(vec![1, 2]),
                             lineage: vec![tag(4, 2, 10)],
                             adopted: false,
                             promised: tag(4, 3, 20),
-                            moving: vec![10, 20, 30],
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply record of a replica that sealed a growth",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: vec![Recovered {
+                            worker: 20,
+                            incarnation: 9,
+                        }],
+                        from: vec![10],
+                        answer: RegisterAnswer::Record {
+                            unresolved: false,
+                            record: Box::new(RegisterRecord {
+                                epoch: 4,
+                                promised: tag(4, 3, 20),
+                                tag: tag(4, 2, 10),
+                                value: Some(vec![1, 2]),
+                                lineage: vec![tag(4, 2, 10)],
+                                adopted: false,
+                                set: vec![10, 20],
+                                from: vec![10],
+                                awaiting: false,
+                                moving: vec![10, 20, 30],
+                                sealed: Some(RegisterSeal {
+                                    ballot: tag(4, 3, 20),
+                                    to: vec![10, 20, 30],
+                                    tag: tag(4, 2, 10),
+                                    value: Some(vec![1, 2]),
+                                    lineage: vec![tag(4, 2, 10)],
+                                    adopted: false,
+                                }),
+                            }),
+                        },
+                    },
+                },
+            ),
+        ),
+        (
+            "register-reply record of a replica that recovers itself, and learned a set",
+            state(
+                "counter",
+                StateMessage::RegisterReply {
+                    key: b"k".to_vec(),
+                    reply: RegisterReply {
+                        id: ID,
+                        incarnation: 2,
+                        recovered: Vec::new(),
+                        from: Vec::new(),
+                        answer: RegisterAnswer::Record {
+                            unresolved: true,
+                            record: Box::new(RegisterRecord {
+                                set: vec![10, 20],
+                                from: vec![10],
+                                ..RegisterRecord::default()
+                            }),
                         },
                     },
                 },
@@ -430,7 +494,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        grown: false,
+                        from: Vec::new(),
                         answer: RegisterAnswer::Moving {
                             to: vec![10, 20, 30],
                         },
@@ -448,7 +512,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        grown: false,
+                        from: Vec::new(),
                         answer: RegisterAnswer::Sealed {
                             ballot: tag(4, 3, 20),
                             promised: tag(4, 5, 30),
@@ -472,7 +536,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        grown: false,
+                        from: Vec::new(),
                         answer: RegisterAnswer::Awaiting {},
                     },
                 },
@@ -488,7 +552,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 3,
                         recovered: Vec::new(),
-                        grown: false,
+                        from: Vec::new(),
                         answer: RegisterAnswer::Recovering {},
                     },
                 },
@@ -570,12 +634,12 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         wire::KeyPin {
                             key: b"k".to_vec(),
                             set: vec![10],
-                            grown: false,
+                            from: Vec::new(),
                         },
                         wire::KeyPin {
                             key: b"n".to_vec(),
                             set: vec![10, 20, 30],
-                            grown: true,
+                            from: vec![10],
                         },
                     ],
                     complete: true,

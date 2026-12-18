@@ -168,19 +168,24 @@ pub(crate) enum Output {
 pub(crate) struct PinnedSet {
     /// The set, sorted.
     pub(crate) set: Vec<WorkerId>,
-    /// Whether a growth reached it.
-    pub(crate) grown: bool,
+    /// The set it grew from, sorted; empty for a first set.
+    pub(crate) from: Vec<WorkerId>,
     /// Whether the worker that named it is pinned to it. One that is not
     /// learned it of another, and counts in no quorum of it.
     pub(crate) pinned: bool,
 }
 
 impl PinnedSet {
+    /// Whether a growth reached it.
+    fn is_grown(&self) -> bool {
+        !self.from.is_empty()
+    }
+
     /// A set no growth reached, named by a worker pinned to it.
     pub(crate) fn first(set: Vec<WorkerId>) -> Self {
         Self {
             set,
-            grown: false,
+            from: Vec::new(),
             pinned: true,
         }
     }
@@ -423,7 +428,13 @@ impl Pins {
                 })
                 .cloned()
         };
-        if let Some(p) = widest(named.iter().map(|(_, p)| p).filter(|p| p.grown).collect()) {
+        if let Some(p) = widest(
+            named
+                .iter()
+                .map(|(_, p)| p)
+                .filter(|p| p.is_grown())
+                .collect(),
+        ) {
             return Some(p);
         }
         let pinned = |p: &PinnedSet| {
@@ -872,9 +883,10 @@ mod tests {
         PinnedSet::first(set)
     }
 
+    /// `set`, grown from its first member.
     fn grown(set: Vec<WorkerId>) -> PinnedSet {
         PinnedSet {
-            grown: true,
+            from: vec![set[0]],
             ..PinnedSet::first(set)
         }
     }
@@ -914,7 +926,7 @@ mod tests {
                             vec![next(2) as u8],
                             PinnedSet {
                                 set,
-                                grown: next(2) == 1,
+                                from: vec![1; next(2) as usize],
                                 pinned: next(2) == 1,
                             },
                         )],

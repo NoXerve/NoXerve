@@ -1236,6 +1236,8 @@ impl WorkerBuilder {
         mesh.restore_pins(universe, catching_up);
         if catching_up {
             crate::replicas::Replicas::catch_up(&mesh, &listed);
+        } else {
+            mesh.state.resolve_all(&mesh);
         }
         let (stop, stopped) = oneshot::channel();
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());

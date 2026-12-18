@@ -46,6 +46,10 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+pub use record::{RegisterRecord, RegisterSeal};
+
+mod record;
+
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
 /// versions refuse each other before any other frame: raise it with every
 /// change of a frame's fields, or of what an answer lets its receiver do.
@@ -569,9 +573,10 @@ pub struct KeyPin {
     pub key: Vec<u8>,
     /// The set, sorted.
     pub set: Vec<WorkerId>,
-    /// Whether a growth reached the set (protocol.md, section 9.5).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub grown: bool,
+    /// The set that one grew from, sorted; absent for a first set
+    /// (protocol.md, section 9.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<WorkerId>,
 }
 
 /// An epoch: its number, the worker that made it and that worker's
@@ -745,8 +750,9 @@ pub enum RegisterRequest {
         /// The client's epoch.
         epoch: u64,
     },
-    /// The same, from a replica that lost its state and recovers in the
-    /// incarnation `id.incarnation`: the replica asked records it.
+    /// "What do you hold of the key, and in which set?" From a replica that
+    /// lost its state and recovers in the incarnation `id.incarnation`: the
+    /// replica asked records it, and answers whatever its set is.
     Recover {
         /// The request.
         id: RegisterId,
@@ -828,6 +834,8 @@ pub enum RegisterRequest {
         /// The value was read from a replica of the set rather than sealed.
         #[serde(default, skip_serializing_if = "is_false")]
         adopted: bool,
+        /// The set the new one grew from, sorted.
+        from: Vec<WorkerId>,
     },
 }
 
@@ -851,10 +859,15 @@ pub enum RegisterAnswer {
         /// The largest ballot it promised; absent means none.
         #[serde(default, skip_serializing_if = "is_zero_tag")]
         promised: RegisterTag,
-        /// The set a growth it promised moves the key to; absent if the
-        /// promise is not a growth's.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        moving: Vec<WorkerId>,
+    },
+    /// All that the replica holds of the key: the answer to a recovery.
+    Record {
+        /// It recovers itself: it holds nothing yet, and names the set it
+        /// learned.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unresolved: bool,
+        /// The record.
+        record: Box<RegisterRecord>,
     },
     /// The replica promised the ballot; the tag and value it holds.
     Promise {
@@ -919,8 +932,7 @@ pub enum RegisterAnswer {
         adopted: bool,
     },
     /// A growth added it to the key's set while it caught up, and it has
-    /// not had the install: it holds nothing of that set yet. To a recovery,
-    /// also one still pinned to a smaller set answers so.
+    /// not had the install: it holds nothing of that set yet.
     Awaiting {},
 }
 
@@ -935,9 +947,10 @@ pub struct RegisterReply {
     /// The recoveries it recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered: Vec<Recovered>,
-    /// Whether a growth reached the set it is pinned to.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub grown: bool,
+    /// The set that the one it is pinned to grew from, sorted; absent for a
+    /// first set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<WorkerId>,
     /// The answer.
     pub answer: RegisterAnswer,
 }
@@ -2289,7 +2302,7 @@ mod tests {
                         worker: 2,
                         incarnation: 9,
                     }],
-                    grown: true,
+                    from: vec![1],
                     answer: RegisterAnswer::Pinned { set: vec![1, 2, 3] },
                 },
             },
