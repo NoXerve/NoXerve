@@ -33,11 +33,17 @@ struct Rules {
     forget_asker: bool,
     /// An answer names no other worker, and waits for no newcomer.
     name_nobody: bool,
-    /// One worker goes down for good.
-    down: bool,
-    /// No worker goes down while another catches up, and none joins once
+    /// How often workers go down, in all: any worker, at any step.
+    downs: u8,
+    /// A worker that went down may start again, with the state it stored,
+    /// and join through any member.
+    back: bool,
+    /// No worker goes down while another catches up, and none joins while
     /// one is down.
     one_at_a_time: bool,
+    /// None joins before every worker that caught up is in the view of
+    /// every other one that did.
+    all_in_view: bool,
 }
 
 /// A member's answer to a question of a worker that catches up.
@@ -69,19 +75,42 @@ struct Node {
 struct World {
     up: BTreeMap<WorkerId, Node>,
     net: BTreeSet<(WorkerId, WorkerId, Answer)>,
+    /// How often workers went down.
+    downs: u8,
 }
 
 #[derive(Clone, Debug)]
 enum Step {
-    Join { id: WorkerId, by: WorkerId },
-    Ask { from: WorkerId, to: WorkerId },
+    Join {
+        id: WorkerId,
+        by: WorkerId,
+    },
+    Ask {
+        from: WorkerId,
+        to: WorkerId,
+    },
     Deliver(WorkerId, WorkerId, Answer),
-    Enter { at: WorkerId, who: WorkerId },
-    Leave { at: WorkerId, who: WorkerId },
+    Enter {
+        at: WorkerId,
+        who: WorkerId,
+    },
+    Leave {
+        at: WorkerId,
+        who: WorkerId,
+    },
     Complete(WorkerId),
     Pick(WorkerId),
-    Grant { to: WorkerId, member: WorkerId },
+    Grant {
+        to: WorkerId,
+        member: WorkerId,
+    },
     Down(WorkerId),
+    /// A worker that went down starts again, and joins through `by`, or is
+    /// alone if that is itself.
+    Back {
+        id: WorkerId,
+        by: WorkerId,
+    },
 }
 
 fn object() -> Object {
@@ -162,17 +191,39 @@ impl World {
         self.up[&at].pins.sees(who)
     }
 
+    /// Whether the rules let worker `id`, which has not caught up, join.
+    fn may_join(&self, id: WorkerId, rules: Rules) -> bool {
+        let others = || self.up.iter().filter(move |(w, _)| **w != id);
+        let caught_up = || others().filter(|(_, n)| !n.pins.is_catching_up());
+        let all_up = !rules.one_at_a_time || others().all(|(_, n)| !n.down);
+        let in_view = !rules.all_in_view
+            || caught_up().all(|(&a, _)| caught_up().all(|(&b, _)| self.views(a, b)));
+        all_up && in_view
+    }
+
     fn steps(&self, rules: Rules) -> Vec<Step> {
         let mut steps = Vec::new();
-        let someone_down = self.up.values().any(|n| n.down);
         for id in 2..=N {
-            if self.up.contains_key(&id) || (rules.one_at_a_time && someone_down) {
+            if self.up.contains_key(&id) || !self.may_join(id, rules) {
                 continue;
             }
             for (&by, n) in &self.up {
-                if !n.down && (by == 1 || n.complete) {
+                if !n.down && n.complete {
                     steps.push(Step::Join { id, by });
                 }
+            }
+        }
+        for (&id, n) in self.up.iter().filter(|(_, n)| n.down) {
+            let joins = n.pins.is_catching_up();
+            if !rules.back || (joins && !self.may_join(id, rules)) {
+                continue;
+            }
+            let members = self.up.iter().filter(|(_, n)| !n.down && n.complete);
+            steps.extend(members.map(|(&by, _)| Step::Back { id, by }));
+            // With nobody to join, it starts a group of its own again: the
+            // others that were in it join through it.
+            if self.up.values().all(|n| n.down) {
+                steps.push(Step::Back { id, by: id });
             }
         }
         for (from, to, m) in self.net.iter().filter(|(_, to, _)| !self.up[to].down) {
@@ -187,8 +238,8 @@ impl World {
                     .up
                     .iter()
                     .any(|(&v, _)| v != who && self.views(id, v) && self.views(v, who));
-                let joins = other.by == id && who != 1;
-                let answered = n.by == who && id != 1 && self.views(who, id);
+                let joins = other.by == id;
+                let answered = n.by == who && self.views(who, id);
                 if !other.down && !self.views(id, who) && (joins || answered || told) {
                     steps.push(Step::Enter { at: id, who });
                 }
@@ -225,7 +276,7 @@ impl World {
                 .up
                 .iter()
                 .any(|(&w, n)| w != id && n.pins.is_catching_up());
-            if rules.down && !someone_down && !(rules.one_at_a_time && another_joins) {
+            if self.downs < rules.downs && !(rules.one_at_a_time && another_joins) {
                 steps.push(Step::Down(id));
             }
         }
@@ -324,7 +375,38 @@ impl World {
                     n.asking = None;
                 }
             }
-            Step::Down(id) => w.node(id).down = true,
+            Step::Down(id) => {
+                w.node(id).down = true;
+                w.downs += 1;
+            }
+            Step::Back { id, by } => {
+                let listed = match by == id {
+                    true => Vec::new(),
+                    false => w.up[&by].pins.view(),
+                };
+                let n = w.node(id);
+                let catching_up = n.pins.is_catching_up();
+                let mut pins = Pins::new(id, 1);
+                pins.restore(n.pins.universe(), catching_up);
+                n.pins = pins;
+                n.by = by;
+                n.listed = listed.iter().copied().filter(|&l| l != id).collect();
+                n.complete = false;
+                n.down = false;
+                n.asking = None;
+                n.named = None;
+                if catching_up {
+                    let members = n.listed.clone();
+                    w.input(
+                        id,
+                        Input::CatchUp {
+                            objects: vec![object()],
+                            members,
+                            lost: false,
+                        },
+                    );
+                }
+            }
         }
         w
     }
@@ -335,7 +417,11 @@ impl World {
         let up = &self.up;
         self.net
             .retain(|(from, to, _)| !up[to].down && up[to].pins.asks(*from));
-        let done = up.len() == N as usize && up.values().all(|n| n.down || n.pins.is_settled());
+        let done = up.len() == N as usize
+            && up.values().all(|n| match n.down {
+                true => !n.pins.is_catching_up(),
+                false => n.pins.is_settled(),
+            });
         let everyone: Vec<WorkerId> = up.keys().copied().collect();
         let met: Vec<WorkerId> = up
             .iter()
@@ -465,6 +551,10 @@ fn search(rank: [WorkerId; 3], rules: Rules) -> Found {
     found
 }
 
+fn downs() -> u8 {
+    std::env::var("NOXERVE_FIRST_SET_DOWNS").map_or(2, |n| n.parse().expect("a number"))
+}
+
 /// Whom placement ranks first, second and third. Workers 2 and 3 do the
 /// same steps, so their places are not exchanged.
 const RANKS: [[WorkerId; 3]; 3] = [[1, 2, 3], [2, 1, 3], [2, 3, 1]];
@@ -519,22 +609,43 @@ fn joiners_that_do_not_hear_of_each_other_are_found() {
 #[test]
 fn a_worker_that_joins_while_the_only_pinner_is_down_is_the_gap_left() {
     let rules = Rules {
-        down: true,
+        downs: 1,
         ..Rules::default()
     };
     let way = search([2, 1, 3], rules).split.expect("the gap");
     assert!(way.iter().any(|s| matches!(s, Step::Down(2))), "{way:#?}");
 }
 
+/// The same gap, with a worker that went down and is up again: until it is
+/// back in the view of the member that admits another, that one is not told
+/// of it. So the rule asks for more than that every other worker is up.
+#[test]
+fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
+    let rules = Rules {
+        downs: 1,
+        back: true,
+        one_at_a_time: true,
+        ..Rules::default()
+    };
+    let way = search([2, 1, 3], rules).split.expect("the gap");
+    let back = way.iter().position(|s| matches!(s, Step::Back { .. }));
+    let join = way.iter().rposition(|s| matches!(s, Step::Join { .. }));
+    assert!(back.is_some() && back < join, "{way:#?}");
+}
+
 /// The gap needs the join: if no worker goes down while another joins, and
-/// none joins while one is down, no two sets are used, whoever goes down.
+/// none joins while one is down, or not yet back in the view of every other,
+/// no two sets are used, whoever goes down, the newcomer included, for good
+/// or not, as often as `NOXERVE_FIRST_SET_DOWNS` says (twice by default).
 /// Takes minutes, so it runs with the nightly protocol checks.
 #[test]
 #[ignore = "millions of states"]
 fn no_worker_down_splits_a_set_if_none_joins_meanwhile() {
     let rules = Rules {
-        down: true,
+        downs: downs(),
+        back: true,
         one_at_a_time: true,
+        all_in_view: true,
         ..Rules::default()
     };
     for rank in RANKS {

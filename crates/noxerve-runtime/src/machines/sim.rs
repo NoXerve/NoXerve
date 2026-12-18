@@ -470,9 +470,20 @@ impl Bus {
             && self.workers.values().filter(|w| !w.catching_up).count() < 3
     }
 
+    /// Whether the rule lets worker `id`, which has not caught up, join now:
+    /// every other that caught up is up, and in the view of every other one
+    /// that did.
+    fn may_join(&self, id: WorkerId) -> bool {
+        let others = || {
+            let caught_up = |(w, x): &(&WorkerId, &Worker)| **w != id && !x.catching_up;
+            self.workers.iter().filter(caught_up)
+        };
+        !self.is_forming()
+            || others().all(|(w, x)| x.up && others().all(|(_, by)| by.pins().view().contains(w)))
+    }
+
     fn start_worker(&mut self, id: WorkerId) {
-        let started = |w: &Worker| w.incarnation > 1 || !w.core.lines.is_empty();
-        if self.is_forming() && self.workers.values().any(|w| started(w) && !w.up) {
+        if !self.may_join(id) {
             self.at(50, Event::Start(id));
             return;
         }
@@ -1215,10 +1226,11 @@ impl Bus {
                 }
             }
             Event::Crash(id) => {
+                let started = |w: &Worker| w.incarnation > 1 || !w.core.lines.is_empty();
                 let another_joins = self
                     .workers
                     .iter()
-                    .any(|(&w, x)| w != id && x.up && x.catching_up);
+                    .any(|(&w, x)| w != id && started(x) && x.catching_up);
                 if self.is_forming() && another_joins {
                     return;
                 }
@@ -1241,6 +1253,11 @@ impl Bus {
                 }
             }
             Event::Restart(id) => {
+                if self.workers[&id].catching_up && !self.may_join(id) {
+                    self.at(50, Event::Restart(id));
+                    self.whole = self.whole.max(self.now + 50);
+                    return;
+                }
                 let w = self.workers.get_mut(&id).expect("a worker");
                 // A new start: a fresh core, its lines kept after the
                 // earlier start's.
