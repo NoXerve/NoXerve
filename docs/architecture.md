@@ -119,7 +119,7 @@ let worker = Worker::builder("org.example.greeter")
 | `drain(grace)` | announces draining, waits for the group to hear it and for the calls it runs to finish (at most `grace`), then leaves |
 | `view_complete()` | waits until the first view is complete (below) |
 | `update(addrs, detail)` | announces new addresses or detail |
-| `shutdown()` | leaves the group, tells the others and stops. Once it returns, this start sends, answers and stores nothing more, also through handles the program kept, so the worker may start again with the same key and data directory ([protocol.md, section 2.5](protocol.md#25-incarnation)) |
+| `shutdown()` | leaves the group, tells the others and stops. Once it returns, this start sends, answers and stores nothing more, also through handles the program kept, so the worker may start again with the same key and data directory ([protocol.md, section 2.5](protocol.md#25-incarnation)). Only this, or the end of the program's async runtime, ends a worker: one whose handles are all dropped still serves, and `start()` with its key fails with `WorkerError::Running` |
 
 The client side is in the same library: `noxerve_runtime::client::Client::connect` connects to any worker of a service over a link, presents a credential, calls functions, holds the callables and sessions it gets back, and invokes callables. A shell and a service manager's command are built on it.
 
