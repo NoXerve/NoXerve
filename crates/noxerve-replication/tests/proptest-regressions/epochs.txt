@@ -1,13 +1,8 @@
 # Seeds for failure cases proptest has generated in the past. They run
 # before any new case. Each is a seed for the strategy of its test as it
-# stood; `epoch.rs` keeps the cases found here as unit tests too.
+# stood; `src/epoch/tests.rs` keeps the cases found here as unit tests too.
 #
 # epoch_reads_see_completed_increments: a read counted an epoch a replica
 # adopted in a recovery as held, and returned it while a compare-and-set
 # that had passed it swapped from zero (an_adopted_epoch_does_not_count_as_held).
 cc 690ce7181ce3560aca90ca325db0df8a8383eecee244e94b1570222eb1674f99
-#
-# map_causally_later_writes_win: a write that came after a write of its key
-# with a larger premise only through another key took a smaller premise
-# and lost to it, as it must: the register order comes first.
-cc 899b6f47a0007adca0216bb30af134adebdcd0c98a9841585607eb6b8822e91a
