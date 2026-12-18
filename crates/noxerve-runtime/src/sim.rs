@@ -151,7 +151,7 @@ struct State {
     silent: BTreeSet<u64>,
     /// What those did since.
     noise: Vec<String>,
-    /// The calls sent without their request, root or mark.
+    /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
     steps: Vec<Step>,
 }

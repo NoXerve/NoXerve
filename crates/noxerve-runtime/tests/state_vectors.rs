@@ -1,6 +1,6 @@
 //! Checks `hello` frames, `map` entries and digests, `register` and `epoch`
-//! frames, hold frames, between workers and lent to local clients, and
-//! the frames of effect records' waits,
+//! frames, hold frames, between workers and lent to local clients, the
+//! frames of effect records' waits and `invoke` frames,
 //! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ed25519_dalek::SigningKey;
+use noxerve_runtime::Value;
 use noxerve_runtime::replication::Stamp;
 use noxerve_runtime::replication::hold::{
     self as machine, Ballot, Holder, Instance, MoveSeal, RoundId, SignedReply, SignedVote, Signer,
@@ -20,9 +21,9 @@ use noxerve_runtime::wire::{
     Frame, Hello, HoldBallot, HoldCertificate, HoldFrame, HoldHolder, HoldKey, HoldMessage,
     HoldMoveCertificate, HoldMoveReply, HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof,
     HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal,
-    HoldToken, HoldVote, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
+    HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry,
     Recovered, RegisterAnswer, RegisterId, RegisterRecord, RegisterReply, RegisterRequest,
-    RegisterSeal, RegisterTag, StateFrame, StateMessage,
+    RegisterSeal, RegisterTag, Root, StateFrame, StateMessage, Target,
 };
 use serde_json::{Value as Json, json};
 
@@ -889,6 +890,36 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 },
             }),
         ),
+        (
+            "invoke between two workers of a group, by the callable's local id",
+            Frame::Invoke(Invoke {
+                id: 7,
+                target: Target::Named(3),
+                args: Value::Text("hello".to_string()),
+                callables: vec![],
+                deadline_ms: 5000,
+                request: Some((0..16).collect()),
+                root: Some(Root {
+                    worker: 0xfedc_ba98_7654_3210,
+                    incarnation: 0x8000_0000_0000_0001,
+                    number: 12,
+                }),
+                mark: Some(9),
+            }),
+        ),
+        (
+            "invoke from a client, by the export id",
+            Frame::Invoke(Invoke {
+                id: 7,
+                target: Target::Export(3),
+                args: Value::Text("hello".to_string()),
+                callables: vec![],
+                deadline_ms: 5000,
+                request: None,
+                root: None,
+                mark: None,
+            }),
+        ),
     ];
     frames.extend(pins::frames());
     frames
@@ -923,7 +954,7 @@ fn digest() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.5, 9.5.1 and 9.11). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1 and 9.11). `frames`: frames and their encoding, as sent on a link. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))

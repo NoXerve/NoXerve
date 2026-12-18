@@ -303,6 +303,9 @@ impl Client {
             args,
             callables: returned(callables),
             deadline_ms: millis(deadline),
+            request: None,
+            root: None,
+            mark: None,
         });
         self.request(id, &frame, deadline).await
     }

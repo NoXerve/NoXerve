@@ -1,5 +1,6 @@
 """The protocol's test vectors: spec/vectors/net.json (peer keys, frames, the
-Unix handshake) and spec/vectors/datatype.json (NoxDataType payloads)."""
+Unix handshake), spec/vectors/datatype.json (NoxDataType payloads) and the
+`invoke` frames of spec/vectors/state.json."""
 
 import json
 import struct
@@ -8,11 +9,17 @@ from pathlib import Path
 import pytest
 
 from noxerve import datatype, link
+from noxerve.client import Callable, Client
 from noxerve.datatype import DanglingCallable, DecodeError, Index
 from noxerve.keys import PeerKey, parse_peer_id, peer_id, peer_id_text, worker_id
 
 VECTORS = Path(__file__).resolve().parents[3] / "spec" / "vectors"
 NET = json.loads((VECTORS / "net.json").read_text())
+INVOKE = {
+    c["name"]: bytes.fromhex(c["cbor"])
+    for c in json.loads((VECTORS / "state.json").read_text())["frames"]
+    if c["name"].startswith("invoke ")
+}
 DATATYPE = json.loads((VECTORS / "datatype.json").read_text())
 
 
@@ -168,3 +175,41 @@ def test_datatype_decode(case):
         assert depth == DATATYPE["max_list_depth"]
     else:
         assert datatype.same(datatype.decode(data, n), value_from_json(case["value"]))
+
+
+def test_invoke_as_the_client_sends_it():
+    """No root and no mark: the invocation opens a root of the worker."""
+
+    class Sends(Client):
+        def __init__(self):
+            self.sent = []
+
+        def _new_id(self):
+            return 7
+
+        def _request(self, kind, body, wait):
+            self.sent.append({kind: body})
+            return "reply", {"id": 7, "result": {"Ok": {"value": {"Text": "done"}}}}
+
+    client = Sends()
+    assert client.invoke(Callable(3, 1, 2), "hello", deadline=5.0) == "done"
+    frame = INVOKE["invoke from a client, by the export id"]
+    assert [datatype.dumps(f) for f in client.sent] == [frame]
+
+
+def test_invoke_between_workers_reads_with_its_root():
+    frame = INVOKE["invoke between two workers of a group, by the callable's local id"]
+    body = datatype.loads(frame)["invoke"]
+    assert datatype.from_item(body.pop("args")) == "hello"
+    assert body == {
+        "id": 7,
+        "target": {"named": 3},
+        "deadline-ms": 5000,
+        "request": bytes(range(16)),
+        "root": {
+            "worker": 0xFEDCBA9876543210,
+            "incarnation": 0x8000000000000001,
+            "number": 12,
+        },
+        "mark": 9,
+    }

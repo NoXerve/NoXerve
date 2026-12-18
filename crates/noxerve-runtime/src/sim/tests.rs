@@ -10,6 +10,7 @@ use crate::worker::{Functions, Swap};
 use crate::{BlobId, FailureKind, Handover, Reply, Value, Worker, WorkerId};
 
 mod leaves;
+mod roots;
 
 mod first_sets;
 mod gone;
@@ -48,6 +49,8 @@ struct Ledger {
     read: u64,
     /// Workers shut down, not crashed.
     stopped: u64,
+    /// What the functions of `roots` were run as.
+    run_as: Vec<(&'static str, crate::pedigree::Pedigree)>,
 }
 
 /// What befalls the group while its programs run, besides cut links and
@@ -120,6 +123,7 @@ impl Group {
                     Ok(Reply::new(Value::Int(1)))
                 }
             });
+        let functions = roots::add(functions, &self.ledger);
         let mut builder = Worker::builder(SERVICE)
             .key(key)
             .admit_any()

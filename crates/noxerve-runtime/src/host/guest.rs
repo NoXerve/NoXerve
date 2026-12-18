@@ -123,7 +123,10 @@ impl types::HostCallable for WorkerState {
                     .into()
             })));
         }
-        let answer = self.mesh.invoke(&target, value, handles).await;
+        let answer = self
+            .mesh
+            .invoke(&target, value, handles, self.pedigree)
+            .await;
         self.answer(answer)
     }
 

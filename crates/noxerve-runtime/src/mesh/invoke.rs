@@ -1,0 +1,152 @@
+//! Invoking callables, on this worker and on others (protocol.md, section
+//! 9.4).
+
+use super::*;
+
+/// The name that an invocation has among the calls of the call that makes
+/// it. Its arguments are the callable's owner and local id, and the
+/// argument: so a call that runs again, with the same callable, makes the
+/// same invocation.
+const INVOKE: &str = "callables.invoke";
+
+impl Mesh {
+    /// Invokes a callable held by this worker, wherever it lives, for the
+    /// call `parent` if there is one, or the call this task runs: what the
+    /// callable does belongs to that call's tree.
+    pub(crate) async fn invoke(
+        self: &Arc<Self>,
+        handle: &Handle,
+        args: Value,
+        handles: Vec<Handle>,
+        parent: Option<Pedigree>,
+    ) -> Answer {
+        let deadline = self.driver.deadline(CALL_DEADLINE);
+        let name = handle.name();
+        // Worker ids fit a signed integer, and callables are counted from 1.
+        let of = [name.owner, name.local_id].map(|n| Value::Int(n as i64));
+        let [owner, local_id] = of;
+        let named = [owner, local_id, args];
+        let (pedigree, _root) = self.begin(parent, INVOKE, &named);
+        let [_, _, args] = named;
+        let (link, target) = match &handle.route {
+            Route::Own(_) => {
+                return self
+                    .invoke_local(name.local_id, args, handles, deadline, pedigree)
+                    .await;
+            }
+            Route::Import(import) => (import.link.clone(), Target::Export(import.export)),
+            Route::Named => {
+                let link = self.member_link(name.owner).await.map_err(|f| {
+                    Failure::new(
+                        FailureKind::Unavailable,
+                        format!("the owner of {name} is gone: {}", f.message),
+                    )
+                })?;
+                (link, Target::Named(name.local_id))
+            }
+        };
+        link.invoke(target, args, handles, deadline, &pedigree)
+            .await
+    }
+
+    /// Runs one of this worker's own callables, as the invocation that
+    /// `pedigree` names.
+    pub(crate) async fn invoke_local(
+        &self,
+        local_id: u64,
+        args: Value,
+        handles: Vec<Handle>,
+        deadline: Deadline,
+        pedigree: Pedigree,
+    ) -> Answer {
+        let _running = self.in_flight.enter();
+        let (reply, answer) = oneshot::channel();
+        self.jobs
+            .send(Job::Invoke {
+                local_id,
+                args,
+                handles,
+                pedigree,
+                reply,
+            })
+            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
+        wait(&self.driver, answer, deadline).await
+    }
+
+    /// Answers an invocation that arrived on `link`: runs the callable, or
+    /// passes the invocation on to the peer this worker has it from.
+    pub(super) fn invoked(self: &Arc<Self>, link: &Arc<Link>, invoke: Invoke) {
+        let handles = match link.resolve_all(&invoke.callables) {
+            Ok(h) => h,
+            Err(f) => return link.reply(invoke.id, Err(f)),
+        };
+        let fields = (invoke.request, invoke.root, invoke.mark);
+        let (pedigree, root) = match self.pedigree_of(link, fields) {
+            Ok(p) => p,
+            Err(f) => return link.reply(invoke.id, Err(f)),
+        };
+        let target = match invoke.target {
+            Target::Export(e) => link.exports.lock().expect("exports lock").target(e),
+            Target::Named(local) if link.is_member() => Ok(ExportTarget::Own(local)),
+            Target::Named(_) => Err(Failure::new(
+                FailureKind::Denied,
+                "only workers of the service invoke callables by name",
+            )),
+        };
+        let mesh = self.clone();
+        let link = link.clone();
+        self.driver.spawn(async move {
+            let waits = Duration::from_millis(invoke.deadline_ms);
+            let deadline = mesh.driver.deadline(waits);
+            let answer = match target {
+                Err(f) => Err(f),
+                Ok(ExportTarget::Own(local)) => {
+                    mesh.invoke_local(local, invoke.args, handles, deadline, pedigree)
+                        .await
+                }
+                Ok(ExportTarget::Proxy(import)) => {
+                    let target = Target::Export(import.export);
+                    (import.link)
+                        .invoke(target, invoke.args, handles, deadline, &pedigree)
+                        .await
+                }
+            };
+            drop(root);
+            link.reply(invoke.id, answer);
+        });
+    }
+}
+
+impl Link {
+    /// Invokes a callable on the peer, as the invocation that `pedigree`
+    /// names.
+    async fn invoke(
+        self: &Arc<Self>,
+        target: Target,
+        args: Value,
+        handles: Vec<Handle>,
+        deadline: Deadline,
+        pedigree: &Pedigree,
+    ) -> Answer {
+        let callables = self.export_all(handles);
+        let deadline_ms = remaining_ms(&self.driver, deadline);
+        let (request, root, mark) = self.pedigree_fields(Some(pedigree));
+        self.request(
+            |id| {
+                Frame::Invoke(Invoke {
+                    id,
+                    target,
+                    args,
+                    callables,
+                    deadline_ms,
+                    request,
+                    root,
+                    mark,
+                })
+            },
+            None,
+            deadline,
+        )
+        .await
+    }
+}
