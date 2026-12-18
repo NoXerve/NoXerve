@@ -180,6 +180,8 @@ pub(crate) struct Replicas {
     dir: OnceLock<PathBuf>,
     /// How state is written.
     writer: Writer,
+    /// This start's writes, closed when the worker leaves.
+    writes: Arc<crate::hold::Writes>,
     /// The `pins` state machine: the universe, the catch-up, and whether
     /// a first set may be chosen.
     restored: Mutex<Restored>,
@@ -320,6 +322,7 @@ impl Replicas {
             recovering: Mutex::new(HashSet::new()),
             dir: OnceLock::new(),
             writer: Arc::new(|path: &Path, bytes: &[u8]| crate::hold::write_atomic(path, bytes)),
+            writes: Arc::default(),
             restored: Mutex::new(Restored::default()),
             storing: Mutex::new(()),
             pins: Mutex::new(HashMap::new()),
@@ -516,7 +519,9 @@ impl Replicas {
                 let _one = self.storing.lock().expect("storing lock");
                 let known = mesh.pins(Pins::universe);
                 if let Some(root) = self.dir.get()
-                    && let Err(e) = (self.writer)(&root.join(UNIVERSE), &wire::to_cbor(&known))
+                    && let Err(e) = self
+                        .writes
+                        .go(|| (self.writer)(&root.join(UNIVERSE), &wire::to_cbor(&known)))
                 {
                     mesh.fault(format!("cannot store the workers seen: {e}"));
                 }
@@ -699,10 +704,18 @@ impl Replicas {
             }
         }
         if let Some(root) = this.dir.get() {
-            let _ = std::fs::remove_file(root.join(LOST));
-            let _ = std::fs::remove_file(root.join(CATCHING_UP));
+            let _ = this.writes.go(|| {
+                let _ = std::fs::remove_file(root.join(LOST));
+                std::fs::remove_file(root.join(CATCHING_UP))
+            });
         }
         true
+    }
+
+    /// Ends this start's writes to the data directory, once those under way
+    /// are done. Called on a blocking thread.
+    pub(crate) fn close(&self) {
+        self.writes.close();
     }
 
     pub(crate) fn kind(&self, name: &str) -> Option<StateKind> {
@@ -1386,8 +1399,8 @@ impl Replicas {
         if let Some(root) = self.dir.get() {
             let path = root.join(hex(k.0.as_bytes())).join(hex(&k.1));
             let bytes = wire::to_cbor(&durable_of(&next));
-            let writer = self.writer.clone();
-            tokio::task::spawn_blocking(move || writer(&path, &bytes))
+            let (writer, writes) = (self.writer.clone(), self.writes.clone());
+            tokio::task::spawn_blocking(move || writes.go(|| writer(&path, &bytes)))
                 .await
                 .map_err(std::io::Error::other)??;
         }

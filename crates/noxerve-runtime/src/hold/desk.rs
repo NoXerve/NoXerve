@@ -27,6 +27,9 @@ pub(crate) trait VoterStore: Send + Sync + 'static {
     /// Writes `bytes` so that a crash leaves either the old or the new
     /// contents. Called on a blocking thread.
     fn write(&self, bytes: &[u8]) -> std::io::Result<()>;
+
+    /// Waits for the writes under way, and lets no other begin.
+    fn close(&self) {}
 }
 
 /// A voter's state in a file of the worker's data directory. Before the
@@ -36,6 +39,7 @@ pub(crate) trait VoterStore: Send + Sync + 'static {
 pub(crate) struct FileStore {
     file: std::path::PathBuf,
     marked: std::sync::atomic::AtomicBool,
+    writes: crate::hold::Writes,
 }
 
 impl FileStore {
@@ -44,6 +48,7 @@ impl FileStore {
         Self {
             file,
             marked: std::sync::atomic::AtomicBool::new(marked),
+            writes: crate::hold::Writes::default(),
         }
     }
 }
@@ -52,10 +57,15 @@ impl VoterStore for FileStore {
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
         use std::sync::atomic::Ordering;
         if !self.marked.load(Ordering::Acquire) {
-            crate::hold::write_atomic(&crate::hold::voted_marker(&self.file), &[])?;
+            self.writes
+                .write(&crate::hold::voted_marker(&self.file), &[])?;
             self.marked.store(true, Ordering::Release);
         }
-        crate::hold::write_atomic(&self.file, bytes)
+        self.writes.write(&self.file, bytes)
+    }
+
+    fn close(&self) {
+        self.writes.close();
     }
 }
 
@@ -217,6 +227,13 @@ pub(crate) struct Desk {
 }
 
 impl Desk {
+    /// Ends the voter's writes, once those under way are done.
+    pub(crate) fn close(&self) {
+        if let Some(store) = &self.store {
+            store.close();
+        }
+    }
+
     /// A voter on worker `me` with the state it stored, if any, storing to
     /// `store`; without a store, the voter answers every request with
     /// `recovering`.

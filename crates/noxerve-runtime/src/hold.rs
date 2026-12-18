@@ -1125,6 +1125,12 @@ impl HoldRt {
         self.ticked.notify_waiters();
     }
 
+    /// Ends the voter's writes to the data directory, once those under way
+    /// are done. Called on a blocking thread.
+    pub(crate) fn close(&self) {
+        self.desk.close();
+    }
+
     /// Takes in a membership event: the voter's verdicts on other workers'
     /// lifetimes, and a suspicion of this worker's own, which stops it
     /// having the hold until it is granted again.
@@ -2693,6 +2699,33 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     std::fs::rename(&tmp, path)?;
     sync_dir(dir)
+}
+
+/// The writes of one start of a worker to its data directory.
+#[derive(Default)]
+pub(crate) struct Writes {
+    closed: std::sync::RwLock<bool>,
+}
+
+impl Writes {
+    /// [`write_atomic`], unless the writes are closed.
+    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.go(|| write_atomic(path, bytes))
+    }
+
+    /// Runs `write`, unless the writes are closed.
+    pub(crate) fn go(&self, write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        let closed = self.closed.read().expect("writes lock");
+        if *closed {
+            return Err(std::io::Error::other("this worker has left its group"));
+        }
+        write()
+    }
+
+    /// Waits for the writes under way, and lets no other begin.
+    pub(crate) fn close(&self) {
+        *self.closed.write().expect("writes lock") = true;
+    }
 }
 
 /// Makes a rename in `dir` durable.

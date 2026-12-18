@@ -302,6 +302,8 @@ pub(crate) struct Bus {
     /// Faults happen before this time; after it, every worker is up and
     /// nothing is lost.
     calm: u64,
+    /// When the faults are over and every worker that crashed runs again.
+    whole: u64,
     /// One line per event, in order, besides each core's own lines.
     log: Vec<String>,
     /// The register of effect records: one slot per key.
@@ -342,6 +344,7 @@ impl Bus {
             queue: BTreeMap::new(),
             workers: BTreeMap::new(),
             calm,
+            whole: calm,
             log: Vec::new(),
             register: BTreeMap::new(),
             ran: BTreeMap::new(),
@@ -454,7 +457,20 @@ impl Bus {
         self.at(after, Event::EnterGroup { id, by, start });
     }
 
+    /// Whether fewer than three workers have caught up: until then, the
+    /// group keeps the rule of docs/runbook.md, "Growing the group": no
+    /// worker goes down while another catches up, and none joins while one
+    /// is down.
+    fn is_forming(&self) -> bool {
+        !self.calling && self.workers.values().filter(|w| !w.catching_up).count() < 3
+    }
+
     fn start_worker(&mut self, id: WorkerId) {
+        let started = |w: &Worker| w.incarnation > 1 || !w.core.lines.is_empty();
+        if self.is_forming() && self.workers.values().any(|w| started(w) && !w.up) {
+            self.at(50, Event::Start(id));
+            return;
+        }
         let w = self.workers.get_mut(&id).expect("a worker");
         w.up = true;
         let pace = w.pace;
@@ -1194,6 +1210,13 @@ impl Bus {
                 }
             }
             Event::Crash(id) => {
+                let another_joins = self
+                    .workers
+                    .iter()
+                    .any(|(&w, x)| w != id && x.up && x.catching_up);
+                if self.is_forming() && another_joins {
+                    return;
+                }
                 let w = self.workers.get_mut(&id).expect("a worker");
                 if w.up {
                     w.up = false;
@@ -1209,6 +1232,7 @@ impl Bus {
                     }
                     let after = 50 + self.rng.below(500);
                     self.at(after, Event::Restart(id));
+                    self.whole = self.whole.max(self.now + after);
                 }
             }
             Event::Restart(id) => {
@@ -1243,7 +1267,7 @@ impl Bus {
             }
             Event::Call(id, key) => {
                 if self.workers[&id].up {
-                    if self.now >= self.calm {
+                    if self.now >= self.whole {
                         self.calm_calls += 1;
                     }
                     self.call(id, key);
@@ -1413,14 +1437,14 @@ fn an_effect_runs_once_while_its_callers_need_it_and_every_answer_agrees() {
             for (began, answer) in answers {
                 match answer {
                     Ok(o) => assert!(outcomes.contains(o), "seed {seed}: key {key}"),
-                    // Once the faults are over, a call answers with the
-                    // outcome, or with the record of a run that stopped.
+                    // Once the faults are over and every worker runs, a
+                    // call answers with the outcome, or with the record of a run that stopped.
                     Err(f) => assert!(
-                        *began < calm || f.message == "uncertain",
+                        *began < bus.whole || f.message == "uncertain",
                         "seed {seed}: key {key} at {began}: {f:?}"
                     ),
                 }
-                if *began >= calm {
+                if *began >= bus.whole {
                     answered += 1;
                 }
             }
@@ -1466,7 +1490,9 @@ fn a_group_that_grows_pins_one_set() {
     }
 }
 
-/// The same with joiners that crash and restart.
+/// The same with joiners that crash and restart. Until three workers have
+/// caught up, none goes down while another catches up, and none joins while
+/// one is down.
 #[test]
 fn a_group_that_grows_through_crashes_pins_one_set() {
     for n in [2, 3, 5] {

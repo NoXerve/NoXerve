@@ -1879,7 +1879,10 @@ impl Worker {
     }
 
     /// Leaves the group, tells the others, closes every link and stops
-    /// serving. A hosted component's `lifecycle.stop` runs.
+    /// serving. A hosted component's `lifecycle.stop` runs. Once it
+    /// returns, this start sends, answers and stores nothing more, whoever
+    /// still has a handle on it: the program may start the worker again
+    /// with the same key and data directory.
     pub async fn shutdown(self) {
         self.mesh().leave().await;
         let stop = self.inner.stop.lock().expect("stop lock").take();

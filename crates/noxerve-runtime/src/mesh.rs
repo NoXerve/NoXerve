@@ -206,6 +206,10 @@ pub(crate) struct Mesh {
     in_group: Notify,
     pool: Mutex<HashMap<WorkerId, Arc<Link>>>,
     links: Mutex<HashMap<u64, Arc<Link>>>,
+    /// Set, under the `links` lock, once this worker has left: from then on
+    /// it takes no link and no frame, so that a later start with the same
+    /// key is the only one the group reaches.
+    over: AtomicBool,
     dials: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 
     next_link: AtomicU64,
@@ -279,6 +283,7 @@ impl Mesh {
             in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
+            over: AtomicBool::new(false),
             dials: Mutex::new(HashMap::new()),
 
             next_link: AtomicU64::new(0),
@@ -542,8 +547,12 @@ impl Mesh {
         .unwrap_or_default()
     }
 
-    /// Reports a fault to the program.
+    /// Reports a fault to the program; what a worker that has left could
+    /// not do is none.
     pub(crate) fn fault(&self, message: String) {
+        if self.is_over() {
+            return;
+        }
         self.events.emit(Event::Fault(message));
     }
 
@@ -838,19 +847,37 @@ impl Mesh {
                 .sleep(Duration::from_millis(200))
                 .await;
         }
-        let links: Vec<_> = self
-            .links
-            .lock()
-            .expect("links lock")
-            .values()
-            .cloned()
-            .collect();
+        // From here on this start takes no link: each is among these, or
+        // refused.
+        let links: Vec<_> = {
+            let links = self.links.lock().expect("links lock");
+            self.over.store(true, Ordering::Relaxed);
+            links.values().cloned().collect()
+        };
         let mut closing = tokio::task::JoinSet::new();
-        for link in links {
+        for link in links.clone() {
             closing.spawn(async move { link.conn.close().await });
         }
         let closed = self.driver.deadline(Duration::from_secs(3));
         let _ = self.driver.within(closed, closing.join_all()).await;
+        for link in links {
+            link.shut();
+        }
+        // Nor does it write to its data directory, once the writes under
+        // way are done: a later start loads what this one wrote last.
+        let mesh = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            mesh.state.close();
+            for hold in mesh.holds.values() {
+                hold.close();
+            }
+        })
+        .await;
+    }
+
+    /// Whether this worker has left, and takes no link or frame.
+    pub(crate) fn is_over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
     }
 
     /// Takes in a new connection: hello first, then frames until it closes.
@@ -898,10 +925,16 @@ impl Mesh {
             counts: self.jobs.clone(),
             held: KeptRoots::new(self.roots.clone()),
         });
-        self.links
-            .lock()
-            .expect("links lock")
-            .insert(id, link.clone());
+        {
+            let mut links = self.links.lock().expect("links lock");
+            if self.is_over() {
+                drop(links);
+                link.shut();
+                tokio::spawn(async move { conn.close().await });
+                return link;
+            }
+            links.insert(id, link.clone());
+        }
         let _ = link.post(&Frame::Hello(self.hello()));
 
         // On a relayed link, bulk frames wait for the direct link they
@@ -930,7 +963,9 @@ impl Mesh {
         let reader = link.clone();
         tokio::spawn(async move {
             while let Ok(Some(bytes)) = reader.conn.recv().await {
-                let Some(m) = mesh.upgrade() else { break };
+                let Some(m) = mesh.upgrade().filter(|m| !m.is_over()) else {
+                    break;
+                };
                 match wire::decode(&bytes) {
                     Ok(frame) => m.dispatch(&reader, frame),
                     Err(_) => break,
@@ -982,6 +1017,9 @@ impl Mesh {
     /// kernel-mode worker calls.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
+        if self.is_over() {
+            return Err(unavailable("this worker has left its group".into()));
+        }
         let gate = self
             .dials
             .lock()
