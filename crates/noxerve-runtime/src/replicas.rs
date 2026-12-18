@@ -347,6 +347,17 @@ impl Replicas {
         Ok(fresh)
     }
 
+    /// The recoveries this worker's replicas recorded: starts of other
+    /// workers that it answered.
+    pub(crate) fn recoveries(&self) -> Vec<(WorkerId, Incarnation)> {
+        let registers = self.registers.lock().expect("registers lock");
+        let recorded = registers.values().flat_map(|r| {
+            let counter = &r.counter.durable().recovered;
+            r.register.durable().recovered.iter().chain(counter)
+        });
+        recorded.copied().collect()
+    }
+
     /// Marks this worker as one that lost its state: it was a member
     /// before this start, and has no data directory. Its register and epoch
     /// counter replicas recover before they answer.

@@ -98,7 +98,7 @@ let worker = Worker::builder("org.example.greeter")
 | join addresses | workers to join through; without any, the worker starts a group |
 | a credential and a detail | what it presents to every peer; the detail is gossiped to the group |
 | an admission decision | `(peer ID, role, credential, detail) -> allow or deny`, asked on every link; required, and `admit_any` admits every peer for tests and closed networks |
-| an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete |
+| an event callback, or a stream with `events()` | joined, updated, left (or failed), view changed, view complete, superseded by a later start of the same worker |
 | the program's own functions, or a WebAssembly component | what answers calls |
 | declared state | `map`, `register` and `blob` objects, and holds; a component's manifest declares the objects |
 | a data directory | where the worker keeps durable state: each hold voter's, each register replica's, and its blobs' chunks and pins |
@@ -131,7 +131,7 @@ The client side is in the same library: `noxerve_runtime::client::Client::connec
 2. Every worker named in the join answer is in the view, or the worker learned that it died or left.
 3. The view's set of workers then stayed the same for one full round of the worker's membership loop.
 
-**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its hold voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. Each start of a worker has its own incarnation, which its hello names. The worker it joins through closes at once the links it still has to that worker id from another incarnation: they lead to the earlier start, which is gone, and nothing waits for them to stop answering. The membership the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
+**Restarting with the same key.** A worker that keeps its peer key (`key_file`) keeps its worker id across restarts, and with it its place in placement and its hold voter state in its data directory. When it starts again, the group may still remember the process before it, alive or failed. Each start of a worker has its own incarnation, which its hello names, later than that of every start before it that the group knows, also when its data directory was lost ([protocol.md, section 2.5](protocol.md#25-incarnation)). A start that still runs when a later one is known ends, with the event `Superseded`: the program shuts it down and may start the worker again. The worker it joins through closes at once the links it still has to that worker id from another incarnation: they lead to the earlier start, which is gone, and nothing waits for them to stop answering. The membership the newcomer gets back names its earlier life, at some incarnation, and the newcomer takes a higher one, which brings it back into every view (see [protocol.md, section 9.2](protocol.md#92-membership)).
 
 ```mermaid
 sequenceDiagram

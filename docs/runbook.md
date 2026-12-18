@@ -11,6 +11,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 | Observation | Where | What it means |
 |---|---|---|
 | `Joined`, `Updated`, `Left { how }`, `ViewChanged`, `ViewComplete`, `Fault` | `Worker::events()` or `on_event` | A worker entered the view, announced new addresses or detail, left (`Gone::Left`) or was declared failed (`Gone::Failed`); the view changed; the first view is complete; a hosted component trapped in a call and keeps serving |
+| `Superseded { incarnation }` | `Worker::events()` or `on_event` | Another start of this worker id has a later incarnation ([protocol.md, section 2.5](protocol.md#25-incarnation)), and this start has stopped. Make sure that one process runs each peer key. If no other does, the worker lost its data directory and first met workers that had not heard of its earlier starts: start it again |
 | `view_complete()` | `Worker` | Waits until the join answered, every worker it listed is seen or known gone, and the view stayed the same for one full round. Decide from the view only after it |
 | `view()`, `peers()`, `peer(worker)` | `Worker` | This worker's view, with its epoch, and what it knows of each worker: addresses, detail, node and announced health |
 | `is_degraded()` | `Worker` | This worker is the one cut off (below) |
@@ -55,7 +56,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 **Slow is not lost.** A worker that is paused, overloaded or slowed, up to eight times slower than the others in simulation, is not declared dead: its probes end inconclusive, so it accuses nobody, and it refutes a suspicion of itself with a higher incarnation. A worker that is wrongly declared dead refutes the verdict when it next hears it, and comes back into every view.
 
-**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
+**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. Use the directory as the last start left it, never an older copy such as a restored backup: the worker refuses to start on one that the group knows is old, since what it promised since is not in it. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
 
 ```mermaid
 flowchart TD

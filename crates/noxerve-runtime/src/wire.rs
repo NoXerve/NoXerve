@@ -193,6 +193,10 @@ pub struct Refused {
     /// A message for people.
     #[serde(default)]
     pub message: String,
+    /// With the reason `superseded`, the newest incarnation of the sender
+    /// of the hello that the receiver knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<noxerve_replication::Incarnation>,
 }
 
 /// Why a hello or a join was refused.
@@ -205,6 +209,8 @@ pub enum RefusedReason {
     /// The receiver cannot tell the group: it is not in a group yet, or it
     /// has left.
     NotAnnounced,
+    /// The receiver knows a later start of the sender's worker id.
+    Superseded,
     /// Any other reason, and any reason this version does not know.
     #[serde(other)]
     Unknown,
@@ -215,6 +221,7 @@ impl std::fmt::Display for RefusedReason {
         f.write_str(match self {
             RefusedReason::Denied => "denied",
             RefusedReason::NotAnnounced => "not announced",
+            RefusedReason::Superseded => "superseded",
             RefusedReason::Unknown => "unknown",
         })
     }
@@ -1631,6 +1638,8 @@ pub(crate) const META_HEALTH: &str = "health";
 /// spaces.
 pub(crate) const META_HOLD: &str = "hold.";
 
+/// The membership metadata key of a worker's incarnation, in decimal.
+pub(crate) const META_START: &str = "start";
 /// The membership metadata key of a worker's peer ID, in its text form.
 pub(crate) const META_PEER: &str = "peer";
 /// The membership metadata key of the members that hold a direct link to
@@ -1802,6 +1811,13 @@ mod tests {
             id: 0,
             reason: RefusedReason::NotAnnounced,
             message: "not in a group".into(),
+            incarnation: None,
+        }));
+        round_trip(Frame::Refused(Refused {
+            id: 0,
+            reason: RefusedReason::Superseded,
+            message: "start 9 is known".into(),
+            incarnation: Some(9),
         }));
         round_trip(Frame::Call(Call {
             id: 3,

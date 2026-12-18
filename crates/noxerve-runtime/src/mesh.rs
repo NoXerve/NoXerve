@@ -59,6 +59,7 @@ use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Present
 use crate::driver::{DIAL_TICKS, Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
+use crate::incarnation::Starts;
 use crate::lend::Lending;
 use crate::machines::pacer::Every;
 use crate::machines::view::{self, ViewMachine};
@@ -156,6 +157,8 @@ pub(crate) struct MeshConfig {
     pub events: Events,
     /// This start's incarnation (protocol.md, section 2.5).
     pub incarnation: Incarnation,
+    /// The newest start known of every other worker.
+    pub starts: Arc<Starts>,
     /// The driver the worker acts through.
     pub driver: Arc<Driver>,
 }
@@ -164,6 +167,8 @@ pub(crate) struct MeshConfig {
 pub(crate) struct Mesh {
     me: WorkerId,
     incarnation: Incarnation,
+    /// The newest start known of every other worker.
+    starts: Arc<Starts>,
     key: Arc<PeerKey>,
     service: String,
     digest: String,
@@ -207,6 +212,8 @@ pub(crate) struct Mesh {
     pool: Mutex<BTreeMap<WorkerId, Arc<Link>>>,
     links: Mutex<BTreeMap<u64, Arc<Link>>>,
     dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// A later start of this worker is known, and this one ends.
+    over: AtomicBool,
 
     next_link: AtomicU64,
     jobs: Counts,
@@ -252,6 +259,7 @@ impl Mesh {
         let mesh = Arc::new(Mesh {
             me,
             incarnation: config.incarnation,
+            starts: config.starts,
             key: config.key,
             service: config.service,
             digest: config.digest,
@@ -285,6 +293,7 @@ impl Mesh {
             pool: Mutex::new(BTreeMap::new()),
             links: Mutex::new(BTreeMap::new()),
             dials: Mutex::new(BTreeMap::new()),
+            over: AtomicBool::new(false),
 
             next_link: AtomicU64::new(0),
             jobs,
@@ -492,6 +501,7 @@ impl Mesh {
         );
         meta.extend(self.holds.values().filter_map(|l| l.advert()));
         meta.insert(wire::META_PEER.into(), self.key.peer_id().to_string());
+        meta.insert(wire::META_START.into(), self.incarnation.to_string());
         let via = self.relays.via();
         if !via.is_empty() {
             meta.insert(wire::META_VIA.into(), via);
@@ -849,6 +859,74 @@ impl Mesh {
         queue(outputs);
     }
 
+    /// Takes in which start of a member its metadata names.
+    fn hear_of(self: &Arc<Self>, event: &noxerve_membership::Event) {
+        use noxerve_membership::Event as E;
+        let (E::Joined(id) | E::Updated(id) | E::Recovered(id)) = *event else {
+            return;
+        };
+        let start = self
+            .with_membership(|m| m.member(id)?.meta.get(wire::META_START)?.parse().ok())
+            .flatten();
+        if let Some(incarnation) = start
+            && id != self.me
+        {
+            // A worker that is behind learns it from a link's refusal.
+            let _ = self.hear(id, incarnation);
+        }
+    }
+
+    /// Takes in that `worker` started as `incarnation`; fails with the
+    /// newest start known if that is a later one.
+    fn hear(
+        self: &Arc<Self>,
+        worker: WorkerId,
+        incarnation: Incarnation,
+    ) -> Result<(), Incarnation> {
+        if self.starts.hear(worker, incarnation)? && !self.driver.stopped() {
+            let (mesh, starts) = (self.clone(), self.starts.clone());
+            self.driver.spawn(async move {
+                let stored = mesh.driver.block(move || starts.store()).await;
+                if let Err(e) = stored.flatten() {
+                    mesh.fault(format!("cannot store the starts of other workers: {e}"));
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Another worker knows the start `newest` of this worker, later than
+    /// this one: what this one answers may count for nothing, so it ends.
+    /// The next start takes a later incarnation.
+    fn superseded(self: &Arc<Self>, newest: Incarnation) {
+        if self.over.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (mesh, starts) = (self.clone(), self.starts.clone());
+        self.driver.spawn(async move {
+            let stored = mesh.driver.block(move || starts.passed(newest)).await;
+            if let Err(e) = stored.flatten() {
+                mesh.fault(format!("cannot store the incarnation {newest}: {e}"));
+            }
+            mesh.halt();
+            mesh.events.emit(Event::Superseded {
+                incarnation: newest,
+            });
+            mesh.close_links().await;
+        });
+    }
+
+    /// Stops every round, listener and hold, without a word to the group.
+    fn halt(&self) {
+        self.driver.stop();
+        for task in self.tasks.lock().expect("tasks lock").drain(..) {
+            task.abort();
+        }
+        for hold in self.holds.values() {
+            hold.stop();
+        }
+    }
+
     /// Leaves the group, tells a few members, stops listening and closes
     /// every link.
     pub async fn leave(self: &Arc<Self>) {
@@ -857,13 +935,7 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.hand_off(self).await;
         }
-        self.driver.stop();
-        for task in self.tasks.lock().expect("tasks lock").drain(..) {
-            task.abort();
-        }
-        for hold in self.holds.values() {
-            hold.stop();
-        }
+        self.halt();
         let running = self.core.lock().expect("core lock").view.is_some();
         self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
         if running {
@@ -873,6 +945,10 @@ impl Mesh {
                 .sleep(Duration::from_millis(200))
                 .await;
         }
+        self.close_links().await;
+    }
+
+    async fn close_links(&self) {
         let links: Vec<_> = self
             .links
             .lock()
@@ -1123,6 +1199,7 @@ impl Mesh {
                 // The core's wiring gives the new view to `calls`.
                 view::Output::ViewChanged(_) => {}
                 view::Output::Member(event) => {
+                    self.hear_of(&event);
                     for hold in self.holds.values() {
                         hold.member_event(self, &event);
                     }
@@ -1260,17 +1337,24 @@ impl Mesh {
                     detail: &hello.detail,
                     local: link.local,
                 });
-                // The hold voters learn which lifetime of the worker runs.
-                if member && let Some(incarnation) = hello.incarnation {
-                    for hold in self.holds.values() {
-                        hold.lifetime(link.worker, incarnation);
-                    }
-                    self.roots.lifetime(link.worker, incarnation);
-                }
+                let incarnation = hello.incarnation.filter(|_| member);
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
                     self.refuse(link, 0, RefusedReason::Denied, why);
                     return;
+                }
+                // A start older than one this worker knows is over.
+                if let Some(incarnation) = incarnation {
+                    if let Err(newest) = self.hear(link.worker, incarnation) {
+                        self.refuse_older(link, newest);
+                        return;
+                    }
+                    // The hold voters learn which lifetime of the worker
+                    // runs.
+                    for hold in self.holds.values() {
+                        hold.lifetime(link.worker, incarnation);
+                    }
+                    self.roots.lifetime(link.worker, incarnation);
                 }
                 link.admitted.store(true, Ordering::Relaxed);
                 link.member.store(member, Ordering::Relaxed);
@@ -1281,8 +1365,15 @@ impl Mesh {
             }
             Frame::Refused(refused) => {
                 // The peer refused this worker. Requests waiting on the
-                // link fail as it closes.
-                let _ = refused;
+                // link fail as it closes. Only a worker of the group knows
+                // of a later start.
+                if let Some(newest) = refused.incarnation
+                    && refused.reason == RefusedReason::Superseded
+                    && newest > self.incarnation
+                    && link.is_member()
+                {
+                    self.superseded(newest);
+                }
                 link.shut();
                 let conn = link.conn.clone();
                 self.driver.spawn(async move { conn.close().await });
@@ -1301,6 +1392,7 @@ impl Mesh {
                             id: join.id,
                             reason,
                             message,
+                            incarnation: None,
                         }),
                     };
                     let _ = link.post(&frame);
@@ -1557,11 +1649,29 @@ impl Mesh {
     }
 
     fn refuse(&self, link: &Arc<Link>, id: u64, reason: RefusedReason, message: String) {
-        let _ = link.post(&Frame::Refused(Refused {
+        let refused = Refused {
             id,
             reason,
             message,
-        }));
+            incarnation: None,
+        };
+        self.refuse_with(link, refused);
+    }
+
+    /// Refuses the hello of a start older than `newest`, which this worker
+    /// knows.
+    fn refuse_older(&self, link: &Arc<Link>, newest: Incarnation) {
+        let refused = Refused {
+            id: 0,
+            reason: RefusedReason::Superseded,
+            message: format!("start {newest} of this worker is known"),
+            incarnation: Some(newest),
+        };
+        self.refuse_with(link, refused);
+    }
+
+    fn refuse_with(&self, link: &Arc<Link>, refused: Refused) {
+        let _ = link.post(&Frame::Refused(refused));
         link.admitted.store(false, Ordering::Relaxed);
         link.greeted.send_replace(Some(false));
         let conn = link.conn.clone();
@@ -3155,6 +3265,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
+            starts: Arc::default(),
             driver: crate::driver::Driver::os(key.clone()),
         })
     }
@@ -3272,7 +3383,7 @@ mod tests {
         assert!(!first.closed.load(Ordering::Relaxed));
         assert!(!second.closed.load(Ordering::Relaxed));
         // A new start joins: admitted, and both links of the old one close.
-        let (third, c) = link_from(&mesh, peer, 3);
+        let (third, c) = link_from(&mesh, peer, 8);
         c.send(wire::encode(&Frame::Join(wire::Join { id: 5 })).unwrap())
             .unwrap();
         until("the join is answered", || {
@@ -3290,6 +3401,72 @@ mod tests {
         .await;
         assert!(!third.closed.load(Ordering::Relaxed));
         mesh.leave().await;
+    }
+
+    /// A start older than one this worker knows is refused at its hello,
+    /// and told which one is known. One as new as that is a member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_start_of_a_worker_is_refused() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
+        let peer = PeerKey::generate().unwrap().peer_id();
+        assert_eq!(mesh.hear(worker_id(&peer), 9), Ok(()));
+        let (older, _tx) = link_from(&mesh, peer, 8);
+        until("the link closes", || older.closed.load(Ordering::Relaxed)).await;
+        assert!(older.sent.lock().unwrap().iter().any(|f| matches!(
+            f,
+            Frame::Refused(r) if r.reason == RefusedReason::Superseded && r.incarnation == Some(9)
+        )));
+        assert!(!mesh.pool.lock().unwrap().contains_key(&worker_id(&peer)));
+        let (_newest, _tx) = link_from(&mesh, peer, 9);
+        until("the newest start is a member", || {
+            mesh.pool.lock().unwrap().contains_key(&worker_id(&peer))
+        })
+        .await;
+        mesh.leave().await;
+    }
+
+    /// A worker of the group that knows a later start of this worker ends
+    /// this one. Nobody else does, and no earlier start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_ends_once_a_member_knows_a_later_one() {
+        let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+        mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
+        let refusal = |incarnation| {
+            let refused = Refused {
+                id: 0,
+                reason: RefusedReason::Superseded,
+                message: String::new(),
+                incarnation: Some(incarnation),
+            };
+            wire::encode(&Frame::Refused(refused)).unwrap()
+        };
+        let peer = || PeerKey::generate().unwrap().peer_id();
+        // A client is not of the group.
+        let (stranger, tx) = link_of_client(&mesh);
+        tx.send(refusal(5)).unwrap();
+        until("the link closes", || {
+            stranger.closed.load(Ordering::Relaxed)
+        })
+        .await;
+        let (early, tx) = link_from(&mesh, peer(), 3);
+        tx.send(refusal(1)).unwrap();
+        until("the link closes", || early.closed.load(Ordering::Relaxed)).await;
+        assert!(!mesh.driver.stopped());
+
+        let mut events = mesh.events.channel.subscribe();
+        let (_member, tx) = link_from(&mesh, peer(), 3);
+        tx.send(refusal(5)).unwrap();
+        let ended = async {
+            loop {
+                if let Event::Superseded { incarnation } = events.recv().await.unwrap() {
+                    break incarnation;
+                }
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+        assert_eq!(ended.unwrap(), 5);
+        assert!(mesh.driver.stopped());
     }
 
     /// A worker of another envelope version, older or newer, is refused at
@@ -3478,6 +3655,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
+            starts: Arc::default(),
             driver: crate::driver::Driver::os(key.clone()),
         });
         mesh.set_functions(vec!["notes.get".into()], vec![], vec![]);

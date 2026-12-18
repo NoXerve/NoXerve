@@ -1570,6 +1570,7 @@ mod tests {
                 callback: None,
             },
             incarnation: 1,
+            starts: Arc::default(),
             driver: crate::driver::Driver::os(key),
         });
         let config = HostedConfig {

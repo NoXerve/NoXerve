@@ -85,6 +85,7 @@ use crate::credentials::{Access, Caller, Credentials};
 use crate::effects::EffectKey;
 use crate::hold::{Hold, HoldOptions, HoldRt};
 use crate::host::{Host, HostError, Hosted, HostedConfig};
+use crate::incarnation::{Starts, Taken};
 use crate::lend::Lending;
 use crate::machines::join;
 use crate::mesh::relay::RelayLimits;
@@ -233,6 +234,13 @@ pub enum Event {
     /// The hosted WebAssembly worker failed while running a call. The
     /// call's caller got an error; the worker keeps serving.
     Fault(String),
+    /// Another worker knows a later start of this worker id. This start has
+    /// stopped: shut it down, and start the worker again. With the same
+    /// data directory, the next start takes a later incarnation.
+    Superseded {
+        /// The incarnation of the later start.
+        incarnation: noxerve_replication::Incarnation,
+    },
 }
 
 /// Why a worker could not join a group.
@@ -1090,7 +1098,8 @@ impl WorkerBuilder {
             .data_dir
             .take()
             .map(|d| StoragePath::new(driver.platform().storage(), d));
-        let incarnation = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
+        let mut taken = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
+        let starts = Arc::new(Starts::open(data_dir.as_ref())?);
 
         if self.listen.is_empty() {
             self.listen.push("quic://127.0.0.1:0".into());
@@ -1113,7 +1122,7 @@ impl WorkerBuilder {
                 &self.service,
                 &self.digest,
                 &member_addr,
-                incarnation,
+                taken.get(),
                 &self.credential,
                 &self.detail,
             );
@@ -1126,15 +1135,16 @@ impl WorkerBuilder {
                 &join_key,
                 &noxerve_placement::draw::node_pedigree(
                     serve::worker_id(&key.peer_id()),
-                    incarnation,
+                    taken.get(),
                 ),
                 noxerve_placement::draw::Purpose::JoinOrder,
                 0,
             );
-            let (addr, answer) = handshake(&driver, &self.join, hello, order).await?;
+            let (addr, answer) = handshake(&driver, &self.join, hello, order, &mut taken).await?;
             seeds.push(addr);
             admitted = Some(answer);
         }
+        let incarnation = taken.get();
         let seed = match (&admitted, self.seed.take()) {
             (Some(a), _) => a.seed.clone(),
             (None, Some(seed)) => seed,
@@ -1208,6 +1218,7 @@ impl WorkerBuilder {
             relay_limits: self.relay_limits,
             events: events.clone(),
             incarnation,
+            starts: starts.clone(),
             driver,
         });
         // A member before this start whose register state is gone (no data
@@ -1221,6 +1232,11 @@ impl WorkerBuilder {
         }
         if mesh.state.is_amnesic() {
             crate::replicas::Replicas::catch_up(&mesh, &listed);
+        }
+        // A start whose recovery a replica here recorded is known, also if
+        // the list of starts missed it.
+        for (worker, start) in mesh.state.recoveries() {
+            let _ = starts.hear(worker, start);
         }
         let (stop, stopped) = oneshot::channel();
         let listed = admitted.as_ref().map(|a: &Admitted| a.members.clone());
@@ -1372,12 +1388,17 @@ fn member_address(bound: &LinkAddr, advertise: Option<&str>) -> Result<String, W
 /// in the group) is asked again, [`join::ATTEMPTS`] times in all. When none
 /// admits it, the last refusal, or else every address's failure, is the
 /// error.
+///
+/// A member that knows a later start of this worker than `taken` refuses it
+/// and says which: the newcomer takes an incarnation above that, and asks
+/// the same member again.
 async fn handshake(
     driver: &Arc<crate::driver::Driver>,
     addrs: &[String],
-    hello: wire::Hello,
+    mut hello: wire::Hello,
     draw: u64,
-) -> Result<(String, Admitted), JoinError> {
+    taken: &mut Taken,
+) -> Result<(String, Admitted), WorkerError> {
     let mut order: Vec<usize> = (0..addrs.len()).collect();
     // Spread newcomers over the members, in the order `draw` gives.
     let mut rng = noxerve_placement::balance::Rng::new(draw);
@@ -1394,13 +1415,31 @@ async fn handshake(
         input = match out.pop() {
             Some(join::Output::Ask(i)) => {
                 let addr = &addrs[i];
-                let deadline = driver.after(join::ASK_TICKS);
-                match driver.within(deadline, ask(driver, addr, &hello)).await {
+                let answer = loop {
+                    let deadline = driver.after(join::ASK_TICKS);
+                    let answer = driver.within(deadline, ask(driver, addr, &hello)).await;
+                    let Ok(Ok(Err(wire::Refused {
+                        reason: RefusedReason::Superseded,
+                        incarnation: Some(known),
+                        ..
+                    }))) = answer
+                    else {
+                        break answer;
+                    };
+                    if known < taken.get() {
+                        break answer;
+                    }
+                    taken.raise(driver.platform(), known)?;
+                    hello.incarnation = Some(taken.get());
+                };
+                match answer {
                     Ok(Ok(Ok(answer))) => {
                         admitted = Some((addr.clone(), answer));
                         join::Input::Admitted
                     }
-                    Ok(Ok(Err((reason, message)))) => {
+                    Ok(Ok(Err(wire::Refused {
+                        reason, message, ..
+                    }))) => {
                         refused = Some(JoinError::Refused {
                             addr: addr.clone(),
                             reason,
@@ -1419,21 +1458,22 @@ async fn handshake(
                 join::Input::Paused
             }
             Some(join::Output::Joined) => return Ok(admitted.expect("the answer")),
-            Some(join::Output::Refused) => return Err(refused.expect("the refusal")),
+            Some(join::Output::Refused) => return Err(refused.expect("the refusal").into()),
             Some(join::Output::Unreachable(tried)) => {
                 return Err(JoinError::Unreachable {
                     tried: tried
                         .into_iter()
                         .map(|(i, why)| (addrs[i].clone(), why))
                         .collect(),
-                });
+                }
+                .into());
             }
             None => unreachable!("a join gives one output per input until it is over"),
         };
     }
 }
 
-type JoinAnswer = Result<Admitted, (RefusedReason, String)>;
+type JoinAnswer = Result<Admitted, wire::Refused>;
 
 /// Asks one member. The outer error means it did not answer.
 async fn ask(
@@ -1461,7 +1501,7 @@ async fn ask(
             };
             match wire::decode(&bytes).map_err(|f| f.message)? {
                 Frame::Admitted(a) => return Ok(Ok(a)),
-                Frame::Refused(r) => return Ok(Err((r.reason, r.message))),
+                Frame::Refused(r) => return Ok(Err(r)),
                 _ => {}
             }
         }
@@ -2264,6 +2304,7 @@ mod tests {
                                 id: join.id,
                                 reason,
                                 message: "refused by the test".into(),
+                                incarnation: None,
                             });
                             let _ = conn.send(wire::encode(&refused).unwrap()).await;
                         }
@@ -2285,6 +2326,10 @@ mod tests {
         )
     }
 
+    fn taken() -> Taken {
+        crate::incarnation::take(&crate::driver::OsPlatform, None).unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_join_refused_by_one_member_tries_the_others() {
         let dir = tempfile::tempdir().unwrap();
@@ -2304,6 +2349,7 @@ mod tests {
                 &addrs,
                 hello("unix:///nowhere"),
                 0,
+                &mut taken(),
             )
             .await
             .unwrap();
@@ -2315,16 +2361,17 @@ mod tests {
             std::slice::from_ref(&busy),
             hello("unix:///nowhere"),
             0,
+            &mut taken(),
         )
         .await
         .unwrap_err();
         assert!(
             matches!(
                 refused,
-                JoinError::Refused {
+                WorkerError::Join(JoinError::Refused {
                     reason: RefusedReason::NotAnnounced,
                     ..
-                }
+                })
             ),
             "{refused}"
         );
@@ -2336,16 +2383,17 @@ mod tests {
             std::slice::from_ref(&denied),
             hello("unix:///nowhere"),
             0,
+            &mut taken(),
         )
         .await
         .unwrap_err();
         assert!(
             matches!(
                 refused,
-                JoinError::Refused {
+                WorkerError::Join(JoinError::Refused {
                     reason: RefusedReason::Denied,
                     ..
-                }
+                })
             ),
             "{refused}"
         );
