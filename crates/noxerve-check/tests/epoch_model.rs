@@ -8,11 +8,12 @@
 //! compare-and-set against a read without faults. With
 //! `NOXERVE_MODEL_FAULTS` at 1 or more (the nightly run), the first gets
 //! that budget, and the compare-and-set runs against an increment instead
-//! (about 5 million states each).
+//! (31 million different states with one fault, and 13 million).
 //!
 //! Longer runs, with five operations and three faults, and three clients
-//! with two compare-and-sets and three reads, are explored by random walks: `NOXERVE_MODEL_STATES` states for each (5 million by
-//! default; the nightly run takes 300 million).
+//! with two compare-and-sets and three reads, are explored by random walks:
+//! `NOXERVE_MODEL_STATES` states for each (5 million by default; the nightly
+//! run takes 300 million).
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -74,11 +75,13 @@ fn failures(m: &EpochModel, c: &impl Checker<EpochModel>) {
 }
 
 /// Checks `m` in full: no safety property fails, and the `sometimes`
-/// properties named are reached.
+/// properties named are reached. Depth first: it keeps the states of the
+/// paths it is on, and of every other only a fingerprint, where breadth
+/// first keeps every state that waits, more than a CI runner's memory holds.
 fn check(what: &str, m: EpochModel, reached: &[&'static str]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
     eprintln!(
         "epoch model, {what}, {} faults: {} states ({} unique), depth {}, {:.1?}",
         m.faults,
