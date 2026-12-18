@@ -521,3 +521,57 @@ fn a_late_answer_to_the_freeze_stops_no_seal() {
     let end = g.run(&mut next, seals, ALL, &[]);
     assert_eq!(end, Some(Outcome::Grown { set: T.to_vec() }));
 }
+
+/// Three growths looked at a set that was not sealed yet. The first decides
+/// and dies; the second freezes the set above the third. A sealed replica
+/// shows its record to a ballot that is too low and to a look, so the third
+/// carries the decided growth out. Were the record hidden from those, it
+/// would bid again, and growths could outbid each other without end.
+#[test]
+fn a_growth_that_was_outbid_is_shown_the_decided_one() {
+    // A freeze without a ballot is a look.
+    let freezes = |r: &Request<u32>| match r {
+        Request::Freeze { ballot, .. } => *ballot > Tag::default(),
+        _ => false,
+    };
+    let installs = |r: &Request<u32>| matches!(r, Request::Install { .. });
+    for hidden in [false, true] {
+        let mut g = Group::new(&S, &[4, 5]);
+        let [mut first, mut third, mut second] = [4, 5, 6].map(|client| {
+            let no = g.op();
+            let (mut op, out) = Operation::grow((client, 1), majority(&S), 1, no, T.to_vec());
+            let out = g.until(&mut op, out, ALL, freezes);
+            (op, out)
+        });
+        let seals = g.until(&mut first.0, first.1, ALL, |r| {
+            matches!(r, Request::Seal { .. })
+        });
+        g.once(&mut first.0, seals, ALL, &[]);
+        g.once(&mut second.0, second.1, ALL, &[]);
+        let (third, mut out) = (&mut third.0, third.1);
+        let mut bids = 0;
+        while !out.iter().any(|(_, r)| installs(r)) && bids < 2 {
+            bids += u32::from(out.iter().any(|(_, r)| freezes(r)));
+            let mut next = Vec::new();
+            for (to, request) in out {
+                let low = match &request {
+                    Request::Freeze { ballot, .. } => *ballot < g.ws[&to].durable().promised,
+                    _ => false,
+                };
+                let mut reply = g.answer(5, &S, to, request);
+                if let (true, Answer::Sealed { promised, .. }) = (hidden && low, &reply.answer) {
+                    reply.answer = Answer::Query {
+                        tag: Tag::default(),
+                        value: None,
+                        lineage: Vec::new(),
+                        adopted: false,
+                        promised: *promised,
+                    };
+                }
+                next.extend(third.handle(to, reply));
+            }
+            out = if next.is_empty() { third.tick() } else { next };
+        }
+        assert_eq!(bids, 1 + u32::from(hidden));
+    }
+}

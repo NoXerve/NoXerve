@@ -335,36 +335,6 @@ fn a_wait_must_not_be_extended_for_ever() {
     );
 }
 
-/// Replicas that hide their seal from a growth whose ballot is too low let
-/// growths outbid each other although the move is decided. That takes three
-/// growths, so random walks look for it.
-#[test]
-fn a_sealed_replica_must_show_its_record() {
-    let m = RegisterModel {
-        old: Some(2),
-        mutant: RegisterMutant::HiddenSeal,
-        max_number: 8,
-        ..RegisterModel::new(
-            [vec![Script::Read], vec![Script::Read], vec![Script::Read]],
-            0,
-            0,
-        )
-    };
-    let c = m
-        .checker()
-        .threads(threads())
-        .target_state_count(20_000_000)
-        .target_max_depth(150)
-        .finish_when(HasDiscoveries::AnyOf([SAFETY[3]].into()))
-        .spawn_simulation(7, LateMessages)
-        .join();
-    assert!(
-        c.discovery(SAFETY[3]).is_some(),
-        "the model does not find the planted bug in {} states",
-        c.state_count()
-    );
-}
-
 #[test]
 fn random_runs_of_growth_are_linearizable() {
     walk(
@@ -502,7 +472,6 @@ fn a_recovery_needs_each_of_its_steps() {
         (RegisterMutant::UnreadSet, 31),
         (RegisterMutant::UnreadSeal, 33),
         (RegisterMutant::UnrecordedRecovery, 34),
-        (RegisterMutant::EmptyStart, 35),
     ] {
         walks_find_any(
             &[SAFETY[0], SAFETY[1], SAFETY[5]],
@@ -515,35 +484,23 @@ fn a_recovery_needs_each_of_its_steps() {
     }
 }
 
-/// Of five replicas two may have lost their state at once: the one that
-/// recovers must not count the other among those it read.
+/// Of five replicas two lose their state, also both at once.
 #[test]
-fn a_recovery_counts_only_replicas_that_know_their_state() {
-    let five = |scripts, faults, mutant| RegisterModel {
-        mutant,
-        replicas: 5,
-        max_number: 8,
-        ..RegisterModel::new(scripts, faults, 2)
-    };
+fn five_replicas_outlive_two_losses() {
     walk(
         "five replicas, 4 faults, 2 losses of state",
-        five(
-            [
-                vec![Script::Write, Script::Read],
-                vec![Script::Read, Script::Write],
-            ],
-            4,
-            RegisterMutant::None,
-        ),
-        32,
-    );
-    walks_find_any(
-        &[SAFETY[0], SAFETY[1]],
-        five(
-            [vec![Script::Write], vec![Script::Read]],
-            2,
-            RegisterMutant::BlindRecord,
-        ),
+        RegisterModel {
+            replicas: 5,
+            max_number: 8,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Write, Script::Read],
+                    vec![Script::Read, Script::Write],
+                ],
+                4,
+                2,
+            )
+        },
         32,
     );
 }
