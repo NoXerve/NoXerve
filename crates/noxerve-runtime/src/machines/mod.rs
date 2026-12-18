@@ -6,6 +6,7 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub(crate) mod blobs;
 pub(crate) mod calls;
 pub(crate) mod effects;
 pub(crate) mod join;
@@ -16,19 +17,29 @@ pub(crate) mod view;
 #[cfg(test)]
 mod sim;
 
+use std::collections::BTreeMap;
+
 use noxerve_machine::Machine;
+use noxerve_membership::Status;
+use noxerve_placement::WorkerId;
 
 /// The core so far: the composite of the state machines built, wired as
 /// the driver drives them. A tick of the pacer reaches every machine, in
-/// one order: `links`, then `view`; the attempts of `effects` count no
-/// ticks, since each input they take carries the tick it came at. The `view` machine runs once the
-/// worker starts; an input for it before then is dropped.
+/// one order: `links`, then `view`, then the `blobs` machine of each
+/// declared object, whose rounds end once the worker leaves; the attempts
+/// of `effects` count no ticks, since each input they take carries the
+/// tick it came at. The `view` machine runs once the worker starts; an
+/// input for it before then is dropped.
 #[derive(Clone)]
 pub(crate) struct Core {
     pub(crate) links: links::LinksMachine,
     pub(crate) view: Option<view::ViewMachine>,
     pub(crate) calls: calls::Calls,
     pub(crate) effects: effects::Effects,
+    /// The declared `blob` objects, by name.
+    pub(crate) blobs: BTreeMap<String, blobs::Blobs>,
+    /// When their rounds come.
+    blob_round: pacer::Every,
 }
 
 /// One input to the core.
@@ -44,6 +55,8 @@ pub(crate) enum Input {
     Calls(calls::Input),
     /// An input for `effects`.
     Effects(effects::EffectsInput),
+    /// An input for the `blobs` machine of the object with this name.
+    Blobs(String, blobs::Input),
 }
 
 /// One output of the core, tagged with the machine that gave it.
@@ -57,16 +70,20 @@ pub(crate) enum Output {
     Calls(calls::Output),
     /// From `effects`: an output of the attempt with this number.
     Effects(u64, effects::Output),
+    /// From `blobs`: an output of the object with this name.
+    Blobs(String, blobs::Output),
 }
 
 impl Core {
     /// The core of a worker before it starts: no view yet.
-    pub(crate) fn new(calls: calls::Calls) -> Self {
+    pub(crate) fn new(calls: calls::Calls, blobs: BTreeMap<String, blobs::Blobs>) -> Self {
         Self {
             links: links::LinksMachine::default(),
             view: None,
             calls,
             effects: effects::Effects::default(),
+            blobs,
+            blob_round: pacer::Every::pace(blobs::ROUND),
         }
     }
 
@@ -88,8 +105,9 @@ impl Core {
         };
         let mut o = Vec::new();
         view.step(input, &mut o);
-        // The wiring: `calls` forgets the load of workers that left.
-        let changed: Vec<Vec<noxerve_placement::WorkerId>> = o
+        // The wiring: `calls` forgets the load of workers that left, and
+        // `blobs` repairs the replica sets.
+        let changed: Vec<Vec<WorkerId>> = o
             .iter()
             .filter_map(|o| match o {
                 view::Output::ViewChanged(v) => Some(v.members().to_vec()),
@@ -98,8 +116,52 @@ impl Core {
             .collect();
         out.extend(o.into_iter().map(Output::View));
         for members in changed {
-            self.calls(calls::Input::View(members), out);
+            self.calls(calls::Input::View(members.clone()), out);
+            self.every_blob(&blobs::Input::View(members), out);
         }
+    }
+
+    fn blobs(&mut self, name: &str, input: blobs::Input, out: &mut Vec<Output>) {
+        let Some(blobs) = self.blobs.get_mut(name) else {
+            return;
+        };
+        let mut o = Vec::new();
+        blobs.step(input, &mut o);
+        out.extend(o.into_iter().map(|o| Output::Blobs(name.to_string(), o)));
+    }
+
+    /// Feeds `input` to the `blobs` machine of every object.
+    fn every_blob(&mut self, input: &blobs::Input, out: &mut Vec<Output>) {
+        let names: Vec<String> = self.blobs.keys().cloned().collect();
+        for name in names {
+            self.blobs(&name, input.clone(), out);
+        }
+    }
+
+    /// A tick for the `blobs` machines: their round, if one falls on it.
+    /// Requests out to a member that membership suspects go elsewhere at
+    /// once.
+    fn tick_blobs(&mut self, out: &mut Vec<Output>) {
+        if !self.blob_round.tick() || self.blobs.is_empty() {
+            return;
+        }
+        let mut suspects = Vec::new();
+        if let Some(view) = &self.view {
+            let membership = view.membership();
+            if membership.status(membership.id()) == Some(Status::Left) {
+                return;
+            }
+            suspects.extend(
+                membership
+                    .members()
+                    .filter(|m| m.status == Status::Suspect)
+                    .map(|m| m.id),
+            );
+        }
+        if !suspects.is_empty() {
+            self.every_blob(&blobs::Input::Unreachable(suspects), out);
+        }
+        self.every_blob(&blobs::Input::Tick, out);
     }
 }
 
@@ -112,10 +174,12 @@ impl Machine for Core {
             Input::Tick => {
                 self.links(links::Input::Tick, out);
                 self.view(view::Input::Tick, out);
+                self.tick_blobs(out);
             }
             Input::Links(i) => self.links(i, out),
             Input::View(i) => self.view(i, out),
             Input::Calls(i) => self.calls(i, out),
+            Input::Blobs(name, i) => self.blobs(&name, i, out),
             Input::Effects(i) => {
                 let mut o = Vec::new();
                 self.effects.step(i, &mut o);

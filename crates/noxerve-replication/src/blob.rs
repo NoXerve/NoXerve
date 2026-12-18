@@ -60,6 +60,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
+use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
@@ -136,15 +138,29 @@ fn check_chunk_size(size: u32) -> Result<(), Error> {
 }
 
 /// What a blob is made of: its size, its chunk size and the hash of every
-/// chunk, in order.
+/// chunk, in order. A clone shares the list, and the id is computed once.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Manifest {
+    id: BlobId,
     size: u64,
     chunk_size: u32,
-    chunks: Vec<Hash>,
+    chunks: Arc<[Hash]>,
 }
 
 impl Manifest {
+    fn new(size: u64, chunk_size: u32, chunks: Arc<[Hash]>) -> Self {
+        let mut manifest = Self {
+            id: BlobId([0; 32]),
+            size,
+            chunk_size,
+            chunks,
+        };
+        let mut h = blake3::Hasher::new_derive_key(MANIFEST_CONTEXT);
+        h.update(&manifest.encode());
+        manifest.id = BlobId(*h.finalize().as_bytes());
+        manifest
+    }
+
     /// Cuts `data` into chunks of `chunk_size` bytes (the last may be
     /// shorter), and returns the manifest and the chunks.
     pub fn split(data: &[u8], chunk_size: u32) -> Result<(Self, Vec<Vec<u8>>), Error> {
@@ -153,11 +169,8 @@ impl Manifest {
             .chunks(chunk_size as usize)
             .map(<[u8]>::to_vec)
             .collect();
-        let manifest = Self {
-            size: data.len() as u64,
-            chunk_size,
-            chunks: chunks.iter().map(|c| chunk_hash(c)).collect(),
-        };
+        let hashes = chunks.iter().map(|c| chunk_hash(c)).collect();
+        let manifest = Self::new(data.len() as u64, chunk_size, hashes);
         Ok((manifest, chunks))
     }
 
@@ -168,11 +181,7 @@ impl Manifest {
         if chunks.len() as u64 != size.div_ceil(u64::from(chunk_size)) {
             return Err(Error::BadManifest);
         }
-        Ok(Self {
-            size,
-            chunk_size,
-            chunks,
-        })
+        Ok(Self::new(size, chunk_size, chunks.into()))
     }
 
     /// The blob's size in bytes.
@@ -192,9 +201,7 @@ impl Manifest {
 
     /// The blob's id.
     pub fn id(&self) -> BlobId {
-        let mut h = blake3::Hasher::new_derive_key(MANIFEST_CONTEXT);
-        h.update(&self.encode());
-        BlobId(*h.finalize().as_bytes())
+        self.id
     }
 
     /// The manifest's bytes: the size (8 bytes, little-endian), the chunk
@@ -203,7 +210,7 @@ impl Manifest {
         let mut out = Vec::with_capacity(12 + 32 * self.chunks.len());
         out.extend(self.size.to_le_bytes());
         out.extend(self.chunk_size.to_le_bytes());
-        for c in &self.chunks {
+        for c in self.chunks.iter() {
             out.extend(c);
         }
         out
@@ -221,11 +228,7 @@ impl Manifest {
         if !tail.is_empty() || chunks.len() as u64 != size.div_ceil(u64::from(chunk_size)) {
             return Err(Error::BadManifest);
         }
-        Ok(Self {
-            size,
-            chunk_size,
-            chunks: chunks.to_vec(),
-        })
+        Ok(Self::new(size, chunk_size, chunks.into()))
     }
 }
 
@@ -314,13 +317,16 @@ pub struct BlobConfig {
     /// How many ticks a blob nobody pins is kept before it may be
     /// collected.
     pub grace_ticks: u64,
+    /// The most chunks of manifests one call looks at
+    /// ([`BlobStore`]).
+    pub step: usize,
 }
 
 impl Default for BlobConfig {
     /// For a loop that ticks every 100 ms: overdue after 4 later answers or
     /// 20 ticks, back-off from 2 to 256 ticks, a lacking source asked again
     /// after 16 other fetches or 50 ticks, 16 requests in flight and 4 per
-    /// source, and 6000 ticks of grace.
+    /// source, 6000 ticks of grace, and 1024 chunks a call.
     fn default() -> Self {
         Self {
             overtaken: 4,
@@ -332,6 +338,7 @@ impl Default for BlobConfig {
             window: 16,
             per_source: 4,
             grace_ticks: 6_000,
+            step: 1_024,
         }
     }
 }
@@ -422,6 +429,39 @@ pub enum BlobEvent {
     },
 }
 
+/// What checking an item against its hash found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// A chunk.
+    Chunk,
+    /// The manifest of the blob whose id is the hash.
+    Manifest(Manifest),
+    /// Neither.
+    Corrupt,
+}
+
+impl Checked {
+    /// Whether it is what is needed.
+    fn is(&self, need: Need) -> bool {
+        match self {
+            Self::Chunk => need == Need::Chunk,
+            Self::Manifest(_) => need == Need::Manifest,
+            Self::Corrupt => false,
+        }
+    }
+
+    /// Checks `bytes` against `hash`.
+    pub fn of(hash: &Hash, bytes: &[u8]) -> Self {
+        if chunk_hash(bytes) == *hash {
+            return Self::Chunk;
+        }
+        match Manifest::decode(bytes) {
+            Ok(m) if m.id().0 == *hash => Self::Manifest(m),
+            _ => Self::Corrupt,
+        }
+    }
+}
+
 /// What a [`BlobStore`] asks the caller to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlobOutput {
@@ -457,23 +497,44 @@ struct Blob {
     /// The store's tick at which the last holder unpinned it.
     idle_since: Option<u64>,
     sources: BTreeSet<WorkerId>,
+    /// How many chunks of the manifest, from the first, are looked at:
+    /// their uses are recorded, and they are missing or stored.
+    scanned: usize,
+    /// The missing ones, each at its first position.
+    missing: BTreeSet<(usize, Hash)>,
+    /// Whether it was reported complete, and is so still.
     complete: bool,
 }
 
-/// An item a pinned blob needs and this replica lacks.
+impl Blob {
+    /// Whether every chunk is looked at.
+    fn is_scanned(&self) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(|m| self.scanned == m.chunks.len())
+    }
+}
+
+/// An item asked for, now or before, and not stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Want {
-    /// A manifest, rather than a chunk.
-    manifest: bool,
-    sources: BTreeSet<WorkerId>,
     /// The request out for it, if any.
     asked: Option<Asked>,
     /// Sources asked for it before.
     tried: BTreeSet<WorkerId>,
-    /// The lowest position of the chunk in a blob that needs it, so that
-    /// chunks are fetched roughly in order and a reader can start early.
-    position: usize,
 }
+
+/// What a pinned blob needs under a hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    Manifest,
+    Chunk,
+}
+
+/// The place of an item in the order of requests: manifests first, then
+/// chunks by their position, so that they are fetched roughly in order and
+/// a reader can start early.
+type Rank = (bool, usize, Hash);
 
 /// A request out to a source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,13 +561,36 @@ struct Source {
 
 /// One replica's blobs: which it keeps, for whom, and which items it has,
 /// wants or is fetching. A plain state machine over a [`Storage`].
+///
+/// **The work of one call is bounded.** Only two things walk over the
+/// chunks of a blob: the scan of a new manifest, which records what the
+/// blob uses and what it lacks, and the removal of a collected blob. Each
+/// looks at no more than [`BlobConfig::step`] chunks in one call and goes
+/// on where it stopped: [`busy`](Self::busy) tells that the scan has more
+/// to do, with the next [`poll`](Self::poll), and
+/// [`collecting`](Self::collecting) that the removal has, with the next
+/// [`collect`](Self::collect). Every other input looks its items up.
 #[derive(Clone, Debug)]
 pub struct BlobStore<S> {
     id: WorkerId,
     config: BlobConfig,
     storage: S,
     blobs: BTreeMap<BlobId, Blob>,
+    /// Collected blobs, whose last `scanned` chunks are yet to be removed
+    /// from the uses, from the end.
+    leaving: BTreeMap<BlobId, Blob>,
+    /// Which blobs, kept or leaving, use an item as a chunk, and the first
+    /// position of each, as far as they are scanned.
+    uses: BTreeSet<(Hash, BlobId, usize)>,
+    /// The blobs kept whose scan is not done.
+    scans: BTreeSet<BlobId>,
+    /// The pinned blobs that are not complete.
+    pulling: BTreeSet<BlobId>,
+    /// The blobs that became complete, to report.
+    completed: BTreeSet<BlobId>,
     wants: BTreeMap<Hash, Want>,
+    /// The items with a request out.
+    asked: BTreeSet<Hash>,
     sources: BTreeMap<WorkerId, Source>,
     /// (source, item) pairs not to ask for, until the count of fetched
     /// items, or of ticks, reaches the numbers given.
@@ -517,9 +601,6 @@ pub struct BlobStore<S> {
     fetched: u64,
     /// Requests sent so far.
     requests: u64,
-    /// Whether pins, manifests or stored items changed since the wants
-    /// were last brought up to date.
-    dirty: bool,
 }
 
 impl<S: Storage> BlobStore<S> {
@@ -531,13 +612,18 @@ impl<S: Storage> BlobStore<S> {
             config,
             storage,
             blobs: BTreeMap::new(),
+            leaving: BTreeMap::new(),
+            uses: BTreeSet::new(),
+            scans: BTreeSet::new(),
+            pulling: BTreeSet::new(),
+            completed: BTreeSet::new(),
             wants: BTreeMap::new(),
+            asked: BTreeSet::new(),
             sources: BTreeMap::new(),
             lacks: BTreeMap::new(),
             ticks: 0,
             fetched: 0,
             requests: 0,
-            dirty: false,
         }
     }
 
@@ -546,14 +632,16 @@ impl<S: Storage> BlobStore<S> {
         self.ticks
     }
 
-    /// The worker this store belongs to.
-    pub fn id(&self) -> WorkerId {
-        self.id
-    }
-
     /// The storage.
     pub fn storage(&self) -> &S {
         &self.storage
+    }
+
+    /// The storage, for a caller that stores items itself: it tells this
+    /// store of each with [`stored`](Self::stored) or
+    /// [`checked`](Self::checked).
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 
     /// Cuts `data` into chunks of `chunk_size` bytes, stores it and pins it
@@ -588,17 +676,37 @@ impl<S: Storage> BlobStore<S> {
         }
         if let Some(index) = chunks
             .iter()
-            .zip(&manifest.chunks)
+            .zip(manifest.chunks.iter())
             .position(|(c, h)| chunk_hash(c) != *h)
         {
             return Err(Error::CorruptChunk { index });
         }
-        for (c, h) in chunks.into_iter().zip(&manifest.chunks) {
+        for (c, h) in chunks.into_iter().zip(manifest.chunks.iter()) {
             self.storage.put(*h, c);
+            self.stored(h);
         }
         let id = manifest.id();
         self.pin(id, Some(manifest.clone()), holder, sources)?;
         Ok(id)
+    }
+
+    /// The caller stored the item under `hash` in the
+    /// [`storage`](Self::storage_mut): no blob lacks it any more.
+    pub fn stored(&mut self, hash: &Hash) {
+        if !self.storage.contains(hash) {
+            return;
+        }
+        for (id, position) in self.users(hash) {
+            let Some(b) = self.blobs.get_mut(&id).or(self.leaving.get_mut(&id)) else {
+                continue;
+            };
+            if b.missing.remove(&(position, *hash)) {
+                self.update(id);
+            }
+        }
+        if self.need(hash).is_none() {
+            self.forget(hash);
+        }
     }
 
     /// Pins `blob` for `holder`, and pulls whatever of it is missing from
@@ -614,23 +722,34 @@ impl<S: Storage> BlobStore<S> {
         if manifest.as_ref().is_some_and(|m| m.id() != blob) {
             return Err(Error::ManifestMismatch);
         }
+        if let Some(back) = self.leaving.remove(&blob) {
+            // Its removal had begun: what is left of it is looked at again.
+            self.blobs.insert(blob, back);
+        }
         let b = self.blobs.entry(blob).or_default();
         b.holders.insert(holder.to_vec());
-        self.dirty = true;
         b.idle_since = None;
         b.sources
             .extend(sources.iter().copied().filter(|&s| s != self.id));
         if b.manifest.is_none() {
-            let m = manifest.or_else(|| {
+            b.manifest = manifest.or_else(|| {
                 self.storage
                     .get(&blob.0)
                     .and_then(|bytes| Manifest::decode(&bytes).ok())
                     .filter(|m| m.id() == blob)
             });
-            if let Some(m) = m {
-                self.storage.put(blob.0, m.encode());
-                b.manifest = Some(m);
-            }
+        }
+        if let Some(m) = &b.manifest
+            && !self.storage.contains(&blob.0)
+        {
+            self.storage.put(blob.0, m.encode());
+        }
+        if b.manifest.is_some() && !b.is_scanned() {
+            self.scans.insert(blob);
+        }
+        self.update(blob);
+        if self.need(&blob.0).is_none() {
+            self.forget(&blob.0);
         }
         Ok(())
     }
@@ -643,9 +762,16 @@ impl<S: Storage> BlobStore<S> {
             return false;
         };
         let had = b.holders.remove(holder);
-        self.dirty = true;
         if had && b.holders.is_empty() {
             b.idle_since = Some(self.ticks);
+            self.update(blob);
+            // Requests no pinned blob needs any more.
+            let asked: Vec<Hash> = self.asked.iter().copied().collect();
+            for h in asked {
+                if self.need(&h).is_none() {
+                    self.forget(&h);
+                }
+            }
         }
         had
     }
@@ -668,15 +794,31 @@ impl<S: Storage> BlobStore<S> {
         self.blobs.keys().copied()
     }
 
+    /// Whether this store keeps `blob`.
+    pub fn keeps(&self, blob: BlobId) -> bool {
+        self.blobs.contains_key(&blob)
+    }
+
     /// The manifest of `blob`, once known.
     pub fn manifest(&self, blob: BlobId) -> Option<&Manifest> {
         self.blobs.get(&blob)?.manifest.as_ref()
     }
 
-    /// Whether every chunk of `blob` is stored here.
+    /// Whether every chunk of `blob` is stored here. Looks at each chunk
+    /// while the blob's scan is not done.
     pub fn is_complete(&self, blob: BlobId) -> bool {
-        self.manifest(blob)
-            .is_some_and(|m| m.chunks.iter().all(|h| self.storage.contains(h)))
+        self.blobs.get(&blob).is_some_and(|b| {
+            b.complete
+                || (!b.is_scanned()
+                    && b.manifest
+                        .as_ref()
+                        .is_some_and(|m| m.chunks.iter().all(|h| self.storage.contains(h))))
+        })
+    }
+
+    /// Whether `blob` is scanned and every chunk of it is stored here.
+    pub fn is_settled(&self, blob: BlobId) -> bool {
+        self.blobs.get(&blob).is_some_and(|b| b.complete)
     }
 
     /// The chunks of `blob` stored here, and how many it has; `None` until
@@ -692,21 +834,30 @@ impl<S: Storage> BlobStore<S> {
         if self.storage.contains(hash) {
             return ItemState::Have;
         }
-        match self.wants.get(hash) {
-            Some(Want { asked: Some(a), .. }) => ItemState::Fetching {
+        match self.wants.get(hash).and_then(|w| w.asked) {
+            Some(a) => ItemState::Fetching {
                 from: a.from,
                 since: a.since,
             },
-            Some(_) => ItemState::Want,
+            None if self.need(hash).is_some() => ItemState::Want,
             None => ItemState::None,
         }
+    }
+
+    /// Whether no blob kept here, or still being removed, uses the item
+    /// stored under `hash`, as far as the blobs are scanned.
+    pub fn is_unused(&self, hash: &Hash) -> bool {
+        let id = BlobId(*hash);
+        !self.blobs.contains_key(&id)
+            && !self.leaving.contains_key(&id)
+            && self.users(hash).is_empty()
     }
 
     /// The whole blob, if every chunk is stored here.
     pub fn read(&self, blob: BlobId) -> Option<Vec<u8>> {
         let m = self.manifest(blob)?;
         let mut out = Vec::with_capacity(usize::try_from(m.size).ok()?);
-        for h in &m.chunks {
+        for h in m.chunks.iter() {
             out.extend(self.storage.get(h)?);
         }
         Some(out)
@@ -726,18 +877,14 @@ impl<S: Storage> BlobStore<S> {
     pub fn add_sources(&mut self, blob: BlobId, sources: &[WorkerId]) {
         let me = self.id;
         if let Some(b) = self.blobs.get_mut(&blob) {
-            let before = b.sources.len();
             b.sources
                 .extend(sources.iter().copied().filter(|&s| s != me));
-            if b.sources.len() != before {
-                self.dirty = true;
-            }
         }
     }
 
-    /// Notes that part of an answer from `from` to the request for `hash`
-    /// arrived: the request's counts start again, so a large item on a
-    /// slow link is not taken for a lost one.
+    /// A piece of the answer to the request for `hash` came from `from`:
+    /// the request starts over its counts, so that a large item on a slow
+    /// link is not taken for a lost one.
     pub fn touch(&mut self, from: WorkerId, hash: &Hash) {
         let now = self.ticks;
         if let Some(w) = self.wants.get_mut(hash)
@@ -754,10 +901,9 @@ impl<S: Storage> BlobStore<S> {
     /// and goes to another source.
     pub fn unreachable(&mut self, source: WorkerId) -> Vec<BlobOutput> {
         let late: Vec<Hash> = self
-            .wants
-            .iter()
-            .filter(|(_, w)| w.asked.is_some_and(|a| a.from == source))
-            .map(|(h, _)| *h)
+            .requests()
+            .filter(|(_, a)| a.from == source)
+            .map(|(h, _)| h)
             .collect();
         if !late.is_empty() {
             for h in &late {
@@ -784,34 +930,45 @@ impl<S: Storage> BlobStore<S> {
     /// again, and pulls it from its sources.
     pub fn lost(&mut self, hash: &Hash) {
         self.storage.remove(hash);
-        for (id, b) in &mut self.blobs {
-            if id.0 == *hash {
-                // The manifest is known here: store it again.
-                if let Some(m) = &b.manifest {
-                    self.storage.put(*hash, m.encode());
-                }
-            } else if b.manifest.as_ref().is_some_and(|m| m.chunks.contains(hash)) {
-                b.complete = false;
+        if let Some(m) = self.manifest(BlobId(*hash)).map(Manifest::encode) {
+            // The manifest is known here: store it again.
+            self.storage.put(*hash, m);
+        }
+        for (id, position) in self.users(hash) {
+            if let Some(b) = self.blobs.get_mut(&id).or(self.leaving.get_mut(&id)) {
+                b.missing.insert((position, *hash));
+                self.update(id);
             }
         }
-        self.dirty = true;
     }
 
     /// Runs one tick: moves on requests overdue for `timeout_ticks`, and
     /// sends new ones. Call it at a steady pace, such as every 100 ms.
     pub fn tick(&mut self) -> Vec<BlobOutput> {
         self.ticks += 1;
+        self.poll()
+    }
+
+    /// Goes on with the scan, and sends the requests that can go out now,
+    /// without counting a tick: after pins or losses, so that fetches start
+    /// at once.
+    pub fn poll(&mut self) -> Vec<BlobOutput> {
         let mut out = Vec::new();
+        self.scan();
         self.schedule(&mut out);
         out
     }
 
-    /// Sends the requests that can go out now, without counting a tick:
-    /// after pins or losses, so that fetches start at once.
-    pub fn poll(&mut self) -> Vec<BlobOutput> {
-        let mut out = Vec::new();
-        self.schedule(&mut out);
-        out
+    /// Whether a blob kept here is not scanned to its end: the next
+    /// [`poll`](Self::poll) goes on.
+    pub fn busy(&self) -> bool {
+        !self.scans.is_empty()
+    }
+
+    /// Whether a collected blob is not removed to its end: the next
+    /// [`collect`](Self::collect) goes on.
+    pub fn collecting(&self) -> bool {
+        !self.leaving.is_empty()
     }
 
     /// Handles a message from `from`. Returns the messages to send and the
@@ -866,13 +1023,34 @@ impl<S: Storage> BlobStore<S> {
                 self.unask(&hash, Some(from));
             }
         }
+        self.scan();
+        self.schedule(&mut out);
+        out
+    }
+
+    /// Takes in an answer from `from` to the request for `hash`, whose
+    /// item the caller checked against its hash and, unless it is corrupt,
+    /// put in the [`storage`](Self::storage_mut). For a caller that checks
+    /// and stores items away from this state machine; [`handle`](Self::handle)
+    /// with [`BlobMessage::Item`] does both here.
+    pub fn checked(&mut self, from: WorkerId, hash: Hash, item: Checked) -> Vec<BlobOutput> {
+        let mut out = Vec::new();
+        self.overtake(from, &hash);
+        match self.need_or_asked(&hash) {
+            Some(need) => self.take(from, hash, need, item, &mut out),
+            // It came too late for the one who wanted it.
+            None => self.stored(&hash),
+        }
+        self.scan();
         self.schedule(&mut out);
         out
     }
 
     /// Removes every blob nobody has pinned for `grace_ticks` ticks, and
-    /// the items no remaining blob uses. Returns the blobs removed. Never
-    /// removes a pinned blob or anything it uses.
+    /// the items no remaining blob uses. Returns the blobs removed: their
+    /// items go over this call and, for a large blob, the next ones
+    /// ([`collecting`](Self::collecting)). Never removes a pinned blob or
+    /// anything it uses.
     pub fn collect(&mut self) -> Vec<BlobId> {
         let (now, grace) = (self.ticks, self.config.grace_ticks);
         let gone: Vec<BlobId> = self
@@ -883,62 +1061,183 @@ impl<S: Storage> BlobStore<S> {
             })
             .map(|(&id, _)| id)
             .collect();
-        let removed: Vec<(BlobId, Blob)> = gone
-            .iter()
-            .filter_map(|id| Some((*id, self.blobs.remove(id)?)))
-            .collect();
-        let kept: BTreeSet<Hash> = self
-            .blobs
-            .iter()
-            .flat_map(|(id, b)| {
-                std::iter::once(id.0).chain(b.manifest.iter().flat_map(|m| m.chunks.clone()))
-            })
-            .collect();
-        for (id, b) in &removed {
-            for h in std::iter::once(id.0).chain(b.manifest.iter().flat_map(|m| m.chunks.clone())) {
-                if !kept.contains(&h) {
-                    self.storage.remove(&h);
-                }
+        for id in &gone {
+            if let Some(b) = self.blobs.remove(id) {
+                self.leaving.insert(*id, b);
+                self.scans.remove(id);
+                self.completed.remove(id);
             }
         }
-        self.dirty = true;
+        if !self.leaving.is_empty() {
+            // An item goes only once every blob kept here told that it does
+            // not use it.
+            let left = self.scan();
+            if !self.busy() {
+                self.remove(left);
+            }
+        }
         gone
+    }
+
+    /// Removes up to `left` chunks of the collected blobs from the uses,
+    /// each blob's from the last, and the items nothing uses any more.
+    fn remove(&mut self, mut left: usize) {
+        while let Some((id, mut b)) = self.leaving.pop_first() {
+            let chunks = b.manifest.clone().map(|m| m.chunks).unwrap_or_default();
+            while b.scanned > 0 && left > 0 {
+                left -= 1;
+                b.scanned -= 1;
+                let (position, hash) = (b.scanned, chunks[b.scanned]);
+                b.missing.remove(&(position, hash));
+                if self.uses.remove(&(hash, id, position)) && self.is_unused(&hash) {
+                    self.storage.remove(&hash);
+                    self.forget(&hash);
+                }
+            }
+            if b.scanned > 0 {
+                self.leaving.insert(id, b);
+                return;
+            }
+            if self.is_unused(&id.0) {
+                self.storage.remove(&id.0);
+                self.forget(&id.0);
+            }
+        }
+    }
+
+    /// The blobs, kept or leaving, that use `hash` as a chunk, and its
+    /// first position in each, as far as they are scanned.
+    fn users(&self, hash: &Hash) -> Vec<(BlobId, usize)> {
+        let (first, last) = (BlobId([0; 32]), BlobId([255; 32]));
+        self.uses
+            .range((*hash, first, 0)..=(*hash, last, usize::MAX))
+            .map(|&(_, id, position)| (id, position))
+            .collect()
+    }
+
+    /// Looks at the chunks of the blobs whose scan is not done, up to
+    /// `step` of them: records what each blob uses and lacks. Returns how
+    /// many more it might have looked at. The next output reports what it
+    /// found.
+    pub fn scan(&mut self) -> usize {
+        let mut left = self.config.step.max(1);
+        while left > 0
+            && let Some(&id) = self.scans.first()
+        {
+            let Some(b) = self.blobs.get_mut(&id) else {
+                self.scans.remove(&id);
+                continue;
+            };
+            let chunks = b.manifest.clone().map(|m| m.chunks).unwrap_or_default();
+            let end = chunks.len().min(b.scanned + left);
+            for (position, hash) in chunks.iter().enumerate().take(end).skip(b.scanned) {
+                let seen = self
+                    .uses
+                    .range((*hash, id, 0)..=(*hash, id, usize::MAX))
+                    .next()
+                    .is_some();
+                if !seen {
+                    self.uses.insert((*hash, id, position));
+                    if !self.storage.contains(hash) {
+                        b.missing.insert((position, *hash));
+                    }
+                }
+            }
+            left -= end - b.scanned;
+            b.scanned = end;
+            if end == chunks.len() {
+                self.scans.remove(&id);
+            }
+            self.update(id);
+        }
+        left
+    }
+
+    /// Blob `id` changed: notes whether it is complete, and whether it is
+    /// to be pulled.
+    fn update(&mut self, id: BlobId) {
+        let Some(b) = self.blobs.get_mut(&id) else {
+            self.pulling.remove(&id);
+            return;
+        };
+        let complete = b.is_scanned() && b.missing.is_empty();
+        if complete && !b.complete {
+            self.completed.insert(id);
+        } else if !complete {
+            self.completed.remove(&id);
+        }
+        b.complete = complete;
+        if complete || b.holders.is_empty() {
+            self.pulling.remove(&id);
+        } else {
+            self.pulling.insert(id);
+        }
+    }
+
+    /// What a pinned blob needs under `hash`, if it is not stored.
+    fn need(&self, hash: &Hash) -> Option<Need> {
+        let manifest = self
+            .blobs
+            .get(&BlobId(*hash))
+            .is_some_and(|b| !b.holders.is_empty() && b.manifest.is_none());
+        if manifest {
+            return Some(Need::Manifest);
+        }
+        let chunk = !self.storage.contains(hash)
+            && (self.users(hash).iter()).any(|(id, _)| self.pulling.contains(id));
+        chunk.then_some(Need::Chunk)
+    }
+
+    /// Like [`need`](Self::need), also for a chunk asked for that the
+    /// caller has stored already.
+    fn need_or_asked(&self, hash: &Hash) -> Option<Need> {
+        self.need(hash)
+            .or(self.asked.contains(hash).then_some(Need::Chunk))
     }
 
     /// Takes in an item from `from`: stores it if it is wanted and matches
     /// its hash, or drops it.
     fn receive(&mut self, from: WorkerId, hash: Hash, bytes: Vec<u8>, out: &mut Vec<BlobOutput>) {
-        let Some(want) = self.wants.get(&hash) else {
+        let Some(need) = self.need(&hash) else {
             return;
         };
-        let manifest = if want.manifest {
-            match Manifest::decode(&bytes) {
-                Ok(m) if m.id().0 == hash => Some(m),
-                _ => {
-                    self.corrupt(from, hash, out);
-                    return;
-                }
-            }
-        } else {
-            if chunk_hash(&bytes) != hash {
-                self.corrupt(from, hash, out);
-                return;
-            }
-            None
-        };
-        self.unask(&hash, None);
-        self.wants.remove(&hash);
-        self.storage.put(hash, bytes);
+        let item = Checked::of(&hash, &bytes);
+        if item.is(need) {
+            self.storage.put(hash, bytes);
+        }
+        self.take(from, hash, need, item, out);
+    }
+
+    fn take(
+        &mut self,
+        from: WorkerId,
+        hash: Hash,
+        need: Need,
+        item: Checked,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        if !item.is(need) {
+            self.corrupt(from, hash, out);
+            return;
+        }
+        self.forget(&hash);
         self.fetched += 1;
-        self.dirty = true;
         if let Some(s) = self.sources.get_mut(&from) {
             s.failures = 0;
             s.until = 0;
         }
-        if let Some(m) = manifest
-            && let Some(b) = self.blobs.get_mut(&BlobId(hash))
-        {
-            b.manifest = Some(m);
+        match item {
+            Checked::Manifest(m) => {
+                let id = BlobId(hash);
+                if let Some(b) = self.blobs.get_mut(&id) {
+                    b.manifest = Some(m);
+                    if !b.is_scanned() {
+                        self.scans.insert(id);
+                    }
+                    self.update(id);
+                }
+            }
+            _ => self.stored(&hash),
         }
     }
 
@@ -962,6 +1261,13 @@ impl<S: Storage> BlobStore<S> {
         );
     }
 
+    /// The requests out, by hash.
+    fn requests(&self) -> impl Iterator<Item = (Hash, Asked)> + '_ {
+        self.asked
+            .iter()
+            .filter_map(|h| Some((*h, self.wants.get(h)?.asked?)))
+    }
+
     /// `from` answered the request for `hash`: every request out to it
     /// that was sent before is overtaken once more, and overdue once
     /// overtaken `overtaken` times.
@@ -977,8 +1283,8 @@ impl<S: Storage> BlobStore<S> {
         };
         let limit = self.config.overtaken.max(1);
         let mut late = Vec::new();
-        for (h, w) in &mut self.wants {
-            if let Some(a) = &mut w.asked
+        for h in &self.asked {
+            if let Some(a) = self.wants.get_mut(h).and_then(|w| w.asked.as_mut())
                 && a.from == from
                 && a.order < order
             {
@@ -1019,147 +1325,137 @@ impl<S: Storage> BlobStore<S> {
             && only.is_none_or(|o| o == from)
         {
             w.asked = None;
+            self.asked.remove(hash);
             if let Some(s) = self.sources.get_mut(&from) {
                 s.in_flight = s.in_flight.saturating_sub(1);
             }
         }
     }
 
-    /// Brings the wants up to date with the pinned blobs and the storage,
-    /// and reports blobs that became complete.
-    fn refresh(&mut self) -> Vec<BlobId> {
-        let mut needed: BTreeMap<Hash, (bool, BTreeSet<WorkerId>, usize)> = BTreeMap::new();
-        let mut complete = Vec::new();
-        for (&id, b) in &mut self.blobs {
-            if b.complete {
-                continue;
-            }
-            match &b.manifest {
-                Some(m) => {
-                    let mut missing = m
-                        .chunks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, h)| !self.storage.contains(h))
-                        .peekable();
-                    if missing.peek().is_none() {
-                        b.complete = true;
-                        complete.push(id);
-                        continue;
-                    }
-                    if b.holders.is_empty() {
-                        continue;
-                    }
-                    for (i, h) in missing {
-                        let n = needed.entry(*h).or_insert((false, BTreeSet::new(), i));
-                        n.1.extend(&b.sources);
-                        n.2 = n.2.min(i);
-                    }
-                }
-                None if !b.holders.is_empty() => {
-                    let n = needed.entry(id.0).or_default();
-                    n.0 = true;
-                    n.1.extend(&b.sources);
-                }
-                None => {}
-            }
-        }
-        let stale: Vec<Hash> = self
-            .wants
-            .keys()
-            .filter(|h| !needed.contains_key(*h))
-            .copied()
-            .collect();
-        for h in stale {
-            self.unask(&h, None);
-            self.wants.remove(&h);
-        }
-        for (h, (manifest, sources, position)) in needed {
-            let w = self.wants.entry(h).or_default();
-            w.manifest = manifest;
-            w.sources = sources;
-            w.position = position;
-        }
-        complete
+    /// Nothing pinned needs `hash` any more: forgets its request, and who
+    /// was asked for it.
+    fn forget(&mut self, hash: &Hash) {
+        self.unask(hash, None);
+        self.wants.remove(hash);
     }
 
-    /// Moves on overdue requests, then asks sources for wanted items,
-    /// manifests first, up to the window.
+    /// The first item of blob `id` to ask for past `after`: its manifest,
+    /// or a missing chunk with no request out.
+    fn next_wanted(&self, id: BlobId, after: Option<Rank>) -> Option<Rank> {
+        let b = self.blobs.get(&id)?;
+        if b.manifest.is_none() {
+            return (after.is_none() && !self.asked.contains(&id.0)).then_some((false, 0, id.0));
+        }
+        let from = match after {
+            Some((true, position, hash)) => Bound::Excluded((position, hash)),
+            _ => Bound::Unbounded,
+        };
+        b.missing
+            .range((from, Bound::Unbounded))
+            .find(|(_, h)| !self.asked.contains(h))
+            .map(|&(position, hash)| (true, position, hash))
+    }
+
+    /// Reports blobs that became complete, moves on overdue requests, then
+    /// asks sources for wanted items, manifests first, up to the window.
     fn schedule(&mut self, out: &mut Vec<BlobOutput>) {
         let now = self.ticks;
         let fetched = self.fetched;
         self.lacks
             .retain(|_, (fetches, ticks)| *fetches > fetched && *ticks > now);
-        if std::mem::take(&mut self.dirty) {
-            for id in self.refresh() {
-                out.push(BlobOutput::Event(BlobEvent::Complete(id)));
-            }
+        for id in std::mem::take(&mut self.completed) {
+            out.push(BlobOutput::Event(BlobEvent::Complete(id)));
         }
         let timeout = self.config.timeout_ticks;
         let late: Vec<(Hash, WorkerId)> = self
-            .wants
-            .iter()
-            .filter_map(|(h, w)| {
-                let a = w.asked?;
-                (now >= a.since.saturating_add(timeout)).then_some((*h, a.from))
-            })
+            .requests()
+            .filter(|(_, a)| now >= a.since.saturating_add(timeout))
+            .map(|(h, a)| (h, a.from))
             .collect();
         for (h, from) in late {
             self.unask(&h, Some(from));
             self.fail(from);
         }
-        let mut in_flight = self.wants.values().filter(|w| w.asked.is_some()).count();
-        if in_flight >= self.config.window {
+        if self.asked.len() >= self.config.window {
             return;
         }
-        let mut order: Vec<(bool, usize, Hash)> = self
-            .wants
+        // The first wanted item of every blob, the next of one blob taking
+        // the place of the one before. Sources only get busier here, so a
+        // blob none of whose sources is free stays so: it is stuck. An item
+        // is passed over only while a free source lacks it, which few do.
+        let mut stuck: BTreeSet<BlobId> = BTreeSet::new();
+        let mut first: BTreeSet<(Rank, BlobId)> = self
+            .pulling
             .iter()
-            .filter(|(_, w)| w.asked.is_none())
-            .map(|(h, w)| (!w.manifest, w.position, *h))
+            .filter_map(|&id| Some((self.next_wanted(id, None)?, id)))
             .collect();
-        order.sort_unstable();
-        let order = order.into_iter().map(|(_, _, h)| h);
-        for h in order {
-            if in_flight >= self.config.window {
-                break;
+        while self.asked.len() < self.config.window
+            && let Some((rank, id)) = first.pop_first()
+        {
+            let h = rank.2;
+            if !self.asked.contains(&h)
+                && let Some(source) = self.pick(&h, &mut stuck)
+            {
+                self.requests += 1;
+                let w = self.wants.entry(h).or_default();
+                w.asked = Some(Asked {
+                    from: source,
+                    since: now,
+                    order: self.requests,
+                    overtaken: 0,
+                });
+                w.tried.insert(source);
+                self.asked.insert(h);
+                self.sources.entry(source).or_default().in_flight += 1;
+                out.push(BlobOutput::Send(source, BlobMessage::Get(h)));
             }
-            let Some(source) = self.pick(&h) else {
-                continue;
-            };
-            self.requests += 1;
-            let w = self.wants.get_mut(&h).expect("wanted");
-            w.asked = Some(Asked {
-                from: source,
-                since: now,
-                order: self.requests,
-                overtaken: 0,
-            });
-            w.tried.insert(source);
-            self.sources.entry(source).or_default().in_flight += 1;
-            in_flight += 1;
-            out.push(BlobOutput::Send(source, BlobMessage::Get(h)));
+            if !stuck.contains(&id)
+                && let Some(next) = self.next_wanted(id, Some(rank))
+            {
+                first.insert((next, id));
+            }
         }
+    }
+
+    /// Whether `source` may be asked for something now.
+    fn is_free(&self, source: WorkerId) -> bool {
+        source != self.id
+            && self
+                .sources
+                .get(&source)
+                .is_none_or(|s| s.until <= self.ticks && s.in_flight < self.config.per_source)
     }
 
     /// The source to ask for `hash` now, if any is free: untried before
     /// tried, then fewest failures, then least busy, then spread by hash.
-    fn pick(&self, hash: &Hash) -> Option<WorkerId> {
-        let now = self.ticks;
-        let w = self.wants.get(hash)?;
+    /// Notes in `stuck` the blobs none of whose sources is free.
+    fn pick(&self, hash: &Hash, stuck: &mut BTreeSet<BlobId>) -> Option<WorkerId> {
         let spread = u64::from_le_bytes(*hash.first_chunk::<8>()?);
-        w.sources
-            .iter()
-            .copied()
-            .filter(|&p| p != self.id && !self.lacks.contains_key(&(p, *hash)))
-            .filter(|p| {
-                self.sources
-                    .get(p)
-                    .is_none_or(|s| s.until <= now && s.in_flight < self.config.per_source)
-            })
+        let users = self.users(hash).into_iter().map(|(id, _)| id);
+        let mut free: BTreeSet<WorkerId> = BTreeSet::new();
+        for id in users.chain([BlobId(*hash)]) {
+            if !self.pulling.contains(&id) || stuck.contains(&id) {
+                continue;
+            }
+            let sources = self.blobs.get(&id).map(|b| &b.sources);
+            let mut any = false;
+            for &p in sources.into_iter().flatten() {
+                if self.is_free(p) {
+                    any = true;
+                    free.insert(p);
+                }
+            }
+            if !any {
+                stuck.insert(id);
+            }
+        }
+        let tried = self.wants.get(hash).map(|w| &w.tried);
+        free.into_iter()
+            .filter(|&p| !self.lacks.contains_key(&(p, *hash)))
             .min_by_key(|&p| {
                 let s = self.sources.get(&p).copied().unwrap_or_default();
-                (w.tried.contains(&p), s.failures, s.in_flight, p ^ spread)
+                let tried = tried.is_some_and(|t| t.contains(&p));
+                (tried, s.failures, s.in_flight, p ^ spread)
             })
     }
 }
@@ -1181,6 +1477,7 @@ mod tests {
             window: 4,
             per_source: 2,
             grace_ticks: 100,
+            step: 1_024,
         }
     }
 
@@ -1623,7 +1920,7 @@ mod tests {
         let s = stores.get_mut(&b).unwrap();
         s.lost(&m.chunks()[7]);
         assert!(!s.is_complete(id));
-        assert_eq!(s.item(&m.chunks()[7]), ItemState::None);
+        assert_eq!(s.item(&m.chunks()[7]), ItemState::Want);
         let out = s.tick();
         let events = pump(&mut stores, b, out);
         assert!(events.contains(&(b, BlobEvent::Complete(id))));
