@@ -135,6 +135,9 @@ pub(crate) struct Blobs {
     settings: Settings,
     store: BlobStore<Index>,
     view: View,
+    /// The replica sets in this view of the blobs pinned or kept here, as
+    /// the last repair used them.
+    sets: BTreeMap<BlobId, Vec<WorkerId>>,
     /// This worker's pins, by blob and holder.
     mine: BTreeMap<(BlobId, Vec<u8>), Mine>,
     /// The number of the last pin this start made.
@@ -216,6 +219,7 @@ impl Blobs {
             settings,
             store,
             view: View::new(0, [me]),
+            sets: BTreeMap::new(),
             mine,
             count: 0,
             reads: BTreeMap::new(),
@@ -247,7 +251,8 @@ impl Blobs {
 
     /// The replica set of `id` in the current view.
     pub(crate) fn replica_set(&self, id: BlobId) -> Vec<WorkerId> {
-        self.ranked(id, 0)
+        let known = self.sets.get(&id).cloned();
+        known.unwrap_or_else(|| self.ranked(id, 0))
     }
 
     /// The replica set of `id`, and `spare` workers past it in the ranking.
@@ -359,20 +364,38 @@ impl Blobs {
                 self.store.storage_mut().put(id.0, m);
             }
         }
-        let ids: BTreeSet<BlobId> = self.mine.keys().map(|(id, _)| *id).collect();
-        for id in ids {
+        let mine: BTreeSet<BlobId> = self.mine.keys().map(|(id, _)| *id).collect();
+        let kept: BTreeSet<BlobId> = self.store.blobs().collect();
+        // Ranked once a view: a repair in which nothing changed ranks
+        // nobody.
+        let mut known = std::mem::take(&mut self.sets);
+        for &id in mine.union(&kept) {
+            let set = known.remove(&id).unwrap_or_else(|| self.ranked(id, 0));
+            self.sets.insert(id, set);
+        }
+        for id in mine {
             self.repair_blob(id, acts);
         }
-        let kept: Vec<BlobId> = self.store.blobs().collect();
         for id in kept {
-            let set = self.replica_set(id);
-            self.store.add_sources(id, &set);
+            self.store.add_sources(id, &self.sets[&id]);
         }
     }
 
     fn repair_blob(&mut self, id: BlobId, acts: &mut Acts) {
         let me = self.settings.me;
         let set = self.replica_set(id);
+        let pins = || {
+            (self.mine.range((id, Vec::new())..))
+                .take_while(|((b, _), _)| *b == id)
+                .map(|(_, m)| m)
+        };
+        let done = |m: &Mine| {
+            let confirmed = |w: &WorkerId| *w == me || m.confirmed.contains(w);
+            !m.unpinning() && set.iter().all(confirmed)
+        };
+        if pins().all(done) {
+            return;
+        }
         let mut sources = set.clone();
         sources.push(me);
         let manifest = self
@@ -496,6 +519,7 @@ impl Blobs {
             .filter(|&w| !view.contains(w))
             .collect();
         self.view = view;
+        self.sets.clear();
         for m in self.mine.values_mut() {
             m.confirmed.clear();
         }
