@@ -245,8 +245,8 @@ pub enum Event {
     /// comes once per worker, before or after the [`Event::ViewChanged`]
     /// events of joining. See [`Worker::view_complete`].
     ViewComplete(View),
-    /// The hosted WebAssembly worker failed while running a call. The
-    /// call's caller got an error; the worker keeps serving.
+    /// The worker could not do something, and goes on: run a call that
+    /// trapped, store a value, or send a message too large for a frame.
     Fault(String),
     /// Another worker knows a later start of this worker id. This start has
     /// stopped: shut it down, and start the worker again. Its state is of a

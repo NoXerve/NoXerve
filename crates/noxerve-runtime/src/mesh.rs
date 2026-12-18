@@ -37,6 +37,8 @@ mod gossip;
 mod invoke;
 pub(crate) mod leave;
 mod lineage;
+pub(crate) mod post;
+mod ranking;
 pub(crate) mod relay;
 mod starts;
 
@@ -90,7 +92,7 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const ROUND: Duration = view::ROUND;
 
 /// The largest frame the mesh sends.
-const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
+pub(crate) const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
 
 /// The most bytes a link's bulk queue holds; a large item beyond it is
 /// refused, and its asker goes to another source.
@@ -201,6 +203,7 @@ pub(crate) struct Mesh {
     /// Who may call each function.
     access: OnceLock<Access>,
     events: Events,
+    pub(crate) oversized: Arc<post::Oversized>,
     tasks: Mutex<Vec<crate::driver::Task>>,
     /// The driver: the pacer, and the interfaces through which the worker
     /// acts on the process.
@@ -210,6 +213,9 @@ pub(crate) struct Mesh {
     listen: OnceLock<String>,
     /// The view as the `view` state machine last gave it.
     view: RwLock<View>,
+    /// What [`Mesh::changes`] counts.
+    changes: AtomicU64,
+    rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
     /// Told once the first view is complete.
@@ -291,6 +297,7 @@ impl Mesh {
             admit: config.admit,
             credentials: config.credentials,
             access: OnceLock::new(),
+            oversized: post::Oversized::new(config.events.clone()),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
             driver: config.driver.clone(),
@@ -298,6 +305,8 @@ impl Mesh {
             started: config.driver.moment(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
+            changes: AtomicU64::new(0),
+            rankings: ranking::Rankings::default(),
             core: Mutex::new(machines::Core::new(
                 calls::Calls::new(draw_key.clone(), config.loads),
                 blob_machines,
@@ -344,29 +353,6 @@ impl Mesh {
     /// The current view of the service's workers.
     pub fn view(&self) -> View {
         self.view.read().expect("view lock").clone()
-    }
-
-    /// The `k` workers placement ranks first for `key` in `domain`.
-    pub fn place_in(&self, domain: &[u8], key: &[u8], k: usize) -> Vec<WorkerId> {
-        noxerve_placement::place(&self.salt, &self.view(), domain, key, k)
-    }
-
-    /// The `k` of `members` that placement ranks first for `key` in
-    /// `domain`, in rank order.
-    pub(crate) fn place_among(
-        &self,
-        members: impl IntoIterator<Item = WorkerId>,
-        domain: &[u8],
-        key: &[u8],
-        k: usize,
-    ) -> Vec<WorkerId> {
-        let view = noxerve_placement::View::new(0, members);
-        noxerve_placement::place(&self.salt, &view, domain, key, k)
-    }
-
-    /// The `k` workers responsible for `key`, as `group.place` answers.
-    pub fn place(&self, key: &[u8], k: usize) -> Vec<WorkerId> {
-        self.place_in(self.service.as_bytes(), key, k)
     }
 
     /// The placement salt.
@@ -526,6 +512,7 @@ impl Mesh {
                 Some(v) => announced.insert(key.to_string(), v),
                 None => announced.remove(key),
             };
+            self.changes.fetch_add(1, Ordering::Release);
         }
         self.publish_meta();
     }
@@ -811,6 +798,7 @@ impl Mesh {
                 _ => None,
             }) {
                 *self.view.write().expect("view lock") = view.clone();
+                self.changes.fetch_add(1, Ordering::Release);
             }
         }
         then();
@@ -907,6 +895,7 @@ impl Mesh {
             presented: Mutex::default(),
             sent: Mutex::default(),
             closed: AtomicBool::new(false),
+            oversized: self.oversized.clone(),
             counts: self.jobs.clone(),
             held: KeptRoots::new(self.roots.clone()),
         });
@@ -1113,6 +1102,7 @@ impl Mesh {
                     self.effects.done.notify_waiters();
                 }
                 view::Output::Gone(id) => {
+                    self.oversized.gone(id);
                     self.effects.done.notify_waiters();
                     let gone = self.pool.lock().expect("pool lock").remove(&id);
                     if let Some(link) = gone {
@@ -1144,7 +1134,7 @@ impl Mesh {
                     return;
                 }
                 if let Some(message) = joining::other_version(&hello) {
-                    self.refuse(link, 0, RefusedReason::Unknown, message);
+                    self.refuse(link, 0, RefusedReason::Denied, message);
                     return;
                 }
                 let gate = joining::Gate {
@@ -1487,6 +1477,10 @@ impl Mesh {
         for other in earlier {
             self.driver.spawn(async move { other.conn.close().await });
         }
+        let fits = self.list_fits(link.worker);
+        // Every member's answer, so the newcomer's join ends: it starts no
+        // group of its own beside this one.
+        fits.map_err(|why| (RefusedReason::Denied, why))?;
         let view = self.view();
         Ok(Admitted {
             id: 0,
@@ -1616,7 +1610,7 @@ impl Mesh {
         deadline: Deadline,
         from: Origin,
     ) -> Answer {
-        let how = calls::How::Key(self.ranked(&key, true));
+        let how = calls::How::Key(self.key_order(&key, true, calls::TRIES));
         self.routed(how, function, args, handles, deadline, from)
             .await
     }
@@ -1644,7 +1638,7 @@ impl Mesh {
         let how = calls::How::Any {
             here,
             request: pedigree.request,
-            candidates: self.candidates(),
+            own: self.own(),
         };
         let from = Origin {
             pedigree: Some(pedigree),
@@ -1704,7 +1698,7 @@ impl Mesh {
                         id,
                         failure,
                         now: self.driver.now(),
-                        candidates: any.then(|| self.candidates()),
+                        own: any.then(|| self.own()),
                     });
                 }
                 Some(calls::Output::Return(_)) => {
@@ -1723,74 +1717,6 @@ impl Mesh {
                     ));
                 }
             }
-        }
-    }
-
-    /// The health a worker announces, serving if it announced none.
-    fn health_of(&self, id: WorkerId) -> crate::worker::Health {
-        crate::nodes::info(self, id).map_or(crate::worker::Health::Serving, |p| p.health)
-    }
-
-    /// Placement's full ranking for `key` over the view (without this
-    /// worker unless `here`), with each worker's health.
-    fn ranked(&self, key: &[u8], here: bool) -> Vec<(WorkerId, crate::worker::Health)> {
-        let view = self.view();
-        let mut ranked = self.place(key, view.members().len());
-        if !here {
-            ranked.retain(|&w| w != self.me);
-        }
-        ranked.into_iter().map(|w| (w, self.health_of(w))).collect()
-    }
-
-    /// The workers a call without a key may go to, as they stand now.
-    fn candidates(&self) -> calls::Candidates {
-        calls::Candidates {
-            members: self
-                .view()
-                .members()
-                .iter()
-                .map(|&w| (w, self.health_of(w)))
-                .collect(),
-            me: (self.me, self.health_of(self.me)),
-            clock: self.now(),
-        }
-    }
-
-    /// Where a call with `key` goes, and its retries: placement's full
-    /// ranking over the view (without this worker unless `here`), the
-    /// first worker within the load bound first, then the rest in rank
-    /// order.
-    pub(crate) fn key_order(&self, key: &[u8], here: bool) -> Vec<WorkerId> {
-        let ranked = self.ranked(key, here);
-        match self.step_calls(calls::Input::Order(ranked))[..] {
-            [calls::Output::Order(ref order)] => order.clone(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Where attempt `attempt` of the call `request` goes, without a key:
-    /// the power of two choices over the view's workers not in `tried`,
-    /// with this worker as a third candidate when `here` is true; this
-    /// worker is left out otherwise. The two are drawn at the call's
-    /// request id and the attempt (protocol.md, section 6.10), so an
-    /// attempt draws the same whatever other calls drew before it.
-    pub(crate) fn choose_any(
-        &self,
-        here: bool,
-        tried: &[WorkerId],
-        request: &RequestId,
-        attempt: u32,
-    ) -> Option<WorkerId> {
-        match self.step_calls(calls::Input::Choose {
-            here,
-            tried: tried.to_vec(),
-            request: *request,
-            attempt,
-            candidates: self.candidates(),
-        })[..]
-        {
-            [calls::Output::Chosen(chosen)] => chosen,
-            _ => None,
         }
     }
 
@@ -2246,6 +2172,7 @@ pub(crate) struct Link {
     /// The numbers this side gave the credentials it presented.
     sent: Mutex<Sent>,
     closed: AtomicBool,
+    oversized: Arc<post::Oversized>,
     counts: Counts,
     /// The roots of a client's calls that this connection keeps open.
     held: Arc<KeptRoots>,
@@ -2307,74 +2234,6 @@ impl Link {
         }
     }
 
-    /// Queues a frame. Fails if it is too large or the link is closed.
-    pub(crate) fn post(&self, frame: &Frame) -> Result<(), Failure> {
-        self.post_then(frame, None)
-    }
-
-    /// Queues a frame, and calls `written` once the connection has taken
-    /// it. `written` is dropped, uncalled, if the link closes first.
-    pub(crate) fn post_then(&self, frame: &Frame, written: Option<Written>) -> Result<(), Failure> {
-        let bytes = wire::encode(frame)?;
-        if bytes.len() > MAX_FRAME {
-            return Err(Failure::new(
-                FailureKind::Failed,
-                format!(
-                    "the message takes {} bytes; a frame holds {MAX_FRAME}",
-                    bytes.len()
-                ),
-            ));
-        }
-        let size = bytes.len();
-        self.queues.main.fetch_add(size, Ordering::Relaxed);
-        self.out.send(Outgoing { bytes, written }).map_err(|_| {
-            self.queues.main.fetch_sub(size, Ordering::Relaxed);
-            Failure::new(FailureKind::Unavailable, "the link closed")
-        })
-    }
-
-    /// Queues the frames of one large item on the bulk queue. They go out
-    /// in order, one at a time, whenever no other frame waits, so that the
-    /// item does not hold up calls on the link. They are dropped, unsent,
-    /// if the first cannot go out by `start_by`. Fails if a frame is too
-    /// large, the bulk queue is full or the link is closed.
-    pub(crate) fn post_bulk(&self, frames: &[Frame], start_by: Deadline) -> Result<(), Failure> {
-        let mut pieces = VecDeque::with_capacity(frames.len());
-        let mut bytes = 0;
-        for frame in frames {
-            let encoded = wire::encode(frame)?;
-            if encoded.len() > MAX_FRAME {
-                return Err(Failure::new(
-                    FailureKind::Failed,
-                    format!(
-                        "a piece takes {} bytes; a frame holds {MAX_FRAME}",
-                        encoded.len()
-                    ),
-                ));
-            }
-            bytes += encoded.len();
-            pieces.push_back(encoded);
-        }
-        let queued = self.queues.bulk.fetch_add(bytes, Ordering::Relaxed);
-        if queued + bytes > MAX_BULK {
-            self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(Failure::new(
-                FailureKind::Unavailable,
-                "the link's bulk queue is full",
-            ));
-        }
-        self.bulk
-            .send(Bulk {
-                pieces,
-                start_by,
-                bytes,
-            })
-            .map_err(|_| {
-                self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
-                Failure::new(FailureKind::Unavailable, "the link closed")
-            })
-    }
-
     fn resolve(self: &Arc<Self>, desc: &Desc) -> Result<Handle, Failure> {
         match *desc {
             Desc::Lent {
@@ -2412,17 +2271,6 @@ impl Link {
             .into_iter()
             .map(|h| exports.export(self, h))
             .collect()
-    }
-
-    /// Answers request `id`.
-    fn reply(self: &Arc<Self>, id: u64, answer: Answer) {
-        let result = answer.map(|(value, handles)| Returned {
-            value,
-            callables: self.export_all(handles),
-        });
-        if let Err(f) = self.post(&Frame::Reply(Reply { id, result })) {
-            let _ = self.post(&Frame::Reply(Reply { id, result: Err(f) }));
-        }
     }
 
     async fn request(
@@ -3054,9 +2902,9 @@ mod tests {
         mesh.leave().await;
     }
 
-    /// A worker of another envelope version, older or newer, is refused at
-    /// its hello: its join is not answered, and it never becomes a member,
-    /// so no answer of its replicas is ever read.
+    /// A worker of another envelope version, older or newer, is denied at
+    /// its hello: its join ends, it founds no group of its own, and it never
+    /// becomes a member, so no answer of its replicas is ever read.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_worker_of_another_version_is_refused() {
         let (mesh, _jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
@@ -3077,7 +2925,7 @@ mod tests {
             let sent = link.sent.lock().unwrap();
             assert!(
                 sent.iter()
-                    .any(|f| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Unknown)),
+                    .any(|f| matches!(f, Frame::Refused(r) if r.reason == RefusedReason::Denied)),
                 "{sent:?}"
             );
             assert!(

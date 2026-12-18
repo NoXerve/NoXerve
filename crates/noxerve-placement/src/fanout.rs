@@ -57,6 +57,7 @@
 //! possible, and every guarantee above still holds. The head of a cluster
 //! changes with the key, so the cross-cluster work rotates too.
 
+use crate::rank::Scorer;
 use crate::{GroupSalt, View, WorkerId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -124,10 +125,11 @@ impl FanoutPlan {
         group_count: u32,
         clustered: bool,
     ) -> Self {
+        let mut scorer = Scorer::new(salt, MEMBER_DOMAIN, b"");
         let bases = view
             .members()
             .iter()
-            .map(|&w| words(&salt.score(MEMBER_DOMAIN, b"", w)))
+            .map(|&w| words(&scorer.score(w)))
             .collect();
         Self(Arc::new(PlanData {
             salt: salt.clone(),

@@ -144,6 +144,7 @@
 //! [`Worker::hold`]: crate::Worker::hold
 
 mod desk;
+mod order;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -778,6 +779,8 @@ pub(crate) struct HoldRt {
     /// before they are in the view.
     admitted: Vec<WorkerId>,
     state: Mutex<RtState>,
+    /// The members in scope, as last ranked.
+    ranked: Mutex<Option<Arc<order::Ranked>>>,
     /// The pinned set, advertised in membership metadata. Kept apart from
     /// `state`, so that reading the metadata never waits for the hold.
     advert: Mutex<Option<Vec<WorkerId>>>,
@@ -831,6 +834,8 @@ struct RtState {
     evicted: BTreeSet<VoterKey>,
     /// Rounds until the next ask for voters' keys.
     probe_in: u64,
+    /// [`Mesh::changes`] when the advertised voter sets were last read.
+    looked: Option<u64>,
 }
 
 impl RtState {
@@ -936,6 +941,7 @@ impl HoldRt {
             evidence,
             desk,
             admitted,
+            ranked: Mutex::default(),
             state: Mutex::new(RtState {
                 voters: pinned.clone(),
                 candidate: None,
@@ -962,6 +968,7 @@ impl HoldRt {
                 known: BTreeMap::new(),
                 evicted,
                 probe_in: 0,
+                looked: None,
             }),
             advert: Mutex::new(pinned),
             rounds: AtomicU64::new(0),
@@ -1091,27 +1098,6 @@ impl HoldRt {
         Instance::new(mesh.service(), &self.name, &scope, None)
     }
 
-    /// The view's workers in this hold's scope: all of them, or those on
-    /// this worker's node.
-    fn scoped(&self, mesh: &Mesh) -> View {
-        let view = mesh.view();
-        match self.options.scope {
-            Scope::Group => view,
-            Scope::Machine => {
-                let mine = mesh.announced(wire::META_NODE);
-                let nodes = mesh.peer_meta_of(wire::META_NODE);
-                let members = view
-                    .members()
-                    .iter()
-                    .copied()
-                    .chain([self.me])
-                    .filter(|w| *w == self.me || (mine.is_some() && nodes.get(w) == mine.as_ref()))
-                    .collect::<BTreeSet<_>>();
-                View::new(view.epoch(), members)
-            }
-        }
-    }
-
     /// The voters' keys, with the instance, once every voter's is known.
     fn voter_set(&self, mesh: &Mesh, st: &RtState) -> Option<VoterSet> {
         let c = st.candidate.as_ref()?;
@@ -1159,21 +1145,6 @@ impl HoldRt {
             }
             changed.await;
         }
-    }
-
-    /// The next candidate after this worker in the succession order whose
-    /// lifetime this worker knows.
-    fn successor(&self, mesh: &Mesh, st: &RtState) -> Option<Holder> {
-        let view = self.scoped(mesh);
-        succession(mesh.salt(), &view, self.name.as_bytes())
-            .into_iter()
-            .filter(|&w| w != self.me)
-            .find_map(|w| {
-                Some(Holder {
-                    worker: w,
-                    incarnation: *st.lifetimes.get(&w)?,
-                })
-            })
     }
 
     /// Takes in what changed whenever something wakes the hold, until the
@@ -1295,13 +1266,15 @@ impl HoldRt {
     /// Learns a pinned voter set, pins one if this worker contends and none
     /// is known, and keeps the candidate in line with the set and the view.
     fn refresh(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
-        if st.voters.is_none() {
+        // What others advertise changes with what this worker knows of them.
+        let changes = mesh.changes();
+        if st.voters.is_none() && st.looked != Some(changes) {
             st.voters = self.advertised(mesh);
+            st.looked = Some(changes);
         }
-        let view = self.scoped(mesh);
+        let ranked = self.ranked(mesh);
         if st.voters.is_none() && st.contend && self.settled(mesh) {
-            let order = succession(mesh.salt(), &view, self.name.as_bytes());
-            let n = order.len();
+            let n = ranked.order.len();
             let k = match self.options.voters {
                 Some(k) => k,
                 None => {
@@ -1310,7 +1283,7 @@ impl HoldRt {
                 }
             };
             if n >= k {
-                let mut set: Vec<WorkerId> = order.into_iter().take(k).collect();
+                let mut set: Vec<WorkerId> = ranked.order.iter().copied().take(k).collect();
                 set.sort_unstable();
                 st.voters = Some(set);
             }
@@ -1318,10 +1291,7 @@ impl HoldRt {
         let Some(voters) = st.voters.clone() else {
             return;
         };
-        let rank = succession(mesh.salt(), &view, self.name.as_bytes())
-            .iter()
-            .position(|&w| w == self.me)
-            .unwrap_or(view.members().len()) as u32;
+        let rank = ranked.own() as u32;
         let stale = st
             .candidate
             .as_ref()
@@ -1380,8 +1350,6 @@ impl HoldRt {
     /// events.
     fn run(&self, mesh: &Arc<Mesh>, st: &mut RtState, out: Vec<Output>) {
         let mut queue: VecDeque<Output> = out.into();
-        // Ranks in this worker's view, for the backs it sends.
-        let mut order: Option<Vec<WorkerId>> = None;
         while let Some(o) = queue.pop_front() {
             match o {
                 Output::Request(to, request) => {
@@ -1413,10 +1381,8 @@ impl HoldRt {
                     // released at once, not kept for a handover. The back
                     // still goes, for a worker that no longer holds.
                     if matches!(message, PeerMessage::Back { .. }) {
-                        let order = order.get_or_insert_with(|| {
-                            succession(mesh.salt(), &self.scoped(mesh), self.name.as_bytes())
-                        });
-                        let place = |w| order.iter().position(|&o| o == w);
+                        let ranked = self.ranked(mesh);
+                        let place = |w| ranked.rank(w);
                         if place(to).is_some_and(|h| place(self.me).is_none_or(|me| h < me))
                             && let Some(c) = st.candidate.as_mut()
                         {
@@ -1802,11 +1768,7 @@ impl HoldRt {
                         ..
                     } => {
                         self.refresh(mesh, &mut st);
-                        let view = self.scoped(mesh);
-                        let Some(rank) = succession(mesh.salt(), &view, self.name.as_bytes())
-                            .iter()
-                            .position(|&w| w == from)
-                        else {
+                        let Some(rank) = self.ranked(mesh).rank(from) else {
                             return;
                         };
                         PeerMessage::Back {

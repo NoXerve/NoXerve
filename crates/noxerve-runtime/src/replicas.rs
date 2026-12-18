@@ -46,6 +46,8 @@
 //! change to its copy, it passes the entries that strictly changed it on
 //! to the watches whose prefix they fall under.
 
+mod convert;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -66,6 +68,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{Deadline, Driver};
 use crate::hold::hex;
+use crate::mesh::post::entry_fits;
 use crate::mesh::{Link, Mesh, leave};
 use crate::storage::StoragePath;
 use crate::watch::Watches;
@@ -74,6 +77,9 @@ use crate::wire::{
     RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag, Slot, StateFrame,
     StateMessage, Stored,
 };
+
+use convert::*;
+pub(crate) use convert::{digest_to_bytes, from_entries, to_entries, wire_size};
 
 /// How often each worker starts anti-entropy for its maps.
 pub const ANTI_ENTROPY: Duration = Duration::from_secs(2);
@@ -608,6 +614,12 @@ impl Replicas {
         self.agreed_set(mesh, name, key, &[])
     }
 
+    /// The most replicas a register key has now.
+    pub(crate) fn most_replicas(&self, mesh: &Mesh) -> usize {
+        let known = self.universe.lock().expect("universe lock").len();
+        mesh.declared_replicas().min(known).max(1)
+    }
+
     /// The `k` workers placement ranks first for register `key` of `name`
     /// among the universe and `with`, sorted, with
     /// `k = min([workers] replicas, those workers)`.
@@ -649,6 +661,7 @@ impl Replicas {
     ) -> Result<Option<Stored>, Failure> {
         match self.kind(name) {
             Some(StateKind::Map) => {
+                entry_fits(name, key.len(), 0)?;
                 let replicas = self.replica_set(mesh, name, key);
                 if !replicas.contains(&self.me) {
                     self.read_remote(mesh, name, key, &replicas).await;
@@ -706,12 +719,14 @@ impl Replicas {
     ) -> Result<(), Failure> {
         match self.kind(name) {
             Some(StateKind::Map) => {
+                let value = value.map(|v| wire::to_cbor(&v));
+                entry_fits(name, key.len() + value.as_ref().map_or(0, Vec::len), 0)?;
                 let message = {
                     let mut maps = self.maps.lock().expect("maps lock");
                     mesh.takes_writes()?;
                     let replica = maps.get_mut(name).ok_or_else(|| undeclared(name))?;
-                    match &value {
-                        Some(v) => replica.put(key.clone(), wire::to_cbor(v)),
+                    match value {
+                        Some(v) => replica.put(key.clone(), v),
                         None => replica.remove(key.clone()),
                     }
                 };
@@ -871,9 +886,14 @@ impl Replicas {
         key: &[u8],
         operation: RegisterOp,
     ) -> Result<Outcome<Vec<u8>>, Failure> {
+        let value = match &operation {
+            RegisterOp::Write(v) | RegisterOp::Cas { new: v, .. } => v.len(),
+            RegisterOp::Read => 0,
+        };
         let deadline = mesh.driver.deadline(STATE_DEADLINE);
         for _ in 0..=PINNED_RUNS {
             let set = self.register_set(mesh, name, key);
+            entry_fits(name, key.len() + value, set.len())?;
             match self
                 .run_on(mesh, name, key, operation.clone(), set, deadline)
                 .await?
@@ -1510,11 +1530,12 @@ impl Replicas {
                     maps.get_mut(&name)
                         .and_then(|m| m.handle(MapMessage::Digest(digest_from_bytes(&digest))))
                 };
-                if let Some(MapMessage::Repair { delta, digest }) = reply {
-                    answer(StateMessage::MapRepair {
+                match reply {
+                    Some(MapMessage::Repair { delta, digest }) => answer(StateMessage::MapRepair {
                         delta: to_entries(&delta),
                         digest: digest_to_bytes(&digest),
-                    });
+                    }),
+                    _ => mesh.oversized.holds_map(&name, link.worker),
                 }
             }
             StateMessage::MapRepair { delta, digest } => {
@@ -1532,8 +1553,11 @@ impl Replicas {
                     }
                 };
                 self.notify(mesh, &name, &changed);
-                if let Some(MapMessage::Delta(delta)) = reply {
-                    answer(StateMessage::MapDelta(to_entries(&delta)));
+                match reply {
+                    Some(MapMessage::Delta(delta)) => {
+                        answer(StateMessage::MapDelta(to_entries(&delta)));
+                    }
+                    _ => mesh.oversized.holds_map(&name, link.worker),
                 }
             }
             StateMessage::MapHandOver { id } => {
@@ -1711,424 +1735,6 @@ fn undeclared(name: &str) -> Failure {
         FailureKind::NotFound,
         format!("no map or register [state.{name}] in the manifest"),
     )
-}
-
-fn entry_to_wire(key: &[u8], e: &Entry) -> MapEntry {
-    MapEntry {
-        key: key.to_vec(),
-        counter: e.tag.counter,
-        writer: e.tag.writer,
-        incarnation: e.tag.incarnation,
-        value: e.value.clone(),
-    }
-}
-
-/// About how many bytes an entry takes in a frame.
-pub(crate) fn wire_size(e: &MapEntry) -> usize {
-    e.key.len() + e.value.as_ref().map_or(0, Vec::len) + 64
-}
-
-pub(crate) fn to_entries(delta: &Delta) -> Vec<MapEntry> {
-    delta.entries().map(|(k, e)| entry_to_wire(k, e)).collect()
-}
-
-pub(crate) fn from_entries(entries: &[MapEntry]) -> Delta {
-    let mut delta = Delta::default();
-    for e in entries {
-        delta.insert(
-            e.key.clone(),
-            Entry {
-                tag: Tag {
-                    counter: e.counter,
-                    writer: e.writer,
-                    incarnation: e.incarnation,
-                },
-                value: e.value.clone(),
-            },
-        );
-    }
-    delta
-}
-
-pub(crate) fn digest_to_bytes(d: &Digest) -> Vec<u8> {
-    d.buckets().iter().flat_map(|b| b.to_be_bytes()).collect()
-}
-
-fn digest_from_bytes(bytes: &[u8]) -> Digest {
-    if bytes.len() != BUCKETS * 16 {
-        return Digest::from_buckets(Vec::new());
-    }
-    Digest::from_buckets(
-        bytes
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|c| u128::from_be_bytes(*c))
-            .collect(),
-    )
-}
-
-fn id_to_wire(id: RequestId) -> RegisterId {
-    RegisterId {
-        incarnation: id.incarnation,
-        op: id.op,
-        attempt: id.attempt,
-    }
-}
-
-fn id_from_wire(id: RegisterId) -> RequestId {
-    RequestId {
-        incarnation: id.incarnation,
-        op: id.op,
-        attempt: id.attempt,
-    }
-}
-
-fn tag_to_wire(t: register::Tag) -> RegisterTag {
-    RegisterTag {
-        epoch: t.stamp.epoch,
-        sequence: t.stamp.sequence,
-        writer: t.writer,
-        incarnation: t.incarnation,
-        op: t.op,
-    }
-}
-
-fn tag_from_wire(t: RegisterTag) -> register::Tag {
-    register::Tag {
-        stamp: Stamp {
-            epoch: t.epoch,
-            sequence: t.sequence,
-        },
-        writer: t.writer,
-        incarnation: t.incarnation,
-        op: t.op,
-    }
-}
-
-fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
-    match r {
-        Request::Query { id, epoch } => RegisterRequest::Query {
-            id: id_to_wire(id),
-            epoch,
-        },
-        Request::Recover { id } => RegisterRequest::Recover { id: id_to_wire(id) },
-        Request::Prepare { id, epoch, ballot } => RegisterRequest::Prepare {
-            id: id_to_wire(id),
-            epoch,
-            ballot: tag_to_wire(ballot),
-        },
-        Request::Store {
-            id,
-            epoch,
-            tag,
-            value,
-            lineage,
-        } => RegisterRequest::Store {
-            id: id_to_wire(id),
-            epoch,
-            tag: tag_to_wire(tag),
-            value,
-            lineage: lineage.into_iter().map(tag_to_wire).collect(),
-        },
-    }
-}
-
-fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
-    match r {
-        RegisterRequest::Query { id, epoch } => Request::Query {
-            id: id_from_wire(id),
-            epoch,
-        },
-        RegisterRequest::Recover { id } => Request::Recover {
-            id: id_from_wire(id),
-        },
-        RegisterRequest::Prepare { id, epoch, ballot } => Request::Prepare {
-            id: id_from_wire(id),
-            epoch,
-            ballot: tag_from_wire(ballot),
-        },
-        RegisterRequest::Store {
-            id,
-            epoch,
-            tag,
-            value,
-            lineage,
-        } => Request::Store {
-            id: id_from_wire(id),
-            epoch,
-            tag: tag_from_wire(tag),
-            value,
-            lineage: lineage.into_iter().map(tag_from_wire).collect(),
-        },
-    }
-}
-
-fn recovered_to_wire(recovered: &[(WorkerId, Incarnation)]) -> Vec<Recovered> {
-    recovered
-        .iter()
-        .map(|&(worker, incarnation)| Recovered {
-            worker,
-            incarnation,
-        })
-        .collect()
-}
-
-fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
-    let lineage = |l: Vec<register::Tag>| l.into_iter().map(tag_to_wire).collect();
-    RegisterReply {
-        id: id_to_wire(r.id),
-        incarnation: r.incarnation,
-        recovered: recovered_to_wire(&r.recovered),
-        answer: match r.answer {
-            Answer::Query {
-                tag,
-                value,
-                lineage: l,
-                adopted,
-                promised,
-            } => RegisterAnswer::Query {
-                tag: tag_to_wire(tag),
-                value,
-                lineage: lineage(l),
-                adopted,
-                promised: tag_to_wire(promised),
-            },
-            Answer::Promise {
-                tag,
-                value,
-                lineage: l,
-                adopted,
-            } => RegisterAnswer::Promise {
-                tag: tag_to_wire(tag),
-                value,
-                lineage: lineage(l),
-                adopted,
-            },
-            Answer::Rejected { above } => RegisterAnswer::Rejected {
-                above: tag_to_wire(above),
-            },
-            Answer::Stored => RegisterAnswer::Stored {},
-            Answer::Fenced { epoch } => RegisterAnswer::Fenced { epoch },
-            Answer::Pinned { set } => RegisterAnswer::Pinned { set },
-            Answer::Recovering => RegisterAnswer::Recovering {},
-        },
-    }
-}
-
-fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
-    let lineage = |l: Vec<RegisterTag>| l.into_iter().map(tag_from_wire).collect();
-    Reply {
-        id: id_from_wire(r.id),
-        incarnation: r.incarnation,
-        recovered: r
-            .recovered
-            .iter()
-            .map(|r| (r.worker, r.incarnation))
-            .collect(),
-        answer: match r.answer {
-            RegisterAnswer::Query {
-                tag,
-                value,
-                lineage: l,
-                adopted,
-                promised,
-            } => Answer::Query {
-                tag: tag_from_wire(tag),
-                value,
-                lineage: lineage(l),
-                adopted,
-                promised: tag_from_wire(promised),
-            },
-            RegisterAnswer::Promise {
-                tag,
-                value,
-                lineage: l,
-                adopted,
-            } => Answer::Promise {
-                tag: tag_from_wire(tag),
-                value,
-                lineage: lineage(l),
-                adopted,
-            },
-            RegisterAnswer::Rejected { above } => Answer::Rejected {
-                above: tag_from_wire(above),
-            },
-            RegisterAnswer::Stored {} => Answer::Stored,
-            RegisterAnswer::Fenced { epoch } => Answer::Fenced { epoch },
-            RegisterAnswer::Pinned { set } => Answer::Pinned { set },
-            RegisterAnswer::Recovering {} => Answer::Recovering,
-        },
-    }
-}
-
-/// A key's replicas as stored.
-fn durable_of(r: &KeyReplicas) -> DurableRegister {
-    let (d, counter) = (r.register.durable(), r.counter.durable());
-    DurableRegister {
-        epoch: d.epoch,
-        promised: tag_to_wire(d.promised),
-        tag: tag_to_wire(d.tag),
-        value: d.value.clone(),
-        lineage: d.lineage.iter().copied().map(tag_to_wire).collect(),
-        adopted: d.adopted,
-        set: d.set.clone(),
-        recovered: recovered_to_wire(&d.recovered),
-        recovering: r.register.is_recovering(),
-        counter: DurableCounter {
-            epoch: epoch_to_wire(counter.epoch),
-            accepted: epoch_to_wire(counter.accepted),
-            adopted: counter.adopted,
-            promised: epoch_to_wire(counter.promised),
-            recovered: recovered_to_wire(&counter.recovered),
-            recovering: r.counter.is_recovering(),
-        },
-    }
-}
-
-/// Raises a key's register epoch to the number of the largest ballot its
-/// counter replica accepted: an operation fenced below the counter is
-/// refused.
-fn raise(replicas: &mut KeyReplicas) {
-    let number = replicas.counter.accepted().number;
-    replicas.register.raise_epoch(number);
-}
-
-fn epoch_to_wire(e: Epoch) -> EpochValue {
-    EpochValue {
-        number: e.number,
-        maker: e.maker,
-        incarnation: e.incarnation,
-    }
-}
-
-fn epoch_from_wire(e: EpochValue) -> Epoch {
-    Epoch {
-        number: e.number,
-        maker: e.maker,
-        incarnation: e.incarnation,
-    }
-}
-
-pub(crate) fn epoch_request_to_wire(r: epoch::EpochRequest) -> wire::EpochRequest {
-    use epoch::EpochRequest as R;
-    match r {
-        R::Query { id } => wire::EpochRequest::Query { id: id_to_wire(id) },
-        R::Recover { id } => wire::EpochRequest::Recover { id: id_to_wire(id) },
-        R::Prepare { id, ballot } => wire::EpochRequest::Prepare {
-            id: id_to_wire(id),
-            ballot: epoch_to_wire(ballot),
-        },
-        R::Store { id, epoch, ballot } => wire::EpochRequest::Store {
-            id: id_to_wire(id),
-            epoch: epoch_to_wire(epoch),
-            ballot: epoch_to_wire(ballot),
-        },
-    }
-}
-
-pub(crate) fn epoch_request_from_wire(r: wire::EpochRequest) -> epoch::EpochRequest {
-    use epoch::EpochRequest as R;
-    match r {
-        wire::EpochRequest::Query { id } => R::Query {
-            id: id_from_wire(id),
-        },
-        wire::EpochRequest::Recover { id } => R::Recover {
-            id: id_from_wire(id),
-        },
-        wire::EpochRequest::Prepare { id, ballot } => R::Prepare {
-            id: id_from_wire(id),
-            ballot: epoch_from_wire(ballot),
-        },
-        wire::EpochRequest::Store { id, epoch, ballot } => R::Store {
-            id: id_from_wire(id),
-            epoch: epoch_from_wire(epoch),
-            ballot: epoch_from_wire(ballot),
-        },
-    }
-}
-
-pub(crate) fn epoch_reply_to_wire(r: epoch::EpochReply) -> wire::EpochReply {
-    use epoch::EpochAnswer as A;
-    wire::EpochReply {
-        id: id_to_wire(r.id),
-        incarnation: r.incarnation,
-        recovered: r
-            .recovered
-            .iter()
-            .map(|&(worker, incarnation)| Recovered {
-                worker,
-                incarnation,
-            })
-            .collect(),
-        answer: match r.answer {
-            A::Query {
-                epoch,
-                accepted,
-                adopted,
-                promised,
-            } => EpochAnswer::Query {
-                epoch: epoch_to_wire(epoch),
-                accepted: epoch_to_wire(accepted),
-                adopted,
-                promised: epoch_to_wire(promised),
-            },
-            A::Promise {
-                epoch,
-                accepted,
-                adopted,
-            } => EpochAnswer::Promise {
-                epoch: epoch_to_wire(epoch),
-                accepted: epoch_to_wire(accepted),
-                adopted,
-            },
-            A::Rejected { above } => EpochAnswer::Rejected {
-                above: epoch_to_wire(above),
-            },
-            A::Stored => EpochAnswer::Stored {},
-            A::Recovering => EpochAnswer::Recovering {},
-        },
-    }
-}
-
-pub(crate) fn epoch_reply_from_wire(r: wire::EpochReply) -> epoch::EpochReply {
-    use epoch::EpochAnswer as A;
-    epoch::EpochReply {
-        id: id_from_wire(r.id),
-        incarnation: r.incarnation,
-        recovered: r
-            .recovered
-            .iter()
-            .map(|r| (r.worker, r.incarnation))
-            .collect(),
-        answer: match r.answer {
-            EpochAnswer::Query {
-                epoch,
-                accepted,
-                adopted,
-                promised,
-            } => A::Query {
-                epoch: epoch_from_wire(epoch),
-                accepted: epoch_from_wire(accepted),
-                adopted,
-                promised: epoch_from_wire(promised),
-            },
-            EpochAnswer::Promise {
-                epoch,
-                accepted,
-                adopted,
-            } => A::Promise {
-                epoch: epoch_from_wire(epoch),
-                accepted: epoch_from_wire(accepted),
-                adopted,
-            },
-            EpochAnswer::Rejected { above } => A::Rejected {
-                above: epoch_from_wire(above),
-            },
-            EpochAnswer::Stored {} => A::Stored,
-            EpochAnswer::Recovering {} => A::Recovering,
-        },
-    }
 }
 
 #[cfg(test)]
