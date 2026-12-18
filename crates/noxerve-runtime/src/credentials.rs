@@ -29,7 +29,7 @@
 //! credential is valid until the trust set's revocation epoch passes its
 //! own, or its id or issuer key is revoked.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use noxerve_credential::{Allowed, CallHint, Checker, CredentialId, Policy, Refusal, Request};
@@ -271,7 +271,7 @@ struct Checked {
     generation: u64,
     verified: Option<Result<Arc<Verified>, Refusal>>,
     /// By full name and peer.
-    results: HashMap<RequestKey, Result<Allowed, Refusal>>,
+    results: BTreeMap<RequestKey, Result<Allowed, Refusal>>,
 }
 
 /// A request a credential was checked for: its full name and its peer.
@@ -323,7 +323,7 @@ impl Held {
 /// The credentials presented on one connection, by number.
 #[derive(Default)]
 pub(crate) struct Presented {
-    held: HashMap<u64, Arc<Held>>,
+    held: BTreeMap<u64, Arc<Held>>,
 }
 
 impl Presented {
@@ -373,7 +373,7 @@ impl Presented {
 pub(crate) struct Access {
     /// By every name a call may use: the function's name with its
     /// interface's short name, and who may call it.
-    functions: HashMap<String, (String, Vec<Who>)>,
+    functions: BTreeMap<String, (String, Vec<Who>)>,
     /// For a function without an entry.
     default: Vec<Who>,
 }

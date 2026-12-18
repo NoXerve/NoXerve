@@ -86,9 +86,7 @@
 //! [`WorkerBuilder::data_dir`]: crate::WorkerBuilder::data_dir
 //! [`Worker::blob`]: crate::Worker::blob
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -109,6 +107,7 @@ use crate::machines::blobs::{
     Blobs, Input, MAX_ITEM, MyPin, Output, Pins, READ_HOLDER, ROUND, Restored, Settings,
 };
 use crate::mesh::{Link, Mesh};
+use crate::storage::StoragePath;
 use crate::wire::{self, BlobFrame, Failure, FailureKind, Frame};
 
 /// The largest piece of an item in one frame: 64 KiB.
@@ -266,13 +265,12 @@ impl Blob {
             buf.truncate(n);
             size += n as u64;
             let items = self.rt.items.clone();
-            let hash = tokio::task::spawn_blocking(move || {
+            let write = move || {
                 let hash = chunk_hash(&buf);
                 items.rewrite(&hash, &buf).map(|()| hash)
-            })
-            .await
-            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
-            .map_err(storage_failure)?;
+            };
+            let written = self.mesh.driver.block(write).await.flatten();
+            let hash = written.map_err(storage_failure)?;
             self.rt.step(&self.mesh, Input::Stored(hash));
             hashes.push(hash);
             if (hashes.len() as u64).saturating_mul(32) > (MAX_ITEM - 12) as u64 {
@@ -290,10 +288,9 @@ impl Blob {
         let id = manifest.id();
         let items = self.rt.items.clone();
         let bytes = manifest.encode();
-        tokio::task::spawn_blocking(move || items.rewrite(&id.0, &bytes))
-            .await
-            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
-            .map_err(storage_failure)?;
+        let write = move || items.rewrite(&id.0, &bytes);
+        let written = self.mesh.driver.block(write).await.flatten();
+        written.map_err(storage_failure)?;
         self.rt.step(&self.mesh, Input::Stored(id.0));
         let holder = &self.rt.holder;
         let pinned = self
@@ -329,7 +326,7 @@ impl Blob {
         let manifest = read.manifest().await?;
         let (tx, rx) = mpsc::channel(2);
         let size = manifest.size();
-        tokio::spawn(read.feed(manifest, tx));
+        self.mesh.driver.spawn(read.feed(manifest, tx));
         Ok(BlobReader {
             size,
             rx,
@@ -562,7 +559,7 @@ pub(crate) struct BlobRt {
     holder: Vec<u8>,
     items: Items,
     /// Where the pins live, with a data directory.
-    pins: Option<PathBuf>,
+    pins: Option<StoragePath>,
     /// What the state machine gave and nobody carried out yet, in the order
     /// of its steps.
     queue: Mutex<VecDeque<Batch>>,
@@ -656,11 +653,11 @@ impl BlobRt {
         name: &str,
         options: BlobOptions,
         place: &Place<'_>,
-        data_dir: Option<&Path>,
+        data_dir: Option<&StoragePath>,
     ) -> std::io::Result<(Self, Blobs)> {
         let root = data_dir.map(|d| d.join("blobs").join(hex(name.as_bytes())));
         let items = match &root {
-            Some(root) => Items::open(&root.join("items"))?,
+            Some(root) => Items::open(root.join("items"))?,
             None => Items::memory(),
         };
         let pins = root.as_ref().map(|r| r.join("pins"));
@@ -669,17 +666,13 @@ impl BlobRt {
             pins: BTreeMap::new(),
         };
         if let Some(dir) = &pins {
-            std::fs::create_dir_all(dir)?;
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let Some(id) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.parse::<BlobId>().ok())
-                else {
+            for name in dir.list()? {
+                let Ok(id) = name.parse::<BlobId>() else {
                     continue;
                 };
-                let bytes = std::fs::read(entry.path())?;
+                let Some(bytes) = dir.join(name).read()? else {
+                    continue;
+                };
                 let record: PinRecord = wire::from_cbor(&bytes)
                     .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
                 restored
@@ -788,7 +781,7 @@ impl BlobRt {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             while rt.ask(&mesh, Blobs::is_busy) {
                 rt.step(&mesh, Input::Continue);
                 tokio::task::yield_now().await;
@@ -803,7 +796,7 @@ impl BlobRt {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let Ok(_alone) = rt.collecting.try_write() else {
                 return;
             };
@@ -936,11 +929,8 @@ impl BlobRt {
         };
         let path = dir.join(id.to_string());
         match pins {
-            Some(pins) => write_file(&path, &wire::to_cbor(&PinRecord::from(pins))),
-            None => match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
+            Some(pins) => path.write(&wire::to_cbor(&PinRecord::from(pins))),
+            None => path.remove(),
         }
     }
 
@@ -948,14 +938,13 @@ impl BlobRt {
     /// dropped, so that it is fetched again, and `None` comes back.
     async fn read_checked(&self, mesh: &Arc<Mesh>, hash: Hash) -> Result<Option<Bytes>, Failure> {
         let items = self.items.clone();
-        let read = tokio::task::spawn_blocking(move || {
+        let read = move || {
             items
                 .read(&hash)
                 .map(|b| b.map(|b| (chunk_hash(&b) == hash, b)))
-        })
-        .await
-        .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
-        .map_err(storage_failure)?;
+        };
+        let read = mesh.driver.block(read).await.flatten();
+        let read = read.map_err(storage_failure)?;
         match read {
             Some((true, bytes)) => Ok(Some(bytes)),
             Some((false, _)) => {
@@ -1074,10 +1063,12 @@ impl BlobRt {
             wire::BlobMessage::Get { hash, deadline_ms } => {
                 if let Some(hash) = hash32(&hash) {
                     let deadline = mesh.driver.deadline(Duration::from_millis(deadline_ms));
-                    tokio::spawn(
-                        self.clone()
-                            .serve(mesh.clone(), link.clone(), hash, deadline),
-                    );
+                    mesh.driver.spawn(self.clone().serve(
+                        mesh.clone(),
+                        link.clone(),
+                        hash,
+                        deadline,
+                    ));
                 }
                 return;
             }
@@ -1165,7 +1156,7 @@ impl BlobRt {
         deadline: Deadline,
     ) {
         let items = self.items.clone();
-        let read = tokio::task::spawn_blocking(move || items.read(&hash)).await;
+        let read = mesh.driver.block(move || items.read(&hash)).await;
         let bytes = match read {
             Ok(Ok(Some(bytes))) => Some(bytes),
             Ok(Err(e)) => {
@@ -1222,17 +1213,17 @@ impl BlobRt {
             return;
         };
         let mesh = mesh.clone();
-        tokio::spawn(async move {
+        mesh.driver.clone().spawn(async move {
             let items = rt.items.clone();
-            let checked = tokio::task::spawn_blocking(move || {
+            let check = move || {
                 let bytes = pieces.concat();
                 let item = Checked::of(&hash, &bytes);
                 if item != Checked::Corrupt {
                     items.write(&hash, &bytes)?;
                 }
                 Ok::<_, std::io::Error>(item)
-            })
-            .await;
+            };
+            let checked = mesh.driver.block(check).await;
             match checked {
                 Ok(Ok(item)) => rt.step(&mesh, Input::Checked(from, hash, item)),
                 Ok(Err(e)) => {
@@ -1261,47 +1252,45 @@ pub(crate) fn about(message: &BlobMessage) -> Option<BlobId> {
 pub(crate) struct Items(Arc<ItemsInner>);
 
 enum ItemsInner {
-    Memory(Mutex<HashMap<Hash, Bytes>>),
+    Memory(Mutex<BTreeMap<Hash, Bytes>>),
     Disk {
-        root: PathBuf,
-        present: Mutex<HashSet<Hash>>,
+        root: StoragePath,
+        present: Mutex<BTreeSet<Hash>>,
     },
 }
 
 impl Items {
     fn memory() -> Self {
-        Self(Arc::new(ItemsInner::Memory(Mutex::new(HashMap::new()))))
+        Self(Arc::new(ItemsInner::Memory(Mutex::new(BTreeMap::new()))))
     }
 
     /// The items stored under `root`.
-    fn open(root: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(root)?;
-        let mut present = HashSet::new();
-        for dir in std::fs::read_dir(root)? {
-            let dir = dir?;
-            if !dir.file_type()?.is_dir() {
+    fn open(root: StoragePath) -> std::io::Result<Self> {
+        let mut present = BTreeSet::new();
+        for dir in root.list()? {
+            if u8::from_str_radix(&dir, 16).is_err() {
                 continue;
             }
-            for file in std::fs::read_dir(dir.path())? {
-                let file = file?;
-                match file.file_name().to_str().map(str::parse::<BlobId>) {
-                    Some(Ok(hash)) => {
+            let dir = root.join(dir);
+            for name in dir.list()? {
+                match name.parse::<BlobId>() {
+                    Ok(hash) => {
                         present.insert(hash.0);
                     }
                     // A temporary file of a write that did not finish.
-                    _ => {
-                        let _ = std::fs::remove_file(file.path());
+                    Err(_) => {
+                        let _ = dir.join(name).remove();
                     }
                 }
             }
         }
         Ok(Self(Arc::new(ItemsInner::Disk {
-            root: root.to_path_buf(),
+            root,
             present: Mutex::new(present),
         })))
     }
 
-    fn path(root: &Path, hash: &Hash) -> PathBuf {
+    fn path(root: &StoragePath, hash: &Hash) -> StoragePath {
         root.join(format!("{:02x}", hash[0]))
             .join(BlobId(*hash).to_string())
     }
@@ -1320,14 +1309,11 @@ impl Items {
                 if !present.lock().expect("items lock").contains(hash) {
                     return Ok(None);
                 }
-                match std::fs::read(Self::path(root, hash)) {
-                    Ok(bytes) => Ok(Some(Bytes::from(bytes))),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        present.lock().expect("items lock").remove(hash);
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
+                let bytes = Self::path(root, hash).read()?;
+                if bytes.is_none() {
+                    present.lock().expect("items lock").remove(hash);
                 }
+                Ok(bytes.map(Bytes::from))
             }
         }
     }
@@ -1345,7 +1331,7 @@ impl Items {
                     .insert(*hash, Bytes::copy_from_slice(bytes));
             }
             ItemsInner::Disk { root, present } => {
-                write_file(&Self::path(root, hash), bytes)?;
+                Self::path(root, hash).write(bytes)?;
                 present.lock().expect("items lock").insert(*hash);
             }
         }
@@ -1390,35 +1376,10 @@ impl Items {
             }
             ItemsInner::Disk { root, present } => {
                 present.lock().expect("items lock").remove(hash);
-                let _ = std::fs::remove_file(Self::path(root, hash));
+                let _ = Self::path(root, hash).remove();
             }
         }
     }
-}
-
-/// Writes `bytes` to `path` through a temporary file of its own, synced
-/// and renamed, so that a crash leaves the old contents or the new ones,
-/// and two writes of the same file do not meet.
-pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.{}-{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("item"),
-        std::process::id(),
-        crate::serve::next_temp()
-    ));
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written?;
-    crate::hold::sync_dir(dir)
 }
 
 fn hash32(bytes: &[u8]) -> Option<Hash> {
@@ -1460,18 +1421,18 @@ mod tests {
     #[test]
     fn items_on_disk_survive_and_temporary_files_do_not() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("items");
-        let items = Items::open(&root).unwrap();
+        let root = StoragePath::files(dir.path()).join("items");
+        let items = Items::open(root.clone()).unwrap();
         let hash = chunk_hash(b"hello");
         items.write(&hash, b"hello").unwrap();
         assert!(items.has(&hash));
         let stray = root.join(format!("{:02x}", hash[0])).join(".x.tmp");
-        std::fs::write(&stray, b"half").unwrap();
-        let again = Items::open(&root).unwrap();
+        std::fs::write(stray.path(), b"half").unwrap();
+        let again = Items::open(root.clone()).unwrap();
         assert_eq!(again.read(&hash).unwrap().unwrap().as_ref(), b"hello");
         assert_eq!(again.hashes(), vec![hash]);
-        assert!(!stray.exists());
-        std::fs::write(Items::path(&root, &hash), b"hellp").unwrap();
+        assert!(!stray.path().exists());
+        Items::path(&root, &hash).write(b"hellp").unwrap();
         again.rewrite(&hash, b"hello").unwrap();
         assert_eq!(again.read(&hash).unwrap().unwrap().as_ref(), b"hello");
         again.delete(&hash);

@@ -13,7 +13,7 @@
 //! flush under a voter's write, say) changes when things happen, not what.
 
 // The tests act as programs do: they wait on the clock.
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

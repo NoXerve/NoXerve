@@ -119,7 +119,7 @@ A program embeds the runtime library to become a worker of a service, or a clien
 - [x] Zero time, holds: a hold fenced by epoch, with no deadline and no clock drift bound: voters grant the next epoch only once the holder released or membership declared its lifetime over; the holder confirms in rounds of its own and stops when it learns of a newer epoch; voters store before they answer, off the async threads; a Stateright model of the three epoch properties and two calm-time liveness properties, the simulation bus with adversarial pacing and real-time overlap as a metric, `spec/vectors/state.json`
 - [ ] Zero time, fences everywhere: registers and `log` compaction refuse older hold epochs
 - [ ] Zero time, replica sets: moving a register or a hold to a new set by compare-and-set on the old set's epoch counter
-- [ ] Zero time, calls: a `cancel` frame instead of a deadline on the wire; a call ends with its answer, with the closing of its link or with membership's verdict on the callee, and a link closes after a count of missed answers
+- [ ] Zero time, calls: a `cancel` frame instead of a deadline on the wire; a call ends with its answer, with the closing of its link or with membership's verdict on the callee, and a link closes after a count of missed answers; a newcomer's attempt to join through a member ends with its link, not after a count of the newcomer's own ticks, so that a member that answers and is still joining itself is waited for
 - [ ] Zero time, blob collection by pin version, not by a grace period
 - [ ] Service primitives that ask for laws: required deadlines, retries and second copies only where the law allows, task groups, gather, reduce and scan, combiner laws as Rust traits with generated law tests (see [primitives.md](primitives.md))
 
@@ -181,7 +181,8 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] A signal that a worker which lost its state has caught up on every key
 - [ ] Checks that the workers of a group decide admission alike and run each hold with the same parameters (items 18 and 28)
 - [ ] Bounded memory in the `SinkFence`, and floors of workers that never return collected (item 36)
-- [ ] The deterministic core finished: `calls`, `replicas`, `holds`, `blobs`, `effects` and the rest of `links` as state machines under the driver's single loop and its four interfaces, with the time lint over the whole core, so that link dials, join answers and draining count ticks
+- [x] The driver's interfaces: every task, listener, link, wait and stored file of a worker goes through them, denied elsewhere by lint, and a seeded world runs groups of whole workers in one thread
+- [ ] The deterministic core finished: `replicas`, `holds` and the rest of `links` and `calls` as state machines under the driver's single loop
 - [ ] Protocol version 1 on the wire: a negotiated frame size, strict canonical decoding of NoxDataType, an envelope with versions that skips unknown fields, and membership frames defined field by field with size limits (items 1, 5 and 17)
 - [ ] The whole peer ID checked on relayed links, not 63 bits of it (item 30)
 - [ ] `quic://` link addresses without DNS names (item 16)

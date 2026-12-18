@@ -10,7 +10,7 @@
 //! the next workers in rank while its first is busy.
 
 // The tests act as programs do: they wait on the clock.
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};

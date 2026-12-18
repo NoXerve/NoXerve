@@ -16,7 +16,9 @@ use noxerve_replication::hold::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::driver::Driver;
 use crate::hold::Token;
+use crate::storage::StoragePath;
 use crate::wire;
 
 /// Where a voter's durable state goes.
@@ -27,11 +29,11 @@ pub(crate) trait VoterStore: Send + Sync + 'static {
 }
 
 /// A voter's state in a file of the worker's data directory.
-pub(crate) struct FileStore(pub(crate) std::path::PathBuf);
+pub(crate) struct FileStore(pub(crate) StoragePath);
 
 impl VoterStore for FileStore {
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
-        crate::hold::write_atomic(&self.0, bytes)
+        self.0.write(bytes)
     }
 }
 
@@ -161,6 +163,7 @@ impl Desk {
     /// change, if any, before it returns the answer.
     pub(crate) async fn vote(
         &self,
+        driver: &Driver,
         from: WorkerId,
         voters: &[WorkerId],
         request: &HoldRequest,
@@ -186,10 +189,9 @@ impl Desk {
         if let Some(durable) = vote.store {
             let bytes = wire::to_cbor(&Stored::new(self.me, durable, pinned));
             let store = store.clone();
-            match tokio::task::spawn_blocking(move || store.write(&bytes)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Decision::Failed(e),
-                Err(e) => return Decision::Failed(std::io::Error::other(e.to_string())),
+            let write = move || store.write(&bytes);
+            if let Err(e) = driver.block(write).await.flatten() {
+                return Decision::Failed(e);
             }
             let mut st = self.lock();
             st.voter.stored(durable);
@@ -205,6 +207,8 @@ impl Desk {
 }
 
 #[cfg(test)]
+// The tests act as programs do: they start tasks and wait on the clock.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use std::sync::mpsc;
 
@@ -247,6 +251,10 @@ mod tests {
         }
     }
 
+    fn os() -> Arc<Driver> {
+        Driver::os(Arc::new(noxerve_net::PeerKey::generate().unwrap()))
+    }
+
     fn hook(fail: bool) -> (Arc<Hook>, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered, entered_rx) = mpsc::channel();
         let (go_tx, go) = mpsc::channel();
@@ -264,14 +272,14 @@ mod tests {
         let (store, _entered, _go) = hook(true);
         let desk = Desk::new(7, Some(store.clone()), None);
         for _ in 0..2 {
-            let d = desk.vote(10, &[7], &grant(1, 1)).await;
+            let d = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
             assert!(matches!(d, Decision::Failed(_)), "{d:?}");
             assert_eq!(desk.durable(), VoterDurable::default());
             assert_eq!(desk.pinned(), None);
         }
         // Another candidate is not refused for a grant that was never
         // stored.
-        let d = desk.vote(20, &[7], &grant(1, 1)).await;
+        let d = desk.vote(&os(), 20, &[7], &grant(1, 1)).await;
         assert!(matches!(d, Decision::Failed(_)));
     }
 
@@ -281,7 +289,7 @@ mod tests {
         let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
         let first = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(10, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), 10, &[7], &grant(1, 1)).await }
         });
         // The write is under way, on another thread.
         while entered.try_recv().is_err() {
@@ -294,7 +302,7 @@ mod tests {
         // A rival's request waits for its turn.
         let second = tokio::spawn({
             let desk = desk.clone();
-            async move { desk.vote(20, &[7], &grant(1, 1)).await }
+            async move { desk.vote(&os(), 20, &[7], &grant(1, 1)).await }
         });
         for _ in 0..100 {
             tokio::task::yield_now().await;
@@ -327,7 +335,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_voter_without_storage_answers_recovering() {
         let desk = Desk::new(7, None, None);
-        let Decision::Reply { reply, pinned } = desk.vote(10, &[7], &grant(1, 1)).await else {
+        let Decision::Reply { reply, pinned } = desk.vote(&os(), 10, &[7], &grant(1, 1)).await
+        else {
             panic!()
         };
         assert_eq!(pinned, None);
@@ -347,7 +356,7 @@ mod tests {
             Some(hook(false).0),
             Some((VoterDurable::default(), Some(vec![5, 7, 9]))),
         );
-        let d = desk.vote(10, &[7], &grant(1, 1)).await;
+        let d = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
         assert!(matches!(d, Decision::Voters(set) if set == vec![5, 7, 9]));
     }
 

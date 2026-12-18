@@ -2,8 +2,6 @@
 //! health, the `members` request that lists both, and the count of calls
 //! a worker is running, which draining waits on.
 
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
