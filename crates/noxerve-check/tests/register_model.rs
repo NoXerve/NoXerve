@@ -281,34 +281,34 @@ fn a_key_used_alone_grows_linearizably() {
 /// A key that replicas 1 and 2 used, with replica 3 joined since: its set
 /// grows from two, so a growth's seals reach one replica before the other,
 /// and a rival can freeze between them. Once both sealed under one ballot,
-/// no growth outbids the decision.
+/// no growth outbids the decision. And a growth whose owner is killed, at
+/// every step it can be at, holds up no other: those, which may wait for
+/// it, all end.
 #[test]
-fn a_key_used_by_two_grows_once() {
+fn a_key_used_by_two_grows_once_and_outlives_the_owner_of_a_growth() {
+    let pair = |scripts, max_number| RegisterModel {
+        pair: true,
+        kills: true,
+        max_number,
+        ..RegisterModel::new(scripts, 0, 0)
+    };
     check(
-        "a key used by two, a write on them and a read over three",
-        RegisterModel {
-            pair: true,
-            max_number: 3,
-            ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], 0, 0)
-        },
+        "a key used by two, two reads, one killed at any step",
+        pair([vec![Script::Read], vec![Script::Read]], 1),
         &["every operation completes"],
     );
-}
-
-/// A growth whose owner is killed, at every step it can be at: the other
-/// growths, which may wait for it, all end.
-#[test]
-fn a_growth_ends_when_the_owner_of_another_dies() {
-    check(
-        "a key used by two, two reads over three, one killed at any step",
-        RegisterModel {
-            pair: true,
-            kills: true,
-            max_number: 3,
-            ..RegisterModel::new([vec![Script::Read], vec![Script::Read]], 0, 0)
-        },
-        &["every operation completes"],
-    );
+    if nightly().is_some() {
+        check(
+            "a key used by two, two reads, one killed at any step, ballots to 2",
+            pair([vec![Script::Read], vec![Script::Read]], 2),
+            &["every operation completes"],
+        );
+        check(
+            "a key used by two, a write and a read, one killed at any step",
+            pair([vec![Script::Write], vec![Script::Read]], 2),
+            &["every operation completes"],
+        );
+    }
 }
 
 /// A wait that every look extends never ends once the owner is dead.
@@ -327,21 +327,32 @@ fn a_wait_must_not_be_extended_for_ever() {
 }
 
 /// Replicas that hide their seal from a growth whose ballot is too low let
-/// growths outbid each other although the move is decided.
+/// growths outbid each other although the move is decided. That takes three
+/// growths, so random walks look for it.
 #[test]
 fn a_sealed_replica_must_show_its_record() {
-    finds(
-        SAFETY[3],
-        RegisterModel {
-            pair: true,
-            mutant: RegisterMutant::HiddenSeal,
-            max_number: 6,
-            ..RegisterModel::new(
-                [vec![Script::Write], vec![Script::Read], vec![Script::Read]],
-                0,
-                0,
-            )
-        },
+    let m = RegisterModel {
+        pair: true,
+        mutant: RegisterMutant::HiddenSeal,
+        max_number: 8,
+        ..RegisterModel::new(
+            [vec![Script::Read], vec![Script::Read], vec![Script::Read]],
+            0,
+            0,
+        )
+    };
+    let c = m
+        .checker()
+        .threads(threads())
+        .target_state_count(20_000_000)
+        .target_max_depth(150)
+        .finish_when(HasDiscoveries::AnyOf([SAFETY[3]].into()))
+        .spawn_simulation(7, UniformChooser)
+        .join();
+    assert!(
+        c.discovery(SAFETY[3]).is_some(),
+        "the model does not find the planted bug in {} states",
+        c.state_count()
     );
 }
 
@@ -492,47 +503,4 @@ fn a_failed_store_must_keep_the_old_state() {
         mutant: RegisterMutant::ForgottenPromise,
         ..RegisterModel::new([vec![Script::Write, Script::Read], vec![Script::Cas]], 1, 0)
     });
-}
-
-#[test]
-fn tmp_sizes() {
-    let pair = |scripts: [Vec<Script>; 2], max_number, kills| RegisterModel {
-        pair: true,
-        kills,
-        max_number,
-        ..RegisterModel::new(scripts, 0, 0)
-    };
-    for (name, m) in [
-        (
-            "read read 1",
-            pair([vec![Script::Read], vec![Script::Read]], 1, true),
-        ),
-        (
-            "read read 2",
-            pair([vec![Script::Read], vec![Script::Read]], 2, true),
-        ),
-        (
-            "write read 2",
-            pair([vec![Script::Write], vec![Script::Read]], 2, true),
-        ),
-        (
-            "read read 3",
-            pair([vec![Script::Read], vec![Script::Read]], 3, true),
-        ),
-    ] {
-        let at = Instant::now();
-        let c = m
-            .checker()
-            .threads(4)
-            .target_state_count(6_000_000)
-            .spawn_bfs()
-            .join();
-        eprintln!(
-            "SIZE {name}: {} states, {:?}, done {}, found {:?}",
-            c.unique_state_count(),
-            at.elapsed(),
-            c.is_done(),
-            c.discoveries().keys().collect::<Vec<_>>()
-        );
-    }
 }

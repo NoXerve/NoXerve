@@ -77,6 +77,15 @@
 //! ([`Reply::sealed_from`]), and a growth there completes the install from
 //! the records.
 //!
+//! Growths that run at once do not outbid each other for ever. A growth is
+//! **decided** once a write quorum of `S` sealed under one ballot; a sealed
+//! replica shows its record to every growth, so one that hears of a
+//! decision installs it, and bids no further. One that waits for another's
+//! round **looks**, with a freeze of the zero ballot, which only reads, and
+//! counts towards [`PATIENCE`] the looks in which no replica showed a
+//! change: a round whose stores are slow is let finish, and one whose
+//! proposer died is passed.
+//!
 //! A replica of a worker that was catching up when a growth added it holds
 //! nothing and learns of the growth only from the pins it caught up on:
 //! it **awaits** the install ([`RegisterReplica::awaiting`]). It answers

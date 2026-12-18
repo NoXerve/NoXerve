@@ -486,6 +486,32 @@ fn cases() -> Vec<(&'static str, bool, Vec<Step>)> {
             ],
         ),
         (
+            "a growth's look only reads, and a seal sent again is stored",
+            false,
+            vec![
+                (10, vec![1], store(tag(1, 1, 10), b"a")),
+                (10, vec![1], freeze(Tag::default(), &[1, 2, 3])),
+                (10, vec![1], store(tag(1, 2, 10), b"b")),
+                (
+                    10,
+                    vec![1],
+                    seal(tag(1, 4, 20), &[1, 2, 3], tag(1, 2, 10), b"b"),
+                ),
+                (10, vec![1], freeze(tag(1, 7, 30), &[1, 2, 3])),
+                (10, vec![1], freeze(Tag::default(), &[1, 2, 3])),
+                (
+                    10,
+                    vec![1],
+                    seal(tag(1, 4, 20), &[1, 2, 3], tag(1, 2, 10), b"b"),
+                ),
+                (
+                    10,
+                    vec![1],
+                    seal(tag(1, 5, 40), &[1, 2, 3], tag(1, 2, 10), b"b"),
+                ),
+            ],
+        ),
+        (
             "an install pins a replica of a smaller set or of none, and no other",
             false,
             vec![
