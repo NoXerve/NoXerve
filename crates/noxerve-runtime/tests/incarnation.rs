@@ -71,7 +71,8 @@ impl Drop for Child {
     }
 }
 
-/// Two processes run one worker, each with a directory of its own. The
+/// Two processes run one worker, each with a directory of its own and a
+/// copy of the key file. The
 /// earlier one ends, says so, and starts later than the other when it is
 /// started again.
 #[tokio::test(flavor = "multi_thread")]
@@ -87,9 +88,12 @@ async fn an_earlier_start_that_still_runs_ends() {
     first.view_complete().await;
     let earlier = incarnation(one);
     let mut events = first.events();
+    // The lock on the key file stops another process; a copy has its own.
+    let copy = dirs[0].path().join("copy");
+    std::fs::copy(&key, &copy).unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["later_start", "--exact", "--ignored", "--nocapture"])
-        .env("NOXERVE_TEST_KEY", &key)
+        .env("NOXERVE_TEST_KEY", &copy)
         .env("NOXERVE_TEST_DIR", two)
         .env("NOXERVE_TEST_JOIN", &at)
         .stdout(std::process::Stdio::null())

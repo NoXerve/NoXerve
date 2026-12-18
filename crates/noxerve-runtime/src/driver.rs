@@ -329,6 +329,11 @@ impl Driver {
         &*self.platform
     }
 
+    /// The platform, for what outlives the driver.
+    pub(crate) fn shared_platform(&self) -> Arc<dyn Platform> {
+        self.platform.clone()
+    }
+
     /// Runs `task` on the executor.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Task {
         self.executor.spawn(Box::pin(task))
