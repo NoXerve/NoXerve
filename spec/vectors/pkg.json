@@ -420,6 +420,10 @@
       "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[workers]\nreplicas = 0\n"
     },
     {
+      "name": "65 replicas",
+      "text": "[service]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\n[workers]\nreplicas = 65\n"
+    },
+    {
       "name": "per-node placement",
       "parsed": {
         "capabilities": {

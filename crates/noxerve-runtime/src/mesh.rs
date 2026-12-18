@@ -360,12 +360,12 @@ impl Mesh {
         &self.salt
     }
 
-    /// How many replicas a piece of state has in the current view.
     /// The number of replicas the service declares for each key.
     pub(crate) fn declared_replicas(&self) -> usize {
         self.replicas.max(1)
     }
 
+    /// How many replicas a piece of state has in the current view.
     pub(crate) fn replica_count(&self) -> usize {
         self.replicas.min(self.view().members().len()).max(1)
     }

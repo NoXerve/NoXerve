@@ -86,7 +86,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::driver::{Deadline, Driver};
 use crate::hold::hex;
 use crate::machines::pins::{self, List, Object, Pins};
-use crate::mesh::post::entry_fits;
+use crate::mesh::post::{MAP_MOST, REGISTER_MOST, entry_fits};
 use crate::mesh::{Link, Mesh, leave};
 use crate::storage::StoragePath;
 use crate::watch::Watches;
@@ -943,7 +943,7 @@ impl Replicas {
     ) -> Result<Option<Stored>, Failure> {
         match self.kind(name) {
             Some(StateKind::Map) => {
-                entry_fits(name, key.len(), 0)?;
+                entry_fits(name, key.len(), MAP_MOST)?;
                 let replicas = self.replica_set(mesh, name, key);
                 if !replicas.contains(&self.me) {
                     self.read_remote(mesh, name, key, &replicas).await;
@@ -1038,7 +1038,11 @@ impl Replicas {
         match self.kind(name) {
             Some(StateKind::Map) => {
                 let value = value.map(|v| wire::to_cbor(&v));
-                entry_fits(name, key.len() + value.as_ref().map_or(0, Vec::len), 0)?;
+                entry_fits(
+                    name,
+                    key.len() + value.as_ref().map_or(0, Vec::len),
+                    MAP_MOST,
+                )?;
                 let message = {
                     let mut maps = self.maps.lock().expect("maps lock");
                     mesh.takes_writes()?;
@@ -1226,7 +1230,7 @@ impl Replicas {
                 set = self.register_set(mesh, name, key);
                 continue;
             }
-            entry_fits(name, key.len() + value, mesh.declared_replicas())?;
+            entry_fits(name, key.len() + value, REGISTER_MOST)?;
             let config = Self::config_of(name, &set)?;
             let epoch = self.fence(mesh, name, key, &config, deadline).await?;
             let ranking = self.ranking(mesh, name, key, &set);

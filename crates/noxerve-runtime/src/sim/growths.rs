@@ -29,6 +29,7 @@ use crate::worker::Swap;
 use crate::{Value, Worker, WorkerId};
 
 mod losses;
+mod update;
 
 /// The machines of the first three workers, and of all.
 const FIRST: u64 = 3;

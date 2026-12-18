@@ -22,18 +22,21 @@ use crate::wire::{BlobMessage, HoldMessage, PinsMessage, StateMessage};
 /// names, tags, the digest of a map, the lineage of a register value.
 const ROOM: usize = 4 << 10;
 
-/// And for each worker of a register key's replica set, as many as a key is
-/// declared to have: what a replica shows to one that recovers names those
-/// that lost their state, with the incarnation each recovered in, and up to
-/// four sets.
+/// And for each worker of a register key's replica set: what a replica shows
+/// to one that recovers names those that lost their state, with the
+/// incarnation each recovered in, and up to four sets.
 const ROOM_PER_REPLICA: usize = 88;
 
-/// The most bytes a key and its value take together, the value as it is
-/// stored, with the name of their state object: of a register whose keys
-/// have `replicas` replicas, or of a map, with 0.
-pub(crate) fn most(replicas: usize) -> usize {
-    (MAX_FRAME - ROOM).saturating_sub(replicas.saturating_mul(ROOM_PER_REPLICA))
-}
+/// The most bytes a key of a `map` and its value take together, the value as
+/// it is stored, with the name of their state object.
+pub(crate) const MAP_MOST: usize = MAX_FRAME - ROOM;
+
+/// The same for a `register`. It counts the most replicas a service may
+/// declare, not those it declares: else an entry written under one version
+/// of a package would not fit in the messages that grow or recover its key
+/// under a later one that declares more.
+pub(crate) const REGISTER_MOST: usize =
+    MAP_MOST - noxerve_pkg::MAX_REPLICAS as usize * ROOM_PER_REPLICA;
 
 /// What kept a message from going out.
 pub(crate) fn too_large(what: &str, bytes: usize) -> String {
@@ -41,10 +44,9 @@ pub(crate) fn too_large(what: &str, bytes: usize) -> String {
 }
 
 /// Whether a frame can carry an entry of `bytes` bytes, key and value, of
-/// the state object `name` to every worker that keeps it: `replicas` of
-/// them for a register, 0 for a map.
-pub(crate) fn entry_fits(name: &str, bytes: usize, replicas: usize) -> Result<(), Failure> {
-    let most = most(replicas);
+/// the state object `name` to every worker that keeps it. `most` is
+/// [`MAP_MOST`] or [`REGISTER_MOST`].
+pub(crate) fn entry_fits(name: &str, bytes: usize, most: usize) -> Result<(), Failure> {
     if name.len() + bytes <= most {
         return Ok(());
     }
@@ -407,11 +409,13 @@ mod tests {
     fn largest(replicas: usize) -> Vec<Frame> {
         let name = "a-name-of-some-length".to_string();
         let key = vec![0xff; 1_000];
-        let most = (1..=MAX_FRAME)
-            .rev()
-            .find(|&n| entry_fits(&name, n, replicas).is_ok())
-            .expect("some entry fits");
-        let value = Some(vec![0xff; most - key.len()]);
+        let value = |most| {
+            assert!(entry_fits(&name, most - name.len(), most).is_ok());
+            assert!(entry_fits(&name, most - name.len() + 1, most).is_err());
+            Some(vec![0xff; most - name.len() - key.len()])
+        };
+        let of_map = value(MAP_MOST);
+        let value = value(REGISTER_MOST);
         let lineage = vec![TAG; noxerve_replication::register::LINEAGE];
         let id = RegisterId {
             incarnation: u64::MAX,
@@ -445,7 +449,7 @@ mod tests {
             counter: u64::MAX,
             writer: u64::MAX,
             incarnation: u64::MAX,
-            value: value.clone(),
+            value: of_map,
         };
         let messages = [
             request(
@@ -544,10 +548,10 @@ mod tests {
     }
 
     /// An entry that is taken can go to every replica, and come back from
-    /// it, however many there are.
+    /// it, however many a service declares, now or later.
     #[test]
     fn a_frame_carries_every_entry_that_is_taken() {
-        for replicas in [1, 3, 5, 100, 1_000, 3_000] {
+        for replicas in 1..=noxerve_pkg::MAX_REPLICAS as usize {
             for frame in largest(replicas) {
                 let bytes = wire::encode(&frame).unwrap().len();
                 assert!(

@@ -797,7 +797,8 @@ impl WorkerBuilder {
     }
 
     /// How many workers hold each key of declared state, at most (3 by
-    /// default). A hosted component's manifest sets it.
+    /// default, and no more than [`noxerve_pkg::MAX_REPLICAS`]). A hosted
+    /// component's manifest sets it.
     pub fn replicas(mut self, replicas: usize) -> Self {
         self.replicas = replicas;
         self
@@ -1030,6 +1031,13 @@ impl WorkerBuilder {
         }
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
+        }
+        if self.replicas > noxerve_pkg::MAX_REPLICAS as usize {
+            return Err(WorkerError::Invalid(format!(
+                "a service declares at most {} replicas, not {}",
+                noxerve_pkg::MAX_REPLICAS,
+                self.replicas
+            )));
         }
         self.relay_limits.check().map_err(WorkerError::Invalid)?;
         if self.join.len() > wire::MAX_JOIN_ADDRESSES {

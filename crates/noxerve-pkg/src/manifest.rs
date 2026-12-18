@@ -173,6 +173,12 @@ pub struct Capabilities {
     pub process: bool,
 }
 
+/// The most replicas that `[workers] replicas` may declare: a message about
+/// a key keeps room to name that many, so that a later version of a package
+/// may declare more than an earlier one without an entry that has become too
+/// large.
+pub const MAX_REPLICAS: u32 = 64;
+
 /// `[workers]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -366,10 +372,10 @@ impl Manifest {
                 )));
             }
         }
-        if self.workers.replicas == 0 {
-            return Err(Error::Manifest(
-                "workers.replicas must be at least 1".into(),
-            ));
+        if !(1..=MAX_REPLICAS).contains(&self.workers.replicas) {
+            return Err(Error::Manifest(format!(
+                "workers.replicas must be from 1 to {MAX_REPLICAS}"
+            )));
         }
         for (key, law) in &self.laws {
             self.check_law(key, law)?;

@@ -31,7 +31,7 @@ use noxerve_replication::watch::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, post};
 use crate::replicas::{digest_to_bytes, from_entries, to_entries};
 use crate::wire::{self, Failure, FailureKind, MapEntry, StateFrame, StateMessage, Stored};
 use crate::worker::{Reply, reply_of};
@@ -367,7 +367,7 @@ pub(crate) fn view_of(
     prefix: &[u8],
     from: Option<Cursor>,
 ) -> Result<MapWatch, Failure> {
-    crate::mesh::post::entry_fits(name, prefix.len(), 0)?;
+    post::entry_fits(name, prefix.len(), post::MAP_MOST)?;
     match from {
         None => Ok(MapWatch::new(prefix.to_vec())),
         Some(c) if c.name == name && c.prefix == prefix => Ok(MapWatch::resume(c.prefix, &c.view)),

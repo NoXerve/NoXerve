@@ -344,6 +344,7 @@ exports = ["example:tiny/echo@0.1.0"]
             format!("{base}[workers]\nmin = 3\nmax = 2\n"),
         ),
         ("zero replicas", format!("{base}[workers]\nreplicas = 0\n")),
+        ("65 replicas", format!("{base}[workers]\nreplicas = 65\n")),
         (
             "per-node placement",
             format!("{base}[workers]\nplacement = \"per-node\"\n"),
