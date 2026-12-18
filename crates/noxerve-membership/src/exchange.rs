@@ -300,13 +300,13 @@ impl Membership {
                         return None;
                     }
                     ind.nacks.insert(from);
-                    (ind.nacks.len() >= ind.need).then_some(p.target)
+                    (ind.nacks.len() >= ind.need).then_some((p.target, ind.check))
                 });
-                if let Some(target) = concluded {
+                if let Some((target, check)) = concluded {
                     // The controls answered and the target did not: it
                     // missed the probe.
                     self.end_probe(seq);
-                    self.miss(target);
+                    self.miss(target, check);
                 }
             }
             Message::Join { member, .. } => {
@@ -372,9 +372,10 @@ impl Membership {
         }
     }
 
-    /// Hands out what the last call produced, every message stamped with
+    /// Ends a call: hands out what it produced, every message stamped with
     /// this member's heartbeat.
     fn take_output(&mut self) -> Output {
+        self.settle_first();
         let mut out = std::mem::take(&mut self.out);
         for o in &mut out.messages {
             o.message.set_heartbeat(self.round);

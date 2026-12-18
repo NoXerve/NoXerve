@@ -38,6 +38,8 @@ pub(super) struct Indirect {
     pub(super) nacks: BTreeSet<WorkerId>,
     /// Nacks that make the target miss the probe.
     pub(super) need: usize,
+    /// It asked the helpers that a check before a verdict asks.
+    pub(super) check: bool,
     /// Helpers whose missing nack counts against this member's health.
     vouching: BTreeSet<WorkerId>,
     /// The round after which the probe ends inconclusive.
@@ -89,14 +91,20 @@ impl Rtt {
 }
 
 impl Membership {
-    /// In a view with nobody to witness a suspicion (this member and the
-    /// suspect only), this member's own rounds are the progress.
+    /// With nobody left to hear but suspects, this member's own rounds are
+    /// the progress of a suspicion that needs no witness: one put to this
+    /// member and the suspect only.
     pub(super) fn own_progress(&mut self) {
-        if self.config.witnesses_in(self.len()) > 0 || self.suspects.is_empty() {
+        if self.others_to_hear() {
             return;
         }
+        let n = self.len();
         for s in self.suspects.values_mut() {
-            s.progress += 1;
+            let first = s.first.map_or(n, |f| f.members);
+            if !s.counted && self.config.witnesses_in(first) == 0 {
+                s.progress += 1;
+                s.counted = true;
+            }
         }
     }
 
@@ -132,14 +140,28 @@ impl Membership {
             self.probes.remove(&seq);
             return;
         };
-        let k = self.config.indirect_checks;
-        let helpers = self.pick_helpers(k, self.config.controls, target);
+        let check = self.check(target);
+        // For a check, one helper more than have to answer.
+        let k = check.map_or(0, |(need, _)| need + 1);
+        let k = k.max(self.config.indirect_checks);
+        let arrivals = check.map_or(u64::MAX, |(_, arrivals)| arrivals);
+        let helpers = self.pick_helpers(k, self.config.controls, target, arrivals);
+        if check.is_some_and(|(need, _)| helpers.len() < need) && self.others_to_hear() {
+            // Too few to conclude anything: the verdict stays due, and the
+            // check starts again at the next round.
+            self.probes.remove(&seq);
+            if let Some(s) = self.suspects.get_mut(&target) {
+                s.checking = false;
+            }
+            return;
+        }
         // Nobody was heard since the ping: either this member is cut off,
         // or many others are gone. The one heard last can tell, and is asked
         // besides the helpers. It may find the target alive, but as it is
         // not drawn at random, its nack does not count against the target.
         let mut besides = None;
-        if self.last_fresh < sent
+        if check.is_none()
+            && self.last_fresh < sent
             && let Some(last) = self.last_heard
             && last != target
             && !helpers.contains(&last)
@@ -159,7 +181,7 @@ impl Membership {
             *misses += 1;
             if *misses >= self.config.alone_misses {
                 self.alone.remove(&target);
-                self.miss(target);
+                self.miss(target, true);
             }
             return;
         }
@@ -181,6 +203,7 @@ impl Membership {
             }
         }
         let need = self.config.controls.min(helpers.len());
+        let need = check.map_or(need, |(witnesses, _)| need.max(witnesses));
         // Helpers nack within two of their rounds; the nacks then travel.
         let give_up = self.round + NACK_ROUNDS + 1 + u64::from(self.health);
         if let Some(p) = self.probes.get_mut(&seq) {
@@ -188,6 +211,7 @@ impl Membership {
                 helpers: helpers.into_iter().collect(),
                 nacks: BTreeSet::new(),
                 need,
+                check: check.is_some(),
                 vouching,
                 give_up,
             });
@@ -389,8 +413,18 @@ impl Membership {
     /// whether or not the target's whole cluster is gone; for a target in
     /// this member's cluster, members of that cluster. Any other members fill up
     /// the rest.
-    fn pick_helpers(&mut self, count: usize, controls: usize, target: WorkerId) -> Vec<WorkerId> {
-        let alive = |id: WorkerId, r: &Record| id != target && r.status == Status::Alive;
+    ///
+    /// Only members that entered the view by arrival `arrivals` count.
+    fn pick_helpers(
+        &mut self,
+        count: usize,
+        controls: usize,
+        target: WorkerId,
+        arrivals: u64,
+    ) -> Vec<WorkerId> {
+        let alive = |id: WorkerId, r: &Record| {
+            id != target && r.status == Status::Alive && r.arrival <= arrivals
+        };
         let target_cluster = self
             .members
             .get(&target)

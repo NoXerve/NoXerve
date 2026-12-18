@@ -506,6 +506,30 @@ fn cases() -> Vec<Case> {
             ],
         },
         Case {
+            name: "a member that joins during a suspicion gives no verdict in the place of the first members",
+            members: vec![2, 3],
+            steps: vec![
+                msg(3, 0, vec![accuse(2, 0, 3), accuse(2, 0, ME)]),
+                msg(4, 1, vec![u(4, 0, Status::Alive)]),
+                beat_rounds(&[4], 40),
+            ],
+        },
+        Case {
+            name: "a third accuser is missing in a group of four, until the member that did not accuse leaves",
+            members: vec![2, 3, 4],
+            steps: vec![
+                msg(3, 0, vec![accuse(2, 0, 3), accuse(2, 0, ME)]),
+                beat_rounds(&[3, 4], c.suspicion_rounds(4) + 1),
+                msg(4, 9, vec![u(4, 0, Status::Left)]),
+                Step::Rounds(1),
+            ],
+        },
+        Case {
+            name: "a suspect that this member first hears of now is in its view, suspected",
+            members: vec![2, 3],
+            steps: vec![msg(3, 1, vec![accuse(4, 0, 3)])],
+        },
+        Case {
             name: "a member whose first three probes nobody answers, neither target nor helper, is degraded, and accuses nobody",
             members: vec![2, 3, 4],
             steps: vec![Step::Rounds(6), Step::Rounds(1), Step::Rounds(40)],

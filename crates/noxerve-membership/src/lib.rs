@@ -30,14 +30,24 @@
 //!   accused the same incarnation. It turns into a **dead** verdict once a
 //!   member has run `F'` rounds, each with a fresh heartbeat from another
 //!   member, while it stood, and the fresh heartbeats came from at least
-//!   `Q` members (fewer in a small view): `F'` scales with `log10 n` and falls as confirmations
-//!   come in. At most one fresh heartbeat counts per round, so a member
-//!   that hears many messages decides no sooner than one that hears few.
-//!   An unconfirmed suspect is declared dead only after two probes of the
-//!   member's own fail as well. Hearing from the suspect starts the count
-//!   again, and the suspect refutes the suspicion by raising its
-//!   incarnation; probes sent to a suspect carry the suspicion, so it hears
-//!   quickly.
+//!   `Q` members (fewer in a small view): `F'` scales with `log10 n` and
+//!   falls as confirmations come in. At most one fresh heartbeat counts per
+//!   round, so a member that hears many messages decides no sooner than one
+//!   that hears few. An unconfirmed suspect is declared dead only after two
+//!   probes of the member's own fail as well, which as many others as the
+//!   verdict needs witnesses confirm with their nacks. Hearing from the
+//!   suspect starts the count again, and the suspect refutes the suspicion
+//!   by raising its incarnation; probes sent to a suspect carry the
+//!   suspicion, so it hears quickly.
+//! - **First members.** The members that were in the view when a suspicion
+//!   began, and still are, are its first members. Members that join
+//!   meanwhile do not hold the verdict up: it is also due once the progress
+//!   is enough for a view of the first members alone, and then one probe of
+//!   the member's own decides, or two if the first members did not confirm
+//!   the suspicion. Only first members can confirm it, and only their nacks
+//!   count for that probe, so a member that is cut off decides nothing with
+//!   a newcomer's help. If only this member and the suspect are left of
+//!   them, a nack of any member will do.
 //! - **Dissemination.** Every change is a rumor that rides, piggybacked, on
 //!   pings and acks. Each member sends a rumor at most
 //!   `retransmit_mult × ceil(log10(n + 1))` times. Refutations go first,
@@ -54,7 +64,11 @@
 //! - **Join and leave.** A newcomer joins through *any* member it can reach:
 //!   that member adds it, starts the rumor, and sends back its full list. A
 //!   member that leaves tells a few members, and the news spreads like any
-//!   rumor.
+//!   rumor. A newcomer holds a suspect that its list names in its view, as
+//!   all others do, but the suspect may not know it yet: so it decides on
+//!   that suspicion only after two probes of its own. It passes on the end
+//!   of a member it never knew, so that a burst of joins does not swallow
+//!   the news.
 //! - **Merge after a partition.** A member keeps each member it declared
 //!   dead (or heard declared dead) **lost** for `lost_rounds` rounds of its
 //!   own. About `K` members per view, chosen by a fixed hash, try each lost
@@ -225,6 +239,10 @@ pub struct Membership {
     started: bool,
     members: BTreeMap<WorkerId, Record>,
     in_view: usize,
+    /// How many members ever entered the view.
+    arrivals: u64,
+    /// Some suspicions have no first members yet.
+    unsettled: bool,
     epoch: u64,
     draws: NodeDraws,
     seq: u64,
@@ -322,6 +340,8 @@ impl Membership {
             started: false,
             members: BTreeMap::new(),
             in_view: 0,
+            arrivals: 0,
+            unsettled: false,
             epoch: 0,
             draws,
             seq: 0,
