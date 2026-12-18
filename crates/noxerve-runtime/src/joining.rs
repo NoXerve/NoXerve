@@ -1,0 +1,839 @@
+//! The door of a worker that is starting: what drives its
+//! [`join`](crate::machines::join) state machine.
+//!
+//! A worker listens before it joins, so that others can ask it meanwhile.
+//! Until it has joined there is no mesh, and the door serves its listeners:
+//! it takes in links, admits or refuses their hellos as the mesh does, and
+//! answers the workers that ask to join with `joining` and the reports of
+//! what it depends on (docs/protocol.md, section 9.7). Only they get its
+//! hello: any other link opens once the worker runs, so that nobody takes a
+//! worker that joins for one that takes calls. It asks the worker's
+//! own join addresses, several at once, and checks whoever answers the same
+//! way before it believes a report.
+//!
+//! Once the worker runs, the mesh takes over the listeners and the links,
+//! with the frames they have carried, so that it answers those that wait. A
+//! start that fails closes them all and frees its addresses.
+//!
+//! A member that knows a later start of the worker refuses it. The worker
+//! then takes a later incarnation ([`Taken::raise`](incarnation::Taken::raise))
+//! and goes on with its join: it greets those that asked it again, as that
+//! start, before it tells them more.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use noxerve_net::{Connection, LinkAddr, LinkError, Listener, LocalPeer, PeerId};
+use noxerve_placement::WorkerId;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::credentials::Credentials;
+use crate::driver::{DialError, Driver, Running};
+use crate::incarnation::{self, passes};
+use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
+use crate::serve::worker_id;
+use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
+use crate::worker::{Admit, Decision, Founding, JoinError, Presented, Role, WorkerError};
+
+/// The frames that may wait for one worker that asked before its link is
+/// closed: it reads nothing.
+const UNREAD: usize = 64;
+
+/// What a worker checks a hello by.
+pub(crate) struct Gate<'a> {
+    pub(crate) me: WorkerId,
+    pub(crate) service: &'a str,
+    pub(crate) digest: &'a str,
+    pub(crate) admit: &'a Admit,
+    pub(crate) credentials: Option<&'a Credentials>,
+    /// Whether this worker's own hello on the link names its address: else
+    /// it spoke as a client.
+    pub(crate) named: bool,
+}
+
+impl Gate<'_> {
+    /// Whether the peer is a worker of this worker's group, and what the
+    /// program decides about it.
+    pub(crate) fn decide(
+        &self,
+        peer: PeerId,
+        local: Option<LocalPeer>,
+        hello: &Hello,
+    ) -> (bool, Decision) {
+        let worker = worker_id(&peer);
+        let member = self.named
+            && hello.service.as_deref() == Some(self.service)
+            && hello.digest.as_deref() == Some(self.digest)
+            && hello.listen.is_some()
+            && worker != self.me;
+        let role = match (&hello.service, &hello.listen) {
+            (Some(service), Some(_)) => Role::Worker {
+                service: service.clone(),
+                same_group: member,
+            },
+            _ => Role::Client,
+        };
+        // The hello's credential, checked as an admission credential: for
+        // the peer's service, or for a client this worker's, from the peer
+        // ID the link proved.
+        let admission = match self.credentials {
+            Some(c) if !hello.credential.is_empty() => {
+                let service = match &role {
+                    Role::Worker { service, .. } => service.as_str(),
+                    Role::Client => self.service,
+                };
+                let request = noxerve_credential::Request::admit(service).with_peer(peer.0);
+                Some(c.check(&hello.credential, &request))
+            }
+            _ => None,
+        };
+        let decision = (self.admit)(&Presented {
+            peer,
+            worker,
+            role: &role,
+            credential: &hello.credential,
+            admission: admission.as_ref(),
+            detail: &hello.detail,
+            local,
+        });
+        (member, decision)
+    }
+}
+
+/// Why this worker cannot talk to the sender of `hello`, if it speaks
+/// another version of the envelope.
+pub(crate) fn other_version(hello: &Hello) -> Option<String> {
+    (hello.version != wire::VERSION).then(|| {
+        format!(
+            "this worker speaks envelope version {}, not {}",
+            wire::VERSION,
+            hello.version
+        )
+    })
+}
+
+/// How a worker joins, and whom it lets in meanwhile.
+#[derive(Clone)]
+pub(crate) struct Config {
+    pub(crate) driver: Arc<Driver>,
+    /// The worker's own hello: its service, digest, address and start.
+    pub(crate) hello: Hello,
+    pub(crate) peer: PeerId,
+    pub(crate) admit: Admit,
+    pub(crate) credentials: Option<Credentials>,
+    pub(crate) founding: Founding,
+    /// The addresses to join through.
+    pub(crate) addrs: Vec<String>,
+    /// Draws the order they are asked in.
+    pub(crate) draw: u64,
+}
+
+impl Config {
+    fn gate(&self) -> Gate<'_> {
+        Gate {
+            me: worker_id(&self.peer),
+            service: self.hello.service.as_deref().unwrap_or_default(),
+            digest: self.hello.digest.as_deref().unwrap_or_default(),
+            admit: &self.admit,
+            credentials: self.credentials.as_ref(),
+            named: true,
+        }
+    }
+}
+
+/// A join that ended well.
+pub(crate) struct Joined {
+    /// The start the worker is now.
+    pub(crate) taken: incarnation::Taken,
+    /// The address that admitted the worker and its answer, `None` if the
+    /// worker starts a group.
+    pub(crate) through: Option<(String, Admitted)>,
+}
+
+/// How a join ended, or why it did not end well.
+type Outcome = Result<Joined, WorkerError>;
+
+/// What the door hands on: the listeners, and the links taken in.
+type Kept = (Vec<Box<dyn Listener>>, Vec<Box<dyn Connection>>);
+
+/// The door of one starting worker. Dropped, it closes its links and stops
+/// listening.
+pub(crate) struct Door {
+    driver: Arc<Driver>,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<Running<Kept>>,
+    outcome: Option<oneshot::Receiver<Outcome>>,
+}
+
+impl Door {
+    /// Serves `listeners`, and joins as `config` says, as the start `taken`.
+    pub(crate) fn open(
+        config: Config,
+        taken: incarnation::Taken,
+        listeners: Vec<Box<dyn Listener>>,
+    ) -> Self {
+        let (stop, stopped) = oneshot::channel();
+        let (outcome, ended) = oneshot::channel();
+        let driver = config.driver.clone();
+        let task = driver.run(Task::new(config, taken, outcome).run(listeners, stopped));
+        Self {
+            driver,
+            stop: Some(stop),
+            task: Some(task),
+            outcome: Some(ended),
+        }
+    }
+
+    /// Waits for the join to end.
+    pub(crate) async fn joined(&mut self) -> Outcome {
+        let ended = self.outcome.take().expect("a join ends once");
+        ended.await.expect("the door serves until it is closed")
+    }
+
+    /// Stops serving: the mesh does from here on.
+    pub(crate) async fn close(&mut self) -> Kept {
+        drop(self.stop.take());
+        match self.task.take() {
+            Some(task) => task.join().await.unwrap_or_default(),
+            None => Kept::default(),
+        }
+    }
+
+    /// Closes every link and frees the addresses the worker listened on.
+    pub(crate) async fn release(&mut self) {
+        let (listeners, links) = self.close().await;
+        drop(links);
+        release(&self.driver, listeners).await;
+    }
+}
+
+/// Listens on `addrs`, all or none.
+pub(crate) async fn listen(
+    driver: &Arc<Driver>,
+    addrs: &[String],
+) -> Result<Vec<Box<dyn Listener>>, WorkerError> {
+    let mut listeners = Vec::new();
+    for addr in addrs {
+        let listener = match addr.parse::<LinkAddr>() {
+            Ok(parsed) => driver.listen(&parsed).await.map_err(WorkerError::from),
+            Err(e) => Err(WorkerError::Invalid(format!("{addr}: {e}"))),
+        };
+        match listener {
+            Ok(l) => listeners.push(l),
+            Err(e) => {
+                release(driver, listeners).await;
+                return Err(e);
+            }
+        }
+    }
+    Ok(listeners)
+}
+
+/// Stops listening, and returns once the addresses are free.
+pub(crate) async fn release(driver: &Arc<Driver>, listeners: Vec<Box<dyn Listener>>) {
+    let released: Vec<Running<()>> = listeners
+        .into_iter()
+        .map(|l| driver.run(async move { l.release().await }))
+        .collect();
+    for listener in released {
+        listener.join().await;
+    }
+}
+
+/// What a worker asked answered.
+enum Answer {
+    /// It is joining itself: its start, and the reports it sent.
+    Joining(Start, Vec<Report>),
+    Admitted(Admitted),
+    Refused(wire::Refused),
+    /// Nothing, or the link closed.
+    None(String),
+}
+
+/// What happened to the door.
+enum Event {
+    /// The request numbered so, to this address, was answered.
+    Answer(usize, u64, Answer),
+    /// The pause before this address is asked again is over.
+    Paused(usize),
+    /// A frame arrived on this link.
+    Frame(u64, Bytes),
+    /// This link closed.
+    Closed(u64),
+}
+
+/// How far a link taken in has come.
+enum Stage {
+    /// Its hello comes first.
+    Hello,
+    /// Admitted; whether it is a worker of this group.
+    Admitted(bool),
+    /// It asked to join, with this id.
+    Asked(u64),
+    /// Anything else waits for the mesh.
+    Held,
+}
+
+/// A link taken in.
+struct Taken {
+    conn: Arc<dyn Connection>,
+    /// The frames it carried.
+    seen: VecDeque<Bytes>,
+    out: mpsc::Sender<Bytes>,
+    /// Sends what `out` gives, and ends after it.
+    writer: Running<()>,
+    /// Reads the next frame, if one is wanted.
+    reader: Option<Running<()>>,
+    stage: Stage,
+}
+
+/// The task behind a [`Door`].
+struct Task {
+    config: Arc<Config>,
+    /// The start this worker is, until the join has ended.
+    taken: Option<incarnation::Taken>,
+    join: Join,
+    events: mpsc::UnboundedSender<Event>,
+    happened: mpsc::UnboundedReceiver<Event>,
+    /// The requests under way, by address, each with its number.
+    asks: BTreeMap<usize, (u64, Running<()>)>,
+    /// The pauses under way, by address.
+    pauses: BTreeMap<usize, Running<()>>,
+    links: BTreeMap<u64, Taken>,
+    /// The number of the next request or link.
+    next: u64,
+    admitted: Option<Admitted>,
+    refusals: BTreeMap<usize, wire::Refused>,
+    outcome: Option<oneshot::Sender<Outcome>>,
+}
+
+impl Task {
+    fn new(
+        mut config: Config,
+        taken: incarnation::Taken,
+        outcome: oneshot::Sender<Outcome>,
+    ) -> Self {
+        config.hello.incarnation = Some(taken.get());
+        let mut order: Vec<usize> = (0..config.addrs.len()).collect();
+        // Spread newcomers over the members, in the order the draw gives.
+        let mut rng = noxerve_placement::balance::Rng::new(config.draw);
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.index(i + 1));
+        }
+        let join = Join::new(
+            join::Config {
+                me: Start {
+                    worker: worker_id(&config.peer),
+                    incarnation: taken.get(),
+                },
+                founding: config.founding,
+                attempts: ATTEMPTS,
+                #[cfg(test)]
+                rule: join::model::Rule::Closed,
+            },
+            order,
+        );
+        let (events, happened) = mpsc::unbounded_channel();
+        Self {
+            config: Arc::new(config),
+            taken: Some(taken),
+            join,
+            events,
+            happened,
+            asks: BTreeMap::new(),
+            pauses: BTreeMap::new(),
+            links: BTreeMap::new(),
+            next: 0,
+            admitted: None,
+            refusals: BTreeMap::new(),
+            outcome: Some(outcome),
+        }
+    }
+
+    async fn run(
+        mut self,
+        listeners: Vec<Box<dyn Listener>>,
+        mut stopped: oneshot::Receiver<()>,
+    ) -> Kept {
+        self.step(join::Input::Start);
+        let mut open = vec![true; listeners.len()];
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                Some(event) = self.happened.recv() => self.take(event),
+                (i, accepted) = accept(&listeners, &open) => match accepted {
+                    Ok(conn) => self.adopt(conn),
+                    Err(LinkError::Closed) => open[i] = false,
+                    Err(_) => {}
+                },
+            }
+        }
+        self.asks.clear();
+        self.pauses.clear();
+        // Then a frame that was read is in `happened`, and any other still
+        // in its link.
+        for link in self.links.values_mut() {
+            if let Some(reader) = link.reader.take() {
+                reader.stop().await;
+            }
+        }
+        while let Ok(event) = self.happened.try_recv() {
+            match event {
+                Event::Frame(link, bytes) => {
+                    if let Some(l) = self.links.get_mut(&link) {
+                        l.seen.push_back(bytes);
+                    }
+                }
+                Event::Closed(link) => {
+                    self.links.remove(&link);
+                }
+                Event::Answer(..) | Event::Paused(_) => {}
+            }
+        }
+        let links = std::mem::take(&mut self.links)
+            .into_values()
+            .map(|l| {
+                Box::new(Replayed {
+                    conn: l.conn,
+                    seen: Mutex::new(l.seen),
+                    unsent: tokio::sync::Mutex::new(Some(l.writer)),
+                }) as Box<dyn Connection>
+            })
+            .collect();
+        (listeners, links)
+    }
+
+    /// The number of the next request or link.
+    fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn take(&mut self, event: Event) {
+        match event {
+            Event::Answer(at, number, answer) => {
+                if self.asks.get(&at).is_none_or(|(n, _)| *n != number) {
+                    return;
+                }
+                if !matches!(answer, Answer::Joining(..)) {
+                    self.asks.remove(&at);
+                }
+                let input = match answer {
+                    Answer::Joining(from, reports) => join::Input::Joining { at, from, reports },
+                    Answer::Admitted(admitted) => {
+                        self.admitted = Some(admitted);
+                        join::Input::Admitted(at)
+                    }
+                    Answer::Refused(refused) => match self.raise(&refused) {
+                        Ok(Some(incarnation)) => join::Input::Raised { at, incarnation },
+                        Ok(None) => {
+                            let denied = refused.reason == RefusedReason::Denied;
+                            self.refusals.insert(at, refused);
+                            join::Input::Refused { at, denied }
+                        }
+                        Err(e) => {
+                            self.end(Err(e.into()));
+                            join::Input::Stopped
+                        }
+                    },
+                    Answer::None(why) => join::Input::Unanswered(at, why),
+                };
+                self.step(input);
+            }
+            Event::Paused(at) => {
+                self.pauses.remove(&at);
+                self.step(join::Input::Paused(at));
+            }
+            Event::Frame(link, bytes) => self.frame(link, bytes),
+            Event::Closed(link) => self.hang_up(link),
+        }
+    }
+
+    /// Takes a later incarnation, if the member that refused this start knows
+    /// a later one, and greets those that asked as that start.
+    fn raise(&mut self, refused: &wire::Refused) -> std::io::Result<Option<u64>> {
+        let (Some(known), Some(taken)) = (refused.incarnation, &mut self.taken) else {
+            return Ok(None);
+        };
+        if refused.reason != RefusedReason::Superseded || !passes(known, taken.get()) {
+            return Ok(None);
+        }
+        // It blocks, as taking the first one did: until it is stored, this
+        // worker has nothing to say.
+        taken.raise(self.config.driver.platform(), known)?;
+        let incarnation = taken.get();
+        Arc::make_mut(&mut self.config).hello.incarnation = Some(incarnation);
+        let asked = |l: &Taken| matches!(l.stage, Stage::Asked(_));
+        let links = self.links.iter().filter(|(_, l)| asked(l));
+        for link in links.map(|(&link, _)| link).collect::<Vec<_>>() {
+            self.post(link, &Frame::Hello(self.config.hello.clone()));
+        }
+        Ok(Some(incarnation))
+    }
+
+    /// Feeds the join, and carries out what it gives.
+    fn step(&mut self, input: join::Input) {
+        use noxerve_machine::Machine;
+        let mut out = Vec::new();
+        self.join.step(input, &mut out);
+        for o in out {
+            match o {
+                join::Output::Ask(at) => {
+                    let (number, events) = (self.number(), self.events.clone());
+                    let config = self.config.clone();
+                    let ask = self.config.driver.run(async move {
+                        ask(&config, &config.addrs[at], |answer| {
+                            let _ = events.send(Event::Answer(at, number, answer));
+                        })
+                        .await;
+                    });
+                    self.asks.insert(at, (number, ask));
+                }
+                join::Output::Drop(at) => {
+                    self.asks.remove(&at);
+                }
+                join::Output::Pause(at) => {
+                    let (driver, events) = (self.config.driver.clone(), self.events.clone());
+                    let pause = self.config.driver.run(async move {
+                        driver.until(driver.after(PAUSE_TICKS)).await;
+                        let _ = events.send(Event::Paused(at));
+                    });
+                    self.pauses.insert(at, pause);
+                }
+                join::Output::Answer(link, reports) => {
+                    if let Some(Stage::Asked(id)) = self.links.get(&link).map(|l| &l.stage) {
+                        let id = *id;
+                        self.post(link, &Frame::Joining(Joining { id, reports }));
+                    }
+                }
+                join::Output::Joined(at) => {
+                    let admitted = self.admitted.take().expect("the answer");
+                    self.ended(Some((self.config.addrs[at].clone(), admitted)));
+                }
+                join::Output::Found => self.ended(None),
+                join::Output::Refused(at) => {
+                    let refused = self.refusals.remove(&at).expect("the refusal");
+                    self.end(Err(WorkerError::Join(JoinError::Refused {
+                        addr: self.config.addrs[at].clone(),
+                        reason: refused.reason,
+                        message: refused.message,
+                    })));
+                }
+                join::Output::Unreachable(tried) => {
+                    let tried = tried
+                        .into_iter()
+                        .map(|(at, why)| (self.config.addrs[at].clone(), why))
+                        .collect();
+                    self.end(Err(JoinError::Unreachable { tried }.into()));
+                }
+            }
+        }
+    }
+
+    /// The worker is in a group, through this address or as its founder.
+    fn ended(&mut self, through: Option<(String, Admitted)>) {
+        let taken = self.taken.take().expect("a join ends once");
+        self.end(Ok(Joined { taken, through }));
+    }
+
+    /// The join is over: nothing is asked any more.
+    fn end(&mut self, outcome: Outcome) {
+        self.asks.clear();
+        self.pauses.clear();
+        if let Some(tx) = self.outcome.take() {
+            let _ = tx.send(outcome);
+        }
+    }
+
+    // ----- the links taken in ---------------------------------------------
+
+    fn adopt(&mut self, conn: Box<dyn Connection>) {
+        let conn: Arc<dyn Connection> = Arc::from(conn);
+        let (out, mut outbox) = mpsc::channel::<Bytes>(UNREAD);
+        let link = self.number();
+        let sends = conn.clone();
+        let writer = self.config.driver.run(async move {
+            while let Some(bytes) = outbox.recv().await {
+                if sends.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.links.insert(
+            link,
+            Taken {
+                conn,
+                seen: VecDeque::new(),
+                out,
+                writer,
+                reader: None,
+                stage: Stage::Hello,
+            },
+        );
+        self.read(link);
+    }
+
+    /// Reads the next frame of a link: one at a time, so that what waits
+    /// for the mesh waits in the link.
+    fn read(&mut self, link: u64) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        let (conn, events) = (l.conn.clone(), self.events.clone());
+        l.reader = Some(self.config.driver.run(async move {
+            let _ = events.send(match conn.recv().await {
+                Ok(Some(bytes)) => Event::Frame(link, bytes),
+                _ => Event::Closed(link),
+            });
+        }));
+    }
+
+    fn post(&mut self, link: u64, frame: &Frame) {
+        let Some(l) = self.links.get(&link) else {
+            return;
+        };
+        let sent = wire::encode(frame).is_ok_and(|bytes| l.out.try_send(bytes).is_ok());
+        if !sent {
+            self.hang_up(link);
+        }
+    }
+
+    /// Forgets a link, which closes it.
+    fn hang_up(&mut self, link: u64) {
+        if let Some(l) = self.links.remove(&link)
+            && matches!(l.stage, Stage::Asked(_))
+        {
+            self.step(join::Input::Gone(link));
+        }
+    }
+
+    /// Refuses the peer on a link: tells it why, then closes the link.
+    fn refuse(&mut self, link: u64, id: u64, reason: RefusedReason, message: String) {
+        let Some(l) = self.links.remove(&link) else {
+            return;
+        };
+        let refused = Frame::Refused(wire::Refused {
+            id,
+            reason,
+            message,
+            incarnation: None,
+        });
+        if let Ok(bytes) = wire::encode(&refused) {
+            let _ = l.out.try_send(bytes);
+        }
+        self.config.driver.spawn(async move {
+            drop(l.out);
+            l.writer.join().await;
+            l.conn.close().await;
+        });
+    }
+
+    fn frame(&mut self, link: u64, bytes: Bytes) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        l.seen.push_back(bytes.clone());
+        let Ok(frame) = wire::decode(&bytes) else {
+            self.hang_up(link);
+            return;
+        };
+        match (&l.stage, frame) {
+            (Stage::Hello, Frame::Hello(hello)) => {
+                if let Some(message) = other_version(&hello) {
+                    self.refuse(link, 0, RefusedReason::Unknown, message);
+                    return;
+                }
+                let (peer, local) = (l.conn.peer_id(), l.conn.local_peer());
+                match self.config.gate().decide(peer, local, &hello) {
+                    (_, Decision::Deny(why)) => {
+                        self.refuse(link, 0, RefusedReason::Denied, why);
+                    }
+                    (member, Decision::Allow) => {
+                        l.stage = Stage::Admitted(member);
+                        // A client's calls wait for the worker to run.
+                        if hello.service.is_some() {
+                            self.read(link);
+                        }
+                    }
+                }
+            }
+            (Stage::Admitted(true), Frame::Join(join)) => {
+                l.stage = Stage::Asked(join.id);
+                self.post(link, &Frame::Hello(self.config.hello.clone()));
+                self.step(join::Input::Asked(link));
+                // Nothing follows but the end of the link.
+                self.read(link);
+            }
+            (Stage::Admitted(false), Frame::Join(join)) => {
+                let message = format!(
+                    "this group runs {} with package {}",
+                    self.config.gate().service,
+                    self.config.gate().digest
+                );
+                self.refuse(link, join.id, RefusedReason::Denied, message);
+            }
+            (Stage::Asked(_), _) => {}
+            _ => l.stage = Stage::Held,
+        }
+    }
+}
+
+/// The next connection of any of `listeners` that is `open`.
+async fn accept(
+    listeners: &[Box<dyn Listener>],
+    open: &[bool],
+) -> (usize, Result<Box<dyn Connection>, LinkError>) {
+    let mut accepts: Vec<_> = listeners
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| open[i])
+        .map(|(i, l)| (i, l.accept()))
+        .collect();
+    std::future::poll_fn(|cx| {
+        for (i, accept) in &mut accepts {
+            if let std::task::Poll::Ready(conn) = accept.as_mut().poll(cx) {
+                return std::task::Poll::Ready((*i, conn));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Asks the worker at `addr` to admit this one, and gives each of its
+/// answers to `answered`, up to the last. The first must come within
+/// [`ASK_TICKS`]; a worker that is joining itself gives the next when it
+/// has one, however long that takes.
+async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) {
+    let driver = &config.driver;
+    let open = async {
+        let parsed: LinkAddr = addr.parse().map_err(|e| format!("{e}"))?;
+        let conn = driver.dial(&parsed).await.map_err(|e| match e {
+            DialError::Link(e) => e.to_string(),
+            DialError::Timeout => "the link did not open".into(),
+        })?;
+        if conn.peer_id() == config.peer {
+            let own = Answer::Refused(wire::Refused {
+                id: 1,
+                reason: RefusedReason::Unknown,
+                message: "this is its own address".into(),
+                incarnation: None,
+            });
+            return Ok((conn, None, own));
+        }
+        for frame in [
+            Frame::Hello(config.hello.clone()),
+            Frame::Join(wire::Join { id: 1 }),
+        ] {
+            let bytes = wire::encode(&frame).map_err(|f| f.message)?;
+            conn.send(bytes).await.map_err(|e| e.to_string())?;
+        }
+        let mut from = None;
+        let first = next_answer(config, &*conn, &mut from).await?;
+        Ok::<_, String>((conn, from, first))
+    };
+    let deadline = driver.after(ASK_TICKS);
+    let (conn, mut from, mut answer) = match driver.within(deadline, open).await {
+        Ok(Ok(first)) => first,
+        Ok(Err(why)) => return answered(Answer::None(why)),
+        Err(_) => return answered(Answer::None("no answer".into())),
+    };
+    while matches!(answer, Answer::Joining(..)) {
+        answered(answer);
+        answer = next_answer(config, &*conn, &mut from)
+            .await
+            .unwrap_or_else(Answer::None);
+    }
+    answered(answer);
+    conn.close().await;
+}
+
+/// The next answer on a link this worker asked on. `from` is the start at
+/// its other end, once its hello was admitted: a report counts only from a
+/// worker of this group that this worker admits. A later hello says that
+/// the worker goes on as another start.
+async fn next_answer(
+    config: &Config,
+    conn: &dyn Connection,
+    from: &mut Option<Start>,
+) -> Result<Answer, String> {
+    loop {
+        let Some(bytes) = conn.recv().await.map_err(|e| e.to_string())? else {
+            return Err("the worker closed the link".into());
+        };
+        match wire::decode(&bytes).map_err(|f| f.message)? {
+            Frame::Hello(hello) if other_version(&hello).is_none() => {
+                let decided = config
+                    .gate()
+                    .decide(conn.peer_id(), conn.local_peer(), &hello);
+                if let ((true, Decision::Allow), Some(incarnation)) = (decided, hello.incarnation) {
+                    *from = Some(Start {
+                        worker: worker_id(&conn.peer_id()),
+                        incarnation,
+                    });
+                }
+            }
+            Frame::Joining(joining) => {
+                let Some(from) = *from else {
+                    return Err("this worker does not admit the one that answered".into());
+                };
+                let bounded = |r: &Report| {
+                    r.on.as_ref()
+                        .is_none_or(|on| on.len() <= wire::MAX_JOIN_ADDRESSES)
+                };
+                if joining.reports.len() > wire::MAX_REPORTS || !joining.reports.iter().all(bounded)
+                {
+                    return Err("its reports break the protocol".into());
+                }
+                return Ok(Answer::Joining(from, joining.reports));
+            }
+            Frame::Admitted(admitted) => return Ok(Answer::Admitted(admitted)),
+            Frame::Refused(refused) => return Ok(Answer::Refused(refused)),
+            _ => {}
+        }
+    }
+}
+
+/// A link the door took in: the frames it carried come again first.
+struct Replayed {
+    conn: Arc<dyn Connection>,
+    seen: Mutex<VecDeque<Bytes>>,
+    /// The door's writer, until it has sent what the door gave it.
+    unsent: tokio::sync::Mutex<Option<Running<()>>>,
+}
+
+#[async_trait]
+impl Connection for Replayed {
+    fn peer_id(&self) -> PeerId {
+        self.conn.peer_id()
+    }
+
+    async fn send(&self, frame: Bytes) -> Result<(), LinkError> {
+        let mut unsent = self.unsent.lock().await;
+        if let Some(writer) = unsent.as_mut() {
+            writer.ended().await;
+            *unsent = None;
+        }
+        drop(unsent);
+        self.conn.send(frame).await
+    }
+
+    async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
+        let seen = self.seen.lock().expect("seen lock").pop_front();
+        match seen {
+            Some(frame) => Ok(Some(frame)),
+            None => self.conn.recv().await,
+        }
+    }
+
+    async fn close(&self) {
+        self.conn.close().await;
+    }
+
+    fn local_peer(&self) -> Option<LocalPeer> {
+        self.conn.local_peer()
+    }
+}

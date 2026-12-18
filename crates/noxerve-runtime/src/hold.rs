@@ -962,6 +962,7 @@ pub(crate) fn store_voter(
         moving: None,
         lost: false,
         recovered: Vec::new(),
+        named: Vec::new(),
     };
     let file = voter_file(data_dir, name).unwrap();
     voted_marker(&file).write(&[]).unwrap();
@@ -1512,7 +1513,8 @@ impl HoldRt {
     pub(crate) async fn learned(&self, mesh: &Mesh) -> bool {
         // A voter that lost its state keeps knowing it once the worker's
         // data directory no longer says so, which is after this.
-        if !self.desk.keep_lost(&mesh.driver).await {
+        let named = mesh.pins(|p| p.hold_named(&self.name, |w| self.in_scope(mesh, w)));
+        if !self.desk.keep_lost(&mesh.driver, named).await {
             return false;
         }
         let Some(set) = self.listed(mesh) else {
@@ -1657,7 +1659,13 @@ impl HoldRt {
                 if asked.is_some() {
                     return;
                 }
-                r.tick()
+                // A worker heard since may have named another set.
+                let mut ask: Vec<WorkerId> = Vec::new();
+                for (set, from) in self.desk.named() {
+                    ask.extend(r.name(&set, &from));
+                }
+                ask.extend(r.tick());
+                ask
             }
             None => {
                 let Some(set) = self.desk.pinned().or(asked) else {
@@ -1666,7 +1674,12 @@ impl HoldRt {
                 let Ok(config) = self.options.config(set.clone(), self.instance(mesh)) else {
                     return;
                 };
-                let (r, ask) = VoterRecovery::start(self.me, set, config.faults(), RECOVERY_RESEND);
+                let (mut r, _) =
+                    VoterRecovery::start(self.me, set, config.faults(), RECOVERY_RESEND);
+                for (set, from) in self.desk.named() {
+                    r.name(&set, &from);
+                }
+                let ask = r.unanswered();
                 st.recovery = Some(r);
                 ask
             }
@@ -2117,6 +2130,9 @@ impl HoldRt {
                             st.voters.clone().filter(|_| !st.chosen)
                         })
                         .unwrap_or_default();
+                    let moves = rt.desk.moves();
+                    let last = moves.last().filter(|m| m.to == voters);
+                    let grew_from = last.map(|m| m.from.clone()).unwrap_or_default();
                     let whom = mesh.state.listing(&mesh, from);
                     rt.send(
                         &mesh,
@@ -2124,6 +2140,7 @@ impl HoldRt {
                         HoldMessage::PinAnswer {
                             id,
                             voters,
+                            grew_from,
                             pinned: is_pinned,
                             universe: whom.universe,
                             view: whom.view,
@@ -2138,6 +2155,7 @@ impl HoldRt {
             HoldMessage::PinAnswer {
                 id,
                 voters,
+                grew_from,
                 pinned,
                 universe,
                 view,
@@ -2146,8 +2164,9 @@ impl HoldRt {
                 losses,
             } => {
                 let voters = crate::machines::pins::PinnedSet {
+                    set: voters,
+                    from: grew_from,
                     pinned,
-                    ..crate::machines::pins::PinnedSet::first(voters)
                 };
                 let whom = crate::replicas::Listing {
                     universe,
@@ -2800,6 +2819,7 @@ pub(crate) fn recovery_answer_to_wire(
 ) -> HoldRecoveryAnswer {
     HoldRecoveryAnswer {
         asked,
+        lost: !a.resolved,
         highest: token_to_wire(a.durable.highest),
         holder: a.durable.holder.map(holder_to_wire),
         released: a.durable.released,
@@ -2813,6 +2833,7 @@ pub(crate) fn recovery_answer_to_wire(
 /// A recovery answer from the wire; `None` if a seal is malformed.
 pub(crate) fn recovery_answer_from_wire(a: HoldRecoveryAnswer) -> Option<RecoveryAnswer> {
     Some(RecoveryAnswer {
+        resolved: !a.lost,
         durable: VoterDurable {
             highest: token_from_wire(a.highest),
             holder: a.holder.map(holder_from_wire),

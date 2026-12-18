@@ -78,6 +78,25 @@ jobs:
             echo "::error::name the mechanism instead: placement, reconciliation, recovery, eviction"
             exit 1
           fi
+      # docs/style.md, "Code". The files still over the limit are listed in
+      # .github/long-files.txt; the list only gets shorter.
+      - name: Code files of at most 1,000 lines
+        run: |
+          export LC_ALL=C
+          git ls-files -z '*.rs' '*.py' \
+            | xargs -0 awk 'FNR == 1001 { print FILENAME }' | sort > "$RUNNER_TEMP/long"
+          sed '/^#/d; /^$/d' .github/long-files.txt | sort > "$RUNNER_TEMP/listed"
+          new=$(comm -23 "$RUNNER_TEMP/long" "$RUNNER_TEMP/listed")
+          stale=$(comm -13 "$RUNNER_TEMP/long" "$RUNNER_TEMP/listed")
+          if [ -n "$new" ]; then
+            echo "$new"
+            echo "::error::over 1,000 lines: split these files by responsibility (docs/style.md, Code)"
+          fi
+          if [ -n "$stale" ]; then
+            echo "$stale"
+            echo "::error::within the limit or gone: remove these lines from .github/long-files.txt"
+          fi
+          [ -z "$new$stale" ]
 
   check:
     name: Clippy, tests and end-to-end tests (${{ matrix.os }})

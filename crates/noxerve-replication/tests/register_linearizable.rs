@@ -641,7 +641,7 @@ enum GrowEvent {
     KeysAnswer {
         to: u64,
         from: u64,
-        pin: Pin,
+        pin: Listed,
     },
     /// Server `id` joins the group.
     Join(u64),
@@ -665,6 +665,49 @@ enum GrowEvent {
 /// A pinned set, and the set it grew from.
 type Pin = (Vec<u64>, Vec<u64>);
 
+/// What the workers answered to a listing.
+type Named = Vec<(u64, Listed)>;
+
+/// What a worker answers to a listing.
+#[derive(Clone, Debug)]
+struct Listed {
+    /// The key's set it knows.
+    pin: Pin,
+    /// It lost its state and has not found out what it held.
+    lost: bool,
+}
+
+/// The set that worker `me` takes for the key's, of those named as it
+/// caught up, and the other first sets named: the rule of the runtime
+/// library. `lost` says that it lost its state.
+fn known_set(me: u64, lost: bool, named: &[(u64, Listed)]) -> (Pin, Vec<Vec<u64>>) {
+    let pins = || (named.iter()).filter(|(_, l)| !l.pin.0.is_empty());
+    let grown = pins().filter(|(_, l)| !l.pin.1.is_empty());
+    if let Some((_, l)) = grown.max_by_key(|(_, l)| l.pin.0.len()) {
+        return (l.pin.clone(), Vec::new());
+    }
+    let first: BTreeSet<Vec<u64>> = pins().map(|(_, l)| l.pin.0.clone()).collect();
+    let votes = |set: &Vec<u64>| {
+        let on = |(w, l): &&(u64, Listed)| set.contains(w) && !l.lost && l.pin.0 == *set;
+        named.iter().filter(on).count()
+    };
+    let open = |set: &Vec<u64>| {
+        let gone = named.iter().filter(|(w, l)| set.contains(w) && l.lost);
+        gone.count() + usize::from(lost && set.contains(&me))
+    };
+    let widest = |keep: &dyn Fn(&Vec<u64>) -> bool| {
+        let sets = first.iter().filter(|set| keep(set));
+        sets.max_by_key(|set| set.len()).cloned()
+    };
+    let possible = |set: &Vec<u64>| votes(set) + open(set) > set.len() / 2;
+    let set = widest(&|set| votes(set) > set.len() / 2)
+        .or_else(|| widest(&|set| possible(set) && !set.contains(&me)))
+        .or_else(|| widest(&possible))
+        .unwrap_or_default();
+    let rivals = first.into_iter().filter(|other| *other != set).collect();
+    ((set, Vec::new()), rivals)
+}
+
 struct Server {
     up: bool,
     incarnation: u64,
@@ -674,9 +717,9 @@ struct Server {
     recovery: Option<Recovery<u64>>,
     /// The workers it knows: register sets are placed among them.
     universe: BTreeSet<u64>,
-    /// While catching up: the members still to answer, and the largest pin
-    /// they listed.
-    catching_up: Option<(BTreeSet<u64>, Pin)>,
+    /// While catching up: the members still to answer, and what the others
+    /// answered.
+    catching_up: Option<(BTreeSet<u64>, Named)>,
     /// When the store it is busy with ends: it decides one request at a
     /// time, and answers once the change is stored.
     busy: u64,
@@ -1086,7 +1129,7 @@ impl GrowSim {
             return;
         }
         let out = if let Some(to) = to {
-            let (g, out) = Operation::grow(me, config, 1, n, to.clone());
+            let (g, out) = Operation::grow(me, config, 0, n, to.clone());
             d.to = to;
             d.grow = Some(g);
             d.growing = (self.now, None, 0);
@@ -1097,12 +1140,12 @@ impl GrowSim {
             }
             out
         } else if let Some(op) = &mut d.op {
-            op.retarget(config, 1)
+            op.retarget(config, 0)
         } else {
             let (op, out) = match d.plan {
-                Plan::Read => Operation::read(me, config, 1, n),
-                Plan::Write(v) => Operation::write(me, config, 1, n, v),
-                Plan::Cas(expected, v) => Operation::compare_and_set(me, config, 1, n, expected, v),
+                Plan::Read => Operation::read(me, config, 0, n),
+                Plan::Write(v) => Operation::write(me, config, 0, n, v),
+                Plan::Cas(expected, v) => Operation::compare_and_set(me, config, 0, n, expected, v),
             };
             d.op = Some(op);
             out
@@ -1407,6 +1450,8 @@ impl GrowSim {
                     // Answering a joiner, the member learns it.
                     s.universe.insert(from);
                     let pin = (s.replica.set().to_vec(), s.replica.durable().from.clone());
+                    let lost = s.lost || s.replica.is_recovering();
+                    let pin = Listed { pin, lost };
                     // One that catches up holds no pin yet, and has answered
                     // nothing. One that lost its state names none either:
                     // two such do not wait for each other.
@@ -1419,24 +1464,24 @@ impl GrowSim {
             }
             GrowEvent::KeysAnswer { to, from, pin } => {
                 let s = &mut self.servers[to as usize - 1];
-                if let Some((pending, widest)) = &mut s.catching_up
+                if let Some((pending, named)) = &mut s.catching_up
                     && pending.remove(&from)
                 {
-                    if pin.0.len() > widest.0.len() {
-                        *widest = pin;
-                    }
+                    named.push((from, pin));
                     if pending.is_empty() {
-                        let (_, widest) = s.catching_up.take().expect("catching up");
+                        let (_, named) = s.catching_up.take().expect("catching up");
+                        let (pin, rivals) = known_set(to, s.lost, &named);
                         // The key's pin, learned before the joiner answers
                         // anything. A growth that added the joiner meanwhile
                         // owes it an install; another set it only names.
-                        let (set, from) = widest;
+                        let (set, from) = pin;
                         // A key that nobody names was pinned nowhere: the
                         // replica starts empty.
                         let lost = std::mem::take(&mut s.lost) && !set.is_empty();
                         self.awaited += usize::from(set.contains(&to) && !lost);
                         s.replica = RegisterReplica::learned(to, &set, &from, lost, s.incarnation);
                         if lost {
+                            rivals.iter().for_each(|set| s.replica.name(set));
                             let (r, out) = Recovery::start(to, &s.replica, s.incarnation);
                             let set = r.set().to_vec();
                             s.recovery = Some(r);

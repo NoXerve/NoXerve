@@ -62,6 +62,11 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
 - Public docs state the final design only: what NoXerve is and why it works, never how it was reached (no history, earlier versions, prior-art surveys or sources of inspiration). Published papers may be cited as references. That material lives in the organization's private project.
 - Relative links only between documents of the same repository; absolute GitHub links across repositories.
 
+## Code
+
+- **One concept per file.** A file of code (`.rs`, `.py`) starts with a header that says in a sentence or two what it holds, and its name says the same. A module that holds several concepts is split into submodules by responsibility, and re-exports their public items, so paths do not change.
+- **At most 1,000 lines per file**, and 300 to 700 is the size to aim for. Tests live in a file of their own once the file would pass the limit: `mod tests;`, with `tests.rs` in the module's folder, under the same limit. **Enforced by:** the CI step "Code files of at most 1,000 lines". The files still over the limit are listed in [`long-files.txt`](../.github/long-files.txt); the step also fails when a listed file is within the limit or gone, so the list only gets shorter.
+
 ## Diagrams
 
 - **Structure** (nodes, worker processes, layers): SVG files in `imgs/`, in the layered style of [the README diagram](../imgs/how-it-fits.svg). A node is a frame; a worker process is one block, edge to edge, with the worker on top and the runtime library as its base layer; the operating system is a bar underneath; links are a dashed layer at the bottom.

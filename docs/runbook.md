@@ -11,6 +11,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 | Observation | Where | What it means |
 |---|---|---|
 | `Joined`, `Updated`, `Left { how }`, `ViewChanged`, `ViewComplete`, `Fault` | `Worker::events()` or `on_event` | A worker entered the view, announced new addresses or detail, left (`Gone::Left`) or was declared failed (`Gone::Failed`); the view changed; the first view is complete; a hosted component trapped in a call and keeps serving |
+| `Superseded { incarnation }` | `Worker::events()` or `on_event` | Another start of this worker id has a later incarnation ([protocol.md, section 2.5](protocol.md#25-incarnation)), and this start has stopped. Make sure that one process runs each peer key. If no other does, the worker lost its data directory and first met workers that had not heard of its earlier starts: start it again |
 | `view_complete()` | `Worker` | Waits until the join answered, every worker it listed is seen or known gone, and the view stayed the same for one full round. Decide from the view only after it |
 | `view()`, `peers()`, `peer(worker)` | `Worker` | This worker's view, with its epoch, and what it knows of each worker: addresses, detail, node and announced health |
 | `is_degraded()` | `Worker` | This worker is the one cut off (below) |
@@ -30,9 +31,9 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 ## Joining
 
-**What happens.** The newcomer listens, then tries its join addresses in random order. A worker that answers runs its program's admission decision and admits the newcomer with its worker id, its view and the group's seed, or refuses it with a reason. An admitted newcomer joins gossip membership, and every worker recomputes placement locally: only the keys that the newcomer now ranks first for move to it. It receives a full copy of every `map` by anti-entropy, and is pinned to the `blob`s whose replica sets now include it. `register` keys and holds keep the sets they were pinned to (see [Growing the group](#growing-the-group)).
+**What happens.** The newcomer listens, then asks its join addresses, several at once and in random order. A worker that answers runs its program's admission decision and admits the newcomer with its worker id, its view and the group's seed, or refuses it with a reason. An admitted newcomer joins gossip membership, and every worker recomputes placement locally: only the keys that the newcomer now ranks first for move to it. It receives a full copy of every `map` by anti-entropy, and is pinned to the `blob`s whose replica sets now include it. `register` keys and holds keep the sets they were pinned to (see [Growing the group](#growing-the-group)).
 
-**Starting a group.** The first worker starts with no join addresses. Workers started at the same time are given each other's addresses: one still joining holds a `join` and answers once its own join has completed, so they find each other in any order.
+**Starting a group.** The first worker starts with no join addresses. Workers that start at the same time, on each start of a whole installation for instance, are all given each other's addresses, and one of them is set to `Founding::Found`: it starts the group when no member of one answers, and the others, set to `Founding::Wait`, join it, whoever comes first. Set only one worker so, and give it every address: two of them start two groups when the addresses of neither lead to the other, and one whose addresses lead to no running member starts a second group next to the first ([security.md](security.md#known-limits)). Every worker set to wait needs an address that leads to the founder. More than 256 workers that start at once and all wait for each other found nothing: start some of them first. Starting together gives one group, and no more: which workers first hold a key or vote on a hold is chosen from the workers that its first user sees ([protocol.md, section 13](protocol.md#13-open-questions), item 26). So wait until every worker sees all the others before any of them uses a key for the first time or asks for a hold.
 
 **What a failure looks like.**
 
@@ -40,7 +41,9 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 |---|---|---|
 | `JoinError::Refused` with reason `denied` | The admission decision refused the newcomer, or it runs another service or package. The newcomer tries no other address | Check its credential, its detail, its service id and its package digest against the group's |
 | `JoinError::Refused` with `not-announced` or `unknown`, last of all | Every address refused for a reason of its own: a worker that has left, or another reason | Give addresses of workers that are in the group |
-| `JoinError::Unreachable`, listing each address and its error | No address answered | Check the addresses, the advertised address of the workers dialed, and the links between them |
+| `JoinError::Unreachable`, listing each address and its error | No address answered, or those that did are joining themselves and none of them starts a group | Set one worker of the group to `Founding::Found`; check the addresses, the advertised address of the workers dialed, and the links between them |
+| `start` does not return | A worker set to `Founding::Wait`, or one that waits for a worker that a member may still admit, has not been admitted yet | Check that its addresses lead to a running member, or to the worker that starts the group |
+| `Event::Superseded { incarnation }` | A later start of this worker runs or ran elsewhere: two processes with one peer key, or one whose directory was copied. This one has stopped | Find the other process. Keep one of the two; if it is this one, start it again: it goes on without the state it had, and recovers it from the others |
 | no `ViewComplete` for long after joining | A worker listed in the join answer is neither seen nor known gone yet | Wait: gossip, or a full-list exchange, completes it |
 
 ## A worker lost
@@ -55,7 +58,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 
 **Slow is not lost.** A worker that is paused, overloaded or slowed, up to eight times slower than the others in simulation, is not declared dead: its probes end inconclusive, so it accuses nobody, and it refutes a suspicion of itself with a higher incarnation. A worker that is wrongly declared dead refutes the verdict when it next hears it, and comes back into every view.
 
-**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
+**What to do.** Restart the worker with the same peer key file and the same data directory, on the same node or another. Use the directory as the last start left it, not an older copy such as a restored backup: what the worker promised since is not in it. If the group knows a later start than the directory does, the worker moves the old state to `passed/` there and starts as a worker that lost its state, which recovers from the others; delete `passed/` once you have no use for it. If only workers that are down know the later start, nobody can tell that the copy is old. It joins under a higher incarnation, the worker it joins through closes the links of its earlier start at once, and it takes back its worker id, its place in placement, its place in every pinned set, its votes and its replicas.
 
 ```mermaid
 flowchart TD

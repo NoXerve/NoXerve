@@ -668,6 +668,7 @@ impl MoveModel {
         let known = w.recorded[v].entry(from).or_default();
         *known = (*known).max(life);
         let answer = RecoveryAnswer {
+            resolved: true,
             durable,
             moving,
             set,

@@ -41,6 +41,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::driver::{BoxFuture, Driver, Executor, Link, Platform, Task};
 use crate::serve::ServeError;
+use crate::starts::Starts;
 use crate::storage::Storage;
 use crate::wire;
 
@@ -138,6 +139,8 @@ struct State {
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
     files: BTreeMap<u64, BTreeMap<PathBuf, Vec<u8>>>,
+    /// The workers that run on each machine, which is one process.
+    starts: BTreeMap<u64, Arc<Starts>>,
     /// The homes whose worker was shut down.
     silent: BTreeSet<u64>,
     /// What those did since.
@@ -207,6 +210,7 @@ impl World {
                 looks: None,
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
+                starts: BTreeMap::new(),
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
                 rootless: Vec::new(),
@@ -241,7 +245,7 @@ impl World {
     }
 
     /// What workers that were shut down did since: links they opened or
-    /// took, and frames they sent.
+    /// took, frames they sent, and files they changed.
     pub(crate) fn noise(&self) -> Vec<String> {
         self.lock().noise.clone()
     }
@@ -410,6 +414,16 @@ impl World {
         s.listeners.retain(|_, l| l.home != home.id);
         drop(s);
         self.break_pipes(|p| p.homes.0 == home.id || p.homes.1 == home.id);
+    }
+
+    /// The files that `machine` holds.
+    pub(crate) fn files(&self, machine: u64) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.lock().files.get(&machine).cloned().unwrap_or_default()
+    }
+
+    /// Gives `machine` other files, such as none, or a copy it had.
+    pub(crate) fn set_files(&self, machine: u64, files: BTreeMap<PathBuf, Vec<u8>>) {
+        self.lock().files.insert(machine, files);
     }
 
     /// Cuts machines `a` and `b` off from each other, until
@@ -598,6 +612,11 @@ impl Platform for Home {
         Arc::new(self.clone())
     }
 
+    fn starts(&self) -> Arc<Starts> {
+        let mut s = self.world.lock();
+        s.starts.entry(self.machine).or_default().clone()
+    }
+
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()> {
         let mut s = self.world.lock();
         for chunk in bytes.chunks_mut(8) {
@@ -618,6 +637,7 @@ impl Storage for Home {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut s = self.world.lock();
+        s.heard(self.id, &format!("wrote {}", path.display()));
         let files = s.files.entry(self.machine).or_default();
         files.insert(path.to_path_buf(), bytes.to_vec());
         Ok(())
@@ -625,15 +645,32 @@ impl Storage for Home {
 
     fn remove(&self, path: &Path) -> std::io::Result<()> {
         let mut s = self.world.lock();
+        s.heard(self.id, &format!("removed {}", path.display()));
         s.files.entry(self.machine).or_default().remove(path);
         Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         let mut s = self.world.lock();
+        s.heard(self.id, &format!("renamed {}", from.display()));
         let files = s.files.entry(self.machine).or_default();
-        let bytes = files.remove(from).ok_or(std::io::ErrorKind::NotFound)?;
-        files.insert(to.to_path_buf(), bytes);
+        // A directory is the files below it.
+        let below = |f: &PathBuf| f.starts_with(from);
+        let moved: Vec<PathBuf> = files.keys().filter(|f| below(f)).cloned().collect();
+        if moved.is_empty() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        for file in moved {
+            let Some(bytes) = files.remove(&file) else {
+                continue;
+            };
+            let below = file.strip_prefix(from).expect("a file below");
+            let to = match below.as_os_str().is_empty() {
+                true => to.to_path_buf(),
+                false => to.join(below),
+            };
+            files.insert(to, bytes);
+        }
         Ok(())
     }
 
@@ -828,6 +865,14 @@ impl End {
     }
 }
 
+/// How the frame in `bytes` begins, for a message.
+fn head_of(bytes: &[u8]) -> String {
+    match wire::decode(bytes) {
+        Ok(frame) => format!("{frame:?}").chars().take(160).collect(),
+        Err(_) => "bytes that are no frame".into(),
+    }
+}
+
 /// What a run remembers of a frame: the hash of its bytes; of a relayed
 /// session's bytes, which its fresh keys make different in every run, how
 /// many there are.
@@ -875,6 +920,7 @@ impl Connection for End {
                 let what = format!("{now:?}: machine {from} calls {} on {to}", call.function);
                 s.rootless.push(what);
             }
+            let what = head_of(&frame);
             let pipe = &s.pipes[&self.out];
             if pipe.ended || pipe.broken {
                 return Err(LinkError::Closed);
@@ -890,7 +936,7 @@ impl Connection for End {
             pipe.last = pipe.last.max(now + takes);
             pipe.frames.push_back((pipe.last, frame));
             let (home, moved) = (pipe.homes.0, pipe.moved.clone());
-            s.heard(home, "sent a frame");
+            s.heard(home, &format!("sent {what}"));
             moved
         };
         moved.notify_waiters();

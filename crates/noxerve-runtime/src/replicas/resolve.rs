@@ -161,6 +161,8 @@ impl Replicas {
             return None;
         }
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        // A worker heard since may have named another first set: each round
+        // takes that in.
         let started = register::Recovery::start(self.me, &replica, op_no);
         self.read(mesh, k, op_no, started, None).await
     }
@@ -191,6 +193,14 @@ impl Replicas {
             }
             this.restoring.lock().expect("restoring lock").remove(&k);
         });
+    }
+
+    /// The other first sets that workers named for key `k`, whose replica
+    /// recovers.
+    fn rivals(&self, k: &RegisterKey) -> Vec<Vec<WorkerId>> {
+        let registers = self.registers.lock().expect("registers lock");
+        let key = registers.get(k);
+        key.map_or_else(Vec::new, |r| r.register.rivals().to_vec())
     }
 
     /// Runs a recovery that started as operation `op_no` until it ends, or
@@ -243,6 +253,9 @@ impl Replicas {
                         break None;
                     }
                     again = again.map(|n| n - 1);
+                    for set in self.rivals(k) {
+                        recovery.name(&set);
+                    }
                     send(recovery.set(), recovery.resend());
                 }
             }

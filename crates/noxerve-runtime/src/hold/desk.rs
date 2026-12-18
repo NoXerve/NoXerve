@@ -8,7 +8,7 @@
 //! write completed. A write that fails leaves the voter as it was, and no
 //! answer leaves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
@@ -60,6 +60,10 @@ impl VoterStore for FileStore {
     }
 }
 
+/// A set named for the hold, and the one it grew from: empty for a first
+/// set.
+pub(crate) type NamedSet = (Vec<WorkerId>, Vec<WorkerId>);
+
 /// The voter's durable state as stored, with the voter set it is pinned to
 /// and what it keeps of moves of that set.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +88,10 @@ pub(crate) struct Stored {
     /// incarnation it recovered in. Its replies name them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) recovered: Vec<(WorkerId, Incarnation)>,
+    /// While it recovers: the voter sets that workers named for the hold,
+    /// each with the set it grew from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) named: Vec<(Vec<WorkerId>, Vec<WorkerId>)>,
 }
 
 impl Stored {
@@ -105,11 +113,15 @@ impl Stored {
                 .then(|| crate::hold::move_state_to_wire(moving)),
             lost: false,
             recovered: Vec::new(),
+            named: Vec::new(),
         }
     }
 
-    fn lost(mut self, lost: bool) -> Self {
+    fn lost(mut self, lost: bool, named: &BTreeSet<NamedSet>) -> Self {
         self.lost = lost;
+        if lost {
+            self.named = named.iter().cloned().collect();
+        }
         self
     }
 
@@ -126,6 +138,7 @@ impl Stored {
             moving: self.moving()?,
             lost: self.lost,
             recorded: self.recovered.iter().copied().collect(),
+            named: self.named.iter().cloned().collect(),
         })
     }
 
@@ -169,6 +182,8 @@ pub(crate) struct Loaded {
     pub(crate) lost: bool,
     /// The recoveries it recorded.
     pub(crate) recorded: BTreeMap<WorkerId, Incarnation>,
+    /// While it recovers: the sets named for the hold.
+    pub(crate) named: BTreeSet<NamedSet>,
 }
 
 /// What the desk decided.
@@ -205,6 +220,8 @@ struct DeskState {
     /// The recoveries it recorded, by voter: the newest incarnation each
     /// recovered in.
     recorded: BTreeMap<WorkerId, Incarnation>,
+    /// While it recovers: the sets named for the hold.
+    named: BTreeSet<NamedSet>,
 }
 
 /// One worker's voter of one hold.
@@ -233,6 +250,7 @@ impl Desk {
             moving,
             lost,
             recorded,
+            named,
         } = stored.unwrap_or_default();
         Self {
             me,
@@ -243,6 +261,7 @@ impl Desk {
                 loaded: loaded && !lost,
                 lost,
                 recorded,
+                named,
             }),
             turn: tokio::sync::Mutex::new(()),
         }
@@ -301,15 +320,15 @@ impl Desk {
     ) -> Vec<u8> {
         wire::to_cbor(
             &Stored::new(self.me, durable, pinned, moving)
-                .lost(st.lost)
+                .lost(st.lost, &st.named)
                 .recovered(recorded),
         )
     }
 
     /// Answers a recovery read of voter `from`, which recovers in its
     /// incarnation `incarnation`: records the recovery, stored, and only
-    /// then answers with its state. `None` while this voter has no state to
-    /// give: it has no storage, or recovers itself.
+    /// then answers with its state. One that recovers itself says so, and
+    /// nothing else. `None` without storage.
     pub(crate) async fn answer_recovery(
         &self,
         driver: &Driver,
@@ -323,7 +342,13 @@ impl Desk {
         let bytes = {
             let st = self.lock();
             if st.lost {
-                return Ok(None);
+                return Ok(Some(RecoveryAnswer {
+                    resolved: false,
+                    durable: VoterDurable::default(),
+                    moving: MoveDurable::default(),
+                    set: Vec::new(),
+                    recorded: Vec::new(),
+                }));
             }
             let known = st.recorded.get(&from).copied().unwrap_or_default();
             (incarnation > known).then(|| {
@@ -346,6 +371,7 @@ impl Desk {
         }
         let st = self.lock();
         Ok(Some(RecoveryAnswer {
+            resolved: true,
             durable: st.voter.durable(),
             moving: st.voter.moving().clone(),
             set: st.pinned.clone().unwrap_or_default(),
@@ -401,22 +427,25 @@ impl Desk {
         st.pinned = Some(recovered.set);
         st.recorded = recorded;
         st.lost = false;
+        st.named.clear();
         true
     }
 
     /// Stores that the voter lost its state, if it did, so that a later
     /// start, whose data directory no longer says the worker lost it,
-    /// keeps answering `recovering`. Returns whether that is stored.
-    pub(crate) async fn keep_lost(&self, driver: &Driver) -> bool {
+    /// keeps answering `recovering`, and the sets `named` for the hold,
+    /// which its recovery reads. Returns whether that is stored.
+    pub(crate) async fn keep_lost(&self, driver: &Driver, named: BTreeSet<NamedSet>) -> bool {
         let Some(store) = &self.store else {
             return true;
         };
         let _turn = self.turn.lock().await;
         let bytes = {
-            let st = self.lock();
+            let mut st = self.lock();
             if !st.lost {
                 return true;
             }
+            st.named.extend(named);
             self.bytes(
                 &st,
                 st.voter.durable(),
@@ -430,6 +459,11 @@ impl Desk {
             .await
             .flatten()
             .is_ok()
+    }
+
+    /// The sets named for the hold, while its voter recovers.
+    pub(crate) fn named(&self) -> BTreeSet<NamedSet> {
+        self.lock().named.clone()
     }
 
     /// The voter set the voter is pinned to.
@@ -863,7 +897,11 @@ mod tests {
         let desk = Desk::new(7, Some(kept.clone()), None);
         desk.lose();
         assert!(desk.is_lost());
-        assert!(desk.keep_lost(&os()).await);
+        // The sets named for the hold are stored too: without them a later
+        // start could not tell the hold's first set from another one.
+        let named = BTreeSet::from([(vec![5, 7], vec![]), (vec![5, 7, 9], vec![])]);
+        assert!(desk.keep_lost(&os(), named.clone()).await);
+        assert_eq!(desk.named(), named);
         assert!(desk.pin(&os(), vec![5, 7, 9]).await);
         for agreed in [None, Some(&[5, 7, 9][..])] {
             let d = desk.vote(&os(), 10, &[5, 7, 9], &grant(1, 1), agreed).await;
