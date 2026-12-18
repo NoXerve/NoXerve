@@ -51,7 +51,13 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "1"
           NOXERVE_MODEL_STATES: "300000000"
-        run: cargo test --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
+        # With the peak memory: a search that outgrows the runner ends it
+        # without a message.
+        run: |
+          cargo test --release --locked -p noxerve-check --test epoch_model --no-run
+          while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
+          trap "kill $!" EXIT
+          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
       - name: Register model, two faults, 60 million states of random walks each
         if: ${{ matrix.check == 'register model' }}
         env:
