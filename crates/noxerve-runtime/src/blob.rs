@@ -295,6 +295,10 @@ impl Blob {
             .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?
             .map_err(storage_failure)?;
         self.rt.step(&self.mesh, Input::Stored(id.0));
+        let holder = &self.rt.holder;
+        let pinned = self
+            .rt
+            .ask(&self.mesh, |b| b.store().holders(id).any(|h| h == holder));
         self.rt
             .pin_mine(&self.mesh, id, Some(manifest), &self.rt.holder)?;
         while self.rt.ask(&self.mesh, Blobs::is_busy) {
@@ -303,7 +307,10 @@ impl Blob {
         }
         if !self.has(id) {
             // A read found a chunk damaged since it was stored, and dropped
-            // it.
+            // it. A failed write leaves no pin behind that was not there.
+            if !pinned {
+                self.rt.unpin_mine(&self.mesh, id, &self.rt.holder)?;
+            }
             return Err(Failure::new(
                 FailureKind::Failed,
                 format!("blob storage: a chunk of blob {id} was damaged as it was written"),

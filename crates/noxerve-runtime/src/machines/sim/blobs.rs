@@ -391,10 +391,7 @@ impl Bus {
                 }
             }
             3..=5 => {
-                self.blobs.told.insert((id, n), Told::Unsure);
-                if self.blobs_stored(id, Input::Unpin(blob(n), holder(id))) {
-                    self.blobs.told.remove(&(id, n));
-                }
+                self.unpin_blob(id, n);
             }
             6..=7 => {
                 let manifest = self.blob_manifest(id, blob(n));
@@ -419,6 +416,20 @@ impl Bus {
         }
     }
 
+    /// Unpins blob `n` for worker `id`'s program, and tells it so.
+    fn unpin_blob(&mut self, id: WorkerId, n: u8) {
+        self.blobs.told.insert((id, n), Told::Unsure);
+        if self.blobs_stored(id, Input::Unpin(blob(n), holder(id))) {
+            self.blobs.told.remove(&(id, n));
+        }
+    }
+
+    /// Whether worker `id` keeps blob `n` for its program.
+    fn pins(&self, id: WorkerId, n: u8) -> bool {
+        let mut holders = self.files(id).store().holders(blob(n));
+        holders.any(|h| h == holder(id))
+    }
+
     /// Stores chunk `k` of a program's write of blob `n`; after the last,
     /// the manifest, and pins the blob.
     fn write_blob(&mut self, at: Start, n: u8, k: usize) {
@@ -429,11 +440,19 @@ impl Bus {
             let hash = manifest.chunks()[k];
             disk.items.insert(hash, chunks.swap_remove(k));
             self.blobs_input(id, Input::Stored(hash));
+            let unused = self.files(id).store().is_unused(&hash);
+            if unused && self.blob_chance(20) {
+                let disk = self.blobs.disks.get_mut(&id).expect("a disk");
+                disk.items.get_mut(&hash).expect("a chunk")[0] ^= 1;
+                self.blobs.saw("a stored item was damaged");
+                self.check(id, &hash);
+            }
             let after = 1 + self.blobs.rng.below(60);
             return self.at(after, BusEvent::Blob(Event::Write(at, n, k + 1)));
         }
         disk.items.insert(manifest.id().0, manifest.encode());
         self.blobs_input(id, Input::Stored(manifest.id().0));
+        let pinned = self.pins(id, n);
         self.pin_blob(id, n, Some(manifest));
         while self.workers[&id].up && self.files(id).is_busy() {
             self.blobs_input(id, Input::Continue);
@@ -443,9 +462,12 @@ impl Bus {
         }
         if !self.files(id).store().is_settled(blob(n)) {
             // A chunk was found damaged since it was stored: the write
-            // failed.
+            // failed, and leaves no pin behind that was not there.
             self.blobs.saw("a chunk was lost before its pin");
             self.blobs.told.insert((id, n), Told::Unsure);
+            if !pinned {
+                self.unpin_blob(id, n);
+            }
         }
         if let Some(writes) = self.blobs.writing.get_mut(&id) {
             *writes = writes.saturating_sub(1);
@@ -633,8 +655,15 @@ fn runs() -> &'static [Bus] {
     RUNS.get_or_init(|| {
         let run = |seed| {
             let mut bus = Bus::new(seed, 5, CALM);
-            bus.run(SETTLED);
             let ids: Vec<WorkerId> = bus.workers.keys().copied().collect();
+            // Once the programs stop, they unpin two blobs everywhere.
+            bus.run(CALM + 3_000);
+            for n in [seed, seed + 3].map(|n| (n % u64::from(BLOBS)) as u8) {
+                for &id in &ids {
+                    bus.unpin_blob(id, n);
+                }
+            }
+            bus.run(SETTLED);
             for id in ids {
                 let stored: Vec<Hash> = bus.blobs.disks[&id].items.keys().copied().collect();
                 for hash in stored {
@@ -654,7 +683,7 @@ fn a_pin_told_stored_keeps_its_blob_whole_on_its_replica_set() {
     for (seed, bus) in runs().iter().enumerate() {
         for (&(id, n), &told) in &bus.blobs.told {
             let machine = bus.files(id);
-            let pinned = machine.store().holders(blob(n)).any(|h| h == holder(id));
+            let pinned = bus.pins(id, n);
             if told == Told::Pinned {
                 pins += 1;
                 assert!(pinned, "seed {seed}: worker {id} lost its pin of {n}");
@@ -681,11 +710,8 @@ fn a_blob_nobody_pins_leaves_no_item_and_no_pin_behind() {
     let mut gone = 0;
     for (seed, bus) in runs().iter().enumerate() {
         for n in 0..BLOBS {
-            let pinned = |id: &WorkerId| {
-                let machine = bus.files(*id);
-                machine.store().holders(blob(n)).any(|h| h == holder(*id))
-            };
-            let pinners: Vec<WorkerId> = bus.workers.keys().copied().filter(pinned).collect();
+            let ids = bus.workers.keys().copied();
+            let pinners: Vec<WorkerId> = ids.filter(|id| bus.pins(*id, n)).collect();
             for (id, disk) in &bus.blobs.disks {
                 if pinners.is_empty() {
                     gone += 1;
@@ -722,7 +748,7 @@ fn a_blob_nobody_pins_leaves_no_item_and_no_pin_behind() {
             }
         }
     }
-    assert!(gone > 20, "{gone} blobs gone");
+    assert!(gone >= 160, "{gone} blobs gone");
 }
 
 #[test]
