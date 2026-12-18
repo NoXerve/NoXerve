@@ -202,15 +202,21 @@ fn frames() -> Vec<(&'static str, Frame)> {
         ),
         (
             "map-hand-over from a worker that leaves",
-            state("visitors", StateMessage::MapHandOver),
+            state("visitors", StateMessage::MapHandOver { id: 3 }),
         ),
         (
             "map-held with the digest of an empty copy",
-            state("visitors", StateMessage::MapHeld(vec![0; 1024])),
+            state(
+                "visitors",
+                StateMessage::MapHeld {
+                    id: 3,
+                    digest: vec![0; 1024],
+                },
+            ),
         ),
         (
             "map-leaving from a worker that leaves too",
-            state("visitors", StateMessage::MapLeaving),
+            state("visitors", StateMessage::MapLeaving { id: 3 }),
         ),
         (
             "register-request store of a compare-and-set, with its replica set and lineage",

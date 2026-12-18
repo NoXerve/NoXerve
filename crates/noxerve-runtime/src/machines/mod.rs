@@ -111,14 +111,17 @@ impl Core {
         let Some(view) = self.view.as_mut() else {
             return;
         };
-        if let view::Input::Join(addrs) = &input
-            && !addrs.is_empty()
-        {
-            self.leave
-                .step(leave::Input::Joining(addrs.len()), &mut Vec::new());
-        }
+        let asks = match &input {
+            view::Input::Join(addrs) => addrs.len(),
+            _ => 0,
+        };
         let mut o = Vec::new();
         view.step(input, &mut o);
+        // A join through no address but the worker's own is done at once.
+        if asks > 0 && !view.membership().is_joined() {
+            self.leave
+                .step(leave::Input::Joining(asks), &mut Vec::new());
+        }
         // The wiring: `calls` forgets the load of workers that left,
         // `blobs` repairs the replica sets, and `leave` learns who is there
         // to take the maps over.

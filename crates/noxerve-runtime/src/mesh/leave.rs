@@ -30,19 +30,21 @@ pub enum Handover {
     Incomplete,
 }
 
-/// One worker asked about one map.
-struct Asked {
-    /// The link it was asked on.
+/// One attempt with a worker: what it is asked, all of it on one link.
+struct Attempt {
+    /// The link.
     link: Arc<Link>,
-    /// What its last answer showed it to lack.
-    lacks: Delta,
+    /// The questions, by number: the map, and what the answer showed the
+    /// worker to lack.
+    questions: BTreeMap<u64, (String, Delta)>,
 }
 
 /// The worker's leave, as far as it has come.
 #[derive(Default)]
 pub(crate) struct Leaving {
     begun: AtomicBool,
-    asked: Mutex<BTreeMap<(WorkerId, String), Asked>>,
+    /// The attempts, by number.
+    asked: Mutex<BTreeMap<u64, Attempt>>,
     /// Told whether a worker holds the maps.
     over: Mutex<Option<oneshot::Sender<bool>>>,
     /// Once the worker says goodbye: the announcements under way. Each
@@ -228,36 +230,43 @@ pub(crate) async fn hand_over(mesh: &Arc<Mesh>) -> Handover {
 pub(crate) fn carry(mesh: &Arc<Mesh>, out: Vec<Output>) {
     for o in out {
         match o {
-            Output::Ask(to, map) => {
+            Output::Ask {
+                to,
+                attempt,
+                questions,
+            } => {
                 let m = mesh.clone();
                 mesh.driver.spawn(async move {
                     let Ok(link) = m.member_link(to).await else {
-                        m.step_leave(Input::Lost(to));
+                        m.step_leave(Input::Lost(attempt));
                         return;
                     };
-                    let asked = Asked {
+                    let with_lacks = (questions.iter())
+                        .map(|(&n, map)| (n, (map.clone(), Delta::default())))
+                        .collect();
+                    let asked = Attempt {
                         link: link.clone(),
-                        lacks: Delta::default(),
+                        questions: with_lacks,
                     };
-                    let key = (to, map.clone());
-                    m.leaving
-                        .asked
-                        .lock()
-                        .expect("leave lock")
-                        .insert(key, asked);
-                    if ask(&link, map).is_err() || link.is_closed() {
+                    (m.leaving.asked.lock().expect("leave lock")).insert(attempt, asked);
+                    let sent = (questions.iter()).try_for_each(|(&n, map)| ask(&link, map, n));
+                    if sent.is_err() || link.is_closed() {
                         lost(&m, link.id);
                     }
                 });
             }
-            Output::Tell(to, map) => {
+            Output::Tell { answered, next } => {
                 let told = {
                     let mut asked = mesh.leaving.asked.lock().expect("leave lock");
-                    let asked = asked.get_mut(&(to, map.clone()));
-                    asked.map(|a| (a.link.clone(), std::mem::take(&mut a.lacks)))
+                    asked.values_mut().find_map(|a| {
+                        let (map, lacks) = a.questions.remove(&answered)?;
+                        (a.questions).insert(next, (map.clone(), Delta::default()));
+                        Some((a.link.clone(), map, lacks))
+                    })
                 };
-                if let Some((link, lacks)) = told
-                    && tell(&link, &map, &lacks).is_err()
+                // Without its link, the attempt is lost already.
+                if let Some((link, map, lacks)) = told
+                    && (tell(&link, &map, &lacks, next).is_err() || link.is_closed())
                 {
                     lost(mesh, link.id);
                 }
@@ -279,12 +288,12 @@ fn post(link: &Link, name: &str, message: StateMessage) -> Result<(), Failure> {
     }))
 }
 
-fn ask(link: &Link, map: String) -> Result<(), Failure> {
-    post(link, &map, StateMessage::MapHandOver)
+fn ask(link: &Link, map: &str, id: u64) -> Result<(), Failure> {
+    post(link, map, StateMessage::MapHandOver { id })
 }
 
-/// Sends the entries of `lacks`, in pieces, and asks again after them.
-fn tell(link: &Link, map: &str, lacks: &Delta) -> Result<(), Failure> {
+/// Sends the entries of `lacks`, in pieces, and after them question `next`.
+fn tell(link: &Link, map: &str, lacks: &Delta, next: u64) -> Result<(), Failure> {
     let mut piece: Vec<MapEntry> = Vec::new();
     let mut size = 0;
     for entry in to_entries(lacks) {
@@ -301,43 +310,53 @@ fn tell(link: &Link, map: &str, lacks: &Delta) -> Result<(), Failure> {
         piece.push(entry);
     }
     post(link, map, StateMessage::MapDelta(piece))?;
-    ask(link, map.to_string())
+    ask(link, map, next)
 }
 
-/// The worker at the other end of `link` stays, and holds a copy of `map`
-/// with this digest.
-pub(crate) fn held(mesh: &Arc<Mesh>, link: &Link, map: String, digest: &Digest) {
-    let from = link.worker;
+/// The worker at the other end of `link` answers question `id`: it stays,
+/// and holds a copy of `map` with this digest.
+pub(crate) fn held(mesh: &Arc<Mesh>, link: &Link, map: &str, id: u64, digest: &Digest) {
     let equal = {
         let mut asked = mesh.leaving.asked.lock().expect("leave lock");
-        let Some(asked) = asked.get_mut(&(from, map.clone())) else {
+        let mut here = asked.values_mut().filter(|a| a.link.id == link.id);
+        let Some((name, lacks)) = here.find_map(|a| a.questions.get_mut(&id)) else {
             return;
         };
-        if asked.link.id != link.id {
+        if name != map {
             return;
         }
-        asked.lacks = mesh.state.lacks(&map, digest);
-        asked.lacks.is_empty()
+        *lacks = mesh.state.lacks(map, digest);
+        lacks.is_empty()
     };
-    mesh.step_leave(Input::Answer { from, map, equal });
+    mesh.step_leave(Input::Answer {
+        from: link.worker,
+        question: id,
+        equal,
+    });
 }
 
-/// The worker at the other end of `link` leaves too.
-pub(crate) fn leaves(mesh: &Arc<Mesh>, link: &Link) {
-    mesh.step_leave(Input::Leaves(link.worker));
+/// The worker at the other end of `link` answers question `id`: it leaves
+/// too.
+pub(crate) fn leaves(mesh: &Arc<Mesh>, link: &Link, id: u64) {
+    mesh.step_leave(Input::Leaves {
+        from: link.worker,
+        question: id,
+    });
 }
 
 /// The link with this id closed, or takes no more frames: what was asked
 /// on it has no answer.
 pub(crate) fn lost(mesh: &Arc<Mesh>, link: u64) {
-    let lost: BTreeSet<WorkerId> = {
+    let lost: Vec<u64> = {
         let mut asked = mesh.leaving.asked.lock().expect("leave lock");
         let lost = asked.iter().filter(|(_, a)| a.link.id == link);
-        let lost = lost.map(|((w, _), _)| *w).collect();
-        asked.retain(|(w, _), _| !BTreeSet::contains(&lost, w));
+        let lost: Vec<u64> = lost.map(|(&n, _)| n).collect();
+        for n in &lost {
+            asked.remove(n);
+        }
         lost
     };
-    for worker in lost {
-        mesh.step_leave(Input::Lost(worker));
+    for attempt in lost {
+        mesh.step_leave(Input::Lost(attempt));
     }
 }

@@ -8,8 +8,14 @@
 //! - It **asks**, and the other answers with the digest of its copy. If
 //!   every bucket in which the leaver has entries is equal, the other holds
 //!   them. If not, the leaver **tells** it the entries of the buckets that
-//!   differ and asks again on the same link. Links keep order, so the next
-//!   answer says that the other has merged them.
+//!   differ and asks again after them on the same link. Links keep order, so
+//!   the answer to that question says that the other has merged them.
+//! - Every question has a **number**, which its answer returns. Only the
+//!   answer to the newest question about a map counts: an answer to an
+//!   earlier one, given before the entries came, shows nothing.
+//! - What one worker is asked between a first question and the end of the
+//!   link is one **attempt**. Its questions all go over one link, and so to
+//!   one start of that worker: what two starts of it hold is never added up.
 //! - A worker that leaves too says so and counts for nothing: two workers
 //!   that leave at once never take each other for the one that stays.
 //! - A worker whose link closes, or to which no link opens, is asked again
@@ -48,20 +54,25 @@ pub(crate) enum Input {
     },
     /// A tick of the pacer.
     Tick,
-    /// This worker answered for this map; `equal`: its digest shows that
-    /// it holds every entry.
+    /// This worker answered a question; `equal`: its digest shows that it
+    /// holds every entry of the map.
     Answer {
         /// Who.
         from: WorkerId,
-        /// The map.
-        map: String,
+        /// The question.
+        question: u64,
         /// Whether its copy lacks nothing.
         equal: bool,
     },
-    /// This worker leaves too.
-    Leaves(WorkerId),
-    /// The link to this worker closed, or none opened.
-    Lost(WorkerId),
+    /// This worker answered a question: it leaves too.
+    Leaves {
+        /// Who.
+        from: WorkerId,
+        /// The question.
+        question: u64,
+    },
+    /// The link of this attempt closed, or none opened.
+    Lost(u64),
     /// This worker left the view.
     Gone(WorkerId),
     /// This worker entered the view.
@@ -77,23 +88,36 @@ pub(crate) enum Input {
 /// One output of the `leave` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Output {
-    /// Ask this worker whether it holds this map.
-    Ask(WorkerId, String),
-    /// Send this worker the entries of this map it lacks, then ask again,
-    /// on the link it answered on.
-    Tell(WorkerId, String),
+    /// Open a link to this worker, and ask it on that link whether it holds
+    /// these maps.
+    Ask {
+        /// Who.
+        to: WorkerId,
+        /// The attempt.
+        attempt: u64,
+        /// The questions, by number: the map each is about.
+        questions: BTreeMap<u64, String>,
+    },
+    /// Send the entries that the answer to a question showed to be missing,
+    /// and after them, on the same link, the next question about the map.
+    Tell {
+        /// The question answered.
+        answered: u64,
+        /// The next question.
+        next: u64,
+    },
     /// Nothing more to ask: this worker holds every map, or no worker does.
     /// Comes once.
     Over(Option<WorkerId>),
 }
 
-/// What a worker that was asked has shown.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Asked {
-    /// The maps it holds.
-    holds: BTreeSet<String>,
-    /// The maps it was told the entries of, and asked about again.
-    told: BTreeSet<String>,
+/// One attempt with a worker: what it has not shown to hold yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Attempt {
+    number: u64,
+    /// The newest question about each map it has not shown to hold, by
+    /// number: the map, and whether the entries went before the question.
+    open: BTreeMap<u64, (String, bool)>,
 }
 
 /// The `leave` state machine. See the module documentation.
@@ -107,7 +131,9 @@ pub(crate) struct Leave {
     now: u64,
     /// Not asked yet, in order.
     next: VecDeque<WorkerId>,
-    asked: BTreeMap<WorkerId, Asked>,
+    asked: BTreeMap<WorkerId, Attempt>,
+    /// The last number given to a question or an attempt.
+    last: u64,
     /// Tried without success, with the tick to try them again at.
     resting: BTreeMap<WorkerId, u64>,
     /// How often each worker was tried.
@@ -126,6 +152,11 @@ impl Leave {
         out.push(Output::Over(holder));
     }
 
+    fn number(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
     /// Asks the next workers, up to `width` at once. With nobody asked and
     /// nobody left to ask, the leave is over.
     fn ask(&mut self, out: &mut Vec<Output>) {
@@ -134,8 +165,24 @@ impl Leave {
                 break;
             };
             *self.tries.entry(to).or_default() += 1;
-            self.asked.insert(to, Asked::default());
-            out.extend(self.maps.iter().map(|m| Output::Ask(to, m.clone())));
+            let attempt = self.number();
+            let maps: Vec<String> = self.maps.iter().cloned().collect();
+            let questions: BTreeMap<u64, String> =
+                maps.into_iter().map(|m| (self.number(), m)).collect();
+            let open = questions.iter().map(|(&n, m)| (n, (m.clone(), false)));
+            let open = open.collect();
+            self.asked.insert(
+                to,
+                Attempt {
+                    number: attempt,
+                    open,
+                },
+            );
+            out.push(Output::Ask {
+                to,
+                attempt,
+                questions,
+            });
         }
         if self.asked.is_empty() && self.resting.is_empty() && self.joining.is_none() {
             self.over(None, out);
@@ -166,6 +213,7 @@ impl Machine for Leave {
                 width: width.max(1),
                 next: workers.into(),
                 joining: self.joining,
+                last: self.last,
                 ..Self::default()
             };
             self.ask(out);
@@ -197,27 +245,47 @@ impl Machine for Leave {
                 }
                 self.ask(out);
             }
-            Input::Answer { from, map, equal } => {
+            Input::Answer {
+                from,
+                question,
+                equal,
+            } => {
+                let next = self.last + 1;
                 let Some(asked) = self.asked.get_mut(&from) else {
                     return;
                 };
-                if !equal && asked.told.insert(map.clone()) {
-                    out.push(Output::Tell(from, map));
+                // Not open: an answer to an earlier question.
+                let Some((map, told)) = asked.open.remove(&question) else {
                     return;
-                }
-                asked.holds.insert(map);
-                if asked.holds.is_superset(&self.maps) {
+                };
+                if !equal && !told {
+                    asked.open.insert(next, (map, true));
+                    self.last = next;
+                    out.push(Output::Tell {
+                        answered: question,
+                        next,
+                    });
+                } else if asked.open.is_empty() {
                     self.over(Some(from), out);
                 }
             }
-            Input::Leaves(id) | Input::Gone(id) => {
+            Input::Leaves { from, question } => {
+                let asked = self.asked.get(&from);
+                if asked.is_some_and(|a| a.open.contains_key(&question)) {
+                    self.forget(from);
+                    self.ask(out);
+                }
+            }
+            Input::Gone(id) => {
                 self.forget(id);
                 self.ask(out);
             }
-            Input::Lost(id) => {
-                if self.asked.remove(&id).is_none() {
+            Input::Lost(attempt) => {
+                let lost = self.asked.iter().find(|(_, a)| a.number == attempt);
+                let Some((&id, _)) = lost else {
                     return;
-                }
+                };
+                self.asked.remove(&id);
                 if self.tries.get(&id).is_some_and(|&n| n < TRIES) {
                     self.resting.insert(id, self.now + REST_TICKS);
                 }
@@ -238,144 +306,4 @@ impl Machine for Leave {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use noxerve_machine::law;
-
-    fn start(maps: &[&str], workers: &[WorkerId], width: usize) -> (Leave, Vec<Output>) {
-        let mut m = Leave::default();
-        let out = step(
-            &mut m,
-            Input::Start {
-                maps: maps.iter().map(|m| (*m).to_string()).collect(),
-                workers: workers.to_vec(),
-                width,
-            },
-        );
-        (m, out)
-    }
-
-    fn step(m: &mut Leave, input: Input) -> Vec<Output> {
-        let mut out = Vec::new();
-        m.step(input, &mut out);
-        out
-    }
-
-    fn answer(from: WorkerId, map: &str, equal: bool) -> Input {
-        Input::Answer {
-            from,
-            map: map.into(),
-            equal,
-        }
-    }
-
-    fn ask(to: WorkerId) -> Output {
-        Output::Ask(to, "a".into())
-    }
-
-    #[test]
-    fn one_worker_that_holds_every_map_ends_the_leave() {
-        let (mut m, out) = start(&["a", "b"], &[2, 3], 1);
-        assert_eq!(out, [ask(2), Output::Ask(2, "b".into())]);
-        assert_eq!(step(&mut m, answer(2, "a", true)), []);
-        // It lacks entries of `b`: the answer after they were sent counts.
-        let tell = Output::Tell(2, "b".into());
-        assert_eq!(step(&mut m, answer(2, "b", false)), [tell]);
-        assert_eq!(step(&mut m, answer(2, "b", false)), [Output::Over(Some(2))]);
-        assert_eq!(step(&mut m, Input::Tick), []);
-    }
-
-    #[test]
-    fn two_workers_that_hold_one_map_each_are_not_one_that_holds_both() {
-        let (mut m, _) = start(&["a", "b"], &[2, 3], 2);
-        assert_eq!(step(&mut m, answer(2, "a", true)), []);
-        assert_eq!(step(&mut m, answer(3, "b", true)), []);
-        assert_eq!(step(&mut m, Input::Leaves(2)), []);
-        assert_eq!(step(&mut m, answer(3, "a", true)), [Output::Over(Some(3))]);
-    }
-
-    #[test]
-    fn a_worker_that_leaves_too_counts_for_nothing() {
-        let (mut m, _) = start(&["a"], &[2, 3], 1);
-        assert_eq!(step(&mut m, Input::Leaves(2)), [ask(3)]);
-        assert_eq!(step(&mut m, answer(2, "a", true)), []);
-        assert_eq!(step(&mut m, Input::Gone(3)), [Output::Over(None)]);
-    }
-
-    #[test]
-    fn a_worker_is_tried_three_times_before_the_leave_ends_without_it() {
-        let (mut m, out) = start(&["a"], &[2], 1);
-        assert_eq!(out, [ask(2)]);
-        for _ in 1..TRIES {
-            // What it was told before the link closed counts for nothing.
-            let tell = Output::Tell(2, "a".into());
-            assert_eq!(step(&mut m, answer(2, "a", false)), [tell]);
-            assert_eq!(step(&mut m, Input::Lost(2)), []);
-            for _ in 1..REST_TICKS {
-                assert_eq!(step(&mut m, Input::Tick), []);
-            }
-            assert_eq!(step(&mut m, Input::Tick), [ask(2)]);
-        }
-        assert_eq!(step(&mut m, Input::Lost(2)), [Output::Over(None)]);
-    }
-
-    #[test]
-    fn alone_the_leave_ends_at_once_and_a_newcomer_is_asked_while_it_runs() {
-        assert_eq!(start(&["a"], &[], 3).1, [Output::Over(None)]);
-        let (mut m, _) = start(&["a"], &[2], 1);
-        assert_eq!(step(&mut m, Input::Joined(3)), []);
-        assert_eq!(step(&mut m, Input::Lost(2)), [ask(3)]);
-    }
-
-    /// A worker that leaves before its join is done asks the members once
-    /// it is, and gives up after some requests that nobody answers.
-    #[test]
-    fn a_worker_that_still_joins_waits_for_the_members() {
-        let start = || Input::Start {
-            maps: ["a".to_string()].into(),
-            workers: Vec::new(),
-            width: 1,
-        };
-        let mut m = Leave::default();
-        step(&mut m, Input::Joining(2));
-        assert_eq!(step(&mut m, Input::AsksToJoin), []);
-        assert_eq!(step(&mut m, start()), []);
-        let mut unanswered = m.clone();
-        assert_eq!(step(&mut m, Input::Joined(3)), [ask(3)]);
-        assert_eq!(step(&mut m, Input::InGroup), []);
-        assert_eq!(step(&mut m, Input::Gone(3)), [Output::Over(None)]);
-        for _ in 0..2 * TRIES {
-            assert_eq!(step(&mut unanswered, Input::AsksToJoin), []);
-        }
-        let out = step(&mut unanswered, Input::AsksToJoin);
-        assert_eq!(out, [Output::Over(None)]);
-    }
-
-    #[test]
-    fn the_leave_machine_obeys_the_laws_of_state_machines() {
-        let mut x = 7u64;
-        let mut inputs = vec![Input::Start {
-            maps: ["a", "b"].map(String::from).into(),
-            workers: vec![2, 3, 4],
-            width: 2,
-        }];
-        inputs.extend((0..300).map(|_| {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let from = 2 + (x >> 61) % 4;
-            let map = if x >> 40 & 1 == 0 { "a" } else { "b" };
-            match (x >> 44) % 18 {
-                16 => Input::AsksToJoin,
-                17 => Input::Joining(1),
-                0 => answer(from, map, true),
-                1 | 2 => answer(from, map, false),
-                3 | 4 => Input::Lost(from),
-                5 => Input::Gone(from),
-                6 => Input::Leaves(from),
-                7 => Input::Joined(from),
-                _ => Input::Tick,
-            }
-        }));
-        law::determinism(Leave::default, &inputs).unwrap();
-        law::whole_state(Leave::default(), &inputs[..60]).unwrap();
-    }
-}
+mod tests;

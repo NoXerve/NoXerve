@@ -1501,9 +1501,9 @@ k = min([workers] replicas, number of workers in the view)
 | `{"map-delta": [entry, ...]}` | entries to merge | none |
 | `{"map-digest": digest}` | the sender's digest | `map-repair`, or nothing if the digests are equal |
 | `{"map-repair": {...}}` | `delta`: entries in the buckets that differ; `digest`: the answerer's digest | `map-delta` with what the answerer lacks, or nothing |
-| `"map-hand-over"` | none: the sender leaves, and asks whether the receiver holds what it holds (below) | `map-held`, or `map-leaving` |
-| `{"map-held": digest}` | the answerer stays; the digest of its copy, with everything merged that came before the question on the link | none, or `map-delta` and the question again |
-| `"map-leaving"` | none: the answerer leaves too, or does not declare the map | none |
+| `{"map-hand-over": {"id": n}}` | the question's number: the sender leaves, and asks whether the receiver holds what it holds (below) | `map-held`, or `map-leaving` |
+| `{"map-held": {"id": n, "digest": digest}}` | the question's number; the answerer stays; the digest of its copy, with everything merged that came before the question on the link | none, or `map-delta` and the question again |
+| `{"map-leaving": {"id": n}}` | the question's number: the answerer leaves too, or does not declare the map | none |
 | `{"map-get": {...}}` | `id`, `key` | `map-got` |
 | `{"map-got": {...}}` | `id`, `entry`: the entry, tombstones included, or null | none |
 | `{"watch-open": {...}}` | `id`: the watch, among the sender's; `prefix` (bytes); `digest`: the digest of the watcher's copy of the keys under `prefix` | `watch-batch` with `synced` true |
@@ -1535,10 +1535,10 @@ A worker applies a write to its own copy and sends the delta to the other worker
 **Leaving with a map.** A write is done once the worker that took it holds it, so a worker that leaves may be the only one that holds some entries. It hands them over first:
 
 1. From the moment it starts to leave it MUST NOT take a write, nor merge an entry that another worker sends, so what it has to hand over is fixed.
-2. It asks workers of its view with `map-hand-over`, one question for each map that holds an entry. The reference implementation asks as many at once as a key has replicas, in the order `place(salt, others, "leave", u64be(own worker id), n)`, and the next one for each that drops out.
-3. A worker that stays answers `map-held`. If the buckets in which the leaver has an entry are equal in both digests, the answerer holds them all. If not, the leaver sends the entries of the buckets that differ as `map-delta`, in frames of at most 256 KiB unless one entry is larger, and then asks again on the same link. A link keeps its frames in order, so the next answer covers them.
+2. It asks workers of its view with `map-hand-over`, one question for each map that holds an entry, all of them to one worker over one link. Each question has an `id` that the leaver never used before, and its answer returns it. The leaver MUST ignore an answer unless it came on the link of the question it names, and that question is its newest about the map on that link: an answer to an earlier one was given before the entries of step 3 came, and shows nothing about them. The reference implementation asks as many workers at once as a key has replicas, in the order `place(salt, others, "leave", u64be(own worker id), n)`, and the next one for each that drops out.
+3. A worker that stays answers `map-held`. If the buckets in which the leaver has an entry are equal in both digests, the answerer holds them all. If not, the leaver sends the entries of the buckets that differ as `map-delta`, in frames of at most 256 KiB unless one entry is larger, and then asks again on the same link, under a new `id`. A link keeps its frames in order, so the answer to that question covers them, whatever its digest.
 4. A worker that leaves itself MUST answer `map-leaving`. It drops out, so two workers that leave at once never count on each other. An answer it gave before it started to leave stands: the entries it held then are among those it hands over itself.
-5. A worker whose link closes or does not open is asked again after a rest, up to a count of attempts (3 in the reference implementation), and then drops out, as does one that leaves the view.
+5. A worker whose link closes or does not open is asked about every map again after a rest, up to a count of attempts (3 in the reference implementation), and then drops out, as does one that leaves the view.
 6. The handover is **complete** once one worker has shown that it holds every map. It is **incomplete** once every worker dropped out, or there was none. A worker whose own join is still under way waits for its view, for the same count of requests to each address it joins through. Either way the worker then announces that it leaves (section 9.2), and closes each link once its frames are written. It tells its program which of the two it was.
 
 No time limit decides whether the handover is complete.

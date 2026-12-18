@@ -1516,21 +1516,24 @@ impl Replicas {
                     answer(StateMessage::MapDelta(to_entries(&delta)));
                 }
             }
-            StateMessage::MapHandOver => {
+            StateMessage::MapHandOver { id } => {
                 let digest = {
                     let maps = self.maps.lock().expect("maps lock");
                     let digest = maps.get(&name).map(|m| m.map().digest());
                     digest.filter(|_| !mesh.leaving.begun())
                 };
                 answer(match digest {
-                    Some(digest) => StateMessage::MapHeld(digest_to_bytes(&digest)),
-                    None => StateMessage::MapLeaving,
+                    Some(digest) => StateMessage::MapHeld {
+                        id,
+                        digest: digest_to_bytes(&digest),
+                    },
+                    None => StateMessage::MapLeaving { id },
                 });
             }
-            StateMessage::MapHeld(digest) => {
-                leave::held(mesh, link, name, &digest_from_bytes(&digest));
+            StateMessage::MapHeld { id, digest } => {
+                leave::held(mesh, link, &name, id, &digest_from_bytes(&digest));
             }
-            StateMessage::MapLeaving => leave::leaves(mesh, link),
+            StateMessage::MapLeaving { id } => leave::leaves(mesh, link, id),
             StateMessage::WatchOpen { id, prefix, digest } => {
                 if let Some(batch) = self.watch_open(
                     mesh,

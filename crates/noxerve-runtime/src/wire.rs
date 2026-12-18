@@ -517,12 +517,24 @@ pub enum StateMessage {
     /// `map`: from a worker that leaves and takes no more writes: "do you
     /// hold what I hold?" Answered with [`StateMessage::MapHeld`] or
     /// [`StateMessage::MapLeaving`].
-    MapHandOver,
+    MapHandOver {
+        /// Numbers the question, among all that the asker asks.
+        id: u64,
+    },
     /// `map`: the answerer stays, and this is the digest of its copy, with
     /// everything merged that came before the question on the link.
-    MapHeld(#[serde(with = "plain_bytes")] Vec<u8>),
+    MapHeld {
+        /// The question's id.
+        id: u64,
+        /// The digest.
+        #[serde(with = "plain_bytes")]
+        digest: Vec<u8>,
+    },
     /// `map`: the answerer leaves too.
-    MapLeaving,
+    MapLeaving {
+        /// The question's id.
+        id: u64,
+    },
     /// `map`: a read from a worker outside the key's replica set.
     MapGet {
         /// Matches the answer.
@@ -1853,9 +1865,12 @@ mod tests {
             },
         }));
         for message in [
-            StateMessage::MapHandOver,
-            StateMessage::MapHeld(vec![0; 16]),
-            StateMessage::MapLeaving,
+            StateMessage::MapHandOver { id: 3 },
+            StateMessage::MapHeld {
+                id: 3,
+                digest: vec![0; 16],
+            },
+            StateMessage::MapLeaving { id: 3 },
         ] {
             round_trip(Frame::State(StateFrame {
                 name: "visitors".into(),
