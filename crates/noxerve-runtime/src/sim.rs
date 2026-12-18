@@ -39,6 +39,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::driver::{BoxFuture, Driver, Executor, Link, Platform, Task};
 use crate::serve::ServeError;
+use crate::starts::Starts;
 use crate::storage::Storage;
 use crate::wire;
 
@@ -155,6 +156,8 @@ impl State {
 struct Shared {
     /// The instant the world's clock counts from.
     epoch: Instant,
+    /// The workers that run, on every machine: each has a key of its own.
+    starts: Arc<Starts>,
     state: Mutex<State>,
 }
 
@@ -171,6 +174,7 @@ impl World {
     pub(crate) fn new(seed: u64) -> Self {
         World(Arc::new(Shared {
             epoch: Instant::now(),
+            starts: Arc::default(),
             state: Mutex::new(State {
                 rng: Rng(seed),
                 now: Duration::ZERO,
@@ -520,6 +524,10 @@ impl Platform for Home {
 
     fn storage(&self) -> Arc<dyn Storage> {
         Arc::new(self.clone())
+    }
+
+    fn starts(&self) -> Arc<Starts> {
+        self.world.0.starts.clone()
     }
 
     fn random(&self, bytes: &mut [u8]) -> std::io::Result<()> {

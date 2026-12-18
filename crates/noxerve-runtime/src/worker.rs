@@ -91,6 +91,7 @@ use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
+use crate::starts::Kept;
 use crate::storage::{OfStart, StoragePath};
 use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, Frame, Join, RefusedReason, Stored};
@@ -271,6 +272,10 @@ pub enum WorkerError {
     /// The WebAssembly worker could not be loaded or started.
     #[error("{0}")]
     Host(#[from] HostError),
+    /// An earlier start of this worker, with the same peer key, still runs
+    /// in this process: [`Worker::shutdown`] ends it.
+    #[error("worker {0} still runs in this process: shut it down before it starts again")]
+    Running(WorkerId),
     /// The worker could not join.
     #[error("{0}")]
     Join(#[from] JoinError),
@@ -1086,6 +1091,8 @@ impl WorkerBuilder {
             .driver
             .take()
             .unwrap_or_else(|| crate::driver::Driver::os(key.clone()));
+        let claim = (driver.platform().starts().claim(key.peer_id()))
+            .ok_or_else(|| WorkerError::Running(serve::worker_id(&key.peer_id())))?;
         let data_dir = self.data_dir.take().map(|d| {
             let files = OfStart::new(driver.platform().storage());
             StoragePath::new(Arc::new(files), d)
@@ -1235,6 +1242,7 @@ impl WorkerBuilder {
             complete: complete.clone(),
             stop: Mutex::new(Some(stop)),
             served: Mutex::new(None),
+            claim: claim.keep(&mesh.driver),
         });
         let worker = Worker { inner };
         let (ended, served) = oneshot::channel::<()>();
@@ -1483,6 +1491,7 @@ struct Inner {
     stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Resolves once the worker no longer serves.
     served: Mutex<Option<oneshot::Receiver<()>>>,
+    claim: Kept,
 }
 
 /// A running worker of a service, embedded in a program. Cloning it gives
@@ -1901,6 +1910,10 @@ impl Worker {
     /// returns, this start sends, answers and stores nothing more, whoever
     /// still has a handle on it: the program may start the worker again
     /// with the same key and data directory.
+    ///
+    /// Nothing else ends a worker while its async runtime runs: one whose
+    /// handles are all dropped still serves its group, and starting it
+    /// again in this process fails with [`WorkerError::Running`].
     pub async fn shutdown(self) {
         self.mesh().leave().await;
         let stop = self.inner.stop.lock().expect("stop lock").take();
@@ -1912,6 +1925,7 @@ impl Worker {
             let _ = served.await;
         }
         self.inner.native.lock().expect("native lock").clear();
+        self.inner.claim.end().await;
     }
 
     /// Statistics for tests and diagnostics: (links, export entries,
