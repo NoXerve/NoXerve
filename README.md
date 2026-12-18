@@ -6,6 +6,8 @@
 <p align="center"><b>NoXerve: self-organizing services on clusters of any size.</b><br/>
 Write a service once, in any language. Ship it as one self-contained package. Its workers find each other, place themselves and recover without a control plane.</p>
 
+<p align="center"><i>A self-organizing chimera of services: each service is an organ with its own WebAssembly DNA, its workers are cells that specialize by where they are, and they signal each other directly, with no brain in charge.</i></p>
+
 <p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b></p>
 
 <p align="center">

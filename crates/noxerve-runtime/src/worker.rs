@@ -1137,9 +1137,15 @@ impl WorkerBuilder {
         }
 
         let mut blobs = BTreeMap::new();
+        let place = crate::blob::Place {
+            me,
+            service: &self.service,
+            seed: &seed,
+            replicas: self.replicas.max(1),
+        };
         for (name, options) in std::mem::take(&mut self.blobs) {
-            let rt = BlobRt::new(&name, options, me, self.data_dir.as_deref())?;
-            blobs.insert(name, Arc::new(rt));
+            let (rt, machine) = BlobRt::new(&name, options, &place, self.data_dir.as_deref())?;
+            blobs.insert(name, (Arc::new(rt), machine));
         }
 
         let lending = self

@@ -135,7 +135,7 @@ pub(crate) struct MeshConfig {
     /// The declared holds.
     pub holds: BTreeMap<String, Arc<HoldRt>>,
     /// The declared `blob` objects.
-    pub blobs: BTreeMap<String, Arc<BlobRt>>,
+    pub blobs: BTreeMap<String, (Arc<BlobRt>, machines::blobs::Blobs)>,
     /// The holds this worker lends to local clients.
     pub lending: BTreeMap<String, Arc<Lending>>,
     /// What this worker presents for admission.
@@ -248,6 +248,14 @@ impl Mesh {
         let draw_key = DrawKey::derive(&config.seed);
         let mut kinds = config.state;
         kinds.insert(EFFECTS.to_string(), noxerve_pkg::StateKind::Register);
+        let (mut blobs, mut blob_machines) = (BTreeMap::new(), BTreeMap::new());
+        for (name, (rt, machine)) in config.blobs {
+            blobs.insert(name.clone(), rt);
+            blob_machines.insert(name, machine);
+        }
+        let calls = calls::Calls::new(draw_key.clone(), config.loads);
+        let mut core = machines::Core::new(calls, blob_machines);
+        core.pins = Some(machines::pins::Pins::new(me, config.incarnation));
         let mesh = Arc::new(Mesh {
             me,
             incarnation: config.incarnation,
@@ -275,10 +283,7 @@ impl Mesh {
             started: config.driver.platform().now(),
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
-            core: Mutex::new(machines::Core {
-                pins: Some(crate::machines::pins::Pins::new(me, config.incarnation)),
-                ..machines::Core::new(calls::Calls::new(draw_key.clone(), config.loads))
-            }),
+            core: Mutex::new(core),
             complete: OnceLock::new(),
             in_group: Notify::new(),
             pool: Mutex::new(HashMap::new()),
@@ -294,7 +299,7 @@ impl Mesh {
             pinned: OnceLock::new(),
             state: Replicas::new(me, config.incarnation, kinds),
             holds: config.holds,
-            blobs: config.blobs,
+            blobs,
             lending: config.lending,
             relays: relay::Relays::new(config.relay_limits),
         });
@@ -673,7 +678,7 @@ impl Mesh {
         let mut blobs: Vec<_> = self
             .blobs
             .values()
-            .map(|b| (b.clone(), Every::pace(crate::blob::TICK)))
+            .map(|b| (b.clone(), Every::pace(machines::blobs::ROUND)))
             .collect();
         self.driver.drive(move || {
             let Some(m) = mesh.upgrade() else {
@@ -692,7 +697,7 @@ impl Mesh {
                 }
                 for (blob, every) in &mut blobs {
                     if every.tick() {
-                        blob.tick(&m);
+                        blob.unreachable(&m);
                     }
                 }
             }
@@ -774,9 +779,27 @@ impl Mesh {
     /// the core's steps in order.
     fn step_core_then(self: &Arc<Self>, input: machines::Input, then: impl FnOnce()) {
         let mut out = Vec::new();
+        let mut blobs = Vec::new();
         {
             let mut core = self.core.lock().expect("core lock");
             core.step(input, &mut out);
+            // What the `blobs` machines give is queued in the order of the
+            // core's steps, and carried out once the core is free.
+            let mut batches: BTreeMap<String, Vec<machines::blobs::Output>> = BTreeMap::new();
+            let mut rest = Vec::with_capacity(out.len());
+            for o in out.drain(..) {
+                match o {
+                    machines::Output::Blobs(name, o) => batches.entry(name).or_default().push(o),
+                    o => rest.push(o),
+                }
+            }
+            out = rest;
+            for (name, outputs) in batches {
+                if let Some(blob) = self.blobs.get(&name) {
+                    blob.queue(outputs);
+                    blobs.push(blob);
+                }
+            }
             if let Some(view) = out.iter().rev().find_map(|o| match o {
                 machines::Output::View(view::Output::ViewChanged(v)) => Some(v),
                 _ => None,
@@ -800,6 +823,9 @@ impl Mesh {
         for o in pins {
             self.state.pins_output(self, o);
         }
+        for blob in blobs {
+            blob.carry(self);
+        }
     }
 
     /// Feeds `input` to the `pins` state machine and carries out what it
@@ -821,6 +847,38 @@ impl Mesh {
         if let Some(pins) = core.pins.as_mut() {
             pins.restore(universe, catching_up);
         }
+    }
+
+    /// Asks the `blobs` state machine of the declared object `name`.
+    pub(crate) fn with_blobs<R>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&machines::blobs::Blobs) -> R,
+    ) -> R {
+        let core = self.core.lock().expect("core lock");
+        f(core.blobs.get(name).expect("a declared blob object"))
+    }
+
+    /// Feeds `input` to the `blobs` state machine of the object `name`, and
+    /// hands what it gives to `queue` while the core is locked, so that it
+    /// is queued in the order of the steps.
+    pub(crate) fn step_blobs(
+        &self,
+        name: &str,
+        input: machines::blobs::Input,
+        queue: impl FnOnce(Vec<machines::blobs::Output>),
+    ) {
+        let mut out = Vec::new();
+        let mut core = self.core.lock().expect("core lock");
+        core.step(machines::Input::Blobs(name.to_string(), input), &mut out);
+        let outputs = out
+            .into_iter()
+            .filter_map(|o| match o {
+                machines::Output::Blobs(_, o) => Some(o),
+                _ => None,
+            })
+            .collect();
+        queue(outputs);
     }
 
     /// Leaves the group, tells a few members, stops listening and closes

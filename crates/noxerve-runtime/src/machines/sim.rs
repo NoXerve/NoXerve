@@ -10,8 +10,9 @@
 //! is the driver of every worker: it carries the frames, keeps the one
 //! register of effect records (read and compare-and-set, each of which may
 //! fail while faults last), runs the functions, and wakes the attempts
-//! that wait. Every step of every core is recorded, so two runs of one
-//! seed compare line by line.
+//! that wait. For blobs it keeps the storage of every worker, which
+//! survives its crashes ([`blobs`]). Every step of every core is recorded,
+//! so two runs of one seed compare line by line.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +22,7 @@ use noxerve_placement::WorkerId;
 use noxerve_placement::draw::{DrawKey, NodeDraws};
 use noxerve_replication::effect::{self, Claim, Knowledge, Root};
 
+use super::blobs::Blobs;
 use super::calls::{self, How};
 use super::effects::{self, Attempt, EffectsInput};
 use super::pins::{self, Object, Pins};
@@ -29,6 +31,8 @@ use super::{Core, Input, Output, links};
 use crate::pedigree::Known;
 use crate::wire::{Failure, FailureKind, Stored};
 use crate::worker::Health;
+
+mod blobs;
 
 /// The effect keys the workers' calls use.
 const KEYS: u8 = 6;
@@ -155,6 +159,8 @@ enum Event {
         asked: u64,
         event: effects::Event,
     },
+    /// What happens to blobs.
+    Blob(blobs::Event),
 }
 
 /// An attempt that waits: its start, its number, and how many actions it
@@ -235,9 +241,9 @@ enum Plant {
 }
 
 impl Worker {
-    fn new(id: WorkerId, incarnation: u64, pace: u64) -> Self {
+    fn new(id: WorkerId, incarnation: u64, pace: u64, files: Blobs) -> Self {
         Worker {
-            core: Recorded::new(core(id, incarnation)),
+            core: Recorded::new(core(id, incarnation, files)),
             incarnation,
             pace,
             up: true,
@@ -278,7 +284,7 @@ fn placed(salt: u64, base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
     set
 }
 
-fn core(id: WorkerId, incarnation: u64) -> Core {
+fn core(id: WorkerId, incarnation: u64, files: Blobs) -> Core {
     let membership = Membership::new(
         id,
         addr(id),
@@ -286,10 +292,10 @@ fn core(id: WorkerId, incarnation: u64) -> Core {
         Config::default(),
         NodeDraws::new(DrawKey::derive(b"core bus"), id, incarnation),
     );
-    let mut core = Core::new(super::calls::Calls::new(
-        DrawKey::derive(b"core bus"),
-        Default::default(),
-    ));
+    let mut core = Core::new(
+        super::calls::Calls::new(DrawKey::derive(b"core bus"), Default::default()),
+        BTreeMap::from([(blobs::NAME.to_string(), files)]),
+    );
     core.view = Some(ViewMachine::new(membership, None));
     core.pins = Some(Pins::new(id, incarnation));
     core
@@ -305,8 +311,6 @@ pub(crate) struct Bus {
     /// Faults happen before this time; after it, every worker is up and
     /// nothing is lost.
     calm: u64,
-    /// When the faults are over and every worker that crashed runs again.
-    whole: u64,
     /// One line per event, in order, besides each core's own lines.
     log: Vec<String>,
     /// The register of effect records: one slot per key.
@@ -336,6 +340,8 @@ pub(crate) struct Bus {
     salt: u64,
     /// Workers crash, before `calm`.
     crashes: bool,
+    /// The blobs of every worker.
+    blobs: blobs::Field,
 }
 
 impl Bus {
@@ -347,7 +353,6 @@ impl Bus {
             queue: BTreeMap::new(),
             workers: BTreeMap::new(),
             calm,
-            whole: calm,
             log: Vec::new(),
             register: BTreeMap::new(),
             ran: BTreeMap::new(),
@@ -362,10 +367,12 @@ impl Bus {
             plant: Plant::None,
             salt: seed,
             crashes: true,
+            blobs: blobs::Field::new(seed, n),
         };
         for id in 1..=n {
             let pace = 1 + bus.rng.below(3);
-            bus.workers.insert(id, Worker::new(id, 1, pace));
+            let files = bus.blobs.open(id);
+            bus.workers.insert(id, Worker::new(id, 1, pace, files));
             let seeds = if id == 1 { vec![] } else { vec![addr(1)] };
             bus.input(id, Input::View(view::Input::Join(seeds)));
             let first = bus.rng.below(pace) + 1;
@@ -384,10 +391,11 @@ impl Bus {
         bus.calling = false;
         bus.crashes = crashes;
         bus.plant = plant;
+        bus.blobs = blobs::Field::new(seed, n);
         let spread = [1, 40, 800][bus.rng.below(3) as usize];
         for id in 1..=n {
             let pace = 1 + bus.rng.below(3);
-            let mut w = Worker::new(id, 1, pace);
+            let mut w = Worker::new(id, 1, pace, bus.blobs.open(id));
             w.up = false;
             w.catching_up = id != 1;
             bus.workers.insert(id, w);
@@ -588,7 +596,7 @@ impl Bus {
 
     /// Carries out what worker `id`'s `pins` machine gave, as a worker's
     /// driver and its hold do.
-    fn pins(&mut self, id: WorkerId, o: pins::Output) {
+    fn pins_output(&mut self, id: WorkerId, o: pins::Output) {
         match o {
             pins::Output::Store(universe) => {
                 self.workers.get_mut(&id).expect("a worker").stored = universe;
@@ -640,8 +648,10 @@ impl Bus {
             .expect("a worker")
             .core
             .step(input, &mut out);
+        let mut files = Vec::new();
         for o in out {
             match o {
+                Output::Blobs(_, o) => files.push(o),
                 Output::View(view::Output::Send {
                     to,
                     addr: a,
@@ -650,10 +660,11 @@ impl Bus {
                 }) => self.send(id, to, a, via, message),
                 Output::Calls(o) => self.calls_output(id, o),
                 Output::Effects(attempt, o) => self.effects_output(id, attempt, o),
-                Output::Pins(o) => self.pins(id, o),
+                Output::Pins(o) => self.pins_output(id, o),
                 _ => {}
             }
         }
+        self.carry_blobs(id, files);
     }
 
     /// The start of worker `id` now.
@@ -1116,6 +1127,7 @@ impl Bus {
                 if up {
                     w.ticks += 1;
                     self.input(id, Input::Tick);
+                    self.use_blobs(id);
                     // Calls, until a while after the faults end; the keys
                     // change with time, so that some are new.
                     if self.calling && self.now < self.calm + 2_000 && self.rng.chance(3) {
@@ -1247,15 +1259,15 @@ impl Bus {
                         let delay = 1 + self.rng.below(30);
                         self.at(delay, Event::Gone { at, gone: id });
                     }
-                    let after = 50 + self.rng.below(500);
+                    // Up again when the faults end, at the latest.
+                    let after = (50 + self.rng.below(500)).min(self.calm - self.now);
                     self.at(after, Event::Restart(id));
-                    self.whole = self.whole.max(self.now + after);
+                    self.blobs.reset(id);
                 }
             }
             Event::Restart(id) => {
                 if self.workers[&id].catching_up && !self.may_join(id) {
                     self.at(50, Event::Restart(id));
-                    self.whole = self.whole.max(self.now + 50);
                     return;
                 }
                 let w = self.workers.get_mut(&id).expect("a worker");
@@ -1268,7 +1280,7 @@ impl Bus {
                     std::mem::take(&mut w.stored),
                     w.catching_up,
                 );
-                *w = Worker::new(id, w.incarnation + 1, w.pace);
+                *w = Worker::new(id, w.incarnation + 1, w.pace, self.blobs.open(id));
                 w.core.lines = lines;
                 w.chosen = chosen;
                 w.used = used;
@@ -1289,7 +1301,7 @@ impl Bus {
             }
             Event::Call(id, key) => {
                 if self.workers[&id].up {
-                    if self.now >= self.whole {
+                    if self.now >= self.calm {
                         self.calm_calls += 1;
                     }
                     self.call(id, key);
@@ -1307,6 +1319,7 @@ impl Bus {
                     self.request(from, (call, attempt), to, key, left);
                 }
             }
+            Event::Blob(event) => self.blob_event(event),
             Event::Reply {
                 to,
                 call,
@@ -1462,11 +1475,11 @@ fn an_effect_runs_once_while_its_callers_need_it_and_every_answer_agrees() {
                     // Once the faults are over and every worker runs, a
                     // call answers with the outcome, or with the record of a run that stopped.
                     Err(f) => assert!(
-                        *began < bus.whole || f.message == "uncertain",
+                        *began < calm || f.message == "uncertain",
                         "seed {seed}: key {key} at {began}: {f:?}"
                     ),
                 }
-                if *began >= bus.whole {
+                if *began >= calm {
                     answered += 1;
                 }
             }
