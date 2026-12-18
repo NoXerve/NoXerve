@@ -285,4 +285,4 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Service primitive.** A building block that the SDK and the platform interfaces give services, built only from runtime primitives, which asks the service for the laws it relies on and refuses code that would break a service rule ([primitives.md](primitives.md)).
 
-**Base services** (planned). Ordinary services that other services build on, such as distributed files, a database, logging, identity and monitoring, each in its own repository.
+**Base services** (planned). Ordinary services that other services build on, such as a database, logging, identity and monitoring, each in its own repository.
