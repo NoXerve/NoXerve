@@ -128,3 +128,18 @@ async fn a_worker_that_leaves_hands_its_maps_over() {
     );
     assert!(told, "no event says so");
 }
+
+/// A worker that runs another version of the program, which does not
+/// declare the map, says that it does not take it: the leave ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_without_the_map_holds_no_leave_up() {
+    let a = Worker::builder(SERVICE).admit_any().register("sum");
+    let a = a.start().await.unwrap();
+    let b = builder().join(a.addrs()[0].clone()).start().await.unwrap();
+    b.view_complete().await;
+    let notes = b.map("notes").unwrap();
+    notes.put(b"k", &Value::Int(1), vec![]).await.unwrap();
+    let left = tokio::time::timeout(Duration::from_secs(60), b.shutdown()).await;
+    assert_eq!(left.expect("the leave ends"), Handover::Incomplete);
+    a.shutdown().await;
+}

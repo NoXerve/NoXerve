@@ -1488,7 +1488,10 @@ impl Replicas {
         name: String,
         message: StateMessage,
     ) {
-        if self.kind(&name).is_none() {
+        // A worker that leaves waits for an answer also from one that does
+        // not declare the map.
+        let hands_over = matches!(message, StateMessage::MapHandOver { .. });
+        if self.kind(&name).is_none() && !hands_over {
             return;
         }
         let answer = |message: StateMessage| {
