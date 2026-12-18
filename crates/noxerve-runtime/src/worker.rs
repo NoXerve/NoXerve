@@ -1206,19 +1206,21 @@ impl WorkerBuilder {
         });
         // A member before this start whose register state is gone (no data
         // directory, or one that holds none) has lost its state.
-        let fresh = match &data_dir {
-            Some(dir) => mesh.state.open_dir(dir)?,
-            None => true,
-        };
+        //
         // Every start without state learns the keys' pins before its
         // register replicas answer: a key used before it joined is pinned
         // to a set that a placement with it in view may not give.
-        if fresh {
-            if listed.contains(&me) {
-                mesh.state.lost_state()?;
+        let member = listed.contains(&me);
+        let fresh = match &data_dir {
+            Some(dir) => mesh.state.open_dir(dir, member)?,
+            None => {
+                if member {
+                    mesh.state.lost_state();
+                }
+                mesh.state.started_empty()?;
+                true
             }
-            mesh.state.started_empty()?;
-        }
+        };
         // The voters of a worker that lost its state recover before they
         // vote. A voter that lost its own state alone lost the set it is
         // pinned to as well: it learns it as a worker without state does.

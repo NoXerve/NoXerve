@@ -811,14 +811,12 @@ pub enum RegisterRequest {
         lineage: Vec<RegisterTag>,
     },
     /// "The key's set is the one this request is sent for: hold this value
-    /// in it."
+    /// in it." Only this moves a replica to another set.
     Install {
         /// The request.
         id: RegisterId,
         /// The client's epoch.
         epoch: u64,
-        /// The set the key moved from, sorted.
-        from: Vec<WorkerId>,
         /// The value's tag.
         tag: RegisterTag,
         /// The value; `None` for a register never written.
@@ -827,7 +825,7 @@ pub enum RegisterRequest {
         /// The value's lineage.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lineage: Vec<RegisterTag>,
-        /// The value was read from a quorum rather than sealed.
+        /// The value was read from a replica of the set rather than sealed.
         #[serde(default, skip_serializing_if = "is_false")]
         adopted: bool,
     },
@@ -899,13 +897,13 @@ pub enum RegisterAnswer {
         /// The set, sorted.
         to: Vec<WorkerId>,
     },
-    /// It sealed a growth of the set the freeze names: its record.
+    /// It sealed a growth of its set, the one the request names: its record.
     Sealed {
         /// The ballot the seal was stored under.
         ballot: RegisterTag,
         /// The largest ballot of a growth of the old set it promised.
         promised: RegisterTag,
-        /// The set the key moved to, sorted.
+        /// The set the growth moves the key to, sorted.
         to: Vec<WorkerId>,
         /// The value's tag.
         tag: RegisterTag,
@@ -915,9 +913,14 @@ pub enum RegisterAnswer {
         /// The value's lineage.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lineage: Vec<RegisterTag>,
+        /// The replica took the record from others when it recovered: it
+        /// counts for nothing in the quorum that decides.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
     },
     /// A growth added it to the key's set while it caught up, and it has
-    /// not had the install: it holds nothing yet.
+    /// not had the install: it holds nothing of that set yet. To a recovery,
+    /// also one still pinned to a smaller set answers so.
     Awaiting {},
 }
 
@@ -932,9 +935,9 @@ pub struct RegisterReply {
     /// The recoveries it recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered: Vec<Recovered>,
-    /// The set the replica's set grew from, if it sealed that growth.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sealed_from: Vec<WorkerId>,
+    /// Whether a growth reached the set it is pinned to.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grown: bool,
     /// The answer.
     pub answer: RegisterAnswer,
 }
@@ -2286,7 +2289,7 @@ mod tests {
                         worker: 2,
                         incarnation: 9,
                     }],
-                    sealed_from: vec![1],
+                    grown: true,
                     answer: RegisterAnswer::Pinned { set: vec![1, 2, 3] },
                 },
             },

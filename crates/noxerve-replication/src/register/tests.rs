@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 
 use super::*;
 
+mod moves;
+
 /// Replicas 1, 2, 3 at incarnation 1, and whether each is up.
 type Replicas = Vec<(WorkerId, RegisterReplica<u32>, bool)>;
 
@@ -939,12 +941,29 @@ type Workers = BTreeMap<WorkerId, RegisterReplica<u32>>;
 
 /// Delivers `out`, for `op`'s set, to the workers in `to` and every reply
 /// back, until the operation sends nothing more.
-fn deliver(op: &mut Operation<u32>, ws: &mut Workers, mut out: Outgoing<u32>, to: &[WorkerId]) {
+fn deliver(op: &mut Operation<u32>, ws: &mut Workers, out: Outgoing<u32>, to: &[WorkerId]) {
+    deliver_if(op, ws, out, |r, _| to.contains(&r));
+}
+
+/// Delivers `out` and what follows from it, but for the installs: a growth
+/// seals on `to` and dies.
+fn deliver_seals(op: &mut Operation<u32>, ws: &mut Workers, out: Outgoing<u32>, to: &[WorkerId]) {
+    deliver_if(op, ws, out, |r, req| {
+        to.contains(&r) && !matches!(req, Request::Install { .. })
+    });
+}
+
+fn deliver_if(
+    op: &mut Operation<u32>,
+    ws: &mut Workers,
+    mut out: Outgoing<u32>,
+    reaches: impl Fn(WorkerId, &Request<u32>) -> bool,
+) {
     while !out.is_empty() {
         let set = op.config().replicas().to_vec();
         let mut next = Vec::new();
         for (r, req) in out {
-            if !to.contains(&r) {
+            if !reaches(r, &req) {
                 continue;
             }
             if let Some(replica) = ws.get_mut(&r) {
@@ -1046,14 +1065,18 @@ fn joiners_that_await_an_install_answer_no_read() {
     // The growth seals on 1 and its installs are lost.
     let (mut g, out) =
         Operation::grow((10, 1), Config::majority([1]).unwrap(), 1, 2, five.to_vec());
-    deliver(&mut g, &mut ws, out, &[1]);
-    assert_eq!(ws[&1].set(), five);
+    deliver_seals(&mut g, &mut ws, out, &[1]);
+    assert_eq!(ws[&1].set(), [1]);
+    assert!(ws[&1].durable().sealed.is_some());
     for j in 2..=4 {
-        ws.insert(j, RegisterReplica::awaiting(1));
+        ws.insert(j, RegisterReplica::learned(j, &five, true, false, 1));
     }
 
     let (mut r, out) = Operation::read((11, 1), Config::majority(five).unwrap(), 1, 1);
     deliver(&mut r, &mut ws, out, &[1, 2, 3, 4]);
+    // Worker 5 may have been installed; after a round it is taken for down.
+    assert!(r.outcome().is_none());
+    assert!(r.tick().is_empty());
     match r.outcome() {
         Some(Outcome::Pinned { set }) => assert_eq!(set, &[1]),
         other => panic!("the read ended {other:?}"),
@@ -1067,8 +1090,8 @@ fn joiners_that_await_an_install_answer_no_read() {
         assert_eq!(ws[&j].set(), five);
         assert_eq!(ws[&j].durable().value, Some(7));
     }
-    // The sealed replica and the installed ones know a growth reached the
-    // set, which a worker catching up learns from them.
+    // The installed replicas know that a growth reached the set, which a
+    // worker catching up learns from them.
     for j in 1..=4 {
         assert!(ws[&j].durable().grown, "{j}");
     }
@@ -1118,10 +1141,11 @@ fn a_growth_completes_a_seal_left_halfway() {
         2,
         five.clone(),
     );
-    deliver(&mut g, &mut ws, out, &[1, 2]);
-    assert_eq!(ws[&1].set(), five);
-    assert_eq!(ws[&2].set(), five);
-    assert_eq!(ws[&3].set(), three);
+    deliver_seals(&mut g, &mut ws, out, &[1, 2]);
+    for w in three {
+        assert_eq!(ws[&w].set(), three);
+        assert_eq!(ws[&w].durable().sealed.is_some(), w < 3);
+    }
 
     let (mut g, out) = Operation::grow(
         (20, 1),
@@ -1152,9 +1176,10 @@ fn sealed_by_two() -> Workers {
     }
     ws.insert(3, pinned(&[1, 2]));
     let (mut g, out) = Operation::grow((1, 1), two(), 1, 1, vec![1, 2, 3]);
-    deliver(&mut g, &mut ws, out, &[1, 2]);
+    deliver_seals(&mut g, &mut ws, out, &[1, 2]);
     for w in [1, 2] {
-        assert_eq!(ws[&w].set(), [1, 2, 3]);
+        assert_eq!(ws[&w].set(), [1, 2]);
+        assert!(ws[&w].durable().sealed.is_some());
     }
     ws
 }
@@ -1278,7 +1303,6 @@ fn a_waiting_growth_outbids_only_a_round_that_stopped() {
     // It stops there: the waiting growth bids, and completes its move.
     look(&mut g, &mut ws, 1);
     assert!(!g.is_waiting());
-    assert!(ws[&2].promised() > first);
     assert_eq!(ws[&2].set(), [1, 2, 3, 4, 5]);
 }
 
@@ -1319,5 +1343,68 @@ fn looks_answered_by_different_replicas_show_no_progress() {
         looks += 1;
         assert!(looks <= crate::contention::PATIENCE as usize + 1);
     }
-    assert!(ws[&2].promised() > dead);
+    assert_eq!(ws[&2].set(), [1, 2, 3, 4, 5]);
+}
+
+/// Nothing moves a key to the set it has: a growth there ends at once, and
+/// a replica neither freezes nor seals for one.
+#[test]
+fn no_growth_goes_from_a_set_to_itself() {
+    let three = [1, 2, 3];
+    for to in [vec![1, 2, 3], vec![1, 2], vec![1, 2, 4]] {
+        let (g, out) =
+            Operation::<u32>::grow((1, 1), Config::majority(three).unwrap(), 1, 1, to.clone());
+        assert!(out.is_empty());
+        assert!(matches!(g.outcome(), Some(Outcome::Pinned { set }) if set == &three));
+        let mut replica = pinned(&three);
+        let id = RequestId::default();
+        let (epoch, ballot) = (1, tag(9, 1));
+        let freeze = Request::Freeze {
+            id,
+            epoch,
+            ballot,
+            to: to.clone(),
+        };
+        let seal = Request::Seal {
+            id,
+            epoch,
+            ballot,
+            to,
+            tag: Tag::default(),
+            value: None,
+            lineage: Vec::new(),
+        };
+        for request in [freeze, seal] {
+            let reply = replica.handle(1, &three, request);
+            assert_eq!(
+                reply.answer,
+                Answer::Pinned {
+                    set: three.to_vec()
+                }
+            );
+        }
+        assert_eq!(replica.durable(), pinned(&three).durable());
+    }
+    // One that moves goes the same way if its set turns out to be the new
+    // one already.
+    let (mut g, _) = Operation::<u32>::grow(
+        (1, 1),
+        Config::majority([1, 2]).unwrap(),
+        1,
+        1,
+        three.to_vec(),
+    );
+    let reply = RegisterReplica::from_durable(
+        RegisterDurable {
+            set: three.to_vec(),
+            grown: true,
+            ..RegisterDurable::default()
+        },
+        1,
+    )
+    .handle(1, &[1, 2], g.resend()[0].1.clone());
+    assert!(g.handle(1, reply).is_empty());
+    let out = g.retarget(Config::majority(three).unwrap(), 1);
+    assert!(out.is_empty(), "{out:?}");
+    assert!(matches!(g.outcome(), Some(Outcome::Pinned { set }) if set == &three));
 }

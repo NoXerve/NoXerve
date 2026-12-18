@@ -317,7 +317,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        sealed_from: Vec::new(),
+                        grown: false,
                         answer: RegisterAnswer::Fenced { epoch: 5 },
                     },
                 },
@@ -336,7 +336,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                             worker: 30,
                             incarnation: 9,
                         }],
-                        sealed_from: Vec::new(),
+                        grown: false,
                         answer: RegisterAnswer::Pinned {
                             set: vec![10, 20, 30],
                         },
@@ -389,7 +389,6 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     request: RegisterRequest::Install {
                         id: ID,
                         epoch: 4,
-                        from: vec![10],
                         tag: tag(4, 2, 10),
                         value: Some(vec![1, 2]),
                         lineage: vec![tag(4, 2, 10)],
@@ -408,7 +407,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        sealed_from: Vec::new(),
+                        grown: false,
                         answer: RegisterAnswer::Query {
                             tag: tag(4, 2, 10),
                             value: Some(vec![1, 2]),
@@ -431,7 +430,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        sealed_from: Vec::new(),
+                        grown: false,
                         answer: RegisterAnswer::Moving {
                             to: vec![10, 20, 30],
                         },
@@ -440,7 +439,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             ),
         ),
         (
-            "register-reply sealed, from a replica of the grown set",
+            "register-reply sealed, from a replica that copied the seal",
             state(
                 "counter",
                 StateMessage::RegisterReply {
@@ -449,7 +448,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        sealed_from: vec![10],
+                        grown: false,
                         answer: RegisterAnswer::Sealed {
                             ballot: tag(4, 3, 20),
                             promised: tag(4, 5, 30),
@@ -457,6 +456,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                             tag: tag(4, 2, 10),
                             value: Some(vec![1, 2]),
                             lineage: vec![tag(4, 2, 10)],
+                            adopted: true,
                         },
                     },
                 },
@@ -472,7 +472,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 2,
                         recovered: Vec::new(),
-                        sealed_from: Vec::new(),
+                        grown: false,
                         answer: RegisterAnswer::Awaiting {},
                     },
                 },
@@ -488,7 +488,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         id: ID,
                         incarnation: 3,
                         recovered: Vec::new(),
-                        sealed_from: Vec::new(),
+                        grown: false,
                         answer: RegisterAnswer::Recovering {},
                     },
                 },

@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_replication::register::{
-    Answer, Config, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request, Tag,
+    Answer, Config, Operation, Outcome, Outgoing, RegisterClient, RegisterReplica, Reply, Request,
+    Tag,
 };
 
 // ---------------------------------------------------------------------------
@@ -631,7 +632,7 @@ enum GrowEvent {
     KeysAnswer {
         to: u64,
         from: u64,
-        pin: Vec<u64>,
+        pin: Pin,
         complete: bool,
     },
     /// Server `id` joins the group.
@@ -653,6 +654,9 @@ enum GrowEvent {
     Kill(usize),
 }
 
+/// A pinned set, and whether a growth reached it.
+type Pin = (Vec<u64>, bool);
+
 struct Server {
     up: bool,
     replica: RegisterReplica<u64>,
@@ -660,7 +664,7 @@ struct Server {
     universe: BTreeSet<u64>,
     /// While catching up: the members still to answer, and the largest pin
     /// they listed.
-    catching_up: Option<(BTreeSet<u64>, Vec<u64>)>,
+    catching_up: Option<(BTreeSet<u64>, Pin)>,
     /// When the store it is busy with ends: it decides one request at a
     /// time, and answers once the change is stored.
     busy: u64,
@@ -732,9 +736,6 @@ struct GrowSim {
     /// How long a replica takes to store a change: from, and how much more
     /// at most.
     store: (u64, u64),
-    /// The bug this guards against: a replica that sealed a growth rejects
-    /// a freeze or a seal it does not take without showing its record.
-    hide_seals: bool,
     /// One client is killed at some step of a growth it runs; the client,
     /// once it was.
     kill: bool,
@@ -817,7 +818,6 @@ impl GrowSim {
             skip_catch_up: false,
             awaited: 0,
             store: (0, 0),
-            hide_seals: false,
             kill: false,
             killed: None,
             longest: 0,
@@ -1032,6 +1032,12 @@ impl GrowSim {
     }
 
     fn client_reply(&mut self, c: usize, from: u64, reply: Reply<u64>) {
+        self.advance(c, |op| op.handle(from, reply));
+    }
+
+    /// Runs `step` on what client `c` waits for, and goes on if that ended
+    /// it.
+    fn advance(&mut self, c: usize, step: impl FnOnce(&mut Operation<u64>) -> Outgoing<u64>) {
         let Some(d) = &mut self.clients[c].running else {
             return;
         };
@@ -1043,7 +1049,7 @@ impl GrowSim {
             },
         };
         let set = running.config().replicas().to_vec();
-        let out = running.handle(from, reply);
+        let out = step(running);
         let outcome = running.outcome().cloned();
         // A growth that installs does so on the set it grew to.
         let now = running.config().replicas().to_vec();
@@ -1147,7 +1153,7 @@ impl GrowSim {
                         id,
                         incarnation: 1,
                         recovered: Vec::new(),
-                        sealed_from: Vec::new(),
+                        grown: false,
                         answer: Answer::Pinned { set: agreed },
                     };
                     self.reply(to, from, reply);
@@ -1157,34 +1163,7 @@ impl GrowSim {
             let s = &mut self.servers[to as usize - 1];
             let before = s.replica.durable().clone();
             let shown = format!("{request:?}");
-            let asked = match &request {
-                Request::Freeze { ballot, .. } => Some(*ballot),
-                _ => None,
-            };
-            let mut reply = s.replica.handle(from, &set, request);
-            if self.hide_seals
-                && let Answer::Sealed {
-                    ballot,
-                    promised,
-                    tag,
-                    ..
-                } = reply.answer
-                && Some(promised) != asked
-            {
-                let above = promised.max(ballot);
-                reply.answer = if asked == Some(Tag::default()) {
-                    Answer::Query {
-                        tag,
-                        value: None,
-                        lineage: Vec::new(),
-                        adopted: false,
-                        promised: above,
-                        moving: Vec::new(),
-                    }
-                } else {
-                    Answer::Rejected { above }
-                };
-            }
+            let reply = s.replica.handle(from, &set, request);
             if self.store.0 > 0 && s.replica.durable() != &before {
                 s.busy = self.now + self.store.0 + self.rng.below(self.store.1 + 1);
             }
@@ -1201,7 +1180,7 @@ impl GrowSim {
                     d.moving,
                     d.sealed
                         .as_ref()
-                        .map(|x| (x.from.clone(), x.to.clone(), x.value))
+                        .map(|x| (x.to.clone(), x.value, x.adopted))
                 );
             }
             self.widest = self.widest.max(s.replica.set().len());
@@ -1256,7 +1235,7 @@ impl GrowSim {
                 s.universe = members.clone();
                 s.universe.insert(id);
                 if !self.skip_catch_up {
-                    s.catching_up = Some((members, Vec::new()));
+                    s.catching_up = Some((members, Default::default()));
                     // The listings may come late: clients may learn of the
                     // joiner first, and grow the key's set to it.
                     let after = self.rng.below(400);
@@ -1290,7 +1269,7 @@ impl GrowSim {
                 if s.up {
                     // Answering a joiner, the member learns it.
                     s.universe.insert(from);
-                    let pin = s.replica.set().to_vec();
+                    let pin = (s.replica.set().to_vec(), s.replica.durable().grown);
                     // A joiner that catches up holds no pin yet, and has
                     // answered nothing: its empty list is complete.
                     let complete = true;
@@ -1313,7 +1292,7 @@ impl GrowSim {
                     && complete
                     && pending.remove(&from)
                 {
-                    if pin.len() > widest.len() {
+                    if pin.0.len() > widest.0.len() {
                         *widest = pin;
                     }
                     if pending.is_empty() {
@@ -1321,37 +1300,20 @@ impl GrowSim {
                         // The key's pin, learned before the joiner answers
                         // anything. A growth that added the joiner meanwhile
                         // owes it an install; another set it only names.
-                        s.replica = if widest.contains(&to) {
-                            self.awaited += 1;
-                            RegisterReplica::awaiting(1)
-                        } else {
-                            RegisterReplica::from_durable(
-                                noxerve_replication::register::RegisterDurable {
-                                    set: widest,
-                                    ..Default::default()
-                                },
-                                1,
-                            )
-                        };
+                        let (set, grown) = widest;
+                        self.awaited += usize::from(set.contains(&to));
+                        s.replica = RegisterReplica::learned(to, &set, grown, false, 1);
                     }
                 }
             }
             GrowEvent::ClientTimer { client, run } => {
-                let Some(d) = &mut self.clients[client].running else {
+                let Some(d) = &self.clients[client].running else {
                     return true;
                 };
                 if d.run != run {
                     return true;
                 }
-                let running = match &mut d.grow {
-                    Some(g) => g,
-                    None => match &mut d.op {
-                        Some(op) => op,
-                        None => return true,
-                    },
-                };
-                let (set, out) = (running.config().replicas().to_vec(), running.tick());
-                self.send_out(client, &set, out);
+                self.advance(client, Operation::tick);
                 self.arm(client);
             }
         }
@@ -1552,14 +1514,6 @@ fn growths_at_once_end_with_slow_stores() {
             assert!(seen.killed > 50, "{seen:?}");
         }
     }
-}
-
-/// The bug this guards against: replicas that hide their seal from a growth
-/// it passed keep growths bidding past that deadline.
-#[test]
-fn hidden_seals_keep_growths_bidding() {
-    let seen = slow_stores(2, 3, 3, |s| s.hide_seals = true);
-    assert!(seen.longest > 5_000, "{seen:?}");
 }
 
 /// Without the catch-up, a joiner accepts the set placement gives over the

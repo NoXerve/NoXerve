@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [model, epoch model, register model, first set, calls, seeds 0, seeds 1, seeds 2, seeds 3]
+        check: [model, epoch model, register model, register growth, first set, calls, seeds 0, seeds 1, seeds 2, seeds 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,20 +52,18 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "1"
           NOXERVE_MODEL_STATES: "300000000"
-        # With the peak memory: a search that outgrows the runner ends it
-        # without a message.
-        run: |
-          cargo test --release --locked -p noxerve-check --test epoch_model --no-run
-          while sleep 30; do free -m | awk '/^Mem:/ { print "memory used: " $3 " of " $2 " MB" }'; done &
-          trap "kill $!" EXIT
-          /usr/bin/time -v cargo test --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
+        run: cargo test --release --locked -p noxerve-check --test epoch_model -- --nocapture --test-threads 1
       - name: Register model, two faults, 60 million states of random walks each
-        if: ${{ matrix.check == 'register model' }}
+        if: ${{ startsWith(matrix.check, 'register') }}
         env:
           NOXERVE_MODEL_FAULTS: "2"
           NOXERVE_MODEL_STATES: "60000000"
-        run: cargo test --release --locked -p noxerve-check --test register_model -- --nocapture --test-threads 1
-      - name: First sets, every order with a worker down, and 20,000 seeds of growth
+        run: |
+          tests="--skip grow"
+          if [ "${{ matrix.check }}" = "register growth" ]; then tests=grow; fi
+          cargo test --release --locked -p noxerve-check --test register_model -- \
+            --nocapture --test-threads 1 $tests
+      - name: First sets, every order with a worker down or links cut, and 20,000 seeds of growth
         if: ${{ matrix.check == 'first set' }}
         run: |
           cargo test --release --locked -p noxerve-runtime --lib first_set -- --nocapture --include-ignored

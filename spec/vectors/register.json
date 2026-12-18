@@ -1,5 +1,5 @@
 {
-  "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica at incarnation 7, which starts without its state when `recovering` is true, or awaiting an install, holding nothing, when `awaiting` is true, and lists the reply to each: the replica's incarnation, the recoveries it recorded as [worker, incarnation] pairs, and its answer. `from` is the sender and `set` the replica set the request names. A tag or ballot is [epoch, sequence, writer, incarnation, op], and a lineage a list of tags, newest first; a value is hex bytes, or null for a register never written. Request ids are left out, except the incarnation of a recover request: a reply carries its request's.",
+  "about": "Register replicas (docs/protocol.md, section 9.5). Each case sends requests, in order, to one fresh replica of worker 2 at incarnation 7, which starts without its state when `recovering` is true, or, with `learned`, as a worker starts it that caught up and learned the key's set, whether a growth reached it, and that it lost its state, and lists the reply to each: the replica's incarnation, the recoveries it recorded as [worker, incarnation] pairs, whether a growth reached its set, if so, and its answer. `from` is the sender and `set` the replica set the request names. A tag or ballot is [epoch, sequence, writer, incarnation, op], and a lineage a list of tags, newest first; a value is hex bytes, or null for a register never written. Request ids are left out, except the incarnation of a recover request: a reply carries its request's.",
   "replica": [
     {
       "name": "a store, then a query",
@@ -1961,10 +1961,7 @@
           "reply": {
             "answer": "stored",
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "seal": {
@@ -2008,8 +2005,8 @@
           "from": 10,
           "reply": {
             "answer": {
-              "pinned": {
-                "set": [
+              "moving": {
+                "to": [
                   1,
                   2,
                   3
@@ -2017,10 +2014,7 @@
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "query": {
@@ -2036,6 +2030,7 @@
           "reply": {
             "answer": {
               "sealed": {
+                "adopted": false,
                 "ballot": [
                   1,
                   4,
@@ -2075,10 +2070,7 @@
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "freeze": {
@@ -2105,39 +2097,14 @@
           "from": 10,
           "reply": {
             "answer": {
-              "query": {
-                "adopted": false,
-                "lineage": [
-                  [
-                    1,
-                    1,
-                    10,
-                    1,
-                    1
-                  ]
-                ],
-                "promised": [
-                  1,
-                  4,
-                  20,
-                  1,
+              "pinned": {
+                "set": [
                   1
-                ],
-                "tag": [
-                  1,
-                  1,
-                  10,
-                  1,
-                  1
-                ],
-                "value": "61"
+                ]
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "query": {
@@ -2161,10 +2128,7 @@
           "reply": {
             "answer": "stored",
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "seal": {
@@ -2208,6 +2172,7 @@
           "reply": {
             "answer": {
               "sealed": {
+                "adopted": false,
                 "ballot": [
                   1,
                   4,
@@ -2246,10 +2211,7 @@
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "freeze": {
@@ -2277,10 +2239,7 @@
           "reply": {
             "answer": "stored",
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "seal": {
@@ -2324,6 +2283,7 @@
           "reply": {
             "answer": {
               "sealed": {
+                "adopted": false,
                 "ballot": [
                   1,
                   6,
@@ -2362,10 +2322,7 @@
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "freeze": {
@@ -2392,10 +2349,7 @@
           "reply": {
             "answer": "stored",
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "seal": {
@@ -2438,39 +2392,14 @@
           "from": 10,
           "reply": {
             "answer": {
-              "query": {
-                "adopted": false,
-                "lineage": [
-                  [
-                    1,
-                    2,
-                    10,
-                    1,
-                    1
-                  ]
-                ],
-                "promised": [
-                  1,
-                  7,
-                  40,
-                  1,
+              "pinned": {
+                "set": [
                   1
-                ],
-                "tag": [
-                  1,
-                  2,
-                  10,
-                  1,
-                  1
-                ],
-                "value": "63"
+                ]
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "query": {
@@ -2615,10 +2544,7 @@
           "reply": {
             "answer": "stored",
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "seal": {
@@ -2663,6 +2589,7 @@
           "reply": {
             "answer": {
               "sealed": {
+                "adopted": false,
                 "ballot": [
                   1,
                   4,
@@ -2702,10 +2629,7 @@
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "freeze": {
@@ -2733,6 +2657,7 @@
           "reply": {
             "answer": {
               "sealed": {
+                "adopted": false,
                 "ballot": [
                   1,
                   4,
@@ -2772,10 +2697,7 @@
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "freeze": {
@@ -2803,10 +2725,7 @@
           "reply": {
             "answer": "stored",
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "seal": {
@@ -2851,6 +2770,7 @@
           "reply": {
             "answer": {
               "sealed": {
+                "adopted": false,
                 "ballot": [
                   1,
                   4,
@@ -2890,10 +2810,7 @@
               }
             },
             "incarnation": 7,
-            "recovered": [],
-            "sealed-from": [
-              1
-            ]
+            "recovered": []
           },
           "request": {
             "seal": {
@@ -2979,6 +2896,7 @@
           "from": 10,
           "reply": {
             "answer": "stored",
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -2986,9 +2904,6 @@
             "install": {
               "adopted": false,
               "epoch": 1,
-              "from": [
-                1
-              ],
               "lineage": [
                 [
                   1,
@@ -3046,6 +2961,7 @@
                 "value": "61"
               }
             },
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3064,6 +2980,7 @@
           "from": 10,
           "reply": {
             "answer": "stored",
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3071,9 +2988,6 @@
             "install": {
               "adopted": false,
               "epoch": 1,
-              "from": [
-                1
-              ],
               "lineage": [
                 [
                   1,
@@ -3102,6 +3016,7 @@
           "from": 10,
           "reply": {
             "answer": "stored",
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3109,9 +3024,6 @@
             "install": {
               "adopted": true,
               "epoch": 1,
-              "from": [
-                1
-              ],
               "lineage": [
                 [
                   1,
@@ -3149,6 +3061,7 @@
                 ]
               }
             },
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3156,9 +3069,6 @@
             "install": {
               "adopted": false,
               "epoch": 1,
-              "from": [
-                4
-              ],
               "lineage": [
                 [
                   1,
@@ -3186,7 +3096,15 @@
       ]
     },
     {
-      "awaiting": true,
+      "learned": {
+        "grown": true,
+        "lost": false,
+        "set": [
+          1,
+          2,
+          3
+        ]
+      },
       "name": "a replica that awaits an install answers nothing else but a recovery",
       "recovering": false,
       "steps": [
@@ -3194,6 +3112,7 @@
           "from": 10,
           "reply": {
             "answer": "awaiting",
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3212,6 +3131,7 @@
           "from": 10,
           "reply": {
             "answer": "awaiting",
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3237,6 +3157,7 @@
           "from": 10,
           "reply": {
             "answer": "awaiting",
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3272,6 +3193,7 @@
           "from": 10,
           "reply": {
             "answer": "awaiting",
+            "grown": true,
             "incarnation": 7,
             "recovered": []
           },
@@ -3300,33 +3222,14 @@
           ]
         },
         {
-          "from": 2,
+          "from": 3,
           "reply": {
-            "answer": {
-              "query": {
-                "adopted": false,
-                "lineage": [],
-                "promised": [
-                  0,
-                  0,
-                  0,
-                  0,
-                  0
-                ],
-                "tag": [
-                  0,
-                  0,
-                  0,
-                  0,
-                  0
-                ],
-                "value": null
-              }
-            },
+            "answer": "awaiting",
+            "grown": true,
             "incarnation": 7,
             "recovered": [
               [
-                2,
+                3,
                 5
               ]
             ]
@@ -3346,10 +3249,11 @@
           "from": 10,
           "reply": {
             "answer": "stored",
+            "grown": true,
             "incarnation": 7,
             "recovered": [
               [
-                2,
+                3,
                 5
               ]
             ]
@@ -3358,9 +3262,6 @@
             "install": {
               "adopted": false,
               "epoch": 1,
-              "from": [
-                1
-              ],
               "lineage": [
                 [
                   1,
@@ -3418,10 +3319,11 @@
                 "value": "61"
               }
             },
+            "grown": true,
             "incarnation": 7,
             "recovered": [
               [
-                2,
+                3,
                 5
               ]
             ]
@@ -3429,6 +3331,334 @@
           "request": {
             "query": {
               "epoch": 1
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        }
+      ]
+    },
+    {
+      "learned": {
+        "grown": false,
+        "lost": false,
+        "set": [
+          1
+        ]
+      },
+      "name": "a replica outside the set names it until an install adds it",
+      "recovering": false,
+      "steps": [
+        {
+          "from": 10,
+          "reply": {
+            "answer": {
+              "pinned": {
+                "set": [
+                  1
+                ]
+              }
+            },
+            "incarnation": 7,
+            "recovered": []
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "from": 3,
+          "reply": {
+            "answer": "awaiting",
+            "incarnation": 7,
+            "recovered": [
+              [
+                3,
+                5
+              ]
+            ]
+          },
+          "request": {
+            "recover": {
+              "incarnation": 5
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "from": 10,
+          "reply": {
+            "answer": "stored",
+            "grown": true,
+            "incarnation": 7,
+            "recovered": [
+              [
+                3,
+                5
+              ]
+            ]
+          },
+          "request": {
+            "install": {
+              "adopted": false,
+              "epoch": 1,
+              "lineage": [
+                [
+                  1,
+                  1,
+                  10,
+                  1,
+                  1
+                ]
+              ],
+              "tag": [
+                1,
+                1,
+                10,
+                1,
+                1
+              ],
+              "value": "61"
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "from": 10,
+          "reply": {
+            "answer": {
+              "query": {
+                "adopted": false,
+                "lineage": [
+                  [
+                    1,
+                    1,
+                    10,
+                    1,
+                    1
+                  ]
+                ],
+                "promised": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "tag": [
+                  1,
+                  1,
+                  10,
+                  1,
+                  1
+                ],
+                "value": "61"
+              }
+            },
+            "grown": true,
+            "incarnation": 7,
+            "recovered": [
+              [
+                3,
+                5
+              ]
+            ]
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        }
+      ]
+    },
+    {
+      "learned": {
+        "grown": false,
+        "lost": true,
+        "set": [
+          1
+        ]
+      },
+      "name": "one that lost its state recovers when an install adds it",
+      "recovering": false,
+      "steps": [
+        {
+          "from": 10,
+          "reply": {
+            "answer": {
+              "pinned": {
+                "set": [
+                  1
+                ]
+              }
+            },
+            "incarnation": 7,
+            "recovered": []
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "from": 3,
+          "reply": {
+            "answer": "awaiting",
+            "incarnation": 7,
+            "recovered": [
+              [
+                3,
+                5
+              ]
+            ]
+          },
+          "request": {
+            "recover": {
+              "incarnation": 5
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "from": 10,
+          "reply": {
+            "answer": "recovering",
+            "incarnation": 7,
+            "recovered": [
+              [
+                3,
+                5
+              ]
+            ]
+          },
+          "request": {
+            "install": {
+              "adopted": false,
+              "epoch": 1,
+              "lineage": [
+                [
+                  1,
+                  1,
+                  10,
+                  1,
+                  1
+                ]
+              ],
+              "tag": [
+                1,
+                1,
+                10,
+                1,
+                1
+              ],
+              "value": "61"
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "from": 10,
+          "reply": {
+            "answer": "recovering",
+            "incarnation": 7,
+            "recovered": [
+              [
+                3,
+                5
+              ]
+            ]
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        }
+      ]
+    },
+    {
+      "learned": {
+        "grown": true,
+        "lost": true,
+        "set": [
+          1,
+          2
+        ]
+      },
+      "name": "one that lost its state recovers in its own set",
+      "recovering": false,
+      "steps": [
+        {
+          "from": 10,
+          "reply": {
+            "answer": "recovering",
+            "incarnation": 7,
+            "recovered": []
+          },
+          "request": {
+            "query": {
+              "epoch": 1
+            }
+          },
+          "set": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "from": 3,
+          "reply": {
+            "answer": "recovering",
+            "incarnation": 7,
+            "recovered": []
+          },
+          "request": {
+            "recover": {
+              "incarnation": 5
             }
           },
           "set": [
