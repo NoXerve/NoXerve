@@ -93,7 +93,7 @@ use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
 use crate::serve::{self, Job};
-use crate::storage::StoragePath;
+use crate::storage::{OfStart, StoragePath};
 use crate::watch::{Cursor, Watch};
 use crate::wire::{self, Admitted, Failure, FailureKind, RefusedReason, Stored};
 
@@ -1128,10 +1128,10 @@ impl WorkerBuilder {
             .driver
             .take()
             .unwrap_or_else(|| crate::driver::Driver::os(key.clone()));
-        let data_dir = self
-            .data_dir
-            .take()
-            .map(|d| StoragePath::new(driver.platform().storage(), d));
+        let data_dir = self.data_dir.take().map(|d| {
+            let files = OfStart::new(driver.platform().storage());
+            StoragePath::new(Arc::new(files), d)
+        });
         let incarnation = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
 
         if self.listen.is_empty() {
@@ -1878,7 +1878,10 @@ impl Worker {
     }
 
     /// Leaves the group, tells the others, closes every link and stops
-    /// serving. A hosted component's `lifecycle.stop` runs.
+    /// serving. A hosted component's `lifecycle.stop` runs. Once it
+    /// returns, this start sends, answers and stores nothing more, whoever
+    /// still has a handle on it: the program may start the worker again
+    /// with the same key and data directory.
     pub async fn shutdown(self) {
         self.mesh().leave().await;
         let stop = self.inner.stop.lock().expect("stop lock").take();
