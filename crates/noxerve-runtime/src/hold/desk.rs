@@ -5,14 +5,19 @@
 //! first one changes it. A decision that changes the voter's durable state
 //! is written to stable storage on a blocking thread, outside every lock;
 //! the voter takes the new state, and the answer leaves, only once the
-//! write completed. A write that fails leaves the voter as it was, and no
-//! answer leaves.
+//! write completed. A write that fails leaves the voter as it was, and it
+//! answers `recovering`. The write may have reached the storage all the
+//! same; a later start of the voter then has the new state. That is the state
+//! of a voter that got the request late, stored it, and stopped before its
+//! answer arrived: nobody counts on the vote, and the voter only refuses more
+//! than it would have.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::hold::{
-    HoldReply, HoldRequest, HoldVoter, Holder, Verdict, VoterDurable, recovering,
+    HoldReply, HoldRequest, HoldVoter, Holder, RoundId, Verdict, VoterDurable, recovering,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,8 +100,11 @@ pub(crate) enum Decision {
     },
     /// The request named a voter set other than the pinned one.
     Voters(Vec<WorkerId>),
-    /// The state could not be stored: nothing changed, nothing is sent.
+    /// The state could not be stored: nothing changed, and the answer is
+    /// `recovering`, which promises nothing.
     Failed(std::io::Error),
+    /// A copy of a request that still waits for its answer.
+    Copy,
 }
 
 struct DeskState {
@@ -112,6 +120,21 @@ pub(crate) struct Desk {
     state: Mutex<DeskState>,
     /// Held across a whole decision, write included.
     turn: tokio::sync::Mutex<()>,
+    /// The requests that wait for their answer, by candidate and round.
+    waiting: Mutex<BTreeSet<(WorkerId, RoundId)>>,
+}
+
+/// A request that waits for its answer, until dropped.
+struct Waiting<'a> {
+    desk: &'a Desk,
+    request: (WorkerId, RoundId),
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.desk.waiting.lock().expect("waiting lock");
+        waiting.remove(&self.request);
+    }
 }
 
 impl Desk {
@@ -132,6 +155,7 @@ impl Desk {
                 pinned,
             }),
             turn: tokio::sync::Mutex::new(()),
+            waiting: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -160,7 +184,9 @@ impl Desk {
     }
 
     /// Decides on `request` from `from`, which names `voters`; stores the
-    /// change, if any, before it returns the answer.
+    /// change, if any, before it returns the answer. A candidate sends a
+    /// request again while it has no answer: a copy of one that still waits
+    /// here is dropped, as its answer is on the way.
     pub(crate) async fn vote(
         &self,
         driver: &Driver,
@@ -173,6 +199,14 @@ impl Desk {
                 reply: recovering(request),
                 pinned: None,
             };
+        };
+        let request_id = (from, request.round());
+        if !(self.waiting.lock().expect("waiting lock")).insert(request_id) {
+            return Decision::Copy;
+        }
+        let _waiting = Waiting {
+            desk: self,
+            request: request_id,
         };
         let _turn = self.turn.lock().await;
         let (vote, pin, pinned) = {
@@ -212,7 +246,7 @@ impl Desk {
 mod tests {
     use std::sync::mpsc;
 
-    use noxerve_replication::hold::{Refusal, RoundId};
+    use noxerve_replication::hold::Refusal;
 
     use super::*;
 
@@ -268,7 +302,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_failed_write_changes_nothing_and_answers_nothing() {
+    async fn a_failed_write_changes_nothing() {
         let (store, _entered, _go) = hook(true);
         let desk = Desk::new(7, Some(store.clone()), None);
         for _ in 0..2 {
@@ -330,6 +364,90 @@ mod tests {
         let stored: Stored = wire::from_cbor(&store.written.lock().unwrap()[0]).unwrap();
         assert_eq!(stored.durable(), d);
         assert_eq!(stored.voters, Some(vec![7]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_of_a_request_that_waits_is_dropped() {
+        let (store, entered, go) = hook(false);
+        let desk = Arc::new(Desk::new(7, Some(store.clone()), None));
+        let first = tokio::spawn({
+            let desk = desk.clone();
+            async move { desk.vote(&os(), 10, &[7], &grant(1, 1)).await }
+        });
+        while entered.try_recv().is_err() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..3 {
+            let copy = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+            assert!(matches!(copy, Decision::Copy), "{copy:?}");
+        }
+        go.send(()).unwrap();
+        assert!(matches!(first.await.unwrap(), Decision::Reply { .. }));
+        // Its answer may be lost: asked again, the voter answers again, and
+        // stores nothing more.
+        let again = desk.vote(&os(), 10, &[7], &grant(1, 1)).await;
+        assert!(matches!(
+            again,
+            Decision::Reply {
+                reply: HoldReply::Granted { .. },
+                ..
+            }
+        ));
+        assert_eq!(store.written.lock().unwrap().len(), 1);
+    }
+
+    /// A store whose writes arrive, and are reported as failed.
+    #[derive(Default)]
+    struct HalfWay(Mutex<Option<Vec<u8>>>);
+
+    impl VoterStore for HalfWay {
+        fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+            *self.0.lock().unwrap() = Some(bytes.to_vec());
+            Err(std::io::Error::other("written, but not synced"))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_that_failed_half_way_makes_the_next_start_only_stricter() {
+        let store = Arc::new(HalfWay::default());
+        let desk = Desk::new(7, Some(store.clone()), None);
+        let d = desk.vote(&os(), 10, &[7], &grant(1, 5)).await;
+        assert!(matches!(d, Decision::Failed(_)), "{d:?}");
+        assert_eq!(desk.durable(), VoterDurable::default());
+
+        let bytes = store.0.lock().unwrap().clone().unwrap();
+        let stored: Stored = wire::from_cbor(&bytes).unwrap();
+        let before = HoldVoter::new();
+        let after = HoldVoter::from_durable(stored.durable());
+        assert_eq!(after.durable().highest.epoch, 5);
+        for (from, epoch) in (1..8).flat_map(|e| [(10, e), (20, e)]) {
+            let request = grant(1, epoch);
+            let granted =
+                |v: &HoldVoter| matches!(v.vote(from, &request).reply, HoldReply::Granted { .. });
+            assert!(!granted(&after) || granted(&before), "{from} {epoch}");
+        }
+        // It refuses the others, names worker 10, and takes its release.
+        let refused =
+            |v: &HoldVoter| !matches!(v.vote(20, &grant(1, 6)).reply, HoldReply::Granted { .. });
+        assert!(refused(&after) && !refused(&before));
+        let round = RoundId {
+            incarnation: 1,
+            seq: 2,
+        };
+        let release = after.vote(
+            10,
+            &HoldRequest::Release {
+                round,
+                token: Token {
+                    epoch: 5,
+                    sequence: 0,
+                },
+                successor: None,
+                version: 0,
+            },
+        );
+        assert_eq!(release.reply, HoldReply::Released { round });
+        assert!(!refused(&HoldVoter::from_durable(release.store.unwrap())));
     }
 
     #[tokio::test(flavor = "current_thread")]

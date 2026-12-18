@@ -17,7 +17,7 @@ use crate::blob::{BlobId, BlobMessage, BlobOutput, BlobStore, Hash, Manifest, St
 use crate::epoch::{EpochDurable, EpochReplica, EpochReply, EpochRequest};
 use crate::hold::{
     Certificate, HoldCandidate, HoldReply, HoldRequest, HoldVoter, Holder, Output, PeerMessage,
-    SignedReply, Verdict, VoterDurable, VoterKey, Wish,
+    RoundId, SignedReply, Verdict, VoterDurable, VoterKey, Wish,
 };
 use crate::register::{RegisterDurable, RegisterReplica, Reply, Request};
 use crate::{Incarnation, Stamp};
@@ -101,6 +101,9 @@ pub enum CandidateInput {
     HandOver(Holder),
     /// These voters left the view: [`HoldCandidate::voters_gone`].
     VotersGone(BTreeSet<WorkerId>),
+    /// The request of this round did not reach this voter:
+    /// [`HoldCandidate::unreachable`].
+    Unreachable(WorkerId, RoundId),
     /// Release a hold kept from an earlier lifetime:
     /// [`HoldCandidate::release_kept`].
     ReleaseKept,
@@ -134,6 +137,7 @@ impl Machine for HoldCandidate {
             CandidateInput::Release => self.release(),
             CandidateInput::HandOver(successor) => self.hand_over(successor),
             CandidateInput::VotersGone(gone) => self.voters_gone(&gone),
+            CandidateInput::Unreachable(voter, round) => self.unreachable(voter, round),
             CandidateInput::ReleaseKept => self.release_kept(),
             CandidateInput::Abandon => self.abandon(),
             CandidateInput::Evict(key) => {
