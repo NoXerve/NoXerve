@@ -275,12 +275,14 @@ fn a_key_used_alone_grows_linearizably() {
         joined([vec![Script::Write], vec![Script::Read]], 1),
         &["every operation completes"],
     );
-    // The compare-and-set bids once on each set.
-    check(
-        "a key used alone, a write on it and a compare-and-set over three",
-        joined([vec![Script::Write], vec![Script::Cas]], 2),
-        &["every operation completes"],
-    );
+    if nightly().is_some() {
+        // The compare-and-set bids once on each set.
+        check(
+            "a key used alone, a write on it and a compare-and-set over three",
+            joined([vec![Script::Write], vec![Script::Cas]], 2),
+            &["every operation completes"],
+        );
+    }
 }
 
 /// A key that replicas 1 and 2 used, with replica 3 joined since: its set
