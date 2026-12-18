@@ -62,12 +62,13 @@ flowchart TD
     q1{"Is the peer key file<br/>still there?"}
     q2{"Is the data directory<br/>still there, with its state?"}
     a1["Restart with the key and the data directory:<br/>it goes on at once"]
-    a2["Restart with the key and no data directory:<br/>its replicas recover from a quorum,<br/>its hold voters answer recovering"]
+    a2["Restart with the key and the data directory:<br/>what it lost recovers from the other voters<br/>and replicas before it answers"]
     a3["Start a new worker with a new key:<br/>the old worker id stays in every set<br/>it was pinned to, as a lost replica"]
     q1 -- yes --> q2
     q1 -- no --> a3
     q2 -- yes --> a1
-    q2 -- no --> a2
+    q2 -- "no state of one hold or key" --> a2
+    q2 -- "the whole directory is lost" --> a3
 ```
 
 **What a failure looks like.**
@@ -98,7 +99,7 @@ A worker that restarts with its peer key but without its durable state (no data 
 **What happens.**
 
 - **`register` and epoch counter replicas** answer `Recovering` until each has read enough other replicas of its key's set that every quorum includes one of them: with majorities, every other replica of a set of three. The value with the largest tag it read is held as **adopted**, and does not count toward a write quorum until it is written again. The worker catches up by asking every other worker which keys they keep with it, until each has answered with a complete list ([replication.md](replication.md#register-leaderless-quorum)).
-- **Hold voters** without a data directory answer `recovering` to every request and never vote, since a voter that forgot the newest epoch it granted could help grant it again.
+- **Hold voters** that lost their state answer `recovering`, learn their voter set as the worker catches up, and read enough other voters of it that every majority includes one of them; then they vote again ([replication.md](replication.md#hold-leaderless-quorum)). A voter in a set of one has no other to read, and stays `recovering`. A worker that has no data directory at all never votes, since it would forget every epoch it granted.
 - **`map` and `log` copies** fill in by anti-entropy; **`blob`s** are pulled again from the replicas that pin them on the worker.
 
 **The rule.** A value stored on a quorum survives as long as fewer than a quorum of its replicas lose their state at once. Replicas that lose their state one after another, each catching up in between, lose nothing. So restart workers that lost their data one at a time.
@@ -106,7 +107,7 @@ A worker that restarts with its peer key but without its durable state (no data 
 **What is not built yet.**
 
 - A program cannot see when a worker with amnesia has caught up on every key (planned), so an operator cannot yet tell when the next worker may lose its data safely. Until then, never have more than one worker without its data at a time, with the default of three replicas.
-- A hold voter whose data directory is present but has lost its hold's file starts from nothing and votes (planned: it recovers first, as a `register` replica does). Until then, a worker whose data directory was lost restarts with its peer key and **no** data directory, never an empty one, so that its hold voters answer `recovering`; or it starts as a new worker, with a new key.
+- A worker whose whole data directory is lost counts its incarnations from the start again, and may reuse one; a worker that has no data directory draws them at random, and may draw a smaller one ([security.md](security.md#faults-and-quorums)). The recoveries above tell its answers from before the loss apart by the incarnation, so until this is fixed, start such a worker as a **new worker, with a new peer key**, never under its old identity. Its old worker id stays in every set it was pinned to, as a replica that is down.
 
 **What a failure looks like.** Operations on keys whose set includes the worker take longer, since its replies count only once it has recovered; a key whose set has a majority of replicas recovering at once fails with `timeout` until enough of them have read the others.
 
@@ -114,7 +115,9 @@ A worker that restarts with its peer key but without its durable state (no data 
 
 **Adding workers.** A newcomer takes the keys it now ranks first for, a full copy of every `map`, and the `blob`s whose replica sets now include it. Calls by key and by load start reaching it at once.
 
-**`register` keys and holds keep their sets** (planned: moving them). A key's replica set is pinned when the key is first used, among every worker its replicas have seen, and does not follow later views; a hold's voter set is pinned when the hold is first used. A newcomer therefore holds replicas only of keys first used after it joined, and votes for no hold that exists already. Moving a `register` key or a hold to a new set, through a step that a majority of the old set accepts at the key's epoch counter, is planned ([roadmap](roadmap.md#m4-no-planned-downtime-updatesmd), "Zero time, replica sets"; [M5](roadmap.md#m5-data-and-executables), "Moving a hold's voter set safely").
+**`register` keys and holds grow their sets.** A key's replica set and a hold's voter set are pinned when first used, among every worker seen, and do not follow later views. A set smaller than the declared count, because few workers had been seen, grows as workers join, in one agreed step, while the key and the hold stay in use ([replication.md](replication.md#register-leaderless-quorum)). A set of the full size stays as it is: a newcomer holds replicas only of keys first used after it joined or whose sets grew to it. Shedding a member, through a step that a majority of the old set accepts, is planned ([roadmap](roadmap.md#m4-no-planned-downtime-updatesmd), "Zero time, replica sets"; [M5](roadmap.md#m5-data-and-executables), "Moving a hold's voter set safely").
+
+**Until the group has three workers, add one at a time, only while every other is up, and keep them up until it has caught up (`is_catching_up()` is `false`).** A key or a hold first used by a single worker is pinned to that worker alone until its set grows. If that worker is down while another joins, nobody can tell the newcomer of the set, and it can pin a second one ([protocol.md, section 13](protocol.md#13-open-questions), item 26). Bring the worker that is down back first, then add the next. For the same reason, start every worker of a group with the address of one that runs, never two groups to merge later.
 
 **Retiring workers.** Until sets move, a worker that leaves for good stays in every set it was pinned to, and counts there as a replica that is down. A key whose set has lost a majority for good waits until those workers come back.
 

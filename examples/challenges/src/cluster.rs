@@ -55,6 +55,12 @@ impl Cluster {
             c.add().await;
         }
         c.until_views(&(0..n).collect::<Vec<_>>()).await;
+        // A worker that has not caught up yet counts as one that is down
+        // in every quorum.
+        eventually("every worker caught up", || {
+            (0..n).all(|i| !c.worker(i).is_catching_up())
+        })
+        .await;
         c
     }
 

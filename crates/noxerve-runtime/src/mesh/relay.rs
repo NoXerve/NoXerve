@@ -391,6 +391,10 @@ impl Relays {
 #[cfg(test)]
 static FORBIDDEN: Mutex<Vec<(PeerId, PeerId)>> = Mutex::new(Vec::new());
 
+/// Workers that open no relayed stream, from their start, to test who may.
+#[cfg(test)]
+static OPENS_NONE: Mutex<Vec<PeerId>> = Mutex::new(Vec::new());
+
 /// Makes `a` and `b` refuse direct links with each other (tests only).
 #[cfg(test)]
 pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
@@ -646,6 +650,10 @@ impl Mesh {
         let hops = self.relays.hop_limit.load(Ordering::Relaxed);
         let deadline = self.driver.deadline(OPEN_TIMEOUT);
         let me = self.key.peer_id();
+        #[cfg(test)]
+        if OPENS_NONE.lock().expect("opens lock").contains(&me) {
+            return Err(direct);
+        }
         // A relay's answer tells more than a relay that cannot be reached.
         let mut last = direct;
         let mut answered = None;
@@ -1872,6 +1880,9 @@ mod tests {
         a.worker.mesh().relays.set_hop_limit(0);
         let b = start(kb, Some(&a.worker)).await;
         let d = start(kd, Some(&b.worker)).await;
+        // C opens none itself: a call uses a link from either end, and C
+        // asks every worker for its pins as it joins.
+        OPENS_NONE.lock().unwrap().push(kc.peer_id());
         let c = start(kc, Some(&d.worker)).await;
         all_see(&[&a, &b, &d, &c]).await;
 

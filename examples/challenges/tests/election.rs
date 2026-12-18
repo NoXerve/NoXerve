@@ -148,7 +148,14 @@ async fn taken(c: &Cluster, i: usize) -> noxerve_runtime::Token {
 async fn lose_a_voter(c: &mut Cluster, whole: bool) -> noxerve_runtime::Token {
     let hold = |c: &Cluster, i: usize| c.worker(i).hold(HOLD).unwrap();
     let first = hold(c, 0).acquire().await.unwrap();
-    eventually("every voter keeps the grant", || {
+    let file = c
+        .data_dir(1)
+        .join("holds")
+        .join(HOLD.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+    // A worker hears of the holder before its own voter takes the grant,
+    // which the holder's confirms bring if it was catching up.
+    eventually("worker 1's voter stores its state", || file.exists()).await;
+    eventually("every worker hears of the grant", || {
         (0..3).all(|i| hold(c, i).holder().is_some_and(|(_, t)| t == first))
     })
     .await;
@@ -161,10 +168,6 @@ async fn lose_a_voter(c: &mut Cluster, whole: bool) -> noxerve_runtime::Token {
     if whole {
         c.restart(1, false).await;
     } else {
-        let file = c
-            .data_dir(1)
-            .join("holds")
-            .join(HOLD.bytes().map(|b| format!("{b:02x}")).collect::<String>());
         std::fs::remove_file(&file).unwrap();
         c.restart(1, true).await;
     }

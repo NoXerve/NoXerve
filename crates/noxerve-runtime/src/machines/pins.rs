@@ -41,7 +41,7 @@
 //! entered the view or is gone, its links closed. A link that closes takes
 //! back the answer that came over it: that worker is asked again, unless
 //! the complete first view no longer holds it. Once every worker asked has
-//! answered and the first view is complete, the machine gives
+//! answered, the machine gives
 //! [`Output::Learned`], and once the driver stored that, [`Input::Stored`],
 //! the worker has caught up.
 //!
@@ -49,7 +49,7 @@
 //! group. Each asked the member that admitted it, that member's own, and so
 //! on to the founder, so both asked some worker D. Say C asked D after B
 //! did. D names B to C, in its view or by not completing its answer before
-//! B is there, and C asks B. So of any two settled workers one, C, asked
+//! B is there, and C asks B. So of any two that caught up one, C, asked
 //! the other, B. If B had pinned a first set by then, B named it to C; if
 //! not, B had C in its universe, and every first set B accepts later is
 //! placed with C in view, as C's own are with B in view.
@@ -373,17 +373,14 @@ impl Pins {
     }
 
     fn learned(&mut self, out: &mut Vec<Output>) {
-        if !self.complete {
-            return;
-        }
-        let view = &self.view;
+        let (view, complete) = (&self.view, self.complete);
         let Some(c) = self.catch_up.as_mut() else {
             return;
         };
         // One that answered, and then left for good, is not asked again.
         let waits = |p: &BTreeSet<(Object, WorkerId)>| {
             p.iter()
-                .any(|(_, w)| view.contains(w) || !c.again.contains(w))
+                .any(|(_, w)| !complete || view.contains(w) || !c.again.contains(w))
         };
         if c.learned || c.pending.as_ref().is_none_or(waits) {
             return;
@@ -956,8 +953,8 @@ mod tests {
         assert_eq!(
             trace,
             vec![
-                vec![],
                 vec![Output::Learned(BTreeMap::new())],
+                vec![],
                 vec![Output::Settled]
             ]
         );

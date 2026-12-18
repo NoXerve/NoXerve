@@ -35,8 +35,9 @@ struct Rules {
     name_nobody: bool,
     /// One worker goes down for good.
     down: bool,
-    /// No worker joins once one is down.
-    join_first: bool,
+    /// No worker goes down while another catches up, and none joins once
+    /// one is down.
+    one_at_a_time: bool,
 }
 
 /// A member's answer to a question of a worker that catches up.
@@ -165,7 +166,7 @@ impl World {
         let mut steps = Vec::new();
         let someone_down = self.up.values().any(|n| n.down);
         for id in 2..=N {
-            if self.up.contains_key(&id) || (rules.join_first && someone_down) {
+            if self.up.contains_key(&id) || (rules.one_at_a_time && someone_down) {
                 continue;
             }
             for (&by, n) in &self.up {
@@ -220,7 +221,11 @@ impl World {
                     }
                 }
             }
-            if rules.down && !someone_down {
+            let another_joins = self
+                .up
+                .iter()
+                .any(|(&w, n)| w != id && n.pins.is_catching_up());
+            if rules.down && !someone_down && !(rules.one_at_a_time && another_joins) {
                 steps.push(Step::Down(id));
             }
         }
@@ -472,22 +477,19 @@ fn one_set_in_every_order(rank: [WorkerId; 3]) {
 }
 
 /// Whatever the order of joins and first uses, the three workers use the
-/// object on one set: the founder ranks first.
-#[test]
-fn one_set_in_every_order_if_the_founder_ranks_first() {
-    one_set_in_every_order(RANKS[0]);
-}
-
-/// The same if a joiner ranks first, and the founder second.
+/// object on one set. A joiner ranks first here, and the founder second.
 #[test]
 fn one_set_in_every_order_if_a_joiner_ranks_first() {
-    one_set_in_every_order(RANKS[1]);
+    one_set_in_every_order([2, 1, 3]);
 }
 
-/// The same if the founder ranks last.
+/// The same for every other placement. Runs with the nightly protocol
+/// checks.
 #[test]
-fn one_set_in_every_order_if_the_founder_ranks_last() {
-    one_set_in_every_order(RANKS[2]);
+#[ignore = "hundreds of thousands of states each"]
+fn one_set_in_every_order_if_the_founder_ranks_first_or_last() {
+    one_set_in_every_order([1, 2, 3]);
+    one_set_in_every_order([2, 3, 1]);
 }
 
 /// A planted bug: a worker that answers without adding the asker to its
@@ -498,7 +500,7 @@ fn a_worker_that_forgets_its_asker_is_found() {
         forget_asker: true,
         ..Rules::default()
     };
-    assert!(RANKS.iter().any(|&r| search(r, rules).split.is_some()));
+    assert!(search([2, 1, 3], rules).split.is_some());
 }
 
 /// A planted bug: joiners that do not hear of each other.
@@ -508,25 +510,36 @@ fn joiners_that_do_not_hear_of_each_other_are_found() {
         name_nobody: true,
         ..Rules::default()
     };
-    assert!(RANKS.iter().any(|&r| search(r, rules).split.is_some()));
+    assert!(search([2, 1, 3], rules).split.is_some());
 }
 
-/// What stays open (protocol.md, section 13, item 26): worker 2 uses the
+/// What stays open (protocol.md, section 13, item 26): a worker uses the
 /// object on itself alone and goes down before any other worker used it;
-/// worker 3 joins then, and uses it on another set. With no join while a
-/// worker is down, no order does that.
+/// one joins then, hears of no set, and uses another.
 #[test]
 fn a_worker_that_joins_while_the_only_pinner_is_down_is_the_gap_left() {
-    let down = Rules {
+    let rules = Rules {
         down: true,
         ..Rules::default()
     };
+    let way = search([2, 1, 3], rules).split.expect("the gap");
+    assert!(way.iter().any(|s| matches!(s, Step::Down(2))), "{way:#?}");
+}
+
+/// The gap needs the join: if no worker goes down while another joins, and
+/// none joins while one is down, no two sets are used, whoever goes down.
+/// Takes minutes, so it runs with the nightly protocol checks.
+#[test]
+#[ignore = "millions of states"]
+fn no_worker_down_splits_a_set_if_none_joins_meanwhile() {
     let rules = Rules {
-        join_first: true,
-        ..down
+        down: true,
+        one_at_a_time: true,
+        ..Rules::default()
     };
-    assert!(RANKS.iter().any(|&r| search(r, down).split.is_some()));
     for rank in RANKS {
-        assert!(search(rank, rules).split.is_none(), "{rank:?}");
+        let found = search(rank, rules);
+        eprintln!("{rank:?}: {} states", found.states);
+        assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
     }
 }

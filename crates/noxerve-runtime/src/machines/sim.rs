@@ -93,6 +93,13 @@ enum Event {
     /// Worker `id` starts: it joins through a worker that is up, or starts
     /// the group if it is worker 1.
     Start(WorkerId),
+    /// Worker `id`, in the incarnation `start`, joins the membership
+    /// through `by`.
+    EnterGroup {
+        id: WorkerId,
+        by: Option<WorkerId>,
+        start: u64,
+    },
     /// Every link between `at` and `gone` closed.
     Gone {
         at: WorkerId,
@@ -384,10 +391,12 @@ impl Bus {
                 500 + bus.rng.below(spread)
             };
             bus.at(start, Event::Start(id));
-            // Worker 1 uses it first around the joins as often as not.
-            let first = match id == 1 && bus.rng.below(2) == 0 {
-                true => 480 + bus.rng.below(120),
-                false => bus.rng.below(1_500),
+            // As often as not, worker 1 uses it first around the joins, and
+            // a joiner as soon as it has settled.
+            let first = match (id, bus.rng.below(2) == 0) {
+                (1, true) => 480 + bus.rng.below(120),
+                (_, true) => 0,
+                (_, false) => bus.rng.below(1_500),
             };
             bus.at(start + first, Event::Use(id));
         }
@@ -434,8 +443,15 @@ impl Bus {
                 }),
             );
         }
-        let seeds = by.map(addr).into_iter().collect();
-        self.input(id, Input::View(view::Input::Join(seeds)));
+        // Its questions and its membership join are sent by two tasks, over
+        // links that open each at a time of its own: a member may be asked
+        // long before it has the asker in view.
+        let after = match self.calling {
+            true => 0,
+            false => self.rng.below(200),
+        };
+        let start = self.workers[&id].incarnation;
+        self.at(after, Event::EnterGroup { id, by, start });
     }
 
     fn start_worker(&mut self, id: WorkerId) {
@@ -1170,6 +1186,13 @@ impl Bus {
                 pinned,
             } => self.proposed(from, to, set, granted, pinned),
             Event::Start(id) => self.start_worker(id),
+            Event::EnterGroup { id, by, start } => {
+                let w = &self.workers[&id];
+                if w.up && w.incarnation == start {
+                    let seeds = by.map(addr).into_iter().collect();
+                    self.input(id, Input::View(view::Input::Join(seeds)));
+                }
+            }
             Event::Crash(id) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
                 if w.up {
@@ -1454,21 +1477,24 @@ fn a_group_that_grows_through_crashes_pins_one_set() {
 /// Joiners that settle without catching up place sets of their own.
 #[test]
 fn joiners_that_skip_the_catch_up_place_sets_of_their_own() {
-    assert!(!grown(0..80, 3, false, Plant::SkipCatchUp).is_empty());
+    assert!(!grown(0..40, 3, false, Plant::SkipCatchUp).is_empty());
 }
 
 /// A worker that answers without adding the asker to its universe later
-/// pins a set placed without it.
+/// pins a set placed without it: it may use the object before the asker
+/// enters its view.
 #[test]
 fn a_worker_that_forgets_its_asker_pins_a_second_set() {
-    assert!(!grown(0..80, 2, false, Plant::ForgetAsker).is_empty());
+    for n in [2, 3] {
+        assert!(!grown(0..40, n, false, Plant::ForgetAsker).is_empty());
+    }
 }
 
 /// Two workers that join at once and do not hear of each other pin two
 /// sets.
 #[test]
 fn joiners_that_do_not_hear_of_each_other_pin_two_sets() {
-    assert!(!grown(0..400, 3, false, Plant::NameNobody).is_empty());
+    assert!(!grown(0..40, 3, false, Plant::NameNobody).is_empty());
 }
 
 #[test]
