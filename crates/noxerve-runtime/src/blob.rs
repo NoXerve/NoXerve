@@ -104,7 +104,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use crate::driver::Deadline;
-use crate::hold::hex;
+use crate::hold::{Writes, hex};
 use crate::machines::blobs::{
     Blobs, Input, MAX_ITEM, MyPin, Output, Pins, READ_HOLDER, ROUND, Restored, Settings,
 };
@@ -563,6 +563,9 @@ pub(crate) struct BlobRt {
     items: Items,
     /// Where the pins live, with a data directory.
     pins: Option<PathBuf>,
+    /// This start's writes of items and pins, closed when the worker
+    /// leaves.
+    writes: Arc<Writes>,
     /// What the state machine gave and nobody carried out yet, in the order
     /// of its steps.
     queue: Mutex<VecDeque<Batch>>,
@@ -659,8 +662,9 @@ impl BlobRt {
         data_dir: Option<&Path>,
     ) -> std::io::Result<(Self, Blobs)> {
         let root = data_dir.map(|d| d.join("blobs").join(hex(name.as_bytes())));
+        let writes = Arc::new(Writes::default());
         let items = match &root {
-            Some(root) => Items::open(&root.join("items"))?,
+            Some(root) => Items::open(&root.join("items"), writes.clone())?,
             None => Items::memory(),
         };
         let pins = root.as_ref().map(|r| r.join("pins"));
@@ -706,6 +710,7 @@ impl BlobRt {
             holder: format!("worker {}", place.me).into_bytes(),
             items,
             pins,
+            writes,
             queue: Mutex::default(),
             carrying: Mutex::default(),
             unreachable: Arc::default(),
@@ -935,13 +940,19 @@ impl BlobRt {
             return Ok(());
         };
         let path = dir.join(id.to_string());
-        match pins {
+        self.writes.go(|| match pins {
             Some(pins) => write_file(&path, &wire::to_cbor(&PinRecord::from(pins))),
             None => match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             },
-        }
+        })
+    }
+
+    /// Ends this start's writes to the data directory, once those under way
+    /// are done. Called on a blocking thread.
+    pub(crate) fn close(&self) {
+        self.writes.close();
     }
 
     /// Reads chunk `hash` from storage and checks it. A damaged one is
@@ -1265,6 +1276,7 @@ enum ItemsInner {
     Disk {
         root: PathBuf,
         present: Mutex<HashSet<Hash>>,
+        writes: Arc<Writes>,
     },
 }
 
@@ -1273,8 +1285,8 @@ impl Items {
         Self(Arc::new(ItemsInner::Memory(Mutex::new(HashMap::new()))))
     }
 
-    /// The items stored under `root`.
-    fn open(root: &Path) -> std::io::Result<Self> {
+    /// The items stored under `root`, changed through `writes` alone.
+    fn open(root: &Path, writes: Arc<Writes>) -> std::io::Result<Self> {
         std::fs::create_dir_all(root)?;
         let mut present = HashSet::new();
         for dir in std::fs::read_dir(root)? {
@@ -1298,6 +1310,7 @@ impl Items {
         Ok(Self(Arc::new(ItemsInner::Disk {
             root: root.to_path_buf(),
             present: Mutex::new(present),
+            writes,
         })))
     }
 
@@ -1316,7 +1329,7 @@ impl Items {
     fn read(&self, hash: &Hash) -> std::io::Result<Option<Bytes>> {
         match &*self.0 {
             ItemsInner::Memory(items) => Ok(items.lock().expect("items lock").get(hash).cloned()),
-            ItemsInner::Disk { root, present } => {
+            ItemsInner::Disk { root, present, .. } => {
                 if !present.lock().expect("items lock").contains(hash) {
                     return Ok(None);
                 }
@@ -1344,8 +1357,12 @@ impl Items {
                     .expect("items lock")
                     .insert(*hash, Bytes::copy_from_slice(bytes));
             }
-            ItemsInner::Disk { root, present } => {
-                write_file(&Self::path(root, hash), bytes)?;
+            ItemsInner::Disk {
+                root,
+                present,
+                writes,
+            } => {
+                writes.go(|| write_file(&Self::path(root, hash), bytes))?;
                 present.lock().expect("items lock").insert(*hash);
             }
         }
@@ -1388,9 +1405,15 @@ impl Items {
             ItemsInner::Memory(items) => {
                 items.lock().expect("items lock").remove(hash);
             }
-            ItemsInner::Disk { root, present } => {
-                present.lock().expect("items lock").remove(hash);
-                let _ = std::fs::remove_file(Self::path(root, hash));
+            ItemsInner::Disk {
+                root,
+                present,
+                writes,
+            } => {
+                let _ = writes.go(|| {
+                    present.lock().expect("items lock").remove(hash);
+                    std::fs::remove_file(Self::path(root, hash))
+                });
             }
         }
     }
@@ -1461,13 +1484,20 @@ mod tests {
     fn items_on_disk_survive_and_temporary_files_do_not() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("items");
-        let items = Items::open(&root).unwrap();
+        let writes = Arc::new(Writes::default());
+        let items = Items::open(&root, writes.clone()).unwrap();
         let hash = chunk_hash(b"hello");
         items.write(&hash, b"hello").unwrap();
         assert!(items.has(&hash));
         let stray = root.join(format!("{:02x}", hash[0])).join(".x.tmp");
         std::fs::write(&stray, b"half").unwrap();
-        let again = Items::open(&root).unwrap();
+        // The items of a start that has left, which a later one uses.
+        writes.close();
+        let late = chunk_hash(b"late");
+        assert!(items.write(&late, b"late").is_err());
+        items.delete(&hash);
+        let again = Items::open(&root, Arc::default()).unwrap();
+        assert!(!again.has(&late));
         assert_eq!(again.read(&hash).unwrap().unwrap().as_ref(), b"hello");
         assert_eq!(again.hashes(), vec![hash]);
         assert!(!stray.exists());

@@ -929,6 +929,9 @@ impl Mesh {
             for hold in mesh.holds.values() {
                 hold.close();
             }
+            for blob in mesh.blobs.values() {
+                blob.close();
+            }
         })
         .await;
     }
